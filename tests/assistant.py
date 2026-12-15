@@ -267,7 +267,9 @@ def check(binary, server, mode):
             send('/forget unique-note\r', '已删除 1 条记忆')
             assert 'unique-note' not in send('/memory\r', 'persistent-note')
             send('/mcps\r', 'fixture')
-            send('/skills\r', 'check/SKILL.md')
+            send('/skills\r', '选择技能')
+            send('\r', 'check/SKILL.md')
+            send('\x15', '就绪')
             send('/btw aside\r', None)
             system, user = server.requests[-1]['messages']
             assert system['role'] == 'system' and 'check' in system['content']

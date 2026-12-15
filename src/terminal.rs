@@ -322,6 +322,7 @@ struct Choice {
 enum Pick {
     Session,
     Profile,
+    Skill,
 }
 
 #[derive(Debug, PartialEq)]
@@ -373,6 +374,26 @@ impl Picker {
         Self {
             kind: Pick::Profile,
             query: String::new(),
+            items,
+        }
+    }
+
+    fn skills(list: Vec<crate::context::Skill>, query: String) -> Self {
+        let items = list
+            .into_iter()
+            .map(|skill| Choice {
+                key: skill.location,
+                label: skill.name,
+                note: format!(
+                    "{} · {}",
+                    if skill.global { "全局" } else { "项目" },
+                    safe(&skill.description).replace(['\n', '\t'], " ")
+                ),
+            })
+            .collect();
+        Self {
+            kind: Pick::Skill,
+            query,
             items,
         }
     }
@@ -444,6 +465,7 @@ impl Picker {
         match self.kind {
             Pick::Session => format!("/resume {key}"),
             Pick::Profile => format!("/models {key}"),
+            Pick::Skill => format!("/skills {key}"),
         }
     }
 
@@ -463,6 +485,7 @@ impl Picker {
         let title = match self.kind {
             Pick::Session => "恢复会话",
             Pick::Profile => "选择模型",
+            Pick::Skill => "选择技能",
         };
         if rows.is_empty() {
             return format!("{title}{query} · 无匹配 · Esc 取消");
@@ -473,6 +496,7 @@ impl Picker {
         let confirm = match self.kind {
             Pick::Session => "恢复",
             Pick::Profile => "切换",
+            Pick::Skill => "填入",
         };
         format!(
             "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc 取消",
@@ -799,6 +823,14 @@ impl State {
                 }
                 KeyCode::Enter => {
                     if let Some(choice) = picker.chosen(self.selected).cloned() {
+                        if picker.kind == Pick::Skill {
+                            self.draft =
+                                format!("请阅读并遵循技能 {}（{}）：", choice.label, choice.key);
+                            self.cursor = self.draft.len();
+                            self.selected = 0;
+                            self.history_at = None;
+                            return Action::None;
+                        }
                         let text = picker.command(&choice.key);
                         self.draft.clone_from(&text);
                         self.remember();
@@ -2032,6 +2064,19 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         task.abort();
                     }
                     line(&mut out, "正在发现 MCP 工具…")?;
+                }
+                Command::Local("/skills") if color => {
+                    let tools = chat.settings.tools.clone().map_or_else(
+                        || crate::tools::Tools::new(&chat.settings.root, false, false),
+                        Ok,
+                    )?;
+                    let list = crate::context::skill_list(&tools);
+                    if list.is_empty() {
+                        line(&mut out, "未找到 SKILL.md")?;
+                    } else {
+                        state.picker = Some(Picker::skills(list, argument));
+                        state.selected = 0;
+                    }
                 }
                 Command::Local(name) => extra(&mut out, &mut chat, name, &argument, busy)?,
                 Command::Timeline => {

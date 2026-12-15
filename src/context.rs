@@ -222,6 +222,10 @@ pub fn skills(root: &Tools) -> String {
     skills_with(root, global_skills().as_deref())
 }
 
+pub fn skill_list(root: &Tools) -> Vec<Skill> {
+    catalog_with_budget(root, global_skills().as_deref(), usize::MAX)
+}
+
 fn global_skills() -> Option<PathBuf> {
     crate::profiles::config_path()
         .ok()
@@ -280,16 +284,19 @@ fn instruction(root: &Tools, name: &str) -> Option<String> {
     Some(content)
 }
 
-struct Skill {
-    name: String,
-    description: String,
-    location: String,
-    global: bool,
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub location: String,
+    pub global: bool,
 }
 
 fn catalog(root: &Tools, global: Option<&Path>) -> Vec<Skill> {
+    catalog_with_budget(root, global, SKILL_LIMIT - "Available skills:\n".len())
+}
+
+fn catalog_with_budget(root: &Tools, global: Option<&Path>, mut budget: usize) -> Vec<Skill> {
     let mut skills = Vec::new();
-    let mut budget = SKILL_LIMIT - "Available skills:\n".len();
     if let Ok(dir) = root.open_dir(SKILL_DIR) {
         collect(
             &dir,
