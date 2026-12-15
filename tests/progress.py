@@ -1,0 +1,220 @@
+import base64
+import http.server
+import json
+from pathlib import Path
+import re
+import select
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+ANSWER = '## 检查结果\n- **通过** `notes.md`\nFINAL_OK'
+PARTS = ['先检查文件内容。\n', '读取 notes.md 的前四行，核对每一行里的 check 标记。\n'
+         '接着验证两种退出结果，确认标准输出和标准错误都能看到。\n'
+         '最后让子任务复核结果，并把检查结论整理为 Markdown。\n'
+         '如果出现非零退出码，保留这次检查的失败记录。\n', '准备运行检查。']
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        messages = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
+        last = messages[-1]
+        prompt = last['content'] if last['role'] == 'user' else None
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+
+        def emit(delta, finish=None):
+            chunk = dict(choices=[dict(index=0, delta=delta, finish_reason=finish)])
+            self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
+            self.wfile.flush()
+
+        calls = []
+
+        def tool(name, **args):
+            i = len(calls)
+            calls.append(dict(index=i, id=f'call{i}', type='function',
+                              function=dict(name=name, arguments=json.dumps(args))))
+
+        if prompt in ('inspect', 'hidden'):
+            for field, part in zip(['reasoning_content', 'reasoning_content', 'thinking'], PARTS):
+                emit({field: part})
+            if prompt == 'inspect':
+                self.server.resume.wait(10)
+                tool('read_file', path='notes.md', start_line=1, end_line=4)
+                tool('grep_search', query='check', path='notes.md')
+                tool('shell', command='sleep 1; printf "ready\\n"; printf "stderr-line\\n" >&2')
+                tool('shell', command='exit 7')
+                tool('delegate', tasks=['复核结果'])
+        elif prompt == 'deny':
+            tool('write_file', path='denied', content='no')
+        elif prompt == 'silent':
+            time.sleep(.37)
+        elif prompt == 'silent-tool':
+            emit(dict(role='assistant', content='', tool_calls=[]))
+            time.sleep(.37)
+            tool('list_dir', path='items')
+        elif prompt == 'live-json':
+            emit(dict(reasoning='in-flight'))
+            self.server.resume.wait(10)
+            tool('shell', command='printf "one\\ntwo\\nthree\\nfour\\nfive\\n"')
+        elif prompt == 'failure':
+            tool('read_file', path='absent')
+        elif prompt == 'safety':
+            for part in ['safe\x1b[2J ', 'fixture-', 'credential']:
+                emit(dict(reasoning=part))
+            tool('shell', command='cat unsafe')
+        if calls:
+            emit(dict(tool_calls=calls), 'tool_calls')
+        elif prompt == '复核结果':
+            emit(dict(content='复核通过\n第二行不预览'), 'stop')
+        else:
+            emit(dict(content=ANSWER[:-8]))
+            if last['role'] == 'tool':
+                self.server.finish.wait(10)
+            emit(dict(content=ANSWER[-8:]), 'stop')
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+def run(root, server):
+    binary = str(Path(sys.argv[1]).resolve())
+    env = dict(HOME=str(root), PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8',
+               LYON_RUST_MODEL='fixture', LYON_RUST_API_KEY='fixture-credential',
+               LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1',
+               LYON_RUST_STORE=str(root / 'store.db'))
+    (root / 'notes.md').write_text(''.join(f'check {i}\n' for i in range(1, 5)))
+    (root / 'items').mkdir()
+    for name in ('first', 'second'):
+        (root / 'items' / name).touch()
+    (root / 'unsafe').write_text('fixture-credential\nAuthorization: Bearer FAKE_PASS\n')
+    args = [binary, '--agents', '2', '--allow-shell']
+
+    def tm(*cmd, check=True):
+        return subprocess.run(['tmux', '-S', str(root / 'sock'), '-f', '/dev/null', *cmd],
+                              env=env, cwd=root, capture_output=True, text=True,
+                              timeout=5, check=check).stdout
+
+    def wait(*strings, absent=()):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            frame = tm('capture-pane', '-p')
+            if all(s in frame for s in strings) and not any(s in frame for s in absent):
+                return frame
+            time.sleep(.02)
+        raise AssertionError((strings, frame))
+
+    def send(text):
+        tm('send-keys', text, 'Enter')
+
+    try:
+        tm('new-session', '-d', '-x', '85', '-y', '38', shlex.join(args))
+        wait('就绪')
+        tm('pipe-pane', 'cat > wire')
+        send('inspect')
+        wait('  │ 先检查文件内容。', '  │ 最后让子任务复核结果', '保留这次检查的失败记录。',
+             '准备运行检查。', '思考中', absent=['● Read'])
+        server.resume.set()
+        status = wait('调用工具: Shell', '排队 0', 'Ctrl+C 取消').splitlines()[-1]
+        wait('调用工具: Shell', absent=[status])
+        wait('回复中', '检查结果')
+        server.finish.set()
+        frame = wait('FINAL_OK', '就绪', '○ Thought for ', '● Read notes.md', '4 lines',
+                     '● Grep', '4 matches', '  │ notes.md:3: check 3', '  ✓ exit 0 · ',
+                     '  │ ready', '  │ stderr-line', '  ✗ exit 7 · ', '● Subagent #1:',
+                     '  ✓ Subagent #1 · ', '  │ 复核通过', '通过 notes.md',
+                     absent=['notes.md:4: check 4', '第二行不预览'])
+        assert re.search(r'○ Thought for \d+\.\ds', frame)
+        if len(sys.argv) > 2:
+            Path(sys.argv[2]).write_text(frame)
+        send('/copy')
+        wait('已向终端发送复制请求')
+        tm('pipe-pane')
+        wire = (root / 'wire').read_bytes()
+        copies = re.findall(rb'\x1b\]52;[^;]*;([a-zA-Z0-9+/=]+)', wire)
+        assert [base64.b64decode(item).decode() for item in copies] == [ANSWER], copies
+        assert b'\x1b[2m' in wire and b'\x1b[31m' in wire
+        send('/clear')
+        wait('就绪', absent=['FINAL_OK'])
+        send('/thinking off')
+        wait('thinking off')
+        send('hidden')
+        wait('○ Thought for ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
+        send('deny')
+        wait('需要授权')
+        tm('send-keys', 'n')
+        wait('  ✗ ', 'tool permission denied by user', '就绪')
+        assert not (root / 'denied').exists()
+        tm('resize-window', '-x', '65', '-y', '24')
+        send('/clear')
+        wait('就绪', absent=['FINAL_OK'])
+        send('silent')
+        silent = wait('○ Thought for ', 'FINAL_OK', '就绪')
+        assert silent.index('○ Thought for ') < silent.index('检查结果')
+        tm('new-window', '-n', 'plain', shlex.join(['env', 'NO_COLOR=1', *args]))
+        tm('resize-window', '-x', '25', '-y', '9')
+        wait('›')
+        send('silent')
+        wait('○ Thought for ', 'FINAL_OK')
+    finally:
+        server.resume.set()
+        server.finish.set()
+        tm('kill-server', check=False)
+
+    def ask(prompt, fmt='stream-json', ok=True):
+        proc = subprocess.run([*args, '-p', prompt, '--output-format', fmt], env=env,
+                              cwd=root, text=True, capture_output=True, timeout=10)
+        assert (proc.returncode == 0) == ok, proc.stderr
+        return [json.loads(line) for line in proc.stdout.splitlines()]
+
+    server.resume.clear()
+    with subprocess.Popen([*args, '-p', 'live-json', '--output-format', 'stream-json'],
+                          env=env, cwd=root, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 4)[0], 'no live thinking event'
+            first = json.loads(proc.stdout.readline())
+            assert first['type'] == 'thinking' and first['text'] == 'in-flight'
+        finally:
+            server.resume.set()
+        rest = [json.loads(line) for line in proc.communicate(timeout=8)[0].splitlines()]
+        assert proc.returncode == 0 and rest[0]['type'] == 'thinking' and 'elapsed_ms' in rest[0]
+        assert rest[1]['type'] == 'tool_start' and rest[2]['type'] == 'tool_end'
+        assert rest[2]['preview'] == ['one', 'two', 'three', 'four']
+    events = ask('inspect')
+    assert ''.join(e['text'] for e in events if e['type'] == 'thinking') == ''.join(PARTS)
+    assert events[-1]['type'] == 'result' and events[-1]['text'] == ANSWER
+    assert all(e['session'] == events[-1]['session'] for e in events)
+    assert any(e['type'] == 'tool_start' and e['name'] == 'grep_search' for e in events)
+    assert any(e['type'] == 'tool_end' and not e['ok'] and 'elapsed_ms' in e for e in events)
+    assert ask('hidden', 'json')[0]['text'] == ANSWER
+    silent = ask('silent-tool')
+    assert silent[0]['type'] == 'thinking' and silent[0]['elapsed_ms'] >= 300
+    assert silent[1]['type'] == 'tool_start' and silent[1]['name'] == 'list_dir'
+    assert silent[2]['ok'] and '2 entries' in silent[2]['summary']
+    failure = ask('failure', ok=False)[-1]
+    assert failure['type'] == 'tool_end' and not failure['ok'] and 'does not exist' in failure['summary']
+    safe = ask('safety')
+    assert all(s not in str(safe) for s in ['fixture-', 'FAKE_PASS', '\\x1b'])
+    assert any(e['type'] == 'thinking' and 'safe' in e['text'] for e in safe)
+    with sqlite3.connect(root / 'store.db') as db:
+        history = ''.join(row[0] for row in db.execute('select data from messages'))
+        assert 'FINAL_OK' in history and all(s not in history for s in ['先检查文件内容', '最后让子任务', '准备运行检查', '○ Thought for', '● Read', '✓ exit'])
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
+        server.resume = threading.Event()
+        server.finish = threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(Path(directory), server)
+        finally:
+            server.shutdown()
+    print('PASS tmux progress, timings, previews, OSC 52, stream-json, SQLite')

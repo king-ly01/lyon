@@ -1,0 +1,315 @@
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::Sender;
+
+const FOLD: &str = "\n… (思考已折叠)";
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Delta(String),
+    Thinking(String),
+    Thought(Duration),
+    Retry {
+        attempt: usize,
+        max: usize,
+        reason: String,
+    },
+    ToolStart {
+        name: String,
+        title: String,
+    },
+    ToolEnd {
+        name: String,
+        summary: String,
+        ok: bool,
+        elapsed: Duration,
+        preview: Vec<String>,
+    },
+}
+
+impl Event {
+    pub fn json(&self, session: &str) -> Value {
+        let mut value = match self {
+            Self::Delta(text) => json!({"type":"delta","text":text}),
+            Self::Thinking(text) => json!({"type":"thinking","text":text}),
+            Self::Thought(elapsed) => {
+                json!({"type":"thinking","elapsed_ms":elapsed.as_millis(),"text":""})
+            }
+            Self::Retry {
+                attempt,
+                max,
+                reason,
+            } => json!({"type":"retry","attempt":attempt,"max":max,"reason":reason}),
+            Self::ToolStart { name, title } => {
+                json!({"type":"tool_start","name":name,"title":title})
+            }
+            Self::ToolEnd {
+                name,
+                summary,
+                ok,
+                elapsed,
+                preview,
+            } => json!({
+                "type":"tool_end", "name":name, "summary":summary, "ok":ok,
+                "elapsed_ms":elapsed.as_millis(), "preview":preview
+            }),
+        };
+        value["session"] = json!(session);
+        value
+    }
+}
+
+fn printable(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+fn sensitive(text: &str, key: Option<&str>) -> bool {
+    if credential_bearing(text, key) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "authorization",
+        "bearer ",
+        "password",
+        "passwd",
+        "token=",
+        "token:",
+        "token\"",
+        "token ",
+        "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "api key",
+        "access_key",
+        "key=",
+        "cookie",
+        "private key",
+        "sk-proj-",
+        "ghp_",
+        "github_pat_",
+        "akia",
+        "eyjhb",
+        "xoxb-",
+        "credential=",
+        "credential:",
+        "credential\"",
+        "--key ",
+        "密钥",
+        "密码",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+        || lower
+            .match_indices("sk-")
+            .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
+}
+
+/// Whether text carries a secret by shape: the model key itself, a credential-shaped token,
+/// or a URL with userinfo. Unlike [`sensitive`] it ignores plain keywords, so it suits text
+/// whose wording is not ours, such as provider diagnostics.
+pub(crate) fn credential_bearing(text: &str, key: Option<&str>) -> bool {
+    if key.is_some_and(|k| !k.is_empty() && text.contains(k)) {
+        return true;
+    }
+    if text
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.+".contains(c))
+        .filter(|s| s.len() >= 10 && s.as_bytes().windows(2).any(|w| w[0] != w[1]))
+        .any(crate::mcp::credential)
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.split_whitespace().any(|word| {
+        word.split_once("://").is_some_and(|(_, s)| {
+            s.split(['/', '?', '#'])
+                .next()
+                .is_some_and(|host| host.contains('@'))
+        })
+    })
+}
+
+/// The text with every occurrence of the key replaced by `[redacted]`.
+pub(crate) fn redact(text: &str, key: Option<&str>) -> String {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => text.replace(key, "[redacted]"),
+        None => text.to_owned(),
+    }
+}
+
+pub fn safe_line(text: &str, key: Option<&str>) -> String {
+    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    if sensitive(&line, key) {
+        return String::new();
+    }
+    line.chars().take(240).collect()
+}
+
+pub struct Thought {
+    requested: Instant,
+    visible: bool,
+    seen: bool,
+    text: String,
+    sent: usize,
+    lines: usize,
+}
+
+impl Thought {
+    pub fn new(visible: bool, requested: Instant) -> Self {
+        Self {
+            requested,
+            visible,
+            seen: false,
+            text: String::new(),
+            sent: 0,
+            lines: 1,
+        }
+    }
+
+    pub async fn push(
+        &mut self,
+        part: &str,
+        key: Option<&str>,
+        tx: &Sender<Event>,
+    ) -> crate::Result<()> {
+        self.seen = true;
+        if !self.visible {
+            return Ok(());
+        }
+        let mut folded = false;
+        for c in part.chars().filter(|&c| printable(c) || c == '\n') {
+            if self.text.len() + c.len_utf8() > 8192 - FOLD.len() || (c == '\n' && self.lines == 95)
+            {
+                folded = true;
+                break;
+            }
+            self.lines += usize::from(c == '\n');
+            self.text.push(c);
+        }
+        let overlap = key.map_or(256, |key| (key.len() + 96).max(256));
+        let start = self
+            .text
+            .floor_char_boundary(self.sent.saturating_sub(overlap));
+        if sensitive(&self.text[start..].replace('\n', ""), key) {
+            self.visible = false;
+            tx.send(Event::Thinking("[redacted]".into())).await?;
+            return Ok(());
+        }
+        let pending = &self.text[self.sent..];
+        let mut len = key.map_or(pending.len(), |k| crate::model::safe_prefix(pending, k));
+        if let Some((prefix, authority)) = self.text.rsplit_once("://")
+            && !authority.contains(['/', '?', '#', ' '])
+        {
+            len = len.min((prefix.len() + 3).saturating_sub(self.sent));
+        }
+        if len > 0 {
+            tx.send(Event::Thinking(pending[..len].to_owned())).await?;
+            self.sent += len;
+        }
+        if folded {
+            self.visible = false;
+            tx.send(Event::Thinking(FOLD.into())).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish(self, tx: &Sender<Event>) -> crate::Result<()> {
+        let elapsed = self.requested.elapsed();
+        if self.visible && self.sent < self.text.len() {
+            tx.send(Event::Thinking(self.text[self.sent..].to_owned()))
+                .await?;
+        }
+        if self.seen || elapsed >= Duration::from_millis(300) {
+            tx.send(Event::Thought(elapsed)).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_event_serialises_without_extra_fields() {
+        assert_eq!(
+            Event::Retry {
+                attempt: 1,
+                max: 2,
+                reason: "r".into(),
+            }
+            .json("s"),
+            json!({"type":"retry","attempt":1,"max":2,"reason":"r","session":"s"})
+        );
+    }
+
+    #[tokio::test]
+    async fn folds_once_at_utf8_or_line_limit() {
+        for part in ["中".repeat(3000), "x\n".repeat(110)] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mut thought = Thought::new(true, Instant::now());
+            thought.push(&part, None, &tx).await.unwrap();
+            thought.push("later", None, &tx).await.unwrap();
+            thought.finish(&tx).await.unwrap();
+            let Event::Thinking(text) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(part.starts_with(&text) && !text.is_empty());
+            assert_eq!(rx.try_recv().unwrap(), Event::Thinking(FOLD.into()));
+            let displayed = format!("{text}{FOLD}");
+            assert!(displayed.len() <= 8192 && displayed.lines().count() <= 96);
+            assert!(displayed.len() >= 8189 || displayed.lines().count() == 96);
+            assert!(matches!(rx.try_recv(), Ok(Event::Thought(_))));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn protects_preview_before_shortening() {
+        for line in [
+            "prefix abc\x1bdef",
+            "Bearer abc",
+            "https://a:b@localhost/path",
+            "API_KEY=abc",
+            "ghp_fake",
+            "sk-sample",
+            "password: abc",
+        ] {
+            assert!(safe_line(line, Some("abcdef")).is_empty());
+        }
+        assert_eq!(safe_line("ok\x1b[2J\n\r\u{009b}", None), "ok[2J");
+        assert_eq!(safe_line(&"文".repeat(300), None).chars().count(), 240);
+    }
+
+    #[tokio::test]
+    async fn url_password_is_held_until_authority_is_known() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut thought = Thought::new(true, Instant::now());
+        for part in ["visit https:/", "/alice:example-pass", "@example.test/"] {
+            thought.push(part, None, &tx).await.unwrap();
+        }
+        thought.finish(&tx).await.unwrap();
+        let mut displayed = String::new();
+        while let Ok(Event::Thinking(text)) = rx.try_recv() {
+            displayed.push_str(&text);
+        }
+        assert_eq!(displayed, "visit https://[redacted]");
+    }
+
+    #[tokio::test]
+    async fn credential_split_by_control_characters_is_not_printed() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut thought = Thought::new(true, Instant::now());
+        for part in ["checking abc", "\u{1b}\r", "def", "more"] {
+            thought.push(part, Some("abcdef"), &tx).await.unwrap();
+        }
+        thought.finish(&tx).await.unwrap();
+        let mut displayed = String::new();
+        while let Ok(Event::Thinking(text)) = rx.try_recv() {
+            displayed.push_str(&text);
+        }
+        assert_eq!(displayed, "checking [redacted]");
+    }
+}

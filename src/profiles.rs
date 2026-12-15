@@ -1,0 +1,1911 @@
+use crate::{Result, model::Model};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+const KEY_FILE_LIMIT: u64 = 4096;
+const KEY_DIR: &str = "keys";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub no_proxy: bool,
+}
+
+pub const PROVIDERS: &[Provider] = &[
+    Provider {
+        id: "ai-union",
+        label: "AI Union",
+        base_url: "https://tsen.ai-union.club/v1",
+        no_proxy: true,
+    },
+    Provider {
+        id: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        no_proxy: false,
+    },
+    Provider {
+        id: "deepseek",
+        label: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        no_proxy: false,
+    },
+    Provider {
+        id: "volcengine-ark",
+        label: "火山方舟",
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        no_proxy: false,
+    },
+    Provider {
+        id: "zhipu",
+        label: "智谱 GLM",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        no_proxy: false,
+    },
+    Provider {
+        id: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        no_proxy: false,
+    },
+    Provider {
+        id: "ollama",
+        label: "Ollama 本地",
+        base_url: "http://127.0.0.1:11434/v1",
+        no_proxy: false,
+    },
+    Provider {
+        id: "custom",
+        label: "自定义 OpenAI 兼容端点",
+        base_url: "",
+        no_proxy: false,
+    },
+];
+
+pub fn can_reuse(provider: &Provider, base: &str) -> bool {
+    reusable(provider, base.trim().trim_end_matches('/')).is_ok_and(|key| key.is_some())
+}
+
+enum Credential {
+    Env(String),
+    File(String),
+}
+
+enum Secret {
+    Key(String),
+    Reference(Credential),
+}
+
+pub struct Pending {
+    provider: &'static Provider,
+    base_url: String,
+    secret: Option<Secret>,
+}
+
+struct Profile {
+    base_url: String,
+    model: String,
+    credential: Option<Credential>,
+    no_proxy: bool,
+}
+
+#[derive(Default)]
+struct Config {
+    default: Option<String>,
+    profiles: BTreeMap<String, Profile>,
+}
+
+#[cfg(test)]
+fn names() -> Result<Vec<String>> {
+    Ok(availability()?.into_iter().map(|(name, _)| name).collect())
+}
+
+#[cfg(test)]
+pub fn availability() -> Result<Vec<(String, bool)>> {
+    Ok(load()?
+        .profiles
+        .iter()
+        .map(|(name, profile)| (name.clone(), ready(profile)))
+        .collect())
+}
+
+pub fn choices() -> Result<Vec<(String, String)>> {
+    let config = load()?;
+    Ok(config
+        .profiles
+        .iter()
+        .map(|(name, profile)| {
+            let mut detail = format!("{} · {}", profile.model, host(&profile.base_url));
+            if config.default.as_deref() == Some(name.as_str()) {
+                detail.push_str(" · [默认]");
+            }
+            detail.push_str(if ready(profile) {
+                " · ✓ 可连接"
+            } else {
+                " · ✗ 不可用"
+            });
+            (name.clone(), detail)
+        })
+        .collect())
+}
+
+fn ready(profile: &Profile) -> bool {
+    profile.credential.as_ref().is_none_or(|source| {
+        source
+            .read(credential)
+            .is_ok_and(|key| valid_credential(&key))
+    })
+}
+
+fn host(base: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return base.to_owned();
+    };
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_owned(),
+        _ => base.to_owned(),
+    }
+}
+
+pub fn default_name() -> Result<Option<String>> {
+    Ok(load()?.default)
+}
+
+pub fn resolve(name: &str) -> Result<Model> {
+    load()?.resolve(name, credential)
+}
+
+pub fn set_default(name: &str) -> Result<()> {
+    edit(name, Config::set_default)
+}
+
+pub fn remove(name: &str) -> Result<()> {
+    edit(name, Config::remove)
+}
+
+fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Result<()> {
+    if !valid_name(name) {
+        return Err("invalid profile name".into());
+    }
+    let path = config_path()?;
+    if crate::tools::open_config(&path)?.is_none() {
+        return Err("profile not found".into());
+    }
+    let _lock = crate::tools::config_lock(&path)?;
+    let mut config = read(&path)?;
+    change(&mut config, name)?;
+    write(&path, &config.bytes()?)
+}
+
+pub fn prepare(provider: &'static Provider, base: &str, input: &str) -> Result<Pending> {
+    prepare_with(provider, base, input, credential)
+}
+
+fn prepare_with(
+    provider: &'static Provider,
+    base: &str,
+    input: &str,
+    credential: impl Fn(&str) -> Result<String>,
+) -> Result<Pending> {
+    let base_url = normalize_base(provider, base)?;
+    let input = input.trim();
+    let secret = if input.is_empty() {
+        reusable(provider, &base_url)?
+    } else if let Some(name) = input.strip_prefix('$') {
+        if !valid_env(name) {
+            return Err("key input must be a literal key or $ENVIRONMENT_VARIABLE_NAME".into());
+        }
+        if !valid_credential(&credential(name)?) {
+            return Err("profile credential must be nonempty and valid for an HTTP header".into());
+        }
+        Some(Secret::Reference(Credential::Env(name.to_owned())))
+    } else {
+        if input.len() as u64 > KEY_FILE_LIMIT || !valid_credential(input) {
+            return Err("profile credential must be nonempty and valid for an HTTP header".into());
+        }
+        Some(Secret::Key(input.to_owned()))
+    };
+    Model::new(
+        &base_url,
+        secret.as_ref().map(|_| "validation".into()),
+        "validation",
+    )?;
+    Ok(Pending {
+        provider,
+        base_url,
+        secret,
+    })
+}
+
+fn normalize_base(provider: &Provider, base: &str) -> Result<String> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        if provider.base_url.is_empty() {
+            return Err("endpoint address is required for this provider".into());
+        }
+        return Ok(provider.base_url.to_owned());
+    }
+    Ok(base.to_owned())
+}
+
+fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
+    let config = load()?;
+    Ok(config.profiles.iter().find_map(|(name, profile)| {
+        if profile.base_url.trim_end_matches('/') != base_url
+            || !(name == provider.id
+                || name
+                    .strip_prefix(provider.id)
+                    .is_some_and(|tail| tail.starts_with('-'))
+                || base_url == provider.base_url)
+        {
+            return None;
+        }
+        match &profile.credential {
+            Some(Credential::File(path)) => Some(Secret::Reference(Credential::File(path.clone()))),
+            _ => None,
+        }
+    }))
+}
+
+impl Pending {
+    pub async fn list(&self) -> Result<Vec<String>> {
+        let reference;
+        let key = match &self.secret {
+            None => None,
+            Some(Secret::Key(key)) => Some(key.as_str()),
+            Some(Secret::Reference(source)) => {
+                reference = source.read(credential)?;
+                if !valid_credential(&reference) {
+                    return Err("invalid profile credential".into());
+                }
+                Some(reference.as_str())
+            }
+        };
+        Model::list_models(&self.base_url, key, self.provider.no_proxy).await
+    }
+
+    pub fn save(self, model: &str) -> Result<Model> {
+        let model = model.trim();
+        if model.is_empty() || model.chars().any(char::is_control) {
+            return Err("model must be nonempty printable text".into());
+        }
+        let path = config_path()?;
+        let _lock = crate::tools::config_lock(&path)?;
+        let mut config = read(&path)?;
+        let name = config.fresh_name(self.provider.id);
+        let mut new_key = None;
+        let stored = match self.secret {
+            None => None,
+            Some(Secret::Reference(source)) => Some(source),
+            Some(Secret::Key(key)) => {
+                if model.contains(&key) || self.base_url.contains(&key) {
+                    return Err("credential cannot be part of model or address".into());
+                }
+                let file = key_path(&path, self.provider, &config)?;
+                let reference = file.to_str().ok_or("config path must be UTF-8")?.to_owned();
+                new_key = Some((file, key));
+                Some(Credential::File(reference))
+            }
+        };
+        config.profiles.insert(
+            name.clone(),
+            Profile {
+                base_url: self.base_url,
+                model: model.to_owned(),
+                credential: stored,
+                no_proxy: self.provider.no_proxy,
+            },
+        );
+        if config.default.is_none() {
+            config.default = Some(name.clone());
+        }
+        let bytes = config.bytes()?;
+        if let Some((file, key)) = new_key {
+            store_key(&file, key.as_bytes())?;
+        }
+        let resolved = config.resolve(&name, credential)?;
+        write(&path, &bytes)?;
+        Ok(resolved)
+    }
+}
+
+fn key_path(config: &Path, provider: &Provider, entries: &Config) -> Result<PathBuf> {
+    let directory = config.with_file_name(KEY_DIR);
+    let mut suffix = 1;
+    loop {
+        let id = provider.id;
+        let filename = if suffix == 1 {
+            format!("{id}.key")
+        } else {
+            format!("{id}-{suffix}.key")
+        };
+        let path = directory.join(filename);
+        let referenced = entries.profiles.values().any(
+            |p| matches!(&p.credential, Some(Credential::File(file)) if Path::new(file) == path),
+        );
+        if crate::tools::open_config(&path)?.is_none() && !referenced {
+            return Ok(path);
+        }
+        suffix += 1;
+    }
+}
+
+fn store_key(path: &Path, key: &[u8]) -> Result<()> {
+    crate::tools::atomic_config(path, key).map_err(|_| "could not store the profile key")?;
+    let stored = file_credential(path.to_str().ok_or("key path must be UTF-8")?)?;
+    if stored.as_bytes() != key {
+        return Err("stored profile key did not read back".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn config_path() -> Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let root = match xdg {
+        Some(path) if path.is_absolute() => path,
+        Some(_) => return Err("XDG_CONFIG_HOME must be absolute".into()),
+        None => std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join(".config"))
+            .ok_or("HOME or XDG_CONFIG_HOME is required for profiles")?,
+    };
+    Ok(root.join("lyon-rust/profiles.json"))
+}
+
+fn load() -> Result<Config> {
+    read(&config_path()?)
+}
+
+fn read(path: &Path) -> Result<Config> {
+    let Some(file) =
+        crate::tools::open_config(path).map_err(|_| "could not read profiles configuration")?
+    else {
+        return Ok(Config::default());
+    };
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "could not read profiles configuration")?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("profiles configuration exceeds 1 MiB".into());
+    }
+    Config::parse(&bytes)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    crate::tools::atomic_config(path, bytes)
+        .map_err(|_| "could not write profiles configuration".into())
+}
+
+fn object<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
+    let object = value.as_object().ok_or("invalid profiles configuration")?;
+    if object.keys().any(|key| !fields.contains(&key.as_str())) {
+        return Err(
+            "unsupported profiles configuration field; store credentials in key_env or key_file only".into(),
+        );
+    }
+    Ok(object)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+fn valid_env(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn credential(key: &str) -> Result<String> {
+    std::env::var(key).map_err(|_| "profile credential environment variable is unavailable".into())
+}
+
+fn file_credential(value: &str) -> Result<String> {
+    let path = match value.strip_prefix("~/") {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .ok_or("HOME is required to expand ~ in profile key_file")?;
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        }
+        None => PathBuf::from(value),
+    };
+    let file = crate::tools::open_absolute(&path).map_err(
+        |_| "profile key_file must be an existing readable regular file with a single hard link",
+    )?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "could not inspect profile key_file")?;
+    if metadata.mode() & 0o77 != 0 {
+        return Err("profile key_file must not be accessible by group or others".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(KEY_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "could not read profile key_file")?;
+    if bytes.len() as u64 > KEY_FILE_LIMIT {
+        return Err("profile key_file must not exceed 4096 bytes".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "profile key_file must be valid UTF-8")?;
+    Ok(text.trim_matches(['\r', '\n']).to_owned())
+}
+
+impl Credential {
+    fn read(&self, credential: impl FnOnce(&str) -> Result<String>) -> Result<String> {
+        match self {
+            Self::Env(key) => credential(key),
+            Self::File(path) => file_credential(path),
+        }
+    }
+}
+
+fn valid_credential(key: &str) -> bool {
+    !key.trim().is_empty()
+        && reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).is_ok()
+}
+
+impl Config {
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&self.to_value())?;
+        bytes.push(b'\n');
+        if bytes.len() > 1024 * 1024 {
+            return Err("profiles configuration exceeds 1 MiB".into());
+        }
+        Ok(bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: Value = serde_json::from_slice(bytes)
+            .map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
+        let root = object(&value, &["default", "profiles"])?;
+        let entries = root
+            .get("profiles")
+            .and_then(Value::as_object)
+            .ok_or("profiles must be an object")?;
+        let mut profiles = BTreeMap::new();
+        for (name, value) in entries {
+            if !valid_name(name) {
+                return Err("invalid profile name; use up to 128 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit".into());
+            }
+            let fields = object(
+                value,
+                &["base_url", "model", "key_env", "key_file", "no_proxy"],
+            )?;
+            let base_url = fields
+                .get("base_url")
+                .and_then(Value::as_str)
+                .ok_or("profile base_url must be a string")?;
+            let model = fields
+                .get("model")
+                .and_then(Value::as_str)
+                .ok_or("profile model must be a string")?;
+            let key_env = match fields.get("key_env") {
+                None => None,
+                Some(Value::String(key)) if valid_env(key) => Some(key.clone()),
+                Some(_) => {
+                    return Err("profile key_env must be an environment variable name".into());
+                }
+            };
+            let key_file = match fields.get("key_file") {
+                None => None,
+                Some(Value::String(path))
+                    if path.starts_with("~/") || Path::new(path).is_absolute() =>
+                {
+                    Some(path.clone())
+                }
+                Some(_) => {
+                    return Err("profile key_file must be an absolute path or start with ~/".into());
+                }
+            };
+            let credential = match (key_env, key_file) {
+                (None, None) => None,
+                (Some(env), None) => Some(Credential::Env(env)),
+                (None, Some(path)) => Some(Credential::File(path)),
+                (Some(_), Some(_)) => {
+                    return Err("profile may set key_env or key_file, not both".into());
+                }
+            };
+            let no_proxy = match fields.get("no_proxy") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("profile no_proxy must be a boolean".into()),
+            };
+            if base_url.trim() != base_url
+                || base_url.chars().any(char::is_control)
+                || model.trim().is_empty()
+                || model.chars().any(char::is_control)
+            {
+                return Err("invalid profile endpoint or model".into());
+            }
+            Model::new(
+                base_url,
+                credential.as_ref().map(|_| "validation".into()),
+                model,
+            )?;
+            profiles.insert(
+                name.clone(),
+                Profile {
+                    base_url: base_url.into(),
+                    model: model.into(),
+                    credential,
+                    no_proxy,
+                },
+            );
+        }
+        let default = match root.get("default") {
+            None => None,
+            Some(Value::String(name)) if profiles.contains_key(name) => Some(name.clone()),
+            Some(_) => return Err("default must name a configured profile".into()),
+        };
+        Ok(Self { default, profiles })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut root = Map::new();
+        if let Some(default) = &self.default {
+            root.insert("default".into(), json!(default));
+        }
+        let mut profiles = Map::new();
+        for (name, profile) in &self.profiles {
+            let mut fields = Map::new();
+            fields.insert("base_url".into(), json!(profile.base_url));
+            fields.insert("model".into(), json!(profile.model));
+            match &profile.credential {
+                Some(Credential::Env(name)) => {
+                    fields.insert("key_env".into(), json!(name));
+                }
+                Some(Credential::File(path)) => {
+                    fields.insert("key_file".into(), json!(path));
+                }
+                None => (),
+            }
+            if profile.no_proxy {
+                fields.insert("no_proxy".into(), json!(true));
+            }
+            profiles.insert(name.clone(), Value::Object(fields));
+        }
+        root.insert("profiles".into(), Value::Object(profiles));
+        Value::Object(root)
+    }
+
+    fn fresh_name(&self, id: &str) -> String {
+        let mut name = id.to_owned();
+        let mut suffix = 1;
+        while self.profiles.contains_key(&name) {
+            suffix += 1;
+            name = format!("{id}-{suffix}");
+        }
+        name
+    }
+
+    fn set_default(&mut self, name: &str) -> Result<()> {
+        if !self.profiles.contains_key(name) {
+            return Err("profile not found".into());
+        }
+        self.default = Some(name.to_owned());
+        Ok(())
+    }
+
+    fn remove(&mut self, name: &str) -> Result<()> {
+        if self.profiles.remove(name).is_none() {
+            return Err("profile not found".into());
+        }
+        if self.default.as_deref() == Some(name) {
+            self.default = None;
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        credential: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<Model> {
+        if !valid_name(name) {
+            return Err("invalid profile name".into());
+        }
+        let profile = self.profiles.get(name).ok_or("profile not found")?;
+        let key = profile
+            .credential
+            .as_ref()
+            .map(|source| source.read(credential))
+            .transpose()?;
+        if let Some(key) = &key
+            && !valid_credential(key)
+        {
+            return Err("profile credential must be nonempty and valid for an HTTP header".into());
+        }
+        let build = if profile.no_proxy {
+            Model::without_proxy
+        } else {
+            Model::new
+        };
+        let mut model = build(&profile.base_url, key, &profile.model)?;
+        model.profile = Some(name.to_owned());
+        Ok(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn parse(value: Value) -> Result<Config> {
+        Config::parse(value.to_string().as_bytes())
+    }
+
+    fn key_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lyon-profiles-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn key_file(path: &Path, bytes: &[u8], mode: u32) -> PathBuf {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn validates_schema_and_never_echoes_configuration() {
+        for value in [
+            json!({}),
+            json!([]),
+            json!({"profiles": {}, "api_key": "secret-fixture"}),
+            json!({"profiles": {}, "default": "missing"}),
+            json!({"profiles": {}, "default": null}),
+        ] {
+            let error = parse(value).err().unwrap().to_string();
+            assert!(!error.contains("secret-fixture"));
+        }
+        for (field, bad) in [
+            ("api_key", json!("secret-fixture")),
+            ("key_env", json!("BAD=secret-fixture")),
+            ("key_env", json!(null)),
+            ("key_env", json!("1BAD")),
+            ("no_proxy", json!("secret-fixture")),
+            ("no_proxy", json!(1)),
+            ("no_proxy", json!(null)),
+            ("model", json!("\u{1b}secret-fixture")),
+            ("base_url", json!("https://secret-fixture@example.org")),
+            ("base_url", json!("https://example.org?secret-fixture")),
+            ("base_url", json!("file:///secret-fixture")),
+            ("base_url", json!("http://example.org/v1")),
+        ] {
+            let mut profile =
+                json!({"base_url":"https://example.org/v1", "model":"test", "key_env":"TEST_KEY"});
+            profile[field] = bad;
+            let error = parse(json!({"profiles":{"local":profile}}))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("secret-fixture"));
+        }
+        for bad in [
+            json!("relative/secret-fixture"),
+            json!("~other/secret-fixture"),
+            json!(42),
+            json!(null),
+        ] {
+            let mut profile = json!({"base_url":"https://example.org/v1", "model":"test"});
+            profile["key_file"] = bad;
+            let error = parse(json!({"profiles":{"local":profile}}))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("secret-fixture"));
+        }
+        let both = json!({"profiles":{"local":{
+            "base_url":"https://example.org/v1", "model":"test",
+            "key_env":"TEST_KEY", "key_file":"/absolute/secret-fixture"
+        }}});
+        assert_eq!(
+            parse(both).err().unwrap().to_string(),
+            "profile may set key_env or key_file, not both"
+        );
+        for (field, value) in [
+            ("key_file", json!("/run/secrets/lyon-key")),
+            ("key_file", json!("~/.lyon/key")),
+            ("no_proxy", json!(true)),
+            ("no_proxy", json!(false)),
+        ] {
+            let mut profile = json!({"base_url":"https://example.org/v1", "model":"test"});
+            profile[field] = value;
+            assert!(parse(json!({"profiles":{"local":profile}})).is_ok());
+        }
+        for name in ["", "../other", "has space", "\u{1b}", "-start", "中文"] {
+            assert!(
+                parse(
+                    json!({"profiles":{name:{"base_url":"http://localhost/v1", "model":"test"}}})
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            !Config::parse(b"{secret-fixture")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("secret-fixture")
+        );
+    }
+
+    #[test]
+    fn credentials_are_explicit_and_validated_only_on_resolve() {
+        let config = parse(json!({"default":"local", "profiles":{
+            "local":{"base_url":"http://127.0.0.1/v1", "model":"test", "key_env":"LOCAL_KEY"},
+            "public":{"base_url":"https://example.org/v1", "model":"test"}
+        }}))
+        .unwrap();
+        assert_eq!(config.default.as_deref(), Some("local"));
+        assert!(
+            config
+                .resolve("public", |_| panic!("must not read implicit credentials"))
+                .is_ok()
+        );
+        assert!(
+            config
+                .resolve("local", |key| {
+                    assert_eq!(key, "LOCAL_KEY");
+                    Ok("fixture".into())
+                })
+                .is_ok()
+        );
+        assert!(
+            config
+                .resolve("local", |_| Err("missing fixture env".into()))
+                .is_err()
+        );
+        for value in ["", "   ", "fixture\r\nInjected: bad", "\0"] {
+            assert!(config.resolve("local", |_| Ok(value.into())).is_err());
+        }
+        assert!(
+            config
+                .resolve("absent", |_| panic!("must not read credentials"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn key_file_must_be_a_private_regular_file_with_a_valid_key() {
+        use std::os::unix::fs::symlink;
+        let root = key_dir("key");
+        let long = [b'k'; 4097];
+        for (name, bytes, mode) in [
+            ("good", &b"file-fixture-credential\r\n"[..], 0o600),
+            ("readonly", b"file-fixture-credential", 0o400),
+            ("crlf", b"\r\nfile-fixture-credential\r\n\r\n", 0o600),
+            ("limit", &long[..4096], 0o600),
+            ("group", b"secret-fixture", 0o640),
+            ("other", b"secret-fixture", 0o604),
+            ("world", b"secret-fixture", 0o666),
+            ("empty", b"", 0o600),
+            ("crlf-only", b"\r\n", 0o600),
+            ("injection", b"secret-fixture\r\nInjected: yes", 0o600),
+            ("nul", b"secret-fixture\0", 0o600),
+            ("not-utf8", b"\xff\xfe", 0o600),
+            ("too-long", &long, 0o600),
+        ] {
+            key_file(&root.join(name), bytes, mode);
+        }
+        std::fs::hard_link(
+            key_file(&root.join("original"), b"linked-fixture", 0o600),
+            root.join("hardlink"),
+        )
+        .unwrap();
+        symlink(root.join("good"), root.join("symlink")).unwrap();
+        symlink(root.join("missing"), root.join("dangling")).unwrap();
+        symlink(&root, root.join("parent-link")).unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        for name in [
+            "good",
+            "readonly",
+            "crlf",
+            "limit",
+            "group",
+            "other",
+            "world",
+            "empty",
+            "crlf-only",
+            "injection",
+            "nul",
+            "not-utf8",
+            "too-long",
+            "hardlink",
+            "symlink",
+            "dangling",
+            "parent-link/good",
+            "directory",
+            "missing",
+        ] {
+            let accepted = matches!(name, "good" | "readonly" | "crlf" | "limit");
+            let path = root.join(name);
+            let config = parse(json!({"profiles":{"local":{
+                "base_url":"http://127.0.0.1/v1", "model":"test", "key_file": path
+            }}}))
+            .unwrap();
+            let result = config.resolve("local", |_| {
+                panic!("key_file must not read the environment")
+            });
+            assert_eq!(result.is_ok(), accepted, "{name}");
+            if let Err(error) = result {
+                let error = error.to_string();
+                assert!(
+                    !error.contains("secret-fixture")
+                        && !error.contains("file-fixture-credential")
+                        && !error.contains("linked-fixture")
+                        && !error.contains(root.to_str().unwrap()),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn provider(id: &str) -> &'static Provider {
+        PROVIDERS.iter().find(|p| p.id == id).unwrap()
+    }
+
+    #[test]
+    fn providers_are_ordered_validated_and_keep_their_settings() {
+        assert_eq!(
+            PROVIDERS.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [
+                "ai-union",
+                "openai",
+                "deepseek",
+                "volcengine-ark",
+                "zhipu",
+                "openrouter",
+                "ollama",
+                "custom"
+            ]
+        );
+        assert_eq!(
+            PROVIDERS.iter().map(|p| p.base_url).collect::<Vec<_>>(),
+            [
+                "https://tsen.ai-union.club/v1",
+                "https://api.openai.com/v1",
+                "https://api.deepseek.com/v1",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://openrouter.ai/api/v1",
+                "http://127.0.0.1:11434/v1",
+                "",
+            ]
+        );
+        assert_eq!(
+            PROVIDERS.iter().map(|p| p.label).collect::<Vec<_>>(),
+            [
+                "AI Union",
+                "OpenAI",
+                "DeepSeek",
+                "火山方舟",
+                "智谱 GLM",
+                "OpenRouter",
+                "Ollama 本地",
+                "自定义 OpenAI 兼容端点"
+            ]
+        );
+        assert_eq!(
+            PROVIDERS
+                .iter()
+                .filter(|p| p.no_proxy)
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            ["ai-union"]
+        );
+        for provider in PROVIDERS {
+            assert!(valid_name(provider.id), "{}", provider.id);
+            if provider.base_url.is_empty() {
+                assert_eq!(provider.id, "custom");
+                continue;
+            }
+            assert!(
+                Model::new(provider.base_url, Some("fixture".into()), "test").is_ok(),
+                "{}",
+                provider.id
+            );
+            assert_eq!(
+                normalize_base(provider, "").unwrap(),
+                provider.base_url,
+                "{}",
+                provider.id
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_validates_keys_env_references_and_endpoints_without_echoing() {
+        let openai = provider("openai");
+        let custom = provider("custom");
+        let pending = prepare_with(openai, "", "  direct-fixture-key \n", |_| {
+            panic!("a typed key must not read the environment")
+        })
+        .unwrap();
+        assert_eq!(pending.base_url, openai.base_url);
+        assert!(
+            matches!(&pending.secret, Some(Secret::Key(key)) if key == "direct-fixture-key"),
+            "typed keys are trimmed and kept in memory only"
+        );
+        assert!(
+            prepare_with(openai, "", &"k".repeat(4096), |_| unreachable!()).is_ok(),
+            "a key up to the key file limit is accepted"
+        );
+
+        let pending = prepare_with(
+            custom,
+            " https://proxy.example/api/v1/ ",
+            "$MY_KEY",
+            |name| {
+                assert_eq!(name, "MY_KEY");
+                Ok("env-fixture-key".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(pending.base_url, "https://proxy.example/api/v1");
+        assert!(
+            matches!(&pending.secret, Some(Secret::Reference(Credential::Env(name))) if name == "MY_KEY")
+        );
+
+        let pending = prepare_with(
+            custom,
+            "http://127.0.0.1:11434",
+            "loopback-fixture-key\r\n",
+            |_| unreachable!("a typed key must not read the environment"),
+        )
+        .unwrap();
+        assert!(
+            matches!(&pending.secret, Some(Secret::Key(key)) if key == "loopback-fixture-key"),
+            "loopback endpoints accept keys and input is trimmed"
+        );
+
+        let long = "k".repeat(4097);
+        for input in [
+            "$",
+            "$1BAD",
+            "$BAD-NAME",
+            "$BAD=secret-fixture",
+            "bad\r\nsecret-fixture",
+            "\0",
+            long.as_str(),
+        ] {
+            let error = prepare_with(openai, "", input, |_| Ok("env-fixture-key".into()))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                !error.contains("secret-fixture") && !error.contains("env-fixture-key"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            prepare_with(openai, "", "$MY_KEY", |_| Err("unavailable".into()))
+                .err()
+                .unwrap()
+                .to_string(),
+            "unavailable"
+        );
+        let error = prepare_with(
+            openai,
+            "",
+            "$MY_KEY",
+            |_| Ok("env\r\nsecret-fixture".into()),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(!error.contains("secret-fixture"), "{error}");
+
+        for (provider, base, input) in [
+            (openai, "http://evil.example/v1", "direct-fixture-key"),
+            (custom, "", "direct-fixture-key"),
+            (custom, "   ", ""),
+            (custom, "not a url secret-fixture", ""),
+            (custom, "file:///secret-fixture", ""),
+            (openai, "https://user:secret-fixture@api.openai.com/v1", ""),
+            (openai, "https://api.openai.com/v1?secret-fixture", ""),
+        ] {
+            let error = prepare_with(provider, base, input, |_| {
+                panic!("must not read the environment")
+            })
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                !error.contains("secret-fixture") && !error.contains("direct-fixture-key"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            prepare_with(custom, "", "", |_| unreachable!())
+                .err()
+                .unwrap()
+                .to_string(),
+            "endpoint address is required for this provider"
+        );
+        assert_eq!(
+            prepare_with(
+                openai,
+                "http://evil.example/v1",
+                "direct-fixture-key",
+                |_| unreachable!()
+            )
+            .err()
+            .unwrap()
+            .to_string(),
+            "authenticated remote model endpoints require HTTPS"
+        );
+    }
+
+    #[test]
+    fn detail_shows_host_and_port_without_the_path() {
+        assert_eq!(host("https://api.openai.com/v1"), "api.openai.com");
+        assert_eq!(
+            host("https://ark.cn-beijing.volces.com/api/v3"),
+            "ark.cn-beijing.volces.com"
+        );
+        assert_eq!(host("http://127.0.0.1:11434/v1"), "127.0.0.1:11434");
+        assert_eq!(host("http://[::1]:11434/v1"), "[::1]:11434");
+        assert_eq!(host("http://localhost:80/v1"), "localhost");
+        assert_eq!(host("not a url"), "not a url");
+    }
+
+    #[test]
+    fn configuration_round_trips_and_edits_preserve_other_profiles() {
+        let empty = parse(json!({"profiles":{}})).unwrap();
+        assert_eq!(empty.to_value(), json!({"profiles":{}}), "no null default");
+        let config = parse(json!({"default":"alpha", "profiles":{
+            "alpha":{"base_url":"https://example.org/v1", "model":"a", "key_env":"A_KEY"},
+            "local":{"base_url":"http://127.0.0.1:11434/v1", "model":"b", "key_file":"/run/secrets/k", "no_proxy":true},
+            "plain":{"base_url":"https://other.org/v1", "model":"c"}
+        }}))
+        .unwrap();
+        let mut edited = parse(config.to_value()).unwrap();
+        assert_eq!(edited.to_value(), config.to_value());
+        assert_eq!(edited.fresh_name("openai"), "openai");
+        assert_eq!(edited.fresh_name("alpha"), "alpha-2");
+        edited.profiles.insert(
+            "alpha-2".into(),
+            Profile {
+                base_url: "https://example.org/v1".into(),
+                model: "a".into(),
+                credential: None,
+                no_proxy: false,
+            },
+        );
+        assert_eq!(edited.fresh_name("alpha"), "alpha-3");
+        assert_eq!(
+            edited.set_default("missing").unwrap_err().to_string(),
+            "profile not found"
+        );
+        assert_eq!(
+            edited.remove("missing").unwrap_err().to_string(),
+            "profile not found"
+        );
+        assert_eq!(edited.default.as_deref(), Some("alpha"));
+        edited.set_default("local").unwrap();
+        assert_eq!(edited.default.as_deref(), Some("local"));
+        edited.remove("plain").unwrap();
+        assert_eq!(
+            edited.default.as_deref(),
+            Some("local"),
+            "other default kept"
+        );
+        let mut round = parse(edited.to_value()).unwrap();
+        assert_eq!(round.to_value(), edited.to_value());
+        assert_eq!(round.profiles.len(), 3);
+        assert!(matches!(
+            round.profiles["alpha"].credential,
+            Some(Credential::Env(ref name)) if name == "A_KEY"
+        ));
+        assert!(round.profiles["alpha-2"].credential.is_none());
+        assert!(!round.profiles["alpha-2"].no_proxy);
+        assert!(matches!(
+            round.profiles["local"].credential,
+            Some(Credential::File(ref path)) if path == "/run/secrets/k"
+        ));
+        assert!(round.profiles["local"].no_proxy);
+        assert!(!round.profiles["alpha"].no_proxy);
+        round.remove("local").unwrap();
+        assert_eq!(round.default, None, "removing the default clears it");
+        assert_eq!(round.profiles.len(), 2);
+    }
+
+    #[test]
+    fn public_api_child() {
+        let Ok(case) = std::env::var("LYON_PROFILES_TEST_CASE") else {
+            return;
+        };
+        match case.as_str() {
+            "missing" => {
+                assert!(names().unwrap().is_empty());
+                assert!(default_name().unwrap().is_none());
+                assert!(resolve("local").is_err());
+            }
+            "configured" => {
+                assert_eq!(names().unwrap(), ["alpha", "local"]);
+                assert_eq!(default_name().unwrap().as_deref(), Some("local"));
+                assert!(resolve("alpha").is_ok());
+                assert!(resolve("local").is_ok());
+            }
+            "missing_key" => {
+                assert_eq!(names().unwrap(), ["alpha", "local"]);
+                assert!(resolve("local").is_err());
+            }
+            "key_file_ready" => {
+                assert_eq!(
+                    availability().unwrap(),
+                    [("alpha", true), ("local", true)]
+                        .map(|(name, ready)| (name.to_owned(), ready))
+                );
+                assert!(resolve("local").is_ok());
+            }
+            "key_file_exposed" => {
+                assert_eq!(
+                    availability().unwrap(),
+                    [("alpha", true), ("local", false)]
+                        .map(|(name, ready)| (name.to_owned(), ready))
+                );
+                let error = resolve("local").err().unwrap().to_string();
+                assert!(!error.contains("fixture-not-a-real-key"));
+            }
+            "invalid" => {
+                assert!(names().is_err());
+            }
+            _ => panic!("unknown case"),
+        }
+    }
+
+    fn endpoint() -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<(String, Value)>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut headers = Vec::new();
+            let mut byte = [0];
+            while !headers.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).unwrap();
+            let response = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            tx.send((headers, serde_json::from_slice(&body).unwrap()))
+                .unwrap();
+        });
+        (address, rx)
+    }
+
+    #[tokio::test]
+    async fn resolved_profile_sends_bound_credentials_and_model_to_its_endpoint() {
+        let file = key_file(
+            &key_dir("bound").join("key"),
+            b"bound-fixture-credential\r\n",
+            0o600,
+        );
+        for (field, value) in [("key_env", json!("BOUND_KEY")), ("key_file", json!(file))] {
+            let (address, captured) = endpoint();
+            let config = parse(json!({"profiles":{"bound":{
+                "base_url":format!("http://{address}/custom/v1"),
+                "model":"bound-model",
+                field: value
+            }}}))
+            .unwrap();
+            let model = config
+                .resolve("bound", |name| {
+                    assert_eq!(name, "BOUND_KEY");
+                    Ok("bound-fixture-credential".into())
+                })
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            assert_eq!(
+                model.complete(&[], &[], &tx).await.unwrap()["content"],
+                "ok"
+            );
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                crate::progress::Event::Delta("ok".into())
+            );
+            let (headers, body) = captured.recv().unwrap();
+            assert!(headers.starts_with("POST /custom/v1/chat/completions HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer bound-fixture-credential\r\n")
+            );
+            assert_eq!(body["model"], "bound-model");
+        }
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn public_api_uses_dedicated_read_only_config_and_live_env() {
+        let root = std::env::temp_dir().join(format!("lyon-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = |case: &str| {
+            let local = if case.starts_with("key_file") {
+                json!({"base_url":"http://127.0.0.1/v1", "model":"test", "key_file":"~/lyon-profile-key"})
+            } else {
+                json!({"base_url":"http://127.0.0.1/v1", "model":"test", "key_env":"LYON_PROFILE_FIXTURE_KEY"})
+            };
+            json!({"default":"local", "profiles":{
+                "local": local,
+                "alpha":{"base_url":"https://example.org/v1", "model":"test", "no_proxy":true}
+            }})
+            .to_string()
+        };
+        for (case, use_xdg) in [
+            ("missing", true),
+            ("configured", true),
+            ("configured", false),
+            ("missing_key", true),
+            ("key_file_ready", true),
+            ("key_file_exposed", false),
+            ("invalid", true),
+        ] {
+            let home = root.join(format!("{case}-{use_xdg}"));
+            let xdg = home.join("xdg");
+            let config_root = if use_xdg {
+                xdg.clone()
+            } else {
+                home.join(".config")
+            };
+            let dir = config_root.join("lyon-rust");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profiles.json");
+            if case == "invalid" {
+                std::fs::write(&path, "invalid secret-fixture").unwrap();
+            } else if case != "missing" {
+                std::fs::write(&path, config(case)).unwrap();
+            }
+            if case.starts_with("key_file") {
+                key_file(
+                    &home.join("lyon-profile-key"),
+                    b"fixture-not-a-real-key\n",
+                    if case == "key_file_ready" {
+                        0o600
+                    } else {
+                        0o644
+                    },
+                );
+            }
+            let before = std::fs::read(&path).ok();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "profiles::tests::public_api_child",
+                    "--nocapture",
+                ])
+                .env("HOME", &home)
+                .env(
+                    "XDG_CONFIG_HOME",
+                    if use_xdg {
+                        xdg.as_os_str()
+                    } else {
+                        std::ffi::OsStr::new("")
+                    },
+                )
+                .env("LYON_PROFILES_TEST_CASE", case)
+                .env_remove("LYON_PROFILE_FIXTURE_KEY");
+            if case == "configured" {
+                command.env("LYON_PROFILE_FIXTURE_KEY", "fixture-not-a-real-key");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(std::fs::read(&path).ok(), before);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_proxy_child() {
+        if std::env::var_os("LYON_PROFILES_NO_PROXY").is_none() {
+            return;
+        }
+        let (direct, _direct_request) = endpoint();
+        let (listing, requests) = model_server(1);
+        let pending = prepare(
+            provider("ai-union"),
+            &format!("http://{listing}/v1"),
+            "fixture-token",
+        )
+        .unwrap();
+        assert_eq!(pending.list().await.unwrap(), ["a-model", "b-model"]);
+        assert!(captured(&requests).0.starts_with("GET /v1/models "));
+        let (local, requests) = model_server(2);
+        let base = format!("http://{local}/v1");
+        prepare(provider("custom"), &base, "local-secret")
+            .unwrap()
+            .list()
+            .await
+            .unwrap();
+        assert!(captured(&requests).0.starts_with("GET /v1/models "));
+        let local = Model::new(&base, Some("local-secret".into()), "test").unwrap();
+        chat(&local).await;
+        assert!(
+            captured(&requests)
+                .0
+                .starts_with("POST /v1/chat/completions ")
+        );
+        let (proxied, _proxied_request) = endpoint();
+        let dir = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("lyon-rust");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("profiles.json"),
+            json!({"profiles":{
+                "direct":{"base_url":format!("http://{direct}/v1"), "model":"test", "no_proxy":true},
+                "proxied":{"base_url":format!("http://{proxied}/v1"), "model":"test"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        for (name, ready) in [("direct", true), ("proxied", false)] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let result = resolve(name).unwrap().complete(&[], &[], &tx).await;
+            assert_eq!(result.is_ok(), ready, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_profile_connects_directly_despite_proxy_environment() {
+        use std::io::{Read, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = proxy.local_addr().unwrap();
+        let (tx, contacted) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = proxy.accept().unwrap();
+            let mut head = [0u8; 4];
+            if socket.read_exact(&mut head).is_ok() {
+                let _ = tx.send(());
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let home = key_dir("proxy").join("home");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "profiles::tests::no_proxy_child", "--nocapture"])
+            .env("LYON_PROFILES_NO_PROXY", "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .env("http_proxy", format!("http://{address}"))
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(contacted.try_recv().is_ok());
+        drop(std::net::TcpStream::connect(address));
+        handle.join().unwrap();
+        std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+    }
+
+    fn model_server(
+        requests: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::mpsc::Receiver<(String, Value)>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    break;
+                };
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                let body = if length == 0 {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                };
+                let response = if head.starts_with("GET ") {
+                    r#"{"object":"list","data":[{"id":"b-model"},{"id":"a-model"},{"id":"a-model"}]}"#
+                } else {
+                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                tx.send((head, body)).unwrap();
+            }
+        });
+        (address, rx)
+    }
+
+    fn captured(rx: &std::sync::mpsc::Receiver<(String, Value)>) -> (String, Value) {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    }
+
+    async fn chat(model: &Model) -> Value {
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        model.complete(&[], &[], &tx).await.unwrap()
+    }
+
+    async fn bearer(model: &Model, rx: &std::sync::mpsc::Receiver<(String, Value)>) -> String {
+        assert_eq!(chat(model).await["content"], "ok");
+        let (head, _) = captured(rx);
+        head.to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("authorization: "))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn interactive_child() {
+        let Ok(case) = std::env::var("LYON_PROFILES_INTERACTIVE") else {
+            return;
+        };
+        let root = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("lyon-rust");
+        let config = root.join("profiles.json");
+        let contents =
+            || -> Value { serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap() };
+        let openai = provider("openai");
+        let custom = provider("custom");
+        match case.as_str() {
+            "direct" => {
+                let (address, requests) = model_server(2);
+                let pending = prepare(
+                    openai,
+                    &format!("http://{address}/v1/"),
+                    "  direct-fixture-key \n",
+                )
+                .unwrap();
+                assert_eq!(pending.list().await.unwrap(), ["a-model", "b-model"]);
+                let (head, body) = captured(&requests);
+                assert!(head.starts_with("GET /v1/models HTTP/1.1"));
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer direct-fixture-key\r\n")
+                );
+                assert!(body.is_null(), "listing sends no body");
+                assert!(!root.exists(), "nothing is written before save");
+
+                let model = pending.save(" a-model ").unwrap();
+                assert_eq!(model.profile.as_deref(), Some("openai"));
+                assert_eq!(bearer(&model, &requests).await, "bearer direct-fixture-key");
+                let value = contents();
+                assert_eq!(value["default"], "openai", "first profile becomes default");
+                assert_eq!(
+                    value["profiles"]["openai"]["base_url"],
+                    format!("http://{address}/v1")
+                );
+                assert_eq!(value["profiles"]["openai"]["model"], "a-model");
+                assert!(value["profiles"]["openai"].get("no_proxy").is_none());
+                let key = value["profiles"]["openai"]["key_file"].as_str().unwrap();
+                assert!(
+                    key.starts_with(root.join("keys").to_str().unwrap()),
+                    "{key}"
+                );
+                assert_eq!(std::fs::read(key).unwrap(), b"direct-fixture-key");
+                let mode =
+                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(Path::new(key)), 0o600);
+                assert_eq!(mode(&root.join("keys")), 0o700);
+                assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                assert_eq!(default_name().unwrap().as_deref(), Some("openai"));
+                assert_eq!(
+                    choices().unwrap(),
+                    [(
+                        "openai".to_owned(),
+                        format!("a-model · 127.0.0.1:{} · [默认] · ✓ 可连接", address.port())
+                    )]
+                );
+                assert_eq!(availability().unwrap(), [("openai".to_owned(), true)]);
+                assert_eq!(
+                    resolve("openai").unwrap().profile.as_deref(),
+                    Some("openai")
+                );
+            }
+            "ai_union" => {
+                prepare(provider("ai-union"), "", "union-fixture-key")
+                    .unwrap()
+                    .save("ep-fixture")
+                    .unwrap();
+                let value = contents();
+                assert_eq!(value["profiles"]["ai-union"]["no_proxy"], true);
+                assert_eq!(
+                    value["profiles"]["ai-union"]["base_url"],
+                    "https://tsen.ai-union.club/v1"
+                );
+                let key = value["profiles"]["ai-union"]["key_file"].as_str().unwrap();
+                assert!(key.ends_with("/keys/ai-union.key"), "{key}");
+                assert_eq!(std::fs::read(key).unwrap(), b"union-fixture-key");
+                assert_eq!(
+                    resolve("ai-union").unwrap().profile.as_deref(),
+                    Some("ai-union")
+                );
+            }
+            "names" => {
+                prepare(openai, "", "first-fixture-key")
+                    .unwrap()
+                    .save("m1")
+                    .unwrap();
+                prepare(openai, "", "second-fixture-key")
+                    .unwrap()
+                    .save("m2")
+                    .unwrap();
+                let third = prepare(openai, "https://other.example/v1", "")
+                    .unwrap()
+                    .save("m3")
+                    .unwrap();
+                assert_eq!(third.profile.as_deref(), Some("openai-3"));
+                prepare(provider("deepseek"), "", "")
+                    .unwrap()
+                    .save("m4")
+                    .unwrap();
+                let value = contents();
+                assert_eq!(value["default"], "openai", "default is not replaced");
+                assert_eq!(
+                    names().unwrap(),
+                    ["deepseek", "openai", "openai-2", "openai-3"]
+                );
+                assert_eq!(
+                    value["profiles"]["openai-3"],
+                    json!({"base_url":"https://other.example/v1", "model":"m3"})
+                );
+                assert_eq!(
+                    value["profiles"]["deepseek"],
+                    json!({"base_url":"https://api.deepseek.com/v1", "model":"m4"})
+                );
+                assert_ne!(
+                    value["profiles"]["openai"]["key_file"],
+                    value["profiles"]["openai-2"]["key_file"],
+                    "new credentials must not replace other profiles"
+                );
+                assert_eq!(
+                    std::fs::read(value["profiles"]["openai"]["key_file"].as_str().unwrap())
+                        .unwrap(),
+                    b"first-fixture-key"
+                );
+            }
+            "reuse" => {
+                prepare(openai, "", "first-fixture-key")
+                    .unwrap()
+                    .save("m1")
+                    .unwrap();
+                assert!(can_reuse(openai, "https://api.openai.com/v1/"));
+                assert!(!can_reuse(openai, "https://api.openai.com.example.org/v1"));
+                let reused = prepare(openai, "https://api.openai.com/v1/", "")
+                    .unwrap()
+                    .save("m2")
+                    .unwrap();
+                assert_eq!(reused.profile.as_deref(), Some("openai-2"));
+                prepare(provider("ollama"), "", "")
+                    .unwrap()
+                    .save("m3")
+                    .unwrap();
+                let value = contents();
+                assert_eq!(
+                    value["profiles"]["openai"]["key_file"],
+                    value["profiles"]["openai-2"]["key_file"],
+                    "blank input reuses the saved key for the same base"
+                );
+                assert_eq!(
+                    std::fs::read(value["profiles"]["openai"]["key_file"].as_str().unwrap())
+                        .unwrap(),
+                    b"first-fixture-key"
+                );
+                assert_eq!(
+                    value["profiles"]["ollama"],
+                    json!({"base_url":"http://127.0.0.1:11434/v1", "model":"m3"}),
+                    "no saved key means unauthenticated"
+                );
+            }
+            "custom_isolation" => {
+                let (a, captured_a) = model_server(2);
+                let (b, captured_b) = model_server(1);
+                prepare(custom, &format!("http://{a}/v1"), "key-for-a")
+                    .unwrap()
+                    .save("ma")
+                    .unwrap();
+                prepare(custom, &format!("http://{b}/v1"), "key-for-b")
+                    .unwrap()
+                    .save("mb")
+                    .unwrap();
+                prepare(custom, &format!("http://{a}/v1"), "")
+                    .unwrap()
+                    .save("mc")
+                    .unwrap();
+                let value = contents();
+                let key = |name: &str| value["profiles"][name]["key_file"].as_str().unwrap();
+                assert_ne!(key("custom"), key("custom-2"));
+                assert_eq!(std::fs::read(key("custom")).unwrap(), b"key-for-a");
+                assert_eq!(std::fs::read(key("custom-2")).unwrap(), b"key-for-b");
+                assert_eq!(
+                    value["profiles"]["custom-3"],
+                    json!({"base_url":format!("http://{a}/v1"), "model":"mc", "key_file":key("custom")})
+                );
+                assert_eq!(
+                    bearer(&resolve("custom").unwrap(), &captured_a).await,
+                    "bearer key-for-a"
+                );
+                assert_eq!(
+                    bearer(&resolve("custom-2").unwrap(), &captured_b).await,
+                    "bearer key-for-b"
+                );
+                assert_eq!(
+                    bearer(&resolve("custom-3").unwrap(), &captured_a).await,
+                    "bearer key-for-a"
+                );
+            }
+            "env" => {
+                let (address, requests) = model_server(2);
+                let pending = prepare(
+                    custom,
+                    &format!("http://{address}/v1"),
+                    "$LYON_PROFILE_INTERACTIVE_KEY",
+                )
+                .unwrap();
+                assert_eq!(pending.list().await.unwrap(), ["a-model", "b-model"]);
+                let (head, _) = captured(&requests);
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer env-fixture-key\r")
+                );
+                pending.save("a-model").unwrap();
+                assert_eq!(
+                    contents(),
+                    json!({"default":"custom", "profiles":{"custom":{
+                        "base_url":format!("http://{address}/v1"), "model":"a-model",
+                        "key_env":"LYON_PROFILE_INTERACTIVE_KEY"
+                    }}})
+                );
+                assert!(!root.join("keys").exists(), "$ENV never writes a key file");
+                assert_eq!(availability().unwrap(), [("custom".to_owned(), true)]);
+                assert_eq!(
+                    bearer(&resolve("custom").unwrap(), &requests).await,
+                    "bearer env-fixture-key"
+                );
+            }
+            "env_missing" => {
+                let error = prepare(
+                    custom,
+                    "http://127.0.0.1:1/v1",
+                    "$LYON_PROFILE_INTERACTIVE_MISSING",
+                )
+                .err()
+                .unwrap()
+                .to_string();
+                assert_eq!(
+                    error,
+                    "profile credential environment variable is unavailable"
+                );
+                assert!(!root.exists());
+            }
+            "choices" => {
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(
+                    &config,
+                    json!({"default":"alpha", "profiles":{
+                        "alpha":{"base_url":"https://api.openai.com/v1", "model":"gpt-4o"},
+                        "local":{"base_url":"http://127.0.0.1:11434/v1", "model":"llama3", "key_env":"LYON_PROFILE_INTERACTIVE_MISSING"}
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    choices().unwrap(),
+                    [
+                        (
+                            "alpha".to_owned(),
+                            "gpt-4o · api.openai.com · [默认] · ✓ 可连接".to_owned()
+                        ),
+                        (
+                            "local".to_owned(),
+                            "llama3 · 127.0.0.1:11434 · ✗ 不可用".to_owned()
+                        )
+                    ]
+                );
+                assert_eq!(
+                    availability().unwrap(),
+                    [("alpha".to_owned(), true), ("local".to_owned(), false)]
+                );
+            }
+            "remove" => {
+                let key = root.join("keys/openai.key");
+                std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+                key_file(&key, b"kept-fixture-key", 0o600);
+                let beta = json!({"base_url":"https://api.openai.com/v1", "model":"gpt-4o", "key_env":"LYON_PROFILE_INTERACTIVE_KEY", "no_proxy":true});
+                let original = json!({"default":"alpha", "profiles":{
+                    "alpha":{"base_url":"http://127.0.0.1:11434/v1", "model":"llama3", "key_file": key},
+                    "beta": beta.clone()
+                }});
+                std::fs::write(&config, original.to_string()).unwrap();
+                assert_eq!(
+                    remove("missing").err().unwrap().to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    remove("../escape").err().unwrap().to_string(),
+                    "invalid profile name"
+                );
+                assert_eq!(
+                    set_default("missing").err().unwrap().to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    set_default("bad name").err().unwrap().to_string(),
+                    "invalid profile name"
+                );
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    original.to_string().as_bytes()
+                );
+                remove("alpha").unwrap();
+                assert_eq!(contents(), json!({"profiles":{"beta": beta}}));
+                assert_eq!(
+                    default_name().unwrap(),
+                    None,
+                    "default cleared with its profile"
+                );
+                assert_eq!(
+                    std::fs::read(&key).unwrap(),
+                    b"kept-fixture-key",
+                    "keys are preserved"
+                );
+                set_default("beta").unwrap();
+                assert_eq!(contents()["default"], "beta");
+                assert_eq!(resolve("beta").unwrap().profile.as_deref(), Some("beta"));
+                remove("beta").unwrap();
+                assert_eq!(contents(), json!({"profiles":{}}));
+                assert_eq!(names().unwrap(), Vec::<String>::new());
+                assert_eq!(std::fs::read(&key).unwrap(), b"kept-fixture-key");
+            }
+            "links" => {
+                use std::os::unix::fs::symlink;
+                let keys = root.join("keys");
+                std::fs::create_dir_all(&keys).unwrap();
+                let target = root.join("target");
+                std::fs::write(&target, b"original").unwrap();
+                for file in [keys.join("custom.key"), config.clone()] {
+                    for symbolic in [true, false] {
+                        if symbolic {
+                            symlink(&target, &file).unwrap();
+                        } else {
+                            std::fs::hard_link(&target, &file).unwrap();
+                        }
+                        let pending = prepare(custom, "http://localhost/v1", "test-token").unwrap();
+                        assert!(pending.save("model").is_err());
+                        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+                        std::fs::remove_file(&file).unwrap();
+                        assert!(!config.exists());
+                        assert_eq!(std::fs::read_dir(&keys).unwrap().count(), 0);
+                    }
+                }
+            }
+            "no_writes" => {
+                drop(prepare(openai, "", "direct-fixture-key").unwrap());
+                drop(prepare(custom, "https://proxy.example/v1", "").unwrap());
+                assert!(!root.exists(), "prepare writes nothing");
+                assert!(names().unwrap().is_empty());
+                assert_eq!(
+                    set_default("openai").err().unwrap().to_string(),
+                    "profile not found"
+                );
+                assert!(!root.exists(), "failed edits write nothing");
+            }
+            _ => panic!("unknown case"),
+        }
+    }
+
+    #[test]
+    fn interactive_flow_runs_in_isolated_children() {
+        let root = key_dir("interactive");
+        for case in [
+            "direct",
+            "ai_union",
+            "names",
+            "reuse",
+            "custom_isolation",
+            "env",
+            "env_missing",
+            "choices",
+            "remove",
+            "links",
+            "no_writes",
+        ] {
+            let home = root.join(case);
+            std::fs::create_dir_all(&home).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "profiles::tests::interactive_child",
+                    "--nocapture",
+                ])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join("xdg"))
+                .env("LYON_PROFILES_INTERACTIVE", case)
+                .env("LYON_PROFILE_INTERACTIVE_KEY", "env-fixture-key")
+                .env_remove("LYON_PROFILE_INTERACTIVE_MISSING")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY");
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{case}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

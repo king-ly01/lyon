@@ -1,0 +1,1797 @@
+use crate::{
+    Result,
+    progress::{Event, Thought},
+};
+use futures_util::StreamExt;
+use reqwest::{Client, Response, Url, redirect::Policy};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::mpsc::Sender;
+
+const LIMIT: usize = 32 * 1024 * 1024;
+const LIST_LIMIT: usize = 2 * 1024 * 1024;
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const LIST_ID_LIMIT: usize = 256;
+const ERROR_LIMIT: usize = 8 * 1024; // bytes of an error body we read
+const ERROR_TEXT: usize = 200; // chars of message kept
+const ERROR_CODE: usize = 64;
+const RETRY_LIMIT: usize = 2; // retries after the first attempt
+const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1000)];
+
+/// Token counts a provider reports for one completion; missing fields read as zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt: u64,
+    pub completion: u64,
+    pub total: u64,
+}
+
+impl Usage {
+    /// Reads an OpenAI-style `usage` object; anything else is not a usage report.
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        value.as_object()?;
+        Some(Self {
+            prompt: value["prompt_tokens"].as_u64().unwrap_or(0),
+            completion: value["completion_tokens"].as_u64().unwrap_or(0),
+            total: value["total_tokens"].as_u64().unwrap_or(0),
+        })
+    }
+
+    /// The reported total, or the sum of the parts when the provider omitted it.
+    pub fn total(&self) -> u64 {
+        if self.total != 0 {
+            self.total
+        } else {
+            self.prompt.saturating_add(self.completion)
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.prompt == 0 && self.completion == 0 && self.total == 0
+    }
+
+    /// Sums two reports; a total either side omitted is taken from its parts.
+    pub(crate) fn saturating_add(&self, other: &Self) -> Self {
+        Self {
+            prompt: self.prompt.saturating_add(other.prompt),
+            completion: self.completion.saturating_add(other.completion),
+            total: self.total().saturating_add(other.total()),
+        }
+    }
+}
+
+/// A non-2xx chat response, reduced to what may safely be shown.
+pub(crate) struct HttpError {
+    status: u16,
+    message: Option<String>,
+    code: Option<String>,
+    retryable: Option<bool>,
+}
+
+impl HttpError {
+    /// Accepts `{"error":{"message":..,"code":..,"retryable":..}}` and the legacy
+    /// `{"error":"text"}`; anything else yields neither message nor code.
+    fn parse(status: u16, body: &[u8]) -> Self {
+        let mut error = Self {
+            status,
+            message: None,
+            code: None,
+            retryable: None,
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            return error;
+        };
+        match value.get("error") {
+            Some(Value::String(text)) => error.message = Some(text.clone()),
+            Some(Value::Object(fields)) => {
+                error.message = fields
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                error.code = match fields.get("code") {
+                    Some(Value::String(code)) => Some(code.clone()),
+                    Some(Value::Number(code)) => Some(code.to_string()),
+                    _ => None,
+                };
+                error.retryable = fields.get("retryable").and_then(Value::as_bool);
+            }
+            _ => (),
+        }
+        error
+    }
+
+    /// One line: the credential redacted before and after whitespace is collapsed, control
+    /// characters dropped, the message cut to `ERROR_TEXT` chars and the code kept only when
+    /// it is a plain token. A message or code that still looks like a credential (key,
+    /// vendor token, URL with userinfo) is dropped rather than shown.
+    fn text(&self, key: Option<&str>) -> String {
+        let key = key.filter(|key| !key.is_empty());
+        let folded = key.map(|key| key.split_whitespace().collect::<Vec<_>>().join(" "));
+        let message = self
+            .message
+            .as_deref()
+            .map(|message| {
+                // The raw key goes first: control characters and whitespace inside it would
+                // otherwise be dropped or collapsed before it is looked for.
+                let raw = crate::progress::redact(message, key);
+                let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+                clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some(folded) = folded.as_deref() {
+                    clean = clean.replace(folded, "[redacted]");
+                }
+                let mut cut: String = clean.chars().take(ERROR_TEXT).collect();
+                if let Some(folded) = folded.as_deref() {
+                    // A key cut in half at the limit is still not shown.
+                    for (at, _) in folded.char_indices().rev().skip(1) {
+                        if cut.ends_with(&folded[..at]) {
+                            cut.truncate(cut.len() - at);
+                            break;
+                        }
+                    }
+                }
+                cut
+            })
+            // The key is already gone; anything else secret-shaped hides the whole message.
+            .filter(|message| {
+                !message.is_empty() && !crate::progress::credential_bearing(message, None)
+            });
+        let code = self.code.as_deref().filter(|code| {
+            !code.is_empty()
+                && code.len() <= ERROR_CODE
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                && !crate::progress::credential_bearing(code, key)
+        });
+        match (message, code) {
+            (Some(message), Some(code)) => {
+                format!("model HTTP {}: {message} ({code})", self.status)
+            }
+            (Some(message), None) => format!("model HTTP {}: {message}", self.status),
+            (None, Some(code)) => format!("model HTTP {}: {code}", self.status),
+            (None, None) => format!("model HTTP status {}", self.status),
+        }
+    }
+
+    fn transient(&self) -> bool {
+        matches!(self.status, 429 | 502 | 503 | 504)
+            && self.retryable != Some(false)
+            && self.code.as_deref() != Some("quota_exhausted")
+    }
+}
+
+/// Reads at most `ERROR_LIMIT + 1` bytes of an error body; a read failure keeps what arrived.
+async fn error_body(response: Response) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while body.len() <= ERROR_LIMIT {
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                let room = ERROR_LIMIT + 1 - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    body
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub profile: Option<String>,
+    pub(crate) project: String,
+    client: Client,
+    url: Url,
+    pub(crate) key: Option<String>,
+    pub(crate) name: String,
+    pub(crate) effort: crate::Effort,
+    pub(crate) progress: Option<bool>,
+    pub(crate) plan: bool,
+}
+
+impl Model {
+    pub fn new(base: &str, key: Option<String>, name: &str) -> Result<Self> {
+        Self::configure(base, key, name, false)
+    }
+
+    pub fn without_proxy(base: &str, key: Option<String>, name: &str) -> Result<Self> {
+        Self::configure(base, key, name, true)
+    }
+
+    fn configure(base: &str, key: Option<String>, name: &str, no_proxy: bool) -> Result<Self> {
+        let mut url = endpoint(base)?;
+        require_tls(&url, key.is_some())?;
+        if name.trim().is_empty() {
+            return Err("invalid model configuration".into());
+        }
+        url.set_path(&format!(
+            "{}/chat/completions",
+            url.path().trim_end_matches('/')
+        ));
+        let client = build_client(&url, key.is_some(), no_proxy, Duration::from_secs(300))?;
+        Ok(Self {
+            profile: None,
+            project: String::new(),
+            client,
+            url,
+            key,
+            name: name.to_owned(),
+            effort: crate::Effort::None,
+            progress: None,
+            plan: false,
+        })
+    }
+
+    pub async fn list_models(base: &str, key: Option<&str>, no_proxy: bool) -> Result<Vec<String>> {
+        let mut url = endpoint(base)?;
+        require_tls(&url, key.is_some())?;
+        url.set_path(&format!("{}/models", url.path().trim_end_matches('/')));
+        let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
+        let mut request = client.get(url);
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                "model list timeout (10s)"
+            } else {
+                "model list request failed"
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(format!("model list HTTP status {}", response.status().as_u16()).into());
+        }
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                if error.is_timeout() {
+                    "model list timeout (10s)"
+                } else {
+                    "model list interrupted"
+                }
+            })?;
+            if chunk.len() > LIST_LIMIT.saturating_sub(body.len()) {
+                return Err("model list too large".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| "invalid model list response")?;
+        if value.get("error").is_some() {
+            return Err("model returned an error".into());
+        }
+        let data = value["data"]
+            .as_array()
+            .ok_or("invalid model list response")?;
+        let mut ids: Vec<String> = data
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| safe_id(id) && key.is_none_or(|secret| !id.contains(secret)))
+            .map(str::to_owned)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+    pub async fn complete(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tx: &Sender<Event>,
+    ) -> Result<Value> {
+        self.complete_with_usage(messages, tools, tx)
+            .await
+            .map(|(message, _)| message)
+    }
+
+    /// `complete`, also reporting the token usage the provider returned (zero when none).
+    pub async fn complete_with_usage(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tx: &Sender<Event>,
+    ) -> Result<(Value, Usage)> {
+        let mut body = json!({"model": self.name, "messages": messages, "stream": true});
+        if self.effort != crate::Effort::None {
+            body["reasoning_effort"] = json!(crate::label(self.effort));
+        }
+        let history = body["messages"].as_array_mut().unwrap();
+        for msg in history.iter_mut() {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("lyon_elapsed_ms");
+            }
+        }
+        if !self.project.is_empty() {
+            history.insert(0, json!({"role":"system", "content":self.project}));
+        }
+        if self.plan {
+            history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let key = self.key.as_deref();
+        let mut requested;
+        let mut attempt = 0;
+        let response = loop {
+            requested = std::time::Instant::now();
+            let mut request = self.client.post(self.url.clone()).json(&body);
+            if let Some(key) = &self.key {
+                request = request.bearer_auth(key);
+            }
+            let response = request.send().await.map_err(|_| "model request failed")?;
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            let error = HttpError::parse(status.as_u16(), &error_body(response).await);
+            let text = error.text(key);
+            if error.transient() && attempt < RETRY_LIMIT {
+                tx.send(Event::Retry {
+                    attempt: attempt + 1,
+                    max: RETRY_LIMIT,
+                    reason: text.clone(),
+                })
+                .await
+                .map_err(|_| "model output receiver closed")?;
+                tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(text.into());
+        };
+        let is_json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::new();
+        let mut total = 0usize;
+        let mut decoder = Decoder {
+            credential: key,
+            thought: self
+                .progress
+                .map(|visible| Thought::new(visible, requested)),
+            ..Decoder::default()
+        };
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "model response interrupted")?;
+            total = total
+                .checked_add(chunk.len())
+                .ok_or("model response too large")?;
+            if total > LIMIT {
+                return Err("model response too large".into());
+            }
+            if is_json {
+                buffer.extend_from_slice(&chunk);
+                continue;
+            }
+            for piece in chunk.split_inclusive(|&byte| byte == b'\n') {
+                if let Some(line) = piece.strip_suffix(b"\n") {
+                    if buffer.is_empty() {
+                        decoder.line(line, tx).await?;
+                    } else {
+                        buffer.extend_from_slice(line);
+                        decoder.line(&buffer, tx).await?;
+                        buffer.clear();
+                    }
+                } else {
+                    buffer.extend_from_slice(piece);
+                }
+            }
+            if decoder.done {
+                let usage = decoder.usage.unwrap_or_default();
+                return decoder.finish().map(|message| (message, usage));
+            }
+        }
+        if is_json {
+            let value: Value =
+                serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
+            if value.get("error").is_some() {
+                return Err("model returned an error".into());
+            }
+            let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
+            let choice = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .ok_or("missing model choice")?;
+            valid_finish(choice.get("finish_reason"))?;
+            let mut message = choice
+                .get("message")
+                .ok_or("missing assistant message")?
+                .clone();
+            validate_message(&message, key)?;
+            decoder.progress(&message, true, tx).await?;
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("reasoning_content");
+                obj.remove("reasoning");
+                obj.remove("thinking");
+                obj.remove("lyon_elapsed_ms");
+            }
+            if let Some(text) = message["content"].as_str() {
+                send_text(tx, text).await?;
+            }
+            Ok((message, usage))
+        } else {
+            if !buffer.is_empty() {
+                decoder.line(&buffer, tx).await?;
+            }
+            decoder.event(tx).await?;
+            let usage = decoder.usage.unwrap_or_default();
+            decoder.finish().map(|message| (message, usage))
+        }
+    }
+}
+
+fn endpoint(base: &str) -> Result<Url> {
+    if base.chars().any(char::is_control) {
+        return Err("invalid model base URL".into());
+    }
+    let url = Url::parse(base).map_err(|_| "invalid model base URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid model configuration".into());
+    }
+    Ok(url)
+}
+
+fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
+    if authenticated
+        && url.scheme() != "https"
+        && !url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    {
+        return Err("authenticated remote model endpoints require HTTPS".into());
+    }
+    Ok(())
+}
+
+fn build_client(
+    url: &Url,
+    authenticated: bool,
+    no_proxy: bool,
+    timeout: Duration,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(timeout);
+    if no_proxy || (authenticated && url.scheme() == "http") {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| "could not initialize model client".into())
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= LIST_ID_LIMIT
+        && id.trim() == id
+        && !id.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+}
+
+fn reasoning(message: &Value) -> Option<&str> {
+    ["reasoning_content", "reasoning", "thinking"]
+        .into_iter()
+        .find_map(|key| message[key].as_str().filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn safe_prefix(text: &str, key: &str) -> usize {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(key.len().saturating_sub(1)));
+    text[start..]
+        .char_indices()
+        .find_map(|(i, _)| key.starts_with(&text[start + i..]).then_some(start + i))
+        .unwrap_or(text.len())
+}
+
+async fn send_text(tx: &Sender<Event>, text: &str) -> Result<()> {
+    let safe: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    if !safe.is_empty() {
+        tx.send(Event::Delta(safe))
+            .await
+            .map_err(|_| "model output receiver closed")?;
+    }
+    Ok(())
+}
+
+fn valid_finish(reason: Option<&Value>) -> Result<()> {
+    match reason.and_then(Value::as_str) {
+        Some("stop" | "tool_calls") => Ok(()),
+        _ => Err("model response incomplete or rejected".into()),
+    }
+}
+
+fn validate_message(message: &Value, credential: Option<&str>) -> Result<()> {
+    reject_echo(message, credential)?;
+    if message["role"] != "assistant" {
+        return Err("invalid assistant role".into());
+    }
+    if !message["content"].is_null() && !message["content"].is_string() {
+        return Err("invalid assistant content".into());
+    }
+    if let Some(calls) = message.get("tool_calls") {
+        let calls = calls.as_array().ok_or("invalid tool calls")?;
+        for call in calls {
+            if call["id"].as_str().is_none_or(str::is_empty)
+                || call["type"] != "function"
+                || call["function"]["name"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("invalid tool call".into());
+            }
+            let arguments = call["function"]["arguments"]
+                .as_str()
+                .and_then(|args| serde_json::from_str::<Value>(args).ok())
+                .filter(Value::is_object)
+                .ok_or("invalid tool call")?;
+            reject_echo(&arguments, credential)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_echo(value: &Value, credential: Option<&str>) -> Result<()> {
+    let Some(key) = credential.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    match value {
+        Value::String(text)
+            if text.contains(key)
+                || (text.chars().any(char::is_control)
+                    && text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                        .contains(key)) =>
+        {
+            return Err("model returned a credential".into());
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                if name.contains(key) {
+                    return Err("model returned a credential".into());
+                }
+                reject_echo(field, credential)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_echo(item, credential)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Decoder<'a> {
+    credential: Option<&'a str>,
+    pending_text: String,
+    thought: Option<Thought>,
+    data: String,
+    content: String,
+    calls: BTreeMap<usize, Value>,
+    usage: Option<Usage>,
+    finished: bool,
+    done: bool,
+}
+
+impl Decoder<'_> {
+    async fn progress(&mut self, delta: &Value, end: bool, tx: &Sender<Event>) -> Result<()> {
+        if let Some(thought) = &mut self.thought
+            && let Some(part) = reasoning(delta)
+        {
+            thought.push(part, self.credential, tx).await?;
+        }
+        if end && let Some(thought) = self.thought.take() {
+            thought.finish(tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn line(&mut self, bytes: &[u8], tx: &Sender<Event>) -> Result<()> {
+        let line = std::str::from_utf8(bytes)
+            .map_err(|_| "invalid UTF-8 in model stream")?
+            .trim_end_matches('\r');
+        if line.is_empty() {
+            return self.event(tx).await;
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+        } else if line
+            .strip_prefix("event:")
+            .is_some_and(|v| v.trim() == "error")
+        {
+            return Err("model stream error".into());
+        }
+        Ok(())
+    }
+
+    async fn event(&mut self, tx: &Sender<Event>) -> Result<()> {
+        if self.data.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::take(&mut self.data);
+        if self.done {
+            return Err("data after model stream end".into());
+        }
+        if data == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(&data).map_err(|_| "invalid model stream JSON")?;
+        if let Some(usage) = Usage::from_value(&value["usage"]) {
+            self.usage = Some(usage); // the final numbers arrive in the last chunk
+        }
+        if value.get("error").is_some() {
+            return Err("model returned an error".into());
+        }
+        let choices = value["choices"].as_array().ok_or("missing model choices")?;
+        for choice in choices {
+            if choice["index"].as_u64() != Some(0) {
+                return Err("unexpected model choice index".into());
+            }
+            if self.finished {
+                return Err("model data after finish reason".into());
+            }
+            let delta = choice.get("delta").ok_or("missing model delta")?;
+            reject_echo(delta, self.credential)?;
+            let end = delta["content"].as_str().is_some_and(|s| {
+                s.chars()
+                    .any(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            }) || delta["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+                || !choice["finish_reason"].is_null();
+            self.progress(delta, end, tx).await?;
+            if let Some(role) = delta.get("role")
+                && role != "assistant"
+            {
+                return Err("invalid streamed role".into());
+            }
+            if let Some(text) = delta.get("content").filter(|v| !v.is_null()) {
+                let text = text.as_str().ok_or("invalid streamed content")?;
+                self.content.push_str(text);
+                if let Some(key) = self.credential.filter(|s| !s.is_empty()) {
+                    self.pending_text.extend(
+                        text.chars()
+                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+                    );
+                    let pending = &mut self.pending_text;
+                    if pending.contains(key) {
+                        return Err("model returned a credential".into());
+                    }
+                    let keep = safe_prefix(pending, key);
+                    send_text(tx, &pending[..keep]).await?;
+                    pending.drain(..keep);
+                } else {
+                    send_text(tx, text).await?;
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls") {
+                for part in calls.as_array().ok_or("invalid streamed tool calls")? {
+                    let index = part["index"]
+                        .as_u64()
+                        .filter(|i| *i < 128)
+                        .ok_or("invalid tool index")? as usize;
+                    let call = self.calls.entry(index).or_insert_with(|| json!({"id":"", "type":"function", "function":{"name":"", "arguments":""}}));
+                    if let Some(kind) = part.get("type")
+                        && kind != "function"
+                    {
+                        return Err("invalid tool type".into());
+                    }
+                    append(&mut call["id"], part.get("id"))?;
+                    if let Some(function) = part.get("function") {
+                        if !function.is_object() {
+                            return Err("invalid tool function".into());
+                        }
+                        append(&mut call["function"]["name"], function.get("name"))?;
+                        append(
+                            &mut call["function"]["arguments"],
+                            function.get("arguments"),
+                        )?;
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+                valid_finish(Some(reason))?;
+                send_text(tx, &self.pending_text).await?;
+                self.pending_text.clear();
+                self.finished = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        if !self.done || !self.finished {
+            return Err("truncated model stream".into());
+        }
+        let mut message = json!({"role":"assistant", "content":self.content});
+        if !self.calls.is_empty() {
+            if self.calls.keys().copied().ne(0..self.calls.len()) {
+                return Err("missing streamed tool call".into());
+            }
+            message["tool_calls"] = Value::Array(self.calls.into_values().collect());
+        }
+        validate_message(&message, self.credential)?;
+        Ok(message)
+    }
+}
+
+fn append(target: &mut Value, fragment: Option<&Value>) -> Result<()> {
+    if let Some(fragment) = fragment {
+        let fragment = fragment.as_str().ok_or("invalid tool fragment")?;
+        let mut text = target.as_str().unwrap_or("").to_owned();
+        text.push_str(fragment);
+        *target = Value::String(text);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_http_is_local_only() {
+        assert!(Model::new("http://example.org/v1", Some("fake".into()), "test").is_err());
+        assert!(Model::new("http://[::1]/v1", Some("fake".into()), "test").is_ok());
+        assert!(
+            Model::without_proxy("http://example.org/v1", Some("fake".into()), "test").is_err()
+        );
+        assert!(Model::without_proxy("http://[::1]/v1", Some("fake".into()), "test").is_ok());
+    }
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn server(
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+        fragmented: bool,
+    ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let body = body.to_vec();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let headers_in = String::from_utf8(request.clone()).unwrap();
+            let length: usize = headers_in
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            let mut data = vec![0; length];
+            socket.read_exact(&mut data).unwrap();
+            request.extend_from_slice(&data);
+            tx.send(String::from_utf8(request).unwrap()).unwrap();
+            if socket.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+            if fragmented {
+                for byte in body {
+                    if socket.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            } else {
+                let _ = socket.write_all(&body);
+            }
+        });
+        (base, rx, handle)
+    }
+
+    fn event(delta: Value, finish: Value) -> String {
+        format!(
+            "data: {}\r\n\r\n",
+            json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        )
+    }
+
+    #[tokio::test]
+    async fn reasoning_stream_preserves_fragments_and_stops_at_first_output() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut decoder = Decoder {
+            thought: Some(Thought::new(true, std::time::Instant::now())),
+            ..Decoder::default()
+        };
+        for field in [
+            "reasoning_content",
+            "reasoning_content",
+            "reasoning",
+            "thinking",
+        ] {
+            let part = format!("{field} {} {}", "A".repeat(120), "中".repeat(111));
+            decoder.data = json!({"choices":[{"index":0,"delta":{field:part}}]}).to_string();
+            decoder.event(&tx).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap(), Event::Thinking(part));
+        }
+        decoder.data =
+            json!({"choices":[{"index":0,"delta":{"content":"正文"},"finish_reason":"stop"}]})
+                .to_string();
+        decoder.event(&tx).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Thought(_))));
+        assert_eq!(rx.try_recv().unwrap(), Event::Delta("正文".into()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_wait_ignores_empty_tool_arrays_and_role() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut decoder = Decoder {
+            thought: Some(Thought::new(
+                false,
+                std::time::Instant::now() - Duration::from_millis(301),
+            )),
+            ..Decoder::default()
+        };
+        decoder.data=json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"","tool_calls":[]}}]}).to_string();
+        decoder.event(&tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        decoder.data=json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}).to_string();
+        decoder.event(&tx).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Thought(t)) if t>=Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_progress_only_and_effort_reaches_server() {
+        for (field, visible) in [("reasoning_content", true), ("reasoning", false)] {
+            let body = format!(
+                "{}{}data: [DONE]\n\n",
+                event(json!({field:"probe"}), Value::Null),
+                event(json!({"content":"answer"}), json!("stop"))
+            );
+            let (base, request, handle) =
+                server("200 OK", "text/event-stream", body.as_bytes(), true);
+            let mut model = Model::new(&base, None, "test").unwrap();
+            let (tx, mut output) = tokio::sync::mpsc::channel(4);
+            model.progress = Some(visible);
+            model.effort = crate::Effort::High;
+            let message = model.complete(&[], &[], &tx).await.unwrap();
+            assert_eq!(message, json!({"role":"assistant","content":"answer"}));
+            if visible {
+                assert_eq!(output.try_recv().unwrap(), Event::Thinking("probe".into()));
+            }
+            assert!(matches!(output.try_recv().unwrap(), Event::Thought(_)));
+            assert_eq!(output.try_recv().unwrap(), Event::Delta("answer".into()));
+            assert!(
+                request
+                    .recv()
+                    .unwrap()
+                    .contains("\"reasoning_effort\":\"high\"")
+            );
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_utf8_and_interleaved_tool_calls() {
+        let body = format!(
+            ": heartbeat\r\n\r\n{}{}{}data: [DONE]\r\n\r\n",
+            event(
+                json!({"role":"assistant","content":"你\u{1b}[31m\u{009b}","tool_calls":[
+                    {"index":1,"id":"second","type":"function","function":{"name":"read_","arguments":"{"}},
+                    {"index":0,"id":"first","type":"function","function":{"name":"list_dir","arguments":"{}"}}
+                ]}),
+                Value::Null
+            ),
+            event(
+                json!({"content":"好","tool_calls":[{"index":1,"function":{"name":"file","arguments":"\"path\":\"x\"}"}}]}),
+                Value::Null
+            ),
+            event(json!({}), json!("tool_calls"))
+        );
+        let (base, request, handle) = server("200 OK", "text/event-stream", body.as_bytes(), true);
+        let model = Model::new(&base, Some("secret-test-key".into()), "test-model").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let message = model
+            .complete(
+                &[json!({"role":"user","content":"hi"})],
+                &[json!({"type":"function"})],
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            message,
+            json!({"role":"assistant","content":"你\u{1b}[31m\u{009b}好","tool_calls":[
+                {"id":"first","type":"function","function":{"name":"list_dir","arguments":"{}"}},
+                {"id":"second","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}
+            ]})
+        );
+        assert_eq!(rx.try_recv().unwrap(), Event::Delta("你[31m".into()));
+        assert_eq!(rx.try_recv().unwrap(), Event::Delta("好".into()));
+        let request = request.recv().unwrap();
+        assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["model"], "test-model");
+        assert_eq!(sent["messages"][0]["content"], "hi");
+        assert_eq!(sent["tools"][0]["type"], "function");
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_fallback() {
+        let body = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hello\u{1b}\n","reasoning_content":"","reasoning":"probe","thinking":"private"}}]}).to_string();
+        let (base, request, handle) = server(
+            "200 OK",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+            true,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut model = Model::new(&base, None, "test").unwrap();
+        model.progress = Some(true);
+        let message = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Event::Thinking("probe".into()));
+        assert!(matches!(rx.try_recv().unwrap(), Event::Thought(_)));
+        assert!(message.get("reasoning").is_none() && message.get("reasoning_content").is_none());
+        assert!(message.get("thinking").is_none());
+        assert_eq!(message["content"], "hello\u{1b}\n");
+        assert_eq!(rx.try_recv().unwrap(), Event::Delta("hello\n".into()));
+        let request = request.recv().unwrap();
+        let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(sent.get("tools").is_none());
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_stream_errors_truncation_and_bad_data() {
+        let content = event(json!({"content":"partial"}), Value::Null);
+        let finished = event(json!({}), json!("stop"));
+        let bodies = vec![
+            content.clone(),
+            format!("{content}{finished}"),
+            format!("{content}data: [DONE]\n\n"),
+            "data: {\"error\":{\"message\":\"secret-test-key\"}}\n\n".into(),
+            "event: error\ndata: {}\n\n".into(),
+            "data: not-json\n\n".into(),
+            format!("{}data: [DONE]\n\n", event(json!({}), json!("length"))),
+            format!(
+                "{}data: [DONE]\n\n",
+                event(
+                    json!({"tool_calls":[{"index":0,"function":{"name":"x"}}]}),
+                    json!("tool_calls")
+                )
+            ),
+            format!(
+                "{}data: [DONE]\n\n",
+                event(
+                    json!({"tool_calls":[{"index":0,"id":"x","function":{"name":"x","arguments":"{truncated"}}]}),
+                    json!("tool_calls")
+                )
+            ),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":42}}]}\n\n".into(),
+        ];
+        for body in bodies {
+            let (base, request, handle) =
+                server("200 OK", "text/event-stream", body.as_bytes(), false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let error = Model::new(&base, Some("secret-test-key".into()), "test")
+                .unwrap()
+                .complete(&[], &[], &tx)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("secret-test-key"));
+            request.recv().unwrap();
+            handle.join().unwrap();
+        }
+        let (base, request, handle) =
+            server("200 OK", "text/event-stream", b"data: \xff\n\n", true);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(
+            Model::new(&base, None, "test")
+                .unwrap()
+                .complete(&[], &[], &tx)
+                .await
+                .is_err()
+        );
+        request.recv().unwrap();
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_json_responses_and_http_errors() {
+        for (status, body) in [
+            ("401 Unauthorized", "secret-test-key"),
+            ("302 Found", "secret-test-key"),
+            ("200 OK", "{\"error\":\"secret-test-key\"}"),
+            ("200 OK", "{}"),
+            (
+                "200 OK",
+                "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}",
+            ),
+        ] {
+            let (base, request, handle) =
+                server(status, "application/json", body.as_bytes(), false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let error = Model::new(&base, Some("secret-test-key".into()), "test")
+                .unwrap()
+                .complete(&[], &[], &tx)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("secret-test-key"));
+            request.recv().unwrap();
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reflected_credentials_stay_out_of_reasoning_and_tool_approvals() {
+        let mut decoder = Decoder {
+            credential: Some("echo-credential"),
+            thought: Some(Thought::new(true, std::time::Instant::now())),
+            ..Decoder::default()
+        };
+        let (tx, mut notices) = tokio::sync::mpsc::channel(4);
+        for fragment in ["thinking echo-", "credential"] {
+            decoder.data =
+                json!({"choices":[{"index":0,"delta":{"reasoning":fragment}}]}).to_string();
+            decoder.event(&tx).await.unwrap();
+        }
+        assert_eq!(
+            notices.try_recv().unwrap(),
+            Event::Thinking("thinking ".into())
+        );
+        assert_eq!(
+            notices.try_recv().unwrap(),
+            Event::Thinking("[redacted]".into())
+        );
+        assert!(notices.try_recv().is_err());
+        for args in [
+            r#"{"command":"echo-\u0063redential"}"#,
+            r#"{"echo-\u0063redential":1}"#,
+        ] {
+            let message = json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":args}}]});
+            assert_eq!(
+                validate_message(&message, Some("echo-credential"))
+                    .unwrap_err()
+                    .to_string(),
+                "model returned a credential"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_credentials_reflected_by_chat_responses() {
+        for (kind, body) in [
+            (
+                "application/json",
+                r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"echo-\u001bcredential"}}]}"#,
+            ),
+            (
+                "application/json",
+                r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"echo-credential"}}]}"#,
+            ),
+            (
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"echo-\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"credential\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ] {
+            let (base, _request, handle) = server("200 OK", kind, body.as_bytes(), false);
+            let model = Model::new(&base, Some("echo-credential".into()), "fixture").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let error = model.complete(&[], &[], &tx).await.unwrap_err();
+            assert!(!error.to_string().contains("echo-credential"));
+            drop(tx);
+            let mut output = String::new();
+            while let Some(Event::Delta(text)) = rx.recv().await {
+                output.push_str(&text);
+            }
+            assert!(output.is_empty());
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn list_models_sends_bearer_and_returns_sorted_unique_safe_ids() {
+        let body = json!({"object":"list","data":[
+            {"id":"b-model","object":"model"},
+            {"id":"echo-list-fixture-key"},
+            {"id":"a-model"},
+            {"id":"a-model"},
+            {"id":"bad\u{1b}[31mid"},
+            {"id":"\u{202e}spoof"},
+            {"id":" padded "},
+            {"id":""},
+            {"id":"x".repeat(257)},
+            {"name":"no-id"},
+            {"id":42}
+        ]})
+        .to_string();
+        let (base, request, handle) = server("200 OK", "application/json", body.as_bytes(), false);
+        let models = Model::list_models(&base, Some("list-fixture-key"), false)
+            .await
+            .unwrap();
+        assert_eq!(models, ["a-model", "b-model"]);
+        let request = request.recv().unwrap();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer list-fixture-key\r\n")
+        );
+        assert_eq!(request.split("\r\n\r\n").nth(1), Some(""));
+        handle.join().unwrap();
+
+        let (base, request, handle) = server(
+            "200 OK",
+            "application/json",
+            b"{\"data\":[{\"id\":\"m\"}]}",
+            false,
+        );
+        assert_eq!(Model::list_models(&base, None, false).await.unwrap(), ["m"]);
+        let request = request.recv().unwrap();
+        assert!(!request.to_ascii_lowercase().contains("authorization"));
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_models_rejects_errors_without_echoing_remote_bodies() {
+        for (status, content_type, body) in [
+            (
+                "401 Unauthorized",
+                "application/json",
+                "{\"error\":\"secret-test-key\"}",
+            ),
+            ("302 Found", "application/json", "secret-test-key"),
+            (
+                "200 OK",
+                "application/json",
+                "{\"error\":{\"message\":\"secret-test-key\"}}",
+            ),
+            ("200 OK", "application/json", "{}"),
+            (
+                "200 OK",
+                "application/json",
+                "{\"data\":{\"id\":\"secret-test-key\"}}",
+            ),
+            ("200 OK", "text/plain", "not json secret-test-key"),
+            ("200 OK", "application/json", "{\"data\":[{\"id\":\"only\"}"),
+        ] {
+            let (base, request, handle) = server(status, content_type, body.as_bytes(), false);
+            let error = Model::list_models(&base, Some("secret-test-key"), false)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("secret-test-key"), "{status}: {error}");
+            request.recv().unwrap();
+            handle.join().unwrap();
+        }
+        let padding = "x".repeat(2 * 1024 * 1024 + 1);
+        let (base, request, handle) =
+            server("200 OK", "application/json", padding.as_bytes(), false);
+        let error = Model::list_models(&base, Some("secret-test-key"), false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "model list too large");
+        request.recv().unwrap();
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_times_out_while_waiting_for_the_body() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(14)))
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let start = std::time::Instant::now();
+        let error = Model::list_models(&base, None, true).await.unwrap_err();
+        assert_eq!(error.to_string(), "model list timeout (10s)");
+        assert!((9..14).contains(&start.elapsed().as_secs()));
+        tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_models_never_follows_redirects() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", redirect.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = redirect.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let error = Model::list_models(&base, Some("secret-test-key"), false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "model list HTTP status 302");
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-test-key\r\n")
+        );
+        target.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            target.accept(),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_models_requires_tls_for_authenticated_remote_endpoints() {
+        let error = Model::list_models("http://example.org/v1", Some("secret-test-key"), false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "authenticated remote model endpoints require HTTPS");
+        for base in [
+            "file:///secret-test-key",
+            "https://secret-test-key@localhost/v1",
+            "https://localhost/v1?key=secret-test-key",
+            "not a url secret-test-key",
+        ] {
+            let error = Model::list_models(base, None, false)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("secret-test-key"));
+        }
+        assert_eq!(
+            Model::new("http://127.0.0.1/v1", None, "test")
+                .unwrap()
+                .profile,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_future_cancels_pending_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut byte = [0u8];
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            started_tx.send(()).unwrap();
+            loop {
+                match socket.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(e) => panic!("request not cancelled: {e}"),
+                }
+            }
+        });
+        let model = Model::new(&base, None, "test").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(async move { model.complete(&[], &[], &tx).await });
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::task::spawn_blocking(move || handle.join().unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_configuration_without_echoing_it() {
+        for base in [
+            "file:///secret-test-key",
+            "https://secret-test-key@localhost/v1",
+            "https://localhost/v1?key=secret-test-key",
+            "not a url secret-test-key",
+        ] {
+            let error = Model::new(base, None, "test").err().unwrap();
+            assert!(!error.to_string().contains("secret-test-key"));
+        }
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serves one connection per reply, in order, and counts the requests it received.
+    fn server_sequence(
+        replies: Vec<(&'static str, Vec<u8>)>,
+    ) -> (
+        String,
+        mpsc::Receiver<String>,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    request.push(byte[0]);
+                }
+                let headers_in = String::from_utf8_lossy(&request).into_owned();
+                let length: usize = headers_in
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut data = vec![0; length];
+                if socket.read_exact(&mut data).is_err() {
+                    return;
+                }
+                request.extend_from_slice(&data);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(String::from_utf8(request).unwrap());
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(&body);
+            }
+        });
+        (base, rx, count, handle)
+    }
+
+    #[tokio::test]
+    async fn http_errors_are_parsed_redacted_and_bounded() {
+        for (status, body, expected) in [
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"bad key secret-test-key","code":"invalid_api_key"}}"#,
+                "model HTTP 400: bad key [redacted] (invalid_api_key)",
+            ),
+            (
+                "401 Unauthorized",
+                "secret-test-key",
+                "model HTTP status 401",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":"plain"}"#,
+                "model HTTP 400: plain",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"code":11200}}"#,
+                "model HTTP 400: 11200",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"secret-test-key"}}"#,
+                "model HTTP 400: [redacted]",
+            ),
+            // Another vendor's key, or a URL with userinfo: the message is dropped, not shown.
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"denied for sk-abcdefghij0123456789 by policy"}}"#,
+                "model HTTP status 400",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"see https://user:pw@example.com/x for details"}}"#,
+                "model HTTP status 400",
+            ),
+            // A credential-shaped code is dropped as well.
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"x","code":"sk-abcdefghij0123456789"}}"#,
+                "model HTTP 400: x",
+            ),
+        ] {
+            let (base, request, handle) =
+                server(status, "application/json", body.as_bytes(), false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let error = Model::new(&base, Some("secret-test-key".into()), "test")
+                .unwrap()
+                .complete(&[], &[], &tx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected);
+            request.recv().unwrap();
+            handle.join().unwrap();
+        }
+        let messy = format!(
+            "slow\u{1b}[31m\n\n {}{} \t down",
+            "x".repeat(250),
+            "y".repeat(250)
+        );
+        let body = json!({"error":{"message":messy,"retryable":false}}).to_string();
+        let (base, request, handle) = server(
+            "503 Service Unavailable",
+            "application/json",
+            body.as_bytes(),
+            false,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let error = Model::new(&base, Some("secret-test-key".into()), "test")
+            .unwrap()
+            .complete(&[], &[], &tx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("model HTTP 503: slow[31m {}", "x".repeat(191))
+        );
+        assert!(!error.chars().any(char::is_control));
+        request.recv().unwrap();
+        handle.join().unwrap();
+
+        // A key with inner whitespace (tabs and runs of spaces are legal header bytes) is
+        // redacted in its raw shape and in its whitespace-collapsed shape.
+        for (key, message, expected) in [
+            (
+                "secret\ttest-key",
+                "bad secret\ttest-key end",
+                "model HTTP 400: bad [redacted] end",
+            ),
+            (
+                "secret  test-key",
+                "bad secret  test-key end",
+                "model HTTP 400: bad [redacted] end",
+            ),
+            (
+                "secret  test-key",
+                "bad secret test-key end",
+                "model HTTP 400: bad [redacted] end",
+            ),
+            (
+                "secret\ttest-key",
+                "bad secret\ttest-key",
+                "model HTTP 400: bad [redacted]",
+            ),
+        ] {
+            let body = json!({"error":{"message":message}}).to_string();
+            let (base, request, handle) = server(
+                "400 Bad Request",
+                "application/json",
+                body.as_bytes(),
+                false,
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let error = Model::new(&base, Some(key.into()), "test")
+                .unwrap()
+                .complete(&[], &[], &tx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, expected, "{key:?}");
+            assert!(!error.contains("test-key"), "{key:?}");
+            request.recv().unwrap();
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_errors_retry_with_backoff_and_events() {
+        let ok = format!(
+            "{}data: [DONE]\n\n",
+            event(json!({"content":"recovered"}), json!("stop"))
+        );
+        let (base, requests, count, handle) = server_sequence(vec![
+            (
+                "503 Service Unavailable",
+                br#"{"error":{"message":"overloaded"}}"#.to_vec(),
+            ),
+            ("200 OK", ok.into_bytes()),
+        ]);
+        let model = Model::new(&base, None, "test").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let started = std::time::Instant::now();
+        let message = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(message, json!({"role":"assistant","content":"recovered"}));
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        for _ in 0..2 {
+            assert!(
+                requests
+                    .recv()
+                    .unwrap()
+                    .starts_with("POST /v1/chat/completions")
+            );
+        }
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [
+                Event::Retry {
+                    attempt: 1,
+                    max: 2,
+                    reason: "model HTTP 503: overloaded".into(),
+                },
+                Event::Delta("recovered".into()),
+            ]
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_and_non_transient_errors_are_not_retried() {
+        for (status, body, expected) in [
+            (
+                "503 Service Unavailable",
+                r#"{"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}"#,
+                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)",
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"retryable":false}}"#,
+                "model HTTP status 429",
+            ),
+            ("401 Unauthorized", "denied", "model HTTP status 401"),
+            (
+                "500 Internal Server Error",
+                r#"{"error":"boom"}"#,
+                "model HTTP 500: boom",
+            ),
+        ] {
+            let (base, requests, count, handle) =
+                server_sequence(vec![(status, body.as_bytes().to_vec())]);
+            let model = Model::new(&base, None, "test").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+            assert_eq!(error, expected);
+            // One request and no retry event: the count and the empty channel are the proof,
+            // not the clock.
+            assert_eq!(count.load(Ordering::SeqCst), 1, "{status}");
+            assert!(
+                requests
+                    .recv()
+                    .unwrap()
+                    .starts_with("POST /v1/chat/completions")
+            );
+            assert!(rx.try_recv().is_err(), "no retry events for {status}");
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded() {
+        let (base, requests, count, handle) = server_sequence(vec![
+            (
+                "503 Service Unavailable",
+                br#"{"error":{"message":"overloaded"}}"#.to_vec(),
+            );
+            3
+        ]);
+        let model = Model::new(&base, None, "test").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let started = std::time::Instant::now();
+        let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        assert_eq!(error, "model HTTP 503: overloaded");
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        for _ in 0..3 {
+            assert!(
+                requests
+                    .recv()
+                    .unwrap()
+                    .starts_with("POST /v1/chat/completions")
+            );
+        }
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [
+                Event::Retry {
+                    attempt: 1,
+                    max: 2,
+                    reason: "model HTTP 503: overloaded".into(),
+                },
+                Event::Retry {
+                    attempt: 2,
+                    max: 2,
+                    reason: "model HTTP 503: overloaded".into(),
+                },
+            ]
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_is_parsed_passively_from_streams_and_json() {
+        let usage = json!({"prompt_tokens":12,"completion_tokens":7,"total_tokens":19});
+        let expected = Usage {
+            prompt: 12,
+            completion: 7,
+            total: 19,
+        };
+        let plain = event(json!({"content":"ok"}), json!("stop"));
+        let streams = [
+            format!("{plain}data: [DONE]\n\n"),
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})
+            ),
+            format!(
+                "{plain}data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[],"usage":usage})
+            ),
+        ];
+        for (index, body) in streams.into_iter().enumerate() {
+            let (base, request, handle) =
+                server("200 OK", "text/event-stream", body.as_bytes(), false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let (message, parsed) = Model::new(&base, None, "test")
+                .unwrap()
+                .complete_with_usage(&[], &[], &tx)
+                .await
+                .unwrap();
+            assert_eq!(message["content"], "ok");
+            assert_eq!(
+                parsed,
+                if index == 0 {
+                    Usage::default()
+                } else {
+                    expected
+                }
+            );
+            assert!(!request.recv().unwrap().contains("stream_options"));
+            handle.join().unwrap();
+        }
+        let with_usage = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}],"usage":usage});
+        for body in [
+            with_usage.to_string(),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}]}).to_string(),
+        ] {
+            let (base, request, handle) = server(
+                "200 OK",
+                "application/json",
+                body.as_bytes(),
+                false,
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let (message, parsed) = Model::new(&base, None, "test")
+                .unwrap()
+                .complete_with_usage(&[], &[], &tx)
+                .await
+                .unwrap();
+            assert_eq!(message["content"], "hello");
+            assert_eq!(
+                parsed,
+                if body.contains("usage") { expected } else { Usage::default() }
+            );
+            assert!(!request.recv().unwrap().contains("stream_options"));
+            handle.join().unwrap();
+        }
+        assert_eq!(expected.total(), 19);
+        assert_eq!(
+            Usage {
+                prompt: 3,
+                completion: 4,
+                total: 0
+            }
+            .total(),
+            7
+        );
+        assert!(Usage::default().is_zero());
+        assert!(!expected.is_zero());
+        assert_eq!(
+            expected.saturating_add(&Usage::default().saturating_add(&expected)),
+            Usage {
+                prompt: 24,
+                completion: 14,
+                total: 38
+            }
+        );
+    }
+}

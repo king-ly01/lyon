@@ -1,0 +1,3325 @@
+use futures_util::StreamExt;
+use reqwest::{Client, Url, redirect::Policy};
+use rustix::{
+    fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, fchmod, mkdirat, openat, renameat, statat, unlinkat,
+    },
+    io::Errno,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    fs::{File, Permissions, read_dir},
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
+    path::{Component, Path},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::io::AsyncReadExt;
+
+const OUTPUT_LIMIT: usize = 64 * 1024;
+const WRITE_LIMIT: usize = 1024 * 1024;
+const SCAN_LIMIT: usize = 50_000;
+const DEPTH_LIMIT: usize = 64;
+const MAX_SHELL_TIMEOUT: u64 = 60;
+const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+const SKIPPED_NAMES: [&str; 3] = [".git", "target", "node_modules"];
+const COMPLETIONS: usize = 200;
+const COMPLETION_PATH: usize = 1024;
+const COMPLETION_QUERY: usize = 256;
+const WEB_BODY: usize = 512 * 1024; // response bytes
+const WEB_URL_LIMIT: usize = 2048;
+const WEB_CHARS: (usize, usize) = (1000, 32 * 1024); // max_chars range
+const WEB_DEFAULT_CHARS: usize = 8000;
+const WEB_TIMEOUT: Duration = Duration::from_secs(15);
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+static SHELL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static FILE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+
+fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn file_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+/// Whether a failed `openat` means the entry is a link or socket, or has vanished since the
+/// listing; anything else is a real failure.
+fn is_link_or_gone(error: &Errno) -> bool {
+    *error == Errno::LOOP || *error == Errno::NOENT || *error == Errno::NXIO
+}
+
+#[derive(Clone)]
+pub struct Tools {
+    root: Arc<File>,
+    write: bool,
+    shell: bool,
+    web: bool,
+}
+
+impl Tools {
+    pub(crate) fn authorized(&self) -> Self {
+        Self {
+            write: true,
+            shell: true,
+            web: true,
+            ..self.clone()
+        }
+    }
+
+    pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
+        let root = root.canonicalize()?;
+        let fd = openat(CWD, root, dir_flags(), Mode::empty())?;
+        Ok(Self {
+            root: Arc::new(File::from(fd)),
+            write,
+            shell,
+            web: false,
+        })
+    }
+
+    pub fn with_web(mut self, web: bool) -> Self {
+        self.web = web;
+        self
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.write
+    }
+
+    pub fn can_shell(&self) -> bool {
+        self.shell
+    }
+
+    pub fn can_web(&self) -> bool {
+        self.web
+    }
+
+    pub fn definitions(&self) -> Vec<Value> {
+        let mut specs = vec![
+            (
+                "read_file",
+                "Read a UTF-8 file within the opted-in root (64 KiB maximum). Optional start_line and end_line (1-based, inclusive) return only those lines, each prefixed with its line number.",
+                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
+                json!(["path"]),
+            ),
+            (
+                "list_dir",
+                "List a directory within the opted-in root. Use '.' for the root.",
+                json!({"path":{"type":"string"}}),
+                json!(["path"]),
+            ),
+            (
+                "find_files",
+                "List files within the root that match pattern, sorted. A pattern containing * or ? is a glob where * and ? stay within one name and ** spans directories; any other pattern is a substring. A pattern with / is matched against the root-relative path, otherwise against the file name. Skips .git, target, node_modules and links.",
+                json!({"pattern":{"type":"string"}}),
+                json!(["pattern"]),
+            ),
+            (
+                "grep_search",
+                "Search file contents within the root for query and return matching lines as path:line: content. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
+                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"}}),
+                json!(["query"]),
+            ),
+        ];
+        if self.web {
+            specs.push((
+                "web_fetch",
+                "Fetch a public HTTPS page and return its visible text; HTML is stripped to text. Intranet, loopback, private and link-local addresses are refused. Optional max_chars from 1000 to 32768 (default 8000).",
+                json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768}}),
+                json!(["url"]),
+            ));
+        }
+        if self.write {
+            specs.push((
+                "write_file",
+                "Atomically write a UTF-8 file within the root (1 MiB maximum). Missing directories along the path are created.",
+                json!({"path":{"type":"string"},"content":{"type":"string"}}),
+                json!(["path","content"]),
+            ));
+            specs.push((
+                "edit_file",
+                "Replace exact text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. Permissions are kept.",
+                json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}}}),
+                json!(["path"]),
+            ));
+        }
+        if self.shell {
+            specs.push((
+                "shell",
+                "Run an arbitrary shell command with root as working directory, NOT a sandbox. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.",
+                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}}),
+                json!(["command"]),
+            ));
+        }
+        specs.into_iter().map(|(name, description, properties, required)| {
+            json!({"type":"function", "function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
+        }).collect()
+    }
+
+    pub async fn call(&self, name: &str, args: &str) -> crate::Result<String> {
+        let allowed = match name {
+            "read_file" | "list_dir" | "find_files" | "grep_search" => true,
+            "write_file" | "edit_file" => self.write,
+            "shell" => self.shell,
+            "web_fetch" => self.web,
+            _ => return Err("unknown tool".into()),
+        };
+        if !allowed {
+            return Err("tool permission denied".into());
+        }
+        let args: Value = serde_json::from_str(args)?;
+        let object = args.as_object().ok_or("arguments must be an object")?;
+        validate(name, object)?;
+        if name == "web_fetch" {
+            return self.web_fetch(&args).await;
+        }
+        if name == "shell" {
+            let _permit = SHELL_SLOTS.acquire().await?;
+            let timeout = Duration::from_secs(
+                args["timeout_secs"]
+                    .as_u64()
+                    .unwrap_or(SHELL_TIMEOUT.as_secs()),
+            );
+            return self
+                .run_shell(args["command"].as_str().unwrap(), timeout)
+                .await;
+        }
+        let permit = FILE_SLOTS.acquire().await?;
+        if matches!(name, "write_file" | "edit_file")
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| self.file_call(name, &args));
+        }
+        let this = self.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            this.file_call(&name, &args)
+        })
+        .await?
+    }
+
+    pub(crate) fn parts(path: &str) -> crate::Result<Vec<&str>> {
+        let mut parts = Vec::new();
+        for component in Path::new(path).components() {
+            match component {
+                Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+                Component::CurDir => (),
+                _ => return Err("path must be relative and cannot traverse parents".into()),
+            }
+        }
+        Ok(parts)
+    }
+
+    fn parent(&self, path: &str, create: bool) -> crate::Result<(File, String)> {
+        let mut parts = Self::parts(path)?.into_iter();
+        let name = parts.next_back().unwrap_or(".").to_owned();
+        let dir = File::from(openat(&self.root, ".", dir_flags(), Mode::empty())?);
+        Ok((descend(dir, parts.as_slice(), create)?, name))
+    }
+
+    pub(crate) fn open(&self, path: &str) -> crate::Result<Option<File>> {
+        let (dir, name) = self.parent(path, false)?;
+        Ok(open_single_link_file(&dir, &name)?.map(|(file, _)| file))
+    }
+
+    pub(crate) fn open_dir(&self, path: &str) -> crate::Result<File> {
+        let (dir, name) = self.parent(path, false)?;
+        Ok(File::from(openat(&dir, name, dir_flags(), Mode::empty())?))
+    }
+
+    pub fn completions(&self, query: &str) -> Vec<String> {
+        let query: Vec<char> = query
+            .strip_prefix('@')
+            .unwrap_or(query)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(COMPLETION_QUERY)
+            .collect();
+        let sensitive = query.iter().any(|c| c.is_uppercase());
+        let mut matches: Vec<(i64, String)> = Vec::new();
+        let _ = walk(
+            &self.root,
+            "",
+            0,
+            &mut Budget::default(),
+            &mut |_, path, _| {
+                if path.len() <= COMPLETION_PATH
+                    && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && let Some(score) = fuzzy(&query, path, sensitive)
+                {
+                    matches.push((score, path.to_owned()));
+                    if matches.len() >= COMPLETIONS * 2 {
+                        rank(&mut matches);
+                        matches.truncate(COMPLETIONS);
+                    }
+                }
+                Ok(())
+            },
+        );
+        rank(&mut matches);
+        matches.truncate(COMPLETIONS);
+        matches.into_iter().map(|(_, path)| path).collect()
+    }
+
+    fn file_call(&self, tool: &str, args: &Value) -> crate::Result<String> {
+        let text = |key: &str| args[key].as_str().unwrap();
+        match tool {
+            "find_files" => return self.find_files(text("pattern")),
+            "grep_search" => {
+                return self.grep_search(
+                    text("query"),
+                    args["path"].as_str(),
+                    args["case_insensitive"].as_bool().unwrap_or(false),
+                );
+            }
+            "write_file" => {
+                let content = text("content");
+                if content.len() > WRITE_LIMIT {
+                    return Err("file exceeds write limit".into());
+                }
+                let (dir, name) = self.parent(text("path"), true)?;
+                dir.lock()?;
+                let mode = open_single_link_file(&dir, &name)?.map(|(_, mode)| mode);
+                replace(&dir, &name, content.as_bytes(), mode)?;
+                return Ok("File written.".into());
+            }
+            _ => (),
+        }
+        let (dir, name) = self.parent(text("path"), false)?;
+        match tool {
+            "edit_file" => {
+                dir.lock()?;
+                self.edit(&dir, &name, args)
+            }
+            "list_dir" => {
+                let dir = File::from(openat(&dir, name.as_str(), dir_flags(), Mode::empty())?);
+                let mut names = Vec::new();
+                let mut bytes = 2;
+                for entry in read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+                    let name = entry?.file_name().to_string_lossy().into_owned();
+                    bytes += serde_json::to_string(&name)?.len() + 1;
+                    if bytes > OUTPUT_LIMIT {
+                        return Err("listing exceeds output limit".into());
+                    }
+                    names.push(name);
+                }
+                json_list(&mut names)
+            }
+            "read_file" => {
+                let Some((file, _)) = open_single_link_file(&dir, &name)? else {
+                    return Err("file does not exist".into());
+                };
+                let start = args["start_line"].as_u64();
+                let end = args["end_line"].as_u64();
+                if start.is_some() || end.is_some() {
+                    return numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX));
+                }
+                let (bytes, over) = read_up_to(&file, OUTPUT_LIMIT)?;
+                if over {
+                    return Err("file exceeds output limit".into());
+                }
+                Ok(String::from_utf8(bytes)?)
+            }
+            _ => Err("unknown tool".into()),
+        }
+    }
+
+    fn edit(&self, dir: &File, name: &str, args: &Value) -> crate::Result<String> {
+        let edits: Vec<(&str, &str)> = match args.get("edits") {
+            Some(Value::Array(edits)) => edits
+                .iter()
+                .map(|edit| {
+                    (
+                        edit["target"].as_str().unwrap(),
+                        edit["replacement"].as_str().unwrap(),
+                    )
+                })
+                .collect(),
+            _ => vec![(
+                args["target"].as_str().unwrap(),
+                args["replacement"].as_str().unwrap(),
+            )],
+        };
+        let Some((file, mode)) = open_single_link_file(dir, name)? else {
+            return Err("file does not exist".into());
+        };
+        let (bytes, over) = read_up_to(&file, WRITE_LIMIT)?;
+        if over {
+            return Err("file exceeds edit limit".into());
+        }
+        let mut content = String::from_utf8(bytes)?;
+        for (index, &(target, replacement)) in edits.iter().enumerate() {
+            let first = content.find(target);
+            if first.is_none() || first != content.rfind(target) {
+                let found = if first.is_none() { "0" } else { "at least 2" };
+                let snippet: String = target
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect();
+                return Err(format!(
+                    "edit {}: target {snippet:?} found {found} times, expected exactly 1",
+                    index + 1
+                )
+                .into());
+            }
+            let offset = first.unwrap();
+            content.replace_range(offset..offset + target.len(), replacement);
+            if content.len() > WRITE_LIMIT {
+                return Err("file exceeds write limit".into());
+            }
+        }
+        replace(dir, name, content.as_bytes(), Some(mode))?;
+        Ok("File edited.".into())
+    }
+
+    fn find_files(&self, pattern: &str) -> crate::Result<String> {
+        if pattern.len() > 4096 {
+            return Err("pattern too long".into());
+        }
+        let pattern = Pattern::new(pattern);
+        let mut paths = Vec::new();
+        let mut budget = Budget::default();
+        walk(
+            &self.root.try_clone()?,
+            "",
+            0,
+            &mut budget,
+            &mut |budget, path, _| {
+                if pattern.matches(path) {
+                    budget.charge(path.len() + 3)?;
+                    paths.push(path.to_owned());
+                }
+                Ok(())
+            },
+        )?;
+        json_list(&mut paths)
+    }
+
+    fn grep_search(
+        &self,
+        query: &str,
+        path: Option<&str>,
+        case_insensitive: bool,
+    ) -> crate::Result<String> {
+        let needle = if case_insensitive {
+            query.to_lowercase()
+        } else {
+            query.to_owned()
+        };
+        let mut results: Vec<(String, Vec<String>)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut budget = Budget::default();
+        let mut visit = |budget: &mut Budget, path: &str, file: &File| -> crate::Result<()> {
+            let (bytes, over) = read_up_to(file, WRITE_LIMIT)?;
+            if over {
+                skipped += 1;
+                return Ok(());
+            }
+            if bytes.contains(&0) {
+                return Ok(());
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(());
+            };
+            let mut found = Vec::new();
+            for (index, line) in text.lines().enumerate() {
+                let hit = if case_insensitive {
+                    line.to_lowercase().contains(&needle)
+                } else {
+                    line.contains(query)
+                };
+                if hit {
+                    let hit = format!("{path}:{}: {line}", index + 1);
+                    budget.charge(hit.len() + 1)?;
+                    found.push(hit);
+                }
+            }
+            if !found.is_empty() {
+                results.push((path.to_owned(), found));
+            }
+            Ok(())
+        };
+        match path {
+            None => walk(&self.root.try_clone()?, "", 0, &mut budget, &mut visit)?,
+            Some(path) => {
+                let parts = Self::parts(path)?;
+                if parts.iter().any(|part| SKIPPED_NAMES.contains(part)) {
+                    return Ok("No matches.".into());
+                }
+                let (dir, name) = self.parent(path, false)?;
+                let relative = parts.join("/");
+                let prefix = if relative.is_empty() {
+                    String::new()
+                } else {
+                    format!("{relative}/")
+                };
+                match openat(&dir, name.as_str(), dir_flags(), Mode::empty()) {
+                    Ok(fd) => walk(&File::from(fd), &prefix, 0, &mut budget, &mut visit)?,
+                    Err(error) if error == Errno::NOTDIR => {
+                        let Some((file, _)) = open_single_link_file(&dir, &name)? else {
+                            return Err("file does not exist".into());
+                        };
+                        visit(&mut budget, &relative, &file)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut output = String::new();
+        for (_, lines) in &results {
+            for line in lines {
+                output.push_str(line);
+                output.push('\n');
+            }
+        }
+        if skipped > 0 {
+            output.push_str(&format!(
+                "[skipped {skipped} files larger than {} MiB]\n",
+                WRITE_LIMIT / (1024 * 1024)
+            ));
+        }
+        if output.len() > OUTPUT_LIMIT {
+            return Err("search output exceeds limit".into());
+        }
+        Ok(if output.is_empty() {
+            "No matches.".to_owned()
+        } else {
+            output
+        })
+    }
+
+    async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        use std::process::Stdio;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .current_dir(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let _group = ProcessGroup(
+            rustix::process::Pid::from_raw(child.id().ok_or("missing child PID")? as i32)
+                .ok_or("invalid child PID")?,
+        );
+        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let stderr = child.stderr.take().ok_or("missing stderr")?;
+        let output = tokio::time::timeout(timeout, async {
+            let (stdout, stderr, status) = tokio::try_join!(bounded_read(stdout), bounded_read(stderr), async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(child.wait().await?) })?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(json!({"status":status.code(),"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr)}).to_string())
+        }).await.map_err(|_| "shell timed out")??;
+        Ok(output)
+    }
+}
+
+fn replace(dir: &File, name: &str, content: &[u8], mode: Option<Permissions>) -> crate::Result<()> {
+    let temporary = format!(
+        ".lyon-{}-{}",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut file = File::from(openat(
+        dir,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| -> crate::Result<()> {
+        file.write_all(content)?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
+        }
+        file.sync_all()?;
+        renameat(dir, temporary.as_str(), dir, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(dir, temporary.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+fn descend(mut dir: File, parts: &[&str], create: bool) -> crate::Result<File> {
+    for part in parts {
+        dir = match openat(&dir, *part, dir_flags(), Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(error) if create && error == Errno::NOENT => {
+                match mkdirat(
+                    &dir,
+                    *part,
+                    Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
+                ) {
+                    Ok(()) | Err(Errno::EXIST) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                File::from(openat(&dir, *part, dir_flags(), Mode::empty())?)
+            }
+            Err(error) => return Err(error.into()),
+        };
+    }
+    Ok(dir)
+}
+
+fn absolute(path: &Path) -> crate::Result<Vec<&str>> {
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err("path must be absolute".into());
+    }
+    let mut parts = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::CurDir => (),
+            _ => return Err("path must be absolute and cannot traverse parents".into()),
+        }
+    }
+    Ok(parts)
+}
+
+pub fn open_absolute(path: &Path) -> crate::Result<File> {
+    open_config(path)?.ok_or_else(|| "file does not exist".into())
+}
+
+pub(crate) fn open_config(path: &Path) -> crate::Result<Option<File>> {
+    let mut parts = absolute(path)?;
+    let name = parts.pop().unwrap_or(".").to_owned();
+    let dir = match descend(root_dir()?, &parts, false) {
+        Ok(dir) => dir,
+        Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(open_single_link_file(&dir, &name)?.map(|(file, _)| file))
+}
+
+pub(crate) fn open_absolute_dir(path: &Path) -> crate::Result<File> {
+    descend(root_dir()?, &absolute(path)?, false)
+}
+
+fn root_dir() -> crate::Result<File> {
+    Ok(File::from(openat(CWD, "/", dir_flags(), Mode::empty())?))
+}
+
+fn private_dir(path: &Path) -> crate::Result<(File, String)> {
+    let mut parts = absolute(path)?;
+    let name = parts
+        .pop()
+        .filter(|name| !name.is_empty())
+        .ok_or("path must name a file")?
+        .to_owned();
+    let mut dir = root_dir()?;
+    let last = parts.len();
+    for (index, part) in parts.iter().enumerate() {
+        dir = match openat(&dir, *part, dir_flags(), Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => {
+                match mkdirat(&dir, *part, Mode::RWXU) {
+                    Ok(()) | Err(Errno::EXIST) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                let created = File::from(openat(&dir, *part, dir_flags(), Mode::empty())?);
+                fchmod(&created, Mode::RWXU)?;
+                created
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if index + 1 == last && dir.metadata()?.mode() & 0o777 != 0o700 {
+            fchmod(&dir, Mode::RWXU)?;
+        }
+    }
+    Ok((dir, name))
+}
+
+pub(crate) fn atomic_config(path: &Path, data: &[u8]) -> crate::Result<()> {
+    let (dir, name) = private_dir(path)?;
+    match statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            return Err("refusing to replace a symbolic link".into());
+        }
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_nlink != 1 =>
+        {
+            return Err("refusing to replace a non-regular or hardlinked file".into());
+        }
+        Ok(_) => (),
+        Err(Errno::NOENT) => (),
+        Err(error) => return Err(error.into()),
+    }
+    replace(&dir, &name, data, Some(PermissionsExt::from_mode(0o600)))?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn config_lock(path: &Path) -> crate::Result<File> {
+    let (dir, _) = private_dir(path)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+pub(crate) fn skill_file(dir: &File, folder: &str) -> crate::Result<File> {
+    if folder.contains('/') || matches!(folder, "." | "..") {
+        return Err("invalid skill folder".into());
+    }
+    let folder = File::from(openat(dir, folder, dir_flags(), Mode::empty())?);
+    open_single_link_file(&folder, "SKILL.md")?
+        .map(|(file, _)| file)
+        .ok_or_else(|| "missing SKILL.md".into())
+}
+
+fn open_single_link_file(dir: &File, name: &str) -> crate::Result<Option<(File, Permissions)>> {
+    let file = match openat(dir, name, file_flags(), Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err("refusing non-regular or hardlinked file".into());
+    }
+    let mode = PermissionsExt::from_mode(metadata.mode() & 0o777);
+    Ok(Some((file, mode)))
+}
+
+fn walk(
+    dir: &File,
+    prefix: &str,
+    depth: usize,
+    budget: &mut Budget,
+    visit: &mut dyn FnMut(&mut Budget, &str, &File) -> crate::Result<()>,
+) -> crate::Result<()> {
+    if depth > DEPTH_LIMIT {
+        return Err("search exceeds depth limit".into());
+    }
+    for entry in read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." || SKIPPED_NAMES.contains(&name) {
+            continue;
+        }
+        budget.entries += 1;
+        if budget.entries > SCAN_LIMIT {
+            return Err("search exceeds entry limit".into());
+        }
+        let relative = format!("{prefix}{name}");
+        match openat(dir, name, dir_flags(), Mode::empty()) {
+            Ok(fd) => walk(
+                &File::from(fd),
+                &format!("{relative}/"),
+                depth + 1,
+                &mut *budget,
+                &mut *visit,
+            )?,
+            Err(error) if error == Errno::NOTDIR => {
+                let fd = match openat(dir, name, file_flags(), Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(error) if is_link_or_gone(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let file = File::from(fd);
+                let metadata = file.metadata()?;
+                if metadata.is_file() && metadata.nlink() == 1 {
+                    visit(&mut *budget, &relative, &file)?;
+                }
+            }
+            Err(error) if is_link_or_gone(&error) => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn rank(matches: &mut [(i64, String)]) {
+    matches.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.len().cmp(&b.1.len()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+}
+
+fn fuzzy(query: &[char], path: &str, sensitive: bool) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let path: Vec<char> = path.chars().collect();
+    let mut rest = query.iter();
+    let mut next = rest.next();
+    for c in &path {
+        if next.is_some_and(|q| same(*q, *c, sensitive)) {
+            next = rest.next();
+        }
+    }
+    if next.is_some() {
+        return None;
+    }
+    const GAP: i64 = 1;
+    const BOUNDARY: i64 = 8;
+    const ADJACENT: i64 = 6;
+    const EXACT: i64 = 2;
+    let none = i64::MIN / 4;
+    let mut previous = vec![none; path.len()];
+    for (i, q) in query.iter().enumerate() {
+        let mut current = vec![none; path.len()];
+        let mut best_gap_adjusted_prior_match = none;
+        for (j, c) in path.iter().enumerate() {
+            best_gap_adjusted_prior_match = if j == 0 {
+                none
+            } else {
+                previous[j - 1].max(best_gap_adjusted_prior_match.saturating_sub(GAP))
+            };
+            if !same(*q, *c, sensitive) {
+                continue;
+            }
+            let mut score = 1;
+            if j == 0 || path[j - 1] == '/' {
+                score += BOUNDARY;
+            }
+            if q == c {
+                score += EXACT;
+            }
+            current[j] = score.saturating_add(match (i, j) {
+                (0, _) => 0,
+                (_, 0) => none,
+                _ => best_gap_adjusted_prior_match.max(previous[j - 1].saturating_add(ADJACENT)),
+            });
+        }
+        previous = current;
+    }
+    previous.into_iter().max()
+}
+
+fn same(query: char, path: char, sensitive: bool) -> bool {
+    query == path || !sensitive && query.to_lowercase().eq(path.to_lowercase())
+}
+
+#[derive(Default)]
+struct Budget {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn charge(&mut self, bytes: usize) -> crate::Result<()> {
+        self.bytes += bytes;
+        if self.bytes > OUTPUT_LIMIT {
+            return Err("search output exceeds limit".into());
+        }
+        Ok(())
+    }
+}
+
+enum Pattern {
+    Glob(Vec<Vec<char>>),
+    Literal { text: String, by_path: bool },
+}
+
+impl Pattern {
+    fn new(pattern: &str) -> Self {
+        if pattern.contains(['*', '?']) {
+            Pattern::Glob(
+                pattern
+                    .split('/')
+                    .map(|part| part.chars().collect())
+                    .collect(),
+            )
+        } else {
+            Pattern::Literal {
+                text: pattern.to_owned(),
+                by_path: pattern.contains('/'),
+            }
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Pattern::Glob(parts) if parts.len() == 1 => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                component_match(&parts[0], &name.chars().collect::<Vec<_>>())
+            }
+            Pattern::Glob(parts) => path_match(parts, &path.split('/').collect::<Vec<_>>()),
+            Pattern::Literal { text, by_path } => {
+                if *by_path {
+                    path.contains(text.as_str())
+                } else {
+                    path.rsplit('/')
+                        .next()
+                        .unwrap_or(path)
+                        .contains(text.as_str())
+                }
+            }
+        }
+    }
+}
+
+fn component_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut matched) = (None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            matched = t;
+            p += 1;
+        } else if let Some(star) = star {
+            p = star + 1;
+            matched += 1;
+            t = matched;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn path_match(pattern: &[Vec<char>], path: &[&str]) -> bool {
+    let mut next = vec![false; path.len() + 1];
+    next[path.len()] = true;
+    let mut current = vec![false; path.len() + 1];
+    for part in pattern.iter().rev() {
+        let any = part.len() >= 2 && part.iter().all(|&c| c == '*');
+        for index in (0..=path.len()).rev() {
+            current[index] = if any {
+                next[index] || (index < path.len() && current[index + 1])
+            } else {
+                index < path.len()
+                    && component_match(part, &path[index].chars().collect::<Vec<_>>())
+                    && next[index + 1]
+            };
+        }
+        std::mem::swap(&mut next, &mut current);
+    }
+    next[0]
+}
+
+fn json_list(names: &mut Vec<String>) -> crate::Result<String> {
+    names.sort();
+    let mut bytes = 2;
+    for name in names.iter() {
+        bytes += serde_json::to_string(name)?.len() + 1;
+        if bytes > OUTPUT_LIMIT {
+            return Err("listing exceeds output limit".into());
+        }
+    }
+    Ok(serde_json::to_string(names)?)
+}
+
+pub(crate) fn read_up_to(file: &File, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let over = bytes.len() > limit;
+    Ok((bytes, over))
+}
+
+fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(file);
+    let mut output = Vec::new();
+    let mut number = 1;
+    let mut at_start = true;
+    while number <= end {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let length = chunk
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(chunk.len(), |i| i + 1);
+        let newline = chunk[length - 1] == b'\n';
+        if number >= start {
+            if at_start {
+                write!(output, "{number}: ")?;
+            }
+            if output.len() + length > OUTPUT_LIMIT {
+                return Err("file exceeds output limit".into());
+            }
+            output.extend_from_slice(&chunk[..length]);
+        }
+        at_start = newline;
+        if newline {
+            number += 1;
+        }
+        reader.consume(length);
+    }
+    if !at_start && !output.is_empty() {
+        output.push(b'\n');
+    }
+    if output.len() > OUTPUT_LIMIT {
+        return Err("file exceeds output limit".into());
+    }
+    Ok(String::from_utf8(output)?)
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    Flag,
+    Line,
+    Timeout,
+    Chars,
+    Edits,
+}
+
+impl Kind {
+    fn check(self, value: &Value) -> bool {
+        match self {
+            Kind::Text => value.is_string(),
+            Kind::Flag => value.is_boolean(),
+            Kind::Line => value.as_u64().is_some_and(|line| line >= 1),
+            Kind::Timeout => value
+                .as_u64()
+                .is_some_and(|secs| (1..=MAX_SHELL_TIMEOUT).contains(&secs)),
+            Kind::Chars => value
+                .as_u64()
+                .is_some_and(|chars| (WEB_CHARS.0 as u64..=WEB_CHARS.1 as u64).contains(&chars)),
+            Kind::Edits => value.as_array().is_some_and(|edits| {
+                (1..=256).contains(&edits.len())
+                    && edits.iter().all(|edit| {
+                        edit.as_object().is_some_and(|edit| {
+                            edit.len() == 2
+                                && edit.get("target").is_some_and(Value::is_string)
+                                && edit.get("replacement").is_some_and(Value::is_string)
+                        })
+                    })
+            }),
+        }
+    }
+
+    fn expect(self) -> &'static str {
+        match self {
+            Kind::Text => "a string",
+            Kind::Flag => "a boolean",
+            Kind::Line => "a positive integer",
+            Kind::Timeout => "an integer from 1 to 60",
+            Kind::Chars => "an integer from 1000 to 32768",
+            Kind::Edits => "a non-empty array of {target, replacement} objects",
+        }
+    }
+}
+
+fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
+    let (required, optional): (&[&str], &[(&str, Kind)]) = match tool {
+        "read_file" => (
+            &["path"],
+            &[("start_line", Kind::Line), ("end_line", Kind::Line)],
+        ),
+        "list_dir" => (&["path"], &[]),
+        "find_files" => (&["pattern"], &[]),
+        "grep_search" => (
+            &["query"],
+            &[("path", Kind::Text), ("case_insensitive", Kind::Flag)],
+        ),
+        "write_file" => (&["path", "content"], &[]),
+        "edit_file" => (
+            &["path"],
+            &[
+                ("target", Kind::Text),
+                ("replacement", Kind::Text),
+                ("edits", Kind::Edits),
+            ],
+        ),
+        "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
+        "web_fetch" => (&["url"], &[("max_chars", Kind::Chars)]),
+        _ => return Err("unknown tool".into()),
+    };
+    for key in args.keys() {
+        if !required.contains(&key.as_str())
+            && !optional.iter().any(|(name, _)| *name == key.as_str())
+        {
+            return Err(format!("{tool}: unknown argument {key}").into());
+        }
+    }
+    for key in required {
+        if !args.get(*key).is_some_and(Value::is_string) {
+            return Err(format!("{tool}: {key} must be a string").into());
+        }
+    }
+    for (key, kind) in optional {
+        if let Some(value) = args.get(*key)
+            && !kind.check(value)
+        {
+            return Err(format!("{tool}: {key} must be {}", kind.expect()).into());
+        }
+    }
+    // `Map` indexing panics on a missing key, so every optional lookup goes through `get`.
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap();
+    match tool {
+        "read_file"
+            if args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .zip(args.get("end_line").and_then(Value::as_u64))
+                .is_some_and(|(start, end)| start > end) =>
+        {
+            return Err("read_file: start_line must not exceed end_line".into());
+        }
+        "edit_file" => {
+            let single = args.contains_key("target") || args.contains_key("replacement");
+            let many = args.contains_key("edits");
+            if single == many
+                || (single && !(args.contains_key("target") && args.contains_key("replacement")))
+            {
+                return Err("edit_file: give either target and replacement, or edits".into());
+            }
+            let targets = args
+                .get("edits")
+                .and_then(Value::as_array)
+                .map(|edits| {
+                    edits
+                        .iter()
+                        .map(|edit| edit["target"].as_str().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec![text("target")]);
+            if targets.iter().any(|target| target.is_empty()) {
+                return Err("edit_file: target must not be empty".into());
+            }
+        }
+        "find_files" if text("pattern").is_empty() => {
+            return Err("find_files: pattern must not be empty".into());
+        }
+        "grep_search" if text("query").is_empty() => {
+            return Err("grep_search: query must not be empty".into());
+        }
+        "web_fetch" if text("url").is_empty() => {
+            return Err("web_fetch: url must not be empty".into());
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+struct ProcessGroup(rustix::process::Pid);
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+    }
+}
+
+async fn bounded_read(reader: impl tokio::io::AsyncRead + Unpin) -> crate::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take((OUTPUT_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > OUTPUT_LIMIT {
+        return Err("shell output exceeds limit".into());
+    }
+    Ok(bytes)
+}
+
+impl Tools {
+    /// Fetches a public HTTPS page: the host is resolved here, filtered, and pinned so the
+    /// connection cannot be re-resolved to a private address.
+    async fn web_fetch(&self, args: &Value) -> crate::Result<String> {
+        let url = web_url(args["url"].as_str().unwrap_or(""))?;
+        let max_chars = args["max_chars"]
+            .as_u64()
+            .unwrap_or(WEB_DEFAULT_CHARS as u64) as usize;
+        let host = url
+            .host_str()
+            .unwrap_or("")
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(WEB_TIMEOUT)
+            .timeout(WEB_TIMEOUT);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => {
+                if !is_public(ip) {
+                    return Err("web_fetch: address is not public".into());
+                }
+            }
+            Err(_) => {
+                let resolved = tokio::time::timeout(
+                    WEB_TIMEOUT,
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await
+                .map_err(|_| "web_fetch: DNS lookup timed out")?
+                .map_err(|_| "web_fetch: host not found")?;
+                let addrs: Vec<SocketAddr> = resolved.filter(|addr| is_public(addr.ip())).collect();
+                if addrs.is_empty() {
+                    return Err("web_fetch: address is not public".into());
+                }
+                builder = builder.resolve_to_addrs(&host, &addrs);
+            }
+        }
+        let client = builder.build().map_err(|_| "web_fetch: request failed")?;
+        fetch_pinned(client, url, max_chars).await
+    }
+}
+
+/// Accepts only `https` URLs without credentials or control characters.
+pub(crate) fn web_url(raw: &str) -> crate::Result<Url> {
+    if raw.len() > WEB_URL_LIMIT || raw.chars().any(char::is_control) {
+        return Err("web_fetch: invalid URL".into());
+    }
+    let url = Url::parse(raw).map_err(|_| "web_fetch: invalid URL")?;
+    if url.scheme() != "https" {
+        return Err("web_fetch: only https URLs are allowed".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("web_fetch: URL must not contain credentials".into());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("web_fetch: invalid URL".into());
+    }
+    Ok(url)
+}
+
+/// False for every address that is not globally reachable unicast: the local machine, private
+/// and special-purpose networks, and the IPv6 forms that embed or translate such an IPv4
+/// address (mapped, compatible, 6to4, NAT64). Only `2000::/3` counts as global IPv6.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => {
+            // `::ffff:a.b.c.d` (mapped) and `::a.b.c.d` (the deprecated compatible form).
+            if let Some(v4) = ip.to_ipv4() {
+                return is_public_v4(v4);
+            }
+            let s = ip.segments();
+            if s[0] & 0xe000 != 0x2000 {
+                return false;
+            }
+            match (s[0], s[1]) {
+                (0x2001, 0x0000..=0x01ff) => false, // IETF protocol assignments, Teredo included
+                (0x2001, 0x0db8) => false,          // documentation
+                (0x2002, _) => is_public_v4(Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                )), // 6to4 carries the IPv4 address
+                (0x3fff, 0x0000..=0x0fff) => false, // documentation (RFC 9637)
+                _ => true,
+            }
+        }
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] == 0 // "this network"
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // shared address space (CGNAT)
+        || (o[0] == 192 && o[1] == 0 && matches!(o[2], 0 | 2)) // IETF assignments, TEST-NET-1
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast, deprecated
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 240) // reserved
+}
+
+/// What the approval prompt shows for a `web_fetch`: scheme, host, port and path. The query,
+/// where signatures and tokens travel, and the fragment are left out.
+pub(crate) fn web_summary(url: &Url) -> String {
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(url.path());
+    if url.query().is_some() {
+        out.push_str("?…");
+    }
+    out
+}
+
+/// Performs one request with a client whose resolver is already pinned and turns the body
+/// into bounded plain text; the body of an error status is never read.
+pub(crate) async fn fetch_pinned(
+    client: Client,
+    url: Url,
+    max_chars: usize,
+) -> crate::Result<String> {
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            return Err("web_fetch: timed out (15s)".into());
+        }
+        Err(_) => return Err("web_fetch: request failed".into()),
+    };
+    if !response.status().is_success() {
+        return Err(format!("web_fetch: HTTP status {}", response.status().as_u16()).into());
+    }
+    let kind = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let html = matches!(kind.as_str(), "text/html" | "application/xhtml+xml");
+    let textual = html
+        || kind.starts_with("text/")
+        || matches!(
+            kind.as_str(),
+            "application/json" | "application/xml" | "application/javascript"
+        )
+        || kind.ends_with("+json")
+        || kind.ends_with("+xml");
+    if !textual {
+        return Err("web_fetch: unsupported content type".into());
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "web_fetch: response interrupted")?;
+        if chunk.len() > WEB_BODY - body.len() {
+            return Err("web_fetch: response exceeds 512 KiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&body);
+    let text = if html {
+        html_to_text(&text)
+    } else {
+        tidy_text(&text)
+    };
+    Ok(clip_chars(&text, max_chars))
+}
+
+/// The tag that starts at `<`: its name, whether it closes (`</`), and the index just past
+/// its `>` (the whole input when the `>` is missing). A quoted attribute value may hold `<`
+/// and `>`; the name runs to the first byte that is neither a letter, a digit nor `-`, so
+/// `</script-foo>` never closes a `<script>` block.
+struct Tag<'a> {
+    name: &'a str,
+    closing: bool,
+    end: usize,
+}
+
+/// `tail` must start with `<`; `None` when this `<` is literal text (`a < b`).
+fn tag_at(tail: &str) -> Option<Tag<'_>> {
+    let bytes = tail.as_bytes();
+    let second = *bytes.get(1)?;
+    if !(second.is_ascii_alphabetic() || matches!(second, b'/' | b'!' | b'?')) {
+        return None;
+    }
+    let closing = second == b'/';
+    let start = usize::from(closing) + 1;
+    let name_end = bytes[start..]
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
+        .map_or(bytes.len(), |at| start + at);
+    let mut quote = 0u8;
+    let end = bytes[start..]
+        .iter()
+        .position(|&b| {
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+                false
+            } else if matches!(b, b'"' | b'\'') {
+                quote = b;
+                false
+            } else {
+                b == b'>'
+            }
+        })
+        .map_or(bytes.len(), |at| start + at + 1);
+    Some(Tag {
+        name: &tail[start..name_end],
+        closing,
+        end,
+    })
+}
+
+/// Where a `<script>` or `<style>` block ends given the input after its opening tag: just
+/// past the `>` of its own end tag (`</name` followed by whitespace, `/` or `>`), the whole
+/// input when the `>` is missing, or `None` when the block is never closed.
+fn raw_end<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
+    let mut scan = rest;
+    while let Some(at) = scan.find("</") {
+        let tail = &scan[at..];
+        let after = tail[2..].get(..name.len())?;
+        let delimiter = tail[2 + name.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || matches!(c, '>' | '/'));
+        if delimiter && after.eq_ignore_ascii_case(name) {
+            return Some(tail[1..].find('>').map_or("", |end| &tail[end + 2..]));
+        }
+        scan = &tail[2..];
+    }
+    None
+}
+
+/// Whether dropping this tag leaves a line break: closing block elements and `<br>`.
+fn block_break(tag: &Tag<'_>) -> bool {
+    if tag.closing {
+        ["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]
+            .iter()
+            .any(|name| tag.name.eq_ignore_ascii_case(name))
+    } else {
+        tag.name.eq_ignore_ascii_case("br")
+    }
+}
+
+fn decode_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        _ if name.starts_with("#x") || name.starts_with("#X") => {
+            u32::from_str_radix(&name[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+        }
+        _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+/// Decodes the handful of entities that matter; an unknown or invalid one stays literal.
+/// The lookahead for `;` is bounded to the longest entity, so a page of bare `&` is linear.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let decoded = tail.as_bytes()[1..]
+            .iter()
+            .take(13)
+            .position(|&b| b == b';')
+            .and_then(|end| decode_entity(&tail[1..1 + end]).map(|char| (char, end + 2)));
+        match decoded {
+            Some((char, consumed)) => {
+                out.push(char);
+                rest = &tail[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Visible text of an HTML page in one pass: a comment, a `<script>` or `<style>` block is
+/// skipped where it starts, so a `<script>` inside a comment does not swallow the text after
+/// the comment and a comment inside a script does not end it early; tags are dropped with
+/// block breaks kept as newlines; entities are decoded last so escaped markup stays literal.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let Some(at) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("<!--") {
+            rest = rest[4..].find("-->").map_or("", |end| &rest[4 + end + 3..]);
+            continue;
+        }
+        let Some(tag) = tag_at(rest) else {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        rest = &rest[tag.end..];
+        let name = tag.name;
+        if !tag.closing
+            && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
+        {
+            rest = raw_end(
+                rest,
+                if name.eq_ignore_ascii_case("script") {
+                    "script"
+                } else {
+                    "style"
+                },
+            )
+            .unwrap_or("");
+        } else if block_break(&tag) {
+            out.push('\n');
+        }
+    }
+    tidy_text(&decode_entities(&out))
+}
+
+/// Control characters dropped (tabs become spaces), whitespace inside each line collapsed,
+/// empty lines removed.
+fn tidy_text(text: &str) -> String {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let clean: String = line
+            .chars()
+            .map(|c| if c == '\t' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
+        let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+    lines.join("\n")
+}
+
+/// At most `max_chars` characters and `OUTPUT_LIMIT - 16` bytes, with a marker when cut.
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    let mut out: String = text.chars().take(max_chars).collect();
+    let limit = OUTPUT_LIMIT - 16;
+    let cut_bytes = out.len() > limit;
+    if cut_bytes {
+        let mut end = limit;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    if cut_bytes || total > max_chars {
+        out.push_str("\n[truncated]");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::symlink, path::PathBuf, time::Instant};
+
+    struct Root(std::path::PathBuf);
+    impl Root {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lyon-tools-test-{}-{}",
+                std::process::id(),
+                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn tools(&self, write: bool, shell: bool) -> Tools {
+            Tools::new(&self.0, write, shell).unwrap()
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
+        tools.call(name, &args.to_string()).await
+    }
+    fn names(tools: &Tools) -> Vec<String> {
+        tools
+            .definitions()
+            .iter()
+            .map(|definition| definition["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn list(items: &[&str]) -> String {
+        json!(items).to_string()
+    }
+
+    fn tree(root: &Root) {
+        for dir in [
+            "src/nested",
+            "docs",
+            ".git",
+            "target/debug",
+            "node_modules/m",
+        ] {
+            std::fs::create_dir_all(root.0.join(dir)).unwrap();
+        }
+        for (path, content) in [
+            ("Cargo.toml", "[package]\n"),
+            ("build.rs", "fn build() {}\n"),
+            ("src/main.rs", "fn main() {}\nfn helper() {}\n"),
+            ("src/lib.rs", "pub fn library() {}\n"),
+            ("src/nested/util.rs", "fn util() {}\n"),
+            ("src/notes.txt", "no functions here\n"),
+            ("src/linked.rs", "fn linked() {}\n"),
+            ("docs/readme.md", "# Readme\n"),
+            (".git/config", "fn hidden()\n"),
+            ("target/debug/bin", "fn built()\n"),
+            ("node_modules/m/i.js", "fn js()\n"),
+        ] {
+            std::fs::write(root.0.join(path), content).unwrap();
+        }
+        std::fs::write(root.0.join("bin.dat"), b"fn\x00binary\n").unwrap();
+        symlink("main.rs", root.0.join("src/link.rs")).unwrap();
+        std::fs::hard_link(root.0.join("src/linked.rs"), root.0.join("hard.rs")).unwrap();
+    }
+
+    async fn find(tools: &Tools, pattern: &str) -> String {
+        call(tools, "find_files", json!({"pattern": pattern}))
+            .await
+            .unwrap()
+    }
+
+    async fn grep(tools: &Tools, args: Value) -> String {
+        call(tools, "grep_search", args).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn permissions_are_independent_and_enforced() {
+        let root = Root::new();
+        for write in [false, true] {
+            for shell in [false, true] {
+                let tools = root.tools(write, shell);
+                assert_eq!(tools.can_write(), write);
+                assert_eq!(tools.can_shell(), shell);
+                let definitions = tools.definitions();
+                assert_eq!(names(&tools), {
+                    let mut expected = vec!["read_file", "list_dir", "find_files", "grep_search"];
+                    if write {
+                        expected.extend(["write_file", "edit_file"]);
+                    }
+                    if shell {
+                        expected.push("shell");
+                    }
+                    expected
+                });
+                for definition in &definitions {
+                    assert_eq!(definition["type"], "function");
+                    assert_eq!(
+                        definition["function"]["parameters"]["additionalProperties"],
+                        false
+                    );
+                    for key in definition["function"]["parameters"]["required"]
+                        .as_array()
+                        .unwrap()
+                    {
+                        assert!(
+                            definition["function"]["parameters"]["properties"]
+                                .get(key.as_str().unwrap())
+                                .is_some()
+                        );
+                    }
+                }
+                assert_eq!(
+                    definition_required(&tools, "read_file"),
+                    json!(["path"]).to_string()
+                );
+                if write {
+                    assert_eq!(
+                        definition_required(&tools, "edit_file"),
+                        json!(["path"]).to_string()
+                    );
+                }
+                if shell {
+                    assert_eq!(
+                        definition_required(&tools, "shell"),
+                        json!(["command"]).to_string()
+                    );
+                }
+                assert_eq!(
+                    call(
+                        &tools,
+                        "write_file",
+                        json!({"path":"file", "content":"hello"})
+                    )
+                    .await
+                    .is_ok(),
+                    write
+                );
+                assert_eq!(
+                    call(
+                        &tools,
+                        "edit_file",
+                        json!({"path":"file", "target":"hello", "replacement":"hi"})
+                    )
+                    .await
+                    .is_ok(),
+                    write
+                );
+                assert_eq!(
+                    call(&tools, "shell", json!({"command":"printf hello"}))
+                        .await
+                        .is_ok(),
+                    shell
+                );
+                for (name, args) in [
+                    ("find_files", json!({"pattern":"file"})),
+                    ("grep_search", json!({"query":"hi"})),
+                ] {
+                    assert!(call(&tools, name, args).await.is_ok(), "{name}");
+                }
+            }
+        }
+        assert!(
+            call(&root.tools(true, true), "unknown", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(
+                &root.tools(true, true),
+                "read_file",
+                json!({"path":"file", "extra":true})
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    fn definition_required(tools: &Tools, name: &str) -> String {
+        tools
+            .definitions()
+            .iter()
+            .find(|definition| definition["function"]["name"] == name)
+            .unwrap()["function"]["parameters"]["required"]
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn files_stay_within_root_and_reject_links() {
+        let root = Root::new();
+        let outside = Root::new();
+        std::fs::write(outside.0.join("secret"), "untouched").unwrap();
+        symlink(&outside.0, root.0.join("escape")).unwrap();
+        symlink(outside.0.join("secret"), root.0.join("link")).unwrap();
+        std::fs::hard_link(outside.0.join("secret"), root.0.join("hardlink")).unwrap();
+        let tools = root.tools(true, false);
+        for path in [
+            "../secret",
+            "/etc/passwd",
+            "escape/secret",
+            "link",
+            "hardlink",
+        ] {
+            assert!(
+                call(&tools, "read_file", json!({"path":path}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+            assert!(
+                call(
+                    &tools,
+                    "write_file",
+                    json!({"path":path,"content":"changed"})
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+            assert!(
+                call(
+                    &tools,
+                    "edit_file",
+                    json!({"path":path,"target":"untouched","replacement":"changed"})
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            call(
+                &tools,
+                "write_file",
+                json!({"path":"hardlink","content":"changed"})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.0.join("secret")).unwrap(),
+            "untouched"
+        );
+        assert!(
+            call(&tools, "list_dir", json!({"path":"escape"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(
+                &tools,
+                "grep_search",
+                json!({"query":"untouched", "path":"escape"})
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            call(&tools, "grep_search", json!({"query":"untouched"}))
+                .await
+                .unwrap(),
+            "No matches."
+        );
+        assert_eq!(find(&tools, "secret").await, list(&[]));
+        assert!(
+            call(
+                &tools,
+                "write_file",
+                json!({"path":".","content":"changed"})
+            )
+            .await
+            .is_err()
+        );
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"sub/file","content":"hello λ"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"sub/file"}))
+                .await
+                .unwrap(),
+            "hello λ"
+        );
+        assert_eq!(
+            call(&tools, "list_dir", json!({"path":"sub"}))
+                .await
+                .unwrap(),
+            "[\"file\"]"
+        );
+        assert_eq!(find(&tools, "file").await, list(&["sub/file"]));
+        assert_eq!(find(&tools, "b/fi").await, list(&["sub/file"]));
+        assert_eq!(
+            grep(&tools, json!({"query":"hello λ"})).await,
+            "sub/file:1: hello λ\n"
+        );
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"sub/file","content":"replacement"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("sub/file")).unwrap(),
+            "replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn output_and_write_sizes_are_bounded() {
+        let root = Root::new();
+        let tools = root.tools(true, true);
+        std::fs::write(root.0.join("large"), vec![b'a'; OUTPUT_LIMIT + 1]).unwrap();
+        assert!(
+            call(&tools, "read_file", json!({"path":"large"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(
+                &tools,
+                "write_file",
+                json!({"path":"new","content":"a".repeat(WRITE_LIMIT+1)})
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.0.join("new").exists());
+        assert!(
+            call(&tools, "shell", json!({"command":"yes x"}))
+                .await
+                .is_err()
+        );
+        std::fs::write(root.0.join("lines"), "\n".repeat(OUTPUT_LIMIT)).unwrap();
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"lines"}))
+                .await
+                .unwrap()
+                .len(),
+            OUTPUT_LIMIT
+        );
+        let error = call(&tools, "read_file", json!({"path":"lines", "start_line":1}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines", "start_line":1, "end_line":2})
+            )
+            .await
+            .unwrap(),
+            "1: \n2: \n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_ranges_are_numbered() {
+        let root = Root::new();
+        std::fs::write(
+            root.0.join("long"),
+            format!("{}\ntail", "a".repeat(OUTPUT_LIMIT + 1)),
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                &root.tools(false, false),
+                "read_file",
+                json!({"path":"long","start_line":2})
+            )
+            .await
+            .unwrap(),
+            "2: tail\n"
+        );
+        std::fs::write(root.0.join("lines.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(root.0.join("bare.txt"), "a\nb").unwrap();
+        std::fs::write(root.0.join("empty.txt"), "").unwrap();
+        let tools = root.tools(false, false);
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"lines.txt"}))
+                .await
+                .unwrap(),
+            "one\ntwo\nthree\nfour\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines.txt", "start_line":2})
+            )
+            .await
+            .unwrap(),
+            "2: two\n3: three\n4: four\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines.txt", "end_line":2})
+            )
+            .await
+            .unwrap(),
+            "1: one\n2: two\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines.txt", "start_line":2, "end_line":3})
+            )
+            .await
+            .unwrap(),
+            "2: two\n3: three\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines.txt", "start_line":2, "end_line":2})
+            )
+            .await
+            .unwrap(),
+            "2: two\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"lines.txt", "start_line":9})
+            )
+            .await
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"bare.txt", "end_line":9})
+            )
+            .await
+            .unwrap(),
+            "1: a\n2: b\n"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"empty.txt", "start_line":1})
+            )
+            .await
+            .unwrap(),
+            ""
+        );
+        for args in [
+            json!({"path":"lines.txt", "start_line":0}),
+            json!({"path":"lines.txt", "end_line":-1}),
+            json!({"path":"lines.txt", "end_line":1.5}),
+            json!({"path":"lines.txt", "start_line":"1"}),
+            json!({"path":"lines.txt", "start_line":null}),
+            json!({"path":"lines.txt", "start_line":3, "end_line":2}),
+        ] {
+            let error = call(&tools, "read_file", args.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("read_file"), "{args}: {error}");
+        }
+        let error = call(
+            &tools,
+            "read_file",
+            json!({"path":"missing.txt", "start_line":1}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("exist"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn write_file_creates_missing_directories_without_following_links() {
+        let root = Root::new();
+        let outside = Root::new();
+        symlink(&outside.0, root.0.join("escape")).unwrap();
+        symlink(root.0.join("real"), root.0.join("alias")).unwrap();
+        let tools = root.tools(true, false);
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"a/b/c.txt","content":"deep"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("a/b/c.txt")).unwrap(),
+            "deep"
+        );
+        let mode = std::fs::metadata(root.0.join("a/b"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode & 0o700, 0o700, "{mode:o}");
+        assert_eq!(
+            call(&tools, "list_dir", json!({"path":"a"})).await.unwrap(),
+            "[\"b\"]"
+        );
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"a/b/./d.txt","content":"dot"}),
+        )
+        .await
+        .unwrap();
+        assert!(root.0.join("a/b/d.txt").is_file());
+        for path in ["escape/new/x.txt", "alias/x.txt", "a/b/c.txt/x.txt"] {
+            assert!(
+                call(&tools, "write_file", json!({"path":path,"content":"x"}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+        assert!(
+            std::fs::symlink_metadata(root.0.join("alias"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!root.0.join("real").exists());
+        assert!(
+            call(
+                &tools,
+                "write_file",
+                json!({"path":"skipped/dir/file","content":"a".repeat(WRITE_LIMIT + 1)})
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.0.join("skipped").exists());
+        std::fs::set_permissions(root.0.join("a/b/c.txt"), PermissionsExt::from_mode(0o600))
+            .unwrap();
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"a/b/c.txt","content":"again"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.0.join("a/b/c.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(root.0.join("a/b/d.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writes_also_work_on_a_multi_thread_runtime() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        call(
+            &tools,
+            "write_file",
+            json!({"path":"deep/dir/file","content":"one two"}),
+        )
+        .await
+        .unwrap();
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"deep/dir/file","target":"two","replacement":"three"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"deep/dir/file","start_line":1})
+            )
+            .await
+            .unwrap(),
+            "1: one three\n"
+        );
+        assert_eq!(find(&tools, "deep/**").await, list(&["deep/dir/file"]));
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_preserve_both_replacements() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("shared");
+        std::fs::write(&path, format!("left{}right", " ".repeat(500_000))).unwrap();
+        let edit = |target: &str| {
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"shared","target":target,"replacement":target.to_uppercase()}),
+            )
+        };
+        tokio::try_join!(edit("left"), edit("right")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("LEFT{}RIGHT", " ".repeat(500_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_is_exact_and_all_or_nothing() {
+        let root = Root::new();
+        let path = root.0.join("code.rs");
+        std::fs::write(&path, "alpha beta alpha\n").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+        let tools = root.tools(true, false);
+        let edit = |args: Value| call(&tools, "edit_file", args);
+        assert_eq!(
+            edit(json!({"path":"code.rs","target":"beta","replacement":"gamma"}))
+                .await
+                .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha gamma alpha\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let error = edit(json!({"path":"code.rs","target":"alpha","replacement":"x"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("2 times"), "{error}");
+        let error = edit(json!({"path":"code.rs","target":"Alpha","replacement":"x"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("0 times"), "{error}");
+        assert_eq!(
+            edit(json!({"path":"code.rs","edits":[{"target":"alpha gamma","replacement":"first"},{"target":"alpha","replacement":"second"}]}))
+                .await
+                .unwrap(),
+            "File edited."
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first second\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(edit(json!({"path":"code.rs","edits":[{"target":"first","replacement":"aaa"},{"target":"aa","replacement":"b"}]})).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let error = edit(json!({"path":"code.rs","edits":[{"target":"first","replacement":"1"},{"target":"missing","replacement":"2"}]}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("edit 2"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            edit(json!({"path":"code.rs","target":" ","replacement":""}))
+                .await
+                .unwrap(),
+            "File edited."
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "firstsecond\n");
+        for args in [
+            json!({"path":"code.rs"}),
+            json!({"path":"code.rs","target":"a"}),
+            json!({"path":"code.rs","target":"a","replacement":"b","edits":[{"target":"c","replacement":"d"}]}),
+            json!({"path":"code.rs","target":"","replacement":"b"}),
+            json!({"path":"code.rs","edits":[]}),
+            json!({"path":"code.rs","edits":[{"target":"first"}]}),
+            json!({"path":"code.rs","edits":[{"target":"","replacement":"b"}]}),
+            json!({"path":"code.rs","edits":"x"}),
+            json!({"path":"code.rs","target":"first","replacement":1}),
+        ] {
+            let error = edit(args.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("edit_file"), "{args}: {error}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "firstsecond\n");
+        assert!(
+            edit(json!({"path":"nope/x.rs","target":"a","replacement":"b"}))
+                .await
+                .is_err()
+        );
+        assert!(!root.0.join("nope").exists());
+        let outside = Root::new();
+        std::fs::write(outside.0.join("secret"), "keep me\n").unwrap();
+        symlink(outside.0.join("secret"), root.0.join("link.rs")).unwrap();
+        std::fs::hard_link(outside.0.join("secret"), root.0.join("hard.rs")).unwrap();
+        for path in ["link.rs", "hard.rs"] {
+            assert!(
+                edit(json!({"path":path,"target":"keep","replacement":"lost"}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.0.join("secret")).unwrap(),
+            "keep me\n"
+        );
+        let error = call(
+            &root.tools(false, false),
+            "edit_file",
+            json!({"path":"code.rs","target":"first","replacement":"never"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("permission"), "{error}");
+        let full = format!("{}MARKER", "x".repeat(WRITE_LIMIT - 100));
+        std::fs::write(&path, &full).unwrap();
+        let error = edit(json!({"path":"code.rs","target":"MARKER","replacement":"y".repeat(200)}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+        std::fs::write(&path, "b".repeat(WRITE_LIMIT + 1)).unwrap();
+        let error = edit(json!({"path":"code.rs","target":"c","replacement":"d"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        let mut left: Vec<_> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["code.rs", "hard.rs", "link.rs"],
+            "temporary files left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_files_matches_sorted_and_skips_unsafe_trees() {
+        let root = Root::new();
+        tree(&root);
+        let tools = root.tools(false, false);
+        let sources = list(&[
+            "build.rs",
+            "src/lib.rs",
+            "src/main.rs",
+            "src/nested/util.rs",
+        ]);
+        let under_src = list(&[
+            "src/lib.rs",
+            "src/main.rs",
+            "src/nested/util.rs",
+            "src/notes.txt",
+        ]);
+        assert_eq!(find(&tools, "*.rs").await, sources);
+        assert_eq!(find(&tools, "**/*.rs").await, sources);
+        assert_eq!(find(&tools, "?ain.rs").await, list(&["src/main.rs"]));
+        assert_eq!(
+            find(&tools, "src/*.rs").await,
+            list(&["src/lib.rs", "src/main.rs"])
+        );
+        assert_eq!(
+            find(&tools, "src/**/*.rs").await,
+            list(&["src/lib.rs", "src/main.rs", "src/nested/util.rs"])
+        );
+        assert_eq!(find(&tools, "src/**").await, under_src);
+        assert_eq!(
+            find(&tools, "**").await,
+            list(&[
+                "Cargo.toml",
+                "bin.dat",
+                "build.rs",
+                "docs/readme.md",
+                "src/lib.rs",
+                "src/main.rs",
+                "src/nested/util.rs",
+                "src/notes.txt"
+            ])
+        );
+        assert_eq!(find(&tools, "**/*.md").await, list(&["docs/readme.md"]));
+        assert_eq!(find(&tools, "*.toml").await, list(&["Cargo.toml"]));
+        assert_eq!(find(&tools, "main").await, list(&["src/main.rs"]));
+        assert_eq!(find(&tools, "readme").await, list(&["docs/readme.md"]));
+        assert_eq!(find(&tools, "src/").await, under_src);
+        assert_eq!(
+            find(&tools, "nested/util").await,
+            list(&["src/nested/util.rs"])
+        );
+        assert_eq!(find(&tools, "bin").await, list(&["bin.dat"]));
+        for hidden in [
+            "config",
+            "hidden",
+            "built",
+            "debug",
+            "node_modules",
+            "link",
+            "linked",
+            "hard",
+            "no-such-file",
+        ] {
+            assert_eq!(find(&tools, hidden).await, list(&[]), "{hidden}");
+        }
+        for args in [
+            json!({"pattern":""}),
+            json!({"pattern":"x","path":"src"}),
+            json!({"query":"x"}),
+            json!({"pattern":1}),
+        ] {
+            let error = call(&tools, "find_files", args.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("find_files"), "{args}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_search_reports_lines_and_skips_unsafe_files() {
+        let root = Root::new();
+        for dir in SKIPPED_NAMES {
+            std::fs::create_dir_all(root.0.join("nested").join(dir)).unwrap();
+            let path = format!("nested/{dir}/skip.txt");
+            std::fs::write(root.0.join(&path), "excluded").unwrap();
+            assert_eq!(
+                grep(
+                    &root.tools(false, false),
+                    json!({"query":"excluded","path":path})
+                )
+                .await,
+                "No matches."
+            );
+        }
+        tree(&root);
+        std::fs::write(root.0.join("big.log"), vec![b'z'; WRITE_LIMIT + 1]).unwrap();
+        std::fs::write(root.0.join("edge.txt"), "fn first\nfn second\r\nlast fn").unwrap();
+        let tools = root.tools(false, false);
+        let hits = concat!(
+            "build.rs:1: fn build() {}\n",
+            "edge.txt:1: fn first\n",
+            "edge.txt:2: fn second\n",
+            "src/lib.rs:1: pub fn library() {}\n",
+            "src/main.rs:1: fn main() {}\n",
+            "src/main.rs:2: fn helper() {}\n",
+            "src/nested/util.rs:1: fn util() {}\n",
+        );
+        let note = format!(
+            "[skipped 1 files larger than {} MiB]\n",
+            WRITE_LIMIT / (1024 * 1024)
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"fn "})).await,
+            format!("{hits}{note}")
+        );
+        let bare = hits.replacen(
+            "edge.txt:2: fn second\n",
+            "edge.txt:2: fn second\nedge.txt:3: last fn\n",
+            1,
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"fn"})).await,
+            format!("{bare}{note}")
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"fn ","path":"src"})).await,
+            "src/lib.rs:1: pub fn library() {}\nsrc/main.rs:1: fn main() {}\nsrc/main.rs:2: fn helper() {}\nsrc/nested/util.rs:1: fn util() {}\n"
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"fn ","path":"./src/nested"})).await,
+            "src/nested/util.rs:1: fn util() {}\n"
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"fn ","path":"src/main.rs"})).await,
+            "src/main.rs:1: fn main() {}\nsrc/main.rs:2: fn helper() {}\n"
+        );
+        assert_eq!(grep(&tools, json!({"query":"LIBRARY"})).await, note.clone());
+        assert_eq!(
+            grep(&tools, json!({"query":"LIBRARY","path":"src"})).await,
+            "No matches."
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"LiBrArY","case_insensitive":true})).await,
+            format!("src/lib.rs:1: pub fn library() {{}}\n{note}")
+        );
+        assert_eq!(
+            grep(
+                &tools,
+                json!({"query":"fn ","case_insensitive":true,"path":"src/main.rs"})
+            )
+            .await,
+            "src/main.rs:1: fn main() {}\nsrc/main.rs:2: fn helper() {}\n"
+        );
+        for hidden in ["hidden", "built", "js(", "linked", "binary", "zzzz"] {
+            assert_eq!(
+                grep(&tools, json!({"query": hidden})).await,
+                note,
+                "{hidden}"
+            );
+        }
+        for args in [
+            json!({"query":""}),
+            json!({"query":"fn","case_insensitive":"true"}),
+            json!({"query":"fn","path":1}),
+            json!({"query":"fn","pattern":"x"}),
+            json!({"fn":"fn"}),
+        ] {
+            let error = call(&tools, "grep_search", args.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("grep_search"), "{args}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn searches_are_bounded_in_output_and_depth() {
+        let root = Root::new();
+        let tools = root.tools(false, false);
+        for index in 0..1500 {
+            std::fs::write(root.0.join(format!("f{index:04}{}", "x".repeat(48))), "").unwrap();
+        }
+        let error = call(&tools, "find_files", json!({"pattern":"f"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(
+            find(&tools, "f0001").await,
+            json!([format!("f0001{}", "x".repeat(48))]).to_string()
+        );
+        let mut many = String::new();
+        for _ in 0..2000 {
+            many.push_str(&format!("{} needle\n", "y".repeat(40)));
+        }
+        std::fs::write(root.0.join("many.txt"), many).unwrap();
+        let error = call(&tools, "grep_search", json!({"query":"needle"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        let mut deep = root.0.clone();
+        for _ in 0..DEPTH_LIMIT + 2 {
+            deep.push("d");
+            std::fs::create_dir(&deep).unwrap();
+        }
+        std::fs::write(deep.join("deep.txt"), "bottom").unwrap();
+        for (name, args) in [
+            ("find_files", json!({"pattern":"deep"})),
+            ("grep_search", json!({"query":"bottom"})),
+        ] {
+            let error = call(&tools, name, args).await.unwrap_err();
+            assert!(error.to_string().contains("depth"), "{name}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_has_clean_environment_and_correct_cwd() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let result: Value = serde_json::from_str(
+            &call(&tools, "shell", json!({"command":"env"}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["status"], 0);
+        for line in result["stdout"].as_str().unwrap().lines() {
+            assert!(
+                line.starts_with("PATH=") || line.starts_with("PWD="),
+                "unexpected inherited variable: {}",
+                line.split('=').next().unwrap()
+            );
+        }
+        let result: Value = serde_json::from_str(
+            &call(
+                &tools,
+                "shell",
+                json!({"command":"pwd; printf problem >&2; exit 7"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["stdout"], format!("{}\n", root.0.display()));
+        assert_eq!(result["stderr"], "problem");
+        assert_eq!(result["status"], 7);
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_secs_is_optional_and_bounded() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        for args in [
+            json!({"command":"true","timeout_secs":0}),
+            json!({"command":"true","timeout_secs":61}),
+            json!({"command":"true","timeout_secs":-1}),
+            json!({"command":"true","timeout_secs":2.5}),
+            json!({"command":"true","timeout_secs":"5"}),
+        ] {
+            let error = call(&tools, "shell", args.clone()).await.unwrap_err();
+            assert!(
+                error.to_string().contains("timeout_secs"),
+                "{args}: {error}"
+            );
+        }
+        let started = Instant::now();
+        let error = call(
+            &tools,
+            "shell",
+            json!({"command":"sleep 20","timeout_secs":1}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            call(
+                &tools,
+                "shell",
+                json!({"command":"printf ok","timeout_secs":60})
+            )
+            .await
+            .unwrap(),
+            json!({"status":0,"stdout":"ok","stderr":""}).to_string()
+        );
+        assert_eq!(
+            call(&tools, "shell", json!({"command":"printf bare"}))
+                .await
+                .unwrap(),
+            json!({"status":0,"stdout":"bare","stderr":""}).to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_background_descendants() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let task = tokio::spawn(async move {
+            call(&tools, "shell", json!({"command":"(sleep 1; printf leaked > escaped) & printf ready > ready; wait"})).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.0.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !root.0.join("escaped").exists(),
+            "background descendant survived cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_kills_background_descendants() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let error = call(
+            &tools,
+            "shell",
+            json!({"command":"(sleep 11; printf leaked > escaped) & wait"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!root.0.join("escaped").exists());
+    }
+
+    fn read_absolute(path: &Path) -> crate::Result<String> {
+        let mut text = String::new();
+        open_absolute(path)?.take(64).read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    #[test]
+    fn open_absolute_reads_only_plain_single_link_files() {
+        let root = Root::new();
+        let outside = Root::new();
+        std::fs::create_dir_all(root.0.join("nested/dir")).unwrap();
+        std::fs::write(root.0.join("nested/dir/file.txt"), "absolute").unwrap();
+        std::fs::write(outside.0.join("secret"), "hidden").unwrap();
+        symlink("nested/dir/file.txt", root.0.join("link.txt")).unwrap();
+        symlink(outside.0.join("secret"), root.0.join("escape")).unwrap();
+        symlink(root.0.join("nested"), root.0.join("alias")).unwrap();
+
+        let file = root.0.join("nested/dir/file.txt");
+        assert_eq!(read_absolute(&file).unwrap(), "absolute");
+        assert_eq!(
+            read_absolute(&root.0.join("nested/./dir/file.txt")).unwrap(),
+            "absolute"
+        );
+        assert_eq!(
+            read_absolute(&root.0.join("nested/dir/file.txt/")).unwrap(),
+            "absolute"
+        );
+        let dir = open_absolute_dir(&root.0.join("nested/dir")).unwrap();
+        let mut listed: Vec<_> = read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["file.txt"]);
+        assert!(open_absolute_dir(&root.0.join("nested/dir/file.txt")).is_err());
+        assert!(open_absolute_dir(&root.0.join("alias")).is_err());
+        assert!(open_absolute_dir(&root.0.join("missing")).is_err());
+        assert!(open_absolute_dir(Path::new("/")).is_ok());
+        std::fs::write(root.0.join("other.txt"), "other").unwrap();
+        std::fs::hard_link(root.0.join("other.txt"), root.0.join("hard.txt")).unwrap();
+        for path in [
+            root.0.join("link.txt"),
+            root.0.join("alias/dir/file.txt"),
+            root.0.join("alias"),
+            root.0.join("escape/secret"),
+            root.0.join("hard.txt"),
+            root.0.join("nested"),
+            root.0.join("nested/dir"),
+            root.0.join("missing.txt"),
+            root.0.join("nested/dir/../dir/file.txt"),
+            root.0.join("nested/dir/file.txt/x"),
+            Path::new("/").to_path_buf(),
+            Path::new("nested/dir/file.txt").to_path_buf(),
+            Path::new("").to_path_buf(),
+        ] {
+            assert!(open_absolute(&path).is_err(), "{}", path.display());
+        }
+        let error = open_absolute(&root.0.join("missing.txt")).unwrap_err();
+        assert!(error.to_string().contains("exist"), "{error}");
+        let error = open_absolute(&root.0.join("hard.txt")).unwrap_err();
+        assert!(error.to_string().contains("hardlinked"), "{error}");
+        let error = open_absolute(&root.0.join("link.txt")).unwrap_err();
+        assert!(error.to_string().contains("os error 40"), "{error}");
+        let error = open_absolute(&root.0.join("alias/dir/file.txt")).unwrap_err();
+        assert!(error.to_string().contains("os error 20"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("alias/dir/file.txt")).unwrap(),
+            "absolute"
+        );
+        let error = open_absolute(&root.0.join("nested")).unwrap_err();
+        assert!(error.to_string().contains("non-regular"), "{error}");
+        let error = open_absolute(&root.0.join("nested/dir/../dir/file.txt")).unwrap_err();
+        assert!(error.to_string().contains("traverse"), "{error}");
+        let error = open_absolute(Path::new("nested/dir/file.txt")).unwrap_err();
+        assert!(error.to_string().contains("absolute"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(outside.0.join("secret")).unwrap(),
+            "hidden"
+        );
+    }
+
+    fn config_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("lyon-config-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_config_creates_private_directories_and_replaces_files_in_place() {
+        let xdg = config_root("write");
+        std::fs::set_permissions(&xdg, PermissionsExt::from_mode(0o755)).unwrap();
+        let before = mode(&xdg);
+        let dir = xdg.join("lyon-rust");
+        let profiles = dir.join("profiles.json");
+
+        atomic_config(&profiles, b"{\"profiles\":{}}\n").unwrap();
+        assert_eq!(std::fs::read(&profiles).unwrap(), b"{\"profiles\":{}}\n");
+        assert_eq!(mode(&profiles), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&xdg), before, "the XDG root keeps its mode");
+
+        let key = dir.join("keys").join("openai.key");
+        atomic_config(&key, b"sk-fixture\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "sk-fixture\n");
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(mode(&dir.join("keys")), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(
+            entries(&dir),
+            ["keys", "profiles.json"],
+            "no temporary file left behind"
+        );
+
+        std::fs::set_permissions(&profiles, PermissionsExt::from_mode(0o644)).unwrap();
+        atomic_config(&profiles, b"{\"default\":\"a\"}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&profiles).unwrap(),
+            "{\"default\":\"a\"}\n"
+        );
+        assert_eq!(mode(&profiles), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "sk-fixture\n");
+        assert_eq!(entries(&dir), ["keys", "profiles.json"]);
+
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+        atomic_config(&dir.join("mcp.json"), b"{}\n").unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&xdg), before);
+        assert_eq!(mode(&dir.join("keys")), 0o700);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn atomic_config_refuses_links_hardlinks_and_non_files_without_touching_them() {
+        let xdg = config_root("refuse");
+        let dir = xdg.join("lyon-rust");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = config_root("outside");
+        std::fs::write(outside.join("secret"), "untouched").unwrap();
+        std::fs::write(dir.join("profiles.json"), "original").unwrap();
+
+        symlink(&dir, xdg.join("alias")).unwrap();
+        symlink(xdg.join("nowhere"), xdg.join("dangling")).unwrap();
+        for path in ["alias/profiles.json", "dangling/lyon-rust/mcp.json"] {
+            let error = atomic_config(&xdg.join(path), b"{}")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("os error 20") || error.contains("os error 40"),
+                "{path}: {error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("profiles.json")).unwrap(),
+            "original"
+        );
+        assert!(!xdg.join("nowhere").exists());
+        std::fs::remove_file(xdg.join("alias")).unwrap();
+        std::fs::remove_file(xdg.join("dangling")).unwrap();
+
+        symlink(outside.join("secret"), dir.join("mcp.json")).unwrap();
+        let error = atomic_config(&dir.join("mcp.json"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "untouched"
+        );
+        assert!(
+            std::fs::symlink_metadata(dir.join("mcp.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_file(dir.join("mcp.json")).unwrap();
+
+        std::fs::write(dir.join("real.json"), "original").unwrap();
+        std::fs::hard_link(dir.join("real.json"), dir.join("mcp.json")).unwrap();
+        let error = atomic_config(&dir.join("mcp.json"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("hardlinked"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mcp.json")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("real.json")).unwrap(),
+            "original"
+        );
+        std::fs::remove_file(dir.join("real.json")).unwrap();
+        std::fs::remove_file(dir.join("mcp.json")).unwrap();
+
+        std::fs::create_dir(dir.join("mcp.json")).unwrap();
+        let error = atomic_config(&dir.join("mcp.json"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("non-regular"), "{error}");
+        assert!(dir.join("mcp.json").is_dir());
+        std::fs::remove_dir(dir.join("mcp.json")).unwrap();
+
+        for path in [
+            Path::new("/").to_path_buf(),
+            Path::new("").to_path_buf(),
+            Path::new("lyon-rust/mcp.json").to_path_buf(),
+            xdg.join("lyon-rust/../lyon-rust/mcp.json"),
+        ] {
+            assert!(atomic_config(&path, b"{}").is_err(), "{}", path.display());
+        }
+        let error = atomic_config(Path::new("lyon-rust/mcp.json"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("absolute"), "{error}");
+        let error = atomic_config(Path::new("/"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("file"), "{error}");
+        let error = atomic_config(&xdg.join("lyon-rust/../lyon-rust/mcp.json"), b"{}").unwrap_err();
+        assert!(error.to_string().contains("traverse"), "{error}");
+
+        assert_eq!(
+            entries(&dir),
+            ["profiles.json"],
+            "no temporary file left behind"
+        );
+        assert_eq!(entries(&xdg), ["lyon-rust"]);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret")).unwrap(),
+            "untouched"
+        );
+        std::fs::remove_dir_all(&xdg).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn config_lock_serialises_read_modify_write_across_threads() {
+        let xdg = config_root("lock");
+        let path = xdg.join("lyon-rust/mcp.json");
+        let workers = 4;
+        let rounds = 25;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        let lock = config_lock(&path).unwrap();
+                        let current = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|text| text.trim().parse::<u64>().ok())
+                            .unwrap_or(0);
+                        atomic_config(&path, format!("{}\n", current + 1).as_bytes()).unwrap();
+                        drop(lock);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            (workers * rounds).to_string(),
+            "every increment must survive the concurrent read-modify-write"
+        );
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            mode(&xdg.join("lyon-rust")),
+            0o700,
+            "the lock creates a private directory"
+        );
+        assert_eq!(entries(&xdg.join("lyon-rust")), ["mcp.json"]);
+        symlink(xdg.join("lyon-rust"), xdg.join("alias")).unwrap();
+        let error = config_lock(&xdg.join("alias/mcp.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("os error 20") || error.contains("os error 40"),
+            "{error}"
+        );
+        std::fs::remove_file(xdg.join("alias")).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn completions_rank_fuzzy_matches_and_skip_unsafe_entries() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = Root::new();
+        tree(&root);
+        let outside = Root::new();
+        symlink(&outside.0, root.0.join("escape")).unwrap();
+        symlink("main.rs", root.0.join("@ mention.rs")).unwrap();
+        std::fs::create_dir_all(root.0.join(".hidden")).unwrap();
+        std::fs::write(root.0.join(".hidden/config"), "").unwrap();
+        std::fs::create_dir_all(root.0.join("中文")).unwrap();
+        std::fs::write(root.0.join("中文/文件.rs"), "").unwrap();
+        std::fs::write(root.0.join("-notes.md"), "").unwrap();
+        std::fs::write(root.0.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")), "").unwrap();
+        let tools = root.tools(false, false);
+
+        assert_eq!(tools.completions("@src/ma"), ["src/main.rs"]);
+        assert_eq!(tools.completions("src/ma"), ["src/main.rs"]);
+        assert_eq!(tools.completions("main"), ["src/main.rs"]);
+        assert_eq!(tools.completions("scm"), ["src/main.rs"]);
+        assert_eq!(tools.completions("ut"), ["src/nested/util.rs"]);
+        assert_eq!(tools.completions("nested"), ["src/nested/util.rs"]);
+        assert_eq!(tools.completions("文件"), ["中文/文件.rs"]);
+        assert_eq!(tools.completions("hid"), [".hidden/config"]);
+        assert_eq!(tools.completions("-"), ["-notes.md"]);
+        assert_eq!(tools.completions("mention"), Vec::<String>::new());
+        assert_eq!(
+            tools.completions("rs"),
+            [
+                "build.rs",
+                "src/lib.rs",
+                "src/main.rs",
+                "中文/文件.rs",
+                "src/nested/util.rs",
+                "src/notes.txt",
+            ]
+        );
+        assert_eq!(tools.completions("lib"), ["src/lib.rs"]);
+        assert_eq!(tools.completions("LiB"), Vec::<String>::new());
+        assert_eq!(tools.completions("no-such-file"), Vec::<String>::new());
+        for hidden in ["debug", "built", "i.js", "linked", "link", "escape", "bad"] {
+            assert_eq!(tools.completions(hidden), Vec::<String>::new(), "{hidden}");
+        }
+        let all = [
+            "bin.dat",
+            "build.rs",
+            "-notes.md",
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/main.rs",
+            "src/notes.txt",
+            ".hidden/config",
+            "docs/readme.md",
+            "中文/文件.rs",
+            "src/nested/util.rs",
+        ];
+        assert_eq!(tools.completions(""), all);
+        assert_eq!(tools.completions("@"), all);
+        assert_eq!(tools.completions("@\u{7}\n"), all);
+
+        let mut long = root.0.clone();
+        for _ in 0..6 {
+            long.push("d".repeat(200));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        std::fs::write(long.join("deep.txt"), "").unwrap();
+        assert_eq!(tools.completions("deep"), Vec::<String>::new());
+        for index in 0..450 {
+            std::fs::write(root.0.join(format!("f{index:03}.txt")), "").unwrap();
+        }
+        let some = tools.completions("f0");
+        assert_eq!(some.len(), 171, "{}", some.len());
+        assert_eq!(some[99], "f099.txt");
+        assert_eq!(some[100], "f100.txt");
+        assert_eq!(some[139], "f409.txt");
+        assert_eq!(some[140], "f110.txt");
+        assert_eq!(some[170], "f440.txt");
+        let many = tools.completions("f");
+        assert_eq!(many.len(), 200, "{}", many.len());
+        assert_eq!(many[0], "f000.txt");
+        assert_eq!(many[199], "f199.txt");
+        let every = tools.completions("");
+        assert_eq!(every.len(), 200);
+        assert_eq!(every[0], "bin.dat");
+        assert_eq!(every[199], "f197.txt");
+        assert_eq!(tools.completions(&"\u{7}".repeat(10)), every);
+    }
+
+    /// Binds a loopback listener that serves one connection: it reads the whole request,
+    /// then writes `reply` (`None` → it holds the connection open for a while instead) and
+    /// closes. Returns the URL of the listener.
+    fn serve_once(reply: Option<Vec<u8>>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut byte = [0u8];
+            while !request.ends_with(b"\r\n\r\n") && socket.read_exact(&mut byte).is_ok() {
+                request.push(byte[0]);
+            }
+            let length: usize = String::from_utf8_lossy(&request)
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            let _ = socket.read_exact(&mut vec![0; length]);
+            if let Some(reply) = reply {
+                let _ = socket.write_all(&reply);
+            } else {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        });
+        url
+    }
+
+    fn raw_response(
+        status: &str,
+        content_type: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut head = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n");
+        for (name, value) in extra {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut reply = head.into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    fn plain_client() -> Client {
+        Client::builder().redirect(Policy::none()).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn web_fetch_validates_urls_and_blocks_non_public_targets() {
+        let prefix = "https://example.com/";
+        for raw in [
+            "http://example.com/".to_owned(),
+            "https://user:pw@example.com/".to_owned(),
+            "https://:443/".to_owned(),
+            "https://example.com/\n".to_owned(),
+            format!("{prefix}{}", "a".repeat(WEB_URL_LIMIT + 1 - prefix.len())),
+        ] {
+            assert!(web_url(&raw).is_err(), "{raw:?}");
+        }
+        let long = format!("{prefix}{}", "a".repeat(WEB_URL_LIMIT - prefix.len()));
+        assert!(web_url(&long).is_ok());
+        for (ip, public) in [
+            ("127.0.0.1", false),
+            ("10.1.2.3", false),
+            ("172.16.0.1", false),
+            ("172.31.255.255", false),
+            ("192.168.1.1", false),
+            ("169.254.1.1", false),
+            ("0.0.0.0", false),
+            ("100.64.0.1", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("fc00::1", false),
+            ("::ffff:192.168.1.1", false),
+            ("::192.168.1.1", false),
+            ("::ffff:8.8.8.8", true),
+            ("64:ff9b::a00:1", false),
+            ("2002:c0a8:101::1", false),
+            ("2002:808:808::1", true),
+            ("2001::1", false),
+            ("2001:db8::1", false),
+            ("fec0::1", false),
+            ("2001:4860::8888", true),
+            ("224.0.0.1", false),
+            ("255.255.255.255", false),
+            ("192.0.2.1", false),
+            ("198.51.100.1", false),
+            ("203.0.113.1", false),
+            ("192.88.99.1", false),
+            ("240.0.0.1", false),
+            ("8.8.8.8", true),
+            ("172.32.0.1", true),
+            ("1.1.1.1", true),
+            ("2606:4700::111", true),
+        ] {
+            assert_eq!(is_public(ip.parse().unwrap()), public, "{ip}");
+        }
+        let summary = |raw: &str| web_url(raw).ok().map(|url| web_summary(&url));
+        assert_eq!(
+            summary("https://example.com:9/docs/index.html?sig=abc&x=1#frag").as_deref(),
+            Some("https://example.com:9/docs/index.html?…")
+        );
+        assert_eq!(
+            summary("https://example.com:443/").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            summary("https://[2606:4700::111]:8443/a?b").as_deref(),
+            Some("https://[2606:4700::111]:8443/a?…")
+        );
+        assert_eq!(summary("https://user:pw@example.com/"), None);
+        let root = Root::new();
+        for host in ["127.0.0.1", "localhost"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("https://{host}:{}/", listener.local_addr().unwrap().port());
+            let tools = root.tools(false, false).with_web(true);
+            let error = call(&tools, "web_fetch", json!({"url": url}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "web_fetch: address is not public");
+            assert!(matches!(
+                listener.accept(),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        let tools = root.tools(false, false).with_web(true);
+        for (args, expected) in [
+            (
+                json!({"url":"https://example.com/","max_chars":999}),
+                "web_fetch: max_chars must be an integer from 1000 to 32768",
+            ),
+            (
+                json!({"url":"https://example.com/","max_chars":32769}),
+                "web_fetch: max_chars must be an integer from 1000 to 32768",
+            ),
+            (json!({}), "web_fetch: url must be a string"),
+            (json!({"url":""}), "web_fetch: url must not be empty"),
+            (
+                json!({"url":"ftp://example.com/"}),
+                "web_fetch: only https URLs are allowed",
+            ),
+        ] {
+            assert_eq!(
+                call(&tools, "web_fetch", args)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        assert_eq!(
+            call(
+                &root.tools(false, false),
+                "web_fetch",
+                json!({"url":"https://example.com/"})
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "tool permission denied"
+        );
+        assert!(!names(&root.tools(true, true)).contains(&"web_fetch".to_owned()));
+        assert_eq!(
+            names(&root.tools(true, true).with_web(true)),
+            [
+                "read_file",
+                "list_dir",
+                "find_files",
+                "grep_search",
+                "web_fetch",
+                "write_file",
+                "edit_file",
+                "shell"
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_returns_bounded_clean_text() {
+        let html = "<html><head><title>T</title><style>body { color: red }</style></head>\n\
+            <body class=\"x\">\n<!-- a comment <div> with tags -->\n<h1>Hello &amp; welcome</h1>\n\
+            <p>First   paragraph\nwith   <b>bold</b> text &lt;tag&gt; &#65;&#x42; &nbsp;end</p>\n\
+            <p>a < b and a <b>c</b></p>\n<ul><li>one</li><li>two</li></ul>\n\n<br>\n<br/>\n\
+            <div>after</div>\n<script>var s = 1 < 2; document.write(\"<p>x</p>\");</script>\n</body></html>\n";
+        assert_eq!(
+            html_to_text(html),
+            "T\nHello & welcome\nFirst paragraph\nwith bold text <tag> AB end\n\
+             a < b and a c\none\ntwo\nafter"
+        );
+        assert_eq!(html_to_text("<p>keep</p><script>unterminated"), "keep");
+        assert_eq!(
+            html_to_text("<P>Keep</P><STYLE>x</STYLE>more"),
+            "Keep\nmore"
+        );
+        assert_eq!(
+            html_to_text("a &unknown; &#xZZ; &#1114112; &amp;lt; b"),
+            "a &unknown; &#xZZ; &#1114112; &lt; b"
+        );
+        assert_eq!(html_to_text("x&amp;&amp;y"), "x&&y");
+        // A quoted attribute value may hold `>`; the tag ends after its real `>`.
+        assert_eq!(html_to_text("<div title=\"a>b\">c</div>"), "c");
+        assert_eq!(html_to_text("<p title='x>y'>keep</p>"), "keep");
+        // A custom element named `script-…` is not the end of a script block.
+        assert_eq!(
+            html_to_text("<p>a</p><script>x</script-foo>y</script>tail"),
+            "a\ntail"
+        );
+        // Comments are removed where they start: one holding `<script>` does not swallow the
+        // text after it, and one inside a script does not end the script.
+        assert_eq!(
+            html_to_text("<!-- <script> -->visible<br><b>x</b>"),
+            "visible\nx"
+        );
+        assert_eq!(
+            html_to_text("<script>var s = '<!-- oops';</script>after"),
+            "after"
+        );
+        assert_eq!(
+            html_to_text("<script>var s = '<!-- oops';</script>after<br>y"),
+            "after\ny"
+        );
+        // Entities are decoded after stripping, so escaped markup stays literal.
+        assert_eq!(
+            html_to_text("&lt;script&gt;no&lt;/script&gt;"),
+            "<script>no</script>"
+        );
+        assert_eq!(html_to_text("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+        assert_eq!(
+            html_to_text("line1\r\n\t\tline2\u{7}\n\n\nline3  \n"),
+            "line1\nline2\nline3"
+        );
+        assert_eq!(tidy_text("  a\t b  \n\n c\n"), "a b\nc");
+        assert_eq!(clip_chars("héllo wörld", 6), "héllo \n[truncated]");
+        assert_eq!(clip_chars("héllo", 5), "héllo");
+        assert_eq!(clip_chars("héllo", 10), "héllo");
+        let clipped = clip_chars(&"é".repeat(OUTPUT_LIMIT), 100_000);
+        assert!(clipped.ends_with("\n[truncated]"));
+        assert!(clipped.len() <= OUTPUT_LIMIT);
+
+        let page = html.to_owned();
+        let served = |max_chars: usize| {
+            let url = serve_once(Some(raw_response(
+                "200 OK",
+                "text/html; charset=utf-8",
+                &[],
+                page.as_bytes(),
+            )));
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), max_chars)
+        };
+        assert_eq!(served(8000).await.unwrap(), html_to_text(&page));
+        assert_eq!(served(10).await.unwrap(), "T\nHello & \n[truncated]");
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let redirect = format!("http://{}/elsewhere", target.local_addr().unwrap());
+        let url = serve_once(Some(raw_response(
+            "302 Found",
+            "text/html",
+            &[("Location", &redirect)],
+            b"",
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: HTTP status 302"
+        );
+        assert!(matches!(
+            target.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let url = serve_once(Some(raw_response(
+            "404 Not Found",
+            "text/html",
+            &[],
+            b"<h1>nope</h1>",
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: HTTP status 404"
+        );
+
+        let url = serve_once(Some(raw_response("200 OK", "image/png", &[], b"\x89PNG")));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: unsupported content type"
+        );
+        let url = serve_once(Some(raw_response(
+            "200 OK",
+            "application/octet-stream",
+            &[],
+            b"binary",
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: unsupported content type"
+        );
+
+        let url = serve_once(Some(raw_response(
+            "200 OK",
+            "text/plain",
+            &[],
+            &vec![b'x'; WEB_BODY + 1],
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: response exceeds 512 KiB"
+        );
+        let url = serve_once(Some(raw_response(
+            "200 OK",
+            "text/plain; charset=utf-8",
+            &[],
+            &vec![b'y'; WEB_BODY - 1],
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap(),
+            format!("{}\n[truncated]", "y".repeat(8000))
+        );
+
+        let url = serve_once(None);
+        let slow = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        assert_eq!(
+            fetch_pinned(slow, Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "web_fetch: timed out (15s)"
+        );
+    }
+}

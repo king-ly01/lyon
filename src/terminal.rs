@@ -1,0 +1,4488 @@
+mod connect;
+
+use crate::progress::Event as Update;
+
+use crate::render::{Markdown, clip, styled};
+use crate::{Result, clean as safe, history, splash};
+use connect::{Connect, Outcome, Polled};
+use crossterm::{
+    cursor,
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    },
+    execute, queue,
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+    path::Path,
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
+pub enum Mode {
+    #[default]
+    Alternate,
+    Inline,
+}
+
+const DEFAULT_HELP_COUNT: usize = 17;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    Help,
+    Exit,
+    Clear,
+    List,
+    New,
+    Resume,
+    Continue,
+    History,
+    Compact,
+    Copy,
+    Connect,
+    Models,
+    Status,
+    Timeline,
+    Plan,
+    Goal,
+    Review,
+    Btw,
+    Queue,
+    Themes,
+    Local(&'static str),
+}
+
+const COMMANDS: &[(Command, &str, &str)] = &[
+    (Command::Help, "/help", "本地命令帮助；/help 关键词 筛选"),
+    (Command::Exit, "/exit", "退出"),
+    (Command::Clear, "/clear", "清理当前界面（inline 保留历史）"),
+    (
+        Command::Connect,
+        "/connect",
+        "接入供应商：/connect NAME 切换；default NAME 设默认；remove NAME 移除",
+    ),
+    (Command::List, "/list", "列出当前目录会话"),
+    (Command::New, "/new", "创建新会话；/new 标题"),
+    (
+        Command::Resume,
+        "/resume",
+        "选择并恢复会话；/resume ID 指定会话",
+    ),
+    (Command::History, "/history", "搜索历史输入（Ctrl+R）"),
+    (
+        Command::Copy,
+        "/copy",
+        "复制最近回复（F6，需终端支持 OSC 52）",
+    ),
+    (
+        Command::Compact,
+        "/compact",
+        "排队压缩当前会话（不显示摘要）",
+    ),
+    (Command::List, "/sessions", "列出会话，用 /resume ID 恢复"),
+    (
+        Command::Models,
+        "/models",
+        "选择已配置模型；/models NAME 切换，同 /connect NAME",
+    ),
+    (Command::Status, "/status", "查看会话、队列和模型设置"),
+    (
+        Command::Local("/agents"),
+        "/agents",
+        "查看子任务和并发限制；/agents N 调整",
+    ),
+    (Command::Timeline, "/timeline", "查看当前会话的消息记录"),
+    (Command::Continue, "/continue", "继续最近会话"),
+    (Command::Exit, "/quit", "退出 Lyon"),
+    (
+        Command::Local("/rename"),
+        "/rename",
+        "重命名当前会话：/rename 标题",
+    ),
+    (
+        Command::Local("/fork"),
+        "/fork",
+        "从当前会话分出新会话；/fork 标题",
+    ),
+    (Command::Local("/undo"), "/undo", "撤销当前会话最后一轮"),
+    (Command::Local("/redo"), "/redo", "恢复已撤销的一轮"),
+    (
+        Command::Local("/export"),
+        "/export",
+        "导出当前会话；/export 路径 写入文件",
+    ),
+    (
+        Command::Local("/effort"),
+        "/effort",
+        "查看或设置推理强度 none|low|medium|high|max",
+    ),
+    (
+        Command::Local("/thinking"),
+        "/thinking",
+        "查看或设置思考显示 on|off",
+    ),
+    (
+        Command::Local("/mode"),
+        "/mode",
+        "查看或设置执行模式 auto|accept-edits|plan",
+    ),
+    (Command::Local("/tasks"), "/tasks", "查看当前任务清单"),
+    (Command::Local("/cd"), "/cd", "查看或切换工作目录"),
+    (Command::Local("/diff"), "/diff", "查看工作区改动"),
+    (Command::Local("/context"), "/context", "查看上下文占用"),
+    (
+        Command::Local("/read"),
+        "/read",
+        "读取文件内容到会话：/read 路径",
+    ),
+    (
+        Command::Local("/memory"),
+        "/memory",
+        "查看记忆；/memory 关键词 检索",
+    ),
+    (
+        Command::Local("/remember"),
+        "/remember",
+        "记住一条偏好：/remember 内容",
+    ),
+    (
+        Command::Local("/forget"),
+        "/forget",
+        "删除记忆：/forget 关键词",
+    ),
+    (Command::Local("/skills"), "/skills", "列出可用技能"),
+    (
+        Command::Local("/mcps"),
+        "/mcps",
+        "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除",
+    ),
+    (Command::Local("/stats"), "/stats", "查看会话统计"),
+    (Command::Local("/usage"), "/usage", "查看用量"),
+    (Command::Local("/cost"), "/cost", "查看费用"),
+    (Command::Local("/settings"), "/settings", "查看或修改设置"),
+    (
+        Command::Local("/permissions"),
+        "/permissions",
+        "查看或修改权限",
+    ),
+    (Command::Local("/pwd"), "/pwd", "显示当前工作目录"),
+    (Command::Plan, "/plan", "排队规划任务：/plan 任务"),
+    (Command::Goal, "/goal", "排队目标提示：/goal 目标"),
+    (Command::Review, "/review", "排队审查当前改动"),
+    (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
+    (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
+    (Command::Themes, "/themes", "主题 default|ocean|mono"),
+    (Command::Exit, "/q", "退出（/exit 别名）"),
+];
+
+#[derive(Default)]
+struct State {
+    draft: String,
+    selected: usize,
+    live: bool,
+    snapshot: bool,
+    menu_rows: u16,
+    prompt_top: Option<u16>,
+    completed: bool,
+    dismissed: bool,
+    cursor: usize,
+    history: Vec<String>,
+    history_at: Option<usize>,
+    saved_draft: String,
+    status: String,
+    idle: String,
+    search: Option<Search>,
+    picker: Option<Picker>,
+    connect: Option<Connect>,
+    theme: Theme,
+    tools: Option<crate::tools::Tools>,
+    mentions: Option<(String, Vec<(String, String)>)>,
+    approval: Option<crate::engine::Approval>,
+    approval_page: usize,
+    approval_more: bool,
+    scrollable: bool,
+    scroll: Option<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Menu {
+    Slash,
+    Mention { at: usize, query: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Theme {
+    #[default]
+    Default,
+    Ocean,
+    Mono,
+}
+
+impl Theme {
+    fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "ocean" => Some(Self::Ocean),
+            "mono" => Some(Self::Mono),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Ocean => "ocean",
+            Self::Mono => "mono",
+        }
+    }
+
+    fn prompt(self, color: bool) -> Option<&'static str> {
+        if !color {
+            return None;
+        }
+        match self {
+            Self::Default => Some("\x1b[94m"),
+            Self::Ocean => Some("\x1b[38;5;39m"),
+            Self::Mono => None,
+        }
+    }
+
+    fn highlight(self, color: bool) -> Option<&'static str> {
+        if !color {
+            return None;
+        }
+        match self {
+            Self::Default => Some("\x1b[1;36m"),
+            Self::Ocean => Some("\x1b[1;38;5;51m"),
+            Self::Mono => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Search {
+    query: String,
+    index: usize,
+    prompts: Vec<String>,
+}
+
+impl Search {
+    fn matches(&self) -> impl Iterator<Item = &String> {
+        self.prompts
+            .iter()
+            .rev()
+            .filter(|s| s.contains(&self.query))
+    }
+
+    fn hint(&self) -> String {
+        let text = self
+            .matches()
+            .nth(self.index)
+            .map_or("无匹配", String::as_str);
+        format!("搜索历史 [{}] ↑↓ 选择 · Enter 填入 · Esc 返回", self.query)
+            + "  "
+            + &text.replace(['\n', '\t'], " ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Choice {
+    key: String,
+    label: String,
+    note: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick {
+    Session,
+    Profile,
+}
+
+#[derive(Debug, PartialEq)]
+struct Picker {
+    kind: Pick,
+    query: String,
+    items: Vec<Choice>,
+}
+
+impl Picker {
+    fn sessions(list: Vec<(String, String)>, current: Option<&str>) -> Self {
+        let items = list
+            .into_iter()
+            .map(|(id, title)| {
+                let title = safe(&title).replace(['\n', '\t'], " ");
+                let label = if Some(id.as_str()) == current {
+                    format!("{title} · 当前")
+                } else {
+                    title
+                };
+                let note: String = id.chars().take(8).collect();
+                Choice {
+                    key: id,
+                    label,
+                    note,
+                }
+            })
+            .collect();
+        Self {
+            kind: Pick::Session,
+            query: String::new(),
+            items,
+        }
+    }
+
+    fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
+        let items = choices
+            .into_iter()
+            .map(|(name, detail)| Choice {
+                note: if Some(name.as_str()) == current {
+                    format!("[当前] {detail}")
+                } else {
+                    detail
+                },
+                label: name.clone(),
+                key: name,
+            })
+            .collect();
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            items,
+        }
+    }
+
+    fn models(list: &[String]) -> Self {
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            items: list
+                .iter()
+                .map(|id| Choice {
+                    key: id.clone(),
+                    label: id.clone(),
+                    note: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn providers() -> Self {
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            items: crate::profiles::PROVIDERS
+                .iter()
+                .map(|provider| Choice {
+                    key: provider.id.to_owned(),
+                    label: provider.label.to_owned(),
+                    note: if provider.base_url.is_empty() {
+                        "自定义地址".to_owned()
+                    } else {
+                        provider.base_url.to_owned()
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn matches(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                query.is_empty()
+                    || choice.key.to_lowercase().contains(&query)
+                    || choice.label.to_lowercase().contains(&query)
+                    || choice.note.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn chosen(&self, selected: usize) -> Option<&Choice> {
+        self.matches()
+            .get(selected)
+            .map(|&index| &self.items[index])
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(64usize.saturating_sub(self.query.chars().count())),
+        );
+    }
+
+    fn command(&self, key: &str) -> String {
+        match self.kind {
+            Pick::Session => format!("/resume {key}"),
+            Pick::Profile => format!("/models {key}"),
+        }
+    }
+
+    fn hint(
+        &self,
+        rows: &[(String, String)],
+        start: usize,
+        end: usize,
+        height: u16,
+        selected: usize,
+    ) -> String {
+        let query = if self.query.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.query)
+        };
+        let title = match self.kind {
+            Pick::Session => "恢复会话",
+            Pick::Profile => "选择模型",
+        };
+        if rows.is_empty() {
+            return format!("{title}{query} · 无匹配 · Esc 取消");
+        }
+        if height == 0 {
+            return format!("[{}] · Esc 取消", rows[selected].0);
+        }
+        let confirm = match self.kind {
+            Pick::Session => "恢复",
+            Pick::Profile => "切换",
+        };
+        format!(
+            "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc 取消",
+            rows.len()
+        )
+    }
+}
+
+enum Action {
+    None,
+    Preview(String),
+    Run(Command),
+    Connect,
+    Approve(crate::engine::Decision),
+    Scroll(i32),
+}
+
+fn parse<'a>(
+    text: &'a str,
+    table: &'static [(Command, &'static str, &'static str)],
+) -> Option<(Command, &'a str)> {
+    let text = text.trim();
+    let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    table
+        .iter()
+        .find(|(_, candidate, _)| *candidate == name)
+        .map(|(command, _, _)| (*command, argument.trim()))
+}
+
+impl State {
+    fn parse<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> {
+        parse(text, self.commands())
+    }
+
+    fn commands(&self) -> &'static [(Command, &'static str, &'static str)] {
+        if self.snapshot {
+            &COMMANDS[..5]
+        } else {
+            COMMANDS
+        }
+    }
+
+    fn candidates(&self) -> Vec<usize> {
+        if self.search.is_some()
+            || self.picker.is_some()
+            || self.connect.is_some()
+            || !self.draft.starts_with('/')
+        {
+            return Vec::new();
+        }
+        self.commands()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, name, _))| name.starts_with(&self.draft).then_some(i))
+            .collect()
+    }
+
+    fn menu(&self) -> Option<Menu> {
+        if self.connect.is_some() {
+            return None;
+        }
+        if !self.candidates().is_empty() {
+            return Some(Menu::Slash);
+        }
+        if !self.dismissed
+            && let Some((at, query)) = self.mention()
+        {
+            return Some(Menu::Mention { at, query });
+        }
+        None
+    }
+
+    fn shown(&self) -> Option<Menu> {
+        self.menu().filter(|_| !self.completed)
+    }
+
+    fn count(&mut self, menu: &Option<Menu>) -> usize {
+        match menu {
+            Some(Menu::Slash) => self.candidates().len(),
+            Some(Menu::Mention { query, .. }) => self.mentions(query).len(),
+            None => 0,
+        }
+    }
+
+    fn mention(&self) -> Option<(usize, String)> {
+        self.tools.as_ref()?;
+        let word = self.draft[..self.cursor]
+            .rsplit(char::is_whitespace)
+            .next()?;
+        let at = self.cursor - word.len() + crate::context::mention_start(word)?;
+        if self.draft[at + 1..self.cursor].starts_with('@') {
+            return None;
+        }
+        Some((at, self.draft[at + 1..self.cursor].to_owned()))
+    }
+
+    fn mentions(&mut self, query: &str) -> Vec<(String, String)> {
+        if self
+            .mentions
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != query)
+        {
+            let entries = self
+                .tools
+                .as_ref()
+                .unwrap()
+                .completions(query)
+                .into_iter()
+                .map(|path| (format!("@{path}"), String::new()))
+                .collect();
+            self.mentions = Some((query.to_owned(), entries));
+        }
+        self.mentions
+            .as_ref()
+            .map_or_else(Vec::new, |(_, entries)| entries.clone())
+    }
+
+    fn entries(&mut self) -> Vec<(String, String)> {
+        let picker = self
+            .picker
+            .as_ref()
+            .or_else(|| self.connect.as_ref().and_then(Connect::picker));
+        if let Some(picker) = picker {
+            return picker
+                .matches()
+                .into_iter()
+                .map(|index| {
+                    let choice = &picker.items[index];
+                    (choice.label.clone(), choice.note.clone())
+                })
+                .collect();
+        }
+        match self.shown() {
+            Some(Menu::Slash) => self
+                .candidates()
+                .iter()
+                .map(|&index| {
+                    let (_, name, description) = self.commands()[index];
+                    (name.to_owned(), description.to_owned())
+                })
+                .collect(),
+            Some(Menu::Mention { query, .. }) => self.mentions(&query),
+            None => Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        if self.approval.is_some() {
+            return;
+        }
+        self.completed = false;
+        self.dismissed = false;
+        if let Some(connect) = &mut self.connect {
+            connect.insert(text, &mut self.selected);
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.query.extend(
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(256usize.saturating_sub(search.query.chars().count())),
+            );
+            search.index = 0;
+            return;
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.insert(text);
+            self.selected = 0;
+            return;
+        }
+        for c in text.chars().filter(|c| !c.is_control() || *c == '\n') {
+            if self.draft.len() + c.len_utf8() > 65_536 {
+                break;
+            }
+            self.draft.insert(self.cursor, c);
+            self.cursor += c.len_utf8();
+        }
+        self.selected = 0;
+    }
+
+    fn prompt(&self) -> (Cow<'_, str>, usize) {
+        self.connect.as_ref().map_or(
+            (Cow::Borrowed(self.draft.as_str()), self.cursor),
+            Connect::prompt,
+        )
+    }
+
+    fn remember(&mut self) {
+        if !self.draft.is_empty() && self.history.last() != Some(&self.draft) {
+            if self.history.len() == 256 {
+                self.history.remove(0);
+            }
+            self.history.push(self.draft.clone());
+        }
+        self.history_at = None;
+        self.cursor = 0;
+    }
+
+    fn complete(&mut self, position: usize) {
+        match self.menu() {
+            Some(Menu::Slash) => {
+                if let Some(index) = self.candidates().get(position) {
+                    self.draft = self.commands()[*index].1.to_owned();
+                    self.completed = true;
+                    self.cursor = self.draft.len();
+                    self.selected = 0;
+                }
+            }
+            Some(Menu::Mention { at, query }) => {
+                let entries = self.entries();
+                if let Some((label, _)) = entries.get(position)
+                    && let Some(path) = label.strip_prefix('@')
+                {
+                    let end = at + 1 + query.len();
+                    if path != query {
+                        self.draft.replace_range(at + 1..end, path);
+                    }
+                    self.cursor = at + 1 + path.len();
+                    if self.draft[self.cursor..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_alphanumeric)
+                    {
+                        self.draft.insert(self.cursor, ' ');
+                        self.cursor += 1;
+                    }
+                }
+                self.selected = 0;
+            }
+            None => (),
+        }
+    }
+
+    fn approve(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Repeat
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::PageDown => {
+                self.approval_page = self.approval_page.saturating_add(1);
+                Action::None
+            }
+            KeyCode::PageUp => {
+                self.approval_page = self.approval_page.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Char('y' | 'Y' | 'a' | 'A') if self.approval_more => Action::None,
+            KeyCode::Char('y' | 'Y') => Action::Approve(crate::engine::Decision::Once),
+            KeyCode::Char('a' | 'A') => Action::Approve(crate::engine::Decision::Session),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                Action::Approve(crate::engine::Decision::Deny)
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+        {
+            return Action::None;
+        }
+        if self.approval.is_some() {
+            return self.approve(key);
+        }
+        if let Some(wizard) = &mut self.connect {
+            return match wizard.key(key, &mut self.selected) {
+                Outcome::Keep => Action::None,
+                Outcome::Cancel => {
+                    self.connect = None;
+                    self.selected = 0;
+                    Action::None
+                }
+                Outcome::Save => Action::Connect,
+            };
+        }
+        if let Some(mut picker) = self.picker.take() {
+            let count = picker.matches().len();
+            let mut keep = true;
+            match key.code {
+                KeyCode::Esc => keep = false,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => keep = false,
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.query.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some(choice) = picker.chosen(self.selected).cloned() {
+                        let text = picker.command(&choice.key);
+                        self.draft.clone_from(&text);
+                        self.remember();
+                        self.draft.clear();
+                        self.selected = 0;
+                        return Action::Preview(text);
+                    }
+                }
+                KeyCode::Up | KeyCode::Down if count != 0 => {
+                    self.selected = (self.selected
+                        + if key.code == KeyCode::Up {
+                            count - 1
+                        } else {
+                            1
+                        })
+                        % count;
+                }
+                KeyCode::PageUp | KeyCode::PageDown if count != 0 => {
+                    let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
+                    let pages = count.div_ceil(size);
+                    let step = if key.code == KeyCode::PageUp {
+                        pages - 1
+                    } else {
+                        1
+                    };
+                    self.selected = ((self.selected / size + step) % pages) * size;
+                }
+                KeyCode::Backspace => {
+                    picker.query.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    picker.insert(&c.to_string());
+                    self.selected = 0;
+                }
+                _ => (),
+            }
+            if keep {
+                self.picker = Some(picker);
+            } else {
+                self.selected = 0;
+            }
+            return Action::None;
+        }
+        if let Some(s) = &mut self.search {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter => {
+                    let found = s.matches().nth(s.index).cloned();
+                    self.search = None;
+                    if let Some(prompt) = found {
+                        self.draft = prompt;
+                        self.cursor = self.draft.len();
+                        self.selected = 0;
+                        self.history_at = None;
+                    }
+                }
+                KeyCode::Up => {
+                    let n = s.matches().count();
+                    s.index = (s.index + 1).min(n.saturating_sub(1));
+                }
+                KeyCode::Down => s.index = s.index.saturating_sub(1),
+                KeyCode::Backspace => {
+                    s.query.pop();
+                    s.index = 0;
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.insert(&c.to_string())
+                }
+                _ => (),
+            }
+            return Action::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('u') {
+                self.draft.drain(..self.cursor);
+                self.cursor = 0;
+                self.selected = 0;
+                self.dismissed = false;
+                return Action::None;
+            }
+            if self.live && key.code == KeyCode::Char('r') {
+                return Action::Run(Command::History);
+            }
+            return if key.code == KeyCode::Char('c') {
+                Action::Run(Command::Exit)
+            } else {
+                Action::None
+            };
+        }
+        if self.scroll.is_some() && !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.scroll = None;
+            if matches!(key.code, KeyCode::End | KeyCode::Esc) {
+                return Action::None;
+            }
+        }
+        let menu = self.menu();
+        let count = self.count(&menu);
+        self.completed = false;
+        match key.code {
+            KeyCode::F(6) if self.live => return Action::Run(Command::Copy),
+            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
+                let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
+                let pages = count.div_ceil(size);
+                let step = if key.code == KeyCode::PageUp {
+                    pages - 1
+                } else {
+                    1
+                };
+                self.selected = ((self.selected / size + step) % pages) * size;
+            }
+            KeyCode::PageUp | KeyCode::PageDown if self.scrollable => {
+                let page = page_rows() as i32;
+                return Action::Scroll(if key.code == KeyCode::PageUp {
+                    -page
+                } else {
+                    page
+                });
+            }
+            KeyCode::Esc if count > 0 && matches!(menu, Some(Menu::Mention { .. })) => {
+                self.dismissed = true;
+                self.selected = 0;
+            }
+            KeyCode::Esc => {
+                self.draft.clear();
+                self.cursor = 0;
+                self.selected = 0;
+                self.dismissed = false;
+            }
+            KeyCode::Backspace => {
+                if let Some((previous, _)) = self.draft[..self.cursor].char_indices().next_back() {
+                    self.draft.drain(previous..self.cursor);
+                    self.cursor = previous;
+                }
+                self.selected = 0;
+                self.dismissed = false;
+            }
+            KeyCode::Delete => {
+                self.selected = 0;
+                self.dismissed = false;
+                if let Some(c) = self.draft[self.cursor..].chars().next() {
+                    self.draft.drain(self.cursor..self.cursor + c.len_utf8());
+                }
+            }
+            KeyCode::Left => {
+                self.cursor = self.draft[..self.cursor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(i, _)| i);
+                self.dismissed = false;
+            }
+            KeyCode::Right => {
+                self.cursor += self.draft[self.cursor..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                self.dismissed = false;
+            }
+            KeyCode::Home => {
+                self.cursor = 0;
+                self.dismissed = false;
+            }
+            KeyCode::End => {
+                self.cursor = self.draft.len();
+                self.dismissed = false;
+            }
+            KeyCode::Up | KeyCode::Down if count > 0 => {
+                self.selected = (self.selected
+                    + if key.code == KeyCode::Up {
+                        count - 1
+                    } else {
+                        1
+                    })
+                    % count;
+            }
+            KeyCode::Tab | KeyCode::Enter if count > 0 => {
+                let confirmed =
+                    match &menu {
+                        Some(Menu::Slash) if key.code == KeyCode::Enter => self
+                            .commands()
+                            .iter()
+                            .find(|(_, name, _)| *name == self.draft)
+                            .map(|(command, _, _)| Action::Run(*command)),
+                        Some(Menu::Mention { query, .. }) if key.code == KeyCode::Enter => {
+                            let exact = self.mentions(query).get(self.selected).is_some_and(
+                                |(label, _)| label.strip_prefix('@') == Some(query.as_str()),
+                            );
+                            exact.then(|| Action::Preview(self.draft.clone()))
+                        }
+                        _ => None,
+                    };
+                if let Some(action) = confirmed {
+                    self.remember();
+                    self.draft.clear();
+                    self.selected = 0;
+                    return action;
+                }
+                self.complete(self.selected);
+            }
+            KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
+                if key.code == KeyCode::Up {
+                    if self.history_at.is_none() {
+                        self.saved_draft = self.draft.clone();
+                    }
+                    self.history_at = Some(
+                        self.history_at
+                            .unwrap_or(self.history.len())
+                            .saturating_sub(1),
+                    );
+                } else if let Some(i) = self.history_at {
+                    self.history_at = (i + 1 < self.history.len()).then_some(i + 1);
+                } else {
+                    return Action::None;
+                }
+                self.draft = self
+                    .history_at
+                    .map_or_else(|| self.saved_draft.clone(), |i| self.history[i].clone());
+                self.cursor = self.draft.len();
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.insert("\n"),
+            KeyCode::Enter => {
+                self.selected = 0;
+                self.remember();
+                return Action::Preview(std::mem::take(&mut self.draft));
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) && !c.is_control() => {
+                if self.draft.len() + c.len_utf8() <= 65_536 {
+                    self.draft.insert(self.cursor, c);
+                    self.cursor += c.len_utf8();
+                }
+                self.selected = 0;
+                self.dismissed = false;
+            }
+            _ => (),
+        }
+        Action::None
+    }
+}
+
+enum Job {
+    Turn {
+        id: String,
+        prompt: String,
+    },
+    Compact {
+        id: String,
+    },
+    SideQuestion {
+        prompt: String,
+    },
+    Plan {
+        id: String,
+        prompt: String,
+    },
+    Review {
+        id: String,
+        root: std::path::PathBuf,
+    },
+}
+
+impl Job {
+    fn label(&self) -> String {
+        match self {
+            Self::Turn { .. } => "思考中".into(),
+            Self::Compact { .. } => "压缩中".into(),
+            Self::SideQuestion { .. } => "旁问中".to_owned(),
+            Self::Plan { .. } => "规划中".into(),
+            Self::Review { .. } => "审查中".into(),
+        }
+    }
+
+    fn headline(&self) -> String {
+        match self {
+            Self::Turn { prompt, .. } => headline(prompt),
+            Self::Compact { .. } => "压缩会话".to_owned(),
+            Self::SideQuestion { prompt } => format!("旁问：{}", headline(prompt)),
+            Self::Plan { prompt, .. } => format!("规划：{}", headline(prompt)),
+            Self::Review { .. } => "审查当前改动".into(),
+        }
+    }
+}
+
+fn headline(text: &str) -> String {
+    let first = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .replace(['\t', '\r'], " ");
+    let first = first.trim();
+    let mut shown: String = first.chars().filter(|c| !c.is_control()).take(60).collect();
+    if first.chars().count() > 60 {
+        shown.push('…');
+    }
+    shown
+}
+
+fn session_title(text: &str) -> String {
+    let title = headline(text);
+    if title.is_empty() {
+        "新会话".to_owned()
+    } else {
+        title
+    }
+}
+
+fn goal_prompt(task: &str) -> String {
+    format!(
+        "【目标】{task}\n请把上述内容作为当前目标：先确认理解并拆解步骤，再逐步执行，最后汇报结果与未完成项。"
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum Notice {
+    Line(String),
+    Status(String),
+    Ignore,
+}
+
+fn classify(notice: &str) -> Notice {
+    let notice = safe(notice).replace(['\n', '\t'], " ");
+    if notice.starts_with(['☐', '◐', '☑', '✗']) {
+        Notice::Line(notice.trim_end().to_owned())
+    } else if notice.starts_with("Working ·") || notice.starts_with("Finished after") {
+        Notice::Ignore
+    } else {
+        Notice::Status(notice)
+    }
+}
+
+struct Running {
+    job: crate::engine::Engine,
+    task: tokio::task::JoinHandle<std::result::Result<(), String>>,
+    events: tokio::sync::mpsc::Receiver<Update>,
+    notices: tokio::sync::mpsc::Receiver<String>,
+    approvals: tokio::sync::mpsc::Receiver<crate::engine::Approval>,
+    started: std::time::Instant,
+    status: String,
+}
+
+impl Running {
+    fn status_label(&self, queued: usize) -> String {
+        let elapsed = self.started.elapsed();
+        format!(
+            "{} {}s · {} · 排队 {} · Ctrl+C 取消",
+            spinner(elapsed),
+            elapsed.as_secs(),
+            self.status,
+            queued
+        )
+    }
+}
+
+fn spinner(elapsed: std::time::Duration) -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    FRAMES[(elapsed.as_millis() / 100 % 10) as usize]
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    let prompt = styled("› ", "94", out.color);
+    let body = styled(&safe(text).replace('\n', "\n  "), "1;97", out.color);
+    transcript(out, &format!("\n{prompt}{body}"))
+}
+
+#[derive(Default)]
+struct Reply {
+    md: Markdown,
+    started: bool,
+    newline: bool,
+    thinking: bool,
+}
+
+impl Reply {
+    fn interrupt(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        if self.thinking || (self.started && !self.newline) {
+            self.thinking = false;
+            out.append("\n")?;
+            self.newline = true;
+            out.save()?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+        if !self.started {
+            out.append("\n")?;
+            self.started = true;
+        }
+        let rendered = self.md.push(text, out.color, out.width);
+        if !rendered.is_empty() {
+            out.append(&rendered)?;
+            self.newline = rendered.ends_with('\n');
+        }
+        out.save()
+    }
+
+    fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        if self.thinking {
+            self.interrupt(out)?;
+        }
+        if self.started {
+            let tail = self.md.finish(out.width);
+            if !tail.is_empty() || !self.newline {
+                out.append(&format!("{tail}\n"))?;
+            }
+            out.save()?;
+            self.started = false;
+            self.newline = false;
+        }
+        Ok(())
+    }
+}
+
+fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -> io::Result<()> {
+    for message in messages {
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        match message["role"].as_str() {
+            Some("user") => user_line(out, text)?,
+            Some("assistant") if !text.is_empty() => {
+                let mut reply = Reply::default();
+                reply.write(out, text)?;
+                reply.finish(out)?;
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
+    let style = match item.trim_start().chars().next() {
+        Some('✗') => "31",
+        Some('✓' | '☑') => "32",
+        Some('│' | '○') => "2",
+        _ => "36",
+    };
+    transcript(out, &styled(item, style, out.color))
+}
+
+impl Reply {
+    fn update(
+        &mut self,
+        out: &mut Screen<impl Write>,
+        event: Update,
+        status: &mut String,
+    ) -> io::Result<()> {
+        match event {
+            Update::Delta(text) => {
+                *status = "回复中".into();
+                self.write(out, &text)
+            }
+            Update::Thinking(text) => {
+                *status = "思考中".into();
+                for part in text.split_inclusive('\n') {
+                    let prefix = if self.thinking || part == "\n" {
+                        ""
+                    } else {
+                        "  │ "
+                    };
+                    let body = part.trim_end_matches('\n');
+                    if !body.is_empty() {
+                        out.append(&styled(&format!("{prefix}{body}"), "2", out.color))?;
+                    }
+                    self.thinking = !part.ends_with('\n');
+                    if !self.thinking {
+                        out.append("\n")?;
+                    }
+                }
+                out.save()
+            }
+            Update::Thought(elapsed) => {
+                self.interrupt(out)?;
+                progress(out, &format!("○ Thought for {:.1}s", elapsed.as_secs_f64()))
+            }
+            Update::Retry {
+                attempt,
+                max,
+                reason,
+            } => {
+                self.interrupt(out)?;
+                *status = format!("重试中 ({attempt}/{max})");
+                progress(out, &format!("↻ 重试中 ({attempt}/{max})… {reason}"))
+            }
+            Update::ToolStart { title, .. } => {
+                self.finish(out)?;
+                *status = format!(
+                    "调用工具: {}",
+                    title.split_whitespace().next().unwrap_or_default()
+                );
+                progress(out, &format!("● {title}"))
+            }
+            Update::ToolEnd {
+                summary,
+                ok,
+                elapsed,
+                preview,
+                ..
+            } => {
+                *status = "思考中".into();
+                let mark = if ok { '✓' } else { '✗' };
+                let time = if elapsed.as_secs() > 0 {
+                    format!("{:.1}s", elapsed.as_secs_f64())
+                } else {
+                    format!("{}ms", elapsed.as_millis())
+                };
+                progress(out, &format!("  {mark} {summary} · {time}"))?;
+                for line in preview {
+                    progress(out, &format!("  │ {line}"))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn start_job(chat: &crate::Chat, job: Job) -> Running {
+    let (status_tx, notices) = tokio::sync::mpsc::channel(128);
+    let (approval_tx, approvals) = tokio::sync::mpsc::channel(8);
+    let engine = if matches!(job, Job::Review { .. }) {
+        chat.engine.clone().reviewing()
+    } else if matches!(job, Job::Plan { .. }) {
+        chat.engine.clone().planning()
+    } else {
+        chat.engine.clone()
+    };
+    let engine = engine
+        .cancellable_job()
+        .with_status(status_tx)
+        .with_approvals(approval_tx);
+    let control = engine.clone();
+    let status = job.label();
+    let (tx, events) = tokio::sync::mpsc::channel(128);
+    let task = chat.runtime.spawn(async move {
+        let result = match job {
+            Job::Turn { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Compact { id } => engine.compact(&id, tx).await,
+            Job::SideQuestion { prompt } => engine.btw(&prompt, tx).await,
+            Job::Plan { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Review { id, root } => {
+                let prompt = tokio::task::spawn_blocking(move || crate::commands::review(&root))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                engine.turn(&id, &prompt, tx).await
+            }
+        };
+        result.map_err(|error| error.to_string())
+    });
+    Running {
+        task,
+        events,
+        job: control,
+        notices,
+        approvals,
+        started: std::time::Instant::now(),
+        status,
+    }
+}
+
+fn get_or_create_session(chat: &mut crate::Chat, text: &str) -> Result<String> {
+    if let Some(id) = &chat.id {
+        return Ok(id.clone());
+    }
+    let id = chat
+        .runtime
+        .block_on(chat.store.create(&session_title(text)))?;
+    chat.id = Some(id.clone());
+    Ok(id)
+}
+
+fn extra(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    name: &str,
+    argument: &str,
+    busy: bool,
+) -> Result<()> {
+    let text = crate::commands::execute(chat, name, argument, busy)?;
+    if !text.is_empty() {
+        line(out, &text)?;
+    }
+    Ok(())
+}
+
+fn help_lines(state: &State, query: &str) -> Vec<String> {
+    let query = query.trim();
+    let table = state.commands();
+    let matches: Vec<&(Command, &str, &str)> = if query.is_empty() {
+        if state.snapshot {
+            table.iter().collect()
+        } else {
+            table[..DEFAULT_HELP_COUNT].iter().collect()
+        }
+    } else {
+        let lower = query.to_lowercase();
+        table
+            .iter()
+            .filter(|(_, name, description)| {
+                name.to_lowercase().contains(&lower) || description.to_lowercase().contains(&lower)
+            })
+            .collect()
+    };
+    let mut lines: Vec<String> = matches
+        .iter()
+        .map(|(_, name, description)| format!("{name}  {description}"))
+        .collect();
+    if query.is_empty() && !state.snapshot && table.len() > DEFAULT_HELP_COUNT {
+        lines.push(format!(
+            "另有 {} 条命令未列出；输入 /help 关键词 筛选，/help / 列出全部。",
+            table.len() - DEFAULT_HELP_COUNT
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(format!("没有匹配“{query}”的命令。"));
+    }
+    lines
+}
+
+fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str) -> Result<()> {
+    match Theme::parse(argument) {
+        Some(theme) => {
+            state.theme = theme;
+            line(
+                out,
+                &format!("已切换主题 {}，提示符和菜单高亮随之变化。", theme.name()),
+            )?;
+        }
+        None if argument.trim().is_empty() => line(
+            out,
+            &format!(
+                "当前主题 {}。可选：default（蓝）· ocean（海蓝）· mono（单色）。用法：/themes 名称",
+                state.theme.name()
+            ),
+        )?,
+        None => {
+            return Err(format!(
+                "未知主题 {}；可选 default · ocean · mono",
+                safe(argument.trim())
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn open_profile_picker(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    current: Option<&str>,
+) -> io::Result<()> {
+    match crate::profiles::choices() {
+        Ok(choices) if !choices.is_empty() => {
+            state.picker = Some(Picker::profiles(choices, current));
+        }
+        Ok(_) => line(out, "暂无已配置模型，请输入 /connect 接入供应商")?,
+        Err(error) => failure(out, &error.to_string())?,
+    }
+    Ok(())
+}
+
+fn profile_argument(
+    out: &mut Screen<impl Write>,
+    argument: &str,
+) -> Result<Option<crate::model::Model>> {
+    let words = argument.split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["default", name] => {
+            crate::profiles::set_default(name)?;
+            line(out, &format!("已将 {name} 设为默认配置，下次启动时使用。"))?;
+            Ok(None)
+        }
+        ["remove", name] => {
+            let was_default = crate::profiles::default_name()?.as_deref() == Some(*name);
+            crate::profiles::remove(name)?;
+            if was_default {
+                line(
+                    out,
+                    &format!("已移除 {name}，并清除默认配置；密钥文件保留。"),
+                )?;
+            } else {
+                line(out, &format!("已移除 {name}；密钥文件保留。"))?;
+            }
+            Ok(None)
+        }
+        [name] => crate::profiles::resolve(name).map(Some),
+        ["default", ..] => Err("用法：/connect default NAME".into()),
+        ["remove", ..] => Err("用法：/connect remove NAME".into()),
+        _ => Err("用法：/connect NAME | /connect default NAME | /connect remove NAME".into()),
+    }
+}
+
+fn finish_connect(state: &mut State) -> Result<crate::model::Model> {
+    state.connect.take().ok_or("接入已取消")?.save()
+}
+
+fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<bool> {
+    let Some(polled) = state.connect.as_mut().and_then(Connect::poll) else {
+        return Ok(false);
+    };
+    state.selected = 0;
+    if let Polled::Failed(error) = polled {
+        close_menu(out, state)?;
+        out.restore()?;
+        failure(
+            out,
+            &format!("发现模型失败：{error}；可直接输入模型 ID 保存。"),
+        )?;
+    }
+    Ok(true)
+}
+
+pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
+    let mut terminate = chat.runtime.block_on(async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    })?;
+    let shutdown = chat.runtime.spawn(async move { terminate.recv().await });
+    let _guard = Terminal::enter(mode, color, true)?;
+    let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
+    out.inline = mode == Mode::Inline;
+    let mut banner = Vec::new();
+    splash(&mut banner, color, Some(&chat))?;
+    transcript(&mut out, &String::from_utf8(banner)?)?;
+    let mut state = State {
+        live: true,
+        tools: chat.settings.tools.clone(),
+        scrollable: color && mode == Mode::Alternate,
+        ..State::default()
+    };
+    if state.scrollable && mouse_enabled() {
+        execute!(out, EnableMouseCapture)?;
+    }
+    if let Some(id) = &chat.id {
+        show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
+    }
+    let mut queue = std::collections::VecDeque::new();
+    let mut running: Option<Running> = None;
+    let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
+    let mut reply = Reply::default();
+    let mut input_changed = true;
+    loop {
+        if shutdown.is_finished() {
+            return Err("已终止".into());
+        }
+        let mut redraw = input_changed || state.connect.as_ref().is_some_and(Connect::discovering);
+        if discovery.as_ref().is_some_and(|task| task.is_finished()) {
+            match chat.runtime.block_on(discovery.take().unwrap())? {
+                Ok(summary) => line(&mut out, &summary)?,
+                Err(error) => failure(&mut out, &error.to_string())?,
+            }
+            redraw = true;
+        }
+        if running.is_none()
+            && let Some(job) = queue.pop_front()
+        {
+            let active = start_job(&chat, job);
+            state.status = active.status_label(queue.len());
+            running = Some(active);
+            redraw = true;
+        } else if let Some(active) = running.as_mut() {
+            let finished = active.task.is_finished();
+            let mut notes = Vec::new();
+            while let Ok(notice) = active.notices.try_recv() {
+                match classify(&notice) {
+                    Notice::Line(text) if notes.last() != Some(&text) => {
+                        notes.push(text);
+                    }
+                    Notice::Status(status) => active.status = status,
+                    _ => (),
+                }
+            }
+            if !notes.is_empty() || !active.events.is_empty() || finished {
+                redraw = true;
+                out.restore()?;
+                if !notes.is_empty() {
+                    reply.interrupt(&mut out)?;
+                }
+                for item in notes {
+                    progress(&mut out, &item)?;
+                }
+                for _ in 0..256 {
+                    let Ok(event) = active.events.try_recv() else {
+                        break;
+                    };
+                    reply.update(&mut out, event, &mut active.status)?;
+                }
+            }
+            if !finished
+                && state.approval.is_none()
+                && let Ok(approval) = active.approvals.try_recv()
+            {
+                to_bottom(&mut out, &mut state)?;
+                state.approval_page = 0;
+                state.approval_more = false;
+                state.approval = Some(approval);
+                if !color {
+                    out.restore()?;
+                    reply.interrupt(&mut out)?;
+                    let approval = state.approval.as_ref().unwrap();
+                    let rows = approval_plain(&approval.name, &approval.summary, out.width);
+                    for row in &rows {
+                        transcript(&mut out, row)?;
+                    }
+                }
+                redraw = true;
+            }
+            let done = finished && active.events.is_empty();
+            let status = active.status_label(queue.len());
+            redraw |= state.status != status;
+            state.status = status;
+            if done {
+                reply.finish(&mut out)?;
+                let mut active = running.take().unwrap();
+                match chat.runtime.block_on(&mut active.task) {
+                    Ok(Ok(())) => (),
+                    Ok(Err(error)) => failure(&mut out, &error)?,
+                    Err(error) => failure(&mut out, &error.to_string())?,
+                }
+                state.status.clear();
+                state.approval = None;
+                if !queue.is_empty() {
+                    input_changed = true;
+                    continue;
+                }
+            }
+        }
+        if state.connect.is_some() {
+            redraw |= harvest_connect(&mut out, &mut state)?;
+        }
+        if redraw {
+            if running.is_none() {
+                state.idle = crate::idle_label(Some(&chat));
+            }
+            if let Some(top) = state.scroll
+                && std::mem::take(&mut out.dirty)
+            {
+                let (_, rows) = terminal::size()?;
+                draw_scroll(&mut out, top, rows)?;
+            }
+            draw_input_row(&mut out, &mut state)?;
+        }
+        input_changed = false;
+        if !event::poll(std::time::Duration::from_millis(
+            if running.is_some() || state.connect.as_ref().is_some_and(Connect::discovering) {
+                8
+            } else {
+                200
+            },
+        ))? {
+            continue;
+        }
+        let event = event::read()?;
+        input_changed = true;
+        if color && matches!(event, Event::Resize(..)) {
+            state.scroll = None;
+            out.held = false;
+            repaint(&mut out, &mut state)?;
+        }
+        let scrolled = state.scroll.is_some();
+        let action = match event {
+            Event::Key(key)
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.kind != KeyEventKind::Release =>
+            {
+                if let Some(mut active) = running.take() {
+                    if active.task.is_finished() || !active.job.try_cancel() {
+                        running = Some(active);
+                        continue;
+                    }
+                    active.task.abort();
+                    to_bottom(&mut out, &mut state)?;
+                    close_menu(&mut out, &mut state)?;
+                    out.restore()?;
+                    reply.finish(&mut out)?;
+                    match chat.runtime.block_on(&mut active.task) {
+                        Err(e) if !e.is_cancelled() => failure(&mut out, &e.to_string())?,
+                        _ => line(&mut out, "已取消当前任务。")?,
+                    }
+                    state.status.clear();
+                    state.approval = None;
+                    continue;
+                }
+                if let Some(task) = discovery.take() {
+                    task.abort();
+                    line(&mut out, "已取消 MCP 发现。")?;
+                    continue;
+                }
+                if state.connect.take().is_some() {
+                    state.selected = 0;
+                    continue;
+                }
+                if state.picker.is_some() {
+                    state.picker = None;
+                    state.selected = 0;
+                    continue;
+                }
+                Action::Run(Command::Exit)
+            }
+            Event::Key(key) => state.key(key),
+            Event::Mouse(_) if state.approval.is_some() => Action::None,
+            Event::Paste(text) => {
+                if scrolled {
+                    state.scroll = None;
+                }
+                state.insert(&text);
+                Action::None
+            }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                click_completion(&mut state, mouse.column, mouse.row)?;
+                Action::None
+            }
+            Event::Mouse(mouse)
+                if state.scrollable
+                    && mouse_enabled()
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+            {
+                Action::Scroll(if mouse.kind == MouseEventKind::ScrollUp {
+                    -WHEEL_ROWS
+                } else {
+                    WHEEL_ROWS
+                })
+            }
+            _ => Action::None,
+        };
+        if let Action::Scroll(rows) = action {
+            scroll_by(&mut out, &mut state, rows)?;
+            continue;
+        }
+        if scrolled && state.scroll.is_none() {
+            out.held = false;
+            repaint(&mut out, &mut state)?;
+        }
+        if matches!(action, Action::None) {
+            continue;
+        }
+        close_menu(&mut out, &mut state)?;
+        out.restore()?;
+        reply.interrupt(&mut out)?;
+        let exiting = matches!(action, Action::Run(Command::Exit));
+        let busy = running.is_some() || !queue.is_empty();
+        let result: Result<()> = (|| {
+            match action {
+                Action::Approve(decision) => {
+                    let Some(crate::engine::Approval {
+                        name,
+                        summary: _,
+                        reply,
+                    }) = state.approval.take()
+                    else {
+                        return Ok(());
+                    };
+                    let note = decision_note(&name, &decision);
+                    let _ = reply.send(decision);
+                    line(&mut out, &note)?;
+                    return Ok(());
+                }
+                Action::Scroll(_) => return Ok(()),
+                Action::None => return Ok(()),
+                _ => (),
+            }
+            if let Action::Connect = action {
+                let switched: Result<()> = match finish_connect(&mut state) {
+                    Ok(model) => crate::connect(&mut chat, model)
+                        .and_then(|message| Ok(line(&mut out, &message)?)),
+                    Err(error) => Err(error),
+                };
+                return switched;
+            }
+            let (command, argument) = match action {
+                Action::Run(command) => (Some(command), String::new()),
+                Action::Preview(text) if text.starts_with('/') => match state.parse(&text) {
+                    Some((command, argument)) => (Some(command), argument.to_owned()),
+                    None => {
+                        failure(&mut out, "未知本地命令。输入 /help 查看帮助。")?;
+                        return Ok(());
+                    }
+                },
+                Action::Preview(text) if !text.is_empty() => {
+                    if queue.len() >= 8 {
+                        state.draft = text;
+                        state.cursor = state.draft.len();
+                        failure(&mut out, "队列已满（8）；输入已保留，请稍后发送。")?;
+                        return Ok(());
+                    }
+                    let id = get_or_create_session(&mut chat, &text)?;
+                    user_line(&mut out, &text)?;
+                    // The engine already holds the `-f` files for this turn; a later rebuild
+                    // (`/models`, `/connect`, `/cd`) must not attach them a second time.
+                    chat.settings.files.clear();
+                    queue.push_back(Job::Turn { id, prompt: text });
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            };
+            match command.unwrap() {
+                Command::Exit => (),
+                Command::Status => {
+                    line(
+                        &mut out,
+                        &format!(
+                            "会话：{} · {} · 排队 {}",
+                            chat.id
+                                .as_deref()
+                                .map(safe)
+                                .unwrap_or_else(|| "未创建".into()),
+                            if running.is_some() {
+                                "运行中"
+                            } else {
+                                "空闲"
+                            },
+                            queue.len()
+                        ),
+                    )?;
+                    extra(&mut out, &mut chat, "/settings", "", busy)?;
+                }
+                Command::Local("/mcps")
+                    if argument.is_empty() && chat.settings.execution != crate::Execution::Plan =>
+                {
+                    let path = crate::mcp::path()?;
+                    if let Some(task) =
+                        discovery.replace(chat.runtime.spawn(crate::commands::mcp_summary(path)))
+                    {
+                        task.abort();
+                    }
+                    line(&mut out, "正在发现 MCP 工具…")?;
+                }
+                Command::Local(name) => extra(&mut out, &mut chat, name, &argument, busy)?,
+                Command::Timeline => {
+                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
+                }
+                Command::Connect | Command::Models if busy => {
+                    line(&mut out, "请等待队列完成或取消当前任务后切换模型。")?;
+                }
+                Command::Models if argument.is_empty() => {
+                    let current = chat.engine.model().profile;
+                    open_profile_picker(&mut out, &mut state, current.as_deref())?;
+                }
+                Command::Connect if argument.is_empty() => {
+                    state.connect = Some(Connect::start(chat.runtime.clone()));
+                }
+                Command::Connect | Command::Models => {
+                    if let Some(model) = profile_argument(&mut out, &argument)? {
+                        let message = crate::connect(&mut chat, model)?;
+                        line(&mut out, &message)?;
+                    }
+                }
+                Command::Help => {
+                    for text in help_lines(&state, &argument) {
+                        line(&mut out, &text)?;
+                    }
+                }
+                Command::Clear => {
+                    if color && mode == Mode::Alternate {
+                        out.lines.clear();
+                        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                        queue!(out, cursor::SavePosition)?;
+                    } else {
+                        line(&mut out, "已清理当前输入，滚动历史保留。")?;
+                    }
+                }
+                Command::List => {
+                    for (id, title) in chat.runtime.block_on(chat.store.list())? {
+                        line(&mut out, &format!("{}\t{}", safe(&id), safe(&title)))?;
+                    }
+                }
+                Command::New | Command::Resume | Command::Continue if busy => {
+                    line(&mut out, "请等待队列完成或取消当前任务后切换会话。")?;
+                }
+                Command::New => {
+                    let id = chat
+                        .runtime
+                        .block_on(chat.store.create(&session_title(&argument)))?;
+                    line(&mut out, &format!("新会话：{}", safe(&id)))?;
+                    chat.id = Some(id);
+                }
+                Command::Resume if argument.is_empty() => {
+                    let sessions = chat.runtime.block_on(chat.store.list())?;
+                    if sessions.is_empty() {
+                        return Err("没有可恢复的会话".into());
+                    }
+                    state.picker = Some(Picker::sessions(sessions, chat.id.as_deref()));
+                }
+                Command::Resume | Command::Continue => {
+                    let id = if argument.is_empty() || argument == "latest" {
+                        chat.runtime
+                            .block_on(chat.store.list())?
+                            .into_iter()
+                            .next()
+                            .ok_or("没有可恢复的会话")?
+                            .0
+                    } else {
+                        argument
+                    };
+                    let messages = chat.runtime.block_on(chat.store.load(&id))?;
+                    show_messages(&mut out, &messages)?;
+                    line(&mut out, &format!("已恢复：{}", safe(&id)))?;
+                    chat.id = Some(id);
+                }
+                Command::History => {
+                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    let messages = chat.runtime.block_on(chat.store.load(id))?;
+                    let prompts = messages
+                        .iter()
+                        .filter(|m| m["role"] == "user")
+                        .filter_map(|m| m["content"].as_str())
+                        .filter(|s| s.len() <= 65536)
+                        .map(safe)
+                        .collect();
+                    state.search = Some(Search {
+                        query: argument,
+                        prompts,
+                        index: 0,
+                    });
+                }
+                Command::Copy if !color => return Err("纯文本模式不支持 OSC 52 复制".into()),
+                Command::Copy => {
+                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    let messages = chat.runtime.block_on(chat.store.load(id))?;
+                    let text = messages
+                        .iter()
+                        .rev()
+                        .filter(|m| m["role"] == "assistant")
+                        .filter_map(|m| m["content"].as_str())
+                        .find(|s| !s.is_empty())
+                        .ok_or("没有可复制的回复")?;
+                    if text.len() > 74000 {
+                        return Err("回复超过终端复制上限，请选择文本复制".into());
+                    }
+                    execute!(
+                        out,
+                        crossterm::clipboard::CopyToClipboard::to_clipboard_from(safe(text))
+                    )?;
+                    line(&mut out, "已向终端发送复制请求。")?;
+                }
+                Command::Compact => {
+                    let id = chat.id.clone().ok_or("尚无当前会话")?;
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    queue.push_back(Job::Compact { id });
+                    line(&mut out, "压缩已排队。")?;
+                }
+                Command::Plan => {
+                    let task = argument.trim();
+                    if task.is_empty() {
+                        return Err("用法：/plan 任务".into());
+                    }
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    let id = get_or_create_session(&mut chat, task)?;
+                    user_line(&mut out, &format!("计划：{task}"))?;
+                    chat.settings.files.clear();
+                    queue.push_back(Job::Plan {
+                        id,
+                        prompt: task.to_owned(),
+                    });
+                }
+                Command::Goal => {
+                    let task = argument.trim();
+                    if task.is_empty() {
+                        return Err("用法：/goal 目标".into());
+                    }
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    let id = get_or_create_session(&mut chat, task)?;
+                    user_line(&mut out, &format!("目标：{task}"))?;
+                    queue.push_back(Job::Turn {
+                        id,
+                        prompt: goal_prompt(task),
+                    });
+                }
+                Command::Review => {
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    if chat.settings.tools.is_none() {
+                        return Err("请先启用 --allow-read".into());
+                    }
+                    let id = get_or_create_session(&mut chat, "代码审查")?;
+                    user_line(&mut out, "审查当前改动")?;
+                    queue.push_back(Job::Review {
+                        id,
+                        root: chat.settings.root.clone(),
+                    });
+                }
+                Command::Btw => {
+                    let prompt = argument.trim();
+                    if prompt.is_empty() {
+                        return Err("用法：/btw 问题".into());
+                    }
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    line(
+                        &mut out,
+                        &format!("旁问（独立回答，不写入会话）：{}", safe(prompt)),
+                    )?;
+                    queue.push_back(Job::SideQuestion {
+                        prompt: prompt.to_owned(),
+                    });
+                }
+                Command::Queue if argument.eq_ignore_ascii_case("clear") => {
+                    let count = queue.len();
+                    queue.clear();
+                    line(&mut out, &format!("已清空排队（{count} 项）。"))?;
+                }
+                Command::Queue => {
+                    if queue.is_empty() {
+                        line(&mut out, "队列为空。")?;
+                    } else {
+                        line(&mut out, &format!("排队 {} 项：", queue.len()))?;
+                        for (index, job) in queue.iter().enumerate() {
+                            line(&mut out, &format!("{}. {}", index + 1, job.headline()))?;
+                        }
+                    }
+                }
+                Command::Themes => theme_command(&mut out, &mut state, &argument)?,
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failure(&mut out, &error.to_string())?;
+        }
+        state.tools.clone_from(&chat.settings.tools);
+        state.mentions = None;
+        if exiting {
+            drop(running);
+            line(&mut out, "已退出。")?;
+            out.flush()?;
+            return Ok(());
+        }
+    }
+}
+
+const FOOTER: u16 = 3;
+const APPROVAL_HINT: &str = "[y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝";
+const SCROLL_HINT: &str = "↑ 回看中 · End 跳回底部";
+const WHEEL_ROWS: i32 = 3;
+
+struct Terminal {
+    mode: Mode,
+    color: bool,
+    paste_enabled: bool,
+}
+
+impl Terminal {
+    fn enter(mode: Mode, color: bool, live: bool) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let guard = Self {
+            mode,
+            color,
+            paste_enabled: live,
+        };
+        if !color {
+            if live {
+                execute!(io::stdout(), EnableBracketedPaste)?;
+            }
+            return Ok(guard);
+        }
+        let mut out = io::stdout();
+        if mode == Mode::Alternate {
+            execute!(
+                out,
+                EnterAlternateScreen,
+                Clear(ClearType::All),
+                cursor::MoveTo(0, 0),
+                EnableBracketedPaste,
+                cursor::Hide
+            )?;
+            reserve_prompt(&mut out)?;
+            execute!(out, cursor::SavePosition)?;
+        } else {
+            execute!(out, EnableBracketedPaste, cursor::Hide)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if !self.color {
+            if self.paste_enabled {
+                let _ = execute!(io::stdout(), DisableBracketedPaste);
+            }
+            let _ = terminal::disable_raw_mode();
+            return;
+        }
+        let mut out = io::stdout();
+        if self.mode == Mode::Alternate {
+            let _ = write!(out, "\x1b[r");
+        }
+        let _ = execute!(
+            out,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            cursor::Show
+        );
+        if self.mode == Mode::Alternate {
+            let _ = execute!(out, LeaveAlternateScreen);
+        }
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    transcript(out, &styled(&format!("· {}", safe(text)), "2", out.color))
+}
+
+fn failure(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    transcript(out, &styled(&format!("✗ {}", safe(text)), "31", out.color))
+}
+
+struct Screen<W> {
+    writer: W,
+    color: bool,
+    inline: bool,
+    inline_drawn: bool,
+    inline_up: u16,
+    inline_midline: bool,
+    inline_row: u16,
+    lines: std::collections::VecDeque<String>,
+    column: usize,
+    width: usize,
+    plain_draft: usize,
+    held: bool,
+    dirty: bool,
+}
+
+impl<W: Write> Write for Screen<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl<W: Write> Screen<W> {
+    fn new(writer: W, color: bool) -> Self {
+        Self {
+            writer,
+            color,
+            inline: false,
+            inline_drawn: false,
+            inline_up: 0,
+            inline_midline: false,
+            inline_row: 0,
+            lines: Default::default(),
+            column: 0,
+            width: usize::from(terminal::size().map_or(80, |s| s.0.max(1))),
+            plain_draft: 0,
+            held: false,
+            dirty: false,
+        }
+    }
+
+    fn append(&mut self, text: &str) -> io::Result<()> {
+        let wrap = self.column >= self.width && !text.starts_with('\n') && !text.is_empty();
+        let (rows_added, new_col) = measure(text, self.width, self.column, |_| {});
+        self.column = new_col;
+        if self.inline {
+            let max_row = terminal::size()
+                .map_or(24, |s| s.1.max(1))
+                .saturating_sub(1);
+            let added = u16::try_from(rows_added + usize::from(wrap)).unwrap_or(max_row);
+            self.inline_row = self.inline_row.saturating_add(added).min(max_row);
+        }
+        if self.color {
+            for part in text.split_inclusive('\n') {
+                if self.lines.back().is_none_or(|line| line.ends_with('\n')) {
+                    self.lines.push_back(String::new());
+                }
+                self.lines.back_mut().unwrap().push_str(part);
+                if self.lines.len() > 512 {
+                    self.lines.pop_front();
+                    self.dirty = true;
+                }
+            }
+            if self.held {
+                return Ok(());
+            }
+            if wrap {
+                self.write_all(b"\r\n")?;
+            }
+        }
+        self.write_all(text.replace('\n', "\r\n").as_bytes())
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        if self.color && !self.inline && !self.held {
+            queue!(self.writer, cursor::SavePosition)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if self.color && self.inline {
+            if self.inline_drawn {
+                queue!(self.writer, cursor::Hide)?;
+                if self.inline_up > 0 {
+                    queue!(self.writer, cursor::MoveUp(self.inline_up))?;
+                }
+                queue!(
+                    self.writer,
+                    cursor::MoveToColumn(0),
+                    Clear(ClearType::FromCursorDown)
+                )?;
+                if self.inline_midline {
+                    queue!(
+                        self.writer,
+                        cursor::MoveUp(1),
+                        cursor::MoveToColumn(self.column.min(self.width) as u16)
+                    )?;
+                }
+                self.inline_drawn = false;
+                self.inline_up = 0;
+                self.inline_midline = false;
+            }
+        } else if self.color {
+            queue!(self.writer, cursor::RestorePosition)?;
+        } else if self.plain_draft != 0 {
+            write!(self.writer, "\r{}\r", " ".repeat(self.plain_draft))?;
+            self.plain_draft = 0;
+        }
+        Ok(())
+    }
+}
+
+fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    out.append(text)?;
+    if !text.ends_with('\n') {
+        out.append("\n")?;
+    }
+    out.save()
+}
+
+fn mouse_enabled() -> bool {
+    std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0")
+}
+
+fn measure(
+    text: &str,
+    width: usize,
+    mut col: usize,
+    mut wrap: impl FnMut(usize),
+) -> (usize, usize) {
+    let mut height = 0;
+    let mut sgr = false;
+    for (offset, c) in text.char_indices() {
+        if c == '\x1b' {
+            sgr = true;
+        }
+        if sgr {
+            sgr = c != 'm';
+            continue;
+        }
+        if c == '\n' {
+            height += 1;
+            col = 0;
+            continue;
+        }
+        let n = if c == '\t' {
+            8 - col % 8
+        } else {
+            c.width().unwrap_or_default()
+        };
+        if col + n > width {
+            wrap(offset);
+            height += 1;
+            col = 0;
+        }
+        col += n;
+    }
+    (height, col)
+}
+
+fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    let (columns, rows) = terminal::size()?;
+    if out.inline {
+        let had_menu = state.menu_rows > 0;
+        let shrunk = usize::from(columns.max(1)) < out.width;
+        close_menu(out, state)?;
+        out.restore()?;
+        if had_menu && shrunk {
+            queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
+            out.inline_row = 0;
+        }
+        out.width = usize::from(columns.max(1));
+        return Ok(());
+    }
+    close_menu(out, state)?;
+    reserve_prompt(out)?;
+    queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
+    let mut remaining = usize::from(rows.saturating_sub(FOOTER + 1));
+    let width = usize::from(columns.max(1));
+    let mut first = out.lines.len();
+    out.column = 0;
+    out.width = width;
+    let mut wraps = std::collections::VecDeque::new();
+    for line in out.lines.iter().rev() {
+        wraps.clear();
+        let (height, col) = measure(line, width, 0, |offset| {
+            wraps.push_back(offset);
+            if wraps.len() > remaining + 1 {
+                wraps.pop_front();
+            }
+        });
+        if first == out.lines.len() {
+            out.column = col;
+        }
+        if height > remaining {
+            let take = remaining + usize::from(!line.ends_with('\n'));
+            if take != 0 {
+                let offset = wraps[wraps.len() - take];
+                if let Some((_, sgr)) = line[..offset].rsplit_once('\x1b')
+                    && let Some((code, _)) = sgr.split_once('m')
+                {
+                    write!(out.writer, "\x1b{code}m")?;
+                }
+                out.writer
+                    .write_all(line[offset..].replace('\n', "\r\n").as_bytes())?;
+            }
+            break;
+        }
+        remaining -= height;
+        first -= 1;
+    }
+    for line in out.lines.range(first..) {
+        out.writer
+            .write_all(line.replace('\n', "\r\n").as_bytes())?;
+    }
+    out.save()
+}
+
+fn reserve_prompt(out: &mut impl Write) -> io::Result<()> {
+    let rows = terminal::size()?.1;
+    write!(out, "\x1b[1;{}r", rows.saturating_sub(FOOTER).max(1))
+}
+
+fn page_size(rows: u16) -> usize {
+    usize::from(rows.saturating_sub(FOOTER + 2).clamp(1, 6))
+}
+
+fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    if state.menu_rows != 0 {
+        if mouse_enabled() && !state.scrollable {
+            queue!(out, DisableMouseCapture)?;
+        }
+        if out.inline {
+            out.restore()?;
+            state.menu_rows = 0;
+            return Ok(());
+        }
+        let rows = terminal::size()?.1;
+        if let Some(top) = state.prompt_top
+            && top < rows
+        {
+            queue!(
+                out,
+                cursor::MoveTo(0, top),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        reserve_prompt(out)?;
+        queue!(out, cursor::RestorePosition)?;
+        state.menu_rows = 0;
+    }
+    Ok(())
+}
+
+fn click_completion(state: &mut State, _column: u16, row: u16) -> io::Result<()> {
+    if !mouse_enabled() || state.menu_rows == 0 {
+        return Ok(());
+    }
+    let rows = terminal::size()?.1;
+    let top = state
+        .prompt_top
+        .unwrap_or_else(|| rows.saturating_sub(FOOTER + state.menu_rows));
+    if (top..top + state.menu_rows).contains(&row) {
+        let size = page_size(rows);
+        let index = state.selected / size * size + usize::from(row - top);
+        if state.picker.is_some() || state.connect.is_some() {
+            if index < state.entries().len() {
+                state.selected = index;
+            }
+        } else {
+            state.complete(index);
+        }
+    }
+    Ok(())
+}
+
+fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    out.restore()?;
+    if state.approval.is_some() || out.column != 0 {
+        return out.flush();
+    }
+    let entries = state.entries();
+    if let Some((name, desc)) = entries.get(state.selected) {
+        write!(out, "\r\n[{}] {}\r\n", safe(name), safe(desc))?;
+    } else if let Some(search) = &state.search {
+        write!(out, "\r\n{}\r\n", safe(&search.hint()))?;
+    }
+    if let Some(connect) = &state.connect {
+        let at = state.selected + 1;
+        write!(out, "\r\n{}\r\n", safe(&connect.hint(&entries, at, at)))?;
+    }
+    let (text, _) = state.prompt();
+    if state.status.is_empty() || !text.is_empty() {
+        let draft = text.replace('\n', "↵");
+        let draft = clip(&draft, out.width.saturating_sub(3));
+        write!(out, "\r› {draft}")?;
+        out.plain_draft = 2 + draft.width();
+    } else {
+        let status = clip(&state.status, out.width.saturating_sub(1));
+        write!(out, "\r{status}")?;
+        out.plain_draft = status.width();
+    }
+    out.flush()
+}
+
+fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    if !out.color {
+        return plain_input(out, state);
+    }
+    if out.inline {
+        return draw_input_row_inline(out, state);
+    }
+    let color = out.color;
+    let (columns, rows) = terminal::size()?;
+    let entries = if state.approval.is_some() {
+        Vec::new()
+    } else {
+        state.entries()
+    };
+    let menu = if state.approval.is_some() {
+        None
+    } else {
+        state.shown()
+    };
+    let size = page_size(rows);
+    let start = state.selected / size * size;
+    let end = (start + size).min(entries.len());
+    let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
+    if state.menu_rows != height {
+        close_menu(out, state)?;
+        if height > 0 {
+            if mouse_enabled() {
+                queue!(out, EnableMouseCapture)?;
+            }
+            // Make room below the saved transcript cursor without overwriting native scrollback.
+            queue!(out, cursor::RestorePosition)?;
+            for _ in 0..height {
+                writeln!(out)?;
+            }
+            queue!(out, cursor::MoveUp(height), cursor::SavePosition)?;
+            write!(out, "\x1b[1;{}r", rows - FOOTER - height)?;
+            state.menu_rows = height;
+        }
+    }
+    let top = rows.saturating_sub(FOOTER + height);
+    state.prompt_top = Some(top);
+    queue!(
+        out,
+        cursor::Hide,
+        cursor::MoveTo(0, top),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    let width = columns.saturating_sub(1) as usize;
+    if let Some(approval) = &state.approval {
+        let head = approval_head(&approval.name, &approval.summary);
+        let pages = cells(&head, width.max(2));
+        state.approval_page = state.approval_page.min(pages.len() - 1);
+        state.approval_more = state.approval_page + 1 < pages.len() || width < 2 || rows < FOOTER;
+        let hint = if state.approval_more {
+            "PgDn 继续查看 · n/Esc 拒绝"
+        } else {
+            APPROVAL_HINT
+        };
+        let status = if pages.len() > 1 {
+            format!("PgUp/PgDn {}/{}", state.approval_page + 1, pages.len())
+        } else {
+            state.status.clone()
+        };
+        return approval_rows(
+            out,
+            &pages[state.approval_page],
+            hint,
+            &status,
+            rows,
+            width,
+            color,
+        );
+    }
+    let (mut hint, mut right) = if let Some(search) = &state.search {
+        (search.hint(), "")
+    } else if let Some(connect) = &state.connect {
+        if height > 0 {
+            draw_rows(
+                out,
+                &entries[start..end],
+                top,
+                state.selected - start,
+                color,
+                state.theme,
+                width,
+            )?;
+        }
+        (connect.hint(&entries, start + 1, end), "")
+    } else if height > 0 {
+        draw_rows(
+            out,
+            &entries[start..end],
+            top,
+            state.selected - start,
+            color,
+            state.theme,
+            width,
+        )?;
+
+        if let Some(picker) = &state.picker {
+            (
+                picker.hint(&entries, start + 1, end, height, state.selected),
+                "",
+            )
+        } else {
+            let hint = match menu {
+                Some(Menu::Mention { .. }) => format!(
+                    "[@ {}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认  Esc 关闭",
+                    start + 1,
+                    end,
+                    entries.len()
+                ),
+                _ => format!(
+                    "[{}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认",
+                    start + 1,
+                    end,
+                    entries.len()
+                ),
+            };
+            (hint, "")
+        }
+    } else if let Some(picker) = &state.picker {
+        (
+            picker.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
+    } else if entries.is_empty() && state.status.is_empty() {
+        (state.idle.clone(), "就绪")
+    } else if entries.is_empty() {
+        (state.status.clone(), "")
+    } else {
+        (format!("[{}]", entries[state.selected].0), "")
+    };
+    if state.scroll.is_some() {
+        right = SCROLL_HINT;
+    }
+    if !right.is_empty() {
+        hint = status_line(&hint, right, width);
+    }
+    if rows >= FOOTER {
+        queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
+        write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
+    }
+    if rows >= 2 {
+        queue!(out, cursor::MoveTo(0, rows - 1))?;
+        write!(
+            out,
+            "{}",
+            styled(
+                clip(&safe(&hint).replace(['\n', '\t'], " "), width),
+                "2",
+                color
+            )
+        )?;
+    }
+    queue!(out, cursor::MoveTo(0, rows.saturating_sub(2)))?;
+    let (text, cursor) = state.prompt();
+    let mut available = width.saturating_sub(2);
+    let mut start = cursor;
+    for (i, c) in text[..cursor].char_indices().rev() {
+        let Some(left) = available.checked_sub(if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        else {
+            break;
+        };
+        available = left;
+        start = i;
+    }
+    let visible = text[start..].replace('\n', "↵");
+
+    if let Some(code) = state.theme.prompt(color) {
+        write!(out, "{code}")?;
+    }
+    write!(out, "{}", clip("› ", width))?;
+    if color {
+        write!(out, "\x1b[0m")?;
+    }
+    write!(out, "{}", clip(&visible, width.saturating_sub(2)))?;
+    let cursor_column = 2 + text[start..cursor]
+        .chars()
+        .map(|c| if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        .sum::<usize>();
+    execute!(
+        out,
+        cursor::MoveTo(cursor_column.min(width) as u16, rows.saturating_sub(2)),
+        cursor::Show
+    )
+}
+
+fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    out.restore()?;
+    let color = out.color;
+    let (columns, rows) = terminal::size()?;
+    let entries = if state.approval.is_some() {
+        Vec::new()
+    } else {
+        state.entries()
+    };
+    let menu = if state.approval.is_some() {
+        None
+    } else {
+        state.shown()
+    };
+    let size = page_size(rows);
+    let start = state.selected / size * size;
+    let end = (start + size).min(entries.len());
+    let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
+    if height > 0 && state.menu_rows == 0 && mouse_enabled() {
+        queue!(out, EnableMouseCapture)?;
+    } else if height == 0 && state.menu_rows != 0 && mouse_enabled() {
+        queue!(out, DisableMouseCapture)?;
+    }
+    state.menu_rows = height;
+    queue!(out, cursor::Hide)?;
+    if out.column != 0 {
+        write!(out, "\r\n")?;
+        out.inline_midline = true;
+    }
+    let width = columns.saturating_sub(1) as usize;
+    if let Some(approval) = &state.approval {
+        let head = approval_head(&approval.name, &approval.summary);
+        let pages = cells(&head, width.max(2));
+        state.approval_page = state.approval_page.min(pages.len() - 1);
+        state.approval_more = state.approval_page + 1 < pages.len() || width < 2 || rows < FOOTER;
+        let hint = if state.approval_more {
+            "PgDn 继续查看 · n/Esc 拒绝"
+        } else {
+            APPROVAL_HINT
+        };
+        let status = if pages.len() > 1 {
+            format!("PgUp/PgDn {}/{}", state.approval_page + 1, pages.len())
+        } else {
+            state.status.clone()
+        };
+        let mut keys = approval_cells(hint, width, 2).into_iter();
+        let first = keys.next().unwrap_or_default();
+        let rest = keys.next().unwrap_or_else(|| safe(&status));
+        write!(
+            out,
+            "{}\r\n{}\r\n{}",
+            styled(clip(&pages[state.approval_page], width), "1;33", color),
+            styled(&first, "1", color),
+            styled(clip(&rest, width), "2", color)
+        )?;
+        out.inline_up = 2;
+        out.inline_drawn = true;
+        return out.flush();
+    }
+    if height > 0 {
+        let selected_idx = state.selected - start;
+        for (offset, (name, description)) in entries[start..end].iter().enumerate() {
+            let selected = offset == selected_idx;
+            let label = if selected {
+                format!("[{name}]")
+            } else {
+                format!(" {name}")
+            };
+            if selected && let Some(code) = state.theme.highlight(color) {
+                write!(out, "{code}")?;
+            }
+            let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
+            write!(out, "{}", clip(&row, width))?;
+            if selected && color {
+                write!(out, "\x1b[0m")?;
+            }
+            write!(out, "\r\n")?;
+        }
+    }
+    let (mut hint, right) = if let Some(search) = &state.search {
+        (search.hint(), "")
+    } else if let Some(connect) = &state.connect {
+        (connect.hint(&entries, start + 1, end), "")
+    } else if height > 0 {
+        if let Some(picker) = &state.picker {
+            (
+                picker.hint(&entries, start + 1, end, height, state.selected),
+                "",
+            )
+        } else {
+            let hint = match menu {
+                Some(Menu::Mention { .. }) => format!(
+                    "[@ {}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认  Esc 关闭",
+                    start + 1,
+                    end,
+                    entries.len()
+                ),
+                _ => format!(
+                    "[{}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认",
+                    start + 1,
+                    end,
+                    entries.len()
+                ),
+            };
+            (hint, "")
+        }
+    } else if let Some(picker) = &state.picker {
+        (
+            picker.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
+    } else if entries.is_empty() && state.status.is_empty() {
+        (state.idle.clone(), "就绪")
+    } else if entries.is_empty() {
+        (state.status.clone(), "")
+    } else {
+        (format!("[{}]", entries[state.selected].0), "")
+    };
+    if !right.is_empty() {
+        hint = status_line(&hint, right, width);
+    }
+    write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
+    let (text, cursor) = state.prompt();
+    let mut available = width.saturating_sub(2);
+    let mut start_idx = cursor;
+    for (i, c) in text[..cursor].char_indices().rev() {
+        let Some(left) = available.checked_sub(if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        else {
+            break;
+        };
+        available = left;
+        start_idx = i;
+    }
+    let visible = text[start_idx..].replace('\n', "↵");
+    if let Some(code) = state.theme.prompt(color) {
+        write!(out, "{code}")?;
+    }
+    write!(out, "{}", clip("› ", width))?;
+    if color {
+        write!(out, "\x1b[0m")?;
+    }
+    write!(out, "{}\r\n", clip(&visible, width.saturating_sub(2)))?;
+    write!(
+        out,
+        "{}",
+        styled(
+            clip(&safe(&hint).replace(['\n', '\t'], " "), width),
+            "2",
+            color
+        )
+    )?;
+    let cursor_column = 2 + text[start_idx..cursor]
+        .chars()
+        .map(|c| if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        .sum::<usize>();
+    execute!(
+        out,
+        cursor::MoveUp(1),
+        cursor::MoveToColumn(cursor_column.min(width) as u16),
+        cursor::Show
+    )?;
+    out.inline_up = height + 1;
+    out.inline_drawn = true;
+    if height > 0 {
+        let total = height + FOOTER;
+        let max_top = rows.saturating_sub(total);
+        let top = out
+            .inline_row
+            .saturating_add(u16::from(out.inline_midline))
+            .min(max_top);
+        state.prompt_top = Some(top);
+    } else {
+        state.prompt_top = None;
+    }
+    Ok(())
+}
+
+fn approval_rows(
+    out: &mut Screen<impl Write>,
+    head: &str,
+    hint: &str,
+    status: &str,
+    rows: u16,
+    width: usize,
+    color: bool,
+) -> io::Result<()> {
+    let mut keys = approval_cells(hint, width, 2).into_iter();
+    if rows >= FOOTER {
+        queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
+        write!(out, "{}", styled(clip(head, width), "1;33", color))?;
+    }
+    if rows >= 2 {
+        queue!(out, cursor::MoveTo(0, rows - 2))?;
+        let first = keys.next().unwrap_or_default();
+        write!(out, "{}", styled(&first, "1", color))?;
+    }
+    if rows >= 1 {
+        queue!(out, cursor::MoveTo(0, rows - 1))?;
+        let rest = keys.next().unwrap_or_else(|| safe(status));
+        write!(out, "{}", styled(clip(&rest, width), "2", color))?;
+    }
+    execute!(out, cursor::Hide)
+}
+
+fn status_line(label: &str, right: &str, width: usize) -> String {
+    let space = width.saturating_sub(right.width());
+    let left = clip(label, space.saturating_sub(1));
+    format!(
+        "{left}{}{right}",
+        " ".repeat(space.saturating_sub(left.width()))
+    )
+}
+
+fn approval_head(tool: &str, summary: &str) -> String {
+    let one_line = |text: &str| safe(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "需要授权：{} ({})",
+        one_line(tool),
+        safe(summary).replace(['\n', '\t'], " ")
+    )
+}
+
+fn approval_plain(tool: &str, summary: &str, width: usize) -> Vec<String> {
+    wrap(
+        &format!("{}  {APPROVAL_HINT}", approval_head(tool, summary)),
+        width,
+    )
+}
+
+fn approval_cells(hint: &str, width: usize, max: usize) -> Vec<String> {
+    let wrapped = wrap(hint, width);
+    if wrapped.len() <= max {
+        return wrapped;
+    }
+    cells(hint, width).into_iter().take(max).collect()
+}
+
+fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
+    let name = safe(name);
+    match decision {
+        crate::engine::Decision::Once => format!("已允许一次：{name}"),
+        crate::engine::Decision::Session => format!("本会话允许同类：{name}"),
+        crate::engine::Decision::Deny => format!("已拒绝：{name}"),
+    }
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && line.width() + 1 + word.width() > width {
+            lines.push(line.trim_end().to_owned());
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let mut rest = word;
+        while !rest.is_empty() {
+            let head = clip(rest, width);
+            if head.len() == rest.len() {
+                break;
+            }
+            if head.is_empty() {
+                rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+                lines.push("?".into());
+                continue;
+            }
+            rest = &rest[head.len()..];
+            lines.push(head.to_owned());
+        }
+        line.push_str(rest);
+    }
+    if !line.is_empty() {
+        lines.push(line.trim_end().to_owned());
+    }
+    lines
+}
+
+fn cells(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let head = clip(rest, width.max(1));
+        if head.is_empty() {
+            break;
+        }
+        rows.push(head.to_owned());
+        rest = &rest[head.len()..];
+    }
+    rows
+}
+
+fn page_rows() -> usize {
+    usize::from(
+        terminal::size()
+            .map_or(24, |(_, rows)| rows)
+            .saturating_sub(FOOTER + 1)
+            .max(1),
+    )
+}
+
+fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
+    let mut starts = vec![0];
+    let (height, column) = measure(line, width, 0, |offset| starts.push(offset));
+    let count = if line.ends_with('\n') {
+        height
+    } else {
+        height + usize::from(column != 0)
+    };
+    (count, starts)
+}
+
+fn transcript_rows(out: &Screen<impl Write>) -> usize {
+    let total = out
+        .lines
+        .iter()
+        .map(|line| line_rows(line, out.width).0)
+        .sum::<usize>();
+    total + usize::from(out.lines.back().is_none_or(|line| line.ends_with('\n')))
+}
+
+fn scrolled(total: usize, avail: usize, current: Option<usize>, rows: i32) -> Option<usize> {
+    let max_top = total.saturating_sub(avail.max(1));
+    let top = current.unwrap_or(max_top);
+    let next = if rows < 0 {
+        top.saturating_sub(usize::try_from(-rows).unwrap_or(usize::MAX))
+    } else {
+        top.saturating_add(rows as usize).min(max_top)
+    };
+    (next < max_top).then_some(next)
+}
+
+fn style_at(line: &str, offset: usize) -> &str {
+    line[..offset]
+        .rfind('\x1b')
+        .and_then(|start| {
+            line[start..]
+                .find('m')
+                .map(|end| &line[start..start + end + 1])
+        })
+        .unwrap_or_default()
+}
+
+fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Result<()> {
+    let avail = usize::from(rows.saturating_sub(FOOTER));
+    queue!(
+        out.writer,
+        cursor::Hide,
+        cursor::MoveTo(0, 0),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    let mut row = 0;
+    for line in &out.lines {
+        let (count, starts) = line_rows(line, out.width);
+        if row + count > top && row < top + avail {
+            let end = line.len() - usize::from(line.ends_with('\n'));
+            let bounds: Vec<usize> = starts.into_iter().chain(std::iter::once(end)).collect();
+            for (index, pair) in bounds.windows(2).enumerate() {
+                let absolute = row + index;
+                if absolute < top || absolute >= top + avail {
+                    continue;
+                }
+                queue!(out.writer, cursor::MoveTo(0, (absolute - top) as u16))?;
+                write!(
+                    out.writer,
+                    "{}{}",
+                    style_at(line, pair[0]),
+                    &line[pair[0]..pair[1]]
+                )?;
+            }
+        }
+        row += count;
+        if row >= top + avail {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    if state.scroll.take().is_some() {
+        out.held = false;
+        repaint(out, state)?;
+    }
+    Ok(())
+}
+
+fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::Result<()> {
+    let (_, height) = terminal::size()?;
+    let avail = usize::from(height.saturating_sub(FOOTER));
+    let next = scrolled(transcript_rows(out), avail, state.scroll, rows);
+    if next == state.scroll {
+        return Ok(());
+    }
+    state.scroll = next;
+    if let Some(top) = next {
+        out.held = true;
+        draw_scroll(out, top, height)?;
+        draw_input_row(out, state)
+    } else {
+        out.held = false;
+        repaint(out, state)
+    }
+}
+
+fn row_text(label: &str, description: &str) -> String {
+    let used = label.width();
+    let padding = 14usize.saturating_sub(used).max(1);
+    format!("{label}{}{description}", " ".repeat(padding))
+}
+
+fn draw_rows(
+    out: &mut impl Write,
+    entries: &[(String, String)],
+    top: u16,
+    selected: usize,
+    color: bool,
+    theme: Theme,
+    width: usize,
+) -> io::Result<()> {
+    for (offset, (label, description)) in entries.iter().enumerate() {
+        let selected_row = offset == selected;
+        let label = if selected_row {
+            format!("[{label}]")
+        } else {
+            format!(" {label}")
+        };
+        queue!(out, cursor::MoveTo(0, top + offset as u16))?;
+        if let Some(code) = theme.highlight(color)
+            && selected_row
+        {
+            write!(out, "{code}")?;
+        }
+        let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
+        write!(out, "{}", clip(&row, width))?;
+        if color && selected_row {
+            write!(out, "\x1b[0m")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
+    let mut guard = Terminal::enter(mode, color, false)?;
+    let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
+    out.inline = mode == Mode::Inline;
+    let mut banner = Vec::new();
+    splash(&mut banner, color, None)?;
+    transcript(&mut out, &String::from_utf8(banner)?)?;
+    let mut state = State {
+        snapshot: db.is_some(),
+        idle: crate::idle_label(None),
+        ..State::default()
+    };
+    let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
+    loop {
+        draw_input_row(&mut out, &mut state)?;
+        if harvest_connect(&mut out, &mut state)? {
+            continue;
+        }
+        if !event::poll(std::time::Duration::from_millis(
+            if state.connect.as_ref().is_some_and(Connect::discovering) {
+                8
+            } else {
+                200
+            },
+        ))? {
+            continue;
+        }
+        let event = event::read()?;
+        if color && matches!(event, Event::Resize(..)) {
+            repaint(&mut out, &mut state)?;
+        }
+        let action = match event {
+            Event::Key(key) => state.key(key),
+            Event::Paste(text) => {
+                state.insert(&text);
+                Action::None
+            }
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                click_completion(&mut state, mouse.column, mouse.row)?;
+                Action::None
+            }
+            _ => Action::None,
+        };
+        if matches!(action, Action::None) {
+            continue;
+        }
+        close_menu(&mut out, &mut state)?;
+        out.restore()?;
+        if let Action::Connect = action {
+            match finish_connect(&mut state) {
+                Ok(model) => {
+                    line(
+                        &mut out,
+                        &format!(
+                            "已选择 {}，下次发送时使用。",
+                            model.profile.as_deref().unwrap_or(&model.name)
+                        ),
+                    )?;
+                    out.flush()?;
+                    return Ok(Some(model));
+                }
+                Err(error) => failure(&mut out, &error.to_string())?,
+            }
+            continue;
+        }
+        let (command, argument) = match action {
+            Action::Run(command) => (command, String::new()),
+            Action::Preview(text) if text.starts_with('/') => match state.parse(&text) {
+                Some((command, argument)) => (command, argument.to_owned()),
+                None => {
+                    failure(&mut out, "未知本地命令。输入 /help 查看帮助。")?;
+                    continue;
+                }
+            },
+            Action::Preview(text) if !text.is_empty() => {
+                line(&mut out, &format!("仅预览，未发送：{text}"))?;
+                continue;
+            }
+            _ => continue,
+        };
+        match command {
+            Command::Exit => {
+                line(&mut out, "已退出。")?;
+                out.flush()?;
+                return Ok(None);
+            }
+            Command::Clear => {
+                if color && mode == Mode::Alternate {
+                    out.lines.clear();
+                    execute!(
+                        out,
+                        Clear(ClearType::All),
+                        cursor::MoveTo(0, 0),
+                        cursor::SavePosition
+                    )?;
+                } else {
+                    line(&mut out, "已清理当前输入，滚动历史保留。")?;
+                }
+            }
+            Command::Help => {
+                line(&mut out, "可用命令：")?;
+                for text in help_lines(&state, &argument) {
+                    line(&mut out, &text)?;
+                }
+            }
+            Command::Connect | Command::Models if db.is_some() => {
+                line(
+                    &mut out,
+                    "预览模式不连接模型。请配置 lyon-rust/profiles.json 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL 后启动实时会话。",
+                )?;
+            }
+            Command::Models if argument.is_empty() => {
+                open_profile_picker(&mut out, &mut state, None)?;
+            }
+            Command::Connect if argument.is_empty() => {
+                let handle = match &discovery_runtime {
+                    Some(discovery_runtime) => discovery_runtime.handle().clone(),
+                    None => {
+                        let built = tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(1)
+                            .enable_all()
+                            .build()?;
+                        let handle = built.handle().clone();
+                        discovery_runtime = Some(built);
+                        handle
+                    }
+                };
+                if !color && !guard.paste_enabled {
+                    guard.paste_enabled = true;
+                    execute!(io::stdout(), EnableBracketedPaste)?;
+                }
+                state.connect = Some(Connect::start(handle));
+            }
+            Command::Connect | Command::Models => match profile_argument(&mut out, &argument) {
+                Ok(Some(model)) => {
+                    out.flush()?;
+                    return Ok(Some(model));
+                }
+                Ok(None) => (),
+                Err(error) => failure(&mut out, &error.to_string())?,
+            },
+            Command::Themes => theme_command(&mut out, &mut state, &argument)?,
+            Command::List => {
+                let mut listing = Vec::new();
+                let result = match db {
+                    Some(path) => history::show(path, true, None, None, false, &mut listing),
+                    None => Err("请用 --db 或 LYON_RUST_DB 指定数据库副本".into()),
+                };
+                match result {
+                    Ok(()) if listing.is_empty() => line(&mut out, "当前目录没有会话。")?,
+                    Ok(()) => line(&mut out, &String::from_utf8_lossy(&listing))?,
+                    Err(error) => failure(&mut out, &error.to_string())?,
+                }
+            }
+            Command::Status => line(&mut out, "预览模式 · 未连接模型")?,
+            _ => line(
+                &mut out,
+                "此命令需要实时会话。请先用 /connect NAME 选择模型。",
+            )?,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(state: &mut State, code: KeyCode) -> Action {
+        state.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn untrusted_output_and_bounded_drafts() {
+        assert_eq!(safe("a\x1b[2J\r\x07\u{009b}\nb\t"), "a[2J\nb\t");
+        let mut state = State::default();
+        state.insert(&"中".repeat(30_000));
+        assert!(state.draft.len() <= 65_536);
+        assert!(state.draft.is_char_boundary(state.draft.len()));
+        let mut output = Screen::new(Vec::new(), true);
+        user_line(&mut output, "test\x1b[2J").unwrap();
+        assert!(output.writer.starts_with(b"\r\n\x1b[94m"));
+        assert!(!output.writer.windows(4).any(|bytes| bytes == b"\x1b[2J"));
+    }
+
+    #[test]
+    fn plain_status_repaints_between_lines_without_overwriting_fragments() {
+        let mut out = Screen::new(Vec::new(), false);
+        out.width = 25;
+        let mut state = State {
+            status: "思考中".into(),
+            ..State::default()
+        };
+        let mut reply = Reply::default();
+        plain_input(&mut out, &mut state).unwrap();
+        out.restore().unwrap();
+        reply
+            .update(&mut out, Update::Thinking("先看".into()), &mut state.status)
+            .unwrap();
+        state.insert("草稿");
+        plain_input(&mut out, &mut state).unwrap();
+        out.restore().unwrap();
+        reply
+            .update(&mut out, Update::Thinking("文件".into()), &mut state.status)
+            .unwrap();
+        reply
+            .update(
+                &mut out,
+                Update::Thought(std::time::Duration::from_millis(350)),
+                &mut state.status,
+            )
+            .unwrap();
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(text.starts_with("\r思考中\r      \r"));
+        assert!(text.contains("  │ 先看文件\r\n○ Thought for "));
+        assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn plain_running_draft_erases_old_cells() {
+        let mut out = Screen::new(Vec::new(), false);
+        out.width = 25;
+        let mut state = State {
+            status: "思考中".into(),
+            ..State::default()
+        };
+        state.insert("中文");
+        plain_input(&mut out, &mut state).unwrap();
+        key(&mut state, KeyCode::Backspace);
+        plain_input(&mut out, &mut state).unwrap();
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            "\r› 中文\r      \r\r› 中"
+        );
+    }
+
+    #[test]
+    fn live_completion_keeps_resume_arguments() {
+        let mut state = State {
+            live: true,
+            ..State::default()
+        };
+        state.insert("/resume saved-id");
+        assert!(
+            matches!(key(&mut state, KeyCode::Enter), Action::Preview(text) if text == "/resume saved-id")
+        );
+        state.insert("/com");
+        assert!(matches!(key(&mut state, KeyCode::Enter), Action::None));
+        assert_eq!(state.draft, "/compact");
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter),
+            Action::Run(Command::Compact)
+        ));
+    }
+
+    #[test]
+    fn completion_never_executes_until_exact_enter() {
+        let mut s = State::default();
+        s.insert("/");
+        key(&mut s, KeyCode::Down);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.draft, "/exit");
+        assert!(matches!(
+            s.key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )),
+            Action::None
+        ));
+        assert!(matches!(key(&mut s, KeyCode::Tab), Action::None));
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Exit)
+        ));
+        s.insert("/he");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.draft, "/help");
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Help)
+        ));
+    }
+
+    #[test]
+    fn unicode_editing_paste_and_cancel() {
+        let mut s = State::default();
+        s.insert("中文\x1b\n\r\t\x03");
+        assert_eq!(s.draft, "中文\n");
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.draft, "中文");
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.draft, "中");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "中"));
+        s.insert("/help");
+        key(&mut s, KeyCode::Esc);
+        assert!(s.draft.is_empty());
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::Run(Command::Exit)
+        ));
+    }
+
+    #[test]
+    fn cursor_editing_and_history_restore_unsent_draft() {
+        let mut s = State::default();
+        s.insert("中🙂文");
+        key(&mut s, KeyCode::Left);
+        key(&mut s, KeyCode::Backspace);
+        s.insert("好\n");
+        assert_eq!(s.draft, "中好\n文");
+        key(&mut s, KeyCode::Home);
+        key(&mut s, KeyCode::Delete);
+        key(&mut s, KeyCode::End);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "好\n文"));
+        s.insert("未发送🙂");
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.draft, "好\n文");
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.draft, "未发送🙂");
+        assert_eq!(s.cursor, s.draft.len());
+    }
+
+    #[test]
+    fn connect_completion_does_not_execute_and_arguments_survive() {
+        let mut s = State::default();
+        s.insert("/conn");
+        s.complete(0);
+        assert_eq!(s.draft, "/connect");
+        assert_eq!(s.cursor, s.draft.len());
+        s.insert(" local");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/connect local"));
+    }
+
+    #[test]
+    fn menu_keeps_core_order_and_registers_every_extra_after_quit() {
+        let names: Vec<&str> = COMMANDS.iter().map(|(_, name, _)| *name).collect();
+        assert_eq!(
+            names[..DEFAULT_HELP_COUNT],
+            [
+                "/help",
+                "/exit",
+                "/clear",
+                "/connect",
+                "/list",
+                "/new",
+                "/resume",
+                "/history",
+                "/copy",
+                "/compact",
+                "/sessions",
+                "/models",
+                "/status",
+                "/agents",
+                "/timeline",
+                "/continue",
+                "/quit",
+            ]
+        );
+        let extras: Vec<&str> = COMMANDS[DEFAULT_HELP_COUNT..]
+            .iter()
+            .filter_map(|(command, _, _)| match command {
+                Command::Local(name) => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            extras,
+            [
+                "/rename",
+                "/fork",
+                "/undo",
+                "/redo",
+                "/export",
+                "/effort",
+                "/thinking",
+                "/mode",
+                "/tasks",
+                "/cd",
+                "/diff",
+                "/context",
+                "/read",
+                "/memory",
+                "/remember",
+                "/forget",
+                "/skills",
+                "/mcps",
+                "/stats",
+                "/usage",
+                "/cost",
+                "/settings",
+                "/permissions",
+                "/pwd",
+            ]
+        );
+        for (command, name, description) in COMMANDS {
+            let registered = match command {
+                Command::Local(extra) => *extra == *name,
+                _ => true,
+            };
+            assert!(registered, "{name} must carry its own slash name");
+            assert!(
+                name.starts_with('/') && !name.contains(' ') && !description.is_empty(),
+                "{name}"
+            );
+        }
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "slash names must be unique");
+        assert_eq!(
+            State {
+                snapshot: true,
+                ..State::default()
+            }
+            .commands()
+            .iter()
+            .map(|(_, name, _)| *name)
+            .collect::<Vec<_>>(),
+            ["/help", "/exit", "/clear", "/connect", "/list"]
+        );
+        assert_eq!(parse("/q", COMMANDS), Some((Command::Exit, "")));
+        assert_eq!(
+            parse("/quit now", COMMANDS),
+            Some((Command::Exit, "now")),
+            "arguments are passed through; Exit ignores them"
+        );
+        assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
+        assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
+    }
+
+    #[test]
+    fn parse_splits_registered_names_from_arguments() {
+        let state = State::default();
+        assert_eq!(
+            state.parse("  /help   关键词  "),
+            Some((Command::Help, "关键词"))
+        );
+        assert_eq!(
+            state.parse("/connect local"),
+            Some((Command::Connect, "local"))
+        );
+        assert_eq!(
+            state.parse("/connect default local"),
+            Some((Command::Connect, "default local"))
+        );
+        assert_eq!(
+            state.parse("/connect remove local"),
+            Some((Command::Connect, "remove local"))
+        );
+        assert_eq!(state.parse("/models beta"), Some((Command::Models, "beta")));
+        assert_eq!(
+            state.parse("/models default beta"),
+            Some((Command::Models, "default beta"))
+        );
+        assert_eq!(
+            state.parse("/rename 我的标题"),
+            Some((Command::Local("/rename"), "我的标题"))
+        );
+        assert_eq!(state.parse("/btw"), Some((Command::Btw, "")));
+        assert_eq!(
+            state.parse("/settings"),
+            Some((Command::Local("/settings"), ""))
+        );
+        assert_eq!(state.parse("普通输入"), None);
+        assert_eq!(state.parse("/unknown"), None);
+        let snapshot = State {
+            snapshot: true,
+            ..State::default()
+        };
+        assert_eq!(snapshot.parse("/list x"), Some((Command::List, "x")));
+        assert_eq!(
+            snapshot.parse("/quit"),
+            None,
+            "snapshot offers five commands only"
+        );
+    }
+
+    #[test]
+    fn help_keeps_quit_visible_and_filters_on_query() {
+        let state = State::default();
+        let plain = help_lines(&state, "");
+        assert_eq!(
+            plain.len(),
+            DEFAULT_HELP_COUNT + 1,
+            "core list plus one footer line"
+        );
+        assert!(
+            plain[..DEFAULT_HELP_COUNT]
+                .iter()
+                .all(|line| line.starts_with('/'))
+        );
+        assert!(plain[DEFAULT_HELP_COUNT - 1].contains("/quit  退出 Lyon"));
+        assert!(
+            plain[DEFAULT_HELP_COUNT].starts_with("另有")
+                && plain[DEFAULT_HELP_COUNT].contains("/help /")
+        );
+        assert_eq!(
+            help_lines(&state, "   "),
+            plain,
+            "blank query is the core list"
+        );
+        assert_eq!(
+            help_lines(&state, "/").len(),
+            COMMANDS.len(),
+            "slash query lists everything"
+        );
+        assert_eq!(
+            help_lines(&state, "主题"),
+            [format!("/themes  {}", description("/themes"))]
+        );
+        let connect = help_lines(&state, "CONNECT");
+        assert_eq!(
+            connect.len(),
+            2,
+            "name and description both match: {connect:?}"
+        );
+        assert!(connect[0].starts_with("/connect  ") && connect[1].starts_with("/models  "));
+        assert_eq!(help_lines(&state, "zzz"), ["没有匹配“zzz”的命令。"]);
+        let snapshot = State {
+            snapshot: true,
+            ..State::default()
+        };
+        let lines = help_lines(&snapshot, "");
+        assert_eq!(lines.len(), 5);
+        assert!(!lines.iter().any(|line| line.contains("另有")));
+    }
+
+    fn description(name: &str) -> &'static str {
+        COMMANDS
+            .iter()
+            .find(|(_, candidate, _)| *candidate == name)
+            .map(|(_, _, description)| *description)
+            .unwrap()
+    }
+
+    #[test]
+    fn session_picker_filters_confirms_and_cancels() {
+        let sessions = vec![
+            ("a1".to_owned(), "修复登录问题".to_owned()),
+            ("b2".to_owned(), "写文档".to_owned()),
+            ("c3".to_owned(), "修复崩溃\x1b[2J\n第二行".to_owned()),
+        ];
+        let mut s = State {
+            live: true,
+            picker: Some(Picker::sessions(sessions, Some("b2"))),
+            ..State::default()
+        };
+        let entries = s.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].0, "写文档 · 当前");
+        assert_eq!(entries[0].1, "a1");
+        assert_eq!(
+            entries[2].0, "修复崩溃[2J 第二行",
+            "control codes are stripped"
+        );
+        assert!(s.candidates().is_empty(), "picker replaces the slash menu");
+        s.insert("修复");
+        assert_eq!(s.entries().len(), 2);
+        let entries = s.entries();
+        assert!(
+            s.picker
+                .as_ref()
+                .unwrap()
+                .hint(&entries, 1, 2, 2, 0)
+                .contains("恢复会话 [修复] [1-2/2]")
+        );
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.entries()[s.selected].1, "c3");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/resume c3"));
+        assert!(s.picker.is_none() && s.draft.is_empty() && s.selected == 0);
+        assert_eq!(
+            s.history,
+            ["/resume c3"],
+            "confirmed commands are remembered"
+        );
+
+        s.picker = Some(Picker::sessions(
+            vec![("a1".to_owned(), "one".to_owned())],
+            None,
+        ));
+        s.insert("zzz");
+        assert!(s.entries().is_empty());
+        let hint = s.picker.as_ref().unwrap().hint(&[], 1, 0, 0, 0);
+        assert!(
+            hint.contains("无匹配") && hint.contains("Esc 取消"),
+            "{hint}"
+        );
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::None),
+            "nothing to confirm"
+        );
+        key(&mut s, KeyCode::Backspace);
+        key(&mut s, KeyCode::Backspace);
+        assert!(s.entries().is_empty(), "zz still matches nothing");
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.entries().len(), 1, "empty query lists everything again");
+        key(&mut s, KeyCode::Esc);
+        assert!(s.picker.is_none());
+
+        s.picker = Some(Picker::sessions(
+            vec![("a1".to_owned(), "one".to_owned())],
+            None,
+        ));
+        s.insert("one");
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::None
+        ));
+        assert!(
+            s.picker.is_none(),
+            "Ctrl+C closes the picker instead of exiting"
+        );
+
+        s.picker = Some(Picker::sessions(
+            vec![("a1".to_owned(), "one".to_owned())],
+            None,
+        ));
+        s.insert("o");
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.picker.as_ref().unwrap().query, "");
+        assert_eq!(s.entries().len(), 1);
+    }
+
+    #[test]
+    fn profile_picker_previews_availability_and_confirms_connect() {
+        let picker = Picker::profiles(
+            vec![
+                ("local".into(), "m1 · 127.0.0.1:11434 · ✓ 可连接".into()),
+                (
+                    "remote".into(),
+                    "z-model · api.example.org · [默认] · ✓ 可连接".into(),
+                ),
+                ("broken".into(), "m3 · down.example.org · ✗ 不可用".into()),
+            ],
+            Some("broken"),
+        );
+        assert_eq!(picker.kind, Pick::Profile);
+        let entries: Vec<(String, String)> = picker
+            .matches()
+            .into_iter()
+            .map(|index| {
+                let choice = &picker.items[index];
+                (choice.label.clone(), choice.note.clone())
+            })
+            .collect();
+        assert_eq!(entries[0].1, "m1 · 127.0.0.1:11434 · ✓ 可连接");
+        assert_eq!(entries[2].1, "[当前] m3 · down.example.org · ✗ 不可用");
+        assert!(
+            entries[1].1.contains("[默认]"),
+            "the default marker comes from profiles::choices"
+        );
+        assert!(
+            picker
+                .hint(&entries, 1, 3, 3, 0)
+                .contains("选择模型 [1-3/3] ↑↓ 选择 · Enter 切换 · Esc 取消")
+        );
+        let mut s = State {
+            picker: Some(picker),
+            ..State::default()
+        };
+        s.insert("REM");
+        assert_eq!(s.entries().len(), 1);
+        s.insert("zz");
+        assert!(s.entries().is_empty());
+        for query in ["Z-MODEL", "api.example", "[默认]"] {
+            s.picker.as_mut().unwrap().query.clear();
+            s.insert(query);
+            assert_eq!(
+                s.entries().len(),
+                1,
+                "{query} matches by model or host: {:?}",
+                s.entries()
+            );
+            assert_eq!(s.entries()[0].0, "remote");
+        }
+        s.picker.as_mut().unwrap().query.clear();
+        s.insert("remote");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/models remote"));
+        assert!(s.picker.is_none());
+    }
+
+    #[test]
+    fn profile_argument_rejects_incomplete_forms_before_touching_config() {
+        let mut out = Screen::new(Vec::new(), false);
+        let mut error = |argument: &str| {
+            profile_argument(&mut out, argument)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let usage = "用法：/connect NAME | /connect default NAME | /connect remove NAME";
+        assert_eq!(error(""), usage);
+        assert_eq!(error("one two"), usage);
+        assert_eq!(error("default two names"), "用法：/connect default NAME");
+        assert_eq!(error("remove a b"), "用法：/connect remove NAME");
+        assert!(
+            String::from_utf8(out.writer.clone()).unwrap().is_empty(),
+            "usage errors print nothing"
+        );
+    }
+
+    #[test]
+    fn themes_change_prompt_and_highlight_colors() {
+        assert_eq!(Theme::parse(" Ocean "), Some(Theme::Ocean));
+        assert_eq!(Theme::parse("MONO"), Some(Theme::Mono));
+        assert_eq!(Theme::parse("default"), Some(Theme::Default));
+        assert_eq!(Theme::parse("solarized"), None);
+        assert_eq!(Theme::default(), Theme::Default);
+        assert_eq!(Theme::Default.prompt(true), Some("\x1b[94m"));
+        assert_eq!(Theme::Default.highlight(true), Some("\x1b[1;36m"));
+        assert!(
+            Theme::Ocean
+                .prompt(true)
+                .is_some_and(|code| code != "\x1b[94m")
+        );
+        assert!(Theme::Ocean.highlight(true).is_some());
+        assert_eq!(Theme::Mono.prompt(true), None);
+        assert_eq!(Theme::Mono.highlight(true), None);
+        for theme in [Theme::Default, Theme::Ocean, Theme::Mono] {
+            assert_eq!(theme.prompt(false), None);
+            assert_eq!(theme.highlight(false), None);
+        }
+        let mut s = State::default();
+        let mut output = Screen::new(Vec::new(), false);
+        theme_command(&mut output, &mut s, "").unwrap();
+        assert!(
+            String::from_utf8(output.writer.clone())
+                .unwrap()
+                .contains("当前主题 default")
+        );
+        theme_command(&mut output, &mut s, "ocean").unwrap();
+        assert_eq!(s.theme, Theme::Ocean);
+        assert!(
+            String::from_utf8(output.writer.clone())
+                .unwrap()
+                .contains("已切换主题 ocean")
+        );
+        assert_eq!(
+            theme_command(&mut output, &mut s, "nope")
+                .unwrap_err()
+                .to_string(),
+            "未知主题 nope；可选 default · ocean · mono"
+        );
+        theme_command(&mut output, &mut s, "mono").unwrap();
+        assert_eq!(s.theme, Theme::Mono);
+        assert_eq!(s.theme.name(), "mono");
+    }
+
+    #[test]
+    fn thinking_notices_become_transcript_lines() {
+        let mut out = Screen::new(Vec::new(), false);
+        let mut status = String::new();
+        let mut reply = Reply::default();
+        for event in [
+            Update::Thinking("让我".into()),
+            Update::Thinking("看看\n第二行".into()),
+            Update::Thought(std::time::Duration::from_millis(320)),
+        ] {
+            reply.update(&mut out, event, &mut status).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            "  │ 让我看看\r\n  │ 第二行\r\n○ Thought for 0.3s\r\n"
+        );
+        assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
+        assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
+        assert_eq!(
+            classify("Tool write_file completed"),
+            Notice::Status("Tool write_file completed".into())
+        );
+        assert_eq!(
+            classify("Compacting conversation"),
+            Notice::Status("Compacting conversation".into())
+        );
+    }
+
+    #[test]
+    fn job_headlines_goal_prompt_and_titles() {
+        assert_eq!(headline("第一行\t有制表符\r\n第二行"), "第一行 有制表符");
+        assert_eq!(headline(&"长".repeat(70)), format!("{}…", "长".repeat(60)));
+        assert_eq!(headline("  \n"), "");
+        assert_eq!(session_title(" \n"), "新会话");
+        assert_eq!(session_title("修复登录"), "修复登录");
+        assert_eq!(
+            Job::SideQuestion {
+                prompt: "为什么不？\n后续".to_owned()
+            }
+            .headline(),
+            "旁问：为什么不？"
+        );
+        assert_eq!(
+            Job::Plan {
+                id: "x".to_owned(),
+                prompt: "设计缓存".to_owned(),
+            }
+            .headline(),
+            "规划：设计缓存"
+        );
+        let review = Job::Review {
+            id: String::new(),
+            root: ".".into(),
+        };
+        assert_eq!(review.headline(), "审查当前改动");
+        assert_eq!(review.label(), "审查中");
+        assert_eq!(Job::Compact { id: "x".to_owned() }.headline(), "压缩会话");
+        let goal = goal_prompt("发布 1.0");
+        assert!(goal.starts_with("【目标】发布 1.0\n"));
+        assert_eq!(headline(&goal), "【目标】发布 1.0");
+        assert_eq!(
+            Job::Plan {
+                id: String::new(),
+                prompt: String::new(),
+            }
+            .label(),
+            "规划中"
+        );
+        assert_eq!(
+            Job::SideQuestion {
+                prompt: String::new()
+            }
+            .label(),
+            "旁问中"
+        );
+        assert_eq!(
+            Job::Turn {
+                id: String::new(),
+                prompt: String::new()
+            }
+            .label(),
+            "思考中"
+        );
+    }
+
+    #[test]
+    fn menu_rows_pad_short_labels_and_separate_long_ones() {
+        assert_eq!(
+            row_text(" /list", "列出"),
+            format!(" /list{}列出", " ".repeat(8))
+        );
+        assert_eq!(row_text("[/permissions]", "权限"), "[/permissions] 权限");
+        assert_eq!(row_text("修复登录问题", "a1"), "修复登录问题  a1");
+        assert_eq!(row_text("", "x"), format!("{}x", " ".repeat(14)));
+    }
+
+    #[test]
+    fn picker_rows_are_drawn_in_the_menu_area() {
+        let mut s = State {
+            picker: Some(Picker::profiles(
+                vec![
+                    ("local".into(), "✓ 可连接".into()),
+                    ("remote".into(), "✓ 可连接".into()),
+                ],
+                None,
+            )),
+            ..State::default()
+        };
+        let entries = s.entries();
+        assert_eq!(
+            entries.len(),
+            2,
+            "a picker without a query lists every profile"
+        );
+        let mut output = Vec::new();
+        draw_rows(&mut output, &entries, 20, 0, true, Theme::Default, 64).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("[local]") && text.contains("✓ 可连接"),
+            "{text:?}"
+        );
+        assert!(
+            text.contains(" remote") && !text.contains("[remote]"),
+            "{text:?}"
+        );
+        assert!(text.contains("\x1b[1;36m") && text.contains("\x1b[0m"));
+        assert!(
+            text.starts_with("\x1b[21;1H") && text.contains("\x1b[22;1H"),
+            "rows start at `top`"
+        );
+
+        let mut mono = Vec::new();
+        draw_rows(&mut mono, &entries, 20, 1, true, Theme::Mono, 64).unwrap();
+        let text = String::from_utf8(mono).unwrap();
+        assert!(text.contains("[remote]") && !text.contains("\x1b[1;36m"));
+
+        let mut narrow = Vec::new();
+        draw_rows(&mut narrow, &entries[..1], 20, 0, false, Theme::Default, 10).unwrap();
+        let text = String::from_utf8(narrow).unwrap();
+        assert!(
+            text.ends_with("[local]   ") && !text.contains('✓'),
+            "clipped to ten columns: {text:?}"
+        );
+    }
+
+    fn approval() -> (
+        State,
+        tokio::sync::oneshot::Receiver<crate::engine::Decision>,
+    ) {
+        let (reply, decision) = tokio::sync::oneshot::channel();
+        let state = State {
+            approval: Some(crate::engine::Approval {
+                name: "write_file".into(),
+                summary: "Write src/sample.rs".into(),
+                reply,
+            }),
+            ..State::default()
+        };
+        (state, decision)
+    }
+
+    #[test]
+    fn approval_question_only_takes_y_a_n_and_esc() {
+        use crate::engine::Decision;
+        let (mut s, mut decision) = approval();
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Up,
+            KeyCode::Char('x'),
+        ] {
+            assert!(matches!(key(&mut s, code), Action::None), "{code:?}");
+        }
+        assert!(
+            matches!(
+                s.key(KeyEvent::new_with_kind(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat
+                )),
+                Action::None
+            ),
+            "a held key must not approve"
+        );
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+                Action::None
+            ),
+            "Ctrl+y is not an answer"
+        );
+        s.insert("typed meanwhile");
+        s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(s.draft.is_empty() && s.approval.is_some());
+        assert!(matches!(
+            decision.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert!(matches!(
+            key(&mut s, KeyCode::Char('a')),
+            Action::Approve(Decision::Session)
+        ));
+        assert!(matches!(
+            key(&mut s, KeyCode::Esc),
+            Action::Approve(Decision::Deny)
+        ));
+        assert!(matches!(
+            key(&mut s, KeyCode::Char('N')),
+            Action::Approve(Decision::Deny)
+        ));
+        assert!(matches!(
+            key(&mut s, KeyCode::Char('Y')),
+            Action::Approve(Decision::Once)
+        ));
+        let sent = s.approval.take().unwrap().reply;
+        assert!(sent.send(Decision::Once).is_ok());
+        assert!(matches!(decision.try_recv(), Ok(Decision::Once)));
+        let (orphan, _) = approval();
+        assert!(orphan.approval.unwrap().reply.send(Decision::Once).is_err());
+
+        let mut s = State::default();
+        key(&mut s, KeyCode::Char('y'));
+        assert_eq!(s.draft, "y");
+    }
+
+    #[test]
+    fn approval_prompt_is_exact_and_wraps_when_plain_and_narrow() {
+        assert_eq!(wrap("中文", 1), ["?", "?"]);
+        let head = approval_head("write_file", "Write src/sample.rs");
+        assert_eq!(head, "需要授权：write_file (Write src/sample.rs)");
+        assert_eq!(
+            approval_head("shell\nrm -rf /\t", "x\x1b[2J\ny"),
+            "需要授权：shell rm -rf / (x[2J y)",
+            "control codes and line breaks cannot forge a second line"
+        );
+        let wide = approval_plain("write_file", "Write src/sample.rs", 200);
+        assert_eq!(
+            wide,
+            [
+                "需要授权：write_file (Write src/sample.rs)  [y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝"
+            ]
+        );
+        for width in [12, 24, 40, 47] {
+            let rows = approval_plain("write_file", "Write src/sample.rs", width);
+            let squashed = |text: &str| text.replace(' ', "");
+            assert_eq!(
+                squashed(&rows.concat()),
+                squashed(
+                    "需要授权：write_file (Write src/sample.rs) [y] 允许一次 [a] 本会话允许同类 [n/Esc] 拒绝"
+                ),
+                "width {width}: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.width() <= width && !row.is_empty()),
+                "width {width}: {rows:?}"
+            );
+        }
+        let x = "x".repeat(50);
+        let long = [
+            "需要授权：",
+            "shell",
+            &format!("({}", "x".repeat(9)),
+            &"x".repeat(10),
+            &"x".repeat(10),
+            &"x".repeat(10),
+            &"x".repeat(10),
+            "x)  [y]",
+            "允许一次",
+            "[a]",
+            "本会话允许",
+            "同类",
+            "[n/Esc]",
+            "拒绝",
+        ]
+        .join("\n");
+        assert_eq!(
+            approval_plain("shell", &x, 10).join("\n"),
+            long,
+            "a summary without spaces is split by cells"
+        );
+        let squashed = |text: &str| text.replace(' ', "");
+        for width in [24, 25, 30, 40, 47, 48, 80] {
+            let rows = approval_cells(APPROVAL_HINT, width, 2);
+            assert!(rows.len() <= 2, "width {width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "width {width}: {rows:?}"
+            );
+            assert_eq!(
+                squashed(&rows.concat()),
+                squashed(APPROVAL_HINT),
+                "width {width}: {rows:?}"
+            );
+        }
+        let tiny = approval_cells(APPROVAL_HINT, 10, 2);
+        assert_eq!(
+            tiny,
+            ["[y] 允许一", "次  [a] 本"],
+            "clipped rows stay in bounds"
+        );
+        assert_eq!(
+            approval_cells(APPROVAL_HINT, 80, 2),
+            ["[y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝"]
+        );
+        assert_eq!(
+            approval_cells(APPROVAL_HINT, 40, 2),
+            ["[y] 允许一次  [a] 本会话允许同类", "[n/Esc] 拒绝"],
+            "whole segments while they fit"
+        );
+        assert_eq!(
+            approval_cells(APPROVAL_HINT, 24, 2),
+            ["[y] 允许一次  [a] 本会话", "允许同类  [n/Esc] 拒绝"],
+            "a narrow footer still shows every key"
+        );
+        assert_eq!(
+            approval_cells(APPROVAL_HINT, 22, 2),
+            ["[y] 允许一次  [a] 本会", "话允许同类  [n/Esc] 拒"],
+            "below 24 columns every key stays visible and only the last word is clipped"
+        );
+        assert_eq!(cells("中a", 2), ["中", "a"]);
+        assert!(
+            cells("中a", 0).is_empty(),
+            "a wide character cannot fit one column"
+        );
+        assert_eq!(wrap("a  b", 3), ["a", "b"]);
+        assert_eq!(
+            decision_note("write_file", &crate::engine::Decision::Once),
+            "已允许一次：write_file"
+        );
+        assert_eq!(
+            decision_note("shell", &crate::engine::Decision::Session),
+            "本会话允许同类：shell"
+        );
+        assert_eq!(
+            decision_note("shell\x1b[2J", &crate::engine::Decision::Deny),
+            "已拒绝：shell[2J"
+        );
+
+        let mut out = Screen::new(Vec::new(), true);
+        let head = approval_head("shell", "echo ok");
+        approval_rows(
+            &mut out,
+            &head,
+            APPROVAL_HINT,
+            "⠋ 3s · 调用工具",
+            24,
+            30,
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(
+            text.contains("\x1b[1;33m需要授权：shell (echo ok)\x1b[0m"),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("\x1b[23;1H\x1b[1m[y] 允许一次  [a]")
+                && text.contains("\x1b[24;1H\x1b[2m本会话允许同类  [n/Esc] 拒绝"),
+            "keys on the input row, the rest on the status row: {text:?}"
+        );
+        assert!(
+            !text.contains("调用工具"),
+            "the keys take the status row when narrow: {text:?}"
+        );
+        let mut wide = Screen::new(Vec::new(), true);
+        approval_rows(
+            &mut wide,
+            &head,
+            APPROVAL_HINT,
+            "⠋ 3s · 调用工具",
+            24,
+            100,
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf8(wide.writer).unwrap();
+        assert!(
+            text.contains(APPROVAL_HINT) && text.contains("\x1b[24;1H\x1b[2m⠋ 3s · 调用工具"),
+            "a wide footer keeps the status: {text:?}"
+        );
+        assert!(
+            !text.contains("›"),
+            "no prompt or cursor while the question waits: {text:?}"
+        );
+        let mut plain = Screen::new(Vec::new(), false);
+        approval_rows(&mut plain, &head, APPROVAL_HINT, "", 24, 24, false).unwrap();
+        let text = String::from_utf8(plain.writer).unwrap();
+        assert!(
+            !text.contains("\x1b[1;33m") && !text.contains("\x1b[0m") && !text.contains("\x1b[1m"),
+            "NO_COLOR drops the styles and keeps only positioning: {text:?}"
+        );
+    }
+
+    #[test]
+    fn mention_menu_completes_paths_and_dismisses_without_clearing() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "lyon-mention-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for path in ["src/alpha.rs", "src/beryl.rs", "docs/read"] {
+            std::fs::write(root.join(path), "x").unwrap();
+        }
+        let mut s = State {
+            tools: Some(crate::tools::Tools::new(&root, false, false).unwrap()),
+            ..State::default()
+        };
+        let tab = |s: &mut State| key(s, KeyCode::Tab);
+
+        s.insert("请看@src/a");
+        assert_eq!(
+            s.menu(),
+            Some(Menu::Mention {
+                at: 6,
+                query: "src/a".into()
+            }),
+            "CJK text before @ opens the menu without a space"
+        );
+        assert_eq!(s.entries(), [("@src/alpha.rs".to_owned(), String::new())]);
+        assert!(matches!(tab(&mut s), Action::None));
+        assert_eq!(s.draft, "请看@src/alpha.rs ");
+        assert_eq!(s.cursor, s.draft.len());
+        assert_eq!(s.menu(), None, "the trailing space ends the mention");
+        assert_eq!(
+            s.mentions.as_ref().unwrap().0,
+            "src/a",
+            "the walk is cached per query"
+        );
+
+        s.insert("@src/beryl.rs");
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "请看@src/alpha.rs @src/beryl.rs")
+        );
+        s.insert("@src/be");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.draft, "@src/beryl.rs ");
+
+        s.insert("@docs/r");
+        assert!(matches!(tab(&mut s), Action::None));
+        assert_eq!(s.draft, "@src/beryl.rs @docs/read ");
+
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("/read @src/a");
+        assert_eq!(
+            s.mention(),
+            Some((6, "src/a".into())),
+            "slash arguments complete too"
+        );
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert_eq!(s.draft, "/read @src/a");
+        assert_eq!(s.menu(), None);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/read @src/a"));
+        assert_eq!(s.history.last(), Some(&"/read @src/a".to_owned()));
+
+        s.insert("@src/");
+        assert_eq!(s.entries().len(), 2);
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.selected, 1);
+        assert!(matches!(tab(&mut s), Action::None));
+        assert_eq!(s.draft, "@src/beryl.rs ");
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("@");
+        assert_eq!(
+            s.entries(),
+            [
+                ("@docs/read".to_owned(), String::new()),
+                ("@src/alpha.rs".to_owned(), String::new()),
+                ("@src/beryl.rs".to_owned(), String::new())
+            ],
+            "an empty query lists everything, sorted"
+        );
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert!(matches!(tab(&mut s), Action::None));
+        assert_eq!(s.draft, "@docs/read ");
+
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("mail me@example.com");
+        assert_eq!(s.menu(), None);
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("/he");
+        assert_eq!(s.menu(), Some(Menu::Slash));
+        assert_eq!(
+            State {
+                tools: None,
+                ..State::default()
+            }
+            .mention(),
+            None,
+            "preview has no completion source"
+        );
+
+        for (draft, steps, expected, cursor) in [
+            ("@src/a and more", 6, "@src/alpha.rs and more", 13),
+            ("@src/a, x", 6, "@src/alpha.rs, x", 13),
+            ("@src/a中文", 6, "@src/alpha.rs 中文", 14),
+            ("@src/alpha.rsmore", 13, "@src/alpha.rs more", 14),
+        ] {
+            key(&mut s, KeyCode::End);
+            s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            s.insert(draft);
+            key(&mut s, KeyCode::Home);
+            for _ in 0..steps {
+                key(&mut s, KeyCode::Right);
+            }
+            assert!(s.menu().is_some(), "{draft}");
+            assert!(matches!(tab(&mut s), Action::None), "{draft}");
+            assert_eq!(s.draft, expected);
+            assert_eq!(s.cursor, cursor, "{draft}");
+        }
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert!(matches!(key(&mut s, KeyCode::Backspace), Action::None));
+        assert!(s.menu().is_some(), "editing brings the dismissed menu back");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_pages_the_transcript_and_any_key_returns_to_the_bottom() {
+        let mut s = State {
+            scrollable: true,
+            ..State::default()
+        };
+        s.insert("/");
+        assert!(matches!(key(&mut s, KeyCode::PageUp), Action::None));
+        assert_eq!(
+            s.selected, 42,
+            "the open slash menu pages first: its last page"
+        );
+        key(&mut s, KeyCode::Esc);
+        let Action::Scroll(up) = key(&mut s, KeyCode::PageUp) else {
+            panic!("PageUp reviews");
+        };
+        let Action::Scroll(down) = key(&mut s, KeyCode::PageDown) else {
+            panic!("PageDown reviews");
+        };
+        assert!(up < 0 && down == -up);
+        assert!(
+            matches!(
+                key(
+                    &mut State {
+                        scrollable: false,
+                        ..State::default()
+                    },
+                    KeyCode::PageUp
+                ),
+                Action::None
+            ),
+            "inline and plain modes keep their native scrollback"
+        );
+
+        s.insert("hello");
+        s.scroll = Some(4);
+        assert!(matches!(key(&mut s, KeyCode::PageUp), Action::Scroll(_)));
+        assert_eq!(s.scroll, Some(4), "paging keeps the review position");
+        for code in [KeyCode::End, KeyCode::Esc] {
+            s.scroll = Some(4);
+            assert!(matches!(key(&mut s, code), Action::None));
+            assert_eq!(s.scroll, None);
+            assert_eq!(s.draft, "hello", "leaving the review never edits the draft");
+        }
+        s.scroll = Some(4);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "hello"));
+        assert_eq!(s.scroll, None);
+        s.scroll = Some(4);
+        key(&mut s, KeyCode::Char('中'));
+        assert_eq!(s.scroll, None);
+        assert_eq!(s.draft, "中");
+
+        assert_eq!(scrolled(30, 21, None, -20), Some(0));
+        assert_eq!(scrolled(30, 21, Some(0), 20), None);
+        assert_eq!(scrolled(30, 21, None, -3), Some(6));
+        assert_eq!(scrolled(30, 21, Some(6), 3), None);
+        assert_eq!(scrolled(30, 21, Some(6), -3), Some(3));
+        assert_eq!(
+            scrolled(30, 21, Some(3), 100),
+            None,
+            "overshoot lands at the bottom"
+        );
+        assert_eq!(
+            scrolled(30, 21, None, -100),
+            Some(0),
+            "overshoot stops at the oldest row"
+        );
+        assert_eq!(
+            scrolled(5, 21, None, -20),
+            None,
+            "a short transcript cannot scroll"
+        );
+        assert_eq!(
+            scrolled(21, 21, Some(0), -1),
+            None,
+            "a full single screen has no older rows"
+        );
+
+        let line = status_line("⠋ 3s · 调用工具 · 排队 0 · Ctrl+C 取消", SCROLL_HINT, 60);
+        assert!(
+            line.ends_with(SCROLL_HINT) && line.width() == 60,
+            "{line:?}"
+        );
+        assert!(line.starts_with('⠋'));
+        let narrow = status_line("abcdefghij", "↑ 回看中", 14);
+        assert_eq!(narrow, "abcde ↑ 回看中");
+        assert_eq!(
+            status_line("abcdefghij", "↑ 回看中", 9),
+            " ↑ 回看中",
+            "the label yields first"
+        );
+        assert_eq!(status_line("", "就绪", 10), "      就绪");
+        assert_eq!(
+            status_line("标签", "就绪", 3),
+            "就绪",
+            "the right label wins when cramped"
+        );
+    }
+
+    #[test]
+    fn review_view_draws_buffered_rows_with_their_style_and_holds_new_text() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 10;
+        for text in ["L01", "L02", "L03", "L04", "L05", "L06", "L07", "L08"] {
+            transcript(&mut out, text).unwrap();
+        }
+        assert_eq!(transcript_rows(&out), 9, "eight lines plus the cursor row");
+        assert_eq!(line_rows("abc\n", 10), (1, vec![0]));
+        assert_eq!(line_rows("abc", 10), (1, vec![0]));
+        assert_eq!(line_rows("", 10), (0, vec![0]));
+        assert_eq!(line_rows("\n", 10), (1, vec![0]));
+        assert_eq!(
+            line_rows(&format!("{}\n", "a".repeat(23)), 10),
+            (3, vec![0, 10, 20]),
+            "wrapped rows start where the terminal would break"
+        );
+
+        out.writer.clear();
+        draw_scroll(&mut out, 2, 8).unwrap();
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(text.contains("\x1b[J"), "{text:?}");
+        for (row, line) in ["L03", "L04", "L05", "L06", "L07"].iter().enumerate() {
+            assert!(
+                text.contains(&format!("\x1b[{};1H{line}", row + 1)),
+                "{text:?}"
+            );
+        }
+        for hidden in ["L01", "L02", "L08"] {
+            assert!(
+                !text.contains(hidden),
+                "{hidden} is outside the reviewed rows: {text:?}"
+            );
+        }
+        assert_eq!(
+            out.column, 0,
+            "reviewing leaves the transcript cursor alone"
+        );
+
+        let mut styled_out = Screen::new(Vec::new(), true);
+        styled_out.width = 6;
+        styled_out.append("\x1b[2m· 中文字太多啦\n").unwrap();
+        styled_out.append("\x1b[1;36mT\x1b[0m plain\n").unwrap();
+        let (count, starts) = line_rows("\x1b[2m· 中文字太多啦\n", 6);
+        assert_eq!((count, starts), (3, vec![0, 13, 22]));
+        draw_scroll(&mut styled_out, 0, 9).unwrap();
+        let text = String::from_utf8(styled_out.writer).unwrap();
+        assert!(text.contains("\x1b[1;1H\x1b[2m· 中文"), "{text:?}");
+        assert!(
+            text.contains("\x1b[2;1H\x1b[2m字太多") && text.contains("\x1b[3;1H\x1b[2m啦\x1b[4;1H"),
+            "every wrapped row re-opens the dim style: {text:?}"
+        );
+        assert!(text.contains("\x1b[1;36mT\x1b[0m plain"), "{text:?}");
+        assert_eq!(style_at("\x1b[1;36mabc\x1b[0mdef", 15), "\x1b[0m");
+        assert_eq!(style_at("\x1b[1;36mabc\x1b[0mdef", 7), "\x1b[1;36m");
+        assert_eq!(
+            style_at("\x1b[2mfrom\x1b[0m", 7),
+            "\x1b[2m",
+            "only the escape's own m ends it"
+        );
+        assert_eq!(style_at("abcdef", 3), "");
+
+        out.held = true;
+        out.writer.clear();
+        transcript(&mut out, "L09").unwrap();
+        reply_save(&mut out);
+        assert!(
+            out.writer.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.writer)
+        );
+        assert_eq!(out.lines.back().map(String::as_str), Some("L09\n"));
+        assert_eq!(transcript_rows(&out), 10);
+        assert_eq!(out.column, 0);
+        out.held = false;
+        transcript(&mut out, "L10").unwrap();
+        assert!(
+            String::from_utf8(out.writer.clone())
+                .unwrap()
+                .contains("L10\r\n")
+        );
+
+        let mut bounded = Screen::new(Vec::new(), true);
+        for index in 0..520 {
+            bounded.append(&format!("{index}\n")).unwrap();
+        }
+        assert_eq!(bounded.lines.len(), 512);
+        assert!(bounded.dirty);
+        assert_eq!(bounded.lines.front().map(String::as_str), Some("8\n"));
+    }
+
+    fn reply_save(out: &mut Screen<Vec<u8>>) {
+        out.save().unwrap();
+    }
+}

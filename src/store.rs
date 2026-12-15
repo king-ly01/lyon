@@ -1,0 +1,795 @@
+use crate::Result;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde_json::Value;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const APPLICATION_ID: i64 = 0x4c594f4e;
+
+#[derive(Clone, Copy)]
+pub struct Revision {
+    pub count: usize,
+    updated: i64,
+}
+
+pub(crate) struct ImportedSession {
+    pub id: String,
+    pub title: String,
+    pub messages: Vec<Value>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    db: Arc<Mutex<Connection>>,
+    cwd: Arc<String>,
+    directory: Arc<std::fs::File>,
+    memory_name: Arc<std::ffi::OsString>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let cwd = std::env::current_dir()?.canonicalize()?;
+        Self::open_in(path, cwd.to_str().ok_or("working directory is not UTF-8")?)
+    }
+
+    fn open_in(path: &Path, cwd: &str) -> Result<Self> {
+        if !path.try_exists()? {
+            initialize(path)?;
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err("store must be a regular non-symlink file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err("store must not have hard links".into());
+            }
+        }
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        {
+            let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let mut stmt = db.prepare(
+                "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let objects = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let expected = schema();
+            let normalize = |sql: &str| {
+                sql.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            };
+            if app != APPLICATION_ID
+                || version != 1
+                || objects.len() != expected.len()
+                || objects
+                    .iter()
+                    .zip(&expected)
+                    .any(|((name, sql), (wanted, definition))| {
+                        name != wanted || normalize(sql) != normalize(definition)
+                    })
+            {
+                return Err("not a supported private Lyon store".into());
+            }
+            drop(stmt);
+            drop(db);
+            db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            db.pragma_update(None, "trusted_schema", false)?;
+        }
+        db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
+        let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
+        memory_name.push(".lyon-memory.json");
+        Ok(Self {
+            memory_name: Arc::new(memory_name),
+            directory: Arc::new(std::fs::File::open(
+                path.canonicalize()?
+                    .parent()
+                    .ok_or("missing store directory")?,
+            )?),
+            db: Arc::new(Mutex::new(db)),
+            cwd: Arc::new(cwd.to_owned()),
+        })
+    }
+
+    pub fn in_directory(&self, path: &Path) -> Result<Self> {
+        Ok(Self {
+            cwd: Arc::new(
+                path.canonicalize()?
+                    .to_str()
+                    .ok_or("working directory is not UTF-8")?
+                    .to_owned(),
+            ),
+            ..self.clone()
+        })
+    }
+
+    pub async fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let (id, title) = (id.to_owned(), title.to_owned());
+        self.blocking(move |db, cwd| {
+            if title.trim().is_empty()
+                || db.execute(
+                    "UPDATE sessions SET title=?3 WHERE id=?1 AND cwd=?2",
+                    params![id, cwd, title],
+                )? != 1
+            {
+                return Err("无法重命名会话".into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn fork(&self, id: &str, title: &str) -> Result<String> {
+        let (id, title) = (id.to_owned(), title.to_owned());
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_session(&tx, &id, cwd)?;
+            let new: String =
+                tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO sessions SELECT ?1,?2,?3,max(updated)+1 FROM sessions",
+                params![new, cwd, title],
+            )?;
+            tx.execute(
+                "INSERT INTO messages SELECT ?1,seq,data FROM messages WHERE session_id=?2",
+                params![new, id],
+            )?;
+            tx.commit()?;
+            Ok(new)
+        })
+        .await
+    }
+
+    pub async fn undo(&self, id: &str) -> Result<()> {
+        self.move_turn(id, false).await
+    }
+    pub async fn redo(&self, id: &str) -> Result<()> {
+        self.move_turn(id, true).await
+    }
+
+    async fn move_turn(&self, id: &str, redo: bool) -> Result<()> {
+        let id = id.to_owned();
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_session(&tx, &id, cwd)?;
+            tx.execute(
+                "DELETE FROM redo WHERE id=?1 AND revision!=(SELECT updated FROM sessions WHERE id=?1)",
+                [&id],
+            )?;
+            if redo {
+                let end: Option<i64> = tx.query_row(
+                    "SELECT min(seq) FROM redo WHERE id=?1
+                     AND seq>(SELECT min(seq) FROM redo WHERE id=?1)
+                     AND json_extract(data,'$.role')='user'",
+                    [&id], |r| r.get(0),
+                )?;
+                let end = end.unwrap_or(i64::MAX);
+                let restored = tx.execute(
+                    "INSERT INTO messages SELECT id,seq,data FROM redo WHERE id=?1 AND seq<?2",
+                    params![id,end],
+                )?;
+                if restored == 0 {
+                    return Err("没有可重做的对话".into());
+                }
+                tx.execute("DELETE FROM redo WHERE id=?1 AND seq<?2", params![id,end])?;
+            } else {
+                let start: Option<i64> = tx.query_row(
+                    "SELECT max(seq) FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='user'",
+                    [&id], |r| r.get(0),
+                )?;
+                let start = start.ok_or("没有可撤销的对话")?;
+                tx.execute(
+                    "INSERT INTO redo SELECT session_id,0,seq,data FROM messages WHERE session_id=?1 AND seq>=?2",
+                    params![id,start],
+                )?;
+                tx.execute("DELETE FROM messages WHERE session_id=?1 AND seq>=?2", params![id,start])?;
+            }
+            tx.execute("UPDATE sessions SET updated=(SELECT max(updated)+1 FROM sessions) WHERE id=?1", [&id])?;
+            tx.execute("UPDATE redo SET revision=(SELECT updated FROM sessions WHERE id=?1) WHERE id=?1", [&id])?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn remember(&self, note: &str) -> Result<String> {
+        self.memory(Memory::Add(note.trim().to_owned())).await
+    }
+    pub async fn recall(&self, query: &str) -> Result<String> {
+        self.memory(Memory::Read(query.trim().to_owned())).await
+    }
+    pub async fn forget(&self, query: &str) -> Result<String> {
+        self.memory(Memory::Delete(query.trim().to_owned())).await
+    }
+
+    async fn memory(&self, op: Memory) -> Result<String> {
+        let directory = self.directory.clone();
+        let name = self.memory_name.clone();
+        self.blocking(move |_, cwd| op.apply(&directory, &name, cwd))
+            .await
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = store.db.lock().map_err(|_| "store lock poisoned")?;
+            f(&mut db, &store.cwd)
+        })
+        .await?
+    }
+
+    pub async fn create(&self, title: &str) -> Result<String> {
+        let title = title.to_owned();
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO sessions VALUES (?1, ?2, ?3, (SELECT coalesce(max(updated), 0) + 1 FROM sessions))",
+                params![id, cwd, title],
+            )?;
+            tx.commit()?;
+            Ok(id)
+        }).await
+    }
+
+    pub async fn list(&self) -> Result<Vec<(String, String)>> {
+        self.blocking(|db, cwd| {
+            let mut stmt = db.prepare(
+                "SELECT id, title FROM sessions WHERE cwd = ?1 ORDER BY updated DESC, id DESC",
+            )?;
+            Ok(stmt
+                .query_map([cwd], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn load(&self, id: &str) -> Result<Vec<Value>> {
+        Ok(self.read(id, false).await?.1)
+    }
+
+    pub async fn context(&self, id: &str) -> Result<(usize, Vec<Value>)> {
+        let (revision, messages) = self.snapshot(id).await?;
+        Ok((revision.count, messages))
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Result<(Revision, Vec<Value>)> {
+        self.read(id, true).await
+    }
+
+    async fn read(&self, id: &str, context: bool) -> Result<(Revision, Vec<Value>)> {
+        let id = id.to_owned();
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction()?;
+            let updated=tx.query_row("SELECT updated FROM sessions WHERE id=?1 AND cwd=?2",params![id,cwd],|r|r.get(0))?;
+            let start:usize = if context {
+                tx.query_row("SELECT coalesce(max(seq),0) FROM messages WHERE session_id=?1 AND json_extract(data,'$.role')='system'", [&id], |r|r.get(0))?
+            } else {0};
+            let mut stmt = tx.prepare("SELECT data FROM messages WHERE session_id = ?1 AND seq>=?2 ORDER BY seq")?;
+            let data = stmt.query_map(params![id,start], |r| r.get::<_, String>(0))?;
+            let messages:Vec<Value> = data.map(|row| Ok(serde_json::from_str(&row?)?)).collect::<Result<_>>()?;
+            Ok((Revision{count:start+messages.len(),updated},messages))
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub async fn append(&self, id: &str, expected: usize, messages: &[Value]) -> Result<()> {
+        let (mut revision, _) = self.snapshot(id).await?;
+        revision.count = expected;
+        self.save(id, revision, messages).await
+    }
+
+    pub async fn save(&self, id: &str, revision: Revision, messages: &[Value]) -> Result<()> {
+        let id = id.to_owned();
+        let messages = messages
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let expected = i64::try_from(revision.count)?;
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated:i64=tx.query_row("SELECT updated FROM sessions WHERE id=?1 AND cwd=?2",params![id,cwd],|r|r.get(0))?;
+            let actual: i64 = tx.query_row("SELECT count(*) FROM messages WHERE session_id = ?1", [&id], |r| r.get(0))?;
+            if actual != expected || revision.updated!=updated {
+                return Err("session changed; reload before writing".into());
+            }
+            let start = actual;
+            tx.execute("DELETE FROM redo WHERE id=?1",[&id])?;
+            for (offset, data) in messages.iter().enumerate() {
+                let seq = start.checked_add(i64::try_from(offset)?).ok_or("too many messages")?;
+                tx.execute("INSERT INTO messages VALUES (?1, ?2, ?3)", params![id, seq, data])?;
+            }
+            tx.execute("UPDATE sessions SET updated = (SELECT max(updated) + 1 FROM sessions) WHERE id = ?1", [&id])?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
+    pub(crate) async fn import_sessions(&self, sessions: Vec<ImportedSession>) -> Result<usize> {
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut imported = 0;
+            for session in sessions {
+                use rusqlite::OptionalExtension;
+                let existing: Option<(String, String)> = tx.query_row(
+                    "SELECT cwd, title FROM sessions WHERE id = ?1", [&session.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?;
+                if let Some((directory, title)) = existing {
+                    let mut stmt = tx.prepare("SELECT data FROM messages WHERE session_id = ?1 ORDER BY seq")?;
+                    let data = stmt.query_map([&session.id], |r| r.get::<_, String>(0))?;
+                    let messages = data.map(|row| Ok(serde_json::from_str::<Value>(&row?)?)).collect::<Result<Vec<_>>>()?;
+                    if directory != cwd || title != session.title || messages != session.messages {
+                        return Err(format!("import conflicts with existing session {:?}", session.id).into());
+                    }
+                    continue;
+                }
+                tx.execute("INSERT INTO sessions VALUES (?1, ?2, ?3, (SELECT coalesce(max(updated), 0) + 1 FROM sessions))", params![session.id, cwd, session.title])?;
+                for (seq, message) in session.messages.iter().enumerate() {
+                    tx.execute("INSERT INTO messages VALUES (?1, ?2, ?3)", params![session.id, i64::try_from(seq)?, serde_json::to_string(message)?])?;
+                }
+                imported += 1;
+            }
+            tx.commit()?;
+            Ok(imported)
+        }).await
+    }
+}
+
+enum Memory {
+    Add(String),
+    Read(String),
+    Delete(String),
+}
+
+impl Memory {
+    fn apply(self, root: &std::fs::File, name: &std::ffi::OsStr, cwd: &str) -> Result<String> {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+        use std::{
+            collections::BTreeMap,
+            fs::File,
+            io::{Read, Write},
+            os::unix::fs::MetadataExt,
+        };
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let dir = File::from(openat(
+            root,
+            ".",
+            flags | OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?);
+        dir.lock()?;
+        let mut all: BTreeMap<String, BTreeMap<u64, String>> =
+            match openat(&dir, name, flags | OFlags::RDONLY, Mode::empty()) {
+                Ok(fd) => {
+                    let file = File::from(fd);
+                    let meta = file.metadata()?;
+                    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4 * 1024 * 1024 {
+                        return Err("不安全或过大的记忆文件".into());
+                    }
+                    let (format, projects): (String, _) =
+                        serde_json::from_reader(file.take(4 * 1024 * 1024))
+                            .map_err(|_| "项目记忆格式错误")?;
+                    if format != "lyon-memory-v1" {
+                        return Err("不支持的项目记忆格式".into());
+                    }
+                    projects
+                }
+                Err(rustix::io::Errno::NOENT) => BTreeMap::new(),
+                Err(e) => return Err(e.into()),
+            };
+        let notes = all.entry(cwd.into()).or_default();
+        let response = match self {
+            Self::Read(query) => {
+                let lines = notes
+                    .iter()
+                    .filter(|(_, text)| text.contains(&query))
+                    .map(|(id, text)| format!("{id}: {text}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if lines.len() > 65536 {
+                    return Err("记忆过多，请按关键词查询".into());
+                }
+                return Ok(if lines.is_empty() {
+                    "暂无匹配记忆".into()
+                } else {
+                    lines
+                });
+            }
+            Self::Add(note) => {
+                if note.is_empty() || note.len() > 4096 {
+                    return Err("记忆需要 1 至 4096 字节".into());
+                }
+                let id = notes
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("记忆数量超限")?;
+                let result = format!("已记住 {id}: {note}");
+                notes.insert(id, note);
+                result
+            }
+            Self::Delete(query) => {
+                if query.is_empty() {
+                    return Err("请提供记忆 ID 或关键词".into());
+                }
+                let before = notes.len();
+                if let Ok(id) = query.parse::<u64>() {
+                    notes.remove(&id);
+                } else {
+                    notes.retain(|_, text| !text.contains(&query));
+                }
+                let count = before - notes.len();
+                if count == 0 {
+                    return Err("没有匹配的记忆".into());
+                }
+                format!("已删除 {count} 条记忆")
+            }
+        };
+        let bytes = serde_json::to_vec(&("lyon-memory-v1", all))?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("记忆容量已满".into());
+        }
+        let temp = format!(
+            ".memory-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let mut file = File::from(openat(
+            &dir,
+            &temp,
+            flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let result = (|| -> Result<String> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            renameat(&dir, &temp, &dir, name)?;
+            Ok(response)
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&dir, &temp, AtFlags::empty());
+        }
+        result
+    }
+}
+
+fn schema() -> Vec<(String, String)> {
+    vec![
+        ("messages".into(), "CREATE TABLE messages (session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq))".into()),
+        ("sessions".into(), "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL)".into()),
+    ]
+}
+
+fn initialize(path: &Path) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temporary, file) = loop {
+        let temporary = parent.join(format!(
+            ".lyon-init-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| -> Result<()> {
+        drop(file);
+        let mut db = Connection::open_with_flags(&temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (_, sql) in schema() {
+            tx.execute_batch(&sql)?;
+        }
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+        drop(db);
+        let publish_if_absent = rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &temporary,
+            rustix::fs::CWD,
+            path,
+            rustix::fs::RenameFlags::NOREPLACE,
+        );
+        match publish_if_absent {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    })();
+    let cleanup = std::fs::remove_file(&temporary);
+    result?;
+    match cleanup {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn require_session(db: &Connection, id: &str, cwd: &str) -> Result<()> {
+    db.query_row(
+        "SELECT 1 FROM sessions WHERE id = ?1 AND cwd = ?2",
+        (id, cwd),
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lyon-store-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn db(&self) -> PathBuf {
+            self.0.join("store.db")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_undo_redo_and_intervening_append() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let id = store.create("initial").await?;
+        let turn = vec![
+            json!({"role":"user","content":"one"}),
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"system","content":"summary"}),
+        ];
+        store.append(&id, 0, &turn).await?;
+        store.rename(&id, "renamed").await?;
+        let fork = store.fork(&id, "fork").await?;
+        store.append(&fork, 3, &turn).await?;
+        store.undo(&fork).await?;
+        store.undo(&fork).await?;
+        let other = Store::open(&temp.db())?;
+        assert!(other.load(&fork).await?.is_empty());
+        assert_eq!(other.load(&id).await?, turn);
+        assert_eq!(other.list().await?[1].1, "renamed");
+        store.redo(&fork).await?;
+        assert_eq!(other.load(&fork).await?, turn);
+        store.redo(&fork).await?;
+        assert_eq!(other.load(&fork).await?.len(), 6);
+        let (stale, _) = other.snapshot(&fork).await?;
+        store.undo(&fork).await?;
+        other.append(&fork, 3, &turn).await?;
+        assert!(other.save(&fork, stale, &turn).await.is_err());
+        assert!(store.redo(&fork).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_is_private_persistent_and_project_scoped() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let other = Store::open(&temp.db())?;
+        tokio::try_join!(store.remember("apple"), other.remember("peach"))?;
+        let notes = other.recall("").await?;
+        assert!(notes.contains("apple") && notes.contains("peach"));
+        assert!(
+            !store
+                .in_directory(&temp.0)?
+                .recall("")
+                .await?
+                .contains("apple")
+        );
+        store.forget("apple").await?;
+        assert!(!other.recall("").await?.contains("apple"));
+        let isolated = Store::open(&temp.0.join("other.db"))?;
+        assert!(!isolated.recall("").await?.contains("peach"));
+        assert!(isolated.forget("peach").await.is_err());
+        assert!(store.recall("").await?.contains("peach"));
+        let memory = temp.0.join("store.db.lyon-memory.json");
+        std::fs::hard_link(&memory, temp.0.join("linked"))?;
+        assert!(store.remember("bad").await.is_err());
+        std::fs::remove_file(&memory)?;
+        std::fs::write(&memory, "{}")?;
+        assert!(store.remember("foreign").await.is_err());
+        assert_eq!(std::fs::read_to_string(memory)?, "{}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persists_ordered_turns_and_compaction() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let first = store.create("first").await?;
+        let second = store.create("second").await?;
+        assert_eq!(
+            store.list().await?,
+            vec![
+                (second.clone(), "second".into()),
+                (first.clone(), "first".into())
+            ]
+        );
+        let turn = vec![
+            json!({"role":"user","content":"hi"}),
+            json!({"role":"assistant","content":"hello"}),
+        ];
+        store.append(&first, 0, &turn).await?;
+        assert_eq!(store.list().await?[0].0, first);
+        assert_eq!(Store::open(&temp.db())?.load(&first).await?, turn);
+        assert!(store.append(&first, 1, &[]).await.is_err());
+        assert_eq!(store.load(&first).await?, turn);
+        let summary = vec![json!({"role":"system","content":"summary"})];
+        store.append(&first, 2, &summary).await?;
+        assert_eq!(store.context(&first).await?, (3, summary));
+        assert_eq!(store.load(&first).await?[..2], turn);
+        store.append(&first, 3, &turn).await?;
+        assert_eq!(store.context(&first).await?.1[1..], turn);
+        assert!(store.load("missing").await.is_err());
+        assert!(store.append("missing", 0, &turn).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolates_working_directories_even_for_explicit_ids() -> Result<()> {
+        let temp = Temp::new();
+        let a = Store::open_in(&temp.db(), "/project/a")?;
+        let b = Store::open_in(&temp.db(), "/project/b")?;
+        let id = a.create("private").await?;
+        assert!(b.list().await?.is_empty());
+        assert!(b.load(&id).await.is_err());
+        assert!(b.append(&id, 0, &[json!({"role":"user"})]).await.is_err());
+        assert!(a.load(&id).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_connections_cannot_commit_conflicting_turns() -> Result<()> {
+        let temp = Temp::new();
+        let a = Store::open(&temp.db())?;
+        let b = Store::open(&temp.db())?;
+        let id = a.create("race").await?;
+        let one = vec![json!({"content":"one"}), json!({"content":"one reply"})];
+        let two = vec![json!({"content":"two"}), json!({"content":"two reply"})];
+        let (x, y) = tokio::join!(a.append(&id, 0, &one), b.append(&id, 0, &two));
+        assert_ne!(x.is_ok(), y.is_ok());
+        assert_eq!(a.load(&id).await?, if x.is_ok() { one } else { two });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imports_are_serialized_and_never_cross_directory_boundaries() -> Result<()> {
+        let temp = Temp::new();
+        let a = Store::open_in(&temp.db(), "/project/a")?;
+        let b = Store::open_in(&temp.db(), "/project/a")?;
+        let batch = || {
+            vec![ImportedSession {
+                id: "legacy".into(),
+                title: "imported".into(),
+                messages: vec![json!({"role":"user","content":"hello"})],
+            }]
+        };
+        let (x, y) = tokio::join!(a.import_sessions(batch()), b.import_sessions(batch()));
+        assert_eq!(x? + y?, 1);
+        let other = Store::open_in(&temp.db(), "/project/b")?;
+        assert!(other.import_sessions(batch()).await.is_err());
+        assert!(other.list().await?.is_empty());
+        assert_eq!(a.load("legacy").await?, batch().remove(0).messages);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_foreign_and_empty_existing_databases_without_writes() -> Result<()> {
+        let temp = Temp::new();
+        let db = Connection::open(temp.db())?;
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT); INSERT INTO session_v2 VALUES ('legacy');",
+        )?;
+        drop(db);
+        let before = std::fs::read(temp.db())?;
+        assert!(Store::open(&temp.db()).is_err());
+        assert_eq!(std::fs::read(temp.db())?, before);
+        let empty = temp.0.join("empty.db");
+        std::fs::write(&empty, [])?;
+        assert!(Store::open(&empty).is_err());
+        assert_eq!(std::fs::metadata(empty)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_first_open_publishes_only_complete_stores() -> Result<()> {
+        let temp = Temp::new();
+        let barrier = Arc::new(std::sync::Barrier::new(12));
+        let threads = (0..12)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let path = temp.db();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::open(&path)
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap()?;
+        }
+        assert_eq!(std::fs::read_dir(&temp.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_spoofed_tables_and_triggers_without_writes() -> Result<()> {
+        let temp = Temp::new();
+        drop(Store::open(&temp.db())?);
+        let db = Connection::open(temp.db())?;
+        db.execute_batch("DROP TABLE messages; CREATE VIEW messages AS SELECT id AS session_id, 0 AS seq, title AS data FROM sessions;")?;
+        drop(db);
+        let before = std::fs::read(temp.db())?;
+        assert!(Store::open(&temp.db()).is_err());
+        assert_eq!(std::fs::read(temp.db())?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_permissions_and_link_rejection() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = Temp::new();
+        drop(Store::open(&temp.db())?);
+        assert_eq!(
+            std::fs::metadata(temp.db())?.permissions().mode() & 0o777,
+            0o600
+        );
+        let link = temp.0.join("link.db");
+        symlink(temp.db(), &link)?;
+        assert!(Store::open(&link).is_err());
+        let hard = temp.0.join("hard.db");
+        std::fs::hard_link(temp.db(), &hard)?;
+        assert!(Store::open(&hard).is_err());
+        Ok(())
+    }
+}

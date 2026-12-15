@@ -1,16 +1,216 @@
-# Lyon Rust
+# Lyon 0.6.0
 
-首个迁移阶段：Linux 终端只读历史浏览器。`lyon-rust` 独立运行，不连接后台或加载模型凭据。无参数显示五行启动标识后退出。
+Linux 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
+
+## 编译与运行
 
 ```sh
 cargo build --release --locked
 cargo test --locked
-export LYON_RUST_DB=/absolute/path/to/snapshot.db
-./target/release/lyon-rust --list
-./target/release/lyon-rust -c --replay-limit 20
-./target/release/lyon-rust -s ses_example
+./target/release/lyon-rust
+./target/release/lyon-rust inline
 ```
 
-使用 SQLite 一致性快照；`--db` 优先于环境变量。`--list` 和 `-c` 按当前目录精确匹配未归档主会话，`-s` 按完整 ID 查询。读取 `session_v2`、`session_message`、`session_part`，按消息序号和分片顺序输出文本。回放上限按数据库消息数计算，非显示消息也占用额度。只展示用户和助手文本及压缩状态，不还原附件、工具、撤销视图或模型上下文。
+## 模型和独立会话
 
-此阶段不支持继续对话。后续阶段：双模式终端交互、模型流式通信、工具与任务调度。
+首次接入时，启动 `lyon-rust`，输入 `/connect`。预览和实时会话都能使用向导。按 Esc 取消。
+
+1. 输入关键词筛选供应商，用 ↑/↓ 和 Enter 选择。可选 AI Union、OpenAI、DeepSeek、火山方舟、智谱 GLM、OpenRouter、Ollama 或自定义兼容端点。
+2. 确认或编辑 Base URL。地址应包含版本路径，例如 `http://127.0.0.1:11434/v1`。带凭据的非回环地址必须使用 HTTPS。带凭据的回环 HTTP 请求强制直连，AI Union 默认直连。
+3. 在掩码框内输入或粘贴密钥，或输入 `$AI_UNION_API_KEY` 这类环境变量引用。看到复用提示时，留空使用已有密钥。免认证的本地服务可以直接回车。
+4. 输入关键词筛选，Enter 选择模型。输入完整模型 ID 时优先精确匹配，Ctrl+S 原样保存输入的 ID。Lyon 请求 `<Base URL>/models`，超时为 10 秒，最多读取 2 MiB，不跟随重定向。发现失败时可手动输入 ID。
+5. 确认模型后可立即发送消息。首次保存且没有默认配置时，该模型成为默认值。
+
+配置目录为 `$XDG_CONFIG_HOME/lyon-rust`，未设置时使用 `~/.config/lyon-rust`。直接输入的密钥保存在 `keys/<供应商>.key`。名称已占用时追加 `-2` 等编号，避免覆盖旧密钥。只有地址匹配时才提示复用。`profiles.json` 只保存 `key_file` 或 `key_env` 引用。写入使用原子替换，目录权限为 `0700`，文件权限为 `0600`，拒绝符号链接和多重硬链接文件。
+
+| 命令 | 操作 |
+|---|---|
+| `/models` | 搜索配置名、模型和主机，查看当前与默认标记。用 ↑/↓ 和 Enter 切换，Esc 取消。 |
+| `/connect NAME`、`/models NAME` | 立即切换当前会话的模型。 |
+| `/connect default NAME`、`/models default NAME` | 设置下次启动的默认配置。 |
+| `/connect remove NAME` | 移除配置。如果它是默认值，同时清除默认设置。保留密钥文件。 |
+
+设置 `LYON_RUST_BASE_URL` 为兼容 Chat Completions 的模型服务地址，包含 `/v1`。设置 `LYON_RUST_MODEL` 为模型 ID。需要认证时，通过环境变量 `LYON_RUST_API_KEY` 提供令牌。程序不会自动导入现有凭据。
+
+```sh
+./target/release/lyon-rust -p '给出一个 Rust 迭代器示例'
+./target/release/lyon-rust -c -p '为这个示例写测试'
+./target/release/lyon-rust --list
+./target/release/lyon-rust --batch tasks.txt --jobs 4
+./target/release/lyon-rust --allow-read --mode plan --effort high -p '规划测试' --output-format json
+./target/release/lyon-rust -r SESSION_ID -p '继续' --output-format stream-json
+./target/release/lyon-rust --allow-web -p '读取 https://example.org/docs 并总结要点'
+./target/release/lyon-rust -f screenshot.png -f notes.txt -p '这个报错怎么修'
+```
+
+新会话默认保存到 `$XDG_DATA_HOME/lyon-rust/sessions.db`，未设置时使用 `~/.local/share/lyon-rust/sessions.db`。用 `--store` 或 `LYON_RUST_STORE` 指定独立数据库。`-c` 选择当前目录最近的会话，`-s ID` 选择指定会话。重用会话会将该会话的上下文发送到当前选择的模型服务。
+
+`-r` 和 `--resume` 等同于 `--session`。`-p` 默认输出文本。`json` 成功时输出一个含 `type=result`、`session`、`text` 的对象。`stream-json` 按发生顺序每行输出一个事件，每个事件都含 `session`。错误写入标准错误，进程返回非零状态。
+
+模型服务返回非 2xx 时，最多读取 8 KiB 错误体，解析 OpenAI 风格的 `{"error":{"message","code","retryable"}}`。消息去掉控制字符、折叠空白、遮盖当前密钥并截断到 200 字符，`code` 只保留由字母、数字、`_`、`.`、`-` 组成的短标记，显示为 `model HTTP 503: individual weekly quota exhausted (quota_exhausted)`；错误体无法解析时显示 `model HTTP status 503`。429、502、503、504 自动重试，最多 2 次，间隔 500 ms 和 1000 ms；`retryable` 为 `false` 或 `code` 为 `quota_exhausted` 时不重试。实时界面状态栏显示「重试中 (1/2)」，`stream-json` 发出 `retry` 事件，Ctrl+C 取消重试等待。
+
+| `type` | 字段 |
+|---|---|
+| `thinking` | `text` 是模型返回的思考增量。结束时 `text` 为空，`elapsed_ms` 是本次请求到首段正文或工具调用的耗时。 |
+| `retry` | 自动重试前发出。`attempt` 从 1 开始，`max` 为 2，`reason` 是已过滤的错误摘要。 |
+| `tool_start` | `name` 是工具名，`title` 是开始时显示的摘要。 |
+| `tool_end` | `name`、`ok`、`elapsed_ms`、`summary` 和预览行数组 `preview`。 |
+| `delta` | `text` 是回复增量，可能包括调用工具前的过渡语。 |
+| `result` | `text` 只含最终回答。脚本如果只需要答案，请读取这条事件。 |
+
+也可以创建 `$XDG_CONFIG_HOME/lyon-rust/profiles.json`（默认 `~/.config/lyon-rust/profiles.json`）：
+
+```json
+{"default":"local","profiles":{"local":{"base_url":"http://127.0.0.1:8000/v1","model":"local-model","key_env":"LYON_RUST_API_KEY"}}}
+```
+
+无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
+
+`key_file` 和 `key_env` 只能选一个。文件路径必须是绝对路径或以 `~/` 开头。仅接受硬链接数为 1 的普通文件，组和其他用户不能有任何权限，建议设为 `0600` 或 `0400`。路径中不允许符号链接。文件最多 4096 字节，去掉首尾换行后必须是非空的合法 HTTP 头值。`no_proxy` 默认 `false`，设为 `true` 可跳过宿主代理直连模型服务。
+
+```json
+{"default":"direct","profiles":{"direct":{"base_url":"https://example.org/v1","model":"model-id","key_file":"~/.config/lyon-rust/token","no_proxy":true}}}
+```
+
+## 项目上下文和文件引用
+
+实时对话和 `-p` 会把当前目录的 `LYON.md`、`AGENTS.md` 作为系统指令发送给模型，每个文件最多 16 KiB。技能索引取自配置目录 `skills/*/SKILL.md` 和项目 `.lyon/skills/*/SKILL.md` 的 frontmatter，包含名称和简介，合计最多 8 KiB。`/cd` 后按新目录读取。
+
+输入 `@src/m` 模糊查找项目文件，最多显示 200 个结果，跳过 `.git`、`target`、`node_modules` 和符号链接。用 ↑↓ 选择，PgUp/PgDn 翻页，Tab 或 Enter 补齐，Esc 收起。完整路径按 Enter 直接发送。
+
+发送 `请检查 @src/main.rs` 会给本轮请求附上文件内容，即使 `-p` 没有启用文件工具。每条消息最多附加 4 个文件，UTF-8 文本每个最多 16 KiB。历史和回放保留用户原话。批处理和集群任务不自动加载本机上下文。
+
+`@shot.png` 或 `-f shot.png` 附加图片，支持 `.png`、`.jpg`、`.jpeg`、`.webp`，扩展名不区分大小写。图片必须是工作目录内的常规文件，经 `openat` 和 `NOFOLLOW` 打开，最多 4 MiB，并核对 PNG、JPEG 或 WebP 文件头，以 base64 图片块发送。`-f`/`--file` 可重复，与 `@` 引用合计最多 4 个附件，随首条消息发送，不能与 `--batch`、`--import`、`--list` 同用；路径无效、超出大小或文件头不符时启动即报错。会话库只保存 `[image: 路径]` 或 `[attached: 路径]` 标记，不保存图片数据和 base64。
+
+## 并行编程
+
+批量文件每行一个提示，按完成顺序输出 JSON 行，`line` 从 1 开始。任何任务失败会使进程返回非零退出码。`--jobs` 默认 4，所有工作目录及子任务共享模型请求限额。`--agents N` 允许模型用 `delegate` 一次委派最多 N 个独立子任务（默认关闭，上限 2048）；子任务不能递归委派、写文件或执行命令。合计返回文本上限 4 MiB。
+
+```sh
+./target/release/lyon-rust --agents 8 --jobs 4 --allow-read -p '并行检查各模块的测试覆盖'
+./target/release/lyon-rust --batch tasks.txt --workspaces ./run-001 --source . --allow-write --allow-shell -j 8
+```
+
+批量写入或执行命令必须指定 `--workspaces` 新目录，各行分别使用编号子目录。`--source` 从本地 Git 项目克隆当前分支的已提交内容，省略时目录为空。产物留在各目录，不自动合并。每进程最多同时进行 4 次克隆、64 个文件操作和 16 个 Shell。独立目录不提供操作系统级隔离。
+
+## 工具权限
+
+实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问。按 `y` 允许一次，`a` 允许本会话同类操作，`n` 或 Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
+
+彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页，翻到末页才能允许。`NO_COLOR` 使用纯文本换行，实时会话仍会开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
+
+`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 授予全部四种权限，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、`web_fetch` 和 MCP。集群 Worker 只调用模型。
+
+| 参数 | 能力 |
+|---|---|
+| `--allow-read` | `read_file` 读取 UTF-8 文本，可用 `start_line`、`end_line` 指定从 1 开始的闭区间。`list_dir` 列目录。`find_files` 用 `pattern` 匹配 glob 或子串。`grep_search` 按 `query` 搜索，可传 `path` 和 `case_insensitive`。`recall_memory` 查询项目记忆。 |
+| `--allow-write` | 包含读取。`write_file` 逐级创建目录并原子写入。`edit_file` 接受一组 `target` 和 `replacement` 或最多 256 项的 `edits` 数组；依次匹配，每个目标必须唯一，任一失败则整批不写入。`remember` 保存项目记忆。 |
+| `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。Shell 不受项目目录限制。 |
+| `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、链路本地、组播、未指定和 IPv4 映射的 IPv6 地址。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除 `script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
+
+文件工具以工作目录描述符为根，拒绝绝对路径、上级目录、符号链接穿越和硬链接写入。输出上限 64 KiB，文件写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。子任务只能使用四个只读文件工具。独立批量工作区不共享项目记忆。
+
+`--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`。默认 `none` 省略 `reasoning_effort`。
+
+## 查看实时过程
+
+默认开启 `/thinking on`。终端用暗灰色 `│` 显示模型返回的 `reasoning_content`、`reasoning` 或 `thinking`。每次请求最多显示 8 KiB、96 行，超出后显示「思考已折叠」。`/thinking off` 隐藏思考正文，保留 `○ Thought for 1.4s`。如果模型没有返回思考字段，等待首段正文或工具调用达到 300 ms 才显示耗时。这个时间包含网络等待，非流式响应还包括接收整个响应的时间。
+
+`●` 表示工具开始执行。`✓` 或 `✗` 后显示结果或错误及耗时。Grep 最多预览 3 行，Shell 最多预览 4 行标准输出和错误输出，MCP 和编号子任务只预览首行。预览过滤控制字符、当前模型密钥和常见凭据标记。`NO_COLOR` 保留文字和符号。
+
+思考、计时和工具预览只用于实时显示。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
+
+## 本地 MCP 服务
+
+在 `profiles.json` 同目录创建 `mcp.json`。例如：
+
+```json
+{"mcpServers":{"docs":{"command":"/opt/tools/docs-server","args":["--stdio"],"env":{}}}}
+```
+
+只配置可信的本地程序。`command` 使用绝对路径或可执行文件名。子进程只继承默认 `PATH=/usr/bin:/bin` 和配置的 `env`。服务默认启用，用 `"disabled": true` 或 `"enabled": false` 关闭。最多启用 16 个服务。发现工具时 Lyon 会启动服务进程，完成 JSON-RPC 初始化并请求 `tools/list`。审批控制的是 `tools/call`。模型看到的名称为 `mcp__docs__工具名`。每次调用默认限时 15 秒，输出上限 64 KiB。服务使用独立进程组，任务结束时清理。`/mcps` 列出配置，不显示参数或环境变量。
+
+服务应支持 `2025-06-18` 协议。客户端会回应请求期间的 `ping`。服务端若需凭据，使用专用 `env` 字段，避免在进程参数里传递令牌。
+
+实时会话中输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务。参数按空白拆分，包含空格的参数请写入 `mcp.json`。运行 `/mcps` 会启动启用的 stdio 服务并显示工具摘要。输入 `/mcps remove docs` 移除配置。`plan` 模式只列出配置，不启动服务或修改文件。
+
+## 只读快照
+
+```sh
+./target/release/lyon-rust --db /path/to/snapshot.db --list
+./target/release/lyon-rust --db /path/to/snapshot.db -c --replay-limit 20
+./target/release/lyon-rust --import /path/to/snapshot.db
+```
+
+使用 SQLite 一致性快照；`--db` 优先于环境变量。`--list` 和 `-c` 按当前目录精确匹配未归档主会话，`-s` 按完整 ID 查询。回放上限按数据库消息数计算，非显示消息也占用额度。`--import` 将当前目录主会话或 `-s ID` 选中的会话写入独立 Rust 库，保留 ID 和文本顺序，排除已撤销消息、内部摘要和工具内容。不迁移附件或原模型配置。重复导入相同会话会跳过，同 ID 内容冲突则整批回滚。导入时需在内存中容纳所选历史。
+
+## 终端交互
+
+全屏模式下，收起菜单后用 PgUp、PgDn 或鼠标滚轮回看输出。状态栏显示“↑ 回看中 · End 跳回底部”。按 End 或发送新消息返回底部。`inline` 使用终端原生滚动历史。
+
+输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。Tab 和鼠标点击只补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 取消草稿，Ctrl+C 在空闲时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
+
+未连接时用 `/connect` 接入供应商，或用 `/models` 选择已有配置。显式 `--db` 快照模式只展示只读预览命令。
+
+| 用途 | 实时命令 |
+|---|---|
+| 会话 | `/sessions`、`/list` 列出当前目录会话。`/new [标题]` 新建，`/resume` 输入关键词筛选，↑↓ 选择、Enter 恢复、Esc 取消。`/resume ID` 直接恢复，`/continue` 继续最近会话。 |
+| 历史 | `/rename 标题`、`/fork [标题]`、`/undo`、`/redo` 管理会话和对话轮次。撤销对话不回滚文件。`/timeline` 回放，`/export` 显示摘要，`/export 相对路径` 写 Markdown，需写权限。 |
+| 模型 | `/mode`、`/effort` 与命令行取值一致。`/thinking off` 隐藏片段，`on` 恢复。`/agents 0..2048` 调整委派上限。 |
+| 任务 | `/tasks` 显示最近保存的清单。`/queue` 查看等待项，`/queue clear` 清空等待项。`/btw 问题` 单独回答且不存入会话。`/plan 任务` 临时只读规划，`/goal 目标` 按步骤执行。 |
+| 项目 | `/cd [目录]` 查看或切换工作区，`/pwd` 查看目录。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。 |
+| 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。 |
+| 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
+| 界面 | `/themes [default\|ocean\|mono]` 切换配色，`/help [关键词]` 过滤命令，`/exit`、`/quit`、`/q` 退出。 |
+
+`/clear` 在备用屏幕清理当前界面，在 inline 仅重置当前输入，保留滚动历史。
+
+`/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Lyon 不会发送 `stream_options`。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
+
+配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮前按已存上下文的 JSON 字节数判断是否自动压缩，`--compact-bytes` 默认 196608，0 关闭。`/copy` 或 F6 通过 OSC 52 请求终端复制最近回复，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
+
+在含 `.git` 目录的仓库根目录运行 `/diff` 和 `/review`。为避免 Git 调用外部程序或访问重定向的工作区，Lyon 会拒绝配置了过滤器、外部配置引用或工作树重定向的仓库。每条 Git 命令最多读取 64 KiB 输出。
+
+项目记忆保存在会话库同目录的 `<数据库文件名>.lyon-memory.json`，按工作目录区分。每条最多 4096 字节，总容量 4 MiB。`/forget` 接受数字 ID 或关键词，关键词会删除所有包含它的条目。撤销立即写入 SQLite，重做栈保留至当前进程退出或该会话写入新对话。
+
+回复过程中可排队 8 项任务。Ctrl+C 在保存开始前取消当前任务，随后运行下一项；开始保存后等待写入结果。退出会丢弃排队项。
+
+## 多用户和跨节点执行
+
+调度端分别从 `LYON_CLUSTER_USERS`、`LYON_CLUSTER_WORKERS` 读取名称到令牌的 JSON 对象。为每个身份生成独立的随机令牌（至少 32 字节）。Worker 进程只需自己的 `LYON_CLUSTER_WORKER_TOKEN` 和模型配置。两端只使用回环地址；跨主机时在 Worker 机通过 SSH 本地转发连接调度端。
+
+```sh
+# 调度端
+./target/release/lyon-rust serve --max-jobs 2048 --max-pending 2000 --per-user 4
+# Worker 机，保持转发运行
+ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 broker-host
+# Worker 机另一终端
+./target/release/lyon-rust --profile local worker
+```
+
+用户以 `Authorization: Bearer TOKEN` 调用 `POST /jobs`，JSON 请求体为 `{"prompt":"..."}`。用 `GET /jobs/ID` 查询，`POST /jobs/ID/cancel` 取消，`DELETE /jobs/ID` 释放容量。每个受信 Worker 每次领取一个任务，可见分配给它的提示，只运行模型请求。共享 Worker 不执行文件或 Shell 工具。心跳租约默认 30 秒，含排队的总时限默认 600 秒。失联任务不自动重放。完成结果保留一个时限周期，期间仍占配额；调度端重启清空全部任务。
+
+## 验证
+
+```sh
+cargo fmt --check
+export TMPDIR="$PWD/target"
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+target/release/lyon-rust --version
+python3 -I tests/slash.py target/release/lyon-rust
+python3 -I tests/terminal.py "$PWD/target/release/lyon-rust"
+python3 -I tests/assistant.py target/release/lyon-rust
+python3 -I tests/context.py target/release/lyon-rust
+python3 -I tests/mcp.py target/release/lyon-rust
+python3 -I tests/live.py target/release/lyon-rust
+python3 -I tests/connect.py target/release/lyon-rust
+python3 -I tests/progress.py target/release/lyon-rust target/progress052.txt
+python3 -I tests/delegation.py target/release/lyon-rust 2000
+python3 -I tests/workspaces.py target/release/lyon-rust 2000
+python3 -I tests/users.py target/release/lyon-rust 2000
+python3 -I tests/bench.py target/release/lyon-rust
+```
+
+`slash.py` 使用 tmux 检查预览和实时模式下的分页、缩放、鼠标与键盘补全。`terminal.py`、`assistant.py` 和 `live.py` 使用真实 PTY 或 tmux。`context.py` 测试直连与代理对照、请求内容和回放。`mcp.py` 启动本地 stdio 服务。`delegation.py`、`workspaces.py` 和 `users.py` 依次验证子请求同时在途、独立目录中的真实文件写入和 Shell 测试，以及在线用户的权限与配额，需要足够的文件描述符和临时磁盘空间。`bench.py` 在隔离的临时 HOME、回环模型和空会话库上测量冷启动、1000 条历史恢复、峰值 RSS 和首个流式 token 延迟，输出 Markdown 表格；`--samples N` 调整样本数。见[验收记录](VALIDATION.md)。
