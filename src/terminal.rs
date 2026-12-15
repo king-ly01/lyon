@@ -434,17 +434,27 @@ impl Picker {
 
     fn matches(&self) -> Vec<usize> {
         let query = self.query.to_lowercase();
-        self.items
-            .iter()
-            .enumerate()
-            .filter(|(_, choice)| {
-                query.is_empty()
-                    || choice.key.to_lowercase().contains(&query)
-                    || choice.label.to_lowercase().contains(&query)
-                    || choice.note.to_lowercase().contains(&query)
-            })
-            .map(|(index, _)| index)
-            .collect()
+        if query.is_empty() {
+            return (0..self.items.len()).collect();
+        }
+        let mut prefix = Vec::new();
+        let mut label_contains = Vec::new();
+        let mut other = Vec::new();
+        for (index, choice) in self.items.iter().enumerate() {
+            let label = choice.label.to_lowercase();
+            if label.starts_with(&query) {
+                prefix.push(index);
+            } else if label.contains(&query) {
+                label_contains.push(index);
+            } else if choice.key.to_lowercase().contains(&query)
+                || choice.note.to_lowercase().contains(&query)
+            {
+                other.push(index);
+            }
+        }
+        prefix.extend(label_contains);
+        prefix.extend(other);
+        prefix
     }
 
     fn chosen(&self, selected: usize) -> Option<&Choice> {

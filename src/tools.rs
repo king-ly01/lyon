@@ -71,6 +71,7 @@ pub struct Tools {
     root: Arc<File>,
     root_path: PathBuf,
     extra: Vec<ExtraDir>,
+    skills_root: Option<(PathBuf, Arc<File>)>,
     write: bool,
     shell: bool,
     web: bool,
@@ -89,10 +90,23 @@ impl Tools {
     pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
         let root_path = root.canonicalize()?;
         let fd = openat(CWD, &root_path, dir_flags(), Mode::empty())?;
+        let skills_root = crate::profiles::config_path()
+            .ok()
+            .map(|p| p.with_file_name("skills"))
+            .and_then(|p| {
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canonical = p.canonicalize().ok()?;
+                let dir = open_absolute_dir(&canonical).ok()?;
+                Some((canonical, Arc::new(dir)))
+            });
         Ok(Self {
             root: Arc::new(File::from(fd)),
             root_path,
             extra: Vec::new(),
+            skills_root,
             write,
             shell,
             web: false,
@@ -285,7 +299,11 @@ impl Tools {
     /// prefix that spells the same location in a tool call: an added directory for
     /// `@alias/rest`, the added directory an absolute path lies under, or the main root for
     /// anything else. Absolute paths under the main root stay refused.
-    fn locate<'a>(&self, path: &'a str) -> crate::Result<(File, Vec<&'a str>, String)> {
+    fn locate<'a>(
+        &self,
+        path: &'a str,
+        allow_readonly: bool,
+    ) -> crate::Result<(File, Vec<&'a str>, String)> {
         if let Some(rest) = path.strip_prefix('@') {
             let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
             let extra = self
@@ -307,25 +325,41 @@ impl Tools {
                     ));
                 }
             }
+            if allow_readonly
+                && let Some((skills_path, skills_dir)) = &self.skills_root
+                && let Ok(rest) = Path::new(path).strip_prefix(skills_path)
+            {
+                let dir = File::from(openat(skills_dir, ".", dir_flags(), Mode::empty())?);
+                return Ok((
+                    dir,
+                    Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
+                    format!("{}/", skills_path.display()),
+                ));
+            }
             return Err("path must be relative and cannot traverse parents".into());
         }
         let dir = File::from(openat(&self.root, ".", dir_flags(), Mode::empty())?);
         Ok((dir, Self::parts(path)?, String::new()))
     }
 
-    fn parent(&self, path: &str, create: bool) -> crate::Result<(File, String)> {
-        let (root, mut parts, _) = self.locate(path)?;
+    fn parent(
+        &self,
+        path: &str,
+        create: bool,
+        allow_readonly: bool,
+    ) -> crate::Result<(File, String)> {
+        let (root, mut parts, _) = self.locate(path, allow_readonly)?;
         let name = parts.pop().unwrap_or(".").to_owned();
         Ok((descend(root, &parts, create)?, name))
     }
 
     pub(crate) fn open(&self, path: &str) -> crate::Result<Option<File>> {
-        let (dir, name) = self.parent(path, false)?;
+        let (dir, name) = self.parent(path, false, true)?;
         Ok(open_single_link_file(&dir, &name)?.map(|(file, _)| file))
     }
 
     pub(crate) fn open_dir(&self, path: &str) -> crate::Result<File> {
-        let (dir, name) = self.parent(path, false)?;
+        let (dir, name) = self.parent(path, false, true)?;
         Ok(File::from(openat(&dir, name, dir_flags(), Mode::empty())?))
     }
 
@@ -379,7 +413,7 @@ impl Tools {
                 if content.len() > WRITE_LIMIT {
                     return Err("file exceeds write limit".into());
                 }
-                let (dir, name) = self.parent(text("path"), true)?;
+                let (dir, name) = self.parent(text("path"), true, false)?;
                 dir.lock()?;
                 let mode = open_single_link_file(&dir, &name)?.map(|(_, mode)| mode);
                 replace(&dir, &name, content.as_bytes(), mode)?;
@@ -387,7 +421,7 @@ impl Tools {
             }
             _ => (),
         }
-        let (dir, name) = self.parent(text("path"), false)?;
+        let (dir, name) = self.parent(text("path"), false, tool != "edit_file")?;
         match tool {
             "edit_file" => {
                 dir.lock()?;
@@ -547,11 +581,11 @@ impl Tools {
         match path {
             None => walk(&self.root.try_clone()?, "", 0, &mut budget, &mut visit)?,
             Some(path) => {
-                let (_, parts, prefix) = self.locate(path)?;
+                let (_, parts, prefix) = self.locate(path, true)?;
                 if parts.iter().any(|part| SKIPPED_NAMES.contains(part)) {
                     return Ok("No matches.".into());
                 }
-                let (dir, name) = self.parent(path, false)?;
+                let (dir, name) = self.parent(path, false, true)?;
                 let relative = parts.join("/");
                 let full = format!("{prefix}{relative}");
                 let folder = if relative.is_empty() {
