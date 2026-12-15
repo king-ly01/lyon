@@ -578,14 +578,35 @@ impl State {
             || self.picker.is_some()
             || self.connect.is_some()
             || !self.draft.starts_with('/')
+            || self.draft.contains(char::is_whitespace)
         {
             return Vec::new();
         }
-        self.commands()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, name, _))| name.starts_with(&self.draft).then_some(i))
-            .collect()
+        let query = self.draft[1..].to_lowercase();
+        let commands = self.commands();
+        if query.is_empty() {
+            return (0..commands.len()).collect();
+        }
+        let mut prefix = Vec::new();
+        let mut contains = Vec::new();
+        let mut desc = Vec::new();
+        for (i, (_, name, description)) in commands.iter().enumerate() {
+            let short = name[1..].to_lowercase();
+            if short.starts_with(&query) {
+                prefix.push(i);
+            } else if short.contains(&query) {
+                contains.push(i);
+            } else if description.to_lowercase().contains(&query) {
+                desc.push(i);
+            }
+        }
+        let include_desc =
+            !query.is_ascii() || query.len() >= 3 || (prefix.is_empty() && contains.is_empty());
+        prefix.extend(contains);
+        if include_desc {
+            prefix.extend(desc);
+        }
+        prefix
     }
 
     fn menu(&self) -> Option<Menu> {
