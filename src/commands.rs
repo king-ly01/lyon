@@ -433,9 +433,8 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             if settings.execution == Execution::Plan {
                 return Err("plan 模式禁止写文件".into());
             }
-            rt.block_on(
-                tools(chat)?.call("write_file", &json!({"path":arg,"content":md}).to_string()),
-            )?;
+            let writer = crate::tools::Tools::new(&settings.root, true, false)?;
+            rt.block_on(writer.call("write_file", &json!({"path":arg,"content":md}).to_string()))?;
             Ok(format!("已导出：{arg}"))
         }
         "/tasks" => checklist(&rt.block_on(store.load(id()?))?),
