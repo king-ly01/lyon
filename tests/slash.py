@@ -99,7 +99,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.6.0' in initial and permissions in initial, initial
+            assert 'Lyon 0.7.0' in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -153,16 +153,68 @@ def check(binary, tmux, mode, live):
             assert '[/connect]' not in restored and '/cost' not in restored and '/continue' not in restored, restored
             if mode == "alternate":
                 assert restored.count('SLASH_MODEL_OK') == int(live), restored
+            send("C-u", "/", "PPage")
+            wait("last page lists the engine lane's commands and /title",
+                 lambda s: draft("/")(s) and "[/hooks]" in s and "/open" in s and "/title" in s)
             send("C-u", "/he", "Enter", "Enter")
             wait("rapid double Enter", lambda s: "/quit  退出 Lyon" in s and draft("")(s))
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.6.0" in scrollback, "inline mode must push history into native scrollback"
+                assert "Lyon 0.7.0" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             send("/status", "Enter")
             wait("exact command", lambda s: ("排队 0" if live else "未连接模型") in s and draft("")(s))
             assert len(server.requests) == int(live), "completion contacted the model"
+
+            if live:
+                # Shift+Tab cycles the execution mode without contacting the model.
+                for execution in ("accept-edits", "plan", "auto"):
+                    send("BTab")
+                    cycled = wait(f"BTab switches to {execution}",
+                                  lambda s, e=execution: f"已切换模式：{e}" in s and draft("")(s)
+                                  and e in last_nonempty(s))
+                assert cycled.count("已切换模式：") == 3, cycled
+                # `?` on an empty draft prints the cheat sheet instead of typing.
+                send("-l", "?")
+                sheet = wait("cheat sheet", lambda s: "快捷键" in s and "Shift+Tab" in s and draft("")(s))
+                for keys in ("Ctrl+R", "PgUp/PgDn", "Ctrl+C", "F6"):
+                    assert keys in sheet, (keys, sheet)
+                # OSC 0 titles: tmux records them as the pane title.
+                def pane_title():
+                    return tm("display-message", "-p", "-t", "slash:0.0", "#{pane_title}").stdout.strip()
+                send("/title", "Enter")
+                wait("bare /title reports off", lambda s: "终端标题：off。" in s and draft("")(s))
+                assert not pane_title().startswith("Lyon · "), pane_title()
+                send("/title on", "Enter")
+                wait("/title on", lambda s: "已开启终端标题。" in s and draft("")(s))
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not pane_title().startswith("Lyon · "):
+                    time.sleep(.05)
+                assert pane_title().startswith("Lyon · "), pane_title()
+                send("/title off", "Enter")
+                wait("/title off", lambda s: "已关闭终端标题。" in s and draft("")(s))
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and pane_title().startswith("Lyon · "):
+                    time.sleep(.05)
+                assert not pane_title().startswith("Lyon · "), pane_title()
+                # /copy N counts back from the newest reply; only one exists so far.
+                send("/copy 2", "Enter")
+                wait("/copy past the replies", lambda s: "没有可复制的回复" in s and draft("")(s))
+                send("/copy x", "Enter")
+                wait("/copy rejects a non-number", lambda s: "用法：/copy" in s and draft("")(s))
+                send("/copy", "Enter")
+                wait("/copy uses a local clipboard or the terminal",
+                     lambda s: draft("")(s) and ("已复制到系统剪贴板。" in s or "已向终端发送复制请求。" in s))
+            # After text, `?` is an ordinary character; /help / lists every command.
+            send("-l", "ab?")
+            wait("? joins a non-empty draft", draft("ab?"))
+            send("C-u")
+            wait("C-u empties the draft", draft(""))
+            send("/help /", "Enter")
+            wait("full listing names the engine lane's commands",
+                 lambda s: "/add-dir" in s and "/hooks" in s and "/open" in s and "/title" in s
+                 and draft("")(s))
 
             if live:
                 send('stream-probe', 'Enter')

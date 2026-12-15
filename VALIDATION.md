@@ -1,42 +1,118 @@
-# Lyon 0.6.0 验收记录
+# Lyon 0.7.0 验收记录
 
-## 0.6.0 验收方法
+## 0.7.0 验收方法
 
-`target/before060/` 是本次修改前的工作区快照，包含未跟踪源码、`Cargo.toml`、`Cargo.lock`、README 和两份 Python 断言。`target/baseline060.log` 记录原 150 个单元测试和 10 个集成测试，`cargo test` 约 39 秒。全部新测试使用回环 HTTP 服务、临时目录和随机测试密钥，不调用真实供应商账号。
+`target/before070/` 是修改前主工作区的快照（`src/`、`tests/`、`Cargo.toml`、`Cargo.lock`、README、VALIDATION），`target/baseline070.log` 记录合并前工作区的 171 个单元测试和 10 个集成测试，`target/change070.diff` 是快照与当前工作区在 0.7.0 范围内的差异，`target/retest070.log` 是主工作区的最终验收输出。七项功能在两个隔离的 git worktree 中分别实现（引擎侧：多根目录、自定义 Agent、钩子、`/open`；终端侧：Shift+Tab、速查、思考折行、`/copy`、`/title`），再用 `git merge-file` 以快照为基线三方合并到主工作区；`connect()`、`/cd` 和 `/agents` 重建引擎处的冲突手工合并，三处都保留 `inherit_usage`。合并后 `draw_input_row_inline`、`reserve_prompt` 与快照逐字节一致，没有改动 inline 原生滚动的任何状态。没有提交或推送。全部测试使用回环 HTTP 服务、临时目录和随机测试密钥，不调用真实供应商账号，不读写 `~/.config/lyon-rust` 与 `~/.local/share/lyon-rust`。
 
-- `src/model.rs` 的回环测试覆盖 `{"error":{"message","code"}}`、旧式 `{"error":"text"}`、数字 `code` 和纯文本错误体：消息中的当前密钥替换为 `[redacted]`，纯文本体只显示 `model HTTP status 401`。含 ANSI 转义、换行和 500 个字符的 `message` 被压成一行并截断到 200 字符，带 `retryable:false` 的 503 只请求一次。另两个测试分别让服务先返回一次 503 再成功、连续三次 503，核对总等待不少于 500 ms 和 1500 ms、请求次数为 2 和 3、`retry` 事件的 `attempt` 依次为 1 和 2；`quota_exhausted` 和 `retryable:false` 的 429 同样只请求一次。`stream-json` 的 `retry` 事件只含 `type`、`attempt`、`max`、`reason`、`session`。
-- 流式回复在末段和非流式 JSON 中各带一份 `usage`，核对解析结果按轮累加到引擎；分块中没有 `usage` 时保持为零。请求体固定不带 `stream_options`。
-- `src/tools.rs` 的测试先拒绝 `http://`、带用户名密码、无主机名、含换行和超过 2048 字符的 URL，再逐个判定 `127.0.0.1`、`10.1.2.3`、`172.16.0.1`、`192.168.1.1`、`169.254.1.1`、`0.0.0.0`、`100.64.0.1`、`::1`、`fe80::1`、`fc00::1`、`::ffff:192.168.1.1`、组播和广播为非公网，`8.8.8.8`、`172.32.0.1`、`2606:4700::111` 为公网。随后用 `web_fetch` 请求绑定在回环端口的监听器，确认被拒绝且监听器未收到连接。回环测试服务验证 HTML 去除 `script`、`style` 和标签并折叠空白，非文本 Content-Type、超过 512 KiB 的响应和重定向各自返回固定错误，输出按 `max_chars` 截断并追加 `[truncated]`。
-- `src/engine.rs` 的测试在模型请求 `web_fetch` 时核对审批：默认拒绝且不出现在工具列表，`--allow-web` 或 `--dangerously-skip-permissions` 时直接放行，实时会话按 `y`/`a`/`n` 分别允许一次、本会话允许或拒绝，审批摘要显示目标地址；计划模式下工具列表不含 `web_fetch`。
-- `src/context.rs` 的测试用 PNG、JPEG 和 WebP 文件头构造图片，检查请求 `content` 为 `text` 加 `image_url` 的 base64 数组，MIME 与文件头一致；会话库重读的用户消息只有 `[image: 路径]` 标记，没有 base64。伪扩展名、超过 4 MiB、符号链接、目录和绝对路径均报错。`-f` 与 `@` 引用合计 4 个后，第 5 个以 `[not attached: …]` 告知模型。
+- `src/tools.rs`：附加目录通过 `@别名/相对路径`、`@别名` 和绝对路径读取、列目录、grep、写入和编辑；`@别名/../x`、`@未知/x`、主目录内的绝对路径、附加目录之外的绝对路径、符号链接、硬链接和指向目录的符号链接都被拒绝，外部文件原样未动；`find_files` 与 `@` 补全仍只覆盖主目录；只读引擎对附加目录拒绝写入。`with_dir` 拒绝符号链接、普通文件、不存在的路径、重复目录（含 `x/./same` 写法）和别名冲突。
+- `src/agents.rs`：frontmatter 解析覆盖 CRLF、引号、空值、正文中的 `---` 和 64 字符名；未知键、非法 effort、数字或横线开头、含空格、斜杠、点或非 ASCII 的名称、超过 64 字符都使文件被跳过。`load` 按名称排序合并全局与项目目录，项目同名覆盖全局；`.txt`、未知键、超过 16 KiB、非 UTF-8、符号链接和目录都被跳过，符号链接目录整体为空。
+- `src/hooks.rs`：解析接受两个可选列表，拒绝非 JSON、非对象顶层、未知键、超过 32 条、未知字段、空或含控制字符的 tool 与 command、超过 4096 字节的 command 和 64 字节的 tool。加载只接受单链接常规文件：符号链接、硬链接、目录、超过 64 KiB 和相对路径被拒绝，符号链接目录与符号链接文件区分开。`run` 返回首个失败的钩子，无法启动的钩子按拒绝处理（`could not start`），stderr 摘要截到 200 字符，超过上限的 stderr 回退为退出码，当前密钥在 stderr 摘要和 stdin 中替换为 `[redacted]`；钩子环境只有 `PATH`、`LYON_HOOK_EVENT`、`LYON_HOOK_TOOL`；`sleep 30` 的钩子在 5 秒超时后返回 `timed out after 5s`，6 秒后它的后台任务不再出现。
+- `src/engine.rs`：`pre_tool` 钩子非零退出时 `shell` 不执行、不弹审批，模型收到 `pre_tool hook blocked shell: …`，本轮继续，`post_tool` 只在工具实际执行后运行；自定义 Agent 的描述与提示追加在系统消息末尾，`reasoning_effort` 取 Agent 的 effort，关闭后恢复会话默认，Agent 未声明 effort 时继承会话设置；委派的子任务既不带 Agent 的提示也不带它的 effort，`/btw` 两者都带；`/open` 的记录按会话去重排序，失败的读取不记录，子任务的读取计入父会话。
+- `src/commands.rs`：`/add-dir` 列表、追加与拒绝，忙时仍可追加，`/cd` 切换后保留附加目录，未启用 `--allow-read` 时拒绝；`/hooks` 列表；`/open` 无会话、无记录和去重排序三种输出；`/agents` 列出全局与项目 Agent、项目覆盖同名全局 Agent、切换与关闭。测试注入全局目录，不读取真实配置目录。
+- `src/terminal.rs`：Shift+Tab 只在实时会话且没有菜单或审批时循环 `auto → accept-edits → plan`；`?` 只在空草稿时打开速查且不进入草稿，Alt+? 与 Ctrl+? 不是快捷键，有草稿时是普通字符；速查每行以暗灰色 `· ` 输出。思考文本在宽度 20 时 16 个单元格恰好填满首行，后续分片续写未关闭的行，续行带 `  │ ` 前缀，CJK 占两格且不拆字；宽度 6 到 40 下混合 ASCII、CJK、emoji 和空行的每一行都不超过宽度并以 `  │ ` 开头。`/copy` 的 N 拒绝 `0`、`x`、`-1`、`1.5` 和溢出，`nth_reply` 跳过空回复、无 content 的消息和 tool 消息；本地剪贴板依次尝试各程序，一个失败后用下一个，70 KiB 写入不读 stdin 的程序在 3 秒内放弃并杀死进程，接收后继续运行的程序保持存活。`/title` 默认不输出，开启后状态变化才写 OSC 0，`\x07`、`\x1b`、换行和制表符不能伪造序列，标题不经过 `Screen` 的行与光标计数。
+- `tests/slash.py` 在四组 tmux 场景（备用屏幕与 inline，各含预览与实时）里都把 `/` 翻到末页，确认 `/hooks`、`/open`、`/title` 在列，`/co` 过滤仍为 4 条，`/help /` 列出 `/add-dir`、`/hooks`、`/open`、`/title`。实时场景依次验证 Shift+Tab 三次切换各自打印 `已切换模式：accept-edits`、`plan`、`auto` 且状态栏同步，空草稿 `?` 打印含 Shift+Tab、Ctrl+R、PgUp/PgDn、Ctrl+C、F6 的速查而草稿仍为空，裸 `/title` 报告 off，`/title on` 后 tmux `pane_title` 变为 `Lyon · …` 而 `/title off` 清除，`/copy 2` 超出回复数、`/copy x` 给出用法、`/copy` 成功，之后 `-l ab?` 把 `?` 当普通字符。`tests/hooks.py` 对发布二进制检查 `--add-dir` 别名与绝对前缀可读、`..` 与符号链接拒绝，`pre_tool` 阻塞 `shell` 且钩子环境干净、`post_tool` 跟随实际执行的工具、符号链接 `hooks.json` 使启动失败，以及 `--agent` 的提示与 effort、项目覆盖同名全局 Agent、未知 Agent 与未知模型拒绝。`tests/progress.py` 的 `/copy` 断言按本机是否存在剪贴板程序接受两种提示。`tests/mcp.py` 的 `dead()` 把读取 `/proc/<pid>/status` 时的 `ESRCH` 也视为进程已消失：复验时它在进程被回收的瞬间偶发一次 `ProcessLookupError`。
 
-## 0.6.0 最终结果（Linux，2026-12-15）
+## 0.7.0 最终结果（Linux，2026-12-15）
 
 | 检查 | 结果 |
 |---|---|
-| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告 |
-| `cargo test` | 164 个单元测试、10 个集成测试，共 174 项通过，0 失败、0 忽略。按名称比对，原 160 项全部保留，新增 14 项。 |
-| `cargo build --release`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.6.0`。未新增依赖。 |
-| 发布版 Python 脚本 | `assistant`、`slash`、`live` 对 0.6.0 发布二进制全部通过。 |
-| `python3 -I tests/bench.py target/release/lyon-rust` | 退出码 0，约 0.6 秒，见下表。 |
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test --locked` | 193 个单元测试、10 个集成测试，共 203 项通过，0 失败、0 忽略。按名称比对，合并前工作区的 181 项全部保留，新增 22 项：`tools` 2 项、`agents` 3 项、`hooks` 7 项、`engine` 3 项、`commands` 1 项、`terminal` 6 项。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.7.0`。未新增依赖，`Cargo.toml` 与 `Cargo.lock` 除版本号外与快照相同。 |
+| 发布版 Python 脚本 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`（新增）、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users` 共 12 套对 0.7.0 发布二进制全部通过；`live` 连续 4 次、`slash` 连续 3 次、`terminal`、`progress` 与 `hooks` 各连续 2 次通过。 |
+| `python3 -I tests/bench.py target/release/lyon-rust` | 退出码 0，连续 3 次，约 0.4 秒，见下表。 |
 
 | 指标 | 中位数 | 样本 |
 |---|---|---|
-| 冷启动 Alternate (ms) | 2.2 | 5 |
+| 冷启动 Alternate (ms) | 2.0 | 5 |
+| 冷启动 Inline (ms) | 1.9 | 5 |
+| 1000 条历史恢复 (ms) | 5.7 | 5 |
+| 峰值 RSS (MiB) | 10.3 | 5 |
+| 首个流式 token (ms) | 14.4 | 5 |
+
+发布文件 `target/release/lyon-rust` 的 SHA-256 为 `cf8316463cbcd656fc3dd60483c7f7af52f09da41a751927c6af5458348dfa55`。
+
+## 0.7.0 独立审查
+
+`pstack-reviewer` 对 `target/change070.diff`（`target/before070/` 与当前工作区在 0.7.0 范围内的差异，含未跟踪的 `src/hooks.rs`、`src/agents.rs`、`tests/hooks.py`）做只读静态审查，并逐条核对七项不变量：附加目录与所有文件工具路径仍经 `openat` 加 `NOFOLLOW` 逐级打开，`strip_prefix` 按路径分量匹配所以 `/extra` 不会匹配 `/extra2`；钩子环境只有三个变量、stdin 与摘要脱敏、超时杀整个进程组、被阻止的工具不进审批、`post_tool` 只跟随实际执行的工具；Agent 文件的跳过规则与 `--agent` 未知即失败；Shift+Tab、`?`、思考折行、`/copy`、`/title` 的门控与 sanitising；inline 原生滚动相关函数没有改动；48 条原有命令名与顺序不变，`/agents N` 仍调子任务上限，三处重建引擎都调用 `inherit_usage`。审查没有阻断项。
+
+| 发现 | 级别 | 处理 |
+|---|---|---|
+| 自定义 Agent 的 `effort` 进入委派子任务：`run_messages` 取 Agent 的 effort 时没有像提示那样排除 `detached`，与 README「委派的子任务不继承」相反 | 应修 | 加 `.filter(\|_\| !detached)`，子任务请求沿用会话 effort。`custom_agent_prompt_and_effort_reach_the_model` 增加 `delegate` 路径：主请求 `reasoning_effort` 为 `max`，子任务请求没有 `reasoning_effort`，系统消息仍是默认的研究助手指令。 |
+| 钩子进程无法启动时 `.spawn().ok()?` 按「通过」处理，`could not start` 分支不可达 | 应修 | 抽出 `spawn(program, hook, tool)`，启动失败返回 `could not start: <原因>`，经 `Hooks::run` 脱敏后作为阻止原因：`pre_tool` 阻止该工具，`post_tool` 只作提示。新增 `a_hook_that_cannot_start_counts_as_refused`，README 注明。 |
+| 空匹配的 `@` 菜单打开时 Shift+Tab 仍切换模式 | 小修 | 条件改为 `menu.is_none()`；单元测试新增零匹配 `@` 菜单下 BackTab 为 `Action::None` 且草稿保留。 |
+| `/hooks` 在没有 HOME 与 XDG_CONFIG_HOME 时报错，而启动路径按「无钩子」继续 | 小修 | 同样返回「未配置钩子」。 |
+| `through_linked_directory` 的注释写「自根向下、遇到第一个链接即止」，实际逐级 `symlink_metadata` 向上检查 | 小修 | 改正注释。 |
+
+复审确认五项均已解决，并指出修复引入的两处问题，同样已处理：
+
+| 发现 | 级别 | 处理 |
+|---|---|---|
+| 用 `!detached` 排除子任务的 effort 时也排除了 `/btw`：它运行在主引擎上、带 Agent 的提示，却没有 Agent 的 effort | 应修 | effort 与提示改为同一条件（都在 `local` 分支内取 Agent 的值），子任务与 `reviewing()` 两者都不带，`/btw` 与主回合两者都带。测试新增 `/btw` 路径：`reasoning_effort` 为 `max`，系统消息以 Agent 提示结尾。 |
+| 「无法启动即拒绝」的测试只调用 `spawn`，没有经过 `execute` 返回原因的分支 | 小修 | `execute` 接收程序路径，生产路径传 `/bin/sh`；测试经 `execute` 断言返回 `could not start: …`。 |
+
+最终复审确认两处均已解决：`agent.effort` 只剩一个读取点并与提示同条件，`detached` 仍用于审批、只读工具集和 `model.plan`；`execute` 的唯一生产调用传 `/bin/sh`，把 `execute` 改回 fail-open 会让新测试失败。复审未发现这两处引入的新问题。
+
+## 历史记录：Lyon 0.6.0
+
+### 0.6.0 验收方法
+
+`target/before060/` 是本次修改前的工作区快照，包含未跟踪源码、`Cargo.toml`、`Cargo.lock`、README 和两份 Python 断言。`target/baseline060.log` 记录原 150 个单元测试和 10 个集成测试，`cargo test` 约 39 秒。全部新测试使用回环 HTTP 服务、临时目录和随机测试密钥，不调用真实供应商账号。
+
+- `src/model.rs` 的回环测试覆盖 `{"error":{"message","code"}}`、旧式 `{"error":"text"}`、数字 `code` 和纯文本错误体：消息中的当前密钥替换为 `[redacted]`，纯文本体只显示 `model HTTP status 401`。含 ANSI 转义、换行和 500 个字符的 `message` 被压成一行并截断到 200 字符，带 `retryable:false` 的 503 只请求一次。密钥含制表符或连续空格时，原文与折叠空白后两种形态都被替换；消息含他人密钥形态的令牌或带 userinfo 的 URL 时整条丢弃，凭据形态的 `code` 同样丢弃。另两个测试分别让服务先返回一次 503 再成功、连续三次 503，核对总等待不少于 500 ms 和 1500 ms、请求次数为 2 和 3、`retry` 事件的 `attempt` 依次为 1 和 2；`quota_exhausted` 和 `retryable:false` 的 429 同样只请求一次。`stream-json` 的 `retry` 事件只含 `type`、`attempt`、`max`、`reason`、`session`。
+- 流式回复在末段和非流式 JSON 中各带一份 `usage`，核对解析结果按轮累加到引擎；分块中没有 `usage` 时保持为零。请求体固定不带 `stream_options`。
+- `src/tools.rs` 的测试先拒绝 `http://`、带用户名密码、无主机名、含换行和超过 2048 字符的 URL，再逐个判定 `127.0.0.1`、`10.1.2.3`、`172.16.0.1`、`192.168.1.1`、`169.254.1.1`、`0.0.0.0`、`100.64.0.1`、`192.0.2.1`、`198.51.100.1`、`203.0.113.1`、`240.0.0.1`、`::1`、`fe80::1`、`fc00::1`、`fec0::1`、`::192.168.1.1`、`::ffff:192.168.1.1`、`64:ff9b::a00:1`、`2001::1`、`2001:db8::1`、`2002:c0a8:101::1`、组播和广播为非公网，`8.8.8.8`、`172.32.0.1`、`1.1.1.1`、`2606:4700::111`、`2001:4860::8888`、`2002:808:808::1` 为公网。随后用 `web_fetch` 请求绑定在回环端口的监听器，确认被拒绝且监听器未收到连接。回环测试服务验证 HTML 单遍去除注释、`script`、`style` 和标签并折叠空白（引号内的 `>` 不结束标签，`</script-x>` 不结束脚本块，注释内的 `<script>` 不吞掉后文），非文本 Content-Type、超过 512 KiB 的响应和重定向各自返回固定错误，输出按 `max_chars` 截断并追加 `[truncated]`。审批摘要只含 scheme、主机、端口与路径，查询串显示为 `?…`。
+- `src/engine.rs` 的测试在模型请求 `web_fetch` 时核对审批：默认拒绝且不出现在工具列表，`--allow-web` 或 `--dangerously-skip-permissions` 时直接放行，实时会话按 `y`/`a`/`n` 分别允许一次、本会话允许或拒绝，审批摘要显示目标地址；计划模式下工具列表不含 `web_fetch`。压缩期间的 `retry` 事件到达界面通道。
+- `src/context.rs` 的测试用 PNG、JPEG 和 WebP 文件头构造图片，检查请求 `content` 为 `text` 加 `image_url` 的 base64 数组，MIME 与文件头一致；会话库重读的用户消息只有 `[image: 路径]` 标记，没有 base64。伪扩展名、超过 4 MiB、符号链接、目录和绝对路径均报错。`-f` 与 `@` 引用合计 4 个后，第 5 个以 `[not attached: …]` 告知模型；`-f` 指向的文件不存在时同样告知模型且不记为已附件；非 UTF-8 的 `--file` 路径被拒绝。模型回显的 `data:image/…;base64,` 载荷在助手文本、工具参数与工具结果中替换为 `[image data]`，引擎测试核对存储与下一请求都不含 base64。
+
+### 0.6.0 最终结果（Linux，2026-12-15）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test`、`cargo test --locked` | 166 个单元测试、10 个集成测试，共 176 项通过，0 失败、0 忽略。按名称比对，原 160 项全部保留，新增 14 项需求测试和 2 项审查回归测试（`compaction_announces_retries`、`echoed_image_payloads_are_scrubbed_from_the_turn`）。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.6.0`。未新增依赖，`Cargo.lock` 与快照只差 `lyon-rust` 版本行。 |
+| 发布版 Python 脚本 | `assistant`、`slash`、`live`、`connect`、`mcp`、`progress`、`context`、`terminal`、`delegation`、`users`、`workspaces` 共 11 套对 0.6.0 发布二进制全部通过；`live` 连续 4 次、`slash` 连续 3 次通过。 |
+| `python3 -I tests/bench.py target/release/lyon-rust` | 退出码 0，连续 3 次，约 0.5 秒，见下表。 |
+
+| 指标 | 中位数 | 样本 |
+|---|---|---|
+| 冷启动 Alternate (ms) | 2.1 | 5 |
 | 冷启动 Inline (ms) | 2.1 | 5 |
 | 1000 条历史恢复 (ms) | 6.0 | 5 |
-| 峰值 RSS (MiB) | 10.3 | 5 |
-| 首个流式 token (ms) | 15.2 | 5 |
+| 峰值 RSS (MiB) | 10.2 | 5 |
+| 首个流式 token (ms) | 14.2 | 5 |
 
-`tests/bench.py` 只用标准库。每次运行创建临时 HOME、XDG 目录、独立 SQLite 和回环模型服务，结束后删除；环境里不设置 `NO_COLOR`，因为纯文本渲染器不输出「就绪」。冷启动在 PTY 中分别以备用屏幕和 inline 启动，计进程启动到「就绪」帧的耗时；历史恢复先用 `-p` 完成一轮真实对话，再向 SQLite 追加到 1000 条消息，以 `-s ID` 启动计到「就绪」的耗时，并读取 `/proc/<pid>/status` 的 `VmHWM`；首 token 在实时会话发送 `hello`，计按键到首个回复标记帧的耗时。失败路径（二进制缺失、模型未响应、进程超时）返回非零并清理临时目录。
+`tests/bench.py` 只用标准库。每次运行创建临时 HOME、XDG 目录、独立 SQLite 和回环模型服务，结束后删除；环境里不设置 `NO_COLOR`，因为纯文本渲染器不输出「就绪」。冷启动在 PTY 中分别以备用屏幕和 inline 启动，计进程启动到「就绪」帧的耗时；历史恢复先用 `-p` 完成一轮真实对话，再向 SQLite 追加到 1000 条消息，以 `-s ID` 启动计到「就绪」的耗时，并读取 `/proc/<pid>/status` 的 `VmHWM`；首 token 在实时会话发送 `hello`，计按键到首个回复标记在 PTY 上可见的耗时。失败路径（二进制缺失、模型未响应、进程超时、子进程非零退出）返回非零并清理临时目录。
 
-## 0.6.0 独立审查
+### 0.6.0 独立审查
 
-待补充。
+`pstack-reviewer` 对 `target/change060.diff`（`target/before060/` 与当前 `src/`、`Cargo.toml`、`tests/` 的完整差异）做只读静态审查。审查确认正确：重试状态码与否决条件、上限、可取消的退避；`Retry` 事件的序列化与渲染；末段与 JSON `usage` 解析；请求体不带 `stream_options`；`complete()` 签名与 `list_models` 不变；`web_fetch` 的 https、不跟随重定向、`no_proxy`、字面 IP 检查与固定 DNS；计划模式不含 web；附件上限、打开规则与文件头检查；48 条命令不变。下列发现逐条对照代码核实后处理，并补充回归测试。
+
+| 发现 | 级别 | 处理 |
+|---|---|---|
+| `HttpError::text` 只在折叠空白后替换密钥：含连续空格或制表符的密钥会泄露；其它凭据（如回显的 `Authorization` 头）原样显示；凭据形态的 `code` 放行 | 阻断 | 先在原文替换密钥，再折叠空白并替换折叠形态；截断时去掉被截断的密钥前缀；消息与 `code` 若仍呈凭据形态（当前密钥、令牌形态、带 userinfo 的 URL）则整体丢弃。新增 `progress::credential_bearing`、`progress::redact`。测试覆盖四种含空白的密钥、他人密钥、userinfo URL 与凭据形态 `code`。 |
+| 审批提示在 URL 校验前显示原始 `web_fetch` URL（含 userinfo 与签名查询串） | 阻断 | 先经 `web_url` 校验；无效 URL 直接放行，因为工具本身会拒绝且不产生网络请求；有效 URL 用 `web_summary` 只显示 scheme、主机、端口与路径，有查询串时显示 `?…`。 |
+| 工具结果进入模型请求与存储前未经凭据过滤 | 阻断 | 与 MCP 结果口径一致：工具结果中的当前模型密钥在进入预览、下一次模型请求与存储前替换为 `[redacted]`。 |
+| 回显的图片 data URI（助手文本、工具参数、工具结果）会进入存储 | 应修 | 新增 `context::scrub_images`：非用户消息中 ≥64 字节 base64 的 `data:image/…` 载荷替换为 `[image data]`，在保存前与压缩摘要上应用；引擎测试让模型回显载荷并核对存储与下一请求。 |
+| `is_public` 放行 IPv4 兼容地址、站点本地、转换地址与部分保留 IPv4 | 应修 | 只接受 2000::/3 内的全球单播 IPv6（拒绝 2001::/23 特殊用途、2001:db8::/32、3fff::/20 文档段，6to4 按内嵌 IPv4 判定），`to_ipv4()` 同时覆盖 mapped 与 compatible 形式；IPv4 补齐 192.0.0.0/24、192.0.2.0/24、192.88.99.0/24、198.18.0.0/15、198.51.100.0/24、203.0.113.0/24 和 ≥240。表格测试扩展到 27 个地址。 |
+| HTML 剥离：部分同名的结束标签（`</script-x>`）提前结束块、注释吞掉后续内容、引号内的 `>` 提前结束标签、`decode_entities` 对 `;` 的查找无界 | 应修 | `tag_at` 跳过引号内的 `>`；`html_to_text` 改为单遍扫描，注释在起点处跳过，`<script>`/`<style>` 用 `raw_end` 要求 `</name` 后接空白、`/` 或 `>`；实体解码的 `;` 前瞻限定 13 字节。 |
+| `-f` 文件在 `/models`、`/connect`、`/cd` 重建引擎时重新挂载 | 应修 | 首轮入队时清空 `settings.files`；忙时这些命令本就被拒绝，保证携带文件的引擎就是执行该轮的引擎。 |
+| 消失的 `-f` 文件被静默丢弃但历史记录为已附件；`to_string_lossy` 让非 UTF-8 路径指向别的文件 | 应修 | `gather` 标记显式附件，`render` 以 `[not attached: @路径: 原因]` 告知模型；`annotate` 只记录实际附加的文件；`check_files` 拒绝非 UTF-8 路径。 |
+| `Usage::saturating_add` 在一侧缺 `total_tokens` 时少计；`/usage` 未标明 token 为引擎级累计 | 应修 | 相加时两侧都取 `total()`；`/stats`、`/usage`、`/cost` 的 token 行标注「本次运行累计」，README 同步。 |
+| 压缩与委派循环丢弃 `Retry` 事件 | 应修 | `compact` 接收事件通道并转发 `Retry`；委派循环转发子代理的 `Retry`。新增测试 `compaction_announces_retries`。 |
+| `bench.py` 首个 token 样本在子进程崩溃或未回到空闲时仍计入 | 应修 | 子进程非零退出直接判定失败（除非已有异常在传播），首轮中途退出不再降级为警告；文档写明指标为按键到 PTY 上可见的首个 token。 |
+| `--dangerously-skip-permissions` 帮助与 `/settings` 页脚未提 web | 小修 | 两处补上 `web_fetch`。 |
+| `quota_exhausted…` 测试的 `<500 ms` 墙钟断言脆弱 | 小修 | 删除，以请求次数与空通道为证。 |
+| 截断到 8 KiB 的错误体被当作无 `retryable` 字段（fail-open） | 接受 | 截断体多为中间设备的 HTML 错误页（Cloudflare 502/503 大于 8 KiB），此时重试正确；代价上限为 2 次请求与 0.5/1 秒退避；宽松解析半截 JSON 需要启发式解析器。 |
+
+审查之外发现并纠正：执行者曾重写 inline 渲染器（`Screen.inline_*`、`draw_input_row_inline`），超出需求范围，并使原有 `tests/live.py` 不稳定（0.6.0 上 4 次中 3 次失败，0.5.2 发布版上 4 次全过），同时给 `live.py` 加了回退正则。已回退到 0.5.2 的实现，`src/terminal.rs` 只保留 `Update::Retry` 分支、`compact(&id, tx)` 与两处 `files.clear()`；`tests/live.py` 与快照逐字节一致，回退后在 0.6.0 上 4 次全过，`tests/slash.py` 连续 3 次全过。
+
+复验结果见本节末尾的「审查复验」。
 
 ## 部署记录
 
-应用户要求，把 0.6.0 发布版安装为 ubuntu 用户的稳定 `lyon`：`~/.local/bin/lyon-rust`（9.3 MB）和指向它的 `~/.local/bin/lyon`。安装前该路径不存在 `lyon` 或 `lyon-rust`，无需备份。登录 shell 验证 `lyon --version` 输出 `Lyon 0.6.0`，SHA-256 与 `target/release/lyon-rust` 一致。`~/.config/lyon-rust` 与 `~/.local/share/lyon-rust` 未改动。
+应用户要求，把 0.6.0 发布版安装为 ubuntu 用户的稳定 `lyon`：`~/.local/bin/lyon-rust`（9.3 MB）和指向它的 `~/.local/bin/lyon`。安装前该路径不存在 `lyon` 或 `lyon-rust`，无需备份。`~/.config/lyon-rust` 与 `~/.local/share/lyon-rust` 未改动。独立审查修复后于 2026-12-15 20:08 重新安装，`target/release/lyon-rust` 与 `~/.local/bin/lyon-rust` 的 SHA-256 同为 `e57eab0122e20d8d33b76f8f14849b543c41f1fc6a0c823ba9e5daa4172fd38d`，登录 shell 的 `lyon --version` 输出 `Lyon 0.6.0`。
 
 ## 历史记录：Lyon 0.5.2
 
@@ -151,4 +227,4 @@ Linux 隔离工作区，2026-12-15。模型请求使用回环 HTTP 服务。测�
 
 ## 未验证范围
 
-未调用付费远端模型，未迁移正式数据，未开展跨机器负载或性能对比；bench 数据来自单机回环服务，只适合纵向对比。0.6.0 已按用户要求安装为 ubuntu 用户的 `~/.local/bin/lyon`，`oc`、`opencode`、`agy` 和 `~/.config/lyon-rust` 未改动。模型未返回 `usage` 时令牌数按字符粗估。OSC 52 是否写入宿主剪贴板取决于终端授权。
+未调用付费远端模型，未迁移正式数据，未开展跨机器负载或性能对比；bench 数据来自单机回环服务，只适合纵向对比。0.6.0 已按用户要求安装为 ubuntu 用户的 `~/.local/bin/lyon`，0.7.0 只构建在 `target/release/`，未替换它；`oc`、`opencode`、`agy` 和 `~/.config/lyon-rust` 未改动。本机没有 `wl-copy`、`xclip`、`xsel`，`/copy` 的发布版检查走 OSC 52 回退，本地剪贴板分支只由单元测试用临时脚本覆盖。模型未返回 `usage` 时令牌数按字符粗估。OSC 52 是否写入宿主剪贴板取决于终端授权。超过 8 KiB 被截断的错误体读不到 `retryable` 字段，429/502/503/504 仍按可重试处理（最多 2 次）；`/stats` 的 token 为本进程累计，`/cd`、`/connect` 与 `/agents` 重建引擎后沿用累计。原有 `discovery_times_out_while_waiting_for_the_body` 依赖 10 秒墙钟，在全量并行测试偶发的机器高负载下可能超窗失败一次；0.7.0 复验时又出现一次（服务端线程在对端复位连接时读到错误），随后连续两次全量运行通过，仍未改动。

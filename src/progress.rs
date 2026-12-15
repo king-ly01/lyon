@@ -107,21 +107,34 @@ fn sensitive(text: &str, key: Option<&str>) -> bool {
             .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
 }
 
+/// A character of a token: letters, digits and `-_.+`.
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_.+".contains(c)
+}
+
+/// Whether one token has the shape of a vendor key, a JWT or an opaque secret: long enough
+/// to be one and not a run of the same character.
+pub(crate) fn credential_token(token: &str) -> bool {
+    token.len() >= 10
+        && token.as_bytes().windows(2).any(|w| w[0] != w[1])
+        && crate::mcp::credential(token)
+}
+
 /// Whether text carries a secret by shape: the model key itself, a credential-shaped token,
-/// or a URL with userinfo. Unlike [`sensitive`] it ignores plain keywords, so it suits text
-/// whose wording is not ours, such as provider diagnostics.
+/// a URL with userinfo, or an authorization header. Unlike [`sensitive`] it ignores plain
+/// keywords, so it suits text whose wording is not ours, such as provider diagnostics.
 pub(crate) fn credential_bearing(text: &str, key: Option<&str>) -> bool {
     if key.is_some_and(|k| !k.is_empty() && text.contains(k)) {
         return true;
     }
-    if text
-        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.+".contains(c))
-        .filter(|s| s.len() >= 10 && s.as_bytes().windows(2).any(|w| w[0] != w[1]))
-        .any(crate::mcp::credential)
-    {
+    if text.split(|c| !token_char(c)).any(credential_token) {
         return true;
     }
     let lower = text.to_ascii_lowercase();
+    // Whatever the length of the credential after the scheme.
+    if lower.contains("authorization:") || lower.contains("bearer ") {
+        return true;
+    }
     lower.split_whitespace().any(|word| {
         word.split_once("://").is_some_and(|(_, s)| {
             s.split(['/', '?', '#'])
@@ -137,6 +150,29 @@ pub(crate) fn redact(text: &str, key: Option<&str>) -> String {
         Some(key) => text.replace(key, "[redacted]"),
         None => text.to_owned(),
     }
+}
+
+/// The text with every credential-shaped token (vendor key, JWT, opaque secret) replaced by
+/// `[redacted]`; for text from outside such as a fetched page, where a credential is a leak
+/// rather than the wording.
+pub(crate) fn redact_shapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(token_char) {
+        let end = rest[start..]
+            .find(|c| !token_char(c))
+            .map_or(rest.len(), |at| start + at);
+        out.push_str(&rest[..start]);
+        let token = &rest[start..end];
+        if credential_token(token) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn safe_line(text: &str, key: Option<&str>) -> String {
@@ -243,6 +279,26 @@ mod tests {
             .json("s"),
             json!({"type":"retry","attempt":1,"max":2,"reason":"r","session":"s"})
         );
+    }
+
+    #[test]
+    fn credential_shapes_are_redacted_and_headers_bear_credentials() {
+        assert_eq!(
+            redact_shapes(
+                "key sk-abcdefghij0123456789, JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.eyJzaWduIn0; \
+                 words internationalization AES-256-CBC"
+            ),
+            "key [redacted], JWT [redacted]; words internationalization AES-256-CBC"
+        );
+        assert_eq!(redact_shapes("a b c"), "a b c");
+        assert!(credential_bearing(
+            "Authorization: Bearer abc123 rejected",
+            None
+        ));
+        assert!(credential_bearing("request had bearer x in it", None));
+        assert!(credential_bearing("echo secret", Some("secret")));
+        assert!(!credential_bearing("max tokens exceeded", None));
+        assert!(!credential_bearing("key [redacted] rejected", None));
     }
 
     #[tokio::test]

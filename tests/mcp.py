@@ -190,7 +190,8 @@ def dead(pid, seconds=5):
     while time.monotonic() < deadline:
         try:
             status = Path('/proc/%d/status' % pid).read_text()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # Gone, or gone between the lookup and the read of a proc entry being reaped.
             return True
         state = next(line for line in status.splitlines() if line.startswith('State:'))
         if ' Z' in state:

@@ -52,6 +52,7 @@ enum Command {
     Btw,
     Queue,
     Themes,
+    Title,
     Local(&'static str),
 }
 
@@ -75,7 +76,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (
         Command::Copy,
         "/copy",
-        "复制最近回复（F6，需终端支持 OSC 52）",
+        "复制倒数第 N 条回复（F6；/copy N；优先系统剪贴板，否则 OSC 52）",
     ),
     (
         Command::Compact,
@@ -92,7 +93,7 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (
         Command::Local("/agents"),
         "/agents",
-        "查看子任务和并发限制；/agents N 调整",
+        "自定义 Agent 与并发：/agents NAME 激活，off 重置，N 调整上限",
     ),
     (Command::Timeline, "/timeline", "查看当前会话的消息记录"),
     (Command::Continue, "/continue", "继续最近会话"),
@@ -175,6 +176,26 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
     (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
     (Command::Themes, "/themes", "主题 default|ocean|mono"),
+    (
+        Command::Local("/add-dir"),
+        "/add-dir",
+        "附加工作目录：/add-dir 路径；无参数列出",
+    ),
+    (
+        Command::Local("/hooks"),
+        "/hooks",
+        "查看工具钩子（pre_tool / post_tool）",
+    ),
+    (
+        Command::Local("/open"),
+        "/open",
+        "列出本会话工具读写过的文件",
+    ),
+    (
+        Command::Title,
+        "/title",
+        "终端标题（OSC 0）：/title on|off，默认 off",
+    ),
     (Command::Exit, "/q", "退出（/exit 别名）"),
 ];
 
@@ -205,6 +226,8 @@ struct State {
     approval_more: bool,
     scrollable: bool,
     scroll: Option<usize>,
+    title: bool,
+    title_text: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -465,7 +488,41 @@ enum Action {
     Connect,
     Approve(crate::engine::Decision),
     Scroll(i32),
+    CycleMode,
+    CheatSheet,
 }
+
+/// Shortcut cheat sheet printed by `?` on an empty draft: key, description.
+const CHEAT_SHEET: &[(&str, &str)] = &[
+    ("Shift+Tab", "切换执行模式 auto → accept-edits → plan"),
+    ("Ctrl+R", "搜索历史输入"),
+    ("F6", "复制最近回复（/copy N 复制倒数第 N 条）"),
+    ("Tab", "补全命令或 @ 文件引用"),
+    ("PgUp/PgDn", "菜单翻页 · 空闲时回看输出"),
+    ("Ctrl+C", "取消当前任务；空闲时退出"),
+    ("@", "引用工作目录内的文件"),
+    ("/", "打开命令菜单；/help 关键词 筛选"),
+];
+
+fn cheat_sheet() -> Vec<String> {
+    std::iter::once("快捷键".to_owned())
+        .chain(
+            CHEAT_SHEET
+                .iter()
+                .map(|(keys, text)| format!("{keys}  {text}")),
+        )
+        .collect()
+}
+
+/// Programs that take the clipboard text on stdin, tried in order by `/copy`.
+const CLIPBOARD_PROGRAMS: &[&[&str]] = &[
+    &["wl-copy"],
+    &["xclip", "-selection", "clipboard"],
+    &["xsel", "--clipboard", "--input"],
+];
+
+/// How long `/copy` waits for a clipboard program to accept the text.
+const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn parse<'a>(
     text: &'a str,
@@ -852,6 +909,7 @@ impl State {
         self.completed = false;
         match key.code {
             KeyCode::F(6) if self.live => return Action::Run(Command::Copy),
+            KeyCode::BackTab if self.live && menu.is_none() => return Action::CycleMode,
             KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
                 let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
                 let pages = count.div_ceil(size);
@@ -975,6 +1033,15 @@ impl State {
                 self.selected = 0;
                 self.remember();
                 return Action::Preview(std::mem::take(&mut self.draft));
+            }
+            KeyCode::Char('?')
+                if self.live
+                    && self.draft.is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return Action::CheatSheet;
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) && !c.is_control() => {
                 if self.draft.len() + c.len_utf8() <= 65_536 {
@@ -1211,15 +1278,35 @@ impl Reply {
             }
             Update::Thinking(text) => {
                 *status = "思考中".into();
+                // Each row holds `width - 4` cells of text after the four-cell prefix.
+                let limit = out.width.saturating_sub(4).max(1);
                 for part in text.split_inclusive('\n') {
-                    let prefix = if self.thinking || part == "\n" {
+                    let mut prefix = if self.thinking || part == "\n" {
                         ""
                     } else {
                         "  │ "
                     };
-                    let body = part.trim_end_matches('\n');
-                    if !body.is_empty() {
-                        out.append(&styled(&format!("{prefix}{body}"), "2", out.color))?;
+                    let mut rest = part.trim_end_matches('\n');
+                    while !rest.is_empty() {
+                        let room = limit.min(out.width.saturating_sub(out.column + prefix.width()));
+                        let mut head = clip(rest, room);
+                        if head.is_empty() {
+                            if out.column != 0 {
+                                // The row cannot take the next character: break it and
+                                // continue under a fresh prefix.
+                                out.append("\n")?;
+                                prefix = "  │ ";
+                                continue;
+                            }
+                            head = take_cells(rest, 1);
+                        }
+                        out.append(&styled(&format!("{prefix}{head}"), "2", out.color))?;
+                        prefix = "";
+                        rest = &rest[head.len()..];
+                        if !rest.is_empty() {
+                            out.append("\n")?;
+                            prefix = "  │ ";
+                        }
                     }
                     self.thinking = !part.ends_with('\n');
                     if !self.thinking {
@@ -1342,6 +1429,103 @@ fn extra(
     Ok(())
 }
 
+/// `/copy [N]`: no argument selects the latest reply; `N` counts back from it.
+fn copy_index(argument: &str) -> Result<usize> {
+    match argument.trim() {
+        "" => Ok(1),
+        text => text
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| "用法：/copy [N]（N 为倒数第 N 条回复）".into()),
+    }
+}
+
+/// The `n`-th non-empty assistant reply, counted from the end of the transcript.
+fn nth_reply(messages: &[serde_json::Value], n: usize) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| !s.is_empty())
+        .nth(n.saturating_sub(1))
+}
+
+/// What a clipboard program did with the text.
+#[derive(Debug, PartialEq)]
+enum Clip {
+    Exited(bool),
+    Missing,
+    Stuck,
+    Serving,
+}
+
+/// Copies through the first program that accepts the text: exit status 0, or still
+/// running after the wait (wl-copy and xsel stay alive to serve the clipboard).
+fn local_copy(text: &str, programs: &[&[&str]]) -> bool {
+    programs
+        .iter()
+        .any(|program| matches!(copy_with(program, text), Clip::Exited(true) | Clip::Serving))
+}
+
+fn copy_with(program: &[&str], text: &str) -> Clip {
+    enum Phase {
+        Spawned(u32),
+        Failed(std::io::ErrorKind),
+        Written,
+        Exited(bool),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let text = text.to_owned();
+    let program: Vec<String> = program.iter().map(|word| word.to_string()).collect();
+    std::thread::spawn(move || {
+        let mut child = match std::process::Command::new(&program[0])
+            .args(&program[1..])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = tx.send(Phase::Failed(error.kind()));
+                return;
+            }
+        };
+        let _ = tx.send(Phase::Spawned(child.id()));
+        let mut stdin = child.stdin.take().unwrap();
+        let written = stdin
+            .write_all(text.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        if written.is_ok() {
+            let _ = tx.send(Phase::Written);
+        }
+        let status = child.wait().is_ok_and(|status| status.success());
+        let _ = tx.send(Phase::Exited(status));
+    });
+    let deadline = std::time::Instant::now() + CLIPBOARD_WAIT;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    match rx.recv_timeout(CLIPBOARD_WAIT) {
+        Ok(Phase::Spawned(pid)) => match rx.recv_timeout(left()) {
+            Ok(Phase::Written) => match rx.recv_timeout(left()) {
+                Ok(Phase::Exited(status)) => Clip::Exited(status),
+                _ => Clip::Serving,
+            },
+            Ok(Phase::Exited(status)) => Clip::Exited(status),
+            // Still writing after the whole window: the program never read its stdin.
+            _ => {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+                Clip::Stuck
+            }
+        },
+        Ok(Phase::Failed(std::io::ErrorKind::NotFound)) => Clip::Missing,
+        Ok(_) => Clip::Exited(false),
+        Err(_) => Clip::Exited(false),
+    }
+}
+
 fn help_lines(state: &State, query: &str) -> Vec<String> {
     let query = query.trim();
     let table = state.commands();
@@ -1416,6 +1600,48 @@ fn open_profile_picker(
         Err(error) => failure(out, &error.to_string())?,
     }
     Ok(())
+}
+
+/// `/title on|off`: OSC 0 titles follow the status bar once switched on.
+fn title_command(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    argument: &str,
+    color: bool,
+) -> Result<()> {
+    match argument {
+        "on" if !color => return Err("纯文本模式不支持终端标题。".into()),
+        "on" => {
+            state.title = true;
+            line(out, "已开启终端标题。")?;
+        }
+        "off" => {
+            state.title = false;
+            if color && !state.title_text.is_empty() {
+                write!(out, "\x1b]0;\x07")?;
+            }
+            state.title_text.clear();
+            line(out, "已关闭终端标题。")?;
+        }
+        "" => line(
+            out,
+            &format!(
+                "终端标题：{}。用法：/title on|off",
+                if state.title { "on" } else { "off" }
+            ),
+        )?,
+        _ => return Err("用法：/title on|off".into()),
+    }
+    Ok(())
+}
+
+/// Shift+Tab: auto → accept-edits → plan → auto.
+fn next_mode(mode: crate::Execution) -> crate::Execution {
+    match mode {
+        crate::Execution::Auto => crate::Execution::AcceptEdits,
+        crate::Execution::AcceptEdits => crate::Execution::Plan,
+        crate::Execution::Plan => crate::Execution::Auto,
+    }
 }
 
 fn profile_argument(
@@ -1717,6 +1943,26 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     line(&mut out, &note)?;
                     return Ok(());
                 }
+                Action::CycleMode => {
+                    if busy {
+                        return Ok(());
+                    }
+                    chat.settings.execution = next_mode(chat.settings.execution);
+                    chat.engine = chat.engine.clone().options(&chat.settings);
+                    state.status.clear();
+                    state.idle = crate::idle_label(Some(&chat));
+                    line(
+                        &mut out,
+                        &format!("已切换模式：{}", crate::label(chat.settings.execution)),
+                    )?;
+                    return Ok(());
+                }
+                Action::CheatSheet => {
+                    for text in cheat_sheet() {
+                        line(&mut out, &text)?;
+                    }
+                    return Ok(());
+                }
                 Action::Scroll(_) => return Ok(()),
                 Action::None => return Ok(()),
                 _ => (),
@@ -1878,23 +2124,22 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Copy if !color => return Err("纯文本模式不支持 OSC 52 复制".into()),
                 Command::Copy => {
+                    let index = copy_index(&argument)?;
                     let id = chat.id.as_deref().ok_or("尚无当前会话")?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
-                    let text = messages
-                        .iter()
-                        .rev()
-                        .filter(|m| m["role"] == "assistant")
-                        .filter_map(|m| m["content"].as_str())
-                        .find(|s| !s.is_empty())
-                        .ok_or("没有可复制的回复")?;
-                    if text.len() > 74000 {
-                        return Err("回复超过终端复制上限，请选择文本复制".into());
+                    let text = safe(nth_reply(&messages, index).ok_or("没有可复制的回复")?);
+                    if local_copy(&text, CLIPBOARD_PROGRAMS) {
+                        line(&mut out, "已复制到系统剪贴板。")?;
+                    } else {
+                        if text.len() > 74000 {
+                            return Err("回复超过终端复制上限，请选择文本复制".into());
+                        }
+                        execute!(
+                            out,
+                            crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+                        )?;
+                        line(&mut out, "已向终端发送复制请求。")?;
                     }
-                    execute!(
-                        out,
-                        crossterm::clipboard::CopyToClipboard::to_clipboard_from(safe(text))
-                    )?;
-                    line(&mut out, "已向终端发送复制请求。")?;
                 }
                 Command::Compact => {
                     let id = chat.id.clone().ok_or("尚无当前会话")?;
@@ -1981,6 +2226,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                 }
                 Command::Themes => theme_command(&mut out, &mut state, &argument)?,
+                Command::Title => title_command(&mut out, &mut state, &argument, color)?,
             }
             Ok(())
         })();
@@ -2385,10 +2631,38 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
     out.flush()
 }
 
+/// Emits an OSC 0 title when `/title` is on and the status bar text has changed.
+/// The sequence bypasses `Screen::append` so it moves no cursor and wraps no row.
+fn draw_title(out: &mut impl Write, state: &mut State) -> io::Result<()> {
+    if !state.title {
+        return Ok(());
+    }
+    let status = if state.status.is_empty() {
+        &state.idle
+    } else {
+        &state.status
+    };
+    let full = title_text(status);
+    let text = clip(&full, 200);
+    if text != state.title_text {
+        write!(out, "\x1b]0;{text}\x07")?;
+        state.title_text = text.to_owned();
+    }
+    Ok(())
+}
+
+fn title_text(status: &str) -> String {
+    let status = safe(status)
+        .replace(['\n', '\t'], " ")
+        .replace(['\x07', '\x1b'], "");
+    format!("Lyon · {status}")
+}
+
 fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if !out.color {
         return plain_input(out, state);
     }
+    draw_title(out, state)?;
     if out.inline {
         return draw_input_row_inline(out, state);
     }
@@ -2865,6 +3139,17 @@ fn cells(text: &str, width: usize) -> Vec<String> {
         rest = &rest[head.len()..];
     }
     rows
+}
+
+/// The longest prefix of `text` that fits in `cells` columns; a first character
+/// wider than `cells` is taken alone so the caller always makes progress.
+fn take_cells(text: &str, cells: usize) -> &str {
+    let head = clip(text, cells);
+    if head.is_empty() {
+        &text[..text.chars().next().map_or(0, char::len_utf8)]
+    } else {
+        head
+    }
 }
 
 fn page_rows() -> usize {
@@ -3408,6 +3693,9 @@ mod tests {
                 "/settings",
                 "/permissions",
                 "/pwd",
+                "/add-dir",
+                "/hooks",
+                "/open",
             ]
         );
         for (command, name, description) in COMMANDS {
@@ -3444,6 +3732,16 @@ mod tests {
         );
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
+        assert_eq!(
+            names[COMMANDS.len() - 6..],
+            ["/themes", "/add-dir", "/hooks", "/open", "/title", "/q"],
+            "the engine lane's commands sit before the /q alias"
+        );
+        assert_eq!(parse("/title on", COMMANDS), Some((Command::Title, "on")));
+        assert_eq!(
+            parse("/hooks", COMMANDS),
+            Some((Command::Local("/hooks"), ""))
+        );
     }
 
     #[test]
@@ -3790,6 +4088,440 @@ mod tests {
             classify("Compacting conversation"),
             Notice::Status("Compacting conversation".into())
         );
+    }
+
+    #[test]
+    fn shift_tab_cycles_and_question_opens_the_cheat_sheet_only_live() {
+        use crate::Execution;
+        let back_tab = |s: &mut State| s.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        let question = |s: &mut State| s.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(next_mode(Execution::Auto) == Execution::AcceptEdits);
+        assert!(next_mode(Execution::AcceptEdits) == Execution::Plan);
+        assert!(next_mode(Execution::Plan) == Execution::Auto);
+        assert_eq!(crate::label(Execution::AcceptEdits), "accept-edits");
+
+        let mut preview = State::default();
+        assert!(matches!(back_tab(&mut preview), Action::None));
+        assert!(matches!(question(&mut preview), Action::None));
+        assert_eq!(preview.draft, "?", "preview types the key");
+        assert!(matches!(back_tab(&mut preview), Action::None));
+
+        let mut s = State {
+            live: true,
+            ..State::default()
+        };
+        for _ in 0..3 {
+            assert!(matches!(back_tab(&mut s), Action::CycleMode));
+        }
+        assert!(
+            matches!(question(&mut s), Action::CheatSheet),
+            "an empty draft opens the cheat sheet"
+        );
+        assert!(
+            s.draft.is_empty() && s.cursor == 0,
+            "the key is never typed"
+        );
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT)),
+                Action::None
+            ),
+            "Alt+? is not the shortcut"
+        );
+        assert!(s.draft.is_empty(), "nor is it text");
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::CONTROL)),
+            Action::None
+        ));
+        s.insert("ab");
+        assert!(matches!(question(&mut s), Action::None));
+        assert_eq!(s.draft, "ab?", "a non-empty draft takes `?` as text");
+        assert!(
+            matches!(back_tab(&mut s), Action::CycleMode),
+            "no menu is open, so the mode still cycles"
+        );
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("/he");
+        assert_eq!(s.menu(), Some(Menu::Slash));
+        assert!(matches!(back_tab(&mut s), Action::None), "the menu wins");
+        assert!(matches!(question(&mut s), Action::None));
+        assert_eq!(s.draft, "/he?");
+        // A mention menu with no match is still a menu: Shift+Tab waits for it.
+        let root = std::env::temp_dir().join(format!("lyon-backtab-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut mentioning = State {
+            live: true,
+            tools: Some(crate::tools::Tools::new(&root, false, false).unwrap()),
+            ..State::default()
+        };
+        mentioning.insert("@nothing");
+        let menu = mentioning.menu();
+        assert!(matches!(menu, Some(Menu::Mention { .. })), "{menu:?}");
+        assert_eq!(mentioning.count(&menu), 0);
+        assert!(matches!(back_tab(&mut mentioning), Action::None));
+        assert_eq!(mentioning.draft, "@nothing", "the draft is kept");
+        drop(mentioning);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (mut approving, _) = approval();
+        assert!(matches!(back_tab(&mut approving), Action::None));
+    }
+
+    #[test]
+    fn cheat_sheet_is_printed_as_dim_transcript_lines() {
+        let rows = cheat_sheet();
+        assert_eq!(rows[0], "快捷键");
+        assert_eq!(
+            rows[1],
+            "Shift+Tab  切换执行模式 auto → accept-edits → plan"
+        );
+        assert_eq!(rows.len(), CHEAT_SHEET.len() + 1);
+        for (keys, text) in CHEAT_SHEET {
+            assert!(rows.contains(&format!("{keys}  {text}")), "{keys}");
+        }
+        for keys in ["Ctrl+R", "F6", "Tab", "PgUp/PgDn", "Ctrl+C", "@", "/"] {
+            assert!(
+                rows.iter().any(|row| row.starts_with(&format!("{keys}  "))),
+                "{keys}"
+            );
+        }
+        let mut out = Screen::new(Vec::new(), true);
+        for text in cheat_sheet() {
+            line(&mut out, &text).unwrap();
+        }
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(text.starts_with("\x1b[2m· 快捷键\x1b[0m\r\n\x1b7\x1b[2m· Shift+Tab  切换"));
+        assert!(text.contains("\x1b[2m· Ctrl+C  取消当前任务；空闲时退出\x1b[0m\r\n\x1b7"));
+        assert_eq!(out.lines.len(), rows.len());
+        assert!(out.lines.iter().all(|row| row.ends_with('\n')));
+    }
+
+    #[test]
+    fn thinking_soft_wraps_with_a_prefix_on_every_row() {
+        // `Reply::update` ends every chunk with a save-cursor; drop it to read the rows.
+        fn text(bytes: &[u8]) -> String {
+            String::from_utf8(bytes.to_vec())
+                .unwrap()
+                .replace("\x1b7", "")
+        }
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 20;
+        let mut status = String::new();
+        let mut reply = Reply::default();
+        reply
+            .update(
+                &mut out,
+                Update::Thinking("0123456789ABCDEFGHIJ".into()),
+                &mut status,
+            )
+            .unwrap();
+        assert_eq!(status, "思考中");
+        assert_eq!(
+            text(&out.writer),
+            "\x1b[2m  │ 0123456789ABCDEF\x1b[0m\r\n\x1b[2m  │ GHIJ\x1b[0m",
+            "sixteen text cells fill the first row exactly"
+        );
+        assert_eq!(out.column, 8, "the open line holds the tail");
+        reply
+            .update(&mut out, Update::Thinking("KLMN".into()), &mut status)
+            .unwrap();
+        assert_eq!(
+            text(&out.writer),
+            "\x1b[2m  │ 0123456789ABCDEF\x1b[0m\r\n\x1b[2m  │ GHIJ\x1b[0m\x1b[2mKLMN\x1b[0m",
+            "a later chunk continues the open line without a new prefix"
+        );
+        assert_eq!(out.column, 12);
+        reply
+            .update(&mut out, Update::Thinking("\n".into()), &mut status)
+            .unwrap();
+        assert!(
+            out.writer.ends_with(b"\r\n\x1b7"),
+            "the newline closes the line"
+        );
+        assert_eq!(out.column, 0);
+        reply
+            .update(&mut out, Update::Thinking("z".into()), &mut status)
+            .unwrap();
+        assert!(text(&out.writer).ends_with("\x1b[2m  │ z\x1b[0m"));
+
+        let mut wide = Screen::new(Vec::new(), true);
+        wide.width = 20;
+        let mut reply = Reply::default();
+        reply
+            .update(&mut wide, Update::Thinking("中".repeat(10)), &mut status)
+            .unwrap();
+        reply
+            .update(&mut wide, Update::Thinking("文".into()), &mut status)
+            .unwrap();
+        assert_eq!(
+            text(&wide.writer),
+            "\x1b[2m  │ 中中中中中中中中\x1b[0m\r\n\x1b[2m  │ 中中\x1b[0m\x1b[2m文\x1b[0m",
+            "CJK cells count double and never split a character"
+        );
+        assert_eq!(wide.column, 10);
+
+        // Every row fits the width and every row carries the prefix, whatever
+        // the mix of ASCII, CJK, emoji and newlines.
+        for width in [6usize, 7, 10, 20, 40] {
+            let mut plain = Screen::new(Vec::new(), false);
+            plain.width = width;
+            let mut reply = Reply::default();
+            let chunk = "a".repeat(width * 2 + 1);
+            let cjk = "中".repeat(width);
+            for text in [
+                "short".to_owned(),
+                "ab\n".to_owned(),
+                chunk,
+                "x\n\ny".to_owned(),
+                cjk,
+                "🙂汉字 mixed".repeat(4),
+                "end\n".to_owned(),
+            ] {
+                reply
+                    .update(&mut plain, Update::Thinking(text), &mut status)
+                    .unwrap();
+                assert!(plain.column <= width, "width {width}: {}", plain.column);
+            }
+            let text = String::from_utf8(plain.writer).unwrap();
+            let rows: Vec<&str> = text.split("\r\n").collect();
+            assert!(text.ends_with("\r\n"), "closed lines end with a newline");
+            assert!(
+                text.contains("\r\n\r\n  │ y"),
+                "a blank line stays blank and text after it is prefixed again"
+            );
+            for row in &rows[..rows.len() - 1] {
+                assert!(row.width() <= width, "width {width}: {row:?}");
+                assert!(
+                    row.is_empty() || row.starts_with("  │ "),
+                    "width {width}: {row:?}"
+                );
+            }
+        }
+        assert_eq!(take_cells("中a", 1), "中");
+        assert_eq!(take_cells("ab中", 2), "ab");
+        assert_eq!(take_cells("ab中", 3), "ab");
+        assert_eq!(take_cells("ab中", 4), "ab中");
+    }
+
+    #[test]
+    fn copy_selects_the_nth_reply_and_rejects_bad_counts() {
+        use serde_json::json;
+        let usage = "用法：/copy [N]（N 为倒数第 N 条回复）";
+        assert_eq!(copy_index("").unwrap(), 1);
+        assert_eq!(copy_index(" 3 ").unwrap(), 3);
+        for bad in ["0", "x", "-1", "1.5", "99999999999999999999999"] {
+            assert_eq!(copy_index(bad).unwrap_err().to_string(), usage, "{bad}");
+        }
+        let messages = [
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "first"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({"role": "assistant", "content": "middle"}),
+            json!({"role": "assistant"}),
+            json!({"role": "tool", "content": "not a reply"}),
+            json!({"role": "assistant", "content": "last"}),
+        ];
+        assert_eq!(nth_reply(&messages, 1), Some("last"));
+        assert_eq!(nth_reply(&messages, 2), Some("middle"));
+        assert_eq!(nth_reply(&messages, 3), Some("first"));
+        assert_eq!(nth_reply(&messages, 4), None);
+        assert_eq!(nth_reply(&[], 1), None);
+    }
+
+    #[test]
+    fn local_copy_tries_each_program_in_order_and_gives_up_on_silent_ones() {
+        use std::os::unix::fs::PermissionsExt as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "lyon-clip-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = |name: &str, body: String| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let text = "第一行\nsecond line ✓";
+        let stored = root.join("stored");
+        let store = script("store.sh", format!("cat > '{}'", stored.display()));
+        let fail = script("fail.sh", "cat > /dev/null\nexit 3".to_owned());
+        let pid_file = root.join("pid");
+        let stuck = script(
+            "stuck.sh",
+            format!("echo $$ > '{}'\nexec sleep 5", pid_file.display()),
+        );
+        let serving = script("serving.sh", "cat > /dev/null\nexec sleep 5".to_owned());
+        fn word(path: &Path) -> &str {
+            path.to_str().unwrap()
+        }
+        let store = [word(&store)];
+        let fail = [word(&fail)];
+        let stuck = [word(&stuck)];
+        let serving = [word(&serving)];
+        let missing = ["/nonexistent/lyon-clip-nope"];
+
+        assert_eq!(copy_with(&missing, text), Clip::Missing);
+        assert_eq!(copy_with(&fail, text), Clip::Exited(false));
+        assert_eq!(copy_with(&store, text), Clip::Exited(true));
+        assert_eq!(std::fs::read_to_string(&stored).unwrap(), text);
+        assert!(local_copy(text, &[&store]));
+        assert!(!local_copy(text, &[&missing, &fail]), "nothing accepted it");
+        std::fs::remove_file(&stored).unwrap();
+        assert!(
+            local_copy(text, &[&missing, &fail, &store]),
+            "the next candidate is used after a failure"
+        );
+        assert_eq!(std::fs::read_to_string(&stored).unwrap(), text);
+
+        let big = "x".repeat(70 * 1024);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            copy_with(&stuck, &big),
+            Clip::Stuck,
+            "a program that never reads its stdin is given up on"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid = rustix::process::Pid::from_raw(
+            std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while rustix::process::test_kill_process(pid).is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            rustix::process::test_kill_process(pid).is_err(),
+            "the program that never read its stdin was killed"
+        );
+
+        // A program that takes the text and keeps running serves the clipboard.
+        assert_eq!(copy_with(&serving, text), Clip::Serving);
+        assert!(local_copy(text, &[&serving]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn terminal_title_follows_the_status_bar_only_once_enabled() {
+        let mut out = Vec::new();
+        let mut state = State {
+            status: "思考中".into(),
+            idle: "idle label".into(),
+            ..State::default()
+        };
+        draw_title(&mut out, &mut state).unwrap();
+        assert!(out.is_empty(), "off by default: nothing is written");
+        state.title = true;
+        draw_title(&mut out, &mut state).unwrap();
+        assert_eq!(out, "\x1b]0;Lyon · 思考中\x07".as_bytes().to_vec());
+        let first = out.len();
+        draw_title(&mut out, &mut state).unwrap();
+        assert_eq!(out.len(), first, "an unchanged status does not repeat");
+        state.status.clear();
+        draw_title(&mut out, &mut state).unwrap();
+        assert!(out.ends_with("\x1b]0;Lyon · idle label\x07".as_bytes()));
+        state.status = "⠋ 3s · 调用工具\x07];rm -rf /\x1b[2J\n\tline".into();
+        draw_title(&mut out, &mut state).unwrap();
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert_eq!(
+            text.rsplit("\x1b]0;").next(),
+            Some("Lyon · ⠋ 3s · 调用工具];rm -rf /[2J  line\x07"),
+            "control codes cannot terminate or forge the sequence"
+        );
+        assert_eq!(text.matches('\x07').count(), 3, "one terminator per title");
+        assert_eq!(text.matches("\x1b]0;").count(), 3);
+        state.title = false;
+        state.status = "changed again".into();
+        draw_title(&mut out, &mut state).unwrap();
+        assert_eq!(out.len(), text.len(), "nothing once off");
+        assert_eq!(
+            title_text(&"x".repeat(500)),
+            format!("Lyon · {}", "x".repeat(500))
+        );
+        assert_eq!(
+            clip(&title_text(&"中".repeat(500)), 200).width(),
+            199,
+            "seven prefix cells plus 96 double-width characters; one more overflows"
+        );
+
+        let mut screen = Screen::new(Vec::new(), true);
+        let mut state = State::default();
+        let usage = title_command(&mut screen, &mut state, "x", true)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(usage, "用法：/title on|off");
+        title_command(&mut screen, &mut state, "", true).unwrap();
+        assert!(!state.title);
+        title_command(&mut screen, &mut state, "on", true).unwrap();
+        assert!(state.title);
+        state.status = "back".into();
+        let (lines, column, written) = (screen.lines.len(), screen.column, screen.writer.len());
+        draw_title(&mut screen, &mut state).unwrap();
+        assert_eq!(
+            (screen.lines.len(), screen.column),
+            (lines, column),
+            "titles bypass the screen: no row, no cursor move"
+        );
+        assert_eq!(
+            &screen.writer[written..],
+            "\x1b]0;Lyon · back\x07".as_bytes(),
+            "the sequence goes straight to the terminal"
+        );
+        title_command(&mut screen, &mut state, "off", true).unwrap();
+        assert!(!state.title && state.title_text.is_empty());
+        // `line()` ends with a save-cursor; read the screen without it.
+        let shown = |screen: &Screen<Vec<u8>>| {
+            String::from_utf8(screen.writer.clone())
+                .unwrap()
+                .replace("\x1b7", "")
+        };
+        assert!(
+            screen.writer[written + "\x1b]0;Lyon · back\x07".len()..].starts_with(b"\x1b]0;\x07"),
+            "off clears the title the terminal is showing"
+        );
+        assert!(shown(&screen).ends_with("· 已关闭终端标题。\x1b[0m\r\n"));
+        assert_eq!(shown(&screen).matches("\x1b]0;\x07").count(), 1);
+        title_command(&mut screen, &mut state, "off", true).unwrap();
+        assert_eq!(
+            shown(&screen).matches("\x1b]0;\x07").count(),
+            1,
+            "nothing had been emitted since, so the title is not cleared again"
+        );
+        title_command(&mut screen, &mut state, "", true).unwrap();
+        assert!(
+            shown(&screen).ends_with("终端标题：off。用法：/title on|off\x1b[0m\r\n"),
+            "the bare command reports the state"
+        );
+        title_command(&mut screen, &mut state, "on", true).unwrap();
+        draw_title(&mut screen, &mut state).unwrap();
+        assert!(
+            screen.writer.ends_with("\x1b]0;Lyon · back\x07".as_bytes()),
+            "on again re-emits after the clear"
+        );
+
+        let mut plain = Screen::new(Vec::new(), false);
+        let mut state = State::default();
+        assert_eq!(
+            title_command(&mut plain, &mut state, "on", false)
+                .unwrap_err()
+                .to_string(),
+            "纯文本模式不支持终端标题。"
+        );
+        assert!(!state.title && plain.writer.is_empty());
+        draw_title(&mut plain, &mut state).unwrap();
+        assert!(plain.writer.is_empty(), "plain mode never writes a title");
     }
 
     #[test]
@@ -4301,7 +5033,7 @@ mod tests {
         s.insert("/");
         assert!(matches!(key(&mut s, KeyCode::PageUp), Action::None));
         assert_eq!(
-            s.selected, 42,
+            s.selected, 48,
             "the open slash menu pages first: its last page"
         );
         key(&mut s, KeyCode::Esc);

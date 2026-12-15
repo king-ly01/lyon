@@ -84,6 +84,19 @@ fn tools(chat: &Chat) -> Result<&Tools> {
         .ok_or_else(|| "请先启用 --allow-read".into())
 }
 
+/// The tools of a session moved to `root`: the same permissions, and every added directory
+/// follows except the one that became the main directory.
+fn moved_tools(previous: &Tools, root: &Path) -> Result<Tools> {
+    let mut tools =
+        Tools::new(root, previous.can_write(), previous.can_shell())?.with_web(previous.can_web());
+    for (_, path) in previous.extra_dirs() {
+        if path != root {
+            tools = tools.with_dir(&path)?;
+        }
+    }
+    Ok(tools)
+}
+
 pub fn review(root: &Path) -> Result<String> {
     let status = git(root, &["status", "-sb"])?;
     let diff = git(root, &["diff", "--no-ext-diff", "--no-textconv"])?;
@@ -153,6 +166,89 @@ fn mcp_list(path: &Path) -> Result<String> {
         return Ok("未配置 MCP".into());
     };
     crate::mcp::describe(&data, None)
+}
+
+/// `/hooks`: the configured hooks, or where `hooks.json` would be read from.
+fn hooks(chat: &Chat, path: &Path) -> Result<String> {
+    let hooks = chat.engine.hooks();
+    Ok(if hooks.is_empty() {
+        format!("未配置钩子（{}）", path.display())
+    } else {
+        hooks.describe()
+    })
+}
+
+/// The custom agents from the global directory and the project's `.lyon/agents`. The project
+/// directory is read through the session's tools, or through a read-only handle when the
+/// session has none: agent definitions are configuration, like `--agent` reads them.
+fn agent_list(chat: &Chat, global: Option<&Path>) -> Result<Vec<crate::agents::Agent>> {
+    let project = match &chat.settings.tools {
+        Some(tools) => tools.open_dir(".lyon/agents").ok(),
+        None => Tools::new(&chat.settings.root, false, false)?
+            .open_dir(".lyon/agents")
+            .ok(),
+    };
+    crate::agents::load(global, project.as_ref())
+}
+
+fn agent_names(list: &[crate::agents::Agent]) -> String {
+    if list.is_empty() {
+        "无".to_owned()
+    } else {
+        list.iter()
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// `/agents`: the listing, `off`, or the name of the agent to activate.
+fn agents(chat: &mut Chat, arg: &str, global: Option<&Path>) -> Result<String> {
+    let list = agent_list(chat, global)?;
+    if arg.is_empty() {
+        let current = chat.engine.agent().map(|agent| agent.name);
+        return Ok(crate::agents::describe(
+            &list,
+            current.as_deref(),
+            chat.settings.agents,
+            chat.settings.jobs,
+        ));
+    }
+    let off = arg == "off";
+    let agent = if off {
+        if chat.settings.agent.is_none() {
+            return Ok("当前没有自定义 Agent".into());
+        }
+        None
+    } else {
+        let Some(agent) = list.iter().find(|agent| agent.name == arg) else {
+            return Err(
+                format!("未找到自定义 Agent：{arg}（可用：{}）", agent_names(&list)).into(),
+            );
+        };
+        Some(agent.clone())
+    };
+    let mut next = chat.settings.clone();
+    next.agent = agent;
+    let engine = next.engine(&chat.store)?;
+    chat.runtime.block_on(engine.inherit_usage(&chat.engine));
+    chat.engine = engine;
+    chat.settings = next;
+    Ok(match chat.settings.agent.as_ref() {
+        None => "已关闭自定义 Agent".to_owned(),
+        Some(agent) => format!(
+            "已切换到自定义 Agent：{}{}{}",
+            agent.name,
+            agent.effort.map_or(String::new(), |effort| format!(
+                " · effort {}",
+                label(effort)
+            )),
+            agent
+                .model
+                .as_deref()
+                .map_or(String::new(), |model| format!(" · 模型 {model}"))
+        ),
+    })
 }
 
 /// Starts every enabled server to list its tools, so it can take up to the MCP
@@ -237,20 +333,77 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             }
             let store = store.in_directory(&root)?;
             let mut next = settings.clone();
+            // The directories added with --add-dir or /add-dir follow the switch; the one
+            // that becomes the main directory is not added a second time.
             next.tools = settings
                 .tools
                 .as_ref()
-                .map(|t| {
-                    Tools::new(&root, t.can_write(), t.can_shell())
-                        .map(|tools| tools.with_web(t.can_web()))
-                })
+                .map(|t| moved_tools(t, &root))
                 .transpose()?;
             next.root = root;
-            chat.engine = next.engine(chat.engine.model(), &store)?;
+            // `-f` paths were given against the previous directory; they are dropped with a
+            // notice rather than resolved against the new one.
+            let dropped = next.files.len();
+            next.files.clear();
+            let engine = next.engine(&store)?;
+            rt.block_on(engine.inherit_usage(&chat.engine));
+            chat.engine = engine;
             chat.store = store;
             chat.id = None;
             chat.settings = next;
-            Ok(format!("工作目录：{}", chat.settings.root.display()))
+            let root = chat.settings.root.display();
+            Ok(match dropped {
+                0 => format!("工作目录：{root}"),
+                n => format!("工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）"),
+            })
+        }
+        "/add-dir" if arg.is_empty() => {
+            let Some(tools) = &settings.tools else {
+                return Ok(format!(
+                    "工作区 1 个目录\n{}（主目录）",
+                    settings.root.display()
+                ));
+            };
+            let extra = tools.extra_dirs();
+            let mut out = format!(
+                "工作区 {} 个目录\n{}（主目录）",
+                1 + extra.len(),
+                tools.root_path().display()
+            );
+            for (alias, path) in extra {
+                out.push_str(&format!("\n{} → @{alias}", path.display()));
+            }
+            Ok(out)
+        }
+        "/add-dir" => {
+            // Changes no file, so it is allowed while busy and in plan mode; the engine keeps
+            // its grants, usage, hooks and agent.
+            let tools = tools(chat)?.clone().with_dir(&settings.root.join(arg))?;
+            let (alias, path) = tools.extra_dirs().pop().unwrap_or_default();
+            chat.engine = chat.engine.with_workspace(tools.clone());
+            chat.settings.tools = Some(tools);
+            Ok(format!("已加入工作区：{}（@{alias}）", path.display()))
+        }
+        "/hooks" => match crate::hooks::path() {
+            Ok(path) => hooks(chat, &path),
+            // Without HOME or XDG_CONFIG_HOME there is nowhere to configure hooks; `run`
+            // starts without them, so the listing says the same.
+            Err(_) => Ok("未配置钩子".into()),
+        },
+        "/open" if !arg.is_empty() => Err("用法：/open".into()),
+        "/open" => {
+            let Some(id) = chat.id.as_deref() else {
+                return Ok("尚无当前会话".into());
+            };
+            let touched = rt.block_on(chat.engine.touched(id));
+            if touched.is_empty() {
+                return Ok("本会话尚未通过工具读写文件".into());
+            }
+            let mut out = format!("本会话工具读写过 {} 个文件", touched.len());
+            for path in touched {
+                out.push_str(&format!("\n{path}"));
+            }
+            Ok(out)
         }
         "/diff" => {
             tools(chat)?;
@@ -312,7 +465,12 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             }
             Ok(stats_line(turns, chars, &usage, ms))
         }
-        "/effort" | "/mode" | "/thinking" | "/agents" => {
+        "/effort" | "/mode" | "/thinking" | "/agents"
+            if name != "/agents"
+                || (!arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            // A number keeps setting the subtask limit; every other `/agents` argument
+            // selects or clears a custom agent below.
             let s = &mut chat.settings;
             if !arg.is_empty() {
                 match name {
@@ -350,6 +508,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 s.jobs
             ))
         }
+        "/agents" => agents(chat, arg, crate::agents::global_dir().ok().as_deref()),
         "/settings" | "/permissions" => {
             let t = settings.tools.as_ref();
             let active = settings.execution != Execution::Plan;
@@ -403,6 +562,7 @@ fn stats_line(turns: usize, chars: usize, usage: &crate::model::Usage, ms: u64) 
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn stats_line_reports_real_tokens_or_an_estimate() {
@@ -457,12 +617,12 @@ mod tests {
             effort: Effort::None,
             execution: Execution::Auto,
             thinking: true,
+            model: crate::model::Model::new("http://127.0.0.1:1", None, "fixture")?,
+            agent: None,
+            hooks: crate::hooks::Hooks::default(),
         };
         let mut chat = Chat {
-            engine: settings.engine(
-                crate::model::Model::new("http://127.0.0.1:1", None, "fixture")?,
-                &store,
-            )?,
+            engine: settings.engine(&store)?,
             settings,
             store,
             id: None,
@@ -492,6 +652,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn cd_drops_pending_files_with_a_notice() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lyon-cd-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("other"))?;
+        let (_rt, mut chat) = chat(&root)?;
+        chat.settings.files = vec!["notes.txt".into(), "shot.png".into()];
+        let out = execute(&mut chat, "/cd", "other", false)?;
+        assert_eq!(
+            out,
+            format!(
+                "工作目录：{}（已丢弃 2 个未发送的 -f 附件）",
+                root.join("other").canonicalize()?.display()
+            )
+        );
+        assert!(chat.settings.files.is_empty());
+        assert_eq!(
+            execute(&mut chat, "/cd", "..", false)?,
+            format!("工作目录：{}", root.canonicalize()?.display())
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     fn chat(root: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
         let rt = crate::runtime()?;
         let store = crate::store::Store::open(&root.join("sessions.db"))?;
@@ -507,11 +690,11 @@ mod tests {
             effort: Effort::None,
             execution: Execution::Auto,
             thinking: true,
+            model: crate::model::Model::new("http://127.0.0.1:1", None, "fixture")?,
+            agent: None,
+            hooks: crate::hooks::Hooks::default(),
         };
-        let engine = settings.engine(
-            crate::model::Model::new("http://127.0.0.1:1", None, "fixture")?,
-            &store,
-        )?;
+        let engine = settings.engine(&store)?;
         let runtime = rt.handle().clone();
         Ok((
             rt,
@@ -523,6 +706,214 @@ mod tests {
                 runtime,
             },
         ))
+    }
+
+    #[test]
+    fn workspace_hooks_open_and_agents_commands() -> Result<()> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("lyon-commands-workspace-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let (rt, mut chat) = chat(&root)?;
+        std::fs::create_dir_all(root.join("main/sub"))?;
+        std::fs::create_dir(root.join("extra"))?;
+        std::fs::write(root.join("extra/notes.txt"), "notes")?;
+        symlink(root.join("extra"), root.join("link"))?;
+
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "", false)?,
+            format!("工作区 1 个目录\n{}（主目录）", root.display())
+        );
+        for (arg, expected) in [
+            ("missing", "附加目录不存在或不是目录"),
+            ("link", "附加目录不能是符号链接"),
+            (".", "目录已在工作区中"),
+        ] {
+            assert_eq!(
+                execute(&mut chat, "/add-dir", arg, false)
+                    .unwrap_err()
+                    .to_string(),
+                expected,
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "extra", true)?,
+            format!("已加入工作区：{}（@extra）", root.join("extra").display()),
+            "allowed while busy"
+        );
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "", false)?,
+            format!(
+                "工作区 2 个目录\n{}（主目录）\n{} → @extra",
+                root.display(),
+                root.join("extra").display()
+            )
+        );
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "main/../extra", false)
+                .unwrap_err()
+                .to_string(),
+            "目录已在工作区中"
+        );
+        // The session's model reaches the added directory through the engine.
+        let extras = chat.engine.workspace().unwrap().extra_dirs();
+        assert_eq!(extras, vec![("extra".to_owned(), root.join("extra"))]);
+        assert!(chat.settings.tools.as_ref().unwrap().extra_dirs() == extras);
+
+        // /cd keeps the added directory and promotes it when it becomes the main one.
+        assert_eq!(
+            execute(&mut chat, "/cd", "main/sub", false)?,
+            format!("工作目录：{}", root.join("main/sub").display())
+        );
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "", false)?,
+            format!(
+                "工作区 2 个目录\n{}（主目录）\n{} → @extra",
+                root.join("main/sub").display(),
+                root.join("extra").display()
+            )
+        );
+        execute(&mut chat, "/cd", "../..", false)?;
+        execute(&mut chat, "/cd", "extra", false)?;
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "", false)?,
+            format!(
+                "工作区 1 个目录\n{}（主目录）",
+                root.join("extra").display()
+            )
+        );
+        execute(&mut chat, "/cd", "..", false)?;
+        let tools = chat.settings.tools.take();
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "", false)?,
+            format!("工作区 1 个目录\n{}（主目录）", root.display())
+        );
+        assert_eq!(
+            execute(&mut chat, "/add-dir", "extra", false)
+                .unwrap_err()
+                .to_string(),
+            "请先启用 --allow-read"
+        );
+        chat.settings.tools = tools;
+
+        // /hooks
+        let path = root.join("xdg/lyon-rust/hooks.json");
+        assert_eq!(
+            hooks(&chat, &path)?,
+            format!("未配置钩子（{}）", path.display())
+        );
+        chat.engine = chat.engine.with_hooks(crate::hooks::Hooks::parse(
+            br#"{"pre_tool":[{"tool":"shell","command":"true"}]}"#,
+        )?);
+        assert_eq!(hooks(&chat, &path)?, "钩子 1\npre_tool  shell  true");
+
+        // /open
+        assert_eq!(execute(&mut chat, "/open", "", false)?, "尚无当前会话");
+        assert_eq!(
+            execute(&mut chat, "/open", "x", false)
+                .unwrap_err()
+                .to_string(),
+            "用法：/open"
+        );
+        chat.id = Some("session".into());
+        assert_eq!(
+            execute(&mut chat, "/open", "", false)?,
+            "本会话尚未通过工具读写文件"
+        );
+        rt.block_on(chat.engine.touch("session", "b.txt"));
+        rt.block_on(chat.engine.touch("session", "a.txt"));
+        rt.block_on(chat.engine.touch("session", "a.txt"));
+        rt.block_on(chat.engine.touch("other", "z.txt"));
+        assert_eq!(
+            execute(&mut chat, "/open", "", false)?,
+            "本会话工具读写过 2 个文件\na.txt\nb.txt"
+        );
+
+        // /agents: global sources are injected so the real configuration directory is never read.
+        let global = root.join("global");
+        std::fs::create_dir(&global)?;
+        std::fs::write(
+            global.join("reviewer.md"),
+            "---\ndescription: 审查代码\n---\nReview.",
+        )?;
+        std::fs::write(global.join("both.md"), "global both")?;
+        assert_eq!(
+            agents(&mut chat, "", Some(&global))?,
+            "自定义 Agent 2 · 当前 无\n  both      继承 effort  继承模型  全局\n  reviewer  审查代码  继承 effort  继承模型  全局\n子任务上限 0 · 共享并发上限 2"
+        );
+        std::fs::create_dir_all(root.join(".lyon/agents"))?;
+        std::fs::write(
+            root.join(".lyon/agents/writer.md"),
+            "---\ndescription: 写作\n---\nWrite.",
+        )?;
+        std::fs::write(
+            root.join(".lyon/agents/both.md"),
+            "---\neffort: low\n---\nProject.",
+        )?;
+        assert_eq!(
+            agents(&mut chat, "", Some(&global))?,
+            "自定义 Agent 3 · 当前 无\n  both      effort low  继承模型  项目\n  reviewer  审查代码  继承 effort  继承模型  全局\n  writer    写作  继承 effort  继承模型  项目\n子任务上限 0 · 共享并发上限 2"
+        );
+        assert_eq!(
+            agents(&mut chat, "", None)?,
+            "自定义 Agent 2 · 当前 无\n  both      effort low  继承模型  项目\n  writer    写作  继承 effort  继承模型  项目\n子任务上限 0 · 共享并发上限 2",
+            "no global directory still lists the project agents"
+        );
+        assert_eq!(
+            agents(&mut chat, "writer", Some(&global))?,
+            "已切换到自定义 Agent：writer"
+        );
+        assert_eq!(
+            chat.settings.agent.as_ref().map(|a| a.name.as_str()),
+            Some("writer")
+        );
+        assert_eq!(
+            chat.engine.agent().map(|a| (a.name, a.origin)),
+            Some(("writer".into(), crate::agents::Origin::Project))
+        );
+        assert_eq!(
+            agents(&mut chat, "", Some(&global))?,
+            "自定义 Agent 3 · 当前 writer\n  both      effort low  继承模型  项目\n  reviewer  审查代码  继承 effort  继承模型  全局\n● writer    写作  继承 effort  继承模型  项目\n子任务上限 0 · 共享并发上限 2"
+        );
+        assert_eq!(
+            agents(&mut chat, "both", Some(&global))?,
+            "已切换到自定义 Agent：both · effort low"
+        );
+        assert_eq!(
+            agents(&mut chat, "off", Some(&global))?,
+            "已关闭自定义 Agent"
+        );
+        assert!(chat.engine.agent().is_none() && chat.settings.agent.is_none());
+        assert_eq!(
+            agents(&mut chat, "off", Some(&global))?,
+            "当前没有自定义 Agent"
+        );
+        assert_eq!(
+            agents(&mut chat, "nope", Some(&global))
+                .unwrap_err()
+                .to_string(),
+            "未找到自定义 Agent：nope（可用：both, reviewer, writer）"
+        );
+        assert_eq!(
+            agents(&mut chat, "nope", None).unwrap_err().to_string(),
+            "未找到自定义 Agent：nope（可用：both, writer）"
+        );
+        // A number keeps adjusting the subtask limit; a name is refused while busy.
+        assert!(
+            execute(&mut chat, "/agents", "3", false)?.contains("子任务上限 3 · 共享并发上限 2")
+        );
+        assert!(execute(&mut chat, "/agents", "3000", false).is_err());
+        assert_eq!(
+            execute(&mut chat, "/agents", "writer", true)
+                .unwrap_err()
+                .to_string(),
+            "请等待队列完成后再切换"
+        );
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

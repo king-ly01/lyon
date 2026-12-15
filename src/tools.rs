@@ -8,6 +8,7 @@ use rustix::{
 };
 use serde_json::{Map, Value, json};
 use std::{
+    ffi::OsStr,
     fs::{File, Permissions, read_dir},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -15,7 +16,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt},
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -57,9 +58,19 @@ fn is_link_or_gone(error: &Errno) -> bool {
     *error == Errno::LOOP || *error == Errno::NOENT || *error == Errno::NXIO
 }
 
-#[derive(Clone)]
+/// A directory added to the workspace beyond the main root, reachable as `@alias/...`.
+#[derive(Clone, Debug)]
+struct ExtraDir {
+    alias: String,
+    path: PathBuf,
+    dir: Arc<File>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Tools {
     root: Arc<File>,
+    root_path: PathBuf,
+    extra: Vec<ExtraDir>,
     write: bool,
     shell: bool,
     web: bool,
@@ -76,14 +87,63 @@ impl Tools {
     }
 
     pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
-        let root = root.canonicalize()?;
-        let fd = openat(CWD, root, dir_flags(), Mode::empty())?;
+        let root_path = root.canonicalize()?;
+        let fd = openat(CWD, &root_path, dir_flags(), Mode::empty())?;
         Ok(Self {
             root: Arc::new(File::from(fd)),
+            root_path,
+            extra: Vec::new(),
             write,
             shell,
             web: false,
         })
+    }
+
+    /// Adds a directory the file tools may reach as `@alias/...` or by absolute path. The
+    /// path is taken relative to the process cwd; its last component must be a real directory
+    /// (never a symlink), and the descriptor is opened through a `NOFOLLOW` chain from `/`.
+    pub fn with_dir(mut self, path: &Path) -> crate::Result<Self> {
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|_| "附加目录不存在或不是目录".to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err("附加目录不能是符号链接".into());
+        }
+        if !meta.is_dir() {
+            return Err("附加目录不存在或不是目录".into());
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|_| "附加目录不存在或不是目录".to_owned())?;
+        let alias = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| !name.is_empty())
+            .ok_or("附加目录名无效")?;
+        if self.root_path == path || self.extra.iter().any(|extra| extra.path == path) {
+            return Err("目录已在工作区中".into());
+        }
+        if self.extra.iter().any(|extra| extra.alias == alias) {
+            return Err(format!("工作区别名冲突：@{alias}").into());
+        }
+        let dir = Arc::new(open_absolute_dir(&path)?);
+        self.extra.push(ExtraDir {
+            alias: alias.to_owned(),
+            path,
+            dir,
+        });
+        Ok(self)
+    }
+
+    /// The added directories as `(alias, canonical path)`, in the order they were added.
+    pub fn extra_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.extra
+            .iter()
+            .map(|extra| (extra.alias.clone(), extra.path.clone()))
+            .collect()
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
     }
 
     pub fn with_web(mut self, web: bool) -> Self {
@@ -221,11 +281,42 @@ impl Tools {
         Ok(parts)
     }
 
-    fn parent(&self, path: &str, create: bool) -> crate::Result<(File, String)> {
-        let mut parts = Self::parts(path)?.into_iter();
-        let name = parts.next_back().unwrap_or(".").to_owned();
+    /// The directory descriptor a tool path resolves from, its validated components, and the
+    /// prefix that spells the same location in a tool call: an added directory for
+    /// `@alias/rest`, the added directory an absolute path lies under, or the main root for
+    /// anything else. Absolute paths under the main root stay refused.
+    fn locate<'a>(&self, path: &'a str) -> crate::Result<(File, Vec<&'a str>, String)> {
+        if let Some(rest) = path.strip_prefix('@') {
+            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
+            let extra = self
+                .extra
+                .iter()
+                .find(|extra| extra.alias == alias)
+                .ok_or("未知工作区别名")?;
+            let dir = File::from(openat(&extra.dir, ".", dir_flags(), Mode::empty())?);
+            return Ok((dir, Self::parts(rest)?, format!("@{alias}/")));
+        }
+        if Path::new(path).is_absolute() {
+            for extra in &self.extra {
+                if let Ok(rest) = Path::new(path).strip_prefix(&extra.path) {
+                    let dir = File::from(openat(&extra.dir, ".", dir_flags(), Mode::empty())?);
+                    return Ok((
+                        dir,
+                        Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
+                        format!("{}/", extra.path.display()),
+                    ));
+                }
+            }
+            return Err("path must be relative and cannot traverse parents".into());
+        }
         let dir = File::from(openat(&self.root, ".", dir_flags(), Mode::empty())?);
-        Ok((descend(dir, parts.as_slice(), create)?, name))
+        Ok((dir, Self::parts(path)?, String::new()))
+    }
+
+    fn parent(&self, path: &str, create: bool) -> crate::Result<(File, String)> {
+        let (root, mut parts, _) = self.locate(path)?;
+        let name = parts.pop().unwrap_or(".").to_owned();
+        Ok((descend(root, &parts, create)?, name))
     }
 
     pub(crate) fn open(&self, path: &str) -> crate::Result<Option<File>> {
@@ -456,24 +547,25 @@ impl Tools {
         match path {
             None => walk(&self.root.try_clone()?, "", 0, &mut budget, &mut visit)?,
             Some(path) => {
-                let parts = Self::parts(path)?;
+                let (_, parts, prefix) = self.locate(path)?;
                 if parts.iter().any(|part| SKIPPED_NAMES.contains(part)) {
                     return Ok("No matches.".into());
                 }
                 let (dir, name) = self.parent(path, false)?;
                 let relative = parts.join("/");
-                let prefix = if relative.is_empty() {
-                    String::new()
+                let full = format!("{prefix}{relative}");
+                let folder = if relative.is_empty() {
+                    prefix
                 } else {
-                    format!("{relative}/")
+                    format!("{full}/")
                 };
                 match openat(&dir, name.as_str(), dir_flags(), Mode::empty()) {
-                    Ok(fd) => walk(&File::from(fd), &prefix, 0, &mut budget, &mut visit)?,
+                    Ok(fd) => walk(&File::from(fd), &folder, 0, &mut budget, &mut visit)?,
                     Err(error) if error == Errno::NOTDIR => {
                         let Some((file, _)) = open_single_link_file(&dir, &name)? else {
                             return Err("file does not exist".into());
                         };
-                        visit(&mut budget, &relative, &file)?;
+                        visit(&mut budget, &full, &file)?;
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -682,6 +774,16 @@ pub(crate) fn skill_file(dir: &File, folder: &str) -> crate::Result<File> {
     open_single_link_file(&folder, "SKILL.md")?
         .map(|(file, _)| file)
         .ok_or_else(|| "missing SKILL.md".into())
+}
+
+/// A regular file directly below `dir`, opened without following a link at its own name.
+/// `None` when it is missing, a symlink, or anything but a regular file.
+pub(crate) fn open_plain(dir: &File, name: &str) -> Option<File> {
+    let file = File::from(openat(dir, name, file_flags(), Mode::empty()).ok()?);
+    file.metadata()
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|_| file)
 }
 
 fn open_single_link_file(dir: &File, name: &str) -> crate::Result<Option<(File, Permissions)>> {
@@ -1050,7 +1152,15 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         if !required.contains(&key.as_str())
             && !optional.iter().any(|(name, _)| *name == key.as_str())
         {
-            return Err(format!("{tool}: unknown argument {key}").into());
+            // The name is text the model produced; only a plain identifier is echoed back.
+            let plain =
+                key.len() <= 32 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let shown = if plain {
+                format!(" {key}")
+            } else {
+                String::new()
+            };
+            return Err(format!("{tool}: unknown argument{shown}").into());
         }
     }
     for key in required {
@@ -1113,14 +1223,18 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
     Ok(())
 }
 
-struct ProcessGroup(rustix::process::Pid);
+/// Kills the whole process group when dropped, so a hook or shell that spawned background
+/// processes leaves none behind.
+pub(crate) struct ProcessGroup(pub(crate) rustix::process::Pid);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
     }
 }
 
-async fn bounded_read(reader: impl tokio::io::AsyncRead + Unpin) -> crate::Result<Vec<u8>> {
+pub(crate) async fn bounded_read(
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
         .take((OUTPUT_LIMIT + 1) as u64)
@@ -1244,8 +1358,9 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240) // reserved
 }
 
-/// What the approval prompt shows for a `web_fetch`: scheme, host, port and path. The query,
-/// where signatures and tokens travel, and the fragment are left out.
+/// What the approval prompt and the tool line show for a `web_fetch`: scheme, host, port
+/// and path. The query, where signatures and tokens travel, and the fragment are left out,
+/// and a credential-shaped token in the path is redacted. The raw URL is never displayed.
 pub(crate) fn web_summary(url: &Url) -> String {
     let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
     if let Some(port) = url.port() {
@@ -1255,7 +1370,18 @@ pub(crate) fn web_summary(url: &Url) -> String {
     if url.query().is_some() {
         out.push_str("?…");
     }
-    out
+    crate::progress::redact_shapes(&out)
+}
+
+/// The summary for a URL that passes the gate, otherwise the gate's reason.
+pub(crate) fn web_label(raw: &str) -> String {
+    match web_url(raw) {
+        Ok(url) => web_summary(&url),
+        Err(reason) => reason
+            .to_string()
+            .split_once(": ")
+            .map_or_else(|| reason.to_string(), |(_, why)| why.to_owned()),
+    }
 }
 
 /// Performs one request with a client whose resolver is already pinned and turns the body
@@ -1310,13 +1436,17 @@ pub(crate) async fn fetch_pinned(
     } else {
         tidy_text(&text)
     };
-    Ok(clip_chars(&text, max_chars))
+    // A page may print somebody's key; it is not passed on to the model, the screen or the store.
+    Ok(clip_chars(
+        &crate::progress::redact_shapes(&text),
+        max_chars,
+    ))
 }
 
 /// The tag that starts at `<`: its name, whether it closes (`</`), and the index just past
 /// its `>` (the whole input when the `>` is missing). A quoted attribute value may hold `<`
-/// and `>`; the name runs to the first byte that is neither a letter, a digit nor `-`, so
-/// `</script-foo>` never closes a `<script>` block.
+/// and `>`. The name runs to the first byte that is neither a letter, a digit, `-` nor `_`,
+/// so `</script-foo>` and `<script_widget>` are not the `script` element.
 struct Tag<'a> {
     name: &'a str,
     closing: bool,
@@ -1334,7 +1464,7 @@ fn tag_at(tail: &str) -> Option<Tag<'_>> {
     let start = usize::from(closing) + 1;
     let name_end = bytes[start..]
         .iter()
-        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         .map_or(bytes.len(), |at| start + at);
     let mut quote = 0u8;
     let end = bytes[start..]
@@ -1362,17 +1492,22 @@ fn tag_at(tail: &str) -> Option<Tag<'_>> {
 
 /// Where a `<script>` or `<style>` block ends given the input after its opening tag: just
 /// past the `>` of its own end tag (`</name` followed by whitespace, `/` or `>`), the whole
-/// input when the `>` is missing, or `None` when the block is never closed.
+/// input when the `>` is missing, or `None` when the block is never closed. The name is
+/// compared bytewise, so a `</` followed by a multi-byte character is only a candidate that
+/// does not match, not the end of the scan.
 fn raw_end<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
     let mut scan = rest;
     while let Some(at) = scan.find("</") {
         let tail = &scan[at..];
-        let after = tail[2..].get(..name.len())?;
-        let delimiter = tail[2 + name.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || matches!(c, '>' | '/'));
-        if delimiter && after.eq_ignore_ascii_case(name) {
+        // Too short to hold any close tag from here on. The slice behind the name is a
+        // char boundary only once the ASCII name has matched, so it is checked second.
+        let after = tail.as_bytes()[2..].get(..name.len())?;
+        if after.eq_ignore_ascii_case(name.as_bytes())
+            && tail[2 + name.len()..]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        {
             return Some(tail[1..].find('>').map_or("", |end| &tail[end + 2..]));
         }
         scan = &tail[2..];
@@ -3082,6 +3217,26 @@ mod tests {
             Some("https://[2606:4700::111]:8443/a?…")
         );
         assert_eq!(summary("https://user:pw@example.com/"), None);
+        // The tool line shows the same label: a refused URL shows the gate's reason, never
+        // itself, and a credential-shaped token in a path is redacted.
+        assert_eq!(
+            web_label("https://example.com/d?sig=abc&x=1#f"),
+            "https://example.com/d?…"
+        );
+        assert_eq!(
+            web_label("http://example.com/"),
+            "only https URLs are allowed"
+        );
+        assert_eq!(
+            web_label("https://user:pw@example.com/"),
+            "URL must not contain credentials"
+        );
+        assert_eq!(web_label("no scheme here"), "invalid URL");
+        assert_eq!(web_label(""), "invalid URL");
+        assert_eq!(
+            web_label("https://example.com/v1/sk-abcdefghij0123456789/x"),
+            "https://example.com/v1/[redacted]/x"
+        );
         let root = Root::new();
         for host in ["127.0.0.1", "localhost"] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3113,6 +3268,15 @@ mod tests {
             (
                 json!({"url":"ftp://example.com/"}),
                 "web_fetch: only https URLs are allowed",
+            ),
+            (
+                json!({"url":"https://example.com/","extra":1}),
+                "web_fetch: unknown argument extra",
+            ),
+            // A name that is not a plain identifier is not echoed back.
+            (
+                json!({"url":"https://example.com/","sk-abcdefghij0123456789":"x"}),
+                "web_fetch: unknown argument",
             ),
         ] {
             assert_eq!(
@@ -3181,6 +3345,14 @@ mod tests {
             html_to_text("<p>a</p><script>x</script-foo>y</script>tail"),
             "a\ntail"
         );
+        // Nor is one whose name merely starts with `script` a script block.
+        assert_eq!(
+            html_to_text("<script_widget>visible</script_widget><p>also visible</p>tail"),
+            "visiblealso visible\ntail"
+        );
+        // A `</` followed by a multi-byte character inside a script is a candidate that did
+        // not match, not the end of the scan.
+        assert_eq!(html_to_text("<script>x</aaaaé</script>b"), "b");
         // Comments are removed where they start: one holding `<script>` does not swallow the
         // text after it, and one inside a script does not end the script.
         assert_eq!(
@@ -3225,6 +3397,20 @@ mod tests {
         };
         assert_eq!(served(8000).await.unwrap(), html_to_text(&page));
         assert_eq!(served(10).await.unwrap(), "T\nHello & \n[truncated]");
+        // A page that prints somebody's key or a long hash does not pass it on.
+        let leaked = "key sk-proj-abcdefghijklmnop1234 and commit 0123456789abcdef0123456789abcdef01234567 plus words";
+        let url = serve_once(Some(raw_response(
+            "200 OK",
+            "text/plain",
+            &[],
+            leaked.as_bytes(),
+        )));
+        assert_eq!(
+            fetch_pinned(plain_client(), Url::parse(&url).unwrap(), 8000)
+                .await
+                .unwrap(),
+            "key [redacted] and commit [redacted] plus words"
+        );
 
         let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         target.set_nonblocking(true).unwrap();
@@ -3321,5 +3507,262 @@ mod tests {
                 .to_string(),
             "web_fetch: timed out (15s)"
         );
+    }
+
+    fn added(root: &Root, extra: &Root, write: bool) -> (Tools, String) {
+        let alias = extra.0.canonicalize().unwrap();
+        let tools = root.tools(write, false).with_dir(&alias).unwrap();
+        (
+            tools,
+            alias.file_name().unwrap().to_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn read(tools: &Tools, path: String) -> crate::Result<String> {
+        call(tools, "read_file", json!({ "path": path })).await
+    }
+
+    #[tokio::test]
+    async fn added_directories_are_reachable_by_alias_and_absolute_prefix_only() {
+        let root = Root::new();
+        let extra = Root::new();
+        let outside = Root::new();
+        std::fs::write(root.0.join("main.txt"), "main").unwrap();
+        std::fs::create_dir(extra.0.join("sub")).unwrap();
+        std::fs::write(extra.0.join("notes.txt"), "extra notes").unwrap();
+        std::fs::write(extra.0.join("sub/deep.txt"), "deep").unwrap();
+        std::fs::write(outside.0.join("secret"), "SECRET").unwrap();
+        symlink(outside.0.join("secret"), extra.0.join("link")).unwrap();
+        symlink(&outside.0, extra.0.join("escape")).unwrap();
+        std::fs::hard_link(outside.0.join("secret"), extra.0.join("hard")).unwrap();
+        let (tools, alias) = added(&root, &extra, true);
+        let at = |name: &str| format!("@{alias}/{name}");
+        assert_eq!(tools.root_path(), root.0.canonicalize().unwrap());
+        assert_eq!(
+            tools.extra_dirs(),
+            vec![(alias.clone(), extra.0.canonicalize().unwrap())]
+        );
+        assert_eq!(read(&tools, at("notes.txt")).await.unwrap(), "extra notes");
+        assert_eq!(read(&tools, at("sub/deep.txt")).await.unwrap(), "deep");
+        assert_eq!(read(&tools, at("./sub/deep.txt")).await.unwrap(), "deep");
+        assert_eq!(
+            read(
+                &tools,
+                extra
+                    .0
+                    .join("sub/deep.txt")
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+            .await
+            .unwrap(),
+            "deep"
+        );
+        for path in [
+            at("../secret"),
+            at("sub/../../secret"),
+            at("./sub/../sub/deep.txt"),
+            "@nope/notes.txt".to_owned(),
+            "@".to_owned(),
+            outside.0.join("secret").to_str().unwrap().to_owned(),
+            format!("{}/notes.txt", outside.0.canonicalize().unwrap().display()),
+            root.0
+                .join("main.txt")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ] {
+            let error = read(&tools, path.clone()).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.to_string().as_str(),
+                    "未知工作区别名" | "path must be relative and cannot traverse parents"
+                ) || error.to_string().contains("does not exist"),
+                "{path}: {error}"
+            );
+            assert!(!error.to_string().contains("SECRET"), "{path}");
+        }
+        for path in [at("link"), at("hard"), at("escape/secret"), at("link/")] {
+            assert!(read(&tools, path.clone()).await.is_err(), "{path}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.0.join("secret")).unwrap(),
+            "SECRET"
+        );
+        assert_eq!(
+            call(&tools, "list_dir", json!({"path": at(".")}))
+                .await
+                .unwrap(),
+            list(&["escape", "hard", "link", "notes.txt", "sub"])
+        );
+        assert_eq!(
+            call(&tools, "list_dir", json!({"path": format!("@{alias}")}))
+                .await
+                .unwrap(),
+            list(&["escape", "hard", "link", "notes.txt", "sub"])
+        );
+        assert_eq!(
+            call(&tools, "list_dir", json!({"path": at("sub/.")}))
+                .await
+                .unwrap(),
+            list(&["deep.txt"])
+        );
+        assert!(
+            call(&tools, "list_dir", json!({"path": at("escape")}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(&tools, "list_dir", json!({"path": at("link")}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"deep", "path": at("sub")})).await,
+            format!("@{alias}/sub/deep.txt:1: deep\n")
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"extra", "path": at("notes.txt")})).await,
+            format!("@{alias}/notes.txt:1: extra notes\n")
+        );
+        let absolute = extra.0.join("sub").canonicalize().unwrap();
+        assert_eq!(
+            grep(&tools, json!({"query":"deep", "path": absolute})).await,
+            format!("{}{}deep.txt:1: deep\n", absolute.display(), '/')
+        );
+        assert_eq!(grep(&tools, json!({"query":"deep"})).await, "No matches.");
+        assert_eq!(
+            call(
+                &tools,
+                "grep_search",
+                json!({"query":"deep", "path":"@nope"})
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "未知工作区别名"
+        );
+        assert_eq!(find(&tools, "notes").await, list(&[]));
+        assert_eq!(find(&tools, "main").await, list(&["main.txt"]));
+        assert!(tools.completions("notes").is_empty());
+        assert_eq!(tools.completions("main"), vec!["main.txt".to_owned()]);
+
+        call(
+            &tools,
+            "write_file",
+            json!({"path": at("new/dir/file.txt"), "content":"written"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(extra.0.join("new/dir/file.txt")).unwrap(),
+            "written"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path": at("notes.txt"), "target":"extra", "replacement":"EDITED"})
+            )
+            .await
+            .unwrap(),
+            "File edited."
+        );
+        assert_eq!(
+            std::fs::read_to_string(extra.0.join("notes.txt")).unwrap(),
+            "EDITED notes"
+        );
+        for path in [at("escape/secret"), at("link"), at("hard"), at("../x")] {
+            assert!(
+                call(&tools, "write_file", json!({"path": path, "content":"x"}))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.0.join("secret")).unwrap(),
+            "SECRET"
+        );
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 1);
+
+        let (ro, alias) = added(&root, &extra, false);
+        for (name, args) in [
+            (
+                "write_file",
+                json!({"path": format!("@{alias}/ro.txt"), "content":"x"}),
+            ),
+            (
+                "edit_file",
+                json!({"path": format!("@{alias}/notes.txt"), "target":"a", "replacement":"b"}),
+            ),
+        ] {
+            let error = call(&ro, name, args).await.unwrap_err();
+            assert!(error.to_string().contains("permission"), "{error}");
+        }
+        assert!(!extra.0.join("ro.txt").exists());
+        assert_eq!(
+            read(&ro, format!("@{alias}/notes.txt")).await.unwrap(),
+            "EDITED notes"
+        );
+        assert!(
+            call(&ro, "list_dir", json!({"path": format!("@{alias}/link")}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn with_dir_rejects_links_files_duplicates_and_alias_conflicts() {
+        let root = Root::new();
+        let file = Root::new();
+        std::fs::write(file.0.join("f"), "x").unwrap();
+        symlink(&file.0, root.0.join("dirlink")).unwrap();
+        symlink(file.0.join("f"), root.0.join("filelink")).unwrap();
+        let tools = root.tools(false, false);
+        for (path, expected) in [
+            (root.0.join("dirlink"), "附加目录不能是符号链接"),
+            (root.0.join("filelink"), "附加目录不能是符号链接"),
+            (file.0.join("f"), "附加目录不存在或不是目录"),
+            (root.0.join("missing"), "附加目录不存在或不是目录"),
+            (root.0.clone(), "目录已在工作区中"),
+        ] {
+            assert_eq!(
+                tools.clone().with_dir(&path).unwrap_err().to_string(),
+                expected,
+                "{}",
+                path.display()
+            );
+        }
+        assert!(tools.extra_dirs().is_empty());
+        std::fs::create_dir_all(root.0.join("x/same")).unwrap();
+        std::fs::create_dir_all(root.0.join("y/same")).unwrap();
+        let tools = tools.with_dir(&root.0.join("x/same")).unwrap();
+        assert_eq!(tools.extra_dirs().len(), 1);
+        for path in [root.0.join("x/same"), root.0.join("x/./same")] {
+            assert_eq!(
+                tools.clone().with_dir(&path).unwrap_err().to_string(),
+                "目录已在工作区中",
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            tools
+                .clone()
+                .with_dir(&root.0.join("y/same"))
+                .unwrap_err()
+                .to_string(),
+            "工作区别名冲突：@same"
+        );
+        assert_eq!(tools.extra_dirs().len(), 1);
+        let two = tools.with_dir(&root.0.join("y")).unwrap();
+        assert_eq!(two.extra_dirs().len(), 2);
+        assert_eq!(two.root_path(), root.0.canonicalize().unwrap());
     }
 }

@@ -119,21 +119,19 @@ impl HttpError {
                 if let Some(folded) = folded.as_deref() {
                     clean = clean.replace(folded, "[redacted]");
                 }
+                clean
+            })
+            // Judged on the whole text, before it is shortened: a credential that would be
+            // cut at the limit is still a credential. The key is already gone; anything
+            // else secret-shaped hides the whole message.
+            .filter(|clean| !clean.is_empty() && !crate::progress::credential_bearing(clean, None))
+            .map(|clean| {
                 let mut cut: String = clean.chars().take(ERROR_TEXT).collect();
                 if let Some(folded) = folded.as_deref() {
                     // A key cut in half at the limit is still not shown.
-                    for (at, _) in folded.char_indices().rev().skip(1) {
-                        if cut.ends_with(&folded[..at]) {
-                            cut.truncate(cut.len() - at);
-                            break;
-                        }
-                    }
+                    cut.truncate(safe_prefix(&cut, folded));
                 }
                 cut
-            })
-            // The key is already gone; anything else secret-shaped hides the whole message.
-            .filter(|message| {
-                !message.is_empty() && !crate::progress::credential_bearing(message, None)
             });
         let code = self.code.as_deref().filter(|code| {
             !code.is_empty()
@@ -1535,23 +1533,51 @@ mod tests {
         for (key, message, expected) in [
             (
                 "secret\ttest-key",
-                "bad secret\ttest-key end",
-                "model HTTP 400: bad [redacted] end",
+                "bad secret\ttest-key end".to_owned(),
+                "model HTTP 400: bad [redacted] end".to_owned(),
             ),
             (
                 "secret  test-key",
-                "bad secret  test-key end",
-                "model HTTP 400: bad [redacted] end",
+                "bad secret  test-key end".to_owned(),
+                "model HTTP 400: bad [redacted] end".to_owned(),
             ),
             (
                 "secret  test-key",
-                "bad secret test-key end",
-                "model HTTP 400: bad [redacted] end",
+                "bad secret test-key end".to_owned(),
+                "model HTTP 400: bad [redacted] end".to_owned(),
             ),
             (
                 "secret\ttest-key",
-                "bad secret\ttest-key",
-                "model HTTP 400: bad [redacted]",
+                "bad secret\ttest-key".to_owned(),
+                "model HTTP 400: bad [redacted]".to_owned(),
+            ),
+            // Judged before shortening: the configured key cut in half exactly at the limit
+            // (its longest proper prefix) and a vendor key that would be cut there are both
+            // kept off the screen, as is an authorization header with a short credential.
+            (
+                "secret-test-key",
+                format!("{}secret-test-ke", "x".repeat(186)),
+                format!("model HTTP 400: {}", "x".repeat(186)),
+            ),
+            (
+                "secret-test-key",
+                format!(
+                    "{} sk-abcdefghij0123456789 {}",
+                    "p".repeat(190),
+                    "q".repeat(100)
+                ),
+                "model HTTP status 400".to_owned(),
+            ),
+            (
+                "secret-test-key",
+                "Authorization: Bearer abc123 rejected".to_owned(),
+                "model HTTP status 400".to_owned(),
+            ),
+            // Plain wording about tokens is not a credential.
+            (
+                "secret-test-key",
+                "max tokens exceeded".to_owned(),
+                "model HTTP 400: max tokens exceeded".to_owned(),
             ),
         ] {
             let body = json!({"error":{"message":message}}).to_string();

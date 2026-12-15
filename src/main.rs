@@ -1,8 +1,10 @@
+mod agents;
 mod cluster;
 mod commands;
 mod context;
 mod engine;
 mod history;
+mod hooks;
 mod mcp;
 mod model;
 mod profiles;
@@ -34,8 +36,8 @@ enum Execution {
     Plan,
 }
 
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum Effort {
+#[derive(Clone, Copy, PartialEq, Debug, ValueEnum)]
+pub enum Effort {
     None,
     Low,
     Medium,
@@ -50,7 +52,7 @@ enum Output {
     StreamJson,
 }
 
-fn label<T: ValueEnum>(v: T) -> String {
+pub(crate) fn label<T: ValueEnum>(v: T) -> String {
     v.to_possible_value().unwrap().get_name().to_owned()
 }
 
@@ -67,14 +69,33 @@ struct Settings {
     compact_bytes: usize,
     agents: usize,
     files: Vec<String>,
+    model: model::Model,
+    agent: Option<agents::Agent>,
+    hooks: hooks::Hooks,
 }
 
 impl Settings {
-    fn engine(&self, model: model::Model, store: &store::Store) -> Result<engine::Engine> {
+    /// The engine for these settings: the agent's model and prompt when one is active,
+    /// the session's model otherwise.
+    fn engine(&self, store: &store::Store) -> Result<engine::Engine> {
+        let model = match self.agent.as_ref().and_then(|agent| agent.model.as_deref()) {
+            Some(name) => profiles::resolve(name).map_err(|error| {
+                format!(
+                    "自定义 Agent {} 的模型 {name}：{error}",
+                    self.agent.as_ref().map_or("", |agent| agent.name.as_str())
+                )
+            })?,
+            None => self.model.clone(),
+        };
         let engine = engine::Engine::new(model, store.clone(), self.tools.clone(), self.jobs)?
             .configured(self.compact_bytes, self.agents)
             .options(self)
-            .with_files(self.files.clone());
+            .with_files(self.files.clone())
+            .with_hooks(self.hooks.clone());
+        let engine = match &self.agent {
+            Some(agent) => engine.with_agent(Some(agent.clone())),
+            None => engine,
+        };
         if self.local {
             let root = match &self.tools {
                 Some(tools) => tools.clone(),
@@ -88,7 +109,11 @@ impl Settings {
 
 fn connect(chat: &mut Chat, model: model::Model) -> Result<String> {
     let name = model.profile.clone().unwrap_or_else(|| model.name.clone());
-    chat.engine = chat.settings.engine(model, &chat.store)?;
+    chat.settings.model = model;
+    let engine = chat.settings.engine(&chat.store)?;
+    // The rebuilt engine continues the run's token count.
+    chat.runtime.block_on(engine.inherit_usage(&chat.engine));
+    chat.engine = engine;
     Ok(format!("已选择 {name}，下次发送时使用。"))
 }
 
@@ -142,6 +167,12 @@ struct Args {
     /// 从指定 Git 项目的 HEAD 创建各任务的独立副本
     #[arg(long, requires = "workspaces")]
     source: Option<PathBuf>,
+    /// 在工作目录之外再加入一个可读写目录（@别名/相对路径），可重复；隐含 --allow-read
+    #[arg(long = "add-dir", value_name = "PATH", conflicts_with_all = ["workspaces"])]
+    add_dir: Vec<PathBuf>,
+    /// 以自定义 Agent（~/.config/lyon-rust/agents/*.md 或 .lyon/agents/*.md）开始
+    #[arg(long, value_name = "NAME")]
+    agent: Option<String>,
     /// 最大同时运行任务数
     #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=2048))]
     jobs: u16,
@@ -351,19 +382,61 @@ fn run() -> Result<()> {
     }
     let model = model.ok_or("请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL")?;
     let live = args.prompt.is_none() && args.batch.is_none();
+    // An added directory is only useful to the model, so the flag brings read access along.
+    let allow_read = args.allow_read || !args.add_dir.is_empty();
     let tools = if args.workspaces.is_none()
-        && (live || args.allow_read || args.allow_write || args.allow_shell || args.allow_web)
+        && (live || allow_read || args.allow_write || args.allow_shell || args.allow_web)
     {
-        Some(
-            tools::Tools::new(
-                &std::env::current_dir()?,
-                args.allow_write,
-                args.allow_shell,
-            )?
-            .with_web(args.allow_web),
-        )
+        let mut tools = tools::Tools::new(
+            &std::env::current_dir()?,
+            args.allow_write,
+            args.allow_shell,
+        )?
+        .with_web(args.allow_web);
+        for path in &args.add_dir {
+            tools = tools.with_dir(path)?;
+        }
+        Some(tools)
     } else {
         None
+    };
+    // Hooks are read once per run: an invalid file stops startup with its message, and a
+    // configuration directory behind a link disables them with a notice, like `mcp.json`.
+    // Without HOME or XDG_CONFIG_HOME there is nowhere to configure them, so there are none.
+    let hooks_path = hooks::path();
+    let hooks = match hooks_path.as_deref() {
+        Ok(path) => match hooks::Hooks::load(path) {
+            Ok(hooks) => hooks,
+            Err(error) if hooks::through_linked_directory(path) => {
+                eprintln!("Lyon: {error}，本次运行不启用钩子");
+                hooks::Hooks::default()
+            }
+            Err(error) => return Err(error),
+        },
+        Err(_) => hooks::Hooks::default(),
+    };
+    let agent = match &args.agent {
+        Some(name) => {
+            let global = agents::global_dir().ok();
+            let project = tools::Tools::new(&std::env::current_dir()?, false, false)?
+                .open_dir(".lyon/agents")
+                .ok();
+            let list = agents::load(global.as_deref(), project.as_ref())?;
+            let available: Vec<String> = list.iter().map(|agent| agent.name.clone()).collect();
+            let found = list
+                .into_iter()
+                .find(|agent| agent.name == *name)
+                .ok_or_else(|| {
+                    let available = if available.is_empty() {
+                        "无".to_owned()
+                    } else {
+                        available.join(", ")
+                    };
+                    format!("未找到自定义 Agent：{name}（可用：{available}）")
+                })?;
+            Some(found)
+        }
+        None => None,
     };
     let jobs = usize::from(args.jobs);
     let settings = Settings {
@@ -378,8 +451,11 @@ fn run() -> Result<()> {
         compact_bytes: args.compact_bytes,
         agents: usize::from(args.agents),
         files,
+        model,
+        agent,
+        hooks,
     };
-    let engine = settings.engine(model, &store)?;
+    let engine = settings.engine(&store)?;
     let chat = Chat {
         settings,
         engine,

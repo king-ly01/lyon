@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import select
+import shutil
 import shlex
 import sqlite3
 import subprocess
@@ -135,11 +136,14 @@ def run(root, server):
         if len(sys.argv) > 2:
             Path(sys.argv[2]).write_text(frame)
         send('/copy')
-        wait('已向终端发送复制请求')
+        # Lyon hands the text to a local clipboard program when one exists and otherwise
+        # asks the terminal (OSC 52), so the wire only carries the sequence in the latter case.
+        local = any(shutil.which(name) for name in ('wl-copy', 'xclip', 'xsel'))
+        wait('已复制到系统剪贴板。' if local else '已向终端发送复制请求')
         tm('pipe-pane')
         wire = (root / 'wire').read_bytes()
         copies = re.findall(rb'\x1b\]52;[^;]*;([a-zA-Z0-9+/=]+)', wire)
-        assert [base64.b64decode(item).decode() for item in copies] == [ANSWER], copies
+        assert [base64.b64decode(item).decode() for item in copies] == ([] if local else [ANSWER]), copies
         assert b'\x1b[2m' in wire and b'\x1b[31m' in wire
         send('/clear')
         wait('就绪', absent=['FINAL_OK'])

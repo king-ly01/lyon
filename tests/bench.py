@@ -202,8 +202,8 @@ def restore(binary, env, workdir, session_id):
 
 def first_token(binary, env, workdir, requests):
     """Milliseconds from the keypress to the first streamed token being visible on the PTY,
-    which is what a user waits for (rendering included); a child that dies mid-turn fails the
-    run rather than contributing a sample."""
+    which is what a user waits for (rendering included). A child that dies mid-turn or never
+    returns to the idle frame fails the run rather than contributing a sample."""
     session = launch(binary, env, workdir)
     try:
         session.wait_for(READY, 0, START_TIMEOUT)
@@ -213,12 +213,10 @@ def first_token(binary, env, workdir, requests):
         seen = session.wait_for(MARKER, mark, TOKEN_TIMEOUT)
         if len(requests) == called:
             raise BenchError("the mock model never received the request for 'hello'")
-        try:  # let the turn finish before leaving; only a warning if it never goes idle
+        try:  # the turn has to come back to idle; a missing frame is not a sample
             session.wait_for(READY, session.output.find(MARKER.encode(), mark), TOKEN_TIMEOUT)
         except BenchError as error:
-            if session.process.poll() is not None:
-                raise  # the child died mid-turn; finish() reports the status
-            log(f"warning: idle frame did not return after the answer ({error}); sending /exit")
+            raise BenchError(f"the idle frame did not return after the answer ({error})") from None
         return (seen - sent) * 1000
     finally:
         session.finish()

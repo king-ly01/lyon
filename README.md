@@ -1,4 +1,4 @@
-# Lyon 0.6.0
+# Lyon 0.7.0
 
 Linux 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -80,7 +80,7 @@ cargo test --locked
 
 发送 `请检查 @src/main.rs` 会给本轮请求附上文件内容，即使 `-p` 没有启用文件工具。每条消息最多附加 4 个文件，UTF-8 文本每个最多 16 KiB。历史和回放保留用户原话。批处理和集群任务不自动加载本机上下文。
 
-`@shot.png` 或 `-f shot.png` 附加图片，支持 `.png`、`.jpg`、`.jpeg`、`.webp`，扩展名不区分大小写。图片必须是工作目录内的常规文件，经 `openat` 和 `NOFOLLOW` 打开，最多 4 MiB，并核对 PNG、JPEG 或 WebP 文件头，以 base64 图片块发送。`-f`/`--file` 可重复，与 `@` 引用合计最多 4 个附件，随首条消息发送，不能与 `--batch`、`--import`、`--list` 同用；路径无效、超出大小或文件头不符时启动即报错。会话库只保存 `[image: 路径]` 或 `[attached: 路径]` 标记，不保存图片数据和 base64。
+`@shot.png` 或 `-f shot.png` 附加图片，支持 `.png`、`.jpg`、`.jpeg`、`.webp`，扩展名不区分大小写。图片必须是工作目录内的常规文件，经 `openat` 和 `NOFOLLOW` 打开，最多 4 MiB，并核对 PNG、JPEG 或 WebP 文件头，以 base64 图片块发送。`-f`/`--file` 可重复，与 `@` 引用合计最多 4 个附件，随首条消息发送，不能与 `--batch`、`--import`、`--list` 同用；路径无效、超出大小或文件头不符时启动即报错。会话库只保存 `[image: 路径]` 或 `[attached: 路径]` 标记，不保存图片数据和 base64；模型若在回复或工具参数里回显图片数据，入库前替换为 `[image data]`。
 
 ## 并行编程
 
@@ -106,9 +106,9 @@ cargo test --locked
 | `--allow-read` | `read_file` 读取 UTF-8 文本，可用 `start_line`、`end_line` 指定从 1 开始的闭区间。`list_dir` 列目录。`find_files` 用 `pattern` 匹配 glob 或子串。`grep_search` 按 `query` 搜索，可传 `path` 和 `case_insensitive`。`recall_memory` 查询项目记忆。 |
 | `--allow-write` | 包含读取。`write_file` 逐级创建目录并原子写入。`edit_file` 接受一组 `target` 和 `replacement` 或最多 256 项的 `edits` 数组；依次匹配，每个目标必须唯一，任一失败则整批不写入。`remember` 保存项目记忆。 |
 | `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。Shell 不受项目目录限制。 |
-| `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、链路本地、组播、未指定和 IPv4 映射的 IPv6 地址。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除 `script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
+| `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
 
-文件工具以工作目录描述符为根，拒绝绝对路径、上级目录、符号链接穿越和硬链接写入。输出上限 64 KiB，文件写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。子任务只能使用四个只读文件工具。独立批量工作区不共享项目记忆。
+文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入；主目录内的绝对路径也被拒绝，只有 `--add-dir` 附加目录内的绝对路径可用。`--add-dir PATH`（可重复，隐含 `--allow-read`）把目录加入工作区：目录必须是真实目录而非符号链接，经 `openat` 和 `NOFOLLOW` 逐级打开，权限与主目录相同，通过 `@别名/相对路径` 或其绝对路径访问，别名取目录名；`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。输出上限 64 KiB，文件写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。子任务只能使用四个只读文件工具。独立批量工作区不共享项目记忆。
 
 `--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`。默认 `none` 省略 `reasoning_effort`。
 
@@ -118,7 +118,7 @@ cargo test --locked
 
 `●` 表示工具开始执行。`✓` 或 `✗` 后显示结果或错误及耗时。Grep 最多预览 3 行，Shell 最多预览 4 行标准输出和错误输出，MCP 和编号子任务只预览首行。预览过滤控制字符、当前模型密钥和常见凭据标记。`NO_COLOR` 保留文字和符号。
 
-思考、计时和工具预览只用于实时显示。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
+思考、计时和工具预览只用于实时显示。思考文本每行最多 `终端宽度 - 4` 列，超出部分换行，续行保留暗灰色 `  │ ` 前缀。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
 
 ## 本地 MCP 服务
 
@@ -134,6 +134,19 @@ cargo test --locked
 
 实时会话中输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务。参数按空白拆分，包含空格的参数请写入 `mcp.json`。运行 `/mcps` 会启动启用的 stdio 服务并显示工具摘要。输入 `/mcps remove docs` 移除配置。`plan` 模式只列出配置，不启动服务或修改文件。
 
+## 自定义 Agent 和工具钩子
+
+`~/.config/lyon-rust/agents/*.md` 和项目 `.lyon/agents/*.md` 定义自定义 Agent；符号链接、非 UTF-8 和超过 16 KiB 的文件跳过。文件开头的 `---` frontmatter 可写 `name`、`description`、`model`（`profiles.json` 中的名称）和 `effort`，其余正文作为系统提示。`name` 缺省为文件名，规则 `[A-Za-z][A-Za-z0-9_-]{0,63}`，未知键或不合法的 effort 使整个文件被跳过，项目同名覆盖全局。`--agent NAME` 以该 Agent 启动，`/agents` 列出全部 Agent（`●` 为当前）以及子任务与并发上限，`/agents NAME` 切换，`/agents off` 关闭，`/agents N` 仍调整子任务上限。Agent 的提示追加在项目指令之后，它声明的 `effort` 和模型覆盖会话设置；委派的子任务不继承。
+
+`profiles.json` 同目录的 `hooks.json` 配置工具钩子：
+
+```json
+{"pre_tool": [{"tool": "shell", "command": "echo denied >&2; exit 1"}],
+ "post_tool": [{"tool": "write_file", "command": "printf '%s\\n' $LYON_HOOK_TOOL >> /tmp/lyon-hooks.log"}]}
+```
+
+`pre_tool` 在工具执行前、审批询问之前运行：非零退出阻止该工具，模型收到 `pre_tool hook blocked <tool>: <stderr 摘要>`，本轮继续；钩子无法启动（例如 `/bin/sh` 缺失）同样视为阻止。`post_tool` 在工具实际执行后运行，结果只作提示。钩子以 `/bin/sh -c` 运行，环境只有 `PATH`、`LYON_HOOK_EVENT` 和 `LYON_HOOK_TOOL`，stdin 收到脱敏后的工具参数 JSON，5 秒超时后结束整个进程组，API 密钥不会进入钩子。`hooks.json` 必须是单链接的常规文件（符号链接、硬链接、超过 64 KiB、每类超过 32 条或未知字段都会使启动失败），`/hooks` 列出已加载的钩子。
+
 ## 只读快照
 
 ```sh
@@ -148,7 +161,7 @@ cargo test --locked
 
 全屏模式下，收起菜单后用 PgUp、PgDn 或鼠标滚轮回看输出。状态栏显示“↑ 回看中 · End 跳回底部”。按 End 或发送新消息返回底部。`inline` 使用终端原生滚动历史。
 
-输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。Tab 和鼠标点击只补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 取消草稿，Ctrl+C 在空闲时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
+空草稿时按 `?` 在对话中打印快捷键速查（Shift+Tab、Ctrl+R、F6、Tab、PgUp/PgDn、Ctrl+C、`@`、`/`），不输入字符。输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。Tab 和鼠标点击只补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 取消草稿，Ctrl+C 在空闲时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
 
 未连接时用 `/connect` 接入供应商，或用 `/models` 选择已有配置。显式 `--db` 快照模式只展示只读预览命令。
 
@@ -156,18 +169,19 @@ cargo test --locked
 |---|---|
 | 会话 | `/sessions`、`/list` 列出当前目录会话。`/new [标题]` 新建，`/resume` 输入关键词筛选，↑↓ 选择、Enter 恢复、Esc 取消。`/resume ID` 直接恢复，`/continue` 继续最近会话。 |
 | 历史 | `/rename 标题`、`/fork [标题]`、`/undo`、`/redo` 管理会话和对话轮次。撤销对话不回滚文件。`/timeline` 回放，`/export` 显示摘要，`/export 相对路径` 写 Markdown，需写权限。 |
-| 模型 | `/mode`、`/effort` 与命令行取值一致。`/thinking off` 隐藏片段，`on` 恢复。`/agents 0..2048` 调整委派上限。 |
+| 模型 | `/mode`、`/effort` 与命令行取值一致；空闲时 Shift+Tab 在 `auto → accept-edits → plan` 间循环。`/thinking off` 隐藏片段，`on` 恢复。`/agents` 列出自定义 Agent，`/agents NAME` 激活，`/agents off` 关闭，`/agents 0..2048` 调整委派上限。 |
 | 任务 | `/tasks` 显示最近保存的清单。`/queue` 查看等待项，`/queue clear` 清空等待项。`/btw 问题` 单独回答且不存入会话。`/plan 任务` 临时只读规划，`/goal 目标` 按步骤执行。 |
-| 项目 | `/cd [目录]` 查看或切换工作区，`/pwd` 查看目录。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。 |
+| 项目 | `/cd [目录]` 查看或切换工作区，`/pwd` 查看目录，`/add-dir [路径]` 列出或附加工作目录，`/open` 列出本会话工具读写过的文件。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。 |
 | 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。 |
 | 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
-| 界面 | `/themes [default\|ocean\|mono]` 切换配色，`/help [关键词]` 过滤命令，`/exit`、`/quit`、`/q` 退出。 |
+| 界面 | `/themes [default\|ocean\|mono]` 切换配色，`/title on\|off` 开关终端标题（OSC 0，跟随状态栏，默认 off），`/help [关键词]` 过滤命令，`/exit`、`/quit`、`/q` 退出。 |
+| 钩子 | `/hooks` 列出已加载的 pre_tool / post_tool 钩子。 |
 
 `/clear` 在备用屏幕清理当前界面，在 inline 仅重置当前输入，保留滚动历史。
 
 `/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Lyon 不会发送 `stream_options`。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
 
-配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮前按已存上下文的 JSON 字节数判断是否自动压缩，`--compact-bytes` 默认 196608，0 关闭。`/copy` 或 F6 通过 OSC 52 请求终端复制最近回复，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
+配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮前按已存上下文的 JSON 字节数判断是否自动压缩，`--compact-bytes` 默认 196608，0 关闭。`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
 
 在含 `.git` 目录的仓库根目录运行 `/diff` 和 `/review`。为避免 Git 调用外部程序或访问重定向的工作区，Lyon 会拒绝配置了过滤器、外部配置引用或工作树重定向的仓库。每条 Git 命令最多读取 64 KiB 输出。
 
@@ -204,6 +218,7 @@ python3 -I tests/terminal.py "$PWD/target/release/lyon-rust"
 python3 -I tests/assistant.py target/release/lyon-rust
 python3 -I tests/context.py target/release/lyon-rust
 python3 -I tests/mcp.py target/release/lyon-rust
+python3 -I tests/hooks.py target/release/lyon-rust
 python3 -I tests/live.py target/release/lyon-rust
 python3 -I tests/connect.py target/release/lyon-rust
 python3 -I tests/progress.py target/release/lyon-rust target/progress052.txt
@@ -213,4 +228,4 @@ python3 -I tests/users.py target/release/lyon-rust 2000
 python3 -I tests/bench.py target/release/lyon-rust
 ```
 
-`slash.py` 使用 tmux 检查预览和实时模式下的分页、缩放、鼠标与键盘补全。`terminal.py`、`assistant.py` 和 `live.py` 使用真实 PTY 或 tmux。`context.py` 测试直连与代理对照、请求内容和回放。`mcp.py` 启动本地 stdio 服务。`delegation.py`、`workspaces.py` 和 `users.py` 依次验证子请求同时在途、独立目录中的真实文件写入和 Shell 测试，以及在线用户的权限与配额，需要足够的文件描述符和临时磁盘空间。`bench.py` 在隔离的临时 HOME、回环模型和空会话库上测量冷启动、1000 条历史恢复、峰值 RSS 和首个流式 token 延迟，输出 Markdown 表格；`--samples N` 调整样本数。见[验收记录](VALIDATION.md)。
+`slash.py` 使用 tmux 检查预览和实时模式下的分页、缩放、鼠标与键盘补全。`terminal.py`、`assistant.py` 和 `live.py` 使用真实 PTY 或 tmux。`context.py` 测试直连与代理对照、请求内容和回放。`mcp.py` 启动本地 stdio 服务。`hooks.py` 对发布二进制检查 `--add-dir` 的别名与越界拒绝、阻塞型和 post_tool 钩子、符号链接 `hooks.json` 使启动失败，以及 `--agent` 的提示与 effort。`delegation.py`、`workspaces.py` 和 `users.py` 依次验证子请求同时在途、独立目录中的真实文件写入和 Shell 测试，以及在线用户的权限与配额，需要足够的文件描述符和临时磁盘空间。`bench.py` 在隔离的临时 HOME、回环模型和空会话库上测量冷启动、1000 条历史恢复、峰值 RSS 和首个流式 token 延迟，输出 Markdown 表格；`--samples N` 调整样本数。见[验收记录](VALIDATION.md)。

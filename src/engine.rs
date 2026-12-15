@@ -10,6 +10,8 @@ use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 use crate::progress::{Event, safe_line};
 use crate::{
     Result,
+    agents::Agent,
+    hooks::{HookEvent, Hooks},
     model::{Model, Usage},
     store::Store,
     tools::Tools,
@@ -188,7 +190,10 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
         "edit_file" => labeled("Edit", &path()),
         "web_fetch" => labeled(
             "Fetch",
-            &shield(&one_line(call.text("url").unwrap_or("")), key),
+            &shield(
+                &crate::tools::web_label(call.text("url").unwrap_or("")),
+                key,
+            ),
         ),
         "shell" => labeled(
             "Shell",
@@ -432,6 +437,10 @@ pub struct Engine {
     agents: usize,
     /// `-f` files for the first turn; shared by every clone and drained once.
     files: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Tool lifecycle hooks, shared by every clone of this engine.
+    hooks: Arc<Hooks>,
+    /// The custom agent whose prompt and effort replace the defaults, shared by every clone.
+    agent: Option<Arc<Agent>>,
 }
 
 struct Inner {
@@ -441,6 +450,8 @@ struct Inner {
     store: Store,
     permits: Semaphore,
     sessions: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// Files the file tools read or wrote, per session, for `/open`.
+    touched: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
 impl Engine {
@@ -462,6 +473,8 @@ impl Engine {
             compact_bytes: 0,
             agents: 0,
             files: Arc::new(std::sync::Mutex::new(Vec::new())),
+            hooks: Arc::new(Hooks::default()),
+            agent: None,
             inner: Arc::new(Inner {
                 grants: Mutex::default(),
                 usage: Mutex::default(),
@@ -469,6 +482,7 @@ impl Engine {
                 store,
                 permits: Semaphore::new(jobs),
                 sessions: Mutex::new(HashMap::new()),
+                touched: Mutex::default(),
             }),
         })
     }
@@ -476,6 +490,13 @@ impl Engine {
     /// Token usage reported by the provider so far, turns and compaction alike.
     pub async fn usage(&self) -> Usage {
         *self.inner.usage.lock().await
+    }
+
+    /// Continues the token count of `previous`: an engine rebuilt by `/models`, `/connect`
+    /// or `/cd` belongs to the same run, so its totals do not start over at zero.
+    pub async fn inherit_usage(&self, previous: &Engine) {
+        let usage = previous.usage().await;
+        *self.inner.usage.lock().await = usage;
     }
 
     pub fn with_tools(&self, tools: Tools) -> Self {
@@ -486,6 +507,68 @@ impl Engine {
             tools: Some(tools),
             ..self.clone()
         }
+    }
+
+    /// Replaces the workspace the file tools resolve from, keeping grants, usage, hooks and
+    /// the agent; unlike a full rebuild nothing else changes.
+    pub fn with_workspace(&self, tools: Tools) -> Self {
+        let mut next = self.clone();
+        if let Some(local) = &mut next.local {
+            local.root = tools.clone();
+        }
+        next.tools = Some(tools);
+        next
+    }
+
+    /// Replaces the tool lifecycle hooks for this engine and every clone made from it.
+    pub fn with_hooks(&self, hooks: Hooks) -> Self {
+        Self {
+            hooks: Arc::new(hooks),
+            ..self.clone()
+        }
+    }
+
+    pub fn hooks(&self) -> Hooks {
+        (*self.hooks).clone()
+    }
+
+    /// Selects the custom agent whose prompt and effort the model gets from now on.
+    pub fn with_agent(&self, agent: Option<Agent>) -> Self {
+        Self {
+            agent: agent.map(Arc::new),
+            ..self.clone()
+        }
+    }
+
+    pub fn agent(&self) -> Option<Agent> {
+        self.agent.as_ref().map(|agent| (**agent).clone())
+    }
+
+    /// The files the file tools read or wrote during `session`, sorted and deduplicated.
+    pub async fn touched(&self, session: &str) -> Vec<String> {
+        self.inner
+            .touched
+            .lock()
+            .await
+            .get(session)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Records a file the tools read or wrote for the session's `/open` list.
+    pub(crate) async fn touch(&self, session: &str, path: &str) {
+        self.inner
+            .touched
+            .lock()
+            .await
+            .entry(session.to_owned())
+            .or_default()
+            .insert(path.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace(&self) -> Option<&Tools> {
+        self.tools.as_ref()
     }
 
     pub fn local(mut self, root: Tools, skip_permissions: bool) -> Self {
@@ -596,7 +679,7 @@ impl Engine {
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
         let mut messages = vec![self.user_message(prompt, &[]).0];
-        self.supervise(self.run_messages(&mut messages, &tx, None, None))
+        self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
             .await
     }
 
@@ -738,20 +821,27 @@ impl Engine {
             && serde_json::to_vec(&messages)?.len() >= self.compact_bytes
         {
             let mut summary = self.summary(messages, &tx).await?;
-            crate::context::scrub_images(std::slice::from_mut(&mut summary));
+            crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
             messages = vec![summary];
             start = 0;
         }
         let user = messages.len();
-        let files = self.take_files();
+        // Only a turn with local context can attach the pending `-f` files; a review runs
+        // without them and leaves them for the next ordinary prompt instead of dropping them.
+        let files = if self.local.is_some() {
+            self.take_files()
+        } else {
+            Vec::new()
+        };
         let (content, stored) = self.user_message(prompt, &files);
+        let images = crate::context::image_urls(&content);
         messages.push(content);
-        self.run_messages(&mut messages, &tx, Some(id), None)
+        self.run_messages(&mut messages, &tx, Some(id), None, Some(id))
             .await?;
         messages[user]["content"] = json!(stored);
         messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
         // An echo of an attached image in assistant text or tool arguments is stored as a marker.
-        crate::context::scrub_images(&mut messages[user + 1..]);
+        crate::context::scrub_images(&mut messages[user + 1..], &images);
         self.save(id, expected, &messages[start..]).await?;
         Ok(messages.last().unwrap()["content"]
             .as_str()
@@ -759,12 +849,16 @@ impl Engine {
             .to_owned())
     }
 
+    /// `session` is the stored conversation this run belongs to (a subagent has none, so it
+    /// runs detached); `track` is the session whose `/open` list receives file tool activity,
+    /// which the parent passes down to its subagents.
     async fn run_messages(
         &self,
         messages: &mut Vec<Value>,
         tx: &Events,
         session: Option<&str>,
         parent: Option<&Events>,
+        track: Option<&str>,
     ) -> Result<()> {
         let detached = session.is_none();
         let progress = parent.unwrap_or(tx);
@@ -822,10 +916,18 @@ impl Engine {
         }
         let mut call_ids = HashSet::new();
         let mut model = self.model();
+        model.effort = self.effort;
         if let Some(local) = &self.local {
             model.project = crate::context::system(&local.root);
+            // A delegated subagent has no `local` and keeps its own instructions and effort.
+            if let Some(agent) = &self.agent {
+                model.project.push_str(&format!(
+                    "\n\nYou are acting as the custom agent \"{}\".\n{}\n\n{}\n",
+                    agent.name, agent.description, agent.prompt
+                ));
+                model.effort = agent.effort.unwrap_or(self.effort);
+            }
         }
-        model.effort = self.effort;
         model.plan = self.plan && !detached;
         model.progress = parent.is_none().then_some(self.thinking);
         let key = self.inner.model.key.as_deref();
@@ -881,9 +983,14 @@ impl Engine {
                         title: title.clone(),
                     })
                     .await?;
-                let allowed = self
-                    .authorize(session.unwrap_or_default(), &name, &args)
-                    .await;
+                // A pre_tool hook that fails skips the tool before any approval is asked for;
+                // post_tool hooks only see tools that actually ran, and their verdict is
+                // advisory.
+                let blocked = self.hooks.run(HookEvent::PreTool, &name, &args, key).await;
+                let allowed = blocked.is_none()
+                    && self
+                        .authorize(session.unwrap_or_default(), &name, &args)
+                        .await;
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
                 } else if name.starts_with("mcp__") {
@@ -893,21 +1000,35 @@ impl Engine {
                         .call(&name, &args)
                         .await
                 } else if name == "delegate" {
-                    self.delegate(&args, progress).await
+                    self.delegate(&args, progress, track).await
                 } else {
                     self.call_tool(&name, &args, tools.as_ref()).await
                 };
+                if allowed {
+                    self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
+                    if let (Some(track), Ok(_)) = (track, &result)
+                        && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
+                        && let Some(path) = call.text("path")
+                    {
+                        self.touch(track, path).await;
+                    }
+                }
                 // Whatever a tool echoes of the model key is redacted before it reaches the
                 // next model request, the preview and the store.
                 let result = result.map(|output| crate::progress::redact(&output, key));
-                let (summary, ok, preview) = match &result {
-                    Ok(output) if allowed => tool_summary(&name, &call, output, key),
-                    Ok(_) => (
+                let (summary, ok, preview) = match (&blocked, &result) {
+                    (Some(reason), _) => (
+                        format!("{title} · blocked by pre_tool hook: {reason}"),
+                        false,
+                        Vec::new(),
+                    ),
+                    (None, Ok(output)) if allowed => tool_summary(&name, &call, output, key),
+                    (None, Ok(_)) => (
                         format!("{title} · tool permission denied by user"),
                         false,
                         Vec::new(),
                     ),
-                    Err(error) => (
+                    (None, Err(error)) => (
                         format!(
                             "{title} · error: {}",
                             shield(&one_line(&error.to_string()), key)
@@ -918,14 +1039,19 @@ impl Engine {
                 };
                 progress
                     .send(Event::ToolEnd {
-                        name,
+                        name: name.clone(),
                         summary,
                         ok,
                         elapsed: started.elapsed(),
                         preview,
                     })
                     .await?;
-                let result = result?;
+                // A blocked tool is reported to the model like a denied one, so the turn
+                // goes on; a real tool error still ends it.
+                let result = match blocked {
+                    Some(reason) => format!("pre_tool hook blocked {name}: {reason}"),
+                    None => result?,
+                };
                 messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
             }
         }
@@ -982,7 +1108,7 @@ impl Engine {
             return Ok(());
         }
         let mut summary = self.summary(messages, &tx).await?;
-        crate::context::scrub_images(std::slice::from_mut(&mut summary));
+        crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
         self.save(id, expected, &[summary]).await
     }
 
@@ -1002,9 +1128,13 @@ impl Engine {
             loop {
                 tokio::select! {
                     result = &mut completion => break result?,
-                    // The summary text stays private; a retry is announced like any other.
-                    Some(event @ Event::Retry { .. }) = rx.recv() => {
-                        let _ = tx.send(event).await;
+                    // Every event is taken: a branch that ignores the ordinary ones stops
+                    // being polled, and a stream longer than the channel would stall the
+                    // completion. The text stays private; a retry is announced.
+                    Some(event) = rx.recv() => {
+                        if let Event::Retry { .. } = event {
+                            let _ = tx.send(event).await;
+                        }
                     }
                 }
             }
@@ -1049,7 +1179,9 @@ impl Engine {
         Ok("Task checklist updated.".into())
     }
 
-    async fn delegate(&self, args: &str, tx: &Events) -> Result<String> {
+    /// Runs the tasks as detached read-only subagents; `track` is the parent session whose
+    /// `/open` list also receives the files the subagents read.
+    async fn delegate(&self, args: &str, tx: &Events, track: Option<&str>) -> Result<String> {
         let args: Value = serde_json::from_str(args)?;
         let tasks = task_array(&args, self.agents)?;
         if tasks.is_empty()
@@ -1084,14 +1216,18 @@ impl Engine {
                         &sink,
                         None,
                         Some(tx),
+                        track,
                     ));
                     tokio::pin!(work);
                     loop {
                         tokio::select! {
                             result = &mut work => break result,
-                            // The subagent's text stays private; a retry is announced like any other.
-                            Some(event @ Event::Retry { .. }) = rx.recv() => {
-                                let _ = tx.send(event).await;
+                            // Every event is taken so a long subagent stream cannot fill the
+                            // channel; its text stays private, a retry is announced.
+                            Some(event) = rx.recv() => {
+                                if let Event::Retry { .. } = event {
+                                    let _ = tx.send(event).await;
+                                }
                             }
                         }
                     }
@@ -1361,6 +1497,119 @@ mod tests {
         json!({"role": "assistant", "content": text})
     }
 
+    /// A loopback model that answers each request with the next `(status, content type,
+    /// body)` of `replies`, in order.
+    fn scripted(replies: Vec<(&'static str, &'static str, String)>) -> Model {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let model = Model::new(
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            None,
+            "test",
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            for (status, kind, body) in replies {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    let mut buf = [0; 1024];
+                    let Ok(n) = socket.read(&mut buf) else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..at]).into_owned();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= at + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        model
+    }
+
+    /// An SSE reply of `count` content deltas, closed by a chunk that carries usage.
+    fn sse(count: usize) -> String {
+        let mut body = String::new();
+        for _ in 0..count {
+            body.push_str(&format!(
+                "data: {}\r\n\r\n",
+                json!({"choices":[{"index":0,"delta":{"content":"word "},"finish_reason":null}]})
+            ));
+        }
+        body.push_str(&format!(
+            "data: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}})
+        ));
+        body
+    }
+
+    /// A turn whose events are kept as JSON while it runs, for assertions on tool
+    /// summaries; the channel is drained concurrently so the turn never stalls.
+    fn start_events(
+        engine: &Engine,
+        id: &str,
+        prompt: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let (tx, mut rx) = mpsc::channel::<Event>(64);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = events.clone();
+        let session = id.to_owned();
+        let collector = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                kept.lock().unwrap().push(event.json(&session));
+            }
+        });
+        let running = engine.clone();
+        let (id, prompt) = (id.to_owned(), prompt.to_owned());
+        let task = tokio::spawn(async move {
+            let result = running.turn(&id, &prompt, tx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), collector).await;
+            result
+        });
+        (task, events)
+    }
+
+    /// The `(name, summary, ok)` of every `tool_end` event, in order.
+    fn tool_ends(events: &[Value]) -> Vec<(String, String, bool)> {
+        events
+            .iter()
+            .filter(|event| event["type"] == "tool_end")
+            .map(|event| {
+                (
+                    event["name"].as_str().unwrap().to_owned(),
+                    event["summary"].as_str().unwrap().to_owned(),
+                    event["ok"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn same_session_serializes_and_loads_committed_predecessor() {
         let mut fixture = Fixture::new();
@@ -1581,6 +1830,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_drains_a_streamed_summary_longer_than_the_event_buffer() {
+        let fixture = Fixture::new();
+        let id = fixture.store.create("compact-stream").await.unwrap();
+        fixture
+            .store
+            .append(
+                &id,
+                0,
+                &[json!({"role":"user","content":"original"}), answer("saved")],
+            )
+            .await
+            .unwrap();
+        // Four times the 16-event channel: a loop that stopped reading the ordinary events
+        // would wait forever for a completion that waits for room.
+        let model = scripted(vec![("200 OK", "text/event-stream", sse(64))]);
+        let engine = Engine::new(model, fixture.store.clone(), None, 1).unwrap();
+        let (compact, mut events) = compact(&engine, &id);
+        tokio::time::timeout(Duration::from_secs(20), compact)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(events.recv().await.is_none());
+        assert_eq!(
+            engine.usage().await,
+            Usage {
+                prompt: 1,
+                completion: 2,
+                total: 3
+            }
+        );
+        let messages = fixture.store.load(&id).await.unwrap();
+        let summary = messages.last().unwrap();
+        assert_eq!(summary["role"], "system");
+        assert_eq!(
+            summary["content"].as_str().unwrap().matches("word").count(),
+            64
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_drains_a_streamed_subagent_answer_longer_than_the_event_buffer() {
+        let fixture = Fixture::new();
+        let id = fixture.store.create("delegate-stream").await.unwrap();
+        let reply = |message: Value| {
+            json!({"choices":[{"index":0,"message":message,"finish_reason":"stop"}]}).to_string()
+        };
+        let call = json!({"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+            "function":{"name":"delegate","arguments":"{\"tasks\":[\"look around\"]}"}}]});
+        let model = scripted(vec![
+            ("200 OK", "application/json", reply(call)),
+            ("200 OK", "text/event-stream", sse(64)),
+            ("200 OK", "application/json", reply(answer("done"))),
+        ]);
+        let engine = Engine::new(model, fixture.store.clone(), None, 1)
+            .unwrap()
+            .configured(0, 2);
+        let (tx, mut events) = mpsc::channel(128);
+        let text =
+            tokio::time::timeout(Duration::from_secs(20), engine.answer(&id, "research", tx))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(text, "done");
+        let mut summaries = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let Event::ToolEnd { summary, .. } = event {
+                summaries.push(summary);
+            }
+        }
+        assert!(
+            summaries.iter().any(|s| s == "Subagent #1 · completed"),
+            "{summaries:?}"
+        );
+        let messages = fixture.store.load(&id).await.unwrap();
+        let result = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_owned())
+            .unwrap();
+        assert_eq!(result.matches("word").count(), 64);
+    }
+
+    #[tokio::test]
     async fn oversized_tool_batch_is_rejected_before_execution() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("batch").await.unwrap();
@@ -1643,6 +1976,45 @@ mod tests {
             task.await.unwrap().unwrap();
             assert_eq!(engine.usage().await, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_engine_continues_the_token_count() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("usage-carry").await.unwrap();
+        let first = fixture.engine(1, false);
+        let task = start(&first, &id, "one");
+        fixture.request().await.answer_with_usage(
+            answer("first"),
+            json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}),
+        );
+        task.await.unwrap().unwrap();
+        let rebuilt = fixture.engine(1, false);
+        assert_eq!(rebuilt.usage().await, Usage::default());
+        rebuilt.inherit_usage(&first).await;
+        assert_eq!(
+            rebuilt.usage().await,
+            Usage {
+                prompt: 10,
+                completion: 5,
+                total: 15
+            }
+        );
+        // A second turn on the rebuilt engine adds to the carried total.
+        let task = start(&rebuilt, &id, "two");
+        fixture.request().await.answer_with_usage(
+            answer("second"),
+            json!({"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}),
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            rebuilt.usage().await,
+            Usage {
+                prompt: 30,
+                completion: 15,
+                total: 45
+            }
+        );
     }
 
     #[tokio::test]
@@ -1831,10 +2203,34 @@ mod tests {
         assert_eq!(stored[0]["content"], "describe\n\n[image: shot.png]\n");
         assert_eq!(stored[2]["content"], "again");
         assert!(!serde_json::to_string(&stored).unwrap().contains("base64"));
+
+        // A review has no local context: it leaves the pending `-f` file for the next
+        // ordinary prompt instead of dropping it.
+        let third = fixture.store.create("review-first").await.unwrap();
+        let base = fixture
+            .engine(1, true)
+            .local(Tools::new(&fixture.root, false, false).unwrap(), false)
+            .with_files(vec!["shot.png".into()]);
+        let task = start(&base.clone().reviewing(), &third, "review");
+        let request = fixture.request().await;
+        assert_eq!(last_user(&request)["content"], json!("review"));
+        request.answer(answer("looks fine"));
+        task.await.unwrap().unwrap();
+        let task = start(&base, &third, "describe");
+        let request = fixture.request().await;
+        let content = last_user(&request)["content"].as_array().unwrap().clone();
+        assert_eq!(content[1]["image_url"]["url"], data);
+        request.answer(answer("a picture"));
+        task.await.unwrap().unwrap();
     }
 
     fn call(name: &str, args: Value) -> Value {
-        json!({"role":"assistant","content":null,"tool_calls":[{"id":"call","type":"function","function":{"name":name,"arguments":args.to_string()}}]})
+        call_as("call", name, args)
+    }
+
+    /// Like `call`, with a tool call ID of its own: IDs repeat within a turn are refused.
+    fn call_as(id: &str, name: &str, args: Value) -> Value {
+        json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
     }
 
     #[tokio::test]
@@ -2230,5 +2626,262 @@ mod tests {
             text.push_str(&notice);
         }
         assert!(text.contains("◐ Read files"));
+    }
+
+    #[tokio::test]
+    async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("input.txt"), "fixture text").unwrap();
+        let (marker, posted) = (fixture.root.join("marker"), fixture.root.join("posted"));
+        let hooks = crate::hooks::Hooks::parse(
+            format!(
+                r#"{{"pre_tool":[{{"tool":"shell","command":"echo 'shell blocked by policy' >&2; exit 2"}},{{"tool":"read_file","command":"exit 0"}}],"post_tool":[{{"tool":"read_file","command":"touch '{}'"}}]}}"#,
+                posted.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let root = &fixture.root;
+        // `--allow-shell` without approvals: the shell would run unchecked.
+        let engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(root, false, true).unwrap()),
+            1,
+        )
+        .unwrap()
+        .local(Tools::new(root, false, false).unwrap(), false)
+        .with_hooks(hooks.clone());
+        assert_eq!(engine.hooks().describe(), hooks.describe());
+        let id = fixture.store.create("hooks").await.unwrap();
+        let (task, events) = start_events(&engine, &id, "run it");
+        fixture.request().await.answer(call_as(
+            "shell-1",
+            "shell",
+            json!({"command": format!("touch '{}'", marker.display())}),
+        ));
+        assert!(!marker.exists(), "a blocked shell never runs");
+        let request = fixture.request().await;
+        assert_eq!(
+            request.body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "pre_tool hook blocked shell: shell blocked by policy"
+        );
+        assert!(
+            !posted.exists(),
+            "post_tool hooks only follow tools that ran"
+        );
+        // The exit-0 pre_tool hook lets the read through, and its post_tool hook follows it.
+        request.answer(call_as("read-1", "read_file", json!({"path":"input.txt"})));
+        let request = fixture.request().await;
+        assert_eq!(
+            request.body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "fixture text"
+        );
+        assert!(posted.exists(), "the post_tool hook ran after the read");
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        assert!(!marker.exists());
+        let ends = tool_ends(&events.lock().unwrap());
+        assert_eq!(ends.len(), 2);
+        assert_eq!(
+            ends[0],
+            (
+                "shell".to_owned(),
+                format!(
+                    "Shell touch '{}' · blocked by pre_tool hook: shell blocked by policy",
+                    marker.display()
+                ),
+                false
+            )
+        );
+        assert_eq!(ends[1].0, "read_file");
+        assert!(ends[1].1.starts_with("Read input.txt"), "{}", ends[1].1);
+        assert!(ends[1].2);
+    }
+
+    #[tokio::test]
+    async fn custom_agent_prompt_and_effort_reach_the_model() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("agent").await.unwrap();
+        let reviewer = crate::agents::parse(
+            "reviewer",
+            "---\ndescription: 审查代码\neffort: high\n---\nREVIEW PROMPT",
+        )
+        .unwrap();
+        let root = &fixture.root;
+        let engine = fixture
+            .engine(1, false)
+            .local(Tools::new(root, false, false).unwrap(), false)
+            .with_agent(Some(reviewer.clone()));
+        assert_eq!(engine.agent(), Some(reviewer));
+        let task = start(&engine, &id, "check");
+        let request = fixture.request().await;
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            system.ends_with(
+                "\n\nYou are acting as the custom agent \"reviewer\".\n审查代码\n\nREVIEW PROMPT\n"
+            ),
+            "{system}"
+        );
+        assert_eq!(request.body["reasoning_effort"], "high");
+        request.answer(answer("ok"));
+        task.await.unwrap().unwrap();
+        // Without the agent the session's defaults return.
+        let plain = engine.with_agent(None);
+        assert!(plain.agent().is_none());
+        let task = start(&plain, &id, "plain");
+        let request = fixture.request().await;
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            !system.contains("REVIEW PROMPT") && !system.contains("custom agent"),
+            "{system}"
+        );
+        assert!(request.body.get("reasoning_effort").is_none());
+        request.answer(answer("ok"));
+        task.await.unwrap().unwrap();
+        // An agent without an effort inherits the session's effort through `Settings::engine`.
+        let settings = crate::Settings {
+            local: true,
+            skip_permissions: false,
+            root: fixture.root.clone(),
+            tools: None,
+            jobs: 1,
+            compact_bytes: 0,
+            agents: 0,
+            files: Vec::new(),
+            effort: crate::Effort::Medium,
+            execution: crate::Execution::Auto,
+            thinking: true,
+            model: fixture.model.clone(),
+            agent: Some(crate::agents::parse("writer", "Write only.").unwrap()),
+            hooks: crate::hooks::Hooks::default(),
+        };
+        let engine = settings.engine(&fixture.store).unwrap();
+        assert_eq!(
+            engine.agent().map(|agent| agent.name),
+            Some("writer".to_owned())
+        );
+        let task = start(&engine, &id, "write");
+        let request = fixture.request().await;
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system
+                .ends_with("\n\nYou are acting as the custom agent \"writer\".\n\n\nWrite only.\n"),
+            "{system}"
+        );
+        assert_eq!(request.body["reasoning_effort"], "medium");
+        request.answer(answer("ok"));
+        task.await.unwrap().unwrap();
+
+        // A delegated subagent keeps the session's effort and the default instructions,
+        // even when the active agent declares both.
+        let root = fixture.root.clone();
+        let engine = fixture
+            .engine(1, true)
+            .local(Tools::new(&root, false, false).unwrap(), false)
+            .with_agent(Some(
+                crate::agents::parse("reviewer", "---\neffort: max\n---\nREVIEW PROMPT").unwrap(),
+            ))
+            .configured(0, 1);
+        let task = start(&engine, &id, "research");
+        let request = fixture.request().await;
+        assert_eq!(request.body["reasoning_effort"], "max");
+        request.answer(call("delegate", json!({"tasks":["Look around"]})));
+        let request = fixture.request().await;
+        assert!(
+            request.body.get("reasoning_effort").is_none(),
+            "the subagent request carries the session's effort: {}",
+            request.body
+        );
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.starts_with("You are an independent read-only research assistant")
+                && !system.contains("REVIEW PROMPT"),
+            "{system}"
+        );
+        request.answer(answer("child result"));
+        fixture.request().await.answer(answer("done"));
+        task.await.unwrap().unwrap();
+
+        // `/btw` runs on the main engine without a session: prompt and effort both come
+        // from the agent.
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let turn = engine.btw("side question", tx);
+                tokio::pin!(turn);
+                loop {
+                    tokio::select! {
+                        result = &mut turn => return result,
+                        _ = rx.recv() => {}
+                    }
+                }
+            })
+        };
+        let request = fixture.request().await;
+        assert_eq!(request.body["reasoning_effort"], "max");
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.ends_with("REVIEW PROMPT\n"), "{system}");
+        request.answer(answer("side answer"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn touched_files_are_sorted_deduplicated_and_include_subagent_reads() {
+        let mut fixture = Fixture::new();
+        for (name, text) in [("a.txt", "A"), ("b.txt", "B"), ("c.txt", "C")] {
+            std::fs::write(fixture.root.join(name), text).unwrap();
+        }
+        let id = fixture.store.create("touched").await.unwrap();
+        let other = fixture.store.create("other").await.unwrap();
+        let engine = fixture.engine(1, true).configured(0, 1);
+        assert!(engine.touched(&id).await.is_empty());
+        // Two files, one of them twice: each is listed once, sorted.
+        let task = start(&engine, &id, "read");
+        for (id, path) in [("b", "b.txt"), ("a1", "a.txt"), ("a2", "a.txt")] {
+            fixture
+                .request()
+                .await
+                .answer(call_as(id, "read_file", json!({"path": path})));
+        }
+        fixture.request().await.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        assert_eq!(engine.touched(&id).await, ["a.txt", "b.txt"]);
+        // A read that fails ends the turn and records nothing.
+        let task = start(&engine, &id, "read the missing one");
+        fixture
+            .request()
+            .await
+            .answer(call("read_file", json!({"path":"missing.txt"})));
+        assert_eq!(
+            task.await.unwrap().unwrap_err().to_string(),
+            "file does not exist"
+        );
+        assert_eq!(engine.touched(&id).await, ["a.txt", "b.txt"]);
+        // A subagent's read counts for the parent session.
+        let task = start(&engine, &id, "research");
+        fixture
+            .request()
+            .await
+            .answer(call("delegate", json!({"tasks":["Read c.txt"]})));
+        fixture
+            .request()
+            .await
+            .answer(call("read_file", json!({"path":"c.txt"})));
+        let request = fixture.request().await;
+        assert_eq!(request.body["messages"][3]["content"], "C");
+        request.answer(answer("child result"));
+        let request = fixture.request().await;
+        assert_eq!(
+            request.body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "[\"child result\"]"
+        );
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        assert_eq!(engine.touched(&id).await, ["a.txt", "b.txt", "c.txt"]);
+        assert!(engine.touched(&other).await.is_empty());
     }
 }

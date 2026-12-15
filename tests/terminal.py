@@ -12,6 +12,8 @@ import tempfile
 import termios
 import time
 
+sys.argv[1] = os.path.abspath(sys.argv[1])  # the processes below run with a temporary cwd
+
 
 def controlling_tty():
     os.setsid()
@@ -111,6 +113,11 @@ def check(mode):
             for command in (b"/help", b"/exit", b"/clear", b"/list"):
                 assert command in output[start:]
             send("\x1b")
+            start = len(output)
+            send("\x1b[Z")  # Shift+Tab cycles modes only in a live session
+            send("?\r")  # and `?` is plain text in the preview
+            assert "仅预览，未发送：?".encode() in output[start:]
+            assert "已切换模式".encode() not in output[start:] and "快捷键".encode() not in output[start:]
             send("/exit\x1b")
             assert process.poll() is None
             send("/\x1b[B\r")
@@ -145,7 +152,7 @@ with tempfile.TemporaryDirectory() as directory:
                             env={'HOME': directory, 'TERM': 'xterm-256color', 'NO_COLOR': '1'})
     try:
         plain = wait_prompt(master)
-        os.write(master, '中文\r/exit\r'.encode())
+        os.write(master, '中文\x1b[Z\r/exit\r'.encode())
         assert proc.wait(timeout=4) == 0
         while select.select([master], [], [], 0.05)[0]:
             plain.extend(os.read(master, 65536))

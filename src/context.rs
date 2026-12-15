@@ -488,20 +488,32 @@ fn attach(root: &Tools, path: &str) -> Result<Attached> {
     ))
 }
 
-/// Replaces inline image data URIs (`data:image/…;base64,…`) in the non-user messages of a
-/// turn with a marker, so an echo of an attached image in assistant text or tool arguments
-/// never reaches the store.
-pub(crate) fn scrub_images(messages: &mut [serde_json::Value]) {
+/// The data URIs of the image parts in a composed user message, in attachment order.
+pub(crate) fn image_urls(message: &serde_json::Value) -> Vec<String> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["image_url"]["url"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Replaces inline image data URIs in the non-user messages of a turn with a marker, so an
+/// echo of an attached image in assistant text or tool arguments never reaches the store.
+/// Every `attached` URI goes, whatever its length; any other `data:image/…;base64,…` payload
+/// of at least 64 bytes goes too.
+pub(crate) fn scrub_images(messages: &mut [serde_json::Value], attached: &[String]) {
     for message in messages {
         if message["role"] == "user" {
             continue;
         }
         match message.get_mut("content") {
-            Some(serde_json::Value::String(text)) => *text = without_data_uris(text),
+            Some(serde_json::Value::String(text)) => *text = without_data_uris(text, attached),
             Some(serde_json::Value::Array(parts)) => {
                 for part in parts {
                     if let Some(serde_json::Value::String(text)) = part.get_mut("text") {
-                        *text = without_data_uris(text);
+                        *text = without_data_uris(text, attached);
                     }
                 }
             }
@@ -513,24 +525,32 @@ pub(crate) fn scrub_images(messages: &mut [serde_json::Value]) {
                     .get_mut("function")
                     .and_then(|f| f.get_mut("arguments"))
                 {
-                    *args = without_data_uris(args);
+                    *args = without_data_uris(args, attached);
                 }
             }
         }
     }
 }
 
-/// `text` with every base64 image payload of at least 64 bytes replaced by `[image data]`.
-fn without_data_uris(text: &str) -> String {
-    const MARKER: &str = "data:image/";
+const MARKER: &str = "data:image/";
+
+fn without_data_uris(text: &str, attached: &[String]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(MARKER) {
         let (before, tail) = rest.split_at(at);
         out.push_str(before);
-        let payload = tail
-            .find(";base64,")
-            .filter(|at| *at <= 32)
+        if let Some(url) = attached.iter().find(|url| tail.starts_with(url.as_str())) {
+            out.push_str("[image data]");
+            rest = &tail[url.len()..];
+            continue;
+        }
+        // The separator is only looked for in the 40 bytes behind the MIME type, so a page of
+        // markers without one stays linear.
+        let head = &tail.as_bytes()[..tail.len().min(40)];
+        let payload = head
+            .windows(8)
+            .position(|w| w == b";base64,")
             .map(|at| &tail[at + 8..]);
         let len = payload.map_or(0, |p| {
             p.bytes()
@@ -1368,8 +1388,9 @@ mod tests {
                 {"type":"text","text":format!("see ![]({payload}) plus data:image/png;base64,c2hvcnQ=")}
             ]}),
         ];
-        scrub_images(&mut messages);
+        assert_eq!(image_urls(&messages[0]), vec![payload.clone()]);
         // The user's own message is the caller's business (it is replaced by the stored text).
+        scrub_images(&mut messages, std::slice::from_ref(&payload));
         assert_eq!(messages[0]["content"][1]["image_url"]["url"], payload);
         assert_eq!(
             messages[1]["tool_calls"][0]["function"]["arguments"],
@@ -1381,12 +1402,26 @@ mod tests {
             "see ![]([image data]) plus data:image/png;base64,c2hvcnQ="
         );
         assert_eq!(
-            without_data_uris("data:image/png;base64,"),
+            without_data_uris("data:image/png;base64,", &[]),
             "data:image/png;base64,"
         );
         assert_eq!(
-            without_data_uris("data:image/png;base64,x").len(),
+            without_data_uris("data:image/png;base64,x", &[]).len(),
             "data:image/png;base64,x".len()
+        );
+        // A tiny attached image goes by identity, not by the length threshold; unknown
+        // short payloads stay, and markers without a separator are not a quadratic scan.
+        let tiny = "data:image/webp;base64,UklGRgAAAAB".to_owned();
+        assert_eq!(
+            without_data_uris(
+                &format!("echo {tiny}! data:image/webp;base64,dGlueQ=="),
+                &[tiny]
+            ),
+            "echo [image data]! data:image/webp;base64,dGlueQ=="
+        );
+        assert_eq!(
+            without_data_uris(&MARKER.repeat(1000), &[]),
+            MARKER.repeat(1000)
         );
     }
 }
