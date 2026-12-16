@@ -232,6 +232,39 @@ fn global_skills() -> Option<PathBuf> {
         .map(|path| path.with_file_name("skills"))
 }
 
+pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
+    let mut skills = skill_list(root);
+    let Some(skill) = skills.iter().find(|s| s.dir == name || s.name == name) else {
+        skills.sort_by_key(|s| {
+            std::cmp::Reverse(
+                s.name
+                    .chars()
+                    .zip(name.chars())
+                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .count(),
+            )
+        });
+        let suggestions = skills
+            .iter()
+            .take(5)
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("skill not found; available skills: {suggestions}").into());
+    };
+    let dir = if skill.global {
+        platform::open_absolute_dir(&global_skills().ok_or("missing skill directory")?)?
+    } else {
+        root.open_dir(SKILL_DIR)?
+    };
+    let file = platform::skill_file(&dir, &skill.dir)?;
+    let (bytes, over) = tools::read_up_to(&file, 1024 * 1024)?;
+    if over {
+        return Err("skill exceeds 1 MiB".into());
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 fn system_with(root: &Tools, global: Option<&Path>) -> String {
     let mut out = String::new();
     for name in INSTRUCTION_FILES {

@@ -49,6 +49,7 @@ pub(crate) enum Command {
     Timeline,
     Plan,
     Goal,
+    Swarm,
     Review,
     Btw,
     Queue,
@@ -201,6 +202,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Terminal, "/terminal", "打开 $SHELL，退出后返回"),
     (Command::Plan, "/plan", "排队规划任务：/plan 任务"),
     (Command::Goal, "/goal", "排队目标提示：/goal 目标"),
+    (Command::Swarm, "/swarm", "多代理协作：/swarm 任务"),
     (Command::Review, "/review", "排队审查当前改动"),
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
     (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
@@ -1481,10 +1483,12 @@ impl PermissionPanel {
     /// be written or read keeps the panel open with the reason.
     fn save(&mut self, scope: Scope) -> Outcome {
         let saved = match scope {
-            Scope::Session => Ok((
-                self.values,
-                crate::t!("已应用会话权限（不写入文件）").to_owned(),
-            )),
+            Scope::Session => self.values.for_panel().map(|values| {
+                (
+                    values.apply(&self.cli),
+                    crate::t!("已应用会话权限（不写入文件）").to_owned(),
+                )
+            }),
             Scope::Project | Scope::Global => {
                 self.path(scope).and_then(|path| self.store(scope, &path))
             }
@@ -1516,7 +1520,12 @@ impl PermissionPanel {
         scope: Scope,
         path: &Path,
     ) -> crate::Result<(crate::permissions::Permissions, String)> {
-        crate::permissions::write(path, &self.values)?;
+        let values = if scope == Scope::Project {
+            self.values.for_panel()?
+        } else {
+            self.values
+        };
+        crate::permissions::write(path, &values)?;
         let permissions = crate::permissions::load(&self.workspace, &self.cli)?;
         let name = crate::i18n::text(scope.name());
         let mut notice = crate::t!("已保存权限配置（{scope}）并应用", scope = name);
@@ -2606,6 +2615,10 @@ impl State {
 
 #[derive(Debug, PartialEq)]
 enum Job {
+    Swarm {
+        id: String,
+        prompt: String,
+    },
     Turn {
         id: String,
         prompt: String,
@@ -2634,7 +2647,7 @@ enum Job {
 impl Job {
     fn label(&self) -> String {
         match self {
-            Self::Turn { .. } => crate::t!("思考中").to_owned(),
+            Self::Turn { .. } | Self::Swarm { .. } => crate::t!("思考中").to_owned(),
             Self::Compact { .. } => crate::t!("压缩中").to_owned(),
             Self::SideQuestion { .. } => crate::t!("旁问中").to_owned(),
             Self::Plan { .. } => crate::t!("规划中").to_owned(),
@@ -2645,7 +2658,7 @@ impl Job {
 
     fn headline(&self) -> String {
         match self {
-            Self::Turn { prompt, .. } => headline(prompt),
+            Self::Turn { prompt, .. } | Self::Swarm { prompt, .. } => headline(prompt),
             Self::Compact { .. } => crate::t!("压缩会话").to_owned(),
             Self::SideQuestion { prompt } => {
                 crate::t!("旁问：{}", headline(prompt))
@@ -2934,6 +2947,10 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
     let (approval_tx, approvals) = tokio::sync::mpsc::channel(8);
     let (question_tx, questions) = tokio::sync::mpsc::channel(8);
     let engine = match &job {
+        Job::Swarm { .. } if chat.settings.agents == 0 => chat
+            .engine
+            .clone()
+            .configured(chat.settings.compact_bytes, 4),
         Job::Review { .. } => chat.engine.clone().reviewing(),
         Job::Plan { .. } => chat.engine.clone().planning(),
         Job::Boost { .. } => chat.engine.clone().effort(crate::Effort::High),
@@ -2949,7 +2966,9 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
     let (tx, events) = tokio::sync::mpsc::channel(128);
     let task = chat.runtime.spawn(async move {
         let result = match job {
-            Job::Turn { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Turn { id, prompt } | Job::Swarm { id, prompt } => {
+                engine.turn(&id, &prompt, tx).await
+            }
             Job::Compact { id } => engine.compact(&id, tx).await,
             Job::SideQuestion { prompt } => engine.btw(&prompt, tx).await,
             Job::Plan { id, prompt } => engine.turn(&id, &prompt, tx).await,
@@ -3144,6 +3163,32 @@ fn queue_job(
     // (`/models`, `/connect`, `/cd`) must not attach them a second time.
     chat.settings.files.clear();
     queue.push_back(job(id, text));
+    Ok(())
+}
+
+/// `/swarm <任务>`: without a task, the usage line. Otherwise the task is queued as one
+/// multi-agent collaboration turn, shown as `协作：任务`; a full queue refuses like the
+/// other queued commands, without touching the draft.
+fn swarm(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    queue: &mut std::collections::VecDeque<Job>,
+    argument: &str,
+) -> Result<()> {
+    let task = argument.trim();
+    if task.is_empty() {
+        return Err(crate::t!("用法：/swarm 任务").into());
+    }
+    if queue.len() >= 8 {
+        return Err(crate::t!("队列已满（8）").into());
+    }
+    let id = get_or_create_session(chat, task)?;
+    user_line(out, &crate::t!("协作：{task}", task = task))?;
+    chat.settings.files.clear();
+    queue.push_back(Job::Swarm {
+        id,
+        prompt: crate::commands::swarm_prompt(task),
+    });
     Ok(())
 }
 
@@ -3637,6 +3682,12 @@ fn harvest_mcp(state: &mut State) -> bool {
 }
 
 pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
+    let result = live_loop(mode, color, &mut chat);
+    chat.switch_session(None);
+    result
+}
+
+fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let terminate = chat
         .runtime
         .block_on(async { crate::platform::terminate() })?;
@@ -3645,7 +3696,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
-    splash(&mut banner, color, Some(&chat))?;
+    splash(&mut banner, color, Some(chat))?;
     transcript(&mut out, &String::from_utf8(banner)?)?;
     let mut state = State {
         live: true,
@@ -3689,7 +3740,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         if running.is_none()
             && let Some(job) = queue.pop_front()
         {
-            let active = start_job(&chat, job);
+            let active = start_job(chat, job);
             state.status = active.status_label(queue.len());
             running = Some(active);
             redraw = true;
@@ -3814,7 +3865,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             while queue.len() < 8 && !pending.is_empty() {
                 let (id, prompt) = pending.remove(0);
                 line(&mut out, &crate::t!("定时任务 #{id} 触发", id = id))?;
-                enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+                enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
             }
             // The queued prompt starts on the next pass.
             input_changed = true;
@@ -3828,7 +3879,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         }
         if redraw {
             if running.is_none() {
-                state.idle = crate::idle_label(Some(&chat));
+                state.idle = crate::idle_label(Some(chat));
             }
             if let Some(top) = state.scroll
                 && std::mem::take(&mut out.dirty)
@@ -4040,7 +4091,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     chat.settings.execution = next_mode(chat.settings.execution);
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
-                    state.idle = crate::idle_label(Some(&chat));
+                    state.idle = crate::idle_label(Some(chat));
                     line(
                         &mut out,
                         &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)),
@@ -4048,15 +4099,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::Permissions(permissions, notice) => {
-                    chat.settings.permissions = permissions;
-                    if permissions.mode == crate::permissions::Mode::Plan {
-                        chat.settings.execution = crate::Execution::Plan;
-                    } else if chat.settings.execution == crate::Execution::Plan {
-                        chat.settings.execution = crate::Execution::Auto;
-                    }
+                    chat.settings.set_permissions(permissions);
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
-                    state.idle = crate::idle_label(Some(&chat));
+                    state.idle = crate::idle_label(Some(chat));
                     line(&mut out, &notice)?;
                     return Ok(());
                 }
@@ -4072,7 +4118,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             }
             if let Action::Connect = action {
                 let switched: Result<()> = match finish_connect(&mut state) {
-                    Ok(model) => crate::connect(&mut chat, model)
+                    Ok(model) => crate::connect(chat, model)
                         .and_then(|message| Ok(line(&mut out, &message)?)),
                     Err(error) => Err(error),
                 };
@@ -4089,7 +4135,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         if argument.is_empty() {
                             state.fill_draft(prompt);
                         } else {
-                            enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+                            enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
                         }
                         return Ok(());
                     }
@@ -4098,7 +4144,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         if argument.is_empty() {
                             state.fill_draft(prompt);
                         } else {
-                            enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+                            enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
                         }
                         return Ok(());
                     }
@@ -4109,7 +4155,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                 },
                 Action::Preview(text) if !text.is_empty() => {
-                    return enqueue(&mut out, &mut state, &mut chat, &mut queue, text);
+                    return enqueue(&mut out, &mut state, chat, &mut queue, text);
                 }
                 _ => return Ok(()),
             };
@@ -4137,11 +4183,11 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         &mut out,
                         &crate::t!("会话：{} · {} · 排队 {}", session, state_text, queue.len()),
                     )?;
-                    extra(&mut out, &mut chat, "/settings", "", busy)?;
+                    extra(&mut out, chat, "/settings", "", busy)?;
                 }
                 Command::Local("/language") => {
                     language_command(&mut out, &mut state, &argument, color)?;
-                    state.idle = crate::idle_label(Some(&chat));
+                    state.idle = crate::idle_label(Some(chat));
                 }
                 Command::Local("/mcps" | "/mcp") if argument.is_empty() && color => {
                     let path = crate::mcp::path()?;
@@ -4163,9 +4209,9 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                     line(&mut out, crate::t!("正在发现 MCP 工具…"))?;
                 }
-                Command::Local("/mcp") => extra(&mut out, &mut chat, "/mcps", &argument, busy)?,
+                Command::Local("/mcp") => extra(&mut out, chat, "/mcps", &argument, busy)?,
                 Command::Local("/permissions") if argument.is_empty() && color => {
-                    state.permissions = Some(PermissionPanel::open(&chat));
+                    state.permissions = Some(PermissionPanel::open(chat));
                     state.selected = 0;
                 }
                 Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
@@ -4182,11 +4228,11 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Local("/thinking") if color && argument.is_empty() => {
                     let next = if chat.settings.thinking { "off" } else { "on" };
-                    extra(&mut out, &mut chat, "/thinking", next, busy)?;
+                    extra(&mut out, chat, "/thinking", next, busy)?;
                 }
                 Command::Local("/agents") if color && argument.is_empty() => {
                     let agents = crate::commands::agent_list(
-                        &chat,
+                        chat,
                         crate::agents::global_dir().ok().as_deref(),
                     )?;
                     let current = chat
@@ -4248,7 +4294,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         "/debug" => crate::t!("本地诊断"),
                         _ => "Tasks",
                     };
-                    let text = crate::commands::execute(&mut chat, name, &argument, busy)?;
+                    let text = crate::commands::execute(chat, name, &argument, busy)?;
                     open_picker(&mut state, Picker::view(title, text));
                 }
                 Command::Local("/skills") if color => {
@@ -4264,15 +4310,15 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         state.selected = 0;
                     }
                 }
-                Command::Local("/reload") => match reload(&mut chat, &mut state.catalog) {
+                Command::Local("/reload") => match reload(chat, &mut state.catalog) {
                     Ok(text) => line(&mut out, &text)?,
                     Err(error) => failure(&mut out, &error.to_string())?,
                 },
-                Command::Worktrees => extra(&mut out, &mut chat, "/worktrees", &argument, busy)?,
+                Command::Worktrees => extra(&mut out, chat, "/worktrees", &argument, busy)?,
                 Command::Editor | Command::Terminal => {
                     child(&guard, &mut out, &mut state, &chat.settings.root, command)?
                 }
-                Command::Local(name) => extra(&mut out, &mut chat, name, &argument, busy)?,
+                Command::Local(name) => extra(&mut out, chat, name, &argument, busy)?,
                 Command::Timeline => {
                     let id = chat
                         .id
@@ -4295,12 +4341,12 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument)? {
-                        let message = crate::connect(&mut chat, model)?;
+                        let message = crate::connect(chat, model)?;
                         line(&mut out, &message)?;
                     }
                 }
                 Command::Help if color && argument.is_empty() => {
-                    open_help(&mut state, Some(&chat));
+                    open_help(&mut state, Some(chat));
                 }
                 Command::Help => {
                     for text in help_lines(&state, &argument) {
@@ -4334,7 +4380,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         .runtime
                         .block_on(chat.store.create(&session_title(&argument)))?;
                     line(&mut out, &crate::t!("新会话：{}", safe(&id)))?;
-                    chat.id = Some(id);
+                    chat.switch_session(Some(id));
                 }
                 Command::Resume if argument.is_empty() => {
                     let sessions = chat.runtime.block_on(chat.store.list())?;
@@ -4358,7 +4404,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     let messages = chat.runtime.block_on(chat.store.load(&id))?;
                     show_messages(&mut out, &messages)?;
                     line(&mut out, &crate::t!("已恢复：{}", safe(&id)))?;
-                    chat.id = Some(id);
+                    chat.switch_session(Some(id));
                 }
                 Command::History => {
                     let id = chat
@@ -4421,7 +4467,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     if queue.len() >= 8 {
                         return Err(crate::t!("队列已满（8）").into());
                     }
-                    let id = get_or_create_session(&mut chat, task)?;
+                    let id = get_or_create_session(chat, task)?;
                     user_line(&mut out, &crate::t!("计划：{task}", task = task))?;
                     chat.settings.files.clear();
                     queue.push_back(Job::Plan {
@@ -4437,13 +4483,14 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     if queue.len() >= 8 {
                         return Err(crate::t!("队列已满（8）").into());
                     }
-                    let id = get_or_create_session(&mut chat, task)?;
+                    let id = get_or_create_session(chat, task)?;
                     user_line(&mut out, &crate::t!("目标：{task}", task = task))?;
                     queue.push_back(Job::Turn {
                         id,
                         prompt: goal_prompt(task),
                     });
                 }
+                Command::Swarm => swarm(&mut out, chat, &mut queue, &argument)?,
                 Command::Review => {
                     if queue.len() >= 8 {
                         return Err(crate::t!("队列已满（8）").into());
@@ -4451,7 +4498,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     if chat.settings.tools.is_none() {
                         return Err(crate::t!("请先启用 --allow-read").into());
                     }
-                    let id = get_or_create_session(&mut chat, crate::t!("代码审查"))?;
+                    let id = get_or_create_session(chat, crate::t!("代码审查"))?;
                     user_line(&mut out, crate::t!("审查当前改动"))?;
                     queue.push_back(Job::Review {
                         id,
@@ -4481,7 +4528,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                     queue_job(
                         &mut out,
-                        &mut chat,
+                        chat,
                         &mut queue,
                         crate::t!("初始化：分析仓库并生成或更新 LYON.md").to_owned(),
                         |id, _| Job::Turn {
@@ -4505,13 +4552,13 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     let prompt = crate::commands::handoff_prompt(&path);
                     queue_job(
                         &mut out,
-                        &mut chat,
+                        chat,
                         &mut queue,
                         crate::t!("交接记录：{path}", path = path),
                         move |id, _| Job::Turn { id, prompt },
                     )?;
                 }
-                Command::Boost => boost(&mut out, &mut chat, &mut queue, &argument)?,
+                Command::Boost => boost(&mut out, chat, &mut queue, &argument)?,
                 Command::Schedule => {
                     let text = crate::commands::schedule(&mut schedule, &chat.runtime, &argument);
                     for text in text.split('\n') {
@@ -8470,6 +8517,55 @@ mod tests {
     }
 
     #[test]
+    fn permissions_panel_respects_global_deny_in_project_and_session() -> Result<()> {
+        use crate::permissions::{Change, Level, Permissions};
+        // Give just this test a private configuration root, not the other test threads.
+        if std::env::var_os("LYON_TEST_PANEL_DENY").is_none() {
+            let root = permissions_root("deny");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("permissions_panel_respects_global_deny_in_project_and_session")
+                .env("LYON_TEST_PANEL_DENY", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                .env("APPDATA", &root)
+                .status()?;
+            std::fs::remove_dir_all(root)?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let config = std::path::PathBuf::from(std::env::var_os("LYON_TEST_PANEL_DENY").unwrap());
+        let global = config.join("lyon-rust/permissions.json");
+        assert_eq!(crate::permissions::global_path()?, global);
+        std::fs::create_dir(config.join("lyon-rust"))?;
+        let root = permissions_root("deny-project");
+        let values = Permissions {
+            shell: Level::Allow,
+            ..Permissions::default()
+        };
+        crate::permissions::write(
+            &global,
+            &Permissions {
+                shell: Level::Deny,
+                ..values
+            },
+        )?;
+        for scope in [Scope::Session, Scope::Project] {
+            let mut state = permissions_state(&root, Change::default(), values);
+            let panel = state.permissions.as_mut().unwrap();
+            panel.save(scope);
+            assert_eq!(panel.saved.take().unwrap().0.shell, Level::Deny);
+            panel.cli.shell = Some(Level::Allow);
+            panel.save(scope);
+            assert_eq!(panel.saved.take().unwrap().0.shell, Level::Allow);
+        }
+        assert_eq!(
+            crate::permissions::read(&crate::permissions::project_path(&root))?.shell,
+            Some(Level::Deny)
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn permissions_panel_applies_the_session_and_writes_the_project_file() -> Result<()> {
         use crate::permissions::{Change, Level, Mode, Permissions};
         let root = permissions_root("apply");
@@ -8779,7 +8875,10 @@ mod tests {
     #[test]
     fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
         let general = vec![
-            "Lyon 0.10.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            format!(
+                "Lyon {} · 在终端读写代码、运行命令的编码助手",
+                env!("CARGO_PKG_VERSION")
+            ),
             "模型 slash-test · 推理 none · 思考 off".to_owned(),
             "工作目录 /tmp/lyon-help".to_owned(),
         ];
@@ -9588,6 +9687,60 @@ mod tests {
             std::env::temp_dir().join(format!("lyon-terminal-{what}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn swarm_queues_one_localized_turn_and_rejects_empty_or_full() -> Result<()> {
+        assert_eq!(
+            parse("/swarm task", COMMANDS),
+            Some((Command::Swarm, "task"))
+        );
+        let root = scratch("swarm");
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        let mut queue = std::collections::VecDeque::new();
+        let mut out = Screen::new(Vec::new(), false);
+        chat.settings.files.push("notes.txt".into());
+        assert_eq!(
+            swarm(&mut out, &mut chat, &mut queue, "  ")
+                .unwrap_err()
+                .to_string(),
+            "用法：/swarm 任务"
+        );
+        for _ in 0..8 {
+            queue.push_back(Job::Compact { id: "x".into() });
+        }
+        assert_eq!(
+            swarm(&mut out, &mut chat, &mut queue, "task")
+                .unwrap_err()
+                .to_string(),
+            "队列已满（8）"
+        );
+        assert!(chat.id.is_none() && !chat.settings.files.is_empty() && out.writer.is_empty());
+        queue.clear();
+        swarm(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
+        assert_eq!(String::from_utf8(out.writer)?, "\r\n› 协作：整理测试\r\n");
+        assert!(chat.settings.files.is_empty());
+        assert_eq!(queue.len(), 1);
+        let job = queue.pop_front().unwrap();
+        assert_eq!(job.headline(), "整理测试");
+        assert!(
+            matches!(job, Job::Swarm { id, prompt } if Some(&id) == chat.id.as_ref()
+                && prompt == crate::commands::swarm_prompt("整理测试"))
+        );
+        for language in crate::i18n::ALL {
+            let _lang = crate::i18n::scoped(language);
+            let prompt = crate::commands::swarm_prompt("task");
+            assert!(
+                prompt.starts_with("task\n")
+                    && prompt.contains("delegate")
+                    && prompt.contains("writable: true")
+            );
+        }
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

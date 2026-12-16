@@ -184,6 +184,10 @@ pub(super) const EN: &[Row] = &[
         "{task}\nComplete the task above at high reasoning effort: first confirm your understanding and list a plan, then execute step by step, strictly verify each step's result, and finally report what is done and what remains.",
     ),
     (
+        "{task}\n请以多代理协作方式完成上述任务：先拆解出可独立并行的子任务，再用 delegate 工具并行委派（需要在隔离工作树中写入时设置 writable: true）；随后汇总各子任务结果并验证关键改动，最后汇报完成情况与剩余事项。",
+        "{task}\nComplete the task above with multiple agents. Break it into independent subtasks and use delegate to assign them in parallel (set writable: true when a subtask needs to write in an isolated worktree). Combine the results, verify key changes, and report what was completed and what remains.",
+    ),
+    (
         "{title}{query} [{start}-{end}/{}] ↑↓ 滚动 · Esc 返回",
         "{title}{query} [{start}-{end}/{}] ↑↓ scroll · Esc back",
     ),
@@ -331,6 +335,7 @@ pub(super) const EN: &[Row] = &[
         "删除记忆：/forget 关键词",
         "delete a memory: /forget KEYWORD",
     ),
+    ("协作：{task}", "collaboration: {task}"),
     ("压缩中", "Compacting"),
     ("压缩会话", "compact the session"),
     ("压缩已排队。", "compaction queued."),
@@ -387,6 +392,10 @@ pub(super) const EN: &[Row] = &[
     (
         "复制最近回复（/copy N 复制倒数第 N 条）",
         "copy the latest reply (/copy N copies the Nth-from-last)",
+    ),
+    (
+        "多代理协作：/swarm 任务",
+        "multi-agent collaboration: /swarm TASK",
     ),
     ("存在", "exists"),
     ("安装包中的文件过大", "file in the package is too large"),
@@ -922,6 +931,7 @@ pub(super) const EN: &[Row] = &[
         "用法：/schedule <秒数|Nm> <提示词> · list · cancel <编号>",
         "usage: /schedule <SECONDS|Nm> <PROMPT> · list · cancel <N>",
     ),
+    ("用法：/swarm 任务", "usage: /swarm TASK"),
     ("用法：/title on|off", "usage: /title on|off"),
     (
         "用法：/update 或 /update check",

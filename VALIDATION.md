@@ -1,4 +1,31 @@
-# Lyon 0.10.0 验收记录
+# Lyon 0.11.0 验收记录
+
+## 0.11.0 最终结果（Linux，2026-12-17）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test --locked` | 327 个单元测试和 10 个集成测试通过，0 失败、0 忽略。 |
+| `cargo check --target x86_64-pc-windows-gnu`、`cargo check --target x86_64-apple-darwin --all-targets` | 交叉检查通过，零警告。macOS 目标使用 Zig 交叉 C 编译器。两个平台均未原生运行。发布工作流的 macOS arm64 runner 为 `macos-14`。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.11.0`。 |
+| 发布版 Python 验收 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users`、`bench` 全部通过。委派、工作区、用户三套分别使用 2000 并发。 |
+
+`bench` 每项取 5 个样本的中位数。Alternate 冷启动 2.4 ms，Inline 冷启动 2.5 ms，恢复 1000 条历史 6.2 ms，峰值 RSS 11.8 MiB，回环模型首个流式 token 14.6 ms。
+
+Linux 发布二进制 SHA-256：`46e384c8276da44a02459b134309a0425bdf513a083ea087ea6bd6687cc1cd9e`。
+
+## 0.11.0 验收方法
+
+- 用回环模型检查真实请求。工具报错后核对 `tool_end.ok=false`、下一请求的 `role: tool` 和最终回复。审批测试对比授权后的耗时。并发测试确认第二个只读工具先于第一个结束事件启动，并核对回传顺序。
+- `tests/mcp.py` 用本地 stdio 服务提供图片，检查下一轮 `image_url`、终端输出和 SQLite 占位。Responses 回环测试检查请求路径、`instructions`、图片、工具参数增量、`function_call_output`、思考、正文与用量。
+- 文件测试覆盖整批预检、越界和链接拒绝、后续文件冲突回滚。网页搜索使用模拟响应验证 JSON、HTML、跳转网址还原与多源回退。后台任务测试检查环形输出、会话隔离、退出码及子进程清理。
+- 在临时 Git 仓库验证可写委派、主工作树隔离、脏仓库拒绝和取消清理。检查项目权限不能覆盖全局拒绝，切换目录后立即采用目标策略。`/swarm` 测试覆盖队列、空参数和所有界面语言。
+
+## 0.11.0 独立审查与复验
+
+一轮只读审查发现四处问题。可写子任务和批量工作区的钩子现以各自的目录运行。创建工作树前先单独创建分支，签出失败时清理已取得的资源。回归测试用钩子在子目录留下标记，并阻止 Git 写入工作树登记目录，核对失败前后的分支列表。
+
+批量任务结束时按会话清理后台进程。在 `--jobs 1` 的两行批次中，首行启动后台命令，先写启动标记，再延迟写第二个文件。分别让模型正常结束和返回 HTTP 400。第二行运行期间，两次均只看到了启动标记。Responses 的流式函数调用必须出现在最终 `output` 中，测试覆盖先添加调用、随后以空列表结束的拒绝路径。
 
 ## 0.10.0 验收方法
 

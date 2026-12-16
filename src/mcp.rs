@@ -1139,6 +1139,7 @@ impl Registry {
         grouped
     }
 
+    #[cfg(test)]
     pub async fn call(&mut self, name: &str, args: &str) -> crate::Result<String> {
         self.call_with_images(name, args).await.map(|out| out.text)
     }

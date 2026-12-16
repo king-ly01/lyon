@@ -196,6 +196,10 @@ pub(super) const ES: &[Row] = &[
         "{task}\nCompleta la tarea anterior con esfuerzo de razonamiento high: primero confirma tu comprensión y enumera un plan, luego ejecuta paso a paso, verifica estrictamente el resultado de cada paso y, por último, informa lo completado y lo pendiente.",
     ),
     (
+        "{task}\n请以多代理协作方式完成上述任务：先拆解出可独立并行的子任务，再用 delegate 工具并行委派（需要在隔离工作树中写入时设置 writable: true）；随后汇总各子任务结果并验证关键改动，最后汇报完成情况与剩余事项。",
+        "{task}\nCompleta la tarea anterior con varios agentes. Divídela en subtareas independientes y asígnalas en paralelo con delegate (usa writable: true si hay que escribir en un árbol de trabajo aislado). Reúne los resultados, verifica los cambios clave e informa de lo que se hizo y lo que queda pendiente.",
+    ),
+    (
         "{title}{query} [{start}-{end}/{}] ↑↓ 滚动 · Esc 返回",
         "{title}{query} [{start}-{end}/{}] ↑↓ desplazar · Esc volver",
     ),
@@ -352,6 +356,7 @@ pub(super) const ES: &[Row] = &[
         "删除记忆：/forget 关键词",
         "borrar un recuerdo: /forget PALABRA",
     ),
+    ("协作：{task}", "colaboración: {task}"),
     ("压缩中", "Compactando"),
     ("压缩会话", "compactar la sesión"),
     ("压缩已排队。", "compactación en cola."),
@@ -408,6 +413,10 @@ pub(super) const ES: &[Row] = &[
     (
         "复制最近回复（/copy N 复制倒数第 N 条）",
         "copiar la última respuesta (/copy N copia la N-ésima desde el final)",
+    ),
+    (
+        "多代理协作：/swarm 任务",
+        "colaboración entre agentes: /swarm TAREA",
     ),
     ("存在", "existe"),
     (
@@ -994,6 +1003,7 @@ pub(super) const ES: &[Row] = &[
         "用法：/schedule <秒数|Nm> <提示词> · list · cancel <编号>",
         "uso: /schedule <SEGUNDOS|Nm> <INDICACIÓN> · list · cancel <N>",
     ),
+    ("用法：/swarm 任务", "uso: /swarm TAREA"),
     ("用法：/title on|off", "uso: /title on|off"),
     (
         "用法：/update 或 /update check",

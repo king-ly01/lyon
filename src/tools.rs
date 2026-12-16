@@ -1,3 +1,5 @@
+mod patch;
+mod search;
 use crate::platform::{self, Dir};
 use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect::Policy};
@@ -63,12 +65,19 @@ pub struct Tools {
     root_path: PathBuf,
     extra: Vec<ExtraDir>,
     skills_root: Option<(PathBuf, Arc<Dir>)>,
+    linked_agent: bool,
     write: bool,
     shell: bool,
     web: bool,
 }
 
 impl Tools {
+    pub(crate) fn for_agent(root: &Path) -> crate::Result<Self> {
+        Ok(Self {
+            linked_agent: true,
+            ..Self::new(root, true, false)?
+        })
+    }
     pub(crate) fn authorized(&self) -> Self {
         Self {
             write: true,
@@ -98,6 +107,7 @@ impl Tools {
             root_path,
             extra: Vec::new(),
             skills_root,
+            linked_agent: false,
             write,
             shell,
             web: false,
@@ -195,7 +205,14 @@ impl Tools {
                 json!(["query"]),
             ),
         ];
+        specs.push((
+            "load_skill",
+            "Read a complete SKILL.md by skill name.",
+            json!({"name":{"type":"string"}}),
+            json!(["name"]),
+        ));
         if self.web {
+            specs.push(("web_search", "Search the public web for titles, URLs and snippets.",json!({"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10,"default":5}}),json!(["query"])));
             specs.push((
                 "web_fetch",
                 "Fetch a public HTTPS page and return its visible text; HTML is stripped to text. Intranet, loopback, private and link-local addresses are refused. Optional max_chars from 1000 to 32768 (default 8000).",
@@ -204,6 +221,7 @@ impl Tools {
             ));
         }
         if self.write {
+            specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
             specs.push((
                 "write_file",
                 "Atomically write a UTF-8 file within the root (1 MiB maximum). Missing directories along the path are created.",
@@ -235,10 +253,10 @@ impl Tools {
 
     pub async fn call(&self, name: &str, args: &str) -> crate::Result<String> {
         let allowed = match name {
-            "read_file" | "list_dir" | "find_files" | "grep_search" => true,
-            "write_file" | "edit_file" => self.write,
+            "read_file" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
+            "write_file" | "edit_file" | "apply_patch" => self.write,
             "shell" => self.shell,
-            "web_fetch" => self.web,
+            "web_fetch" | "web_search" => self.web,
             _ => return Err("unknown tool".into()),
         };
         if !allowed {
@@ -247,6 +265,9 @@ impl Tools {
         let args: Value = serde_json::from_str(args)?;
         let object = args.as_object().ok_or("arguments must be an object")?;
         validate(name, object)?;
+        if name == "web_search" {
+            return self.web_search(&args).await;
+        }
         if name == "web_fetch" {
             return self.web_fetch(&args).await;
         }
@@ -262,7 +283,7 @@ impl Tools {
                 .await;
         }
         let permit = FILE_SLOTS.acquire().await?;
-        if matches!(name, "write_file" | "edit_file")
+        if matches!(name, "write_file" | "edit_file" | "apply_patch")
             && tokio::runtime::Handle::current().runtime_flavor()
                 == tokio::runtime::RuntimeFlavor::MultiThread
         {
@@ -298,6 +319,14 @@ impl Tools {
         path: &'a str,
         allow_readonly: bool,
     ) -> crate::Result<(Dir, Vec<&'a str>, String)> {
+        if self.linked_agent
+            && !allow_readonly
+            && Self::parts(path)?.iter().any(|s| {
+                s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git") || s.contains(':')
+            })
+        {
+            return Err("cannot modify worktree metadata".into());
+        }
         if let Some(rest) = path.strip_prefix('@') {
             let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
             let extra = self
@@ -394,6 +423,8 @@ impl Tools {
     fn file_call(&self, tool: &str, args: &Value) -> crate::Result<String> {
         let text = |key: &str| args[key].as_str().unwrap();
         match tool {
+            "apply_patch" => return self.apply_patch(text("patch")),
+            "load_skill" => return crate::context::load_skill(self, text("name")),
             "find_files" => return self.find_files(text("pattern")),
             "grep_search" => {
                 return self.grep_search(
@@ -1017,6 +1048,9 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
             ],
         ),
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
+        "apply_patch" => (&["patch"], &[]),
+        "load_skill" => (&["name"], &[]),
+        "web_search" => (&["query"], &[("max_results", Kind::Line)]),
         "web_fetch" => (&["url"], &[("max_chars", Kind::Chars)]),
         _ => return Err("unknown tool".into()),
     };
@@ -1117,6 +1151,11 @@ impl Tools {
         let max_chars = args["max_chars"]
             .as_u64()
             .unwrap_or(WEB_DEFAULT_CHARS as u64) as usize;
+        let client = Self::pinned_client(&url).await?;
+        fetch_pinned(client, url, max_chars).await
+    }
+
+    async fn pinned_client(url: &Url) -> crate::Result<Client> {
         let host = url
             .host_str()
             .unwrap_or("")
@@ -1149,8 +1188,9 @@ impl Tools {
                 builder = builder.resolve_to_addrs(&host, &addrs);
             }
         }
-        let client = builder.build().map_err(|_| "web_fetch: request failed")?;
-        fetch_pinned(client, url, max_chars).await
+        builder
+            .build()
+            .map_err(|_| "web_fetch: request failed".into())
     }
 }
 
@@ -1284,15 +1324,7 @@ pub(crate) async fn fetch_pinned(
     if !textual {
         return Err("web_fetch: unsupported content type".into());
     }
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| "web_fetch: response interrupted")?;
-        if chunk.len() > WEB_BODY - body.len() {
-            return Err("web_fetch: response exceeds 512 KiB".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = web_body(response).await?;
     let text = String::from_utf8_lossy(&body);
     let text = if html {
         html_to_text(&text)
@@ -1304,6 +1336,19 @@ pub(crate) async fn fetch_pinned(
         &crate::progress::redact_shapes(&text),
         max_chars,
     ))
+}
+
+async fn web_body(response: reqwest::Response) -> crate::Result<Vec<u8>> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "web_fetch: response interrupted")?;
+        if chunk.len() > WEB_BODY - body.len() {
+            return Err("web_fetch: response exceeds 512 KiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The tag that starts at `<`: its name, whether it closes (`</`), and the index just past
@@ -1610,9 +1655,15 @@ mod tests {
                 assert_eq!(tools.can_shell(), shell);
                 let definitions = tools.definitions();
                 assert_eq!(names(&tools), {
-                    let mut expected = vec!["read_file", "list_dir", "find_files", "grep_search"];
+                    let mut expected = vec![
+                        "read_file",
+                        "list_dir",
+                        "find_files",
+                        "grep_search",
+                        "load_skill",
+                    ];
                     if write {
-                        expected.extend(["write_file", "edit_file"]);
+                        expected.extend(["apply_patch", "write_file", "edit_file"]);
                     }
                     if shell {
                         expected.push("shell");
@@ -3222,7 +3273,10 @@ mod tests {
                 "list_dir",
                 "find_files",
                 "grep_search",
+                "load_skill",
+                "web_search",
                 "web_fetch",
+                "apply_patch",
                 "write_file",
                 "edit_file",
                 "shell"

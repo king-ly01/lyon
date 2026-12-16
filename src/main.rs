@@ -34,6 +34,17 @@ pub struct Chat {
     pub runtime: tokio::runtime::Handle,
 }
 
+impl Chat {
+    fn switch_session(&mut self, next: Option<String>) {
+        if self.id != next {
+            if let Some(previous) = &self.id {
+                self.engine.clear_tasks(previous);
+            }
+            self.id = next;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Execution {
     Auto,
@@ -83,6 +94,15 @@ struct Settings {
 }
 
 impl Settings {
+    fn set_permissions(&mut self, permissions: permissions::Permissions) {
+        self.permissions = permissions;
+        if permissions.mode == permissions::Mode::Plan {
+            self.execution = Execution::Plan;
+        } else if self.execution == Execution::Plan {
+            self.execution = Execution::Auto;
+        }
+    }
+
     /// The engine for these settings: the agent's model and prompt when one is active,
     /// the session's model otherwise.
     fn engine(&self, store: &store::Store) -> Result<engine::Engine> {
@@ -568,6 +588,7 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
         }
         Ok::<_, io::Error>(())
     })?;
+    chat.engine.clear_tasks(&id);
     let text = clean(&answer?);
     if format == Some(Output::Text) {
         writeln!(io::stdout())?;

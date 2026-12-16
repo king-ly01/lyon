@@ -202,7 +202,9 @@ def run(root, server):
     assert silent[0]['type'] == 'thinking' and silent[0]['elapsed_ms'] >= 300
     assert silent[1]['type'] == 'tool_start' and silent[1]['name'] == 'list_dir'
     assert silent[2]['ok'] and '2 entries' in silent[2]['summary']
-    failure = ask('failure', ok=False)[-1]
+    recovered = ask('failure')
+    assert recovered[-1]['type'] == 'result' and recovered[-1]['text'] == ANSWER
+    failure = next(event for event in recovered if event['type'] == 'tool_end')
     assert failure['type'] == 'tool_end' and not failure['ok'] and 'does not exist' in failure['summary']
     safe = ask('safety')
     assert all(s not in str(safe) for s in ['fixture-', 'FAKE_PASS', '\\x1b'])

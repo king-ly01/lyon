@@ -107,6 +107,27 @@ impl Default for Permissions {
 }
 
 impl Permissions {
+    /// Project and in-memory edits cannot lift a global deny. Only the CLI may
+    /// override it, after this step.
+    fn under_global(mut self, global: &Change) -> Self {
+        for (level, policy) in [
+            (&mut self.read, global.read),
+            (&mut self.write, global.write),
+            (&mut self.shell, global.shell),
+            (&mut self.web, global.web),
+            (&mut self.mcp, global.mcp),
+        ] {
+            if policy == Some(Level::Deny) {
+                *level = Level::Deny;
+            }
+        }
+        self
+    }
+
+    pub fn for_panel(self) -> Result<Self> {
+        Ok(self.under_global(&global_change(global_path().ok())?))
+    }
+
     /// These permissions with every field `change` sets replaced.
     pub fn apply(self, change: &Change) -> Self {
         Self {
@@ -248,13 +269,17 @@ pub fn load(workspace: &Path, cli: &Change) -> Result<Permissions> {
     fold(global_path().ok(), project_path(workspace), cli)
 }
 
+fn global_change(path: Option<PathBuf>) -> Result<Change> {
+    path.as_deref().map_or_else(|| Ok(Change::default()), read)
+}
+
 fn fold(global: Option<PathBuf>, project: PathBuf, cli: &Change) -> Result<Permissions> {
-    let mut permissions = Permissions::default();
-    if let Some(global) = &global {
-        permissions = permissions.apply(&read(global)?);
-    }
-    permissions = permissions.apply(&read(&project)?);
-    Ok(permissions.apply(cli))
+    let global = global_change(global)?;
+    Ok(Permissions::default()
+        .apply(&global)
+        .apply(&read(&project)?)
+        .under_global(&global)
+        .apply(cli))
 }
 
 fn invalid(path: &Path, reason: &str) -> Box<dyn std::error::Error + Send + Sync> {
@@ -394,6 +419,24 @@ mod tests {
     }
 
     #[test]
+    fn global_denies_survive_project_allow_and_ask_for_every_class() {
+        let dir = Dir::new("deny");
+        let global = file(
+            &dir.0.join(FILE),
+            r#"{"read":"deny","write":"deny","shell":"deny","web":"deny","mcp":"deny"}"#,
+        );
+        let project = file(
+            &project_path(&dir.0),
+            r#"{"read":"ask","write":"allow","shell":"ask","web":"allow","mcp":"allow"}"#,
+        );
+        let expected = Permissions::default().apply(&read(&global).unwrap());
+        assert_eq!(
+            fold(Some(global), project, &Change::default()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn layers_apply_per_field_from_the_global_file_to_the_command_line() {
         let dir = Dir::new("layers");
         let global = file(
@@ -411,12 +454,12 @@ mod tests {
             Permissions {
                 mode: Mode::Plan,
                 read: Level::Allow,
-                write: Level::Allow,
+                write: Level::Deny,
                 shell: Level::Ask,
                 web: Level::Allow,
                 mcp: Level::Deny,
             },
-            "the project wins over the global file field by field"
+            "the project cannot lift a global deny"
         );
         let cli = Change {
             read: Some(Level::Deny),
@@ -427,6 +470,7 @@ mod tests {
             fold(Some(global.clone()), project.clone(), &cli).unwrap(),
             Permissions {
                 read: Level::Deny,
+                write: Level::Allow,
                 ..fold(Some(global.clone()), project.clone(), &empty).unwrap()
             },
             "the command line wins over every file"

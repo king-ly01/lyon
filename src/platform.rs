@@ -133,6 +133,9 @@ mod raw {
     }
 
     unsafe extern "system" {
+        #[link_name = "MoveFileW"]
+        pub(super) fn move_file(from: *const u16, to: *const u16) -> i32;
+
         #[link_name = "GetFileInformationByHandle"]
         fn get_file_information_by_handle(
             handle: *mut c_void,
@@ -140,8 +143,7 @@ mod raw {
         ) -> i32;
     }
 
-    /// The number of names the open file has.
-    pub(super) fn links(file: &File) -> std::io::Result<u32> {
+    fn file_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
         let time = FileTime { low: 0, high: 0 };
         let mut info = BY_HANDLE_FILE_INFORMATION {
             attributes: 0,
@@ -160,7 +162,19 @@ mod raw {
         if unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(info.links)
+        Ok(info)
+    }
+
+    pub(super) fn links(file: &File) -> std::io::Result<u32> {
+        Ok(file_info(file)?.links)
+    }
+
+    pub(super) fn lock_key(file: &File) -> std::io::Result<(u64, u64)> {
+        let info = file_info(file)?;
+        Ok((
+            u64::from(info.volume),
+            (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        ))
     }
 
     /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
@@ -566,6 +580,39 @@ impl Dir {
         }
     }
 
+    /// Used to take a batch's directory locks once each, in a consistent order.
+    #[cfg(unix)]
+    pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
+        let meta = self.file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
+        Ok(raw::lock_key(&open_checked(&self.path, true)?)?)
+    }
+
+    /// Unlike child_or_create, never claims an existing directory for rollback.
+    pub(crate) fn mkdir(&self, name: &str) -> Result<()> {
+        #[cfg(unix)]
+        mkdirat(
+            &self.file,
+            name,
+            Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
+        )?;
+        #[cfg(windows)]
+        std::fs::create_dir(self.below(name)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn rmdir(&self, name: &str) -> Result<()> {
+        #[cfg(unix)]
+        unlinkat(&self.file, name, AtFlags::REMOVEDIR)?;
+        #[cfg(windows)]
+        std::fs::remove_dir(self.below(name)?)?;
+        Ok(())
+    }
+
     /// Replaces `name` below this directory by `content`: a private temporary file is
     /// written, flushed and renamed over the name, so a link planted there is never
     /// followed. `mode` is what the replaced file had, so permissions are kept.
@@ -575,44 +622,19 @@ impl Dir {
         content: &[u8],
         mode: Option<Permissions>,
     ) -> Result<()> {
-        let temporary = temporary_name();
-        let result = (|| -> Result<()> {
-            {
-                #[cfg(unix)]
-                let mut file = File::from(openat(
-                    &self.file,
-                    temporary.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
-                )?);
-                #[cfg(windows)]
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(self.below(temporary.as_str())?)?;
-                file.write_all(content)?;
-                if let Some(mode) = mode {
-                    file.set_permissions(mode)?;
-                }
-                file.sync_all()?;
-            }
-            #[cfg(unix)]
-            renameat(&self.file, temporary.as_str(), &self.file, name.as_ref())?;
-            #[cfg(windows)]
-            std::fs::rename(self.below(temporary.as_str())?, self.below(name)?)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            #[cfg(unix)]
-            let _ = unlinkat(&self.file, temporary.as_str(), AtFlags::empty());
-            #[cfg(windows)]
-            let _ = std::fs::remove_file(self.below(temporary.as_str())?);
+        self.stage(content, mode)?.publish(name.as_ref(), true)
+    }
+
+    pub(crate) fn stage(&self, content: &[u8], mode: Option<Permissions>) -> Result<Staged<'_>> {
+        let name = temporary_name();
+        let mut file = self.create_exclusive(&name)?;
+        let staged = Staged { dir: self, name };
+        file.write_all(content)?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
         }
-        result
+        file.sync_all()?;
+        Ok(staged)
     }
 
     /// A new file `name` below this directory, written through a fresh descriptor that no
@@ -733,6 +755,66 @@ impl Dir {
             return Err("path must name an entry directly below the directory".into());
         }
         Ok(self.path.join(name))
+    }
+}
+
+/// A flushed sibling of the destination. Unpublished names are cleaned on error.
+pub(crate) struct Staged<'a> {
+    dir: &'a Dir,
+    name: String,
+}
+
+impl Staged<'_> {
+    pub(crate) fn keep(mut self) -> String {
+        std::mem::take(&mut self.name)
+    }
+
+    pub(crate) fn publish(&mut self, target: &OsStr, replace: bool) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let dir = self.dir.file();
+            if replace {
+                renameat(dir, self.name.as_str(), dir, target)?;
+            } else {
+                rustix::fs::renameat_with(
+                    dir,
+                    self.name.as_str(),
+                    dir,
+                    target,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )?;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let from = self.dir.below(&self.name)?;
+            let to = self.dir.below(target)?;
+            if replace {
+                std::fs::rename(from, to)?;
+            } else {
+                let wide = |path: &Path| {
+                    path.as_os_str()
+                        .encode_wide()
+                        .chain([0])
+                        .collect::<Vec<_>>()
+                };
+                let (from, to) = (wide(&from), wide(&to));
+                // SAFETY: both paths are nul-terminated and alive for the call.
+                if unsafe { raw::move_file(from.as_ptr(), to.as_ptr()) } == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        self.name.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            let _ = self.dir.remove(&self.name);
+        }
     }
 }
 

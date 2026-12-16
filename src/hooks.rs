@@ -46,6 +46,7 @@ impl HookEvent {
 
 #[derive(Clone, Debug)]
 pub struct Hook {
+    cwd: Option<PathBuf>,
     pub event: HookEvent,
     pub tool: String,
     pub command: String,
@@ -61,6 +62,7 @@ impl Hook {
             return Err(format!("未知字段 {key}"));
         }
         Ok(Self {
+            cwd: None,
             event,
             tool: text(object.get("tool"), "tool", TOOL_LIMIT)?,
             command: text(object.get("command"), "command", COMMAND_LIMIT)?,
@@ -89,6 +91,12 @@ pub fn through_linked_directory(path: &Path) -> bool {
 }
 
 impl Hooks {
+    pub(crate) fn in_workspace(mut self, root: &Path) -> Self {
+        for hook in &mut self.hooks {
+            hook.cwd = Some(root.to_owned());
+        }
+        self
+    }
     /// Reads `hooks.json` below the configuration root; a missing file means no hooks. Only
     /// a plain single-link regular file is accepted, at most 64 KiB.
     pub fn load(path: &Path) -> Result<Self> {
@@ -226,6 +234,9 @@ fn refused(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
 /// counts as one that refused: the tool is blocked rather than running unhooked.
 fn spawn(program: &str, hook: &Hook, tool: &str) -> std::result::Result<Child, String> {
     let mut command = tokio::process::Command::new(program);
+    if let Some(root) = &hook.cwd {
+        command.current_dir(root);
+    }
     #[cfg(unix)]
     command.args(["-c", &hook.command]).env_clear();
     #[cfg(windows)]

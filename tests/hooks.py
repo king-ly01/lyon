@@ -75,9 +75,10 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     # --add-dir: the alias and the absolute prefix reach the added directory, traversal does not.
     server.script = [tool('read_file', dict(path='@extra/notes.txt'), 'a'),
                      tool('read_file', dict(path='@extra/../secret'), 'b')]
-    p = run('-p', 'read the notes', '--add-dir', 'extra', ok=False)
-    assert 'cannot traverse parents' in p.stderr, p.stderr
-    first, second = take(2)
+    p = run('-p', 'read the notes', '--add-dir', 'extra')
+    assert 'done' in p.stdout
+    first, second, third = take(3)
+    assert outputs(third) == ['extra notes', 'tool error (read_file): path must be relative and cannot traverse parents']
     assert 'tools' in first, 'an added directory brings read access along'
     assert first['messages'] == [dict(role='user', content='read the notes')]
     assert outputs(second) == ['extra notes'], second
@@ -87,9 +88,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     assert 'done' in run('-p', 'read twice', '--add-dir', str(extra)).stdout
     assert [outputs(body) for body in take(3)[1:]] == [['extra notes'], ['extra notes', 'extra notes']]
     server.script = [tool('read_file', dict(path='@extra/../secret'), 'a')]
-    p = run('-p', 'traverse', '--add-dir', 'extra', ok=False)
-    assert 'cannot traverse parents' in p.stderr and not (extra / 'notes.txt').is_symlink()
-    assert len(take(1)) == 1
+    p = run('-p', 'traverse', '--add-dir', 'extra')
+    assert 'done' in p.stdout and not (extra / 'notes.txt').is_symlink()
+    assert outputs(take(2)[1]) == ['tool error (read_file): path must be relative and cannot traverse parents']
     # A symlinked target, a file, and a duplicate are refused at startup.
     for target, message in (('link', '附加目录不能是符号链接'), ('secret', '附加目录不存在或不是目录')):
         p = run('-p', 'x', '--add-dir', target, ok=False)

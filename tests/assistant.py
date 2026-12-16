@@ -165,7 +165,7 @@ def check(binary, server, mode):
             assert not (root / 'denied').exists()
         run('--dangerously-skip-permissions', '--mode', 'plan', '-p', 'deny', ok=False)
         names = {t['function']['name'] for t in server.requests[-1]['tools']}
-        assert names == {'read_file', 'list_dir', 'find_files', 'grep_search', 'recall_memory'}
+        assert names == {'read_file', 'list_dir', 'find_files', 'grep_search', 'recall_memory', 'load_skill', 'read_tasks'}
         assert not (root / 'denied').exists()
         run('--allow-write', '-p', 'store-probe')
         assert server.requests[-1]['messages'][-1]['role'] == 'tool'

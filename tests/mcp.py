@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -216,6 +217,7 @@ def check(binary, port):
         env = dict(HOME=directory, XDG_CONFIG_HOME=str(root / 'config'),
                    XDG_DATA_HOME=str(root / 'data'), XDG_CACHE_HOME=str(root / 'cache'),
                    PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='dumb',
+                   LYON_RUST_STORE=str(root / 'store.db'),
                    LYON_RUST_MODEL='mcp-test', LYON_RUST_BASE_URL='http://127.0.0.1:%d/v1' % port,
                    LYON_RUST_API_KEY='SECRET_KEY', SECRET_PARENT='SECRET_PARENT',
                    MCP_TOKEN='SECRET_PARENT')
@@ -273,6 +275,13 @@ def check(binary, port):
         assert replies[:6] == ['ECHO:hello', 'FAKE_PIDFILE,MCP_TOKEN,PATH', '<unset>', '<unset>',
                                '[redacted]', 'MCP tool error: File not found'], replies
         assert replies[6] == '[image: image/png]\ncaption' and replies[8] == 'pong', replies
+        images = [part['image_url']['url'] for req in requests for msg in req['messages']
+                  if isinstance(msg['content'], list) for part in msg['content'] if part['type'] == 'image_url']
+        assert images == ['data:image/png;base64,AAAA'], images
+        assert 'data:image/' not in result.stdout + result.stderr
+        with sqlite3.connect(root / 'store.db') as db:
+            history = ''.join(row[0] for row in db.execute('select data from messages'))
+            assert '[image: image/png]' in history and 'data:image/' not in history
         assert re.fullmatch(r'spawned \d+', replies[7]), replies
         assert replies[9:12] == ['[redacted]', 'ping ok', 'unsupported -32601'], replies
         assert dead(int(replies[7].split()[1])), 'grandchild outlived Lyon'
@@ -359,8 +368,10 @@ def check(binary, port):
                                       ('rpc_error', 'returned error -32000', 0)):
             write({'fixture': entry('fixture')})
             result, requests, elapsed = run('-p', prompt, SKIP)
-            assert result.returncode == 1 and not result.stdout, (prompt, result.stdout)
-            assert "Lyon: MCP server 'fixture': " + reason in result.stderr, (prompt, result.stderr)
+            assert result.returncode == 0 and 'MCP_DONE ' + prompt in result.stdout, (prompt, result.stdout)
+            failure = requests[-1]['messages'][-1]
+            assert failure['role'] == 'tool' and failure['content'].startswith('tool error (mcp__fixture__'), failure
+            assert reason in failure['content'], failure
             assert 'mcp__fixture__echo' in mcp_tools(requests), prompt
             assert elapsed >= least, (prompt, elapsed)
             if prompt == 'hang':

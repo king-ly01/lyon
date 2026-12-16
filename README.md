@@ -1,4 +1,4 @@
-# Lyon 0.10.0
+# Lyon 0.11.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -70,6 +70,8 @@ cargo test --locked
 
 无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
 
+每个配置可选 `api`。默认 `"chat"` 请求 `<base_url>/chat/completions`。在上例的 `local` 对象内加入 `"api":"responses"` 即可改用 `/v1/responses`。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
+
 `key_file` 和 `key_env` 只能选一个。文件路径必须是绝对路径或以 `~/` 开头。仅接受硬链接数为 1 的普通文件，组和其他用户不能有任何权限，建议设为 `0600` 或 `0400`。路径中不允许符号链接。文件最多 4096 字节，去掉首尾换行后必须是非空的合法 HTTP 头值。`no_proxy` 默认 `false`，设为 `true` 可跳过宿主代理直连模型服务。
 
 ```json
@@ -88,7 +90,9 @@ cargo test --locked
 
 ## 并行编程
 
-批量文件每行一个提示，按完成顺序输出 JSON 行，`line` 从 1 开始。任何任务失败会使进程返回非零退出码。`--jobs` 默认 4，所有工作目录及子任务共享模型请求限额。`--agents N` 允许模型用 `delegate` 一次委派最多 N 个独立子任务（默认关闭，上限 2048）；子任务不能递归委派、写文件或执行命令。合计返回文本上限 4 MiB。
+批量文件每行一个提示，按完成顺序输出 JSON 行，`line` 从 1 开始。任何任务失败会使进程返回非零退出码。`--jobs` 默认 4，所有工作目录及子任务共享模型请求限额。`--agents N` 允许模型用 `delegate` 一次委派最多 N 个独立子任务（默认关闭，上限 2048）。子任务默认只读，不能递归委派或执行 Shell，合计返回文本上限 4 MiB。
+
+`/swarm 任务` 排队一次协作请求，让模型拆分并行任务、调用 `delegate`、汇总结果并验证。未配置并发代理时，该轮临时允许 4 个子任务。需要写文件时，模型可传 `writable: true`。Lyon 检查写权限，要求当前目录是干净的 Git 主工作树根目录，并为每项任务创建独立的临时分支和工作树。成功后，报告包含分支名、路径、文件列表和 `git diff --stat`。改动保留在对应工作树中，尚未提交。用 `git -C <路径> diff HEAD` 查看。委派失败或取消时清理本次临时工作树与分支。
 
 ```sh
 ./target/release/lyon-rust --agents 8 --jobs 4 --allow-read -p '并行检查各模块的测试覆盖'
@@ -98,6 +102,18 @@ cargo test --locked
 批量写入或执行命令必须指定 `--workspaces` 新目录，各行分别使用编号子目录。`--source` 从本地 Git 项目克隆当前分支的已提交内容，省略时目录为空。产物留在各目录，不自动合并。每进程最多同时进行 4 次克隆、64 个文件操作和 16 个 Shell。独立目录不提供操作系统级隔离。
 
 ## 工具权限
+
+工具执行失败时，`tool_end` 的 `ok` 为 `false`。模型会收到脱敏后的 `tool error (工具名): 原因`，可以改用其他工具或解释失败原因。`elapsed_ms` 从审批通过后计算。无需审批或钩子的纯只读调用可并行执行，模型按原顺序收到结果。
+
+| 工具 | 用法与边界 |
+|---|---|
+| `apply_patch` | 需 `write`。`patch` 以 `*** Begin Patch` 和 `*** End Patch` 包围，支持 `*** Add File:`、`*** Update File:`、`*** Delete File:`。`@@` 块以空格、`-`、`+` 标记上下文、删除和新增。只接受主工作区相对路径。先检查整批文件，再逐文件原子替换，发布失败时回滚已完成项。多文件操作不保证掉电事务性。 |
+| `web_search` | 需 `web`。`query` 必填，`max_results` 默认 5，范围 1 至 10。依次尝试已配置的 `SEARXNG_URL`、`TAVILY_API_KEY`、`BRAVE_API_KEY`，无可用结果时回退到 Bing 和 DuckDuckGo 的 HTML。每源限时 10 秒，沿用抓取工具的公网 HTTPS、DNS 固定和 512 KiB 上限。返回编号、标题、网址与摘要。 |
+| `load_skill` | 需 `read`。按 `name` 读取项目或全局技能完整的 `SKILL.md`，上限 1 MiB，优先项目。找不到时列出候选名称。 |
+| `read_tasks` | 无参数。返回当前会话最近一次成功 `update_tasks` 的清单，未设置时返回 `[]`。 |
+| `background_run`、`manage_task` | 需 `shell`。用 `command` 启动后台命令并取得 `task_id`。`action: "list"` 列出任务，`"status"` 或 `"kill"` 还需 `task_id`。可读取退出码和最近 32 KiB 合并输出。切换会话或退出时清理进程树。 |
+
+项目权限文件不能将全局明确设置的 `deny` 放宽为 `ask` 或 `allow`。`/cd`、`/open 目录` 切换前重新读取目标项目权限，显式命令行开关仍优先。
 
 实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问，弹出三行列表：`[1. 允许一次] 本次放行该工具调用`、`2. 本会话允许同类 本会话内自动放行同类工具`、`3. 拒绝 拒绝本次调用`，默认高亮第一行。`↑`/`↓` 移动高亮（首尾循环），Enter 确认高亮行；`1`/`y` 允许一次，`2`/`a` 本会话允许同类，`3`/`n`/Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
 
@@ -111,7 +127,7 @@ cargo test --locked
 
 文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步六行 `mode`、`read`、`write`、`shell`、`web`、`mcp`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部六个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
 
-`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、`web_fetch` 和 MCP。集群 Worker 只调用模型。
+`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
 
 | 参数 | 能力 |
 |---|---|
@@ -120,7 +136,7 @@ cargo test --locked
 | `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。Shell 不受项目目录限制。 |
 | `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
 
-文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入；主目录内的绝对路径也被拒绝，只有 `--add-dir` 附加目录内的绝对路径可用。`--add-dir PATH`（可重复，隐含 `--allow-read`）把目录加入工作区：目录必须是真实目录而非符号链接，经 `openat` 和 `NOFOLLOW` 逐级打开，权限与主目录相同，通过 `@别名/相对路径` 或其绝对路径访问，别名取目录名；`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。输出上限 64 KiB，文件写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。子任务只能使用四个只读文件工具。独立批量工作区不共享项目记忆。
+文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 64 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
 
 `--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`。默认 `none` 省略 `reasoning_effort`。
 
@@ -265,7 +281,7 @@ python3 -I tests/mcp.py target/release/lyon-rust
 python3 -I tests/hooks.py target/release/lyon-rust
 python3 -I tests/live.py target/release/lyon-rust
 python3 -I tests/connect.py target/release/lyon-rust
-python3 -I tests/progress.py target/release/lyon-rust target/progress052.txt
+python3 -I tests/progress.py target/release/lyon-rust target/progress011.txt
 python3 -I tests/delegation.py target/release/lyon-rust 2000
 python3 -I tests/workspaces.py target/release/lyon-rust 2000
 python3 -I tests/users.py target/release/lyon-rust 2000

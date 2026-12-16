@@ -1,4 +1,8 @@
-use crate::{Result, model::Model, platform};
+use crate::{
+    Result,
+    model::{Api, Model},
+    platform,
+};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -86,6 +90,7 @@ pub struct Pending {
 }
 
 struct Profile {
+    api: Option<Api>,
     base_url: String,
     model: String,
     credential: Option<Credential>,
@@ -304,6 +309,7 @@ impl Pending {
         config.profiles.insert(
             name.clone(),
             Profile {
+                api: None,
                 base_url: self.base_url,
                 model: model.to_owned(),
                 credential: stored,
@@ -487,8 +493,16 @@ impl Config {
             }
             let fields = object(
                 value,
-                &["base_url", "model", "key_env", "key_file", "no_proxy"],
+                &[
+                    "base_url", "model", "key_env", "key_file", "no_proxy", "api",
+                ],
             )?;
+            let api = match fields.get("api") {
+                None => None,
+                Some(Value::String(s)) if s == "chat" => Some(Api::Chat),
+                Some(Value::String(s)) if s == "responses" => Some(Api::Responses),
+                Some(_) => return Err("profile api must be chat or responses".into()),
+            };
             let base_url = fields
                 .get("base_url")
                 .and_then(Value::as_str)
@@ -543,6 +557,7 @@ impl Config {
             profiles.insert(
                 name.clone(),
                 Profile {
+                    api,
                     base_url: base_url.into(),
                     model: model.into(),
                     credential,
@@ -568,6 +583,15 @@ impl Config {
             let mut fields = Map::new();
             fields.insert("base_url".into(), json!(profile.base_url));
             fields.insert("model".into(), json!(profile.model));
+            if let Some(api) = profile.api {
+                fields.insert(
+                    "api".into(),
+                    json!(match api {
+                        Api::Chat => "chat",
+                        Api::Responses => "responses",
+                    }),
+                );
+            }
             match &profile.credential {
                 Some(Credential::Env(name)) => {
                     fields.insert("key_env".into(), json!(name));
@@ -633,12 +657,13 @@ impl Config {
         {
             return Err("profile credential must be nonempty and valid for an HTTP header".into());
         }
-        let build = if profile.no_proxy {
-            Model::without_proxy
-        } else {
-            Model::new
-        };
-        let mut model = build(&profile.base_url, key, &profile.model)?;
+        let mut model = Model::configure(
+            &profile.base_url,
+            key,
+            &profile.model,
+            profile.no_proxy,
+            profile.api.unwrap_or_default(),
+        )?;
         model.profile = Some(name.to_owned());
         Ok(model)
     }
@@ -680,6 +705,9 @@ mod tests {
         }
         for (field, bad) in [
             ("api_key", json!("secret-fixture")),
+            ("api", json!("secret-fixture")),
+            ("api", json!(null)),
+            ("api", json!(1)),
             ("key_env", json!("BAD=secret-fixture")),
             ("key_env", json!(null)),
             ("key_env", json!("1BAD")),
@@ -1137,8 +1165,8 @@ mod tests {
         let empty = parse(json!({"profiles":{}})).unwrap();
         assert_eq!(empty.to_value(), json!({"profiles":{}}), "no null default");
         let config = parse(json!({"default":"alpha", "profiles":{
-            "alpha":{"base_url":"https://example.org/v1", "model":"a", "key_env":"A_KEY"},
-            "local":{"base_url":"http://127.0.0.1:11434/v1", "model":"b", "key_file":"/run/secrets/k", "no_proxy":true},
+            "alpha":{"base_url":"https://example.org/v1", "model":"a", "key_env":"A_KEY", "api":"chat"},
+            "local":{"base_url":"http://127.0.0.1:11434/v1", "model":"b", "key_file":"/run/secrets/k", "no_proxy":true,"api":"responses"},
             "plain":{"base_url":"https://other.org/v1", "model":"c"}
         }}))
         .unwrap();
@@ -1149,6 +1177,7 @@ mod tests {
         edited.profiles.insert(
             "alpha-2".into(),
             Profile {
+                api: None,
                 base_url: "https://example.org/v1".into(),
                 model: "a".into(),
                 credential: None,
@@ -1176,6 +1205,9 @@ mod tests {
         let mut round = parse(edited.to_value()).unwrap();
         assert_eq!(round.to_value(), edited.to_value());
         assert_eq!(round.profiles.len(), 3);
+        assert_eq!(round.profiles["local"].api, Some(Api::Responses));
+        assert_eq!(round.profiles["alpha"].api, Some(Api::Chat));
+        assert_eq!(round.profiles["alpha-2"].api, None);
         assert!(matches!(
             round.profiles["alpha"].credential,
             Some(Credential::Env(ref name)) if name == "A_KEY"
@@ -1511,7 +1543,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for _ in 0..requests {
+            for turn in 0..requests {
                 let Ok((mut socket, _)) = listener.accept() else {
                     break;
                 };
@@ -1540,12 +1572,28 @@ mod tests {
                 } else {
                     serde_json::from_slice(&body).unwrap()
                 };
-                let response = if head.starts_with("GET ") {
+                let responses = head.starts_with("POST /v1/responses ");
+                let response = if responses && turn == 0 {
+                    concat!(
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n",
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\"}\n\n",
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"}\"}\n\n",
+                        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\"arguments\":\"{}\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                    )
+                } else if responses {
+                    "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n"
+                } else if head.starts_with("GET ") {
                     r#"{"object":"list","data":[{"id":"b-model"},{"id":"a-model"},{"id":"a-model"}]}"#
                 } else {
                     r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#
                 };
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                let mime = if responses {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
                 tx.send((head, body)).unwrap();
             }
         });
@@ -1554,6 +1602,85 @@ mod tests {
 
     fn captured(rx: &std::sync::mpsc::Receiver<(String, Value)>) -> (String, Value) {
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_profile_replays_images_and_tool_results_across_turns() {
+        let (address, requests) = model_server(3);
+        let config = parse(json!({"default":"test","profiles":{"test":{
+            "api":"responses","base_url":format!("http://{address}/v1/responses"),
+            "no_proxy":true,"key_env":"TEST_KEY","model":"test-model"
+        }}}))
+        .unwrap();
+        let mut model = config
+            .resolve("test", |_| Ok("fixture-key".into()))
+            .unwrap();
+        model.effort = crate::Effort::High;
+        model.project = "project prompt".into();
+        let tools = [
+            json!({"type":"function","function":{"name":"lookup","description":"Look up","parameters":{"type":"object"}}}),
+        ];
+        let mut history = vec![
+            json!({"role":"user","content":[{"type":"text","text":"look"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"low"}}]}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (mut call, usage) = model
+            .complete_with_usage(&history, &tools, &tx)
+            .await
+            .unwrap();
+        assert_eq!((usage.prompt, usage.completion, usage.total()), (5, 2, 7));
+        assert_eq!(
+            call["tool_calls"],
+            json!([{"type":"function","id":"call_1","function":{"name":"lookup","arguments":"{}"}}])
+        );
+        let (head, first) = captured(&requests);
+        assert!(head.starts_with("POST /v1/responses HTTP/1.1"));
+        assert!(
+            head.to_lowercase()
+                .contains("authorization: bearer fixture-key")
+        );
+        assert_eq!(first["model"], "test-model");
+        assert_eq!(first["stream"], true);
+        assert_eq!(first["reasoning"], json!({"effort":"high"}));
+        assert!(first.get("messages").is_none() && first.get("reasoning_effort").is_none());
+        assert_eq!(
+            first["tools"],
+            json!([{"type":"function","name":"lookup","description":"Look up","parameters":{"type":"object"},"strict":false}])
+        );
+        assert_eq!(first["instructions"], "project prompt");
+        assert_eq!(
+            first["input"],
+            json!([{"role":"user","content":[
+            {"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"low"}]}])
+        );
+        call["lyon_elapsed_ms"] = json!(30);
+        history.push(call);
+        history.push(json!({"role":"tool","tool_call_id":"call_1","content":"result"}));
+        let answer = model.complete(&history, &tools, &tx).await.unwrap();
+        assert_eq!(answer, json!({"role":"assistant","content":"ok"}));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            crate::progress::Event::Delta("ok".into())
+        );
+        let (_, second) = captured(&requests);
+        assert_eq!(
+            second["input"][1],
+            json!({"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"})
+        );
+        assert_eq!(
+            second["input"][2],
+            json!({"type":"function_call_output","call_id":"call_1","output":"result"})
+        );
+        history.push(answer);
+        history.push(json!({"role":"user","content":"again"}));
+        model.effort = crate::Effort::None;
+        model.clone().complete(&history, &[], &tx).await.unwrap();
+        let (_, third) = captured(&requests);
+        assert_eq!(third["input"][3], history[3]);
+        assert_eq!(third["input"][4], history[4]);
+        assert!(!third.to_string().contains("lyon_elapsed_ms"));
+        assert!(third.get("tools").is_none() && third.get("reasoning").is_none());
     }
 
     async fn chat(model: &Model) -> Value {

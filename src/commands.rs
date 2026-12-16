@@ -1,3 +1,4 @@
+pub(crate) mod worktree;
 use crate::{Chat, Effort, Execution, Result, label, tools::Tools};
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -78,7 +79,11 @@ fn hardened_git(
         pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
-    let mut git = Command::new("/usr/bin/git");
+    let mut git = Command::new(if cfg!(windows) {
+        "git.exe"
+    } else {
+        "/usr/bin/git"
+    });
     git.current_dir(root)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -873,26 +878,14 @@ pub(crate) async fn mcp_summary(path: PathBuf) -> Result<String> {
 }
 
 fn checklist(messages: &[Value]) -> Result<String> {
-    for msg in messages.iter().rev() {
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            for call in calls.iter().rev() {
-                let f = &call["function"];
-                if f["name"] == "update_tasks" {
-                    let args: Value = serde_json::from_str(
-                        f["arguments"]
-                            .as_str()
-                            .ok_or_else(|| crate::t!("无效任务"))?,
-                    )?;
-                    return Ok(args["tasks"]
-                        .as_array()
-                        .ok_or_else(|| crate::t!("无效任务"))?
-                        .iter()
-                        .map(crate::engine::task_line)
-                        .collect::<Vec<_>>()
-                        .join("\n"));
-                }
-            }
-        }
+    if let Some(tasks) = crate::engine::latest_tasks(messages) {
+        return Ok(tasks
+            .as_array()
+            .ok_or_else(|| crate::t!("无效任务"))?
+            .iter()
+            .map(crate::engine::task_line)
+            .collect::<Vec<_>>()
+            .join("\n"));
     }
     Ok(crate::t!("暂无任务清单").into())
 }
@@ -937,7 +930,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                     arg
                 },
             ))?;
-            chat.id = Some(new.clone());
+            chat.switch_session(Some(new.clone()));
             Ok(crate::t!("已分叉：{new}", new = new))
         }
         "/undo" => {
@@ -1013,8 +1006,9 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             if !root.is_dir() {
                 return Err(crate::t!("不是目录").into());
             }
-            let store = store.in_directory(&root)?;
             let mut next = settings.clone();
+            next.set_permissions(crate::permissions::load(&root, &settings.permission_cli)?);
+            let store = store.in_directory(&root)?;
             // The directories added with --add-dir or /add-dir follow the switch; the one
             // that becomes the main directory is not added a second time.
             next.tools = settings
@@ -1034,9 +1028,9 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             } else {
                 Some(rt.block_on(store.create(crate::t!("项目会话")))?)
             };
+            chat.switch_session(id);
             chat.engine = engine;
             chat.store = store;
-            chat.id = id;
             chat.settings = next;
             let root = crate::platform::display_path(&chat.settings.root);
             Ok(match dropped {
@@ -1366,6 +1360,15 @@ pub(crate) fn handoff_prompt(path: &str) -> String {
 pub(crate) fn boost_prompt(task: &str) -> String {
     crate::t!(
         "{task}\n请以 high 推理强度完成上述任务：先确认理解并列出计划，再逐步执行，严格验证每一步的结果，最后汇报完成情况与未完成项。",
+        task = task
+    )
+}
+
+/// `/swarm <task>`: the task on its first line, then what makes the turn a multi-agent
+/// collaboration, so the queue can headline it by the task alone.
+pub(crate) fn swarm_prompt(task: &str) -> String {
+    crate::t!(
+        "{task}\n请以多代理协作方式完成上述任务：先拆解出可独立并行的子任务，再用 delegate 工具并行委派（需要在隔离工作树中写入时设置 writable: true）；随后汇总各子任务结果并验证关键改动，最后汇报完成情况与剩余事项。",
         task = task
     )
 }
@@ -1887,6 +1890,48 @@ mod tests {
         drop(chat);
         drop(rt);
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cd_and_open_reload_permissions_before_switching_and_keep_cli() -> Result<()> {
+        use crate::permissions::{Level, Mode, project_path};
+        let root = scratch("switch-permissions")?;
+        let other = root.join("other");
+        for dir in [&root, &other] {
+            std::fs::create_dir_all(dir.join(".lyon"))?;
+        }
+        std::fs::write(
+            project_path(&other),
+            r#"{"mode":"plan","write":"deny","web":"deny"}"#,
+        )?;
+        std::fs::write(
+            project_path(&root),
+            r#"{"mode":"auto","shell":"deny","web":"deny"}"#,
+        )?;
+        let (rt, mut chat) = chat(&root)?;
+        chat.settings.permission_cli.web = Some(Level::Allow);
+        execute(&mut chat, "/cd", "other", false)?;
+        assert_eq!(chat.settings.permissions.write, Level::Deny);
+        assert_eq!(chat.settings.permissions.web, Level::Allow);
+        assert!(chat.settings.execution == Execution::Plan);
+        execute(&mut chat, "/open", "..", false)?;
+        let levels = chat.settings.permissions;
+        assert_eq!(levels.shell, Level::Deny);
+        assert_eq!(levels.web, Level::Allow);
+        assert_eq!(levels.mode, Mode::Auto);
+        assert!(chat.settings.execution == Execution::Auto);
+        let id = chat.id.clone();
+        std::fs::write(project_path(&other), "{")?;
+        for name in ["/cd", "/open"] {
+            assert!(execute(&mut chat, name, "other", false).is_err());
+            assert_eq!(chat.id, id);
+            assert_eq!(chat.settings.root, root);
+            assert_eq!(chat.settings.permissions, levels);
+        }
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

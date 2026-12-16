@@ -8,6 +8,15 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt, time::Duration};
 use tokio::sync::mpsc::Sender;
 
+mod responses;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Api {
+    #[default]
+    Chat,
+    Responses,
+}
+
 const LIMIT: usize = 32 * 1024 * 1024;
 const LIST_LIMIT: usize = 2 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,8 +40,14 @@ impl Usage {
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
         value.as_object()?;
         Some(Self {
-            prompt: value["prompt_tokens"].as_u64().unwrap_or(0),
-            completion: value["completion_tokens"].as_u64().unwrap_or(0),
+            prompt: value["prompt_tokens"]
+                .as_u64()
+                .or_else(|| value["input_tokens"].as_u64())
+                .unwrap_or(0),
+            completion: value["completion_tokens"]
+                .as_u64()
+                .or_else(|| value["output_tokens"].as_u64())
+                .unwrap_or(0),
             total: value["total_tokens"].as_u64().unwrap_or(0),
         })
     }
@@ -225,6 +240,7 @@ impl std::error::Error for Status {}
 
 #[derive(Clone)]
 pub struct Model {
+    api: Api,
     pub profile: Option<String>,
     pub(crate) project: String,
     client: Client,
@@ -238,25 +254,34 @@ pub struct Model {
 
 impl Model {
     pub fn new(base: &str, key: Option<String>, name: &str) -> Result<Self> {
-        Self::configure(base, key, name, false)
+        Self::configure(base, key, name, false, Api::Chat)
     }
 
+    #[cfg(test)]
     pub fn without_proxy(base: &str, key: Option<String>, name: &str) -> Result<Self> {
-        Self::configure(base, key, name, true)
+        Self::configure(base, key, name, true, Api::Chat)
     }
 
-    fn configure(base: &str, key: Option<String>, name: &str, no_proxy: bool) -> Result<Self> {
+    pub(crate) fn configure(
+        base: &str,
+        key: Option<String>,
+        name: &str,
+        no_proxy: bool,
+        api: Api,
+    ) -> Result<Self> {
         let mut url = endpoint(base)?;
         require_tls(&url, key.is_some())?;
         if name.trim().is_empty() {
             return Err("invalid model configuration".into());
         }
-        url.set_path(&format!(
-            "{}/chat/completions",
-            url.path().trim_end_matches('/')
-        ));
+        let path = match api {
+            Api::Chat => "chat/completions",
+            Api::Responses => "responses",
+        };
+        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
         let client = build_client(&url, key.is_some(), no_proxy, Duration::from_secs(300))?;
         Ok(Self {
+            api,
             profile: None,
             project: String::new(),
             client,
@@ -374,9 +399,6 @@ impl Model {
         tx: &Sender<Event>,
     ) -> Result<(Value, Usage)> {
         let mut body = json!({"model": self.name, "messages": messages, "stream": true});
-        if self.effort != crate::Effort::None {
-            body["reasoning_effort"] = json!(crate::label(self.effort));
-        }
         let history = body["messages"].as_array_mut().unwrap();
         for msg in history.iter_mut() {
             if let Some(obj) = msg.as_object_mut() {
@@ -389,8 +411,16 @@ impl Model {
         if self.plan {
             history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
+        match self.api {
+            Api::Chat => {
+                if self.effort != crate::Effort::None {
+                    body["reasoning_effort"] = json!(crate::label(self.effort));
+                }
+                if !tools.is_empty() {
+                    body["tools"] = json!(tools);
+                }
+            }
+            Api::Responses => responses::convert(&mut body, tools, self.effort)?,
         }
         let key = self.key.as_deref();
         let mut requested;
@@ -437,6 +467,7 @@ impl Model {
         let mut buffer = Vec::new();
         let mut total = 0usize;
         let mut decoder = Decoder {
+            api: self.api,
             credential: key,
             thought: self
                 .progress
@@ -476,6 +507,11 @@ impl Model {
         if is_json {
             let value: Value =
                 serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
+            if self.api == Api::Responses {
+                decoder.completed(&value, tx).await?;
+                let usage = decoder.usage.unwrap_or_default();
+                return decoder.finish().map(|message| (message, usage));
+            }
             if value.get("error").is_some() {
                 return Err("model returned an error".into());
             }
@@ -701,6 +737,9 @@ fn reject_echo(value: &Value, credential: Option<&str>) -> Result<()> {
 
 #[derive(Default)]
 struct Decoder<'a> {
+    api: Api,
+    event_name: String,
+    text_parts: BTreeMap<(usize, usize), std::ops::Range<usize>>,
     credential: Option<&'a str>,
     pending_text: String,
     thought: Option<Thought>,
@@ -737,20 +776,27 @@ impl Decoder<'_> {
                 self.data.push('\n');
             }
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-        } else if line
-            .strip_prefix("event:")
-            .is_some_and(|v| v.trim() == "error")
-        {
-            return Err("model stream error".into());
+        } else if let Some(name) = line.strip_prefix("event:") {
+            let name = name.trim();
+            if name == "error" || matches!(name, "response.failed" | "response.incomplete") {
+                return Err("model stream error".into());
+            }
+            if self.api == Api::Responses {
+                self.event_name = name.to_owned();
+            }
         }
         Ok(())
     }
 
     async fn event(&mut self, tx: &Sender<Event>) -> Result<()> {
+        let name = std::mem::take(&mut self.event_name);
         if self.data.is_empty() {
             return Ok(());
         }
         let data = std::mem::take(&mut self.data);
+        if self.api == Api::Responses && data == "[DONE]" && self.finished {
+            return Ok(());
+        }
         if self.done {
             return Err("data after model stream end".into());
         }
@@ -759,6 +805,9 @@ impl Decoder<'_> {
             return Ok(());
         }
         let value: Value = serde_json::from_str(&data).map_err(|_| "invalid model stream JSON")?;
+        if self.api == Api::Responses {
+            return self.response_event(&name, &value, tx).await;
+        }
         if let Some(usage) = Usage::from_value(&value["usage"]) {
             self.usage = Some(usage); // the final numbers arrive in the last chunk
         }
@@ -790,22 +839,7 @@ impl Decoder<'_> {
             }
             if let Some(text) = delta.get("content").filter(|v| !v.is_null()) {
                 let text = text.as_str().ok_or("invalid streamed content")?;
-                self.content.push_str(text);
-                if let Some(key) = self.credential.filter(|s| !s.is_empty()) {
-                    self.pending_text.extend(
-                        text.chars()
-                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
-                    );
-                    let pending = &mut self.pending_text;
-                    if pending.contains(key) {
-                        return Err("model returned a credential".into());
-                    }
-                    let keep = safe_prefix(pending, key);
-                    send_text(tx, &pending[..keep]).await?;
-                    pending.drain(..keep);
-                } else {
-                    send_text(tx, text).await?;
-                }
+                self.text(text, tx).await?;
             }
             if let Some(calls) = delta.get("tool_calls") {
                 for part in calls.as_array().ok_or("invalid streamed tool calls")? {
@@ -842,13 +876,33 @@ impl Decoder<'_> {
         Ok(())
     }
 
+    async fn text(&mut self, text: &str, tx: &Sender<Event>) -> Result<()> {
+        self.content.push_str(text);
+        if let Some(key) = self.credential.filter(|s| !s.is_empty()) {
+            self.pending_text.extend(
+                text.chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+            );
+            let pending = &mut self.pending_text;
+            if pending.contains(key) {
+                return Err("model returned a credential".into());
+            }
+            let keep = safe_prefix(pending, key);
+            send_text(tx, &pending[..keep]).await?;
+            pending.drain(..keep);
+        } else {
+            send_text(tx, text).await?;
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<Value> {
         if !self.done || !self.finished {
             return Err("truncated model stream".into());
         }
         let mut message = json!({"role":"assistant", "content":self.content});
         if !self.calls.is_empty() {
-            if self.calls.keys().copied().ne(0..self.calls.len()) {
+            if self.api == Api::Chat && self.calls.keys().copied().ne(0..self.calls.len()) {
                 return Err("missing streamed tool call".into());
             }
             message["tool_calls"] = Value::Array(self.calls.into_values().collect());
@@ -946,6 +1000,87 @@ mod tests {
             "data: {}\r\n\r\n",
             json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
         )
+    }
+
+    #[tokio::test]
+    async fn responses_stream_and_json_agree_without_duplicate_text_or_calls() {
+        let call = json!({"type":"function_call","name":"lookup","arguments":"{}","call_id":"c"});
+        let response = json!({"status":"completed","error":null,"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":6},"output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]},call
+        ]});
+        let stream = [
+            json!({"type":"response.created"}),
+            json!({"type":"response.output_text.delta","delta":"你"}),
+            json!({"type":"response.output_text.delta","delta":"好"}),
+            json!({"type":"response.output_text.done","text":"你好"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":call}),
+            json!({"type":"response.completed","response":response}),
+        ]
+        .into_iter()
+        .map(|v| format!("data: {v}\r\n\r\n"))
+        .collect::<String>();
+        for (mime, body) in [
+            ("text/event-stream", stream),
+            ("application/json", response.to_string()),
+        ] {
+            let (base, _request, handle) = server("200 OK", mime, body.as_bytes(), true);
+            let model = Model::configure(&base, None, "test", true, Api::Responses).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (message, usage) = model.complete_with_usage(&[], &[], &tx).await.unwrap();
+            assert_eq!(
+                usage,
+                Usage {
+                    prompt: 3,
+                    completion: 2,
+                    total: 6
+                }
+            );
+            assert_eq!(
+                message,
+                json!({"role":"assistant","content":"你好","tool_calls":[{"type":"function","id":"c","function":{"name":"lookup","arguments":"{}"}}]})
+            );
+            if mime == "text/event-stream" {
+                assert_eq!(rx.try_recv().unwrap(), Event::Delta("你".into()));
+                assert_eq!(rx.try_recv().unwrap(), Event::Delta("好".into()));
+            } else {
+                assert_eq!(rx.try_recv().unwrap(), Event::Delta("你好".into()));
+            }
+            assert!(rx.try_recv().is_err());
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_reject_failures_truncation_and_reflected_credentials() {
+        for body in [
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"x\",\"arguments\":\"{}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"fixture-secret\"}}}\n\n",
+            "data: {\"type\":\"response.incomplete\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"status\":\"incomplete\",\"call_id\":\"c\",\"name\":\"x\",\"arguments\":\"{}\"}]}}\n\n",
+            "data: {\"type\":\"error\",\"message\":\"fixture-secret\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: [DONE]\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture-\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"secret\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"fixture-secret\",\"arguments\":\"{}\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"x\",\"arguments\":\"[]\"}]}}\n\n",
+        ] {
+            let (base, _request, handle) =
+                server("200 OK", "text/event-stream", body.as_bytes(), false);
+            let model = Model::configure(
+                &base,
+                Some("fixture-secret".into()),
+                "test",
+                false,
+                Api::Responses,
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+            assert!(!error.contains("fixture"));
+            while let Ok(event) = rx.try_recv() {
+                assert_eq!(event, Event::Delta("partial".into()));
+            }
+            handle.join().unwrap();
+        }
     }
 
     #[tokio::test]

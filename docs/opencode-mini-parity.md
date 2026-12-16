@@ -1,6 +1,20 @@
 # OpenCode Mini → Lyon slash command parity
 
-Baseline: installed OpenCode Mini 2.3.2, `/home/ubuntu`, unfiltered `/` menu captured page by page in tmux: 69 entries. The menu combines built-in commands with the current OpenCode configuration; it is not a version-independent command count. Four of the entries come from the local config: `/codex-handoff-create`, `/codex-handoff-resume`, `/poteto-mode`, `/setup-pstack`. Lyon 0.10.0 has 60 of the 69 names (0.8.0 had 59, 0.7.0 had 49, up from 44); this is not a behavioral parity count.
+The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.11.0 recognizes 61 of those names. A shared name does not imply identical behavior.
+
+## 0.11.0 tools and delegation
+
+`/swarm <task>` queues one collaboration turn. It asks the model to split independent tasks, call `delegate`, verify the results and report them. The turn uses the configured agent limit or four when delegation is off. `delegate` defaults to read-only. With write approval and a clean Git root, `writable: true` gives each child a separate branch and working directory. Successful edits stay uncommitted in those directories. Failures and cancellation trigger cleanup.
+
+| Tool behavior | Lyon 0.11.0 |
+| --- | --- |
+| Patch and search | `apply_patch` validates the complete batch before writing. `web_search` uses configured JSON services or bounded HTTPS HTML fallback. |
+| Checklist and skills | `read_tasks` reads successful `update_tasks` calls. `load_skill` reads a project or global skill by name. |
+| Background commands | `background_run` and `manage_task` provide session-local start, list, status and kill operations. |
+| Execution | Read-only batches can overlap. Results keep their original order. A failed tool returns an error to the model. Approval time is excluded. |
+| Model transport | A profile can select `chat` or `responses`. MCP images travel in the next request only. Saved tool messages contain placeholders. |
+
+Project permission files cannot override explicit global denials. Workspace switches reload the destination policy.
 
 ## 0.10.0 batch
 
@@ -42,7 +56,6 @@ The same batch removes the harsh replies: an unknown `/name` suggests the neares
 
 | Commands | What needs to be implemented or decided |
 | --- | --- |
-| `/swarm` | Fan-out over subagents with isolation; Lyon's `delegate` subtasks are the nearest piece, but there is no worker pool or worktree isolation. |
 | `/pair`, `/web`, `/restart`, `/highlights` | Expose equivalent operations where Lyon has the relevant service and release infrastructure. Do not restart or upgrade OpenCode as a substitute. |
 
 ## Already named in Lyon
@@ -51,7 +64,7 @@ The original overlap was 44 names; this is not a count of commands with equivale
 
 `/agents` `/btw` `/cd` `/clear` `/compact` `/connect` `/context` `/continue` `/copy` `/cost` `/diff` `/effort` `/exit` `/export` `/forget` `/fork` `/goal` `/help` `/history` `/mcps` `/memory` `/models` `/new` `/q` `/queue` `/quit` `/read` `/redo` `/remember` `/rename` `/review` `/sessions` `/settings` `/skills` `/stats` `/status` `/tasks` `/themes` `/thinking` `/timeline` `/undo` `/usage`.
 
-`/open` and `/resume` complete the original 44; the 0.7.0 batch added `/plugins` (`/plugin`), `/project`, `/projects`, `/open <directory>`, `/debug` and `/variants` as the `/effort` selector; the 0.10.0 batch added `/update`, leaving `/swarm`, `/pair`, `/web`, `/restart` and `/highlights` of the 69 open. The changes above address only the listed behavior. For example, Mini `/read` opens a reply reader while Lyon reads a file, Mini `/clear` opens a fresh session while Lyon clears the visible screen, and Mini `/tasks` manages subagent jobs while Lyon shows task-list output.
+`/open` and `/resume` complete the original 44. Later releases added `/plugins` (`/plugin`), `/project`, `/projects`, `/open <directory>`, `/debug`, `/variants`, `/update` and `/swarm`. Mini `/read` opens a reply reader while Lyon reads a file. Mini `/clear` opens a fresh session while Lyon clears the visible screen. Mini `/tasks` manages subagent jobs while Lyon shows task-list output.
 
 ## Verification
 
