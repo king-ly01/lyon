@@ -1,6 +1,6 @@
 [package]
 name = "lyon-rust"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 publish = false
 
@@ -16,6 +16,7 @@ subtle = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 futures-util = "0.3"
 rustix = { version = "1", features = ["fs", "process"] }
+libc = "0.2"
 
 [profile.release]
 strip = true

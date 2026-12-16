@@ -677,6 +677,13 @@ impl Engine {
         self.planning()
     }
 
+    /// Runs at `effort` whatever the session's setting says; `/boost` builds the engine
+    /// of its one turn this way, and the session's own engine keeps its effort.
+    pub fn effort(mut self, effort: crate::Effort) -> Self {
+        self.effort = effort;
+        self
+    }
+
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
         let mut messages = vec![self.user_message(prompt, &[]).0];
         self.supervise(self.run_messages(&mut messages, &tx, None, None, None))

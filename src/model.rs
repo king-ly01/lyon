@@ -1235,8 +1235,10 @@ mod tests {
         let base = format!("http://{}/v1", server.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let (mut socket, _) = server.accept().unwrap();
+            // Well past the client's own timeout: a loaded machine can schedule the
+            // client's close seconds late, and this thread must still be reading then.
             socket
-                .set_read_timeout(Some(Duration::from_secs(14)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
@@ -1252,7 +1254,9 @@ mod tests {
         let start = std::time::Instant::now();
         let error = Model::list_models(&base, None, true).await.unwrap_err();
         assert_eq!(error.to_string(), "model list timeout (10s)");
-        assert!((9..14).contains(&start.elapsed().as_secs()));
+        // At least the client's timeout, and under the server's: the error above already
+        // pins the wait to the client's own 10 s, this only bounds the scheduling slack.
+        assert!((9..30).contains(&start.elapsed().as_secs()));
         tokio::task::spawn_blocking(move || handle.join().unwrap())
             .await
             .unwrap();

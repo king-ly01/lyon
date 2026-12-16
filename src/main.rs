@@ -1,6 +1,7 @@
 mod agents;
 mod cluster;
 mod commands;
+mod commands_catalog;
 mod context;
 mod engine;
 mod history;

@@ -1,5 +1,6 @@
 mod connect;
 
+use crate::commands_catalog::{Catalog, CustomCommand};
 use crate::progress::Event as Update;
 
 use crate::render::{Markdown, clip, styled};
@@ -31,7 +32,7 @@ pub enum Mode {
 const DEFAULT_HELP_COUNT: usize = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Command {
+pub(crate) enum Command {
     Help,
     Exit,
     Clear,
@@ -53,10 +54,19 @@ enum Command {
     Queue,
     Themes,
     Title,
+    Worktrees,
+    Editor,
+    Terminal,
+    Init,
+    Handoff,
+    Boost,
+    Schedule,
     Local(&'static str),
 }
 
-const COMMANDS: &[(Command, &str, &str)] = &[
+/// Every slash command in menu order. An alias carries the command it stands for, so each
+/// dispatch arm and `/help` entry names the alias by its own row.
+pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Help, "/help", "本地命令帮助；/help 关键词 筛选"),
     (Command::Exit, "/exit", "退出"),
     (Command::Clear, "/clear", "清理当前界面（inline 保留历史）"),
@@ -156,6 +166,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     ),
     (Command::Local("/skills"), "/skills", "列出可用技能"),
     (
+        Command::Local("/skills"),
+        "/skill",
+        "列出可用技能（/skills 别名）",
+    ),
+    (
         Command::Local("/mcps"),
         "/mcps",
         "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除",
@@ -175,6 +190,10 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "查看或修改权限",
     ),
     (Command::Local("/pwd"), "/pwd", "显示当前工作目录"),
+    (Command::Local("/pin"), "/pin", "置顶当前或指定会话"),
+    (Command::Local("/unpin"), "/unpin", "取消置顶"),
+    (Command::Editor, "/editor", "在 $EDITOR 中编辑当前草稿"),
+    (Command::Terminal, "/terminal", "打开 $SHELL，退出后返回"),
     (Command::Plan, "/plan", "排队规划任务：/plan 任务"),
     (Command::Goal, "/goal", "排队目标提示：/goal 目标"),
     (Command::Review, "/review", "排队审查当前改动"),
@@ -192,9 +211,62 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "查看工具钩子（pre_tool / post_tool）",
     ),
     (
+        Command::Local("/hooks"),
+        "/hook",
+        "查看工具钩子（/hooks 别名）",
+    ),
+    (
         Command::Local("/open"),
         "/open",
-        "列出本会话工具读写过的文件",
+        "打开项目目录；无参数列出本会话工具读写过的文件",
+    ),
+    (Command::Local("/project"), "/project", "选择或打开近期项目"),
+    (
+        Command::Local("/projects"),
+        "/projects",
+        "选择或打开近期项目",
+    ),
+    (
+        Command::Local("/debug"),
+        "/debug",
+        "查看本地诊断（不含凭据）",
+    ),
+    (
+        Command::Local("/variants"),
+        "/variants",
+        "查看或选择 Lyon 推理档位",
+    ),
+    (
+        Command::Local("/plugins"),
+        "/plugins",
+        "管理 OpenCode 插件（需显式配置）",
+    ),
+    (
+        Command::Local("/plugin"),
+        "/plugin",
+        "管理 OpenCode 插件（/plugins 别名）",
+    ),
+    (
+        Command::Worktrees,
+        "/worktrees",
+        "管理工作树：list · add <分支> [路径]",
+    ),
+    (
+        Command::Local("/reload"),
+        "/reload",
+        "重新读取模型、技能、Agent、自定义命令与钩子配置",
+    ),
+    (Command::Init, "/init", "分析仓库并生成或更新 LYON.md"),
+    (
+        Command::Handoff,
+        "/handoff",
+        "写交接记录到 docs/handoff/HANDOFF.md",
+    ),
+    (Command::Boost, "/boost", "以 high 推理强度执行一次任务"),
+    (
+        Command::Schedule,
+        "/schedule",
+        "定时发送：<秒数|Nm> <提示词> · list · cancel <编号>",
     ),
     (
         Command::Title,
@@ -203,6 +275,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
     ),
     (Command::Models, "/model", "搜索并切换模型"),
     (Command::Themes, "/theme", "选择终端主题"),
+    (
+        Command::Local("/agents"),
+        "/agent",
+        "自定义 Agent（/agents 别名）",
+    ),
     (Command::Exit, "/q", "退出（/exit 别名）"),
 ];
 
@@ -241,6 +318,8 @@ struct State {
     scroll: Option<usize>,
     title: bool,
     title_text: String,
+    /// The custom commands and skills `/` resolves to besides the table above.
+    catalog: Catalog,
 }
 
 #[derive(Debug, PartialEq)]
@@ -392,6 +471,9 @@ impl HelpTab {
     }
 }
 
+/// What `/pin` puts before a session's title in the picker and the listing.
+const PIN: &str = "\u{1f4cc} ";
+
 #[derive(Debug, PartialEq)]
 struct Picker {
     kind: Pick,
@@ -465,16 +547,25 @@ impl Picker {
         }
     }
 
-    fn sessions(list: Vec<(String, String)>, current: Option<&str>) -> Self {
+    /// The sessions in the store's order: a pinned one carries a pin before its title,
+    /// the current one says so after it.
+    fn sessions(
+        list: Vec<(String, String)>,
+        current: Option<&str>,
+        pinned: &std::collections::BTreeSet<String>,
+    ) -> Self {
         let items = list
             .into_iter()
             .map(|(id, title)| {
                 let title = safe(&title).replace(['\n', '\t'], " ");
-                let label = if Some(id.as_str()) == current {
-                    format!("{title} · 当前")
-                } else {
-                    title
-                };
+                let mut label = String::new();
+                if pinned.contains(&id) {
+                    label.push_str(PIN);
+                }
+                label.push_str(&title);
+                if Some(id.as_str()) == current {
+                    label.push_str(" · 当前");
+                }
                 let note: String = id.chars().take(8).collect();
                 Choice {
                     key: id,
@@ -566,6 +657,23 @@ impl Picker {
 
     fn matches(&self) -> Vec<usize> {
         let query = self.query.to_lowercase();
+        if self.kind == Pick::Session
+            && let Some(title) = query.strip_prefix("title:")
+        {
+            return self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let bare = item.label.strip_prefix(PIN).unwrap_or(&item.label);
+                    bare.strip_suffix(" · 当前")
+                        .unwrap_or(bare)
+                        .to_lowercase()
+                        .contains(title.trim())
+                        .then_some(index)
+                })
+                .collect();
+        }
         if query.is_empty() {
             return (0..self.items.len()).collect();
         }
@@ -679,11 +787,16 @@ impl Picker {
             Pick::Setting(_, title) | Pick::View(title) => title,
             Pick::Help { .. } => unreachable!("handled above"),
         };
+        let cancel = if self.kind == Pick::Session && !self.query.is_empty() {
+            "清搜索"
+        } else {
+            "取消"
+        };
         if rows.is_empty() {
-            return format!("{title}{query} · 无匹配 · Esc 取消");
+            return format!("{title}{query} · 无匹配 · Esc {cancel}");
         }
         if height == 0 {
-            return format!("[{}] · Esc 取消", rows[selected].0);
+            return format!("[{}] · Esc {cancel}", rows[selected].0);
         }
         let confirm = match self.kind {
             Pick::Session => "恢复",
@@ -700,7 +813,7 @@ impl Picker {
             }
         };
         format!(
-            "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc 取消",
+            "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc {cancel}",
             rows.len()
         )
     }
@@ -1099,21 +1212,103 @@ const CLIPBOARD_PROGRAMS: &[&[&str]] = &[
 /// How long `/copy` waits for a clipboard program to accept the text.
 const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The first whitespace-separated word of a line, and the rest of it trimmed.
+fn split(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (name, argument.trim())
+}
+
 fn parse<'a>(
     text: &'a str,
     table: &'static [(Command, &'static str, &'static str)],
 ) -> Option<(Command, &'a str)> {
-    let text = text.trim();
-    let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let (name, argument) = split(text);
     table
         .iter()
         .find(|(_, candidate, _)| *candidate == name)
-        .map(|(command, _, _)| (*command, argument.trim()))
+        .map(|(command, _, _)| (*command, argument))
+}
+
+/// What a line resolves to: a built-in command, a custom command from the catalog, a
+/// skill addressed by its directory name, or nothing.
+enum Resolved<'c, 'a> {
+    Builtin(Command, &'a str),
+    Custom(&'c CustomCommand, &'a str),
+    Skill(&'c crate::context::Skill, &'a str),
+    Unknown(&'a str),
+}
+
+/// One row of the `/` menu: a built-in command by its index in the table, or a custom
+/// command by its index in the catalog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entry {
+    Builtin(usize),
+    Custom(usize),
+}
+
+/// Where each candidate ranks: its name matches the query exactly, starts with it,
+/// contains it, or only its description mentions it.
+#[derive(Default)]
+struct Ranks {
+    exact: Vec<Entry>,
+    prefix: Vec<Entry>,
+    contains: Vec<Entry>,
+    description: Vec<Entry>,
+}
+
+impl Ranks {
+    fn push(&mut self, query: &str, short: &str, description: &str, entry: Entry) {
+        if short == query {
+            self.exact.push(entry);
+        } else if short.starts_with(query) {
+            self.prefix.push(entry);
+        } else if short.contains(query) {
+            self.contains.push(entry);
+        } else if description.to_lowercase().contains(query) {
+            self.description.push(entry);
+        }
+    }
+
+    fn is_named(&self) -> bool {
+        self.exact.is_empty() && self.prefix.is_empty() && self.contains.is_empty()
+    }
 }
 
 impl State {
     fn parse<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> {
         parse(text, self.commands())
+    }
+
+    /// The one resolver behind every `/` dispatch: the built-in table with its aliases
+    /// first, then the catalog's custom commands by name, then its skills by directory
+    /// name. A snapshot offers its five built-ins only.
+    fn resolve<'c, 'a>(&'c self, text: &'a str) -> Resolved<'c, 'a> {
+        if let Some((command, argument)) = self.parse(text) {
+            return Resolved::Builtin(command, argument);
+        }
+        let (name, argument) = split(text);
+        if !self.snapshot
+            && let Some(stem) = name.strip_prefix('/')
+        {
+            if let Some(custom) = self
+                .catalog
+                .custom
+                .iter()
+                .find(|custom| custom.name == stem)
+            {
+                return Resolved::Custom(custom, argument);
+            }
+            if let Some(skill) = self.catalog.skills.iter().find(|skill| skill.dir == stem) {
+                return Resolved::Skill(skill, argument);
+            }
+        }
+        Resolved::Unknown(name)
+    }
+
+    /// The soft reply to a name that resolved to nothing.
+    fn unknown(&self, name: &str) -> String {
+        unknown(name, self.commands(), &self.catalog)
     }
 
     fn commands(&self) -> &'static [(Command, &'static str, &'static str)] {
@@ -1124,7 +1319,7 @@ impl State {
         }
     }
 
-    fn candidates(&self) -> Vec<usize> {
+    fn candidates(&self) -> Vec<Entry> {
         if self.search.is_some()
             || self.picker.is_some()
             || self.mcp.is_some()
@@ -1137,33 +1332,44 @@ impl State {
         let query = self.draft[1..].to_lowercase();
         let commands = self.commands();
         if query.is_empty() {
-            return (0..commands.len()).collect();
+            return (0..commands.len())
+                .map(Entry::Builtin)
+                .chain((0..self.catalog.custom.len()).map(Entry::Custom))
+                .collect();
         }
-        let mut exact = Vec::new();
-        let mut prefix = Vec::new();
-        let mut contains = Vec::new();
-        let mut desc = Vec::new();
-        for (i, (_, name, description)) in commands.iter().enumerate() {
-            let short = name[1..].to_lowercase();
-            if short == query {
-                exact.push(i);
-            } else if short.starts_with(&query) {
-                prefix.push(i);
-            } else if short.contains(&query) {
-                contains.push(i);
-            } else if description.to_lowercase().contains(&query) {
-                desc.push(i);
-            }
+        let mut ranks = Ranks::default();
+        for (index, (_, name, description)) in commands.iter().enumerate() {
+            ranks.push(
+                &query,
+                &name[1..].to_lowercase(),
+                description,
+                Entry::Builtin(index),
+            );
         }
-        let include_desc = !query.is_ascii()
-            || query.len() >= 3
-            || (exact.is_empty() && prefix.is_empty() && contains.is_empty());
-        exact.extend(prefix);
-        exact.extend(contains);
+        for (index, custom) in self.catalog.custom.iter().enumerate() {
+            ranks.push(
+                &query,
+                &custom.name.to_lowercase(),
+                &custom.description,
+                Entry::Custom(index),
+            );
+        }
+        let include_desc = !query.is_ascii() || query.len() >= 3 || ranks.is_named();
+        let mut found = ranks.exact;
+        found.extend(ranks.prefix);
+        found.extend(ranks.contains);
         if include_desc {
-            exact.extend(desc);
+            found.extend(ranks.description);
         }
-        exact
+        found
+    }
+
+    /// The slash name a candidate completes to.
+    fn name(&self, entry: Entry) -> String {
+        match entry {
+            Entry::Builtin(index) => self.commands()[index].1.to_owned(),
+            Entry::Custom(index) => format!("/{}", self.catalog.custom[index].name),
+        }
     }
 
     fn menu(&self) -> Option<Menu> {
@@ -1241,14 +1447,28 @@ impl State {
             Some(Menu::Slash) => self
                 .candidates()
                 .iter()
-                .map(|&index| {
-                    let (_, name, description) = self.commands()[index];
-                    (name.to_owned(), description.to_owned())
+                .map(|&entry| match entry {
+                    Entry::Builtin(index) => {
+                        let (_, name, description) = self.commands()[index];
+                        (name.to_owned(), description.to_owned())
+                    }
+                    Entry::Custom(index) => {
+                        let custom = &self.catalog.custom[index];
+                        (format!("/{}", custom.name), custom.description.clone())
+                    }
                 })
                 .collect(),
             Some(Menu::Mention { query, .. }) => self.mentions(&query),
             None => Vec::new(),
         }
+    }
+
+    /// Puts `text` in the draft with the cursor at its end, ready to edit and send.
+    fn fill_draft(&mut self, text: String) {
+        self.draft = text;
+        self.cursor = self.draft.len();
+        self.selected = 0;
+        self.history_at = None;
     }
 
     fn insert(&mut self, text: &str) {
@@ -1338,8 +1558,8 @@ impl State {
     fn complete(&mut self, position: usize) {
         match self.menu() {
             Some(Menu::Slash) => {
-                if let Some(index) = self.candidates().get(position) {
-                    self.draft = self.commands()[*index].1.to_owned();
+                if let Some(&entry) = self.candidates().get(position) {
+                    self.draft = self.name(entry);
                     self.completed = true;
                     self.cursor = self.draft.len();
                     self.selected = 0;
@@ -1443,6 +1663,10 @@ impl State {
             self.selected = self.selected.min(count.saturating_sub(1));
             let mut keep = true;
             match key.code {
+                KeyCode::Esc if picker.kind == Pick::Session && !picker.query.is_empty() => {
+                    picker.query.clear();
+                    self.selected = 0;
+                }
                 KeyCode::Esc => keep = false,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => keep = false,
                 KeyCode::Char('u')
@@ -1454,11 +1678,7 @@ impl State {
                 KeyCode::Enter if !reading => {
                     if let Some(choice) = picker.chosen(self.selected).cloned() {
                         if picker.kind == Pick::Skill {
-                            self.draft =
-                                format!("请阅读并遵循技能 {}（{}）：", choice.label, choice.key);
-                            self.cursor = self.draft.len();
-                            self.selected = 0;
-                            self.history_at = None;
+                            self.fill_draft(skill_prompt(&choice.label, &choice.key, ""));
                             return Action::None;
                         }
                         let text = picker.command(&choice.key);
@@ -1698,9 +1918,14 @@ impl State {
                         Some(Menu::Slash) if key.code == KeyCode::Enter => self
                             .candidates()
                             .get(self.selected)
-                            .map(|&index| self.commands()[index])
-                            .filter(|(_, name, _)| *name == self.draft)
-                            .map(|(command, _, _)| Action::Run(command)),
+                            .copied()
+                            .and_then(|entry| {
+                                let name = self.name(entry);
+                                (name == self.draft).then_some(match entry {
+                                    Entry::Builtin(index) => Action::Run(self.commands()[index].0),
+                                    Entry::Custom(_) => Action::Preview(name),
+                                })
+                            }),
                         Some(Menu::Mention { query, .. }) if key.code == KeyCode::Enter => {
                             let exact = self.mentions(query).get(self.selected).is_some_and(
                                 |(label, _)| label.strip_prefix('@') == Some(query.as_str()),
@@ -1766,6 +1991,7 @@ impl State {
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum Job {
     Turn {
         id: String,
@@ -1785,6 +2011,11 @@ enum Job {
         id: String,
         root: std::path::PathBuf,
     },
+    /// One turn at `Effort::High`; the prompt's first line is the task.
+    Boost {
+        id: String,
+        prompt: String,
+    },
 }
 
 impl Job {
@@ -1795,6 +2026,7 @@ impl Job {
             Self::SideQuestion { .. } => "旁问中".to_owned(),
             Self::Plan { .. } => "规划中".into(),
             Self::Review { .. } => "审查中".into(),
+            Self::Boost { .. } => "推进中".to_owned(),
         }
     }
 
@@ -1805,11 +2037,12 @@ impl Job {
             Self::SideQuestion { prompt } => format!("旁问：{}", headline(prompt)),
             Self::Plan { prompt, .. } => format!("规划：{}", headline(prompt)),
             Self::Review { .. } => "审查当前改动".into(),
+            Self::Boost { prompt, .. } => format!("推进：{}", headline(prompt)),
         }
     }
 }
 
-fn headline(text: &str) -> String {
+pub(crate) fn headline(text: &str) -> String {
     let first = text
         .lines()
         .next()
@@ -2072,12 +2305,11 @@ impl Reply {
 fn start_job(chat: &crate::Chat, job: Job) -> Running {
     let (status_tx, notices) = tokio::sync::mpsc::channel(128);
     let (approval_tx, approvals) = tokio::sync::mpsc::channel(8);
-    let engine = if matches!(job, Job::Review { .. }) {
-        chat.engine.clone().reviewing()
-    } else if matches!(job, Job::Plan { .. }) {
-        chat.engine.clone().planning()
-    } else {
-        chat.engine.clone()
+    let engine = match &job {
+        Job::Review { .. } => chat.engine.clone().reviewing(),
+        Job::Plan { .. } => chat.engine.clone().planning(),
+        Job::Boost { .. } => chat.engine.clone().effort(crate::Effort::High),
+        _ => chat.engine.clone(),
     };
     let engine = engine
         .cancellable_job()
@@ -2092,6 +2324,7 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
             Job::Compact { id } => engine.compact(&id, tx).await,
             Job::SideQuestion { prompt } => engine.btw(&prompt, tx).await,
             Job::Plan { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Boost { id, prompt } => engine.turn(&id, &prompt, tx).await,
             Job::Review { id, root } => {
                 let prompt = tokio::task::spawn_blocking(move || crate::commands::review(&root))
                     .await
@@ -2134,6 +2367,179 @@ fn extra(
     let text = crate::commands::execute(chat, name, argument, busy)?;
     if !text.is_empty() {
         line(out, &text)?;
+    }
+    Ok(())
+}
+
+/// `/editor` and `/terminal`: the terminal is suspended while the user's editor or shell
+/// runs in the foreground of it, from `root`. The draft becomes what the editor leaves in
+/// its file; the shell changes nothing. Neither sends anything.
+fn child(
+    terminal: &Terminal,
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    root: &Path,
+    command: Command,
+) -> io::Result<()> {
+    if command == Command::Editor {
+        let mut editor = crate::commands::editor().map_err(io::Error::other)?;
+        editor.current_dir(root);
+        let file = EditorFile::create(&state.draft)?;
+        editor.arg(file.path());
+        let result = terminal.suspend(out, state, || foreground(&mut editor));
+        return edited(out, state, file, result);
+    }
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut shell = std::process::Command::new(shell);
+    shell.current_dir(root);
+    match terminal.suspend(out, state, || foreground(&mut shell)) {
+        Ok(Exited::Code(0)) => line(out, "已返回 Lyon。"),
+        Ok(Exited::Code(code)) => failure(out, &format!("终端以 {code} 退出。")),
+        Ok(Exited::Stopped) => line(out, "终端被挂起，已结束。"),
+        Err(error) => failure(out, &format!("无法启动终端：{error}")),
+    }
+}
+
+/// The soft reply to a slash name no command answers to: the nearest few of the table's
+/// names and of the catalog's custom commands, when some are near enough.
+fn unknown(name: &str, table: &[(Command, &str, &str)], catalog: &Catalog) -> String {
+    let mut names: Vec<String> = table
+        .iter()
+        .map(|(_, name, _)| (*name).to_owned())
+        .collect();
+    names.extend(
+        catalog
+            .custom
+            .iter()
+            .map(|custom| format!("/{}", custom.name)),
+    );
+    crate::commands_catalog::unknown(name, &names)
+}
+
+/// The prompt `/skills` and `/<skill>` fill the draft with or send: the skill's name and
+/// its file, then the arguments.
+fn skill_prompt(name: &str, path: &str, argument: &str) -> String {
+    format!("请阅读并遵循技能 {name}（{path}）：{argument}")
+}
+
+/// What a command says when there is no session yet, in place of the failure each one
+/// would otherwise report; `None` for the commands that need no session.
+fn empty_session(command: Command, compact_bytes: usize) -> Option<String> {
+    Some(match command {
+        Command::Local("/usage" | "/stats" | "/cost") => {
+            crate::commands::stats_line(0, 0, &crate::model::Usage::default(), 0)
+        }
+        Command::Local("/context") => crate::commands::context_line(0, 0, compact_bytes),
+        Command::Local("/tasks") => "当前暂无任务清单".to_owned(),
+        Command::Timeline
+        | Command::History
+        | Command::Copy
+        | Command::Compact
+        | Command::Local("/undo" | "/redo" | "/export" | "/fork" | "/rename") => {
+            "当前还没有对话记录，发送一条消息后即可使用".to_owned()
+        }
+        _ => return None,
+    })
+}
+
+/// `/reload`: rereads what the session caches, from the configuration directory for the
+/// hooks, agents and models and from the project for the commands and skills. Nothing
+/// replaces anything until every source was read: the models first, then the hooks and
+/// agents, and the catalog last. A failing read is reported with the previous hooks,
+/// agents and catalog all in place. The line reports real counts.
+fn reload(chat: &mut crate::Chat, catalog: &mut Catalog) -> Result<String> {
+    let models = crate::profiles::choices()?.len();
+    let agents = crate::commands::reload(
+        chat,
+        crate::hooks::path().ok().as_deref(),
+        crate::agents::global_dir().ok().as_deref(),
+    )?;
+    *catalog = Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
+    Ok(reloaded(
+        models,
+        catalog.skills.len(),
+        agents,
+        catalog.custom.len(),
+    ))
+}
+
+/// The `/reload` report: how many of each the session can see after rereading.
+fn reloaded(models: usize, skills: usize, agents: usize, custom: usize) -> String {
+    format!("已重载配置：{models} 模型 · {skills} 技能 · {agents} Agent · {custom} 自定义命令")
+}
+
+/// Queues `text` as a user turn; a full queue keeps it in the draft instead.
+fn enqueue(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    chat: &mut crate::Chat,
+    queue: &mut std::collections::VecDeque<Job>,
+    text: String,
+) -> Result<()> {
+    if queue.len() >= 8 {
+        state.draft = text;
+        state.cursor = state.draft.len();
+        failure(out, "队列已满（8）；输入已保留，请稍后发送。")?;
+        return Ok(());
+    }
+    queue_job(out, chat, queue, text, |id, prompt| Job::Turn {
+        id,
+        prompt,
+    })
+}
+
+/// Queues a turn after the room check: the session it belongs to, the line the user
+/// sees for it, and the job the queue holds, built from the session and that line.
+fn queue_job(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    queue: &mut std::collections::VecDeque<Job>,
+    text: String,
+    job: impl FnOnce(String, String) -> Job,
+) -> Result<()> {
+    let id = get_or_create_session(chat, &text)?;
+    user_line(out, &text)?;
+    // The engine already holds the `-f` files for this turn; a later rebuild
+    // (`/models`, `/connect`, `/cd`) must not attach them a second time.
+    chat.settings.files.clear();
+    queue.push_back(job(id, text));
+    Ok(())
+}
+
+/// `/boost <任务>`: without a task, the usage line. Otherwise the task is queued as one
+/// turn of high effort, shown as `推进：任务`; the session's own effort stays as it was,
+/// and a full queue refuses like the other queued commands, without touching the draft.
+/// An active agent that fixes its own effort has it over the turn's, as for every turn;
+/// the line after the queued one then says that, so `high` is not expected in vain.
+fn boost(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    queue: &mut std::collections::VecDeque<Job>,
+    argument: &str,
+) -> Result<()> {
+    let task = argument.trim();
+    if task.is_empty() {
+        return line(out, "用法：/boost <任务>").map_err(Into::into);
+    }
+    if queue.len() >= 8 {
+        return Err("队列已满（8）".into());
+    }
+    let prompt = crate::commands::boost_prompt(task);
+    queue_job(
+        out,
+        chat,
+        queue,
+        format!("推进：{task}"),
+        move |id, _| Job::Boost { id, prompt },
+    )?;
+    if let Some(effort) = chat.engine.agent().and_then(|agent| agent.effort) {
+        let effort = crate::label(effort);
+        line(
+            out,
+            &format!("当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。"),
+        )?;
     }
     Ok(())
 }
@@ -2522,7 +2928,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     })?;
     let shutdown = chat.runtime.spawn(async move { terminate.recv().await });
-    let _guard = Terminal::enter(mode, color, true)?;
+    let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
@@ -2532,6 +2938,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         live: true,
         tools: chat.settings.tools.clone(),
         scrollable: color && mode == Mode::Alternate,
+        catalog: Catalog::load(&chat.settings.root, chat.settings.tools.as_ref()),
         ..State::default()
     };
     if state.scrollable && mouse_enabled() {
@@ -2545,6 +2952,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
     let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut reply = Reply::default();
     let mut input_changed = true;
+    // The `/schedule` timers, and the prompts that fired while the screen was busy or
+    // the queue full; they go out as soon as neither holds.
+    let mut schedule = crate::commands::Schedule::new();
+    let mut pending: Vec<(u64, String)> = Vec::new();
     loop {
         if shutdown.is_finished() {
             return Err("已终止".into());
@@ -2636,6 +3047,33 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
             }
         }
+        // A timer that fired leaves the schedule at once; its prompt waits in `pending`
+        // while a picker, an approval, the provider list or the MCP panel is open, or
+        // the queue is full, so the draft is never touched for it.
+        while let Ok(id) = schedule.fired.try_recv() {
+            if let Some(prompt) = schedule.take(id) {
+                pending.push((id, prompt));
+            }
+        }
+        if !pending.is_empty()
+            && queue.len() < 8
+            && state.picker.is_none()
+            && state.approval.is_none()
+            && state.connect.is_none()
+            && state.mcp.is_none()
+        {
+            close_menu(&mut out, &mut state)?;
+            out.restore()?;
+            reply.interrupt(&mut out)?;
+            while queue.len() < 8 && !pending.is_empty() {
+                let (id, prompt) = pending.remove(0);
+                line(&mut out, &format!("定时任务 #{id} 触发"))?;
+                enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+            }
+            // The queued prompt starts on the next pass.
+            input_changed = true;
+            continue;
+        }
         if state.connect.is_some() {
             redraw |= harvest_connect(&mut out, &mut state)?;
         }
@@ -2655,16 +3093,27 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             draw_input_row(&mut out, &mut state)?;
         }
         input_changed = false;
-        if !event::poll(std::time::Duration::from_millis(
-            if running.is_some()
-                || state.connect.as_ref().is_some_and(Connect::discovering)
-                || state.mcp.as_ref().is_some_and(McpPanel::loading)
-            {
-                8
-            } else {
-                200
-            },
-        ))? {
+        let wait = if running.is_some()
+            || state.connect.as_ref().is_some_and(Connect::discovering)
+            || state.mcp.as_ref().is_some_and(McpPanel::loading)
+        {
+            8
+        } else {
+            200
+        };
+        // No later than the next timer, so a fired prompt goes out on time.
+        let wait = schedule.next_deadline().map_or(wait, |deadline| {
+            wait.min(
+                u64::try_from(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(wait),
+            )
+            .max(1)
+        });
+        if !event::poll(std::time::Duration::from_millis(wait))? {
             continue;
         }
         let event = event::read()?;
@@ -2823,31 +3272,47 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             }
             let (command, argument) = match action {
                 Action::Run(command) => (Some(command), String::new()),
-                Action::Preview(text) if text.starts_with('/') => match state.parse(&text) {
-                    Some((command, argument)) => (Some(command), argument.to_owned()),
-                    None => {
-                        failure(&mut out, "未知本地命令。输入 /help 查看帮助。")?;
+                Action::Preview(text) if text.starts_with('/') => match state.resolve(&text) {
+                    Resolved::Builtin(command, argument) => (Some(command), argument.to_owned()),
+                    Resolved::Custom(custom, argument) => {
+                        // `/name args` sends the expanded body at once; `/name` only fills
+                        // the draft, for the arguments to be typed and the prompt edited.
+                        let prompt = custom.prompt(argument);
+                        if argument.is_empty() {
+                            state.fill_draft(prompt);
+                        } else {
+                            enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+                        }
+                        return Ok(());
+                    }
+                    Resolved::Skill(skill, argument) => {
+                        let prompt = skill_prompt(&skill.name, &skill.location, argument);
+                        if argument.is_empty() {
+                            state.fill_draft(prompt);
+                        } else {
+                            enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
+                        }
+                        return Ok(());
+                    }
+                    Resolved::Unknown(name) => {
+                        let text = state.unknown(name);
+                        line(&mut out, &text)?;
                         return Ok(());
                     }
                 },
                 Action::Preview(text) if !text.is_empty() => {
-                    if queue.len() >= 8 {
-                        state.draft = text;
-                        state.cursor = state.draft.len();
-                        failure(&mut out, "队列已满（8）；输入已保留，请稍后发送。")?;
-                        return Ok(());
-                    }
-                    let id = get_or_create_session(&mut chat, &text)?;
-                    user_line(&mut out, &text)?;
-                    // The engine already holds the `-f` files for this turn; a later rebuild
-                    // (`/models`, `/connect`, `/cd`) must not attach them a second time.
-                    chat.settings.files.clear();
-                    queue.push_back(Job::Turn { id, prompt: text });
-                    return Ok(());
+                    return enqueue(&mut out, &mut state, &mut chat, &mut queue, text);
                 }
                 _ => return Ok(()),
             };
-            match command.unwrap() {
+            let command = command.unwrap();
+            if chat.id.is_none()
+                && let Some(text) = empty_session(command, chat.settings.compact_bytes)
+            {
+                line(&mut out, &text)?;
+                return Ok(());
+            }
+            match command {
                 Command::Exit => (),
                 Command::Status => {
                     line(
@@ -2889,7 +3354,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     line(&mut out, "正在发现 MCP 工具…")?;
                 }
                 Command::Local("/mcp") => extra(&mut out, &mut chat, "/mcps", &argument, busy)?,
-                Command::Local("/effort") if color && argument.is_empty() => {
+                Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
                     let current = crate::label(chat.settings.effort);
                     open_picker(
                         &mut state,
@@ -2928,21 +3393,45 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }));
                     open_picker(&mut state, picker);
                 }
+                Command::Local("/project" | "/projects") if color && argument.is_empty() => {
+                    let mut picker = Picker::setting("/project", "近期项目", &[], "");
+                    picker.items = chat
+                        .runtime
+                        .block_on(chat.store.projects())?
+                        .into_iter()
+                        .filter(|path| {
+                            std::path::Path::new(path).is_dir()
+                                && path.trim() == path
+                                && !path.chars().any(char::is_control)
+                        })
+                        .map(|path| Choice {
+                            note: if std::path::Path::new(&path) == chat.settings.root {
+                                "当前".into()
+                            } else {
+                                String::new()
+                            },
+                            label: path.clone(),
+                            key: path,
+                        })
+                        .collect();
+                    if picker.items.is_empty() {
+                        line(&mut out, "尚无可打开的近期项目。用法：/project 目录")?;
+                    } else {
+                        open_picker(&mut state, picker);
+                    }
+                }
                 Command::Local(
-                    name @ ("/hooks" | "/permissions" | "/context" | "/diff" | "/tasks"),
+                    name @ ("/hooks" | "/permissions" | "/context" | "/diff" | "/tasks" | "/debug"),
                 ) if color && argument.is_empty() => {
                     let title = match name {
                         "/hooks" => "Hooks",
                         "/permissions" => "当前权限（只读）",
                         "/context" => "上下文",
                         "/diff" => "工作区变更",
+                        "/debug" => "本地诊断",
                         _ => "Tasks",
                     };
-                    let text = if chat.id.is_none() && name == "/tasks" {
-                        "暂无任务清单".into()
-                    } else {
-                        crate::commands::execute(&mut chat, name, &argument, busy)?
-                    };
+                    let text = crate::commands::execute(&mut chat, name, &argument, busy)?;
                     open_picker(&mut state, Picker::view(title, text));
                 }
                 Command::Local("/skills") if color => {
@@ -2957,6 +3446,14 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         state.picker = Some(Picker::skills(list, argument));
                         state.selected = 0;
                     }
+                }
+                Command::Local("/reload") => match reload(&mut chat, &mut state.catalog) {
+                    Ok(text) => line(&mut out, &text)?,
+                    Err(error) => failure(&mut out, &error.to_string())?,
+                },
+                Command::Worktrees => extra(&mut out, &mut chat, "/worktrees", &argument, busy)?,
+                Command::Editor | Command::Terminal => {
+                    child(&guard, &mut out, &mut state, &chat.settings.root, command)?
                 }
                 Command::Local(name) => extra(&mut out, &mut chat, name, &argument, busy)?,
                 Command::Timeline => {
@@ -2997,8 +3494,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                 }
                 Command::List => {
+                    let pinned = chat.store.pinned()?;
                     for (id, title) in chat.runtime.block_on(chat.store.list())? {
-                        line(&mut out, &format!("{}\t{}", safe(&id), safe(&title)))?;
+                        let pin = if pinned.contains(&id) { PIN } else { "" };
+                        line(&mut out, &format!("{pin}{}\t{}", safe(&id), safe(&title)))?;
                     }
                 }
                 Command::New | Command::Resume | Command::Continue if busy => {
@@ -3016,7 +3515,8 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     if sessions.is_empty() {
                         return Err("没有可恢复的会话".into());
                     }
-                    state.picker = Some(Picker::sessions(sessions, chat.id.as_deref()));
+                    let pinned = chat.store.pinned()?;
+                    state.picker = Some(Picker::sessions(sessions, chat.id.as_deref(), &pinned));
                 }
                 Command::Resume | Command::Continue => {
                     let id = if argument.is_empty() || argument == "latest" {
@@ -3138,6 +3638,49 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         prompt: prompt.to_owned(),
                     });
                 }
+                Command::Init => {
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    queue_job(
+                        &mut out,
+                        &mut chat,
+                        &mut queue,
+                        "初始化：分析仓库并生成或更新 LYON.md".to_owned(),
+                        |id, _| Job::Turn {
+                            id,
+                            prompt: crate::commands::init_prompt(),
+                        },
+                    )?;
+                }
+                Command::Handoff => {
+                    // The path is checked before anything is sent.
+                    let path = match crate::commands::handoff_path(&chat.settings.root, &argument) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            line(&mut out, &error.to_string())?;
+                            return Ok(());
+                        }
+                    };
+                    if queue.len() >= 8 {
+                        return Err("队列已满（8）".into());
+                    }
+                    let prompt = crate::commands::handoff_prompt(&path);
+                    queue_job(
+                        &mut out,
+                        &mut chat,
+                        &mut queue,
+                        format!("交接记录：{path}"),
+                        move |id, _| Job::Turn { id, prompt },
+                    )?;
+                }
+                Command::Boost => boost(&mut out, &mut chat, &mut queue, &argument)?,
+                Command::Schedule => {
+                    let text = crate::commands::schedule(&mut schedule, &chat.runtime, &argument);
+                    for text in text.split('\n') {
+                        line(&mut out, text)?;
+                    }
+                }
                 Command::Queue if argument.eq_ignore_ascii_case("clear") => {
                     let count = queue.len();
                     queue.clear();
@@ -3163,6 +3706,11 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         }
         state.tools.clone_from(&chat.settings.tools);
         state.mentions = None;
+        // `/cd` and `/project` moved the session: the project's commands and skills
+        // are the new directory's from the next keystroke on.
+        if state.catalog.root != chat.settings.root {
+            state.catalog = Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
+        }
         if exiting {
             drop(running);
             line(&mut out, "已退出。")?;
@@ -3191,14 +3739,21 @@ impl Terminal {
             color,
             paste_enabled: live,
         };
-        if !color {
-            if live {
+        guard.setup()?;
+        Ok(guard)
+    }
+
+    /// The sequences that put the terminal in Lyon's hands: `enter` and the return
+    /// from `suspend` both go through here.
+    fn setup(&self) -> io::Result<()> {
+        if !self.color {
+            if self.paste_enabled {
                 execute!(io::stdout(), EnableBracketedPaste)?;
             }
-            return Ok(guard);
+            return Ok(());
         }
         let mut out = io::stdout();
-        if mode == Mode::Alternate {
+        if self.mode == Mode::Alternate {
             execute!(
                 out,
                 EnterAlternateScreen,
@@ -3212,7 +3767,74 @@ impl Terminal {
         } else {
             execute!(out, EnableBracketedPaste, cursor::Hide)?;
         }
-        Ok(guard)
+        Ok(())
+    }
+
+    /// Hands the terminal to a child for `run`: the prompt row is cleared and the
+    /// terminal released the way `Drop` releases it, `run` gets the foreground, and on
+    /// the way back the terminal is set up again as `enter` did and the transcript
+    /// repainted. The child's own error wins over one that happens on the way back.
+    fn suspend<T>(
+        &self,
+        out: &mut Screen<impl Write>,
+        state: &mut State,
+        run: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        // Leaving a scroll view: the child prints below the transcript's end.
+        state.scroll = None;
+        out.held = false;
+        out.restore()?;
+        if self.color && self.mode == Mode::Inline {
+            if out.column != 0 {
+                // A transcript line still in progress stays; the child starts below it.
+                write!(out, "\r\n")?;
+            }
+            queue!(
+                out.writer,
+                cursor::MoveToColumn(0),
+                Clear(ClearType::FromCursorDown)
+            )?;
+        }
+        out.flush()?;
+        if self.color {
+            let mut stdout = io::stdout();
+            if self.mode == Mode::Alternate {
+                write!(stdout, "\x1b[r")?;
+            }
+            execute!(
+                stdout,
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                cursor::Show
+            )?;
+            if self.mode == Mode::Alternate {
+                execute!(stdout, LeaveAlternateScreen)?;
+            }
+        } else if self.paste_enabled {
+            execute!(io::stdout(), DisableBracketedPaste)?;
+        }
+        terminal::disable_raw_mode()?;
+        let result = run();
+        // Inline and plain modes keep the transcript on the same screen as the child:
+        // whatever line the child left, the next line starts fresh.
+        if !self.color || self.mode == Mode::Inline {
+            write!(io::stdout(), "\r\n")?;
+        }
+        let back = (|| -> io::Result<()> {
+            terminal::enable_raw_mode()?;
+            self.setup()?;
+            if state.scrollable && mouse_enabled() {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            }
+            if self.color {
+                repaint(out, state)?;
+            }
+            Ok(())
+        })();
+        match (result, back) {
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(value), Ok(())) => Ok(value),
+        }
     }
 }
 
@@ -3239,6 +3861,292 @@ impl Drop for Terminal {
             let _ = execute!(out, LeaveAlternateScreen);
         }
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// How a child run through `foreground` ended.
+#[derive(Debug, PartialEq)]
+enum Exited {
+    /// The exit code: the child's own, or 128 plus the number of the signal that
+    /// killed it, as a shell reports.
+    Code(i32),
+    /// The child stopped itself; it was killed instead of being left in the background.
+    Stopped,
+}
+
+/// SIGTTOU and SIGTTIN ignored for as long as this lives: the foreground moves to the
+/// child's group and back while this process is in the background, and a background
+/// process asking for the terminal is stopped unless both are ignored.
+struct Ignored {
+    ttou: libc::sighandler_t,
+    ttin: libc::sighandler_t,
+}
+
+impl Ignored {
+    fn new() -> Self {
+        // SAFETY: `signal` changes one disposition and returns the previous one; both
+        // calls are plain syscalls.
+        unsafe {
+            Self {
+                ttou: libc::signal(libc::SIGTTOU, libc::SIG_IGN),
+                ttin: libc::signal(libc::SIGTTIN, libc::SIG_IGN),
+            }
+        }
+    }
+}
+
+impl Drop for Ignored {
+    fn drop(&mut self) {
+        // SAFETY: the previous dispositions go back; `SIG_ERR` marks one that could not
+        // be changed in the first place and is left alone.
+        unsafe {
+            if self.ttou != libc::SIG_ERR {
+                libc::signal(libc::SIGTTOU, self.ttou);
+            }
+            if self.ttin != libc::SIG_ERR {
+                libc::signal(libc::SIGTTIN, self.ttin);
+            }
+        }
+    }
+}
+
+/// Hands the foreground of the terminal back to `pgrp` when dropped, if this process
+/// group held it before the child took it.
+struct Foreground {
+    restore: bool,
+    pgrp: rustix::process::Pid,
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        if self.restore {
+            // SAFETY: `tcsetpgrp` moves the foreground between groups of one session
+            // and, with SIGTTOU ignored meanwhile, cannot stop this process.
+            unsafe {
+                libc::tcsetpgrp(libc::STDIN_FILENO, self.pgrp.as_raw_pid());
+            }
+        }
+    }
+}
+
+/// Runs `command` the way a shell runs a foreground job: in a process group of its own,
+/// holding the terminal while it runs, and waited for with job control. A child that
+/// stops is killed and reaped, so nothing of it is left behind; the terminal's
+/// foreground is back with this process group on every path. The child takes the
+/// foreground between fork and exec, before a missing program can fail the exec, so
+/// the guard that returns the foreground is made before the spawn: made after it, a
+/// failed exec would leave this process in the background with SIGTTOU no longer
+/// ignored, and the first `tcsetattr` on the way back would stop it.
+fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
+    use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, setpgid, waitpid};
+    use std::os::unix::process::CommandExt;
+
+    // Created first, so it is dropped last: the foreground goes back while the
+    // dispositions are still ignored.
+    let _ignored = Ignored::new();
+    let parent = rustix::process::getpgrp();
+    // SAFETY: `tcgetpgrp` only reads the terminal's foreground group; a failure means
+    // there is no terminal to hand over.
+    let had_foreground = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == parent.as_raw_pid();
+    // Declared after `_ignored`, so it is dropped first, and before the spawn, so it
+    // is there when the exec fails: the child has taken the foreground by then. Handing
+    // the foreground to this process's own group is lawful whether or not the child ran.
+    let _foreground = Foreground {
+        restore: had_foreground,
+        pgrp: parent,
+    };
+    // SAFETY: between fork and exec the closure makes plain syscalls and builds an
+    // `io::Error` from a raw errno, which allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            setpgid(None, None)?;
+            libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            if had_foreground {
+                // A terminal that cannot be handed over leaves the child in the
+                // background, where its first read stops it and the parent reaps it.
+                let _ = libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+            }
+            // Both back to the shell's defaults, not this process's ignored ones: a
+            // background child is stopped by its first read rather than getting EIO,
+            // and the user's program starts with the standard dispositions.
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+            libc::signal(libc::SIGTTIN, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    let pid = Pid::from_child(&child);
+    loop {
+        let (_, status) = match waitpid(Some(pid), WaitOptions::UNTRACED) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if status.exited() {
+            return Ok(Exited::Code(status.exit_status().unwrap_or_default()));
+        }
+        if status.signaled() {
+            return Ok(Exited::Code(
+                128 + status.terminating_signal().unwrap_or_default(),
+            ));
+        }
+        if !status.stopped() {
+            continue;
+        }
+        let _ = kill_process_group(pid, Signal::KILL);
+        // Interrupted by a signal: asked again. Anything else means it is gone.
+        while let Err(rustix::io::Errno::INTR) = waitpid(Some(pid), WaitOptions::empty()) {}
+        return Ok(Exited::Stopped);
+    }
+}
+
+/// The draft's file while `/editor` runs: created private with the draft in it and removed
+/// when dropped, whatever the editor did. It is reached through the temp directory's
+/// handle, never through a link, and read again by name once the editor has returned:
+/// an editor may replace the file instead of rewriting it.
+struct EditorFile {
+    dir: std::fs::File,
+    /// The temp directory as an absolute path. The editor runs from the project, so a
+    /// relative `TMPDIR` would name a directory there, not the one `dir` is a handle of.
+    dir_path: std::path::PathBuf,
+    name: std::ffi::OsString,
+}
+
+/// What the editor left under the name.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// No file, or anything but a regular file: the editor left nothing to load.
+    Nothing,
+    /// The file's text, and whether more than the limit was cut off. An empty file is
+    /// a file: the user emptied it.
+    Text(String, bool),
+}
+
+impl EditorFile {
+    /// The most of the editor's file that reaches the draft.
+    const LIMIT: usize = 65536;
+
+    /// The path handed to the editor: absolute, wherever the editor is run from.
+    fn path(&self) -> std::path::PathBuf {
+        self.dir_path.join(&self.name)
+    }
+
+    fn create(draft: &str) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::io::Write;
+        let dir_path = std::path::absolute(std::env::temp_dir())?;
+        let dir = std::fs::File::open(&dir_path)?;
+        let name = format!(
+            "lyon-editor-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos()
+        )
+        .into();
+        // Opened before the guard exists: a failed `openat` leaves nothing to remove, and
+        // a name that exists already is never taken for ours and unlinked.
+        let mut file = std::fs::File::from(openat(
+            &dir,
+            &name,
+            OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK
+                | OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        // Complete before the write can fail, so the file is removed on the way out.
+        let this = Self {
+            dir,
+            dir_path,
+            name,
+        };
+        file.write_all(draft.as_bytes())?;
+        Ok(this)
+    }
+
+    /// What the editor left: at most `LIMIT` bytes, cut at a character boundary, and
+    /// whether that cut anything; one trailing newline is dropped. No file, or anything
+    /// but a regular file under the name, is `Nothing`; an empty file is text.
+    fn read(&self) -> io::Result<Left> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::io::Read;
+        let file = match openat(
+            &self.dir,
+            &self.name,
+            OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::RDONLY,
+            Mode::empty(),
+        ) {
+            Ok(file) => std::fs::File::from(file),
+            Err(
+                rustix::io::Errno::NOENT
+                | rustix::io::Errno::LOOP
+                | rustix::io::Errno::NOTDIR
+                | rustix::io::Errno::NXIO,
+            ) => return Ok(Left::Nothing),
+            Err(error) => return Err(error.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Ok(Left::Nothing);
+        }
+        let mut bytes = Vec::new();
+        file.take(Self::LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > Self::LIMIT;
+        if truncated {
+            // Cut at a character boundary: the longest valid prefix of the first
+            // `LIMIT` bytes.
+            let valid = match std::str::from_utf8(&bytes[..Self::LIMIT]) {
+                Ok(_) => Self::LIMIT,
+                Err(error) => error.valid_up_to(),
+            };
+            bytes.truncate(valid);
+        }
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if text.ends_with("\r\n") {
+            text.truncate(text.len() - 2);
+        } else if text.ends_with('\n') {
+            text.truncate(text.len() - 1);
+        }
+        Ok(Left::Text(text, truncated))
+    }
+}
+
+impl Drop for EditorFile {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(&self.dir, &self.name, rustix::fs::AtFlags::empty());
+    }
+}
+
+/// `/editor` after the editor returned: `result` is how it ended. A clean exit makes
+/// the file the draft, minus one trailing newline, and an emptied file an empty draft;
+/// a file that is gone leaves the draft as it was, since nothing was edited, as does
+/// anything but a clean exit, which says why.
+fn edited(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    file: EditorFile,
+    result: io::Result<Exited>,
+) -> io::Result<()> {
+    match result {
+        Ok(Exited::Code(0)) => match file.read()? {
+            // Exited well and left nothing: the draft is not taken for emptied on
+            // purpose.
+            Left::Nothing => line(out, "编辑器没有留下文件；草稿未改动。"),
+            Left::Text(text, truncated) => {
+                state.fill_draft(text);
+                if truncated {
+                    line(out, "编辑内容超过 64 KiB，已截断。")?;
+                }
+                line(out, "已载入编辑内容，按 Enter 发送。")
+            }
+        },
+        Ok(Exited::Code(code)) => failure(out, &format!("编辑器以 {code} 退出；草稿未改动。")),
+        Ok(Exited::Stopped) => line(out, "编辑器被挂起，已结束；草稿保持不变。"),
+        Err(error) => failure(out, &format!("无法启动编辑器：{error}")),
     }
 }
 
@@ -4285,6 +5193,13 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut state = State {
         snapshot: db.is_some(),
         idle: crate::idle_label(None),
+        // A snapshot is a read-only viewer with its five commands; a plain preview
+        // resolves custom commands and skills of the current directory like a session.
+        catalog: if db.is_some() {
+            Catalog::default()
+        } else {
+            Catalog::load(&std::env::current_dir()?, None)
+        },
         ..State::default()
     };
     let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
@@ -4342,10 +5257,29 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         }
         let (command, argument) = match action {
             Action::Run(command) => (command, String::new()),
-            Action::Preview(text) if text.starts_with('/') => match state.parse(&text) {
-                Some((command, argument)) => (command, argument.to_owned()),
-                None => {
-                    failure(&mut out, "未知本地命令。输入 /help 查看帮助。")?;
+            Action::Preview(text) if text.starts_with('/') => match state.resolve(&text) {
+                Resolved::Builtin(command, argument) => (command, argument.to_owned()),
+                Resolved::Custom(custom, argument) => {
+                    let prompt = custom.prompt(argument);
+                    if argument.is_empty() {
+                        state.fill_draft(prompt);
+                    } else {
+                        line(&mut out, &format!("仅预览，未发送：{prompt}"))?;
+                    }
+                    continue;
+                }
+                Resolved::Skill(skill, argument) => {
+                    let prompt = skill_prompt(&skill.name, &skill.location, argument);
+                    if argument.is_empty() {
+                        state.fill_draft(prompt);
+                    } else {
+                        line(&mut out, &format!("仅预览，未发送：{prompt}"))?;
+                    }
+                    continue;
+                }
+                Resolved::Unknown(name) => {
+                    let text = state.unknown(name);
+                    line(&mut out, &text)?;
                     continue;
                 }
             },
@@ -4433,6 +5367,21 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 }
             }
             Command::Status => line(&mut out, "预览模式 · 未连接模型")?,
+            // A plain preview has no store to add worktrees to; the listing is read-only.
+            Command::Worktrees if argument.trim().is_empty() || argument.trim() == "list" => {
+                let current = std::env::current_dir()?;
+                match crate::commands::worktrees(&current, None, &argument) {
+                    Ok(text) => line(&mut out, &text)?,
+                    Err(error) => failure(&mut out, &error.to_string())?,
+                }
+            }
+            Command::Editor | Command::Terminal => child(
+                &guard,
+                &mut out,
+                &mut state,
+                &std::env::current_dir()?,
+                command,
+            )?,
             _ => line(
                 &mut out,
                 "此命令需要实时会话。请先用 /connect NAME 选择模型。",
@@ -4765,10 +5714,12 @@ mod tests {
                 "/quit",
             ]
         );
+        // The canonical extras in order; an alias row points at one of them and is
+        // covered by the registered check below.
         let extras: Vec<&str> = COMMANDS[DEFAULT_HELP_COUNT..]
             .iter()
-            .filter_map(|(command, _, _)| match command {
-                Command::Local(name) => Some(*name),
+            .filter_map(|(command, name, _)| match command {
+                Command::Local(extra) if *extra == *name => Some(*name),
                 _ => None,
             })
             .collect();
@@ -4800,14 +5751,24 @@ mod tests {
                 "/settings",
                 "/permissions",
                 "/pwd",
+                "/pin",
+                "/unpin",
                 "/add-dir",
                 "/hooks",
                 "/open",
+                "/project",
+                "/projects",
+                "/debug",
+                "/variants",
+                "/plugins",
+                "/plugin",
+                "/reload",
             ]
         );
         for (command, name, description) in COMMANDS {
             let registered = match command {
-                Command::Local(extra) => *extra == *name,
+                // An alias carries the command it stands for, which the table registers.
+                Command::Local(extra) => *extra == *name || names.contains(extra),
                 _ => true,
             };
             assert!(registered, "{name} must carry its own slash name");
@@ -4840,9 +5801,30 @@ mod tests {
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
         assert_eq!(
-            names[COMMANDS.len() - 8..],
+            names[COMMANDS.len() - 22..],
             [
-                "/themes", "/add-dir", "/hooks", "/open", "/title", "/model", "/theme", "/q"
+                "/themes",
+                "/add-dir",
+                "/hooks",
+                "/hook",
+                "/open",
+                "/project",
+                "/projects",
+                "/debug",
+                "/variants",
+                "/plugins",
+                "/plugin",
+                "/worktrees",
+                "/reload",
+                "/init",
+                "/handoff",
+                "/boost",
+                "/schedule",
+                "/title",
+                "/model",
+                "/theme",
+                "/agent",
+                "/q"
             ],
             "the engine lane's commands sit before the /q alias"
         );
@@ -4897,6 +5879,602 @@ mod tests {
             snapshot.parse("/quit"),
             None,
             "snapshot offers five commands only"
+        );
+    }
+
+    fn custom(name: &str, body: &str) -> CustomCommand {
+        CustomCommand {
+            name: name.to_owned(),
+            description: body.to_owned(),
+            path: format!(".lyon/commands/{name}.md"),
+            body: body.to_owned(),
+        }
+    }
+
+    fn skill(dir: &str, name: &str, global: bool) -> crate::context::Skill {
+        crate::context::Skill {
+            name: name.to_owned(),
+            description: String::new(),
+            location: if global {
+                format!("/home/u/.config/lyon-rust/skills/{dir}/SKILL.md")
+            } else {
+                format!(".lyon/skills/{dir}/SKILL.md")
+            },
+            global,
+            dir: dir.to_owned(),
+        }
+    }
+
+    #[test]
+    fn aliases_resolve_to_the_command_they_stand_for() {
+        assert_eq!(
+            parse("/skill", COMMANDS),
+            Some((Command::Local("/skills"), ""))
+        );
+        assert_eq!(
+            parse("/skill demo", COMMANDS),
+            Some((Command::Local("/skills"), "demo"))
+        );
+        assert_eq!(
+            parse("/agent off", COMMANDS),
+            Some((Command::Local("/agents"), "off"))
+        );
+        assert_eq!(
+            parse("/hook", COMMANDS),
+            Some((Command::Local("/hooks"), ""))
+        );
+        assert_eq!(
+            parse("/worktrees", COMMANDS),
+            Some((Command::Worktrees, ""))
+        );
+        assert_eq!(
+            parse("/reload", COMMANDS),
+            Some((Command::Local("/reload"), ""))
+        );
+        let mut s = State::default();
+        s.insert("/hook");
+        assert_eq!(
+            s.entries(),
+            [
+                ("/hook".to_owned(), "查看工具钩子（/hooks 别名）".to_owned()),
+                (
+                    "/hooks".to_owned(),
+                    "查看工具钩子（pre_tool / post_tool）".to_owned()
+                )
+            ],
+            "the exact alias ranks first, right beside what it stands for"
+        );
+        assert!(
+            matches!(
+                key(&mut s, KeyCode::Enter),
+                Action::Run(Command::Local("/hooks"))
+            ),
+            "Enter on the alias runs the command it stands for"
+        );
+        let state = State::default();
+        for query in ["reload", "worktree"] {
+            assert_eq!(
+                help_lines(&state, query).len(),
+                1,
+                "/help lists the new commands: {query}"
+            );
+        }
+        assert_eq!(
+            help_lines(&state, "别名").len(),
+            6,
+            "every alias is listed: mcp, plugin, skill, hook, agent, q"
+        );
+    }
+
+    #[test]
+    fn resolve_answers_builtins_first_then_custom_commands_then_skills() {
+        let state = State {
+            catalog: Catalog {
+                custom: vec![
+                    custom("notes", "请记录：$ARGUMENTS"),
+                    custom("help", "not the builtin"),
+                ],
+                skills: vec![
+                    skill("demo", "Demo Skill", false),
+                    skill("demo", "Global demo", true),
+                    skill("notes", "Shadowed by the command", false),
+                ],
+                ..Catalog::default()
+            },
+            ..State::default()
+        };
+        assert!(
+            matches!(state.resolve("/help"), Resolved::Builtin(Command::Help, "")),
+            "a builtin shadows a custom command of the same name"
+        );
+        assert!(matches!(state.resolve("/notes"), Resolved::Custom(c, "") if c.name == "notes"));
+        assert!(
+            matches!(state.resolve("/notes 今天"), Resolved::Custom(c, "今天") if c.path == ".lyon/commands/notes.md")
+        );
+        assert!(
+            matches!(state.resolve("/demo"), Resolved::Skill(s, "") if s.dir == "demo" && !s.global),
+            "the project skill shadows the global one of the same directory"
+        );
+        assert!(matches!(
+            state.resolve("  /demo   请这样做  "),
+            Resolved::Skill(s, "请这样做") if s.location == ".lyon/skills/demo/SKILL.md"
+        ));
+        assert!(matches!(
+            state.resolve("/nosuch"),
+            Resolved::Unknown("/nosuch")
+        ));
+        assert_eq!(
+            state.parse("/notes"),
+            None,
+            "parse still answers built-ins only"
+        );
+        let snapshot = State {
+            snapshot: true,
+            catalog: state.catalog.clone(),
+            ..State::default()
+        };
+        assert!(
+            matches!(snapshot.resolve("/notes"), Resolved::Unknown("/notes")),
+            "a snapshot offers five commands only"
+        );
+        assert_eq!(
+            skill_prompt("Demo Skill", ".lyon/skills/demo/SKILL.md", ""),
+            "请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）："
+        );
+        assert_eq!(
+            skill_prompt("Demo Skill", ".lyon/skills/demo/SKILL.md", "请这样做"),
+            "请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）：请这样做"
+        );
+    }
+
+    #[test]
+    fn unknown_names_get_the_nearest_few_instead_of_a_failure() {
+        let state = State {
+            catalog: Catalog {
+                custom: vec![custom("notes", "x")],
+                ..Catalog::default()
+            },
+            ..State::default()
+        };
+        assert_eq!(
+            state.unknown("/hlep"),
+            "未找到命令 /hlep，你是不是想输入：/help（输入 /help 查看全部）"
+        );
+        assert_eq!(
+            state.unknown("/note"),
+            "未找到命令 /note，你是不是想输入：/notes、/mode（输入 /help 查看全部）",
+            "custom commands are suggested too, nearest first"
+        );
+        assert_eq!(
+            state.unknown("/zzzzzzzzzz"),
+            "未找到命令 /zzzzzzzzzz（输入 /help 查看全部）"
+        );
+        let snapshot = State {
+            snapshot: true,
+            catalog: Catalog {
+                custom: vec![custom("notes", "x")],
+                ..Catalog::default()
+            },
+            ..State::default()
+        };
+        assert_eq!(
+            snapshot.unknown("/lis"),
+            "未找到命令 /lis，你是不是想输入：/list（输入 /help 查看全部）"
+        );
+    }
+
+    #[test]
+    fn menu_lists_custom_commands_after_the_builtins_and_completes_them() {
+        let mut s = State {
+            catalog: Catalog {
+                custom: vec![
+                    custom("notes", "请记录：$ARGUMENTS"),
+                    custom("deploy", "发布"),
+                ],
+                ..Catalog::default()
+            },
+            ..State::default()
+        };
+        s.insert("/");
+        let rows = s.entries();
+        assert_eq!(rows.len(), COMMANDS.len() + 2);
+        assert_eq!(
+            rows[..COMMANDS.len()]
+                .iter()
+                .map(|row| row.0.clone())
+                .collect::<Vec<_>>(),
+            COMMANDS
+                .iter()
+                .map(|(_, name, _)| name.to_string())
+                .collect::<Vec<_>>(),
+            "the table keeps its order; the catalog follows"
+        );
+        assert_eq!(
+            &rows[COMMANDS.len()..],
+            [
+                ("/notes".to_owned(), "请记录：$ARGUMENTS".to_owned()),
+                ("/deploy".to_owned(), "发布".to_owned())
+            ]
+        );
+        s.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        s.insert("/dep");
+        assert_eq!(s.entries(), [("/deploy".to_owned(), "发布".to_owned())]);
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(s.draft, "/deploy", "Tab completes a custom command");
+        assert!(
+            matches!(
+                key(&mut s, KeyCode::Enter),
+                Action::Preview(text) if text == "/deploy"
+            ),
+            "Enter on the exact name previews it, which fills the draft with its body"
+        );
+        s.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        s.insert("/deploy x");
+        assert!(s.entries().is_empty(), "an argument closes the menu");
+    }
+
+    #[test]
+    fn empty_session_answers_softly_for_the_commands_that_need_one() {
+        let stats = "0 轮 · 0 字符 · 未返回 usage，估算约 0 tokens · 已记录耗时 0 ms · 无计费单价";
+        assert_eq!(
+            empty_session(Command::Local("/usage"), 196_608).as_deref(),
+            Some(stats)
+        );
+        assert_eq!(
+            empty_session(Command::Local("/stats"), 0),
+            empty_session(Command::Local("/cost"), 0)
+        );
+        assert_eq!(
+            empty_session(Command::Local("/context"), 196_608).as_deref(),
+            Some("消息 0 · 上下文 0 字节 · 阈值 196608 · 0.0%")
+        );
+        assert_eq!(
+            empty_session(Command::Local("/tasks"), 0).as_deref(),
+            Some("当前暂无任务清单")
+        );
+        let hint = "当前还没有对话记录，发送一条消息后即可使用";
+        for command in [
+            Command::Timeline,
+            Command::History,
+            Command::Copy,
+            Command::Compact,
+            Command::Local("/undo"),
+            Command::Local("/redo"),
+            Command::Local("/export"),
+            Command::Local("/fork"),
+            Command::Local("/rename"),
+        ] {
+            assert_eq!(
+                empty_session(command, 0).as_deref(),
+                Some(hint),
+                "{command:?}"
+            );
+        }
+        for command in [
+            Command::Help,
+            Command::Exit,
+            Command::List,
+            Command::New,
+            Command::Status,
+            Command::Worktrees,
+            Command::Editor,
+            Command::Terminal,
+            Command::Init,
+            Command::Handoff,
+            Command::Boost,
+            Command::Schedule,
+            Command::Local("/reload"),
+            Command::Local("/open"),
+            Command::Local("/skills"),
+            Command::Local("/pin"),
+            Command::Local("/unpin"),
+        ] {
+            assert_eq!(
+                empty_session(command, 0),
+                None,
+                "{command:?} needs no session"
+            );
+        }
+        for (command, _, _) in COMMANDS {
+            assert!(
+                !empty_session(*command, 0).unwrap_or_default().contains('✗'),
+                "{command:?} never fails for lack of a session"
+            );
+        }
+    }
+
+    #[test]
+    fn session_picker_marks_pinned_sessions_and_still_finds_them_by_title() {
+        let pinned = std::collections::BTreeSet::from(["a1".to_owned(), "b2".to_owned()]);
+        let mut s = State {
+            live: true,
+            picker: Some(Picker::sessions(
+                vec![
+                    ("a1".to_owned(), "修复登录问题".to_owned()),
+                    ("b2".to_owned(), "写文档".to_owned()),
+                    ("c3".to_owned(), "另一会话".to_owned()),
+                ],
+                Some("b2"),
+                &pinned,
+            )),
+            ..State::default()
+        };
+        let entries = s.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["📌 修复登录问题", "📌 写文档 · 当前", "另一会话"],
+            "the pin goes before the title, the current marker after it"
+        );
+        s.insert("title:写文档");
+        assert_eq!(
+            s.entries()
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["b2"],
+            "a title search looks past the pin and the current marker"
+        );
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.entries().len(), 3, "the first Esc clears the search");
+        s.insert("title:修复");
+        assert_eq!(
+            s.entries()
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["a1"],
+            "a pinned title without the current marker is searched without the pin"
+        );
+        key(&mut s, KeyCode::Esc);
+        s.insert("title:另一");
+        assert_eq!(s.entries().len(), 1, "an unpinned title still matches");
+        assert_eq!(s.entries()[0].1, "c3");
+        key(&mut s, KeyCode::Esc);
+        key(&mut s, KeyCode::Esc);
+        assert!(s.picker.is_none());
+    }
+
+    #[test]
+    fn editor_file_is_private_prefilled_and_read_again_by_name() -> io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let file = EditorFile::create("草稿\r\n")?;
+        let path = file.path();
+        // The editor runs from the project: the path must not depend on where that is,
+        // even under a relative TMPDIR.
+        assert!(path.is_absolute(), "{}", path.display());
+        assert_eq!(
+            path.parent(),
+            Some(std::path::absolute(std::env::temp_dir())?.as_path()),
+            "{path:?}"
+        );
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!("lyon-editor-{}-", std::process::id()))
+                && name.ends_with(".md"),
+            "{name}"
+        );
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&path)?, "草稿\r\n");
+
+        // An editor that appends: one trailing newline is dropped.
+        let mut open = std::fs::OpenOptions::new().append(true).open(&path)?;
+        open.write_all("补充\n".as_bytes())?;
+        drop(open);
+        assert_eq!(file.read()?, Left::Text("草稿\r\n补充".to_owned(), false));
+
+        // An editor that replaces the file: the new file is read, not the old one.
+        let replaced = path.with_extension("md.new");
+        std::fs::write(&replaced, "替换后的内容\n\n")?;
+        std::fs::rename(&replaced, &path)?;
+        assert_eq!(file.read()?, Left::Text("替换后的内容\n".to_owned(), false));
+
+        // An editor that empties the file left a file, an empty one.
+        std::fs::write(&path, "")?;
+        assert_eq!(file.read()?, Left::Text(String::new(), false));
+
+        // More than 64 KiB is cut at a character boundary and said so.
+        let mut open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        open.write_all("中".repeat(30_000).as_bytes())?;
+        open.seek(SeekFrom::Start(0))?;
+        let mut written = String::new();
+        open.read_to_string(&mut written)?;
+        drop(open);
+        assert_eq!(written.len(), 90_000);
+        let Left::Text(text, truncated) = file.read()? else {
+            panic!("90 KiB is a file");
+        };
+        assert!(truncated, "90 KiB does not fit the draft");
+        assert_eq!(
+            text.len(),
+            65_535,
+            "cut at a boundary: 65536 falls inside a character"
+        );
+        assert_eq!(text, "中".repeat(21_845));
+
+        // Nothing under the name is nothing left; so is a link planted there.
+        std::fs::remove_file(&path)?;
+        assert_eq!(file.read()?, Left::Nothing);
+        let elsewhere = path.with_extension("elsewhere");
+        std::fs::write(&elsewhere, "别处")?;
+        std::os::unix::fs::symlink(&elsewhere, &path)?;
+        assert_eq!(file.read()?, Left::Nothing, "a link is not followed");
+        drop(file);
+        assert!(!path.exists(), "the name is removed, the link included");
+        assert_eq!(std::fs::read_to_string(&elsewhere)?, "别处");
+        std::fs::remove_file(&elsewhere)?;
+        Ok(())
+    }
+
+    /// Runs `sh -c` in the foreground of this process, without a terminal: the path a
+    /// test takes. The child still gets a group of its own, and one that stops is ended.
+    #[test]
+    fn foreground_child_runs_in_its_own_group_and_a_stopped_one_is_reaped() -> io::Result<()> {
+        fn sh(script: &str) -> std::process::Command {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+        // The dispositions before, probed by setting them and putting them back.
+        fn probe() -> (libc::sighandler_t, libc::sighandler_t) {
+            let found = unsafe {
+                (
+                    libc::signal(libc::SIGTTOU, libc::SIG_IGN),
+                    libc::signal(libc::SIGTTIN, libc::SIG_IGN),
+                )
+            };
+            unsafe {
+                libc::signal(libc::SIGTTOU, found.0);
+                libc::signal(libc::SIGTTIN, found.1);
+            }
+            found
+        }
+        let before = probe();
+        assert_eq!(foreground(&mut sh("exit 3"))?, Exited::Code(3));
+        assert_eq!(foreground(&mut sh("exit 0"))?, Exited::Code(0));
+        assert_eq!(
+            foreground(&mut sh("kill -TERM $$"))?,
+            Exited::Code(128 + libc::SIGTERM),
+            "a signalled death is reported the way a shell reports it"
+        );
+        assert_eq!(
+            foreground(&mut sh("kill -STOP $$"))?,
+            Exited::Stopped,
+            "a child that stops itself is killed and reaped, not left behind"
+        );
+        assert!(
+            foreground(&mut std::process::Command::new("/nonexistent/lyon-editor")).is_err(),
+            "a child that cannot start fails"
+        );
+        assert_eq!(probe(), before, "the dispositions are back on every path");
+        // The child is the leader of its own process group.
+        let report =
+            std::env::temp_dir().join(format!("lyon-foreground-{}.txt", std::process::id()));
+        let script = format!(
+            "read pid comm state ppid pgid rest < /proc/self/stat; echo \"$$ $pgid\" > '{}'",
+            report.display()
+        );
+        assert_eq!(foreground(&mut sh(&script))?, Exited::Code(0));
+        let ids: Vec<i32> = std::fs::read_to_string(&report)?
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        std::fs::remove_file(&report)?;
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[0], ids[1], "the child's group is led by the child");
+        assert_ne!(
+            ids[1],
+            rustix::process::getpgrp().as_raw_pid(),
+            "and is not this process's group"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edited_draft_follows_the_editor_exit_and_the_file_is_gone() -> io::Result<()> {
+        let mut state = State::default();
+        state.insert("旧草稿");
+        let mut out = Screen::new(Vec::new(), false);
+        // Exit 0: the file becomes the draft, minus one trailing newline; nothing is sent.
+        let file = EditorFile::create("旧草稿\n")?;
+        let path = file.path();
+        std::fs::write(&path, "第一行\n第二行\n")?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        assert_eq!(state.draft, "第一行\n第二行");
+        assert_eq!(state.cursor, state.draft.len());
+        assert!(!path.exists(), "the temp file is removed on success");
+        assert_eq!(
+            String::from_utf8(out.writer.clone()).unwrap(),
+            "· 已载入编辑内容，按 Enter 发送。\r\n"
+        );
+
+        // Exit 1: the draft is untouched and the failure is red.
+        let file = EditorFile::create(&state.draft)?;
+        let path = file.path();
+        edited(&mut out, &mut state, file, Ok(Exited::Code(1)))?;
+        assert_eq!(state.draft, "第一行\n第二行");
+        assert!(!path.exists(), "and on failure");
+        assert!(
+            String::from_utf8(out.writer.clone())
+                .unwrap()
+                .ends_with("✗ 编辑器以 1 退出；草稿未改动。\r\n")
+        );
+
+        // A stopped editor and one that could not start say so.
+        let file = EditorFile::create("x")?;
+        edited(&mut out, &mut state, file, Ok(Exited::Stopped))?;
+        let file = EditorFile::create("x")?;
+        edited(
+            &mut out,
+            &mut state,
+            file,
+            Err(io::Error::other("No such file")),
+        )?;
+        assert_eq!(state.draft, "第一行\n第二行");
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(
+            text.contains("· 编辑器被挂起，已结束；草稿保持不变。\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("✗ 无法启动编辑器：No such file\r\n"),
+            "{text}"
+        );
+
+        // Exit 0 without a file: an editor that deleted it edited nothing, so the draft
+        // stays as it was and the line says so, dim.
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("x")?;
+        let path = file.path();
+        std::fs::remove_file(&path)?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        assert_eq!(state.draft, "第一行\n第二行", "the draft is not cleared");
+        assert_eq!(state.cursor, state.draft.len());
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            "· 编辑器没有留下文件；草稿未改动。\r\n"
+        );
+
+        // Exit 0 with an emptied file: the user emptied it on purpose, and so is the
+        // draft, with the usual line.
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("x")?;
+        std::fs::write(file.path(), "")?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        assert_eq!(state.draft, "", "an emptied file empties the draft");
+        assert_eq!(state.cursor, 0);
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            "· 已载入编辑内容，按 Enter 发送。\r\n"
+        );
+
+        // More than 64 KiB: the clip is announced before the load.
+        let mut state = State::default();
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("x")?;
+        std::fs::write(file.path(), "a".repeat(65_537))?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        assert_eq!(state.draft.len(), 65_536);
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            "· 编辑内容超过 64 KiB，已截断。\r\n· 已载入编辑内容，按 Enter 发送。\r\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reload_reports_what_it_reread() {
+        assert_eq!(
+            reloaded(1, 2, 3, 4),
+            "已重载配置：1 模型 · 2 技能 · 3 Agent · 4 自定义命令"
         );
     }
 
@@ -4970,7 +6548,7 @@ mod tests {
         ];
         let mut s = State {
             live: true,
-            picker: Some(Picker::sessions(sessions, Some("b2"))),
+            picker: Some(Picker::sessions(sessions, Some("b2"), &Default::default())),
             ..State::default()
         };
         let entries = s.entries();
@@ -5005,12 +6583,13 @@ mod tests {
         s.picker = Some(Picker::sessions(
             vec![("a1".to_owned(), "one".to_owned())],
             None,
+            &Default::default(),
         ));
         s.insert("zzz");
         assert!(s.entries().is_empty());
         let hint = s.picker.as_ref().unwrap().hint(&[], 1, 0, 0, 0);
         assert!(
-            hint.contains("无匹配") && hint.contains("Esc 取消"),
+            hint.contains("无匹配") && hint.contains("Esc 清搜索"),
             "{hint}"
         );
         assert!(
@@ -5022,12 +6601,20 @@ mod tests {
         assert!(s.entries().is_empty(), "zz still matches nothing");
         key(&mut s, KeyCode::Backspace);
         assert_eq!(s.entries().len(), 1, "empty query lists everything again");
+        s.insert("title:a1");
+        assert!(s.entries().is_empty(), "title search does not match IDs");
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.entries().len(), 1, "first Esc clears the search");
+        s.insert("title:ONE");
+        assert_eq!(s.entries().len(), 1, "title search ignores case");
+        key(&mut s, KeyCode::Esc);
         key(&mut s, KeyCode::Esc);
         assert!(s.picker.is_none());
 
         s.picker = Some(Picker::sessions(
             vec![("a1".to_owned(), "one".to_owned())],
             None,
+            &Default::default(),
         ));
         s.insert("one");
         assert!(matches!(
@@ -5042,6 +6629,7 @@ mod tests {
         s.picker = Some(Picker::sessions(
             vec![("a1".to_owned(), "one".to_owned())],
             None,
+            &Default::default(),
         ));
         s.insert("o");
         s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -5116,6 +6704,7 @@ mod tests {
                 description: String::new(),
                 location: format!("{name}/SKILL.md"),
                 global: false,
+                dir: name.to_owned(),
             })
             .collect();
         let mut s = State {
@@ -5678,7 +7267,7 @@ mod tests {
     #[test]
     fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
         let general = vec![
-            "Lyon 0.7.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            "Lyon 0.8.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
             "模型 slash-test · 推理 none · 思考 off".to_owned(),
             "工作目录 /tmp/lyon-help".to_owned(),
         ];
@@ -6326,6 +7915,16 @@ mod tests {
         };
         assert_eq!(review.headline(), "审查当前改动");
         assert_eq!(review.label(), "审查中");
+        let boost = Job::Boost {
+            id: "x".to_owned(),
+            prompt: crate::commands::boost_prompt("整理测试"),
+        };
+        assert_eq!(
+            boost.headline(),
+            "推进：整理测试",
+            "the task alone is the headline"
+        );
+        assert_eq!(boost.label(), "推进中");
         assert_eq!(Job::Compact { id: "x".to_owned() }.headline(), "压缩会话");
         let goal = goal_prompt("发布 1.0");
         assert!(goal.starts_with("【目标】发布 1.0\n"));
@@ -6353,6 +7952,311 @@ mod tests {
             .label(),
             "思考中"
         );
+    }
+
+    /// A loopback model that notes every request body and answers each with one plain
+    /// assistant message, so a test can read what an engine sent.
+    struct Recorder {
+        url: String,
+        bodies: std::sync::mpsc::Receiver<serde_json::Value>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let (send, bodies) = std::sync::mpsc::channel();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            let send = send.clone();
+                            std::thread::spawn(move || record(socket, send));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { url, bodies, stop }
+        }
+
+        /// The next request body, within a generous deadline.
+        fn body(&self) -> serde_json::Value {
+            self.bodies
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap()
+        }
+
+        /// The user message of the last turn in `body`.
+        fn last_user(body: &serde_json::Value) -> &str {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .and_then(|message| message["content"].as_str())
+                .unwrap()
+        }
+    }
+
+    impl Drop for Recorder {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Reads one request off `socket`, hands its JSON body to `send`, and answers it.
+    fn record(mut socket: std::net::TcpStream, send: std::sync::mpsc::Sender<serde_json::Value>) {
+        use std::io::{Read, Write};
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buf = [0; 2048];
+            let Ok(n) = socket.read(&mut buf) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header = String::from_utf8_lossy(&bytes[..header_end]);
+        let length: usize = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        while bytes.len() < header_end + length {
+            let mut buf = [0; 2048];
+            let Ok(n) = socket.read(&mut buf) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let Ok(body) = serde_json::from_slice(&bytes[header_end..header_end + length]) else {
+            return;
+        };
+        if send.send(body).is_err() {
+            return;
+        }
+        let reply = serde_json::json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "好的"}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+    }
+
+    /// A directory below the temp dir for this test, named after what it holds.
+    fn scratch(what: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("lyon-terminal-{what}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn boost_without_a_task_shows_the_usage_and_with_one_queues_a_high_effort_turn() -> Result<()> {
+        let root = scratch("boost");
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        let mut queue = std::collections::VecDeque::new();
+        let mut out = Screen::new(Vec::new(), false);
+        for argument in ["", "   "] {
+            boost(&mut out, &mut chat, &mut queue, argument)?;
+        }
+        assert!(
+            queue.is_empty() && chat.id.is_none(),
+            "the usage line queues nothing and opens no session"
+        );
+        assert_eq!(
+            String::from_utf8(out.writer.clone())?,
+            "· 用法：/boost <任务>\r\n· 用法：/boost <任务>\r\n"
+        );
+
+        boost(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
+        assert!(
+            String::from_utf8(out.writer.clone())?.ends_with("› 推进：整理测试\r\n"),
+            "the task is shown, trimmed, as the line the user sees"
+        );
+        let job = queue.pop_front().unwrap();
+        assert!(
+            matches!(&job, Job::Boost { id, prompt } if *id == chat.id.as_deref().unwrap()
+                && *prompt == crate::commands::boost_prompt("整理测试")),
+            "{job:?}"
+        );
+        assert_eq!(
+            chat.settings.effort,
+            crate::Effort::None,
+            "the session keeps its effort"
+        );
+
+        // A full queue refuses without touching the draft, like the other queued commands.
+        let mut state = State::default();
+        state.insert("草稿");
+        for _ in 0..8 {
+            queue.push_back(Job::Compact { id: "x".to_owned() });
+        }
+        let error = boost(&mut out, &mut chat, &mut queue, "再来").unwrap_err();
+        assert_eq!(error.to_string(), "队列已满（8）");
+        assert_eq!(state.draft, "草稿");
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boost_turn_asks_for_high_effort_and_the_session_engine_keeps_its_own() -> Result<()> {
+        let root = scratch("boost-effort");
+        let recorder = Recorder::new();
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
+        let mut queue = std::collections::VecDeque::new();
+        let mut out = Screen::new(Vec::new(), false);
+        boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+        let job = queue.pop_front().unwrap();
+        let id = chat.id.clone().unwrap();
+        let mut active = start_job(&chat, job);
+        rt.block_on(async {
+            loop {
+                tokio::select! {
+                    result = &mut active.task => break result,
+                    _ = active.events.recv() => (),
+                    _ = active.notices.recv() => (),
+                }
+            }
+        })??;
+
+        let body = recorder.body();
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
+        let sent = Recorder::last_user(&body);
+        assert!(
+            sent.starts_with("整理测试\n") && sent.contains("严格验证"),
+            "{sent}"
+        );
+        assert_eq!(chat.settings.effort, crate::Effort::None);
+
+        // The session's own engine was not touched: a plain turn carries no effort.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let engine = chat.engine.clone();
+        let plain = id.clone();
+        rt.block_on(async {
+            let turn = engine.turn(&plain, "普通消息", tx);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    result = &mut turn => break result,
+                    _ = rx.recv() => (),
+                }
+            }
+        })?;
+        let body = recorder.body();
+        assert_eq!(
+            body.get("reasoning_effort"),
+            None,
+            "Effort::None sends no effort: {body}"
+        );
+        assert_eq!(Recorder::last_user(&body), "普通消息");
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// `/boost` under an agent that fixes its own effort: the turn runs at that effort,
+    /// as every turn of the agent does, and the line after the queued one says so, while
+    /// the session's own effort is not touched. Without such an agent nothing is added.
+    #[test]
+    fn boost_under_an_agent_with_its_own_effort_says_where_the_turn_runs() -> Result<()> {
+        let root = scratch("boost-agent");
+        let recorder = Recorder::new();
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
+        let mut queue = std::collections::VecDeque::new();
+        let agent = |effort: Option<crate::Effort>| crate::agents::Agent {
+            name: "careful".into(),
+            description: String::new(),
+            model: None,
+            effort,
+            prompt: "Careful.".into(),
+            origin: crate::agents::Origin::Project,
+        };
+
+        // Without an agent, and under one that inherits the effort: the usual line only.
+        for active in [None, Some(agent(None))] {
+            chat.settings.agent = active.clone();
+            chat.engine = chat.engine.clone().with_agent(active);
+            let mut out = Screen::new(Vec::new(), false);
+            boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+            assert!(
+                matches!(queue.pop_front(), Some(Job::Boost { .. })),
+                "queued as a boost"
+            );
+            assert_eq!(String::from_utf8(out.writer)?, "\r\n› 推进：整理测试\r\n");
+        }
+
+        // An agent with `effort: low`: still a boost, with the line after naming the
+        // effort the turn runs at; the session's own effort stays.
+        chat.settings.effort = crate::Effort::Medium;
+        let fixed = agent(Some(crate::Effort::Low));
+        chat.settings.agent = Some(fixed.clone());
+        chat.engine = chat.engine.clone().with_agent(Some(fixed));
+        let mut out = Screen::new(Vec::new(), false);
+        boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+        assert_eq!(
+            String::from_utf8(out.writer)?,
+            "\r\n› 推进：整理测试\r\n· 当前 Agent 固定 effort low，本次推进按 low 运行。\r\n"
+        );
+        let job = queue.pop_front();
+        let id = chat.id.clone().unwrap();
+        assert!(
+            matches!(&job, Some(Job::Boost { id: job_id, prompt }) if *job_id == id
+                && *prompt == crate::commands::boost_prompt("整理测试")),
+            "{job:?}"
+        );
+        assert_eq!(chat.settings.effort, crate::Effort::Medium);
+
+        // The line tells the truth: the model is asked for the agent's effort, not high.
+        let mut active = start_job(&chat, job.unwrap());
+        rt.block_on(async {
+            loop {
+                tokio::select! {
+                    result = &mut active.task => break result,
+                    _ = active.events.recv() => (),
+                    _ = active.notices.recv() => (),
+                }
+            }
+        })??;
+        assert_eq!(recorder.body()["reasoning_effort"], "low");
+        assert_eq!(chat.settings.effort, crate::Effort::Medium);
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

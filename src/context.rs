@@ -284,11 +284,14 @@ fn instruction(root: &Tools, name: &str) -> Option<String> {
     Some(content)
 }
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub location: String,
     pub global: bool,
+    /// The directory below `skills/` holding the `SKILL.md`; `/<dir>` addresses the skill.
+    pub dir: String,
 }
 
 fn catalog(root: &Tools, global: Option<&Path>) -> Vec<Skill> {
@@ -355,6 +358,7 @@ fn collect(dir: &File, prefix: &str, global: bool, budget: &mut usize, skills: &
             description,
             location,
             global,
+            dir: folder,
         });
     }
 }

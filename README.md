@@ -1,4 +1,4 @@
-# Lyon 0.7.0
+# Lyon 0.8.0
 
 Linux 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -165,17 +165,24 @@ cargo test --locked
 
 未连接时用 `/connect` 接入供应商，或用 `/models` 选择已有配置。显式 `--db` 快照模式只展示只读预览命令。
 
+还没有会话时，`/usage`、`/stats`、`/cost` 显示零统计，`/context` 显示 `消息 0 · 上下文 0 字节`，`/tasks` 显示「当前暂无任务清单」；`/timeline`、`/history`、`/copy`、`/compact`、`/undo`、`/redo`、`/export`、`/fork`、`/rename` 只提示「当前还没有对话记录，发送一条消息后即可使用」。这些回答不创建会话，也不显示红色错误。
+
 | 用途 | 实时命令 |
 |---|---|
-| 会话 | `/sessions`、`/list` 列出当前目录会话。`/new [标题]` 新建，`/resume` 输入关键词筛选，↑↓ 选择、Enter 恢复、Esc 取消。`/resume ID` 直接恢复，`/continue` 继续最近会话。 |
+| 会话 | `/sessions`、`/list` 列出当前目录会话。`/new [标题]` 新建，`/resume` 输入关键词筛选，↑↓ 选择、Enter 恢复、Esc 取消。`/resume ID` 直接恢复，`/continue` 继续最近会话。`/pin [ID]`、`/unpin [ID]` 置顶或取消置顶，省略 ID 为当前会话；置顶会话在 `/resume` 和 `/sessions` 中带 `📌` 排在最前，记录保存在会话库同目录的 `pinned.json`（`0600`，原子替换，不跟随符号链接）。`--list` 输出格式不变，同样把置顶会话排在前面。 |
 | 历史 | `/rename 标题`、`/fork [标题]`、`/undo`、`/redo` 管理会话和对话轮次。撤销对话不回滚文件。`/timeline` 回放，`/export` 显示摘要，`/export 相对路径` 写 Markdown，需写权限。 |
 | 模型 | `/mode`、`/effort` 与命令行取值一致；空闲时 Shift+Tab 在 `auto → accept-edits → plan` 间循环。`/thinking off` 隐藏片段，`on` 恢复。`/agents` 列出自定义 Agent，`/agents NAME` 激活，`/agents off` 关闭，`/agents 0..2048` 调整委派上限。 |
-| 任务 | `/tasks` 显示最近保存的清单。`/queue` 查看等待项，`/queue clear` 清空等待项。`/btw 问题` 单独回答且不存入会话。`/plan 任务` 临时只读规划，`/goal 目标` 按步骤执行。 |
-| 项目 | `/cd [目录]` 查看或切换工作区，`/pwd` 查看目录，`/add-dir [路径]` 列出或附加工作目录，`/open` 列出本会话工具读写过的文件。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。 |
-| 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。 |
-| 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
+| 任务 | `/tasks` 显示最近保存的清单。`/queue` 查看等待项，`/queue clear` 清空等待项。`/btw 问题` 单独回答且不存入会话。`/plan 任务` 临时只读规划，`/goal 目标` 按步骤执行。`/init` 提交仓库分析任务，生成或更新根目录 `LYON.md`（提示词要求只写有依据的内容，无法确认的标注「未确认」）。`/handoff [路径]` 写交接记录，默认 `docs/handoff/HANDOFF.md`，路径必须位于当前目录内，提示词要求不把密钥、令牌等凭据写进记录。`/boost 任务` 以 `high` 推理强度执行一次任务（先计划、再执行、严格验证、最后汇报），会话默认 effort 不变；当前 Agent 自己声明了 effort 时按 Agent 的 effort 运行，并提示一行说明。`/schedule <秒数\|Nm> <提示词>` 定时发送（1 秒到 24 小时），`/schedule list` 列出，`/schedule cancel 编号` 取消；到点自动排队执行，面板打开或队列满时等待，不改写草稿；退出会话时未触发的定时器全部取消。 |
+| 项目 | `/cd [目录]` 查看或切换工作区，`/project`、`/projects` 浏览近期项目。`/project 目录` 或 `/open 目录` 切换并创建新会话；不带参数的 `/open` 仍列出本会话工具读写过的文件。`/pwd` 查看目录，`/add-dir [路径]` 列出或附加工作目录。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。`/worktrees` 或 `/worktrees list` 列出仓库的工作树（路径 · 分支 · 提交，当前工作树带「当前」），`/worktrees add 分支 [路径]` 检出已有分支或新建分支，默认创建在会话库目录的 `worktrees/<目录名>/<分支>`，显式路径必须位于当前目录或该工作树目录内；会话目录不变，用 `/open 路径` 切换，链接工作树中 `/diff` 和 `/review` 不读取差异并提示切回主工作树根目录。分支名只接受字母、数字和 `._-/`，本地配置含过滤器或工作树重定向的仓库会被拒绝，拒绝时不创建任何目录。 |
+| 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。`/reload` 重新读取 `profiles.json`、全局和项目的 `skills`、`agents`、`hooks.json` 与自定义命令（`mcp.json` 每个回合都会重新读取，不需要重载），输出「已重载配置：N 模型 · N 技能 · N Agent · N 自定义命令」。`/skill`、`/agent`、`/hook`、`/worktree` 分别是 `/skills`、`/agents`、`/hooks`、`/worktrees` 的别名。 |
+| 外部程序 | `/editor` 在 `$VISUAL`、`$EDITOR`（按空白拆成程序和参数，回退 `vi`、`nano`）中编辑当前草稿，编辑器退出后内容回到草稿，按 Enter 才发送；编辑器无法启动、以非零退出，或退出后没有留下文件时，草稿都不变并说明原因。`/terminal` 打开 `$SHELL`（回退 `/bin/sh`），退出后回到 Lyon。两者都暂时释放终端并交给子进程，返回后重绘界面；子进程被 Ctrl-Z 挂起时直接结束，草稿不变。 |
+| 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/debug` 查看版本、进程和工作目录，不显示原始配置。`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
 | 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono` 直接应用。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
 | 钩子 | `/hooks` 列出已加载的 pre_tool / post_tool 钩子。 |
+
+设置 `LYON_RUST_OPENCODE` 为可信 OpenCode 程序的绝对路径后，本地实时会话可用 `/plugins`（别名 `/plugin`）查看 OpenCode 插件，并用 `/plugins check`、`/plugins add 包`、`/plugins update 包` 或 `/plugins remove 包` 管理。操作使用当前用户的 OpenCode 配置，不会把插件加载到 Lyon；空闲且非 plan 模式时才可运行。安装或更新只应使用你信任的软件包。见 [OpenCode Mini 命令对照](docs/opencode-mini-parity.md)。
+
+`~/.config/lyon-rust/commands/*.md` 和项目 `.lyon/commands/*.md` 是自定义命令，文件名即命令名（`[A-Za-z0-9_-]+`），项目同名覆盖全局，并出现在 `/` 菜单中。符号链接、目录、非 UTF-8 和超过 16 KiB 的文件跳过。开头的 `---` frontmatter 可写 `description` 作为菜单说明，否则取正文第一行；正文中的 `$ARGUMENTS` 替换为参数。`/名称 参数` 立即发送替换后的正文，`/名称` 只把正文填入草稿等待编辑。输入 `/技能目录名 参数` 时，若名称与内置命令、自定义命令都不冲突而恰好是 `skills/` 下的目录名，则发送 `请阅读并遵循技能 <名称>（<SKILL.md 路径>）：<参数>`；不带参数只填入草稿。没有对应命令的名称给出最接近的 1 到 3 个名称，例如 `· 未找到命令 /hlep，你是不是想输入：/help（输入 /help 查看全部）`。
 
 `/clear` 在备用屏幕清理当前界面，在 inline 仅重置当前输入，保留滚动历史。
 

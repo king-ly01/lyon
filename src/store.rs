@@ -2,12 +2,16 @@ use crate::Result;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
-    path::Path,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 const APPLICATION_ID: i64 = 0x4c594f4e;
+/// The pinned session ids, a JSON array kept next to the store file.
+const PINNED: &str = "pinned.json";
+const PINNED_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Revision {
@@ -25,7 +29,10 @@ pub(crate) struct ImportedSession {
 pub struct Store {
     db: Arc<Mutex<Connection>>,
     cwd: Arc<String>,
-    directory: Arc<std::fs::File>,
+    /// An open handle to the store directory, the only way `pinned.json` and the
+    /// project memory are reached: by name below this directory, never through a link.
+    dirfd: Arc<std::fs::File>,
+    directory: Arc<PathBuf>,
     memory_name: Arc<std::ffi::OsString>,
 }
 
@@ -95,16 +102,23 @@ impl Store {
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
         memory_name.push(".lyon-memory.json");
+        let directory = path
+            .canonicalize()?
+            .parent()
+            .ok_or("missing store directory")?
+            .to_path_buf();
         Ok(Self {
             memory_name: Arc::new(memory_name),
-            directory: Arc::new(std::fs::File::open(
-                path.canonicalize()?
-                    .parent()
-                    .ok_or("missing store directory")?,
-            )?),
+            dirfd: Arc::new(std::fs::File::open(&directory)?),
+            directory: Arc::new(directory),
             db: Arc::new(Mutex::new(db)),
             cwd: Arc::new(cwd.to_owned()),
         })
+    }
+
+    /// The directory the store file lives in, where `/worktrees` puts its worktrees.
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn in_directory(&self, path: &Path) -> Result<Self> {
@@ -218,7 +232,7 @@ impl Store {
     }
 
     async fn memory(&self, op: Memory) -> Result<String> {
-        let directory = self.directory.clone();
+        let directory = self.dirfd.clone();
         let name = self.memory_name.clone();
         self.blocking(move |_, cwd| op.apply(&directory, &name, cwd))
             .await
@@ -250,13 +264,56 @@ impl Store {
         }).await
     }
 
+    /// The sessions of the working directory, the pinned ones first; within each group
+    /// the most recently updated comes first. A `pinned.json` that cannot be read
+    /// changes no order.
     pub async fn list(&self) -> Result<Vec<(String, String)>> {
-        self.blocking(|db, cwd| {
+        let root = self.dirfd.clone();
+        self.blocking(move |db, cwd| {
             let mut stmt = db.prepare(
                 "SELECT id, title FROM sessions WHERE cwd = ?1 ORDER BY updated DESC, id DESC",
             )?;
-            Ok(stmt
+            let sessions: Vec<(String, String)> = stmt
                 .query_map([cwd], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let pinned = read_pinned(&root).unwrap_or_default();
+            let (mut head, tail): (Vec<_>, Vec<_>) = sessions
+                .into_iter()
+                .partition(|(id, _)| pinned.contains(id));
+            head.extend(tail);
+            Ok(head)
+        })
+        .await
+    }
+
+    /// The pinned session ids. A `pinned.json` that is missing, a link, not a regular
+    /// file, larger than 64 KiB or not a JSON array of strings reads as no pins.
+    pub fn pinned(&self) -> Result<BTreeSet<String>> {
+        read_pinned(&self.dirfd)
+    }
+
+    /// Pins or unpins a session; the file is replaced atomically and a repeated call
+    /// changes nothing.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let mut set = read_pinned(&self.dirfd)?;
+        let changed = if pinned {
+            set.insert(id.to_owned())
+        } else {
+            set.remove(id)
+        };
+        if changed {
+            write_pinned(&self.dirfd, &set)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn projects(&self) -> Result<Vec<String>> {
+        self.blocking(|db, _| {
+            let mut stmt = db.prepare(
+                "SELECT cwd FROM sessions GROUP BY cwd ORDER BY max(updated) DESC, cwd LIMIT 100",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?)
         })
         .await
@@ -475,6 +532,85 @@ impl Memory {
         }
         result
     }
+}
+
+/// `pinned.json` below the store directory, read without following links. Only a regular
+/// file of at most 64 KiB holding a JSON array of strings counts; everything else is no
+/// pins, so a listing never fails because of it. Only an unexpected I/O error fails.
+fn read_pinned(root: &std::fs::File) -> Result<BTreeSet<String>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::{fs::File, io::Read};
+    let fd = match openat(
+        root,
+        PINNED,
+        OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::RDONLY,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(
+            rustix::io::Errno::NOENT
+            | rustix::io::Errno::LOOP
+            | rustix::io::Errno::NOTDIR
+            | rustix::io::Errno::NXIO,
+        ) => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let file = File::from(fd);
+    let metadata = file.metadata()?;
+    let mut bytes = Vec::new();
+    if !metadata.is_file() || metadata.len() > PINNED_LIMIT as u64 {
+        return Ok(BTreeSet::new());
+    }
+    file.take(PINNED_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > PINNED_LIMIT {
+        return Ok(BTreeSet::new());
+    }
+    Ok(serde_json::from_slice::<Vec<String>>(&bytes)
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default())
+}
+
+/// Replaces `pinned.json` the way the project memory is written: a private temporary
+/// file below the store directory is renamed over the name, so a link planted there is
+/// never followed, and the next write replaces it.
+fn write_pinned(root: &std::fs::File, pinned: &BTreeSet<String>) -> Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+    use std::{fs::File, io::Write};
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = File::from(openat(
+        root,
+        ".",
+        flags | OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?);
+    dir.lock()?;
+    let bytes = serde_json::to_vec(&pinned.iter().collect::<Vec<_>>())?;
+    if bytes.len() > PINNED_LIMIT {
+        return Err("置顶的会话过多".into());
+    }
+    let temp = format!(
+        ".pinned-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let mut file = File::from(openat(
+        &dir,
+        &temp,
+        flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        renameat(&dir, &temp, &dir, PINNED)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&dir, &temp, AtFlags::empty());
+    }
+    result
 }
 
 fn schema() -> Vec<(String, String)> {
@@ -790,6 +926,140 @@ mod tests {
         let hard = temp.0.join("hard.db");
         std::fs::hard_link(temp.db(), &hard)?;
         assert!(Store::open(&hard).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pins_are_private_atomic_and_order_the_listing_first() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let other = Store::open(&temp.db())?;
+        let first = store.create("first").await?;
+        let second = store.create("second").await?;
+        let third = store.create("third").await?;
+        assert_eq!(store.directory(), temp.0.canonicalize()?);
+        assert!(store.pinned()?.is_empty(), "no file yet means no pins");
+        assert_eq!(
+            other.list().await?,
+            [
+                (third.clone(), "third".into()),
+                (second.clone(), "second".into()),
+                (first.clone(), "first".into()),
+            ],
+            "recency order without pins"
+        );
+
+        // Pinning rewrites the file privately and moves the session to the front; the
+        // recency order stays within each group.
+        store.set_pinned(&first, true)?;
+        let file = temp.0.join("pinned.json");
+        assert_eq!(std::fs::read_to_string(&file)?, format!("[\"{first}\"]"));
+        assert_eq!(
+            std::fs::metadata(&file)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(other.pinned()?, BTreeSet::from([first.clone()]));
+        assert_eq!(
+            other.list().await?,
+            [
+                (first.clone(), "first".into()),
+                (third.clone(), "third".into()),
+                (second.clone(), "second".into()),
+            ]
+        );
+        store.set_pinned(&second, true)?;
+        assert_eq!(
+            store.list().await?,
+            [
+                (second.clone(), "second".into()),
+                (first.clone(), "first".into()),
+                (third.clone(), "third".into()),
+            ],
+            "the newer pin comes first"
+        );
+        let before = std::fs::read(&file)?;
+        store.set_pinned(&second, true)?;
+        assert_eq!(
+            std::fs::read(&file)?,
+            before,
+            "pinning twice writes nothing"
+        );
+        store.set_pinned(&first, false)?;
+        assert_eq!(
+            other.list().await?,
+            [
+                (second.clone(), "second".into()),
+                (third.clone(), "third".into()),
+                (first.clone(), "first".into()),
+            ]
+        );
+        assert_eq!(
+            store.in_directory(&temp.0)?.pinned()?,
+            BTreeSet::from([second.clone()])
+        );
+        assert_eq!(
+            std::fs::read_dir(&temp.0)?.count(),
+            2,
+            "no temporary file is left behind"
+        );
+
+        // A link planted under the name is not followed, and the next write replaces it.
+        std::fs::remove_file(&file)?;
+        let target = temp.0.join("elsewhere.json");
+        std::fs::write(&target, format!("[\"{third}\"]"))?;
+        symlink(&target, &file)?;
+        assert!(store.pinned()?.is_empty(), "a link is no pin file");
+        assert_eq!(
+            store.list().await?[0].0,
+            third,
+            "the link leaves the recency order"
+        );
+        store.set_pinned(&third, true)?;
+        assert!(
+            std::fs::symlink_metadata(&file)?.is_file(),
+            "the link was replaced"
+        );
+        assert_eq!(std::fs::read_to_string(&target)?, format!("[\"{third}\"]"));
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            format!("[\"{third}\"]"),
+            "the pins behind the link were not adopted"
+        );
+        store.set_pinned(&second, true)?;
+        let mut sorted = [second.as_str(), third.as_str()];
+        sorted.sort_unstable();
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            format!("[\"{}\",\"{}\"]", sorted[0], sorted[1]),
+            "ids are stored sorted"
+        );
+
+        // Everything but an array of strings reads as no pins, including duplicates that
+        // collapse, an oversized file and a directory; unpinning an unknown id writes nothing.
+        std::fs::write(&file, "[\"a\", \"a\", \"b\"]")?;
+        assert_eq!(
+            store.pinned()?,
+            BTreeSet::from(["a".to_owned(), "b".to_owned()])
+        );
+        for malformed in ["{}", "[1]", "[\"a\",", "not json", "["] {
+            std::fs::write(&file, malformed)?;
+            assert!(store.pinned()?.is_empty(), "{malformed:?}");
+            assert_eq!(
+                store.list().await?.len(),
+                3,
+                "{malformed:?} never fails a listing"
+            );
+        }
+        std::fs::write(&file, " ".repeat(64 * 1024 + 1))?;
+        assert!(store.pinned()?.is_empty());
+        std::fs::remove_file(&file)?;
+        std::fs::create_dir(&file)?;
+        assert!(store.pinned()?.is_empty());
+        std::fs::remove_dir(&file)?;
+        store.set_pinned("missing", false)?;
+        assert!(!file.exists());
         Ok(())
     }
 }

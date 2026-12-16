@@ -2,18 +2,82 @@ use crate::{Chat, Effort, Execution, Result, label, tools::Tools};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::{
-    io::Read,
+    ffi::{OsStr, OsString},
+    io::{self, Read},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    time::Duration,
 };
 
-fn git_command(root: &Path, args: &[&str]) -> Result<String> {
-    if !root
-        .join(".git")
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir())
-    {
-        return Err("请先用 /cd 切换到 Git 仓库根目录".into());
+/// The most a git child may print before it is killed.
+const GIT_LIMIT: usize = 65536;
+/// How long `/worktrees` lets a git child run.
+const GIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// What a git child produced: its stdout up to `GIT_LIMIT`, up to 4 KiB of its stderr
+/// when that was captured, and how it ended.
+struct GitRun {
+    stdout: Vec<u8>,
+    stderr: Option<Vec<u8>>,
+    status: ExitStatus,
+}
+
+impl GitRun {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// The failure for a child that did not succeed: `what`, then the line of stderr
+    /// that says why, freed of control characters and cut to one display row. Git
+    /// announces what it is about to do before it fails, so its `fatal:` or `error:`
+    /// line is preferred over the first one.
+    fn failure(&self, what: &str) -> String {
+        let stderr = self.stderr.as_deref().map(String::from_utf8_lossy);
+        let lines = || {
+            stderr
+                .iter()
+                .flat_map(|text| text.lines())
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+        };
+        let detail = lines()
+            .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+            .or_else(|| lines().next())
+            .map_or(String::new(), |line| {
+                format!("：{}", crate::render::clip(&crate::clean(line), 240))
+            });
+        format!("{what}{detail}")
+    }
+}
+
+/// The first 4 KiB of a child's stderr, and one byte more than that. The rest is read
+/// and dropped: a child that talks past it never blocks on a full pipe, and none of
+/// it stays in memory.
+fn stderr_head(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    (&mut pipe).take(4097).read_to_end(&mut kept)?;
+    let mut sink = [0u8; 4096];
+    while pipe.read(&mut sink)? != 0 {}
+    Ok(kept)
+}
+
+/// Runs `/usr/bin/git` in `root` with no configuration, hooks or optional locks and
+/// returns what it printed. More than `GIT_LIMIT` of stdout kills the child, `stderr`
+/// keeps the first 4 KiB of its stderr, and `timeout` bounds the whole run. Only an
+/// unreadable or oversized output, a timeout or a child that could not be started fails;
+/// the exit status is the caller's to read.
+fn hardened_git(
+    root: &Path,
+    args: &[impl AsRef<OsStr>],
+    stderr: bool,
+    timeout: Option<Duration>,
+) -> Result<GitRun> {
+    /// stdout up to one byte past `limit`: that byte is what says there was too much.
+    fn drain(pipe: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
     let mut git = Command::new("/usr/bin/git");
     git.current_dir(root)
@@ -31,32 +95,105 @@ fn git_command(root: &Path, args: &[&str]) -> Result<String> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     git.args(args);
     let mut process = git.spawn()?;
-    let mut bytes = Vec::new();
-    let result = process
-        .stdout
+    let stdout = process.stdout.take().unwrap();
+    let mut reader = Some(std::thread::spawn(move || drain(stdout, GIT_LIMIT)));
+    let errors = process
+        .stderr
         .take()
-        .unwrap()
-        .take(65537)
-        .read_to_end(&mut bytes);
-    if result.is_err() || bytes.len() > 65536 {
-        let _ = process.kill();
-    }
-    let status = process.wait()?;
-    result?;
-    if bytes.len() > 65536 {
-        return Err("Git 输出超过 64 KiB，请缩小变更范围".into());
-    }
-    if !status.success() {
-        return Err("无法读取 Git 工作区".into());
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+        .map(|pipe| std::thread::spawn(move || stderr_head(pipe)));
+    let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+    let mut output: Option<io::Result<Vec<u8>>> = None;
+    let status = loop {
+        if output.is_none() && reader.as_ref().is_some_and(|thread| thread.is_finished()) {
+            output = reader.take().map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("Git 输出读取线程崩溃")))
+            });
+        }
+        let over = output
+            .as_ref()
+            .is_some_and(|read| !read.as_ref().is_ok_and(|bytes| bytes.len() <= GIT_LIMIT));
+        if over || deadline.is_some_and(|at| std::time::Instant::now() >= at) {
+            let _ = process.kill();
+            let _ = process.wait();
+            return match output {
+                Some(Err(_)) => Err("Git 输出读取失败".into()),
+                Some(Ok(bytes)) if bytes.len() > GIT_LIMIT => {
+                    Err("Git 输出超过 64 KiB，请缩小变更范围".into())
+                }
+                _ => Err(format!(
+                    "Git 操作超时（{} 秒），请稍后重试",
+                    timeout.map_or(0, |limit| limit.as_secs())
+                )
+                .into()),
+            };
+        }
+        if let Some(status) = process.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = match output {
+        Some(read) => read?,
+        None => reader
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "Git 输出读取失败".to_owned())??,
+    };
+    let stderr = errors.and_then(|thread| thread.join().ok().and_then(|read| read.ok()));
+    Ok(GitRun {
+        stdout,
+        stderr,
+        status,
+    })
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let config = git_command(
+/// `root` is the root of a repository or of one of its linked worktrees: `.git` is a
+/// directory there, or the file a linked worktree keeps.
+fn repository(root: &Path) -> bool {
+    root.join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() || m.is_file())
+}
+
+/// What `/diff` and `/review` say in a linked worktree, whose own `.git` is a file that
+/// points elsewhere: the changes are read from the main worktree, never from here.
+const LINKED_WORKTREE: &str =
+    "链接工作树中不读取差异，请 /cd 到主工作树根目录（/worktrees list 查看）";
+
+/// The root of the main worktree only, where `.git` is a directory: the one place
+/// `/diff` reads from. A linked worktree keeps a file there instead, and is refused with
+/// the way to the main worktree; anywhere else the hint is `/cd` to a repository root.
+fn at_main_worktree(root: &Path) -> Result<()> {
+    match root.join(".git").symlink_metadata() {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(found) if found.is_file() => Err(LINKED_WORKTREE.into()),
+        _ => Err("请先用 /cd 切换到 Git 仓库根目录".into()),
+    }
+}
+
+fn git_command(root: &Path, args: &[&str]) -> Result<String> {
+    at_main_worktree(root)?;
+    let run = hardened_git(root, args, false, None)?;
+    if !run.status.success() {
+        return Err("无法读取 Git 工作区".into());
+    }
+    Ok(run.text())
+}
+
+/// Refuses a repository whose local configuration could run something of its own or
+/// redirect the worktree, before a diff is read or a worktree is added.
+fn config_is_safe(root: &Path) -> Result<()> {
+    let run = hardened_git(
         root,
         &[
             "config",
@@ -65,7 +202,13 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
             "--name-only",
             "--list",
         ],
+        false,
+        None,
     )?;
+    let config = run.text();
+    if !run.status.success() {
+        return Err("无法读取 Git 工作区".into());
+    }
     if config.lines().any(|key| {
         key.starts_with("filter.")
             || key == "core.worktree"
@@ -74,7 +217,351 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     }) {
         return Err("仓库配置包含外部过滤器、工作区重定向或引用，无法安全读取差异".into());
     }
+    Ok(())
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    // Refused before anything runs where there is no repository to read; then the
+    // configuration is checked, then the command itself.
+    at_main_worktree(root)?;
+    config_is_safe(root)?;
     git_command(root, args)
+}
+
+/// The editor `/editor` runs: `$VISUAL`, else `$EDITOR`, split on whitespace into the
+/// program and its arguments, else the first of `vi` and `nano` found on `PATH`.
+pub(crate) fn editor() -> Result<Command> {
+    editor_from(
+        std::env::var_os("VISUAL"),
+        std::env::var_os("EDITOR"),
+        std::env::var_os("PATH"),
+    )
+}
+
+fn editor_from(
+    visual: Option<OsString>,
+    editor: Option<OsString>,
+    path: Option<OsString>,
+) -> Result<Command> {
+    for value in [visual, editor].into_iter().flatten() {
+        let mut words = value
+            .as_bytes()
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|word| !word.is_empty());
+        let Some(program) = words.next() else {
+            continue;
+        };
+        let mut command = Command::new(OsStr::from_bytes(program));
+        command.args(words.map(OsStr::from_bytes));
+        return Ok(command);
+    }
+    for name in ["vi", "nano"] {
+        if let Some(found) = on_path(name, path.as_deref()) {
+            return Ok(Command::new(found));
+        }
+    }
+    Err("未找到编辑器，请设置 $EDITOR".into())
+}
+
+/// The first executable regular file called `name` in `path`, a `PATH`-style list.
+fn on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path?).find_map(|dir| {
+        let candidate = dir.join(name);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            return None;
+        };
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+    })
+}
+
+/// `/worktrees`: the worktrees of the repository at `root`, or a new one for `branch`,
+/// by default below `worktrees` in the store directory. The session's directory never
+/// moves, whatever happens.
+pub(crate) fn worktrees(root: &Path, store: Option<&Path>, arg: &str) -> Result<String> {
+    const USAGE: &str = "用法：/worktrees list · add <分支> [路径]";
+    let arg = arg.trim();
+    if arg.is_empty() || arg == "list" {
+        return worktree_list(root);
+    }
+    let Some(rest) = arg
+        .strip_prefix("add")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+    else {
+        return Err(USAGE.into());
+    };
+    let rest = rest.trim_start();
+    // The listing is the only part a plain preview has a store for.
+    let (Some(store), false) = (store, rest.is_empty()) else {
+        return Err(USAGE.into());
+    };
+    let (branch, path) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    worktree_add(root, store, branch, path.trim())
+}
+
+/// Whether `root` is the root of a repository or of one of its linked worktrees. Below
+/// the root of one the hint is the same as `/diff`'s; anywhere else there is nothing.
+fn at_repository(root: &Path) -> Result<bool> {
+    if repository(root) {
+        return Ok(true);
+    }
+    match hardened_git(
+        root,
+        &["rev-parse", "--show-toplevel"],
+        false,
+        Some(GIT_TIMEOUT),
+    ) {
+        Ok(run) if run.status.success() => Err("请先用 /cd 切换到 Git 仓库根目录".into()),
+        _ => Ok(false),
+    }
+}
+
+/// `/worktrees list`: one row per worktree, the current one marked, then the count.
+fn worktree_list(root: &Path) -> Result<String> {
+    if !at_repository(root)? {
+        return Ok("当前目录不是 Git 仓库".into());
+    }
+    let run = hardened_git(
+        root,
+        &["worktree", "list", "--porcelain"],
+        true,
+        Some(GIT_TIMEOUT),
+    )?;
+    if !run.status.success() {
+        return Err(run.failure("无法列出工作树").into());
+    }
+    let top = hardened_git(
+        root,
+        &["rev-parse", "--show-toplevel"],
+        false,
+        Some(GIT_TIMEOUT),
+    )
+    .ok()
+    .filter(|top| top.status.success())
+    .and_then(|top| Path::new(top.text().trim_end()).canonicalize().ok());
+    let worktrees = parse_worktrees(&run.text(), root);
+    if worktrees.is_empty() {
+        return Ok("当前目录不是 Git 仓库".into());
+    }
+    let rows: Vec<String> = worktrees
+        .iter()
+        .map(|worktree| {
+            let current = top
+                .as_ref()
+                .is_some_and(|top| worktree.path.canonicalize().is_ok_and(|path| path == *top));
+            worktree_row(worktree, current)
+        })
+        .collect();
+    Ok(format!(
+        "{}\n· {} 个工作树",
+        rows.join("\n"),
+        worktrees.len()
+    ))
+}
+
+/// One worktree of `git worktree list --porcelain`.
+struct Worktree {
+    path: PathBuf,
+    head: Option<String>,
+    branch: Option<String>,
+    bare: bool,
+    locked: bool,
+    prunable: bool,
+}
+
+/// The blocks of the porcelain listing. A relative path is relative to `root`; the
+/// reason after `locked` or `prunable` and its continuation lines are not kept.
+fn parse_worktrees(text: &str, root: &Path) -> Vec<Worktree> {
+    let mut worktrees: Vec<Worktree> = Vec::new();
+    for line in text.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "worktree" => worktrees.push(Worktree {
+                path: root.join(value),
+                head: None,
+                branch: None,
+                bare: false,
+                locked: false,
+                prunable: false,
+            }),
+            _ => {
+                let Some(worktree) = worktrees.last_mut() else {
+                    continue;
+                };
+                match key {
+                    "HEAD" => worktree.head = Some(value.to_owned()),
+                    "branch" => worktree.branch = Some(value.to_owned()),
+                    "bare" => worktree.bare = true,
+                    "locked" => worktree.locked = true,
+                    "prunable" => worktree.prunable = true,
+                    _ => (),
+                }
+            }
+        }
+    }
+    worktrees
+}
+
+fn worktree_row(worktree: &Worktree, current: bool) -> String {
+    let path = worktree.path.display();
+    let mut row = if worktree.bare {
+        format!("{path} · bare")
+    } else {
+        let branch = worktree
+            .branch
+            .as_deref()
+            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch))
+            .unwrap_or("detached");
+        match &worktree.head {
+            Some(head) => format!(
+                "{path} · {branch} · {}",
+                head.chars().take(8).collect::<String>()
+            ),
+            None => format!("{path} · {branch}"),
+        }
+    };
+    if current {
+        row.push_str(" · 当前");
+    }
+    if worktree.locked {
+        row.push_str(" · locked");
+    }
+    if worktree.prunable {
+        row.push_str(" · prunable");
+    }
+    row
+}
+
+/// A branch name `/worktrees add` takes: what Git allows for one branch, kept to
+/// letters, digits, `/`, `.`, `_` and `-` so it can never pass as an option, a path or
+/// a range.
+fn valid_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 200
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && branch
+            .split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+/// `/worktrees add <branch> [path]`: checks out `branch` at `path`, or creates both. An
+/// explicit path is absolute or relative to `root` and must stay inside `root` or the
+/// store's `worktrees` directory, before and after its parents are created. The
+/// repository's configuration is checked before a single directory is made.
+fn worktree_add(root: &Path, store: &Path, branch: &str, explicit: &str) -> Result<String> {
+    const OUTSIDE: &str = "工作树路径必须位于当前目录或工作树目录内";
+    if !valid_branch(branch) {
+        return Err("分支名无效".into());
+    }
+    if !at_repository(root)? {
+        return Err("当前目录不是 Git 仓库".into());
+    }
+    let root = root.canonicalize()?;
+    let store = store.canonicalize()?;
+    let worktrees = store.join("worktrees");
+    let outside =
+        |path: &Path, bounds: &[&Path]| !bounds.iter().any(|bound| path.starts_with(bound));
+    let target = if explicit.is_empty() {
+        worktrees
+            .join(root.file_name().unwrap_or_default())
+            .join(branch)
+    } else {
+        let joined;
+        let path = Path::new(explicit);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            joined = root.join(path);
+            &joined
+        };
+        std::path::absolute(path)?
+    };
+    // Lexically first, so nothing is created for a path that `..` leads out of both trees.
+    if outside(&target, &[&root, &worktrees]) {
+        return Err(OUTSIDE.into());
+    }
+    let parent = target.parent().ok_or("工作树路径无效")?;
+    // Then through the links on the way: the nearest entry that exists already must be
+    // inside the repository or the store directory, before a single parent is created.
+    let mut existing = parent;
+    while existing.symlink_metadata().is_err() {
+        existing = existing.parent().ok_or("工作树路径无效")?;
+    }
+    if outside(&existing.canonicalize()?, &[&root, &store]) {
+        return Err(OUTSIDE.into());
+    }
+    // Before anything is created or run from here on: a refused repository keeps no
+    // empty directory behind.
+    config_is_safe(&root)?;
+    std::fs::create_dir_all(parent)?;
+    if outside(&parent.canonicalize()?, &[&root, &worktrees]) {
+        return Err(OUTSIDE.into());
+    }
+    let reference = format!("refs/heads/{branch}");
+    let run = hardened_git(
+        &root,
+        &["show-ref", "--verify", "--quiet", &reference],
+        true,
+        Some(GIT_TIMEOUT),
+    )?;
+    let exists = match run.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => return Err(run.failure("无法检查分支").into()),
+    };
+    let path = target.as_os_str();
+    let args: Vec<OsString> = if exists {
+        ["worktree", "add"]
+            .map(OsString::from)
+            .into_iter()
+            .chain([path.to_owned(), branch.into()])
+            .collect()
+    } else {
+        ["worktree", "add", "-b"]
+            .map(OsString::from)
+            .into_iter()
+            .chain([branch.into(), path.to_owned(), "--".into()])
+            .collect()
+    };
+    let run = hardened_git(&root, &args, true, Some(GIT_TIMEOUT))?;
+    if !run.status.success() {
+        return Err(run.failure("无法创建工作树").into());
+    }
+    Ok(format!(
+        "已创建工作树 {}（/open {} 切换目录）",
+        target.display(),
+        target.display()
+    ))
+}
+
+/// `/pin` and `/unpin`: the current session, or the one named. The reply names the
+/// session's title, and a session this directory's listing does not know is not found.
+fn pin(chat: &Chat, pinned: bool, arg: &str) -> Result<String> {
+    let arg = arg.trim();
+    let Some(id) = (if arg.is_empty() {
+        chat.id.as_deref()
+    } else {
+        Some(arg)
+    }) else {
+        return Ok("当前还没有会话可置顶，发送一条消息或用 /resume 选择".into());
+    };
+    let sessions = chat.runtime.block_on(chat.store.list())?;
+    let Some((_, title)) = sessions.iter().find(|(session, _)| session == id) else {
+        return Ok(format!("未找到会话 {id}，可用 /resume 查看"));
+    };
+    chat.store.set_pinned(id, pinned)?;
+    let title = if title.is_empty() { id } else { title.as_str() };
+    Ok(if pinned {
+        format!("已置顶 {title}")
+    } else {
+        format!("已取消置顶 {title}")
+    })
 }
 
 fn tools(chat: &Chat) -> Result<&Tools> {
@@ -82,6 +569,70 @@ fn tools(chat: &Chat) -> Result<&Tools> {
         .tools
         .as_ref()
         .ok_or_else(|| "请先启用 --allow-read".into())
+}
+
+async fn opencode_plugins(binary: &Path, home: &Path, arg: &str) -> Result<String> {
+    let (action, target) = arg
+        .split_once(char::is_whitespace)
+        .map_or((arg, ""), |(action, target)| (action, target.trim()));
+    let action = if action.is_empty() { "list" } else { action };
+    if !match action {
+        "list" | "check" => target.is_empty(),
+        "add" | "update" | "remove" => {
+            !target.is_empty() && !target.starts_with('-') && !target.chars().any(char::is_control)
+        }
+        _ => false,
+    } {
+        return Err("用法：/plugins [list | check | add 包 | update 包 | remove 包]".into());
+    }
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .current_dir(home)
+        .args(["plugin", action])
+        .env_clear()
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    for name in [
+        "PATH",
+        "LANG",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "SSH_AUTH_SOCK",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if !target.is_empty() {
+        command.arg(target);
+    }
+    let mut child = command.spawn().map_err(|_| "无法启动配置的 OpenCode")?;
+    let _group = crate::tools::ProcessGroup(
+        rustix::process::Pid::from_raw(child.id().ok_or("OpenCode 子进程缺少 PID")? as i32)
+            .ok_or("OpenCode 子进程 PID 无效")?,
+    );
+    let output = child.stdout.take().ok_or("无法读取 OpenCode 输出")?;
+    let (output, status) = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        tokio::try_join!(crate::tools::bounded_read(output), async {
+            Ok(child.wait().await?)
+        })
+    })
+    .await
+    .map_err(|_| "OpenCode 插件操作超时，请检查当前状态再重试")??;
+    if !status.success() {
+        return Err("OpenCode 插件操作失败；请在 OpenCode 中查看详情".into());
+    }
+    Ok(format!(
+        "OpenCode 插件（不加载到 Lyon）\n{}",
+        String::from_utf8_lossy(&output).trim()
+    ))
 }
 
 /// The tools of a session moved to `root`: the same permissions, and every added directory
@@ -284,10 +835,21 @@ fn checklist(messages: &[Value]) -> Result<String> {
 }
 
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
+    let name = if name == "/variants" { "/effort" } else { name };
     if busy
         && (matches!(name, "/undo" | "/redo" | "/fork")
             || (!arg.is_empty()
-                && matches!(name, "/cd" | "/mode" | "/effort" | "/thinking" | "/agents")))
+                && matches!(
+                    name,
+                    "/cd"
+                        | "/open"
+                        | "/project"
+                        | "/projects"
+                        | "/mode"
+                        | "/effort"
+                        | "/thinking"
+                        | "/agents"
+                )))
     {
         return Err("请等待队列完成后再切换".into());
     }
@@ -325,9 +887,52 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/forget" => rt.block_on(store.forget(arg)),
         "/skills" => Ok(crate::context::skills(tools(chat)?)),
         "/mcps" => mcps(chat, &crate::mcp::path()?, arg),
+        "/plugin" | "/plugins" => {
+            if !settings.local || settings.execution == Execution::Plan || busy {
+                return Err("请在空闲且非 plan 模式下管理 OpenCode 插件".into());
+            }
+            let path = std::env::var_os("LYON_RUST_OPENCODE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("请用 LYON_RUST_OPENCODE 指定可信 OpenCode 可执行文件的绝对路径")?;
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("HOME 必须是绝对路径")?;
+            rt.block_on(opencode_plugins(&path, &home, arg))
+        }
+        "/debug" if !arg.is_empty() => Err("用法：/debug".into()),
+        "/debug" => Ok(format!(
+            "Lyon {} · {} {}\n进程 PID {}\n工作目录：{}\n会话：{}\n模式：{}\n不显示凭据、环境变量或原始配置。",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::process::id(),
+            settings.root.display(),
+            chat.id.as_deref().unwrap_or("未创建"),
+            label(settings.execution),
+        )),
+        "/project" | "/projects" if arg.is_empty() => {
+            let projects = rt.block_on(store.projects())?;
+            let rows = if projects.is_empty() {
+                "尚无记录".into()
+            } else {
+                projects.join("\n")
+            };
+            Ok(format!("近期项目：\n{rows}\n用法：{name} 目录"))
+        }
         "/pwd" | "/cd" if arg.is_empty() => Ok(settings.root.display().to_string()),
-        "/cd" => {
-            let root = settings.root.join(arg).canonicalize()?;
+        "/cd" | "/open" | "/project" | "/projects" if !arg.is_empty() => {
+            let path = match arg
+                .strip_prefix("~/")
+                .or_else(|| (arg == "~").then_some(""))
+            {
+                Some(subpath) => {
+                    PathBuf::from(std::env::var_os("HOME").ok_or("未设置 HOME")?).join(subpath)
+                }
+                None => settings.root.join(arg),
+            };
+            let root = path.canonicalize()?;
             if !root.is_dir() {
                 return Err("不是目录".into());
             }
@@ -347,9 +952,14 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             next.files.clear();
             let engine = next.engine(&store)?;
             rt.block_on(engine.inherit_usage(&chat.engine));
+            let id = if name == "/cd" {
+                None
+            } else {
+                Some(rt.block_on(store.create("项目会话"))?)
+            };
             chat.engine = engine;
             chat.store = store;
-            chat.id = None;
+            chat.id = id;
             chat.settings = next;
             let root = chat.settings.root.display();
             Ok(match dropped {
@@ -390,7 +1000,6 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             // starts without them, so the listing says the same.
             Err(_) => Ok("未配置钩子".into()),
         },
-        "/open" if !arg.is_empty() => Err("用法：/open".into()),
         "/open" => {
             let Some(id) = chat.id.as_deref() else {
                 return Ok("尚无当前会话".into());
@@ -416,6 +1025,8 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 )?
             ))
         }
+        "/pin" | "/unpin" => pin(chat, name == "/pin", arg),
+        "/worktrees" => worktrees(&settings.root, Some(store.directory()), arg),
         "/read" => rt.block_on(tools(chat)?.call("read_file", &json!({"path":arg}).to_string())),
         "/export" => {
             let messages = rt.block_on(store.load(id()?))?;
@@ -441,15 +1052,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/context" => {
             let (total, context) = rt.block_on(store.context(id()?))?;
             let size = serde_json::to_vec(&context)?.len();
-            let limit = settings.compact_bytes;
-            let ratio = if limit == 0 {
-                "自动压缩关闭".into()
-            } else {
-                format!("{:.1}%", 100.0 * size as f64 / limit as f64)
-            };
-            Ok(format!(
-                "消息 {total} · 上下文 {size} 字节 · 阈值 {limit} · {ratio}"
-            ))
+            Ok(context_line(total, size, settings.compact_bytes))
         }
         "/stats" | "/usage" | "/cost" => {
             let messages = rt.block_on(store.load(id()?))?;
@@ -534,14 +1137,73 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 settings.root.display()
             ))
         }
-        _ => Err("未知命令或参数".into()),
+        _ => {
+            // Unreachable through the terminal, whose resolver answers an unknown name
+            // with the project's custom commands too; a stray name handed in here still
+            // gets the soft reply rather than a failure.
+            let names: Vec<String> = crate::terminal::COMMANDS
+                .iter()
+                .map(|(_, name, _)| (*name).to_owned())
+                .collect();
+            Ok(crate::commands_catalog::unknown(name, &names))
+        }
     }
+}
+
+/// One `/context` line: the message count, the serialized context, and the compaction
+/// threshold with how much of it is used.
+pub(crate) fn context_line(total: usize, size: usize, limit: usize) -> String {
+    let ratio = if limit == 0 {
+        "自动压缩关闭".to_owned()
+    } else {
+        format!("{:.1}%", 100.0 * size as f64 / limit as f64)
+    };
+    format!("消息 {total} · 上下文 {size} 字节 · 阈值 {limit} · {ratio}")
+}
+
+/// `/reload`: rereads `hooks.json` and the agent files into the engine the way `with_hooks`
+/// and `with_agent` do, keeping grants, usage and the active agent's name, and returns how
+/// many agents the session can see now. `hooks_path` is `None` without a configuration
+/// directory. A file only reachable through a linked directory disables the hooks the way
+/// startup does; a broken file or link, or a directory the agents cannot be read from, is
+/// reported with the previous hooks and agent in place: nothing is replaced before every
+/// source was read.
+pub(crate) fn reload(
+    chat: &mut Chat,
+    hooks_path: Option<&Path>,
+    global: Option<&Path>,
+) -> Result<usize> {
+    let hooks = match hooks_path {
+        Some(path) => match crate::hooks::Hooks::load(path) {
+            Ok(hooks) => hooks,
+            Err(_) if crate::hooks::through_linked_directory(path) => {
+                crate::hooks::Hooks::default()
+            }
+            Err(error) => return Err(error),
+        },
+        None => crate::hooks::Hooks::default(),
+    };
+    let list = agent_list(chat, global)?;
+    chat.settings.hooks = hooks.clone();
+    chat.engine = chat.engine.clone().with_hooks(hooks);
+    if let Some(active) = &chat.settings.agent
+        && let Some(fresh) = list.iter().find(|agent| agent.name == active.name).cloned()
+    {
+        chat.settings.agent = Some(fresh.clone());
+        chat.engine = chat.engine.clone().with_agent(Some(fresh));
+    }
+    Ok(list.len())
 }
 
 /// One `/stats` line: the provider's token counts when it reported any, an estimate otherwise.
 /// Turns, characters and elapsed time belong to the session; the token counts are the
 /// process-wide total (every session, compaction and subagent included), so they are labelled.
-fn stats_line(turns: usize, chars: usize, usage: &crate::model::Usage, ms: u64) -> String {
+pub(crate) fn stats_line(
+    turns: usize,
+    chars: usize,
+    usage: &crate::model::Usage,
+    ms: u64,
+) -> String {
     if usage.is_zero() {
         format!(
             "{turns} 轮 · {chars} 字符 · 未返回 usage，估算约 {} tokens · 已记录耗时 {ms} ms · 无计费单价",
@@ -555,6 +1217,270 @@ fn stats_line(turns: usize, chars: usize, usage: &crate::model::Usage, ms: u64) 
             usage.total()
         )
     }
+}
+
+/// The file `/handoff` writes to when no path is given.
+pub(crate) const HANDOFF_FILE: &str = "docs/handoff/HANDOFF.md";
+
+/// What `/schedule` says for an argument that schedules, lists or cancels nothing.
+const SCHEDULE_USAGE: &str = "用法：/schedule <秒数|Nm> <提示词> · list · cancel <编号>";
+
+/// `/init`: the turn that analyses the repository and writes or updates `LYON.md`.
+pub(crate) fn init_prompt() -> String {
+    "请分析当前代码仓库并生成或更新根目录的 LYON.md：先阅读 README、构建与测试配置、目录结构和已有约定，再写清项目用途、常用命令、目录说明、代码风格与注意事项，供之后的会话作为系统指令使用；只写有依据的内容，无法确认的内容写「未确认」。保留文件里仍然正确的部分，最后汇报创建或更新了哪些章节。".to_owned()
+}
+
+/// `/handoff <path>`: the turn that appends a timestamped handoff record to `path`.
+pub(crate) fn handoff_prompt(path: &str) -> String {
+    format!(
+        "请把本次会话的交接记录写到 {path}：文件已存在就追加一条带时间戳的记录，不存在就创建（父目录不存在时先建好）。内容包括当前任务状态、关键决策及理由、改动的文件、未解决的问题和下一步，必要时参考 git status 和 git log；不要改写已有记录，不要把密钥、令牌、密码等凭据写进记录。最后汇报写入了哪些章节。"
+    )
+}
+
+/// `/boost <task>`: the task on its first line, then what makes the turn a verified
+/// high-effort one, so the queue can headline it by the task alone.
+pub(crate) fn boost_prompt(task: &str) -> String {
+    format!(
+        "{task}\n请以 high 推理强度完成上述任务：先确认理解并列出计划，再逐步执行，严格验证每一步的结果，最后汇报完成情况与未完成项。"
+    )
+}
+
+/// The file `/handoff` writes to: the default, or `argument` as a path inside `root`,
+/// given relative to it or absolute. A path that climbs out, leaves the directory or
+/// names nothing is refused before anything is sent; `.` parts are dropped.
+pub(crate) fn handoff_path(root: &Path, argument: &str) -> Result<String> {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Ok(HANDOFF_FILE.to_owned());
+    }
+    let outside = || "路径必须位于当前目录内".into();
+    let given = Path::new(argument);
+    let relative = given.strip_prefix(root).unwrap_or(given);
+    let mut path = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part)
+                if !part.to_string_lossy().chars().any(char::is_control) =>
+            {
+                path.push(part);
+            }
+            std::path::Component::CurDir => (),
+            _ => return Err(outside()),
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(outside());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The delay of `/schedule`: a whole number of seconds from 1 to 86400 with an optional
+/// `s`, or `<n>m` for `n` whole minutes from 1 to 1440; the letter's case is free.
+pub(crate) fn parse_delay(text: &str) -> Result<Duration> {
+    let usage = || SCHEDULE_USAGE.to_owned();
+    let (digits, minutes) = match text.as_bytes().last() {
+        Some(b'm' | b'M') => (&text[..text.len() - 1], true),
+        Some(b's' | b'S') => (&text[..text.len() - 1], false),
+        _ => (text, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(usage().into());
+    }
+    let n: u64 = digits.parse().map_err(|_| usage())?;
+    let seconds = if minutes {
+        n.checked_mul(60).filter(|_| (1..=1440).contains(&n))
+    } else {
+        (1..=86400).contains(&n).then_some(n)
+    };
+    seconds
+        .map(Duration::from_secs)
+        .ok_or_else(|| usage().into())
+}
+
+/// One `/schedule` argument: `<delay> <prompt>` schedules the prompt, `list` lists what
+/// is pending and `cancel <编号>` takes one back. Whatever happened is a line to print.
+pub(crate) fn schedule(
+    schedule: &mut Schedule,
+    runtime: &tokio::runtime::Handle,
+    argument: &str,
+) -> String {
+    let argument = argument.trim();
+    if argument == "list" {
+        return schedule.list(std::time::Instant::now());
+    }
+    if let Some(id) = argument.strip_prefix("cancel ")
+        && let Ok(id) = id.trim().parse::<u64>()
+    {
+        return schedule
+            .cancel(id)
+            .unwrap_or_else(|| format!("没有定时任务 #{id}"));
+    }
+    if let Some((delay, prompt)) = argument.split_once(char::is_whitespace)
+        && let Ok(delay) = parse_delay(delay)
+        && !prompt.trim().is_empty()
+        && let Ok((_, text)) = schedule.add(runtime, delay, prompt.trim().to_owned())
+    {
+        return text;
+    }
+    SCHEDULE_USAGE.to_owned()
+}
+
+/// One prompt waiting for its deadline.
+struct Scheduled {
+    id: u64,
+    prompt: String,
+    deadline: std::time::Instant,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+/// The delayed prompts of `/schedule`: a timer per item on the session's runtime, and
+/// `fired`, where a timer announces its item's id once. Ids count up from 1 and are never
+/// reused; dropping the schedule aborts every timer.
+pub(crate) struct Schedule {
+    items: Vec<Scheduled>,
+    next: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<u64>,
+    pub(crate) fired: tokio::sync::mpsc::UnboundedReceiver<u64>,
+}
+
+impl Schedule {
+    pub(crate) fn new() -> Self {
+        let (tx, fired) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            items: Vec::new(),
+            next: 1,
+            tx,
+            fired,
+        }
+    }
+
+    /// Schedules `prompt` `delay` from now; the text confirms when it goes out.
+    pub(crate) fn add(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        delay: Duration,
+        prompt: String,
+    ) -> Result<(u64, String)> {
+        if prompt.is_empty() {
+            return Err(SCHEDULE_USAGE.into());
+        }
+        let id = self.next;
+        self.next += 1;
+        let deadline = std::time::Instant::now() + delay;
+        let tx = self.tx.clone();
+        let timer = runtime.spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            let _ = tx.send(id);
+        });
+        let text = format!(
+            "已安排 #{id}：{} {}",
+            until(delay),
+            crate::terminal::headline(&prompt)
+        );
+        self.items.push(Scheduled {
+            id,
+            prompt,
+            deadline,
+            timer,
+        });
+        Ok((id, text))
+    }
+
+    /// The pending items in deadline order, `#编号 · 剩余 n 秒 · 标题` under a title.
+    pub(crate) fn list(&self, now: std::time::Instant) -> String {
+        if self.items.is_empty() {
+            return "暂无定时任务".to_owned();
+        }
+        let mut order: Vec<&Scheduled> = self.items.iter().collect();
+        order.sort_by_key(|item| item.deadline);
+        let lines: Vec<String> = std::iter::once("定时任务：".to_owned())
+            .chain(order.into_iter().map(|item| {
+                let left = item.deadline.saturating_duration_since(now);
+                let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+                format!(
+                    "#{} · 剩余 {seconds} 秒 · {}",
+                    item.id,
+                    crate::terminal::headline(&item.prompt)
+                )
+            }))
+            .collect();
+        lines.join("\n")
+    }
+
+    /// Takes item `id` back before it fires; the text confirms, `None` when there is none.
+    pub(crate) fn cancel(&mut self, id: u64) -> Option<String> {
+        let index = self.items.iter().position(|item| item.id == id)?;
+        self.items.remove(index).timer.abort();
+        Some(format!("已取消 #{id}"))
+    }
+
+    /// Removes item `id` once its timer fired and hands back its prompt.
+    pub(crate) fn take(&mut self, id: u64) -> Option<String> {
+        let index = self.items.iter().position(|item| item.id == id)?;
+        Some(self.items.remove(index).prompt)
+    }
+
+    /// The earliest deadline still pending.
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.items.iter().map(|item| item.deadline).min()
+    }
+}
+
+impl Drop for Schedule {
+    fn drop(&mut self) {
+        for item in &self.items {
+            item.timer.abort();
+        }
+    }
+}
+
+/// When a scheduled prompt goes out: in minutes when the delay is whole minutes.
+fn until(delay: Duration) -> String {
+    match delay.as_secs() {
+        0 => "不到 1 秒后发送".to_owned(),
+        seconds if seconds % 60 == 0 => format!("{} 分钟后发送", seconds / 60),
+        seconds => format!("{seconds} 秒后发送"),
+    }
+}
+
+/// A chat for the tests here and in `terminal`: the store in `store`, the working
+/// directory `root`, and a model at `url`.
+#[cfg(test)]
+pub(crate) fn fixture_chat(
+    root: &Path,
+    store: &Path,
+    url: &str,
+) -> Result<(tokio::runtime::Runtime, Chat)> {
+    let rt = crate::runtime()?;
+    let store = crate::store::Store::open(store)?;
+    let settings = crate::Settings {
+        local: true,
+        skip_permissions: false,
+        root: root.to_path_buf(),
+        tools: Some(Tools::new(root, false, false)?),
+        jobs: 2,
+        compact_bytes: 1024,
+        agents: 0,
+        files: Vec::new(),
+        effort: Effort::None,
+        execution: Execution::Auto,
+        thinking: true,
+        model: crate::model::Model::new(url, None, "fixture")?,
+        agent: None,
+        hooks: crate::hooks::Hooks::default(),
+    };
+    let engine = settings.engine(&store)?;
+    let runtime = rt.handle().clone();
+    Ok((
+        rt,
+        Chat {
+            engine,
+            settings,
+            store,
+            id: None,
+            runtime,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -596,6 +1522,158 @@ mod tests {
             )
             .contains("合计 45 tokens")
         );
+    }
+
+    #[test]
+    fn context_line_reports_the_threshold_and_its_use() {
+        assert_eq!(
+            context_line(4, 2048, 8192),
+            "消息 4 · 上下文 2048 字节 · 阈值 8192 · 25.0%"
+        );
+        assert_eq!(
+            context_line(0, 0, 0),
+            "消息 0 · 上下文 0 字节 · 阈值 0 · 自动压缩关闭"
+        );
+    }
+
+    #[test]
+    fn unknown_names_get_the_soft_reply_from_execute_too() -> Result<()> {
+        let rt = crate::runtime()?;
+        let root = std::env::temp_dir().join(format!("lyon-unknown-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let (_, mut chat) = chat(&root)?;
+        for (name, expected) in [
+            (
+                "/hlep",
+                "未找到命令 /hlep，你是不是想输入：/help（输入 /help 查看全部）",
+            ),
+            (
+                "/zzzzzzzzzz",
+                "未找到命令 /zzzzzzzzzz（输入 /help 查看全部）",
+            ),
+        ] {
+            assert_eq!(execute(&mut chat, name, "", false)?, expected, "{name}");
+        }
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reload_rereads_hooks_and_agents_keeping_the_active_agent_by_name() -> Result<()> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("lyon-reload-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let (rt, mut chat) = chat(&root)?;
+        // Injected sources: the real configuration directory is never read.
+        let xdg = root.join("xdg");
+        let hooks_path = xdg.join("lyon-rust/hooks.json");
+        let global = root.join("global-agents");
+        std::fs::create_dir_all(&global)?;
+        std::fs::create_dir_all(root.join(".lyon/agents"))?;
+        std::fs::write(
+            root.join(".lyon/agents/writer.md"),
+            "---\ndescription: 写作\n---\nWrite.",
+        )?;
+        std::fs::write(
+            global.join("reviewer.md"),
+            "---\ndescription: 审查\n---\nReview.",
+        )?;
+
+        // No hooks.json: the engine keeps no hooks, and both agents are visible.
+        assert_eq!(reload(&mut chat, Some(&hooks_path), Some(&global))?, 2);
+        assert!(chat.engine.hooks().is_empty());
+        assert!(chat.settings.hooks.is_empty());
+
+        // The active agent is reread by name, so an edited prompt reaches the engine.
+        let active = crate::agents::Agent {
+            name: "writer".into(),
+            description: String::new(),
+            model: None,
+            effort: None,
+            prompt: "old".into(),
+            origin: crate::agents::Origin::Project,
+        };
+        chat.settings.agent = Some(active.clone());
+        chat.engine = chat.engine.clone().with_agent(Some(active));
+        assert_eq!(reload(&mut chat, Some(&hooks_path), Some(&global))?, 2);
+        assert_eq!(chat.engine.agent().unwrap().prompt, "Write.");
+        assert_eq!(chat.settings.agent.as_ref().unwrap().prompt, "Write.");
+
+        // A hooks.json appears: the next reload installs it.
+        std::fs::create_dir_all(xdg.join("lyon-rust"))?;
+        std::fs::write(
+            &hooks_path,
+            br#"{"pre_tool":[{"tool":"shell","command":"true"}]}"#,
+        )?;
+        reload(&mut chat, Some(&hooks_path), Some(&global))?;
+        assert_eq!(hooks(&chat, &hooks_path)?, "钩子 1\npre_tool  shell  true");
+        assert_eq!(
+            chat.settings.hooks.describe(),
+            "钩子 1\npre_tool  shell  true"
+        );
+
+        // A broken file is reported and the previous hooks stay.
+        std::fs::write(&hooks_path, b"{")?;
+        assert!(reload(&mut chat, Some(&hooks_path), Some(&global)).is_err());
+        assert_eq!(hooks(&chat, &hooks_path)?, "钩子 1\npre_tool  shell  true");
+
+        // So does a directory the agents cannot be read from. The hooks file is valid
+        // and different now, yet nothing is replaced while the agent read fails.
+        std::fs::write(
+            &hooks_path,
+            br#"{"post_tool":[{"tool":"shell","command":"false"}]}"#,
+        )?;
+        let (tools, directory) = (chat.settings.tools.take(), chat.settings.root.clone());
+        chat.settings.root = root.join("gone");
+        assert!(
+            reload(&mut chat, Some(&hooks_path), Some(&global)).is_err(),
+            "a session without tools reads the agents through its directory"
+        );
+        assert_eq!(hooks(&chat, &hooks_path)?, "钩子 1\npre_tool  shell  true");
+        assert_eq!(
+            chat.settings.hooks.describe(),
+            "钩子 1\npre_tool  shell  true"
+        );
+        chat.settings.tools = tools;
+        chat.settings.root = directory;
+
+        // A linked file is refused the way startup refuses it; a linked directory only
+        // disables the hooks, without a failure.
+        symlink(&hooks_path, xdg.join("lyon-rust/linked.json"))?;
+        std::fs::write(
+            &hooks_path,
+            br#"{"post_tool":[{"tool":"shell","command":"false"}]}"#,
+        )?;
+        assert!(
+            reload(
+                &mut chat,
+                Some(&xdg.join("lyon-rust/linked.json")),
+                Some(&global)
+            )
+            .is_err()
+        );
+        let linked = root.join("linked-xdg");
+        symlink(&xdg, &linked)?;
+        assert_eq!(
+            reload(
+                &mut chat,
+                Some(&linked.join("lyon-rust/hooks.json")),
+                Some(&global)
+            )?,
+            2
+        );
+        assert!(chat.engine.hooks().is_empty());
+        assert_eq!(chat.engine.agent().unwrap().prompt, "Write.");
+
+        // An agent removed from disk leaves the active one as it was.
+        std::fs::remove_file(root.join(".lyon/agents/writer.md"))?;
+        assert_eq!(reload(&mut chat, Some(&hooks_path), None)?, 0);
+        assert_eq!(chat.settings.agent.as_ref().unwrap().prompt, "Write.");
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
@@ -674,37 +1752,714 @@ mod tests {
         Ok(())
     }
 
-    fn chat(root: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
+    #[test]
+    fn project_commands_switch_without_exposing_sessions_from_other_roots() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lyon-project-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("new project"))?;
+        let (rt, mut chat) = chat(&root)?;
+        chat.store = chat.store.in_directory(&root)?;
+        let first = rt.block_on(chat.store.create("first"))?;
+        chat.id = Some(first.clone());
+        assert!(execute(&mut chat, "/projects", "new project", true).is_err());
+        assert_eq!(chat.id.as_deref(), Some(first.as_str()));
+        execute(&mut chat, "/project", "new project", false)?;
+        let second = chat.id.as_deref().unwrap();
+        assert_ne!(second, first);
+        assert!(rt.block_on(chat.store.load(&first)).is_err());
+        assert_eq!(rt.block_on(chat.store.list())?.len(), 1);
+        let listing = execute(&mut chat, "/projects", "", false)?;
+        assert!(
+            listing.contains(&format!(
+                "\n{}\n{}\n",
+                root.join("new project").display(),
+                root.display()
+            )),
+            "{listing}"
+        );
+        execute(&mut chat, "/open", "..", false)?;
+        assert_eq!(chat.settings.root, root.canonicalize()?);
+        assert!(execute(&mut chat, "/debug", "", false)?.contains("不显示凭据"));
+        execute(&mut chat, "/variants", "high", false)?;
+        assert_eq!(chat.settings.effort, Effort::High);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn plugins_call_only_the_requested_cli_action_with_literal_arguments() -> Result<()> {
         let rt = crate::runtime()?;
-        let store = crate::store::Store::open(&root.join("sessions.db"))?;
-        let settings = crate::Settings {
-            local: true,
-            skip_permissions: false,
-            root: root.to_path_buf(),
-            tools: Some(Tools::new(root, false, false)?),
-            jobs: 2,
-            compact_bytes: 1024,
-            agents: 0,
-            files: Vec::new(),
-            effort: Effort::None,
-            execution: Execution::Auto,
-            thinking: true,
-            model: crate::model::Model::new("http://127.0.0.1:1", None, "fixture")?,
-            agent: None,
-            hooks: crate::hooks::Hooks::default(),
+        let root = std::env::temp_dir().join(format!("lyon-test-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let fixture = root.join("oc");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&fixture, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n")?;
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
+        for (arg, expected) in [
+            ("", "<plugin>\n<list>"),
+            ("check", "<plugin>\n<check>"),
+            (
+                "add @scope/package@1.2.3",
+                "<plugin>\n<add>\n<@scope/package@1.2.3>",
+            ),
+            (
+                "update example@>=1.0 <2",
+                "<plugin>\n<update>\n<example@>=1.0 <2>",
+            ),
+            ("remove example", "<plugin>\n<remove>\n<example>"),
+        ] {
+            assert!(
+                rt.block_on(opencode_plugins(&fixture, &root, arg))?
+                    .ends_with(expected)
+            );
+        }
+        for arg in ["update", "remove --server", "unknown", "list extra"] {
+            assert!(rt.block_on(opencode_plugins(&fixture, &root, arg)).is_err());
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A chat whose store lives in `store`, apart from the working directory `root`,
+    /// the way a project and its session database are laid out.
+    fn chat_at(root: &Path, store: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
+        fixture_chat(root, store, "http://127.0.0.1:1")
+    }
+
+    fn chat(root: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
+        chat_at(root, &root.join("sessions.db"))
+    }
+
+    /// A fresh directory below the temp dir, named after this process and `what`.
+    fn scratch(what: &str) -> Result<PathBuf> {
+        let path = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("lyon-commands-{what}-{}", std::process::id()));
+        std::fs::create_dir(&path)?;
+        Ok(path)
+    }
+
+    /// Runs git in `root` with no configuration of the machine, so a fixture is the
+    /// same everywhere; its stdout is returned.
+    fn git(root: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("/usr/bin/git")
+            .current_dir(root)
+            .args(args)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Lyon")
+            .env("GIT_AUTHOR_EMAIL", "lyon@example")
+            .env("GIT_COMMITTER_NAME", "Lyon")
+            .env("GIT_COMMITTER_EMAIL", "lyon@example")
+            .env("PATH", "/usr/bin:/bin")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[test]
+    fn pin_and_unpin_the_current_or_a_named_session() -> Result<()> {
+        let root = scratch("pins")?;
+        let (rt, mut chat) = chat(&root)?;
+        let soft = "当前还没有会话可置顶，发送一条消息或用 /resume 选择";
+        for name in ["/pin", "/unpin"] {
+            assert_eq!(
+                execute(&mut chat, name, "", false)?,
+                soft,
+                "{name} without a session"
+            );
+            assert_eq!(
+                execute(&mut chat, name, "missing", false)?,
+                "未找到会话 missing，可用 /resume 查看"
+            );
+        }
+        let first = rt.block_on(chat.store.create("first"))?;
+        let second = rt.block_on(chat.store.create(""))?;
+        assert_eq!(execute(&mut chat, "/pin", &first, false)?, "已置顶 first");
+        assert_eq!(
+            execute(&mut chat, "/pin", &first, false)?,
+            "已置顶 first",
+            "idempotent"
+        );
+        assert_eq!(
+            rt.block_on(chat.store.list())?[0].0,
+            first,
+            "the older session leads"
+        );
+        chat.id = Some(second.clone());
+        assert_eq!(
+            execute(&mut chat, "/pin", "  ", true)?,
+            format!("已置顶 {second}"),
+            "the current session by default, its id for a title, also while busy"
+        );
+        assert_eq!(
+            rt.block_on(chat.store.list())?,
+            [
+                (second.clone(), String::new()),
+                (first.clone(), "first".into())
+            ]
+        );
+        assert_eq!(
+            execute(&mut chat, "/unpin", "", false)?,
+            format!("已取消置顶 {second}")
+        );
+        assert_eq!(
+            execute(&mut chat, "/unpin", &first, false)?,
+            "已取消置顶 first"
+        );
+        assert!(chat.store.pinned()?.is_empty());
+        assert_eq!(
+            execute(&mut chat, "/unpin", &first, false)?,
+            "已取消置顶 first",
+            "unpinning without a pin"
+        );
+        // An unwritable store directory fails the pin, as any I/O error would.
+        let mode = std::fs::metadata(&root)?.permissions().mode() & 0o777;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))?;
+        let denied = execute(&mut chat, "/pin", &first, false)
+            .map_err(|error| error.to_string())
+            .err();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))?;
+        assert!(
+            denied.is_some(),
+            "a pin that cannot be written fails: {denied:?}"
+        );
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn editor_resolution_prefers_visual_then_editor_then_the_path() -> Result<()> {
+        let bin = scratch("editor")?;
+        std::fs::create_dir(bin.join("vi-only"))?;
+        std::fs::write(bin.join("vi-only/vi"), "#!/bin/sh\n")?;
+        std::fs::set_permissions(
+            bin.join("vi-only/vi"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+        std::fs::create_dir(bin.join("both"))?;
+        for name in ["vi", "nano"] {
+            std::fs::write(bin.join("both").join(name), "#!/bin/sh\n")?;
+            std::fs::set_permissions(
+                bin.join("both").join(name),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        // A file without execute permission is not an editor.
+        std::fs::write(bin.join("both").join("emacs"), "#!/bin/sh\n")?;
+        let vi_only = Some(OsString::from(bin.join("vi-only")));
+        let both = Some(OsString::from(bin.join("both")));
+        let none = Some(OsString::from(bin.join("nowhere")));
+
+        let command = editor_from(
+            Some("code --wait -n".into()),
+            Some("nano".into()),
+            both.clone(),
+        )?;
+        assert_eq!(command.get_program(), OsStr::new("code"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--wait", "-n"]);
+        assert_eq!(
+            editor_from(None, Some("/usr/bin/vim -f".into()), both.clone())?.get_program(),
+            OsStr::new("/usr/bin/vim"),
+            "$EDITOR when there is no $VISUAL"
+        );
+        assert_eq!(
+            editor_from(
+                Some(" \t ".into()),
+                Some(String::new().into()),
+                both.clone()
+            )?
+            .get_program(),
+            OsStr::new(bin.join("both/vi").as_os_str()),
+            "a blank $VISUAL or $EDITOR counts as unset, then vi is first"
+        );
+        assert_eq!(
+            editor_from(None, None, vi_only.clone())?.get_program(),
+            OsStr::new(bin.join("vi-only/vi").as_os_str()),
+            "a directory of the path without nano"
+        );
+        let mut empty = both.clone();
+        std::fs::set_permissions(bin.join("both/vi"), std::fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            editor_from(None, None, empty.take())?.get_program(),
+            OsStr::new(bin.join("both/nano").as_os_str()),
+            "a vi that cannot run is skipped for nano"
+        );
+        for path in [none, None] {
+            assert_eq!(
+                editor_from(None, None, path).unwrap_err().to_string(),
+                "未找到编辑器，请设置 $EDITOR"
+            );
+        }
+        std::fs::remove_dir_all(&bin)?;
+        Ok(())
+    }
+
+    #[test]
+    fn branch_names_are_checked_before_anything_runs() {
+        for branch in [
+            "",
+            "-x",
+            ".x",
+            "x.",
+            "x/",
+            "a//b",
+            "a..b",
+            "a/.b",
+            "a/b.lock",
+            "a b",
+            "é",
+            "a\\b",
+            "a@{b",
+            "a\tb",
+            &"a".repeat(201),
+        ] {
+            assert!(!valid_branch(branch), "{branch:?}");
+        }
+        for branch in ["feature/x", "release-1.2", "A_b-c", "a.b", &"a".repeat(200)] {
+            assert!(valid_branch(branch), "{branch:?}");
+        }
+    }
+
+    #[test]
+    fn worktrees_list_reports_every_block_and_add_keeps_the_directory() -> Result<()> {
+        let temp = scratch("worktrees")?;
+        let root = temp.join("repo");
+        std::fs::create_dir(&root)?;
+        git(&root, &["init", "-q", "-b", "master"])?;
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"])?;
+        let sha = git(&root, &["rev-parse", "HEAD"])?;
+        let sha8 = &sha[..8];
+        let store = temp.join("store");
+        std::fs::create_dir(&store)?;
+        let (rt, mut chat) = chat_at(&root, &store.join("sessions.db"))?;
+        let show = |path: &Path| path.display().to_string();
+
+        // The porcelain fixture: the main worktree, a linked one, a detached one, a
+        // locked one with a reason, a prunable one, and a bare repository's own entry.
+        let fixture = format!(
+            "worktree {}\nHEAD {sha}\nbranch refs/heads/master\n\nworktree /repos/linked\nHEAD {sha}\nbranch refs/heads/topic\n\nworktree /repos/detached\nHEAD {sha}\n\nworktree /repos/locked\nHEAD {sha}\nbranch refs/heads/locked\nlocked because\nwith a reason\n\nworktree /repos/gone\nHEAD {sha}\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\nworktree /repos/bare.git\nbare\nHEAD {sha}\n",
+            show(&root)
+        );
+        let rows: Vec<String> = parse_worktrees(&fixture, Path::new("/elsewhere"))
+            .iter()
+            .map(|worktree| worktree_row(worktree, worktree.path == Path::new("/repos/linked")))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                format!("{} · master · {sha8}", show(&root)),
+                format!("/repos/linked · topic · {sha8} · 当前"),
+                format!("/repos/detached · detached · {sha8}"),
+                format!("/repos/locked · locked · {sha8} · locked"),
+                format!("/repos/gone · gone · {sha8} · prunable"),
+                "/repos/bare.git · bare".to_owned(),
+            ]
+        );
+
+        // Outside a repository the listing is a soft line and adding fails; usage is checked first.
+        let plain = temp.join("plain");
+        std::fs::create_dir(&plain)?;
+        chat.settings.root = plain.clone();
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "", false)?,
+            "当前目录不是 Git 仓库"
+        );
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "list", false)?,
+            "当前目录不是 Git 仓库"
+        );
+        for arg in ["bogus", "add", "addx", "add "] {
+            assert_eq!(
+                execute(&mut chat, "/worktrees", arg, false)
+                    .unwrap_err()
+                    .to_string(),
+                "用法：/worktrees list · add <分支> [路径]",
+                "{arg:?}"
+            );
+        }
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add -bad", false)
+                .unwrap_err()
+                .to_string(),
+            "分支名无效",
+            "the branch is checked before the repository"
+        );
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add good", false)
+                .unwrap_err()
+                .to_string(),
+            "当前目录不是 Git 仓库"
+        );
+        let below = root.join("sub");
+        std::fs::create_dir(&below)?;
+        chat.settings.root = below;
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "", false)
+                .unwrap_err()
+                .to_string(),
+            "请先用 /cd 切换到 Git 仓库根目录"
+        );
+        assert_eq!(
+            worktrees(&root, None, "add good").unwrap_err().to_string(),
+            "用法：/worktrees list · add <分支> [路径]",
+            "no store means no adding"
+        );
+        chat.settings.root = root.clone();
+
+        // A real listing: main, linked, detached, locked, prunable; the current one is marked.
+        let linked = temp.join("linked");
+        let detached = temp.join("detached");
+        let locked = temp.join("locked");
+        let gone = temp.join("gone");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                linked.to_str().unwrap(),
+            ],
+        )?;
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+            ],
+        )?;
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "locked-wt",
+                locked.to_str().unwrap(),
+            ],
+        )?;
+        git(&root, &["worktree", "lock", locked.to_str().unwrap()])?;
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "gone",
+                gone.to_str().unwrap(),
+            ],
+        )?;
+        std::fs::remove_dir_all(&gone)?;
+        // Git's own order of the linked worktrees is not ours to pin down; rows are
+        // compared sorted, under the main worktree, and the count closes the listing.
+        let sorted = |listing: &str| {
+            let mut lines: Vec<String> = listing.lines().map(str::to_owned).collect();
+            let count = lines.pop().unwrap();
+            lines.sort();
+            (lines, count)
         };
-        let engine = settings.engine(&store)?;
-        let runtime = rt.handle().clone();
-        Ok((
-            rt,
-            Chat {
-                engine,
-                settings,
-                store,
-                id: None,
-                runtime,
-            },
-        ))
+        let expected = sorted(&format!(
+            "{} · master · {sha8} · 当前\n{} · topic · {sha8}\n{} · detached · {sha8}\n{} · locked-wt · {sha8} · locked\n{} · gone · {sha8} · prunable\n· 5 个工作树",
+            show(&root),
+            show(&linked),
+            show(&detached),
+            show(&locked),
+            show(&gone)
+        ));
+        assert_eq!(
+            sorted(&execute(&mut chat, "/worktrees", "", false)?),
+            expected
+        );
+        assert_eq!(
+            sorted(&execute(&mut chat, "/worktrees", "  list ", false)?),
+            expected
+        );
+
+        // Adding: a new branch and its worktree are created below the store directory by
+        // default, and the session's directory stays where it is.
+        let feature = store.join("worktrees/repo/feature/x");
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add feature/x", false)?,
+            format!(
+                "已创建工作树 {}（/open {} 切换目录）",
+                feature.display(),
+                feature.display()
+            )
+        );
+        assert!(
+            feature.join(".git").is_file(),
+            "a linked worktree keeps a .git file"
+        );
+        git(
+            &root,
+            &["show-ref", "--verify", "--quiet", "refs/heads/feature/x"],
+        )?;
+        assert_eq!(
+            chat.settings.root, root,
+            "the session's directory never moves"
+        );
+        assert_eq!(
+            rt.block_on(chat.store.list())?.len(),
+            0,
+            "no session was created along the way"
+        );
+        // An existing branch is checked out, at an explicit path relative to the root.
+        git(&root, &["branch", "spare"])?;
+        let spare = root.join("wt-spare");
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add spare wt-spare", false)?,
+            format!(
+                "已创建工作树 {}（/open {} 切换目录）",
+                spare.display(),
+                spare.display()
+            )
+        );
+        assert_eq!(
+            git(&spare, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+            "spare
+"
+        );
+        // An absolute path inside the repository works too; one outside does not, and
+        // nothing is created for it.
+        for escape in [
+            temp.join("elsewhere")
+                .join("abs")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            "../elsewhere".to_owned(),
+            "../..".to_owned(),
+            store.join("elsewhere").to_str().unwrap().to_owned(),
+            ".".to_owned(),
+        ] {
+            assert_eq!(
+                execute(
+                    &mut chat,
+                    "/worktrees",
+                    &format!("add escaped {escape}"),
+                    false
+                )
+                .unwrap_err()
+                .to_string(),
+                "工作树路径必须位于当前目录或工作树目录内",
+                "{escape}"
+            );
+        }
+        assert!(
+            !temp.join("elsewhere").exists(),
+            "nothing outside is created"
+        );
+        // A link inside the repository leading out is refused before any parent is made.
+        let outside = temp.join("outside");
+        std::fs::create_dir(&outside)?;
+        symlink(&outside, root.join("link"))?;
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add escaped link/wt", false)
+                .unwrap_err()
+                .to_string(),
+            "工作树路径必须位于当前目录或工作树目录内"
+        );
+        assert!(!outside.join("wt").exists());
+        // A branch checked out elsewhere is Git's own failure, with its first line.
+        let error = execute(&mut chat, "/worktrees", "add master", false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("无法创建工作树：fatal: 'master' is already")
+                && error.contains(&root.display().to_string()),
+            "{error}"
+        );
+        // A repository whose configuration could redirect the worktree is refused.
+        git(&root, &["config", "core.worktree", "."])?;
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add unsafe", false)
+                .unwrap_err()
+                .to_string(),
+            "仓库配置包含外部过滤器、工作区重定向或引用，无法安全读取差异"
+        );
+        git(&root, &["config", "--unset", "core.worktree"])?;
+        // A filter is refused the same way, and for an explicit path inside the
+        // repository before a parent of it is created: nothing is left behind.
+        git(&root, &["config", "filter.x.smudge", "cat"])?;
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add b1 nested/subdir", false)
+                .unwrap_err()
+                .to_string(),
+            "仓库配置包含外部过滤器、工作区重定向或引用，无法安全读取差异"
+        );
+        assert!(
+            !root.join("nested").exists(),
+            "a refused repository keeps no empty directory behind"
+        );
+        assert!(
+            git(&root, &["branch", "--list", "b1"])?.is_empty(),
+            "and no branch"
+        );
+        git(&root, &["config", "--unset", "filter.x.smudge"])?;
+        // From a linked worktree, whose `.git` is a file, the same commands work and the
+        // listing marks that worktree as the current one.
+        chat.settings.root = linked.clone();
+        let spare_wt = show(&spare);
+        let from_linked = store.join("worktrees/linked/from-linked");
+        let listing = execute(&mut chat, "/worktrees", "", false)?;
+        assert_eq!(
+            sorted(&listing),
+            sorted(&format!(
+                "{} · master · {sha8}\n{} · topic · {sha8} · 当前\n{} · detached · {sha8}\n{} · locked-wt · {sha8} · locked\n{} · gone · {sha8} · prunable\n{spare_wt} · spare · {sha8}\n{} · feature/x · {sha8}\n· 7 个工作树",
+                show(&root),
+                show(&linked),
+                show(&detached),
+                show(&locked),
+                show(&gone),
+                show(&feature)
+            )),
+            "the current worktree is the linked one now"
+        );
+        assert_eq!(
+            execute(&mut chat, "/worktrees", "add from-linked", false)?,
+            format!(
+                "已创建工作树 {}（/open {} 切换目录）",
+                from_linked.display(),
+                from_linked.display()
+            )
+        );
+        assert!(from_linked.join(".git").is_file());
+        assert_eq!(chat.settings.root, linked, "still in the linked worktree");
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&temp)?;
+        Ok(())
+    }
+
+    /// `/diff` reads git from one place, the main worktree of a repository whose local
+    /// configuration stays out of the way, and refuses anywhere else before git runs.
+    #[test]
+    fn diff_reads_git_only_from_the_main_worktree_of_a_safe_repository() -> Result<()> {
+        let temp = scratch("diff-git")?;
+        // Not a repository: refused before anything runs, with the hint that names /cd.
+        let plain = temp.join("plain");
+        std::fs::create_dir(&plain)?;
+        let refused = super::git(&plain, &["status", "-sb"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refused, "请先用 /cd 切换到 Git 仓库根目录");
+        let (rt, mut session) = chat(&plain)?;
+        assert_eq!(
+            execute(&mut session, "/diff", "", false)
+                .unwrap_err()
+                .to_string(),
+            refused
+        );
+        drop(session);
+        drop(rt);
+
+        // The main worktree of a repository: the status, then the diff.
+        let root = temp.join("repo");
+        std::fs::create_dir(&root)?;
+        git(&root, &["init", "-q", "-b", "master"])?;
+        std::fs::write(root.join("file"), "one\n")?;
+        git(&root, &["add", "file"])?;
+        git(&root, &["commit", "-q", "-m", "init"])?;
+        std::fs::write(root.join("file"), "one\ntwo\n")?;
+        assert_eq!(
+            super::git(&root, &["status", "-sb"])?,
+            "## master\n M file\n"
+        );
+        // The session store stays outside the repository, or git would list it.
+        let (rt, mut session) = chat_at(&root, &temp.join("sessions.db"))?;
+        assert_eq!(
+            execute(&mut session, "/diff", "", false)?,
+            "## master\n M file\n file | 1 +\n 1 file changed, 1 insertion(+)\n"
+        );
+        drop(session);
+        drop(rt);
+
+        // A configuration that redirects the worktree is refused by name, before the diff.
+        git(&root, &["config", "core.worktree", "."])?;
+        assert_eq!(
+            super::git(&root, &["diff", "--stat"])
+                .unwrap_err()
+                .to_string(),
+            "仓库配置包含外部过滤器、工作区重定向或引用，无法安全读取差异"
+        );
+        git(&root, &["config", "--unset", "core.worktree"])?;
+        assert_eq!(
+            super::git(&root, &["diff", "--stat"])?,
+            " file | 1 +\n 1 file changed, 1 insertion(+)\n"
+        );
+
+        // A linked worktree keeps a `.git` file: not where `/diff` reads from, and the
+        // refusal names the main worktree rather than a `/cd` to a root, which this is.
+        let linked = temp.join("linked");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "topic",
+                linked.to_str().unwrap(),
+            ],
+        )?;
+        let hint = "链接工作树中不读取差异，请 /cd 到主工作树根目录（/worktrees list 查看）";
+        assert_eq!(
+            super::git(&linked, &["status", "-sb"])
+                .unwrap_err()
+                .to_string(),
+            hint
+        );
+        assert_eq!(review(&linked).unwrap_err().to_string(), hint);
+        let (rt, mut session) = chat(&linked)?;
+        assert_eq!(
+            execute(&mut session, "/diff", "", false)
+                .unwrap_err()
+                .to_string(),
+            hint
+        );
+        drop(session);
+        drop(rt);
+        // Below the main worktree's root the hint is still `/cd` to a root.
+        let below = root.join("sub");
+        std::fs::create_dir(&below)?;
+        assert_eq!(
+            super::git(&below, &["status", "-sb"])
+                .unwrap_err()
+                .to_string(),
+            "请先用 /cd 切换到 Git 仓库根目录"
+        );
+        std::fs::remove_dir_all(&temp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stderr_head_keeps_the_first_four_kibibytes_and_drains_the_rest() -> io::Result<()> {
+        let stream: Vec<u8> = (0..100_000u32).map(|n| n as u8).collect();
+        let mut cursor = io::Cursor::new(stream.clone());
+        let kept = stderr_head(&mut cursor)?;
+        assert_eq!(kept, stream[..4097], "the head, and one byte past it");
+        assert_eq!(
+            cursor.position(),
+            stream.len() as u64,
+            "the rest is read through, not left to fill the pipe"
+        );
+        let mut short = io::Cursor::new(b"fatal: short\n".to_vec());
+        assert_eq!(stderr_head(&mut short)?, b"fatal: short\n");
+        assert_eq!(stderr_head(&mut io::Cursor::new(Vec::new()))?, b"");
+        Ok(())
     }
 
     #[test]
@@ -807,14 +2562,9 @@ mod tests {
         )?);
         assert_eq!(hooks(&chat, &path)?, "钩子 1\npre_tool  shell  true");
 
-        // /open
+        // /open remains a file inventory without arguments.
         assert_eq!(execute(&mut chat, "/open", "", false)?, "尚无当前会话");
-        assert_eq!(
-            execute(&mut chat, "/open", "x", false)
-                .unwrap_err()
-                .to_string(),
-            "用法：/open"
-        );
+        assert!(execute(&mut chat, "/open", "missing", false).is_err());
         chat.id = Some("session".into());
         assert_eq!(
             execute(&mut chat, "/open", "", false)?,
@@ -1015,6 +2765,250 @@ mod tests {
         drop(chat);
         drop(rt);
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn parse_delay_takes_seconds_or_whole_minutes_within_bounds() -> Result<()> {
+        for (text, seconds) in [
+            ("1", 1),
+            ("30", 30),
+            ("30s", 30),
+            ("30S", 30),
+            ("86400", 86_400),
+            ("86400s", 86_400),
+            ("1m", 60),
+            ("2M", 120),
+            ("1440m", 86_400),
+        ] {
+            assert_eq!(parse_delay(text)?, Duration::from_secs(seconds), "{text}");
+        }
+        for text in [
+            "",
+            "0",
+            "86401",
+            "0m",
+            "1441m",
+            "18446744073709551615m",
+            "m",
+            "s",
+            "1.5",
+            "-1",
+            "+5",
+            "1h",
+            "abc",
+            "１",
+            "1 m",
+            "30 s",
+            "30s s",
+        ] {
+            assert_eq!(
+                parse_delay(text).unwrap_err().to_string(),
+                SCHEDULE_USAGE,
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn init_handoff_and_boost_prompts_name_their_target() {
+        let init = init_prompt();
+        assert!(
+            init.contains("LYON.md") && init.contains("分析") && init.contains("更新"),
+            "{init}"
+        );
+        assert!(
+            init.contains("无法确认的内容写「未确认」。"),
+            "the unconfirmed is named as such: {init}"
+        );
+        let handoff = handoff_prompt("docs/handoff/HANDOFF.md");
+        assert!(
+            handoff.starts_with("请把本次会话的交接记录写到 docs/handoff/HANDOFF.md"),
+            "{handoff}"
+        );
+        for word in ["时间戳", "追加", "决策", "下一步"] {
+            assert!(handoff.contains(word), "{word}: {handoff}");
+        }
+        assert!(
+            handoff.contains("不要把密钥、令牌、密码等凭据写进记录。"),
+            "credentials stay out of the record: {handoff}"
+        );
+        let boost = boost_prompt("整理测试");
+        assert!(
+            boost.starts_with("整理测试\n"),
+            "the task is the first line: {boost}"
+        );
+        assert!(
+            boost.contains("严格验证") && boost.contains("high"),
+            "{boost}"
+        );
+        assert_eq!(crate::terminal::headline(&boost), "整理测试");
+        assert_eq!(
+            crate::terminal::headline(&boost_prompt("整理测试\n第二行")),
+            "整理测试"
+        );
+    }
+
+    #[test]
+    fn handoff_path_stays_inside_the_working_directory() -> Result<()> {
+        let root = scratch("handoff")?;
+        for argument in ["", "   "] {
+            assert_eq!(
+                handoff_path(&root, argument)?,
+                "docs/handoff/HANDOFF.md",
+                "{argument:?}"
+            );
+        }
+        assert_eq!(handoff_path(&root, "notes/HANDOFF.md")?, "notes/HANDOFF.md");
+        assert_eq!(handoff_path(&root, " ./docs/./x.md ")?, "docs/x.md");
+        assert_eq!(
+            handoff_path(&root, root.join("docs/x.md").to_str().unwrap())?,
+            "docs/x.md",
+            "an absolute path inside the directory is kept, relative"
+        );
+        for argument in [
+            "..",
+            "../x",
+            "docs/../../x",
+            "/etc/x",
+            "/",
+            ".",
+            "/tmp",
+            "docs/\n../x",
+        ] {
+            assert_eq!(
+                handoff_path(&root, argument).unwrap_err().to_string(),
+                "路径必须位于当前目录内",
+                "{argument:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_lists_in_deadline_order_cancels_once_and_never_reuses_an_id() -> Result<()> {
+        let rt = crate::runtime()?;
+        let mut schedule = Schedule::new();
+        assert_eq!(schedule.list(std::time::Instant::now()), "暂无定时任务");
+        assert_eq!(schedule.next_deadline(), None);
+        assert_eq!(schedule.cancel(1), None);
+        assert_eq!(
+            schedule.add(
+                rt.handle(),
+                Duration::from_secs(30),
+                "你好\n第二行".to_owned()
+            )?,
+            (1, "已安排 #1：30 秒后发送 你好".to_owned()),
+            "the first line of the prompt is its headline"
+        );
+        assert_eq!(
+            schedule.add(rt.handle(), Duration::from_secs(5), "x".to_owned())?,
+            (2, "已安排 #2：5 秒后发送 x".to_owned())
+        );
+        // The clock the list is drawn against: just after both were scheduled.
+        let now = std::time::Instant::now();
+        assert_eq!(
+            schedule.list(now),
+            "定时任务：\n#2 · 剩余 5 秒 · x\n#1 · 剩余 30 秒 · 你好"
+        );
+        assert_eq!(
+            schedule.list(now + Duration::from_millis(2500)),
+            "定时任务：\n#2 · 剩余 3 秒 · x\n#1 · 剩余 28 秒 · 你好",
+            "deadline order, not id order; the seconds left round up"
+        );
+        let next = schedule.next_deadline().unwrap();
+        assert!(
+            next > now && next <= now + Duration::from_secs(5),
+            "{next:?}"
+        );
+        assert_eq!(schedule.cancel(1).as_deref(), Some("已取消 #1"));
+        assert_eq!(schedule.cancel(1), None, "an item is cancelled once");
+        assert_eq!(schedule.cancel(3), None);
+        assert_eq!(schedule.list(now), "定时任务：\n#2 · 剩余 5 秒 · x");
+        assert_eq!(
+            schedule.add(rt.handle(), Duration::from_secs(120), "z".to_owned())?,
+            (3, "已安排 #3：2 分钟后发送 z".to_owned()),
+            "ids are never reused"
+        );
+        assert_eq!(
+            schedule.list(std::time::Instant::now()),
+            "定时任务：\n#2 · 剩余 5 秒 · x\n#3 · 剩余 120 秒 · z"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_fires_once_on_its_timer_and_drop_aborts_the_timers() -> Result<()> {
+        let rt = crate::runtime()?;
+        let mut schedule = Schedule::new();
+        let (id, _) = schedule.add(rt.handle(), Duration::from_millis(100), "到点".to_owned())?;
+        assert_eq!(id, 1);
+        let fired = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), schedule.fired.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(fired, 1, "the timer announces its item");
+        assert!(schedule.fired.try_recv().is_err(), "and only once");
+        assert_eq!(schedule.take(1).as_deref(), Some("到点"));
+        assert_eq!(schedule.take(1), None, "a fired item is handed out once");
+        assert_eq!(schedule.list(std::time::Instant::now()), "暂无定时任务");
+        assert_eq!(schedule.next_deadline(), None);
+
+        // Dropping the schedule ends every timer.
+        schedule.add(rt.handle(), Duration::from_millis(60), "等不到".to_owned())?;
+        let timer = schedule.items[0].timer.abort_handle();
+        drop(schedule);
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(150)).await });
+        assert!(timer.is_finished(), "Drop aborts the timer");
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_argument_schedules_lists_and_cancels() -> Result<()> {
+        let rt = crate::runtime()?;
+        let handle = rt.handle().clone();
+        let run = |target: &mut Schedule, argument: &str| schedule(target, &handle, argument);
+        let mut schedule = Schedule::new();
+        for argument in [
+            "",
+            "30",
+            "list extra",
+            "cancel",
+            "cancel x",
+            "cancel 2 3",
+            "0 x",
+            "86401 x",
+            "1441m x",
+            "5m",
+            "1.5 x",
+            "abc x",
+            "5    ",
+        ] {
+            assert_eq!(run(&mut schedule, argument), SCHEDULE_USAGE, "{argument:?}");
+        }
+        assert_eq!(run(&mut schedule, "list"), "暂无定时任务");
+        assert_eq!(run(&mut schedule, "cancel 1"), "没有定时任务 #1");
+        assert_eq!(
+            run(&mut schedule, "2m 你好"),
+            "已安排 #1：2 分钟后发送 你好"
+        );
+        assert_eq!(
+            run(&mut schedule, " 30   再见 "),
+            "已安排 #2：30 秒后发送 再见"
+        );
+        let listed = run(&mut schedule, "list");
+        assert!(
+            listed.starts_with("定时任务：\n#2 · 剩余 30 秒 · 再见\n#1 · 剩余 120 秒 · 你好"),
+            "{listed}"
+        );
+        assert_eq!(run(&mut schedule, "cancel 1"), "已取消 #1");
+        assert_eq!(run(&mut schedule, "cancel 1"), "没有定时任务 #1");
+        assert!(run(&mut schedule, "list").starts_with("定时任务：\n#2 · 剩余 30 秒 · 再见"));
+        assert_eq!(run(&mut schedule, "60 x"), "已安排 #3：1 分钟后发送 x");
         Ok(())
     }
 }

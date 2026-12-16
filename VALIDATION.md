@@ -1,6 +1,62 @@
-# Lyon 0.7.0 验收记录
+# Lyon 0.8.0 验收记录
 
-## 0.7.0 验收方法
+## 0.8.0 验收方法
+
+0.8.0 在 0.7.0 之后尚未提交的工作区（`/plugins`、`/project`、`/debug`、`/variants`、`/open`、`title:` 检索，修改前 208 个单元测试与 10 个集成测试全部通过）之上直接修改，不使用 git worktree：所有单元都要写 `src/terminal.rs` 与 `src/commands.rs`，拆到独立工作树会丢失未提交的前置工作。三个执行单元串行落地，每个单元结束后协调者先重跑 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test --locked` 并阅读新代码，再启动下一个单元：U1 版本号、空会话软提示、别名、命令解析器与自定义命令、`/reload`；U2 `pinned.json` 与 `/pin` `/unpin`、`/editor` 与 `/terminal` 的挂起与恢复、`/worktrees`；U3 `/init` `/handoff` `/boost` `/schedule`。全部测试使用临时目录、回环 HTTP 服务与随机测试密钥，不读写 `~/.config/lyon-rust` 与 `~/.local/share/lyon-rust`。没有提交或推送。
+
+- `src/commands_catalog.rs`（新模块）：`parse` 取 `description` frontmatter，否则取正文第一行，正文中的 `$ARGUMENTS` 替换两次；全局与项目命令按名称合并，项目同名覆盖全局，符号链接、目录、非 UTF-8、超过 16 KiB 和名称不合法的文件跳过；`suggest` 先按编辑距离、再按前缀、最后按名称排序；未知名称给出最近的几个，没有相近名称时只指向 `/help`。
+- `src/terminal.rs`：`resolve` 依次回答内置命令、自定义命令、技能目录名；`/skill` `/agent` `/hook` `/worktree` 解析为对应命令；空会话下 `/usage` `/stats` `/cost` `/context` `/tasks` 与需要会话的命令都输出暗灰色 `· ` 行，不创建会话、不显示 `✗`；`/` 菜单在内置命令之后列出自定义命令并补全；`/reload` 报告重读的数量并在重读后按名称保留当前 Agent；`/resume` 选择器给置顶会话加 `📌` 且仍能按标题检索；编辑器退出后草稿跟随编辑结果、临时文件被删除；编辑器文件 `0600`、预填草稿、按文件名读回；`$VISUAL`、`$EDITOR`、`PATH` 的解析顺序；子进程在自己的进程组里取得前台，被 Ctrl-Z 挂起的子进程被结束并回收；`/boost` 不带任务给出用法、带任务时排队 `Job::Boost` 且会话引擎的 effort 不变，请求带 `reasoning_effort: high`，当前 Agent 自己声明 effort 时追加一行说明；编辑器以 0 退出却没有留下文件时草稿不变，空文件仍清空草稿；`title:` 检索对置顶且非当前的会话同样去掉 `📌`。
+- `src/commands.rs`：未知命令经 `execute` 也得到软回复；`/worktrees list` 解析 `--porcelain` 的每个块，`add` 保持会话目录不变；分支名先于任何 git 调用检查；`hardened_git` 清空环境并限制输出，`/diff` 只从安全仓库的主工作树读取；stderr 摘要保留前 4 KiB 并排空其余部分；`/pin` `/unpin` 作用于当前或指定会话；`/handoff` 的路径限制在工作目录内；`/init` `/handoff` `/boost` 的提示词点名各自的目标；`parse_delay` 接受秒与整分钟并检查范围；`/schedule` 参数安排、列出、取消；定时器到点只触发一次，`Drop` 中止全部定时器；`/schedule list` 按截止时间排序、取消一次生效、编号不复用；`/reload` 读取 Agent 列表失败时 hooks 与 Agent 都保持原值；本地配置含过滤器的仓库拒绝 `/worktrees add` 且不留下目录；`/diff`、`/review` 与内部的 git 读取在链接工作树给出指向主工作树的提示，在非仓库目录仍是原来的 `/cd` 提示。
+- `src/store.rs`：`pinned.json` 缺失、为符号链接或不合法时读作空集，植入的链接不被跟随且下一次写入替换链接本身而不采纳它指向的内容；写入经目录 fd 原子替换为 `0600`，不留临时文件，重复置顶不写；`list()` 在置顶与未置顶两组内各自保持 `updated DESC, id DESC`。
+- `tests/slash.py` 在四组 tmux 场景（备用屏幕与 inline，各含预览与实时）里新增：未知命令的最近名称提示与只指向 `/help` 的提示；`/hook` 别名在菜单里紧邻 `/hooks` 且 Enter 运行 `/hooks`；仓库外 `/worktrees` 的提示；`/pin` 后 `/resume` 与 `/sessions` 带 `📌`、`/pin` 未知 ID、`/unpin` 后恢复；`/worktrees` 列出当前工作树（比较时忽略空白，根路径过长时该行会在窗格宽度处折行）、拒绝非法分支名、`add` 后会话目录不变且 `/pwd` 仍为根目录、列出两个工作树；`/reload` 报告重读结果；`/` 菜单列出自定义命令及其说明；自定义命令与 `/<技能目录名>` 不带参数只填草稿、带参数发送展开或拼装后的内容；`/help /` 在 30 行的窗口里列出全部命令；`/schedule 2 …` 到点后请求的最后一条消息就是提示词并打印 `定时任务 #1 触发`，`/schedule 60 x` 后 `list` 显示 `#2`、`cancel 2` 后 3 秒内没有该请求；`/boost` 的请求带 `reasoning_effort: "high"` 与 `严格验证`，随后的普通请求不带 `high`；`/handoff ../x` 被拒绝且不发送；`$EDITOR` 指向不存在的程序时（同一 tmux 服务器上的第二个 Lyon 会话，只在两组实时场景运行），`/editor` 打印红色的 `无法启动编辑器`，随后 `/pwd` 仍能回答，证明前台已经收回、进程没有被 SIGTTOU 停住，整个过程不发送请求、不创建会话。`tests/connect.py` 只改版本号。
+
+## 0.8.0 最终结果（Linux，2026-12-16）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test --locked` | 242 个单元测试、10 个集成测试，共 252 项通过，0 失败、0 忽略，连续两次全量运行都通过。修改前的 208 + 10 = 218 项全部保留，新增 34 个单元测试：`commands_catalog` 5 项、`commands` 16 项、`terminal` 12 项、`store` 1 项。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.8.0`。`Cargo.toml` 新增直接依赖 `libc = "0.2"`（锁定文件里原已是 0.2.191 的传递依赖，用于 `SIGTTOU`/`SIGTTIN` 的信号处置与 `tcsetpgrp`），其余依赖不变。 |
+| 发布版 Python 脚本 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users` 共 12 套对最终发布二进制（默认 `TMPDIR`）全部通过；修复轮之后 `slash` 另在 `TMPDIR=/tmp/opencode/fix1/tmp` 下通过一次（长路径让 `/worktrees` 的行在 65 列窗格处折行，该断言已改为忽略空白比较），`slash` 在修复前后各通过四次全量运行，`terminal` 三次。 |
+| `python3 -I tests/bench.py target/release/lyon-rust` | 退出码 0，见下表。 |
+
+| 指标 | 中位数 | 样本 |
+|---|---|---|
+| 冷启动 Alternate (ms) | 2.1 | 5 |
+| 冷启动 Inline (ms) | 2.0 | 5 |
+| 1000 条历史恢复 (ms) | 6.1 | 5 |
+| 峰值 RSS (MiB) | 10.6 | 5 |
+| 首个流式 token (ms) | 14.2 | 5 |
+
+发布文件 `target/release/lyon-rust` 的 SHA-256 为 `cb95f3af420f411eca5c39c47ab611a0a4d5315cf0e0466bbbd4f5eb1ed397fe`。另在 tmux 里用最终二进制连续三次触发 `$EDITOR` 不存在的 `/editor`：每次都打印 `无法启动编辑器`，进程没有被停住，也没有留下 `<defunct>` 子进程。
+
+## 0.8.0 独立审查
+
+`pstack-reviewer`（`ai-union-glm/glm-5.4`，只读）审查了相对 HEAD `c9bd44e` 的全部未提交改动，含未跟踪的 `src/commands_catalog.rs` 与 `docs/`，并逐条核对不变量：inline 路径没有 DECSTBM，`\x1b[r` 只出现在 Alternate 分支，`draw_input_row_inline`、`reserve_prompt`、`Screen::save`/`restore` 没有改动；`pinned.json` 经 `openat` 加 `NOFOLLOW` 读取、64 KiB 上限、`renameat` 覆盖原名；git 子进程 `env_clear` 并固定 `GIT_CONFIG_NOSYSTEM`、`GIT_CONFIG_GLOBAL=/dev/null`、`core.hooksPath=/dev/null`；没有命令打印文件内容、密钥或环境变量；自定义命令、技能和编辑器返回都不自动发送，定时任务只经 `enqueue` 排队；`Schedule` 的 `Drop` 中止全部定时器，编号单调递增，`event::poll` 以最近的截止时间为上限；引擎重建保留授权、用量与当前 Agent；`COMMANDS` 既有行的顺序与 `/help` 的前 17 条不变。审查没有阻断项，一处应修，四处小修，全部已处理：
+
+| 发现 | 级别 | 处理 |
+|---|---|---|
+| `foreground()` 在 `spawn` 成功之后才构造归还前台的守卫，而 `pre_exec` 在 exec 之前就已把前台交给子进程组：`$EDITOR` 指向不存在的程序时 `spawn` 返回错误，守卫不存在，SIGTTOU 恢复默认后 `suspend` 返回路径上的 `tcsetattr` 把 Lyon 自己停住 | 应修 | 守卫改在 `spawn` 之前构造（归还给父进程自己的进程组总是合法，仍声明在 `Ignored` 之后以保证先析构）。`tests/slash.py` 新增 `EDITOR=/nonexistent/lyon-editor` 的第二个 tmux 会话：`/editor` 打印 `✗` 后 `/pwd` 仍能回答，证明进程没有被停住。把守卫移回 `spawn` 之后重跑，该用例在两组实时场景下失败；在带作业控制的交互式 bash 里前台运行时，未修复的进程状态为 `T`（被停住），修复后为 `S`。 |
+| 子进程继承父进程守卫设置的 `SIGTTIN=SIG_IGN`，`pre_exec` 只复位 SIGTTOU，注释里「首次 read 会被停住」不成立，用户的 shell 和编辑器带着非标准处置运行 | 小修 | `pre_exec` 同时把 `SIGTTIN` 复位为 `SIG_DFL`。无 tty 的单元测试覆盖不到，由 `tests/slash.py` 的 `/editor` 与 `/terminal` 场景在真实 pty 下运行。 |
+| `EditorFile::create` 的 `write_all` 失败时 `Self` 尚未构造，`Drop` 不会删除临时文件 | 小修 | 先构造 `Self` 再写入。写入失败无法在测试里稳定制造，未加测试。 |
+| `worktree_add` 在 `config_is_safe` 之前就 `create_dir_all`，仓库配置被拒绝时留下空目录 | 小修 | `config_is_safe` 提前到创建任何目录之前；测试补「含过滤器的仓库拒绝 `add b1 nested/subdir` 且 `nested` 不存在」（只写 `add b1 subdir` 时旧代码也不会留下目录，因为它只创建显式路径的父目录）。 |
+| `/reload` 先替换 hooks 与 Agent，之后 `agent_list` 或 `profiles::choices` 出错时界面显示 `✗` 但新旧配置各一半 | 小修 | `terminal::reload` 先读取模型数，`commands::reload` 先读取 Agent 列表，全部成功后才替换。`Hooks::load` 出错保留旧值的既有用例继续通过。 |
+| 编辑器以 0 退出却没有留下文件时，草稿被清空并提示「已载入编辑内容」 | 小修 | `read` 区分「没有文件」与「空文件」：没有文件时草稿不变并提示 `编辑器没有留下文件；草稿未改动。`，空文件仍按用户清空处理。 |
+| `Picker::matches` 的 `strip_suffix(" · 当前")` 回退到带 `📌 ` 的完整标签 | 小修 | 链到已去掉前缀的切片。 |
+| `EditorFile::path()` 原样拼接 `TMPDIR`，相对的 `TMPDIR` 与 `editor.current_dir(root)` 一起使用时编辑器打开的是项目里的另一个文件 | 小修 | `create` 对临时目录取绝对路径；测试断言 `path()` 是绝对路径。 |
+| `/boost` 在声明了 `effort` 的自定义 Agent 下发送的是 Agent 的 effort，与帮助文字「以 high 推理强度执行一次任务」不符 | 小修 | 引擎规则不变（Agent 的 effort 是用户的配置），排队成功后追加暗灰色提示 `当前 Agent 固定 effort <x>，本次推进按 <x> 运行。`。 |
+| `/handoff` 的目标文件会提交进仓库，提示词缺少凭据约束；`/init` 缺少「不确定处标注」 | 小修 | `handoff_prompt` 增加「不要把密钥、令牌、密码等凭据写进记录」，`init_prompt` 增加「无法确认的内容写「未确认」」。 |
+| `/worktrees add` 把用户引到链接工作树后，`/diff` 仍说「请先用 /cd 切换到 Git 仓库根目录」 | 小修 | `.git` 是文件时改为「链接工作树中不读取差异，请 /cd 到主工作树根目录（/worktrees list 查看）」；不是仓库根目录的提示不变。 |
+
+未改动的备注：`/pin <ID>` 与 `/resume <id>` 一样只接受完整 id（选择器只显示前 8 个字符，`/list` 显示完整 id）；`suspend` 返回路径上 stdout 已损坏时直接返回；`/handoff .git/...` 是用户显式指定的路径，写入仍经审批；`git()` 重复调用一次 `at_main_worktree` 只多一次 `symlink_metadata`；`schedule_fires_once_on_its_timer_and_drop_aborts_the_timers` 经私有字段取 `abort_handle` 观测 `Drop`，因为接收端随 `Schedule` 一起销毁，公开接口无法观测。
+
+复审（同一 `pstack-reviewer`，只读）逐项确认 11 处修复正确且完整、没有引入回归：`Foreground` 在 fork 失败、exec 失败、正常退出、被信号结束、被停住与 `waitpid` 出错每条路径上都先于 `Ignored` 析构，成功路径的行为不变；`SIGTTIN` 复位后后台子进程的首次 read 以 SIGTTIN 停住并由父进程结束回收，`waitpid` 没有 `NOHANG`、代码库没有忽略 `SIGCHLD`，没有忙等或挂起的路径；`/reload` 在每条出错路径上 settings、engine 与 catalog 都与之前一致，`agent_list` 不依赖 hooks；`/worktrees list|add` 仍接受 `.git` 文件，不受新的 `/diff` 提示影响。复审指出一处可收紧的地方并已处理：`EditorFile::create` 改为先 `openat` 再构造守卫，`openat` 失败时不会对不属于本进程的名字调用 `unlinkat`。复审列出的测试缺口与不补的理由：`write_all` 失败路径需要 ENOSPC；`Left::Nothing` 只对已删除文件与符号链接练习；A1 的真实序列只在 `tests/slash.py` 的两组实时场景里运行（`cargo test` 没有 tty，`had_foreground` 为假）；终端层 `reload()` 的出错路径没有不依赖环境变量的注入点。
+
+基线用例 `model::tests::discovery_times_out_while_waiting_for_the_body`（`src/model.rs`，本批次未改动其产品代码）在共享机器的负载下偶发失败：242 个测试并行时，服务线程的 14 秒读超时先于被延迟调度的客户端关闭，`read` 超时使线程 panic。处理只改测试：读超时改为 30 秒，耗时窗口改为 9 到 30 秒；错误文本 `model list timeout (10s)` 的断言不变，等待仍钉在客户端自己的 10 秒超时上，客户端若不再超时该断言照样失败。
+
+## 历史记录：Lyon 0.7.0
+
+### 0.7.0 验收方法
 
 `target/before070/` 是修改前主工作区的快照（`src/`、`tests/`、`Cargo.toml`、`Cargo.lock`、README、VALIDATION），`target/baseline070.log` 记录合并前工作区的 171 个单元测试和 10 个集成测试，`target/change070.diff` 是快照与当前工作区在 0.7.0 范围内的差异，`target/retest070.log` 是主工作区的最终验收输出。七项功能在两个隔离的 git worktree 中分别实现（引擎侧：多根目录、自定义 Agent、钩子、`/open`；终端侧：Shift+Tab、速查、思考折行、`/copy`、`/title`），再用 `git merge-file` 以快照为基线三方合并到主工作区；`connect()`、`/cd` 和 `/agents` 重建引擎处的冲突手工合并，三处都保留 `inherit_usage`。合并后 `draw_input_row_inline`、`reserve_prompt` 与快照逐字节一致，没有改动 inline 原生滚动的任何状态。没有提交或推送。全部测试使用回环 HTTP 服务、临时目录和随机测试密钥，不调用真实供应商账号，不读写 `~/.config/lyon-rust` 与 `~/.local/share/lyon-rust`。
 
@@ -12,7 +68,7 @@
 - `src/terminal.rs`：Shift+Tab 只在实时会话且没有菜单或审批时循环 `auto → accept-edits → plan`；`?` 只在空草稿时打开速查且不进入草稿，Alt+? 与 Ctrl+? 不是快捷键，有草稿时是普通字符；速查每行以暗灰色 `· ` 输出。思考文本在宽度 20 时 16 个单元格恰好填满首行，后续分片续写未关闭的行，续行带 `  │ ` 前缀，CJK 占两格且不拆字；宽度 6 到 40 下混合 ASCII、CJK、emoji 和空行的每一行都不超过宽度并以 `  │ ` 开头。`/copy` 的 N 拒绝 `0`、`x`、`-1`、`1.5` 和溢出，`nth_reply` 跳过空回复、无 content 的消息和 tool 消息；本地剪贴板依次尝试各程序，一个失败后用下一个，70 KiB 写入不读 stdin 的程序在 3 秒内放弃并杀死进程，接收后继续运行的程序保持存活。`/title` 默认不输出，开启后状态变化才写 OSC 0，`\x07`、`\x1b`、换行和制表符不能伪造序列，标题不经过 `Screen` 的行与光标计数。
 - `tests/slash.py` 在四组 tmux 场景（备用屏幕与 inline，各含预览与实时）里都把 `/` 翻到末页，确认 `/hooks`、`/open`、`/title` 在列，`/co` 过滤仍为 4 条，`/help /` 列出 `/add-dir`、`/hooks`、`/open`、`/title`。实时场景依次验证 Shift+Tab 三次切换各自打印 `已切换模式：accept-edits`、`plan`、`auto` 且状态栏同步，空草稿 `?` 打印含 Shift+Tab、Ctrl+R、PgUp/PgDn、Ctrl+C、F6 的速查而草稿仍为空，裸 `/title` 报告 off，`/title on` 后 tmux `pane_title` 变为 `Lyon · …` 而 `/title off` 清除，`/copy 2` 超出回复数、`/copy x` 给出用法、`/copy` 成功，之后 `-l ab?` 把 `?` 当普通字符。`tests/hooks.py` 对发布二进制检查 `--add-dir` 别名与绝对前缀可读、`..` 与符号链接拒绝，`pre_tool` 阻塞 `shell` 且钩子环境干净、`post_tool` 跟随实际执行的工具、符号链接 `hooks.json` 使启动失败，以及 `--agent` 的提示与 effort、项目覆盖同名全局 Agent、未知 Agent 与未知模型拒绝。`tests/progress.py` 的 `/copy` 断言按本机是否存在剪贴板程序接受两种提示。`tests/mcp.py` 的 `dead()` 把读取 `/proc/<pid>/status` 时的 `ESRCH` 也视为进程已消失：复验时它在进程被回收的瞬间偶发一次 `ProcessLookupError`。
 
-## 0.7.0 最终结果（Linux，2026-12-15）
+### 0.7.0 最终结果（Linux，2026-12-15）
 
 | 检查 | 结果 |
 |---|---|
@@ -32,7 +88,7 @@
 
 发布文件 `target/release/lyon-rust` 的 SHA-256 为 `cf8316463cbcd656fc3dd60483c7f7af52f09da41a751927c6af5458348dfa55`。
 
-## 0.7.0 独立审查
+### 0.7.0 独立审查
 
 `pstack-reviewer` 对 `target/change070.diff`（`target/before070/` 与当前工作区在 0.7.0 范围内的差异，含未跟踪的 `src/hooks.rs`、`src/agents.rs`、`tests/hooks.py`）做只读静态审查，并逐条核对七项不变量：附加目录与所有文件工具路径仍经 `openat` 加 `NOFOLLOW` 逐级打开，`strip_prefix` 按路径分量匹配所以 `/extra` 不会匹配 `/extra2`；钩子环境只有三个变量、stdin 与摘要脱敏、超时杀整个进程组、被阻止的工具不进审批、`post_tool` 只跟随实际执行的工具；Agent 文件的跳过规则与 `--agent` 未知即失败；Shift+Tab、`?`、思考折行、`/copy`、`/title` 的门控与 sanitising；inline 原生滚动相关函数没有改动；48 条原有命令名与顺序不变，`/agents N` 仍调子任务上限，三处重建引擎都调用 `inherit_usage`。审查没有阻断项。
 
