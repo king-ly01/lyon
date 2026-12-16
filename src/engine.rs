@@ -13,16 +13,19 @@ use crate::{
     agents::Agent,
     hooks::{HookEvent, Hooks},
     model::{Model, Usage},
+    permissions::{Level, Mode, Permissions},
     store::Store,
     tools::Tools,
 };
 
-const MAX_STEPS: usize = 16;
+const MAX_STEPS: usize = 64;
 const MAX_TOOL_CALLS: usize = 64;
 const GREP_PREVIEW: usize = 3;
 const SHELL_PREVIEW: usize = 4;
 /// What `ask_question` reports when the user cancelled or no display could ask.
 const CANCELLED_QUESTION: &str = "user cancelled question";
+const READ_TOOLS: [&str; 4] = ["read_file", "list_dir", "find_files", "grep_search"];
+const WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 
 /// The ordered stream of model deltas, thoughts and tool progress for one turn.
 type Events = mpsc::Sender<Event>;
@@ -51,7 +54,6 @@ pub struct Question {
 #[derive(Clone)]
 struct Local {
     root: Tools,
-    skip_permissions: bool,
 }
 
 pub(crate) fn task_line(task: &Value) -> String {
@@ -172,6 +174,23 @@ fn read_range(call: &Call) -> Option<String> {
             end.map_or("end".to_owned(), |end| end.to_string())
         )
     })
+}
+
+/// Whether a level lets a class of tools through: `Allow` always, `Ask` only where a
+/// live display can prompt.
+fn permits(level: Level, ask: bool) -> bool {
+    level == Level::Allow || (ask && level == Level::Ask)
+}
+
+/// Drops the definitions of `names` unless `permitted`.
+fn retain_tools(definitions: &mut Vec<Value>, permitted: bool, names: &[&str]) {
+    if !permitted {
+        definitions.retain(|definition| {
+            !definition["function"]["name"]
+                .as_str()
+                .is_some_and(|name| names.contains(&name))
+        });
+    }
 }
 
 /// One-line label shown when a tool starts.
@@ -447,7 +466,9 @@ pub struct Engine {
     local: Option<Local>,
     approvals: Option<mpsc::Sender<Approval>>,
     questions: Option<mpsc::Sender<Question>>,
+    /// Whether only the read tools are available: always `permissions.mode == Plan`.
     plan: bool,
+    permissions: Permissions,
     effort: crate::Effort,
     thinking: bool,
     isolated_workspace: bool,
@@ -487,6 +508,7 @@ impl Engine {
             approvals: None,
             questions: None,
             plan: false,
+            permissions: Permissions::default(),
             effort: crate::Effort::None,
             thinking: true,
             isolated_workspace: false,
@@ -596,12 +618,24 @@ impl Engine {
         self.tools.as_ref()
     }
 
-    pub fn local(mut self, root: Tools, skip_permissions: bool) -> Self {
-        self.local = Some(Local {
-            root,
-            skip_permissions,
-        });
+    pub fn local(mut self, root: Tools) -> Self {
+        self.local = Some(Local { root });
         self
+    }
+
+    /// Runs with these permissions from now on.
+    pub fn with_permissions(self, permissions: Permissions) -> Self {
+        Self {
+            permissions,
+            plan: permissions.mode == Mode::Plan,
+            ..self
+        }
+    }
+
+    /// Replaces the permissions of this engine; the plan flag follows the mode.
+    pub fn set_permissions(&mut self, permissions: Permissions) {
+        self.plan = permissions.mode == Mode::Plan;
+        self.permissions = permissions;
     }
 
     pub fn with_approvals(mut self, tx: mpsc::Sender<Approval>) -> Self {
@@ -660,20 +694,25 @@ impl Engine {
         Ok(answer.unwrap_or_else(|| CANCELLED_QUESTION.into()))
     }
 
+    /// Whether the model may run `name` with `args` in `session`: a class at `Allow` runs
+    /// and one at `Deny` never does, without a prompt; one at `Ask` needs the display's
+    /// approval, remembered for the class (the tool, for MCP) once granted for the session.
     async fn authorize(&self, session: &str, name: &str, args: &str) -> bool {
-        let class = match name {
-            "write_file" | "edit_file" if !self.tools.as_ref().is_some_and(Tools::can_write) => {
-                "write"
+        let (level, class) = match name {
+            "read_file" | "list_dir" | "find_files" | "grep_search" => {
+                (self.permissions.read, "read")
             }
-            "shell" if !self.tools.as_ref().is_some_and(Tools::can_shell) => "shell",
-            "web_fetch" if !self.tools.as_ref().is_some_and(Tools::can_web) => "web",
-            _ if name.starts_with("mcp__")
-                && !self.local.as_ref().is_some_and(|l| l.skip_permissions) =>
-            {
-                name
-            }
+            "write_file" | "edit_file" => (self.permissions.write, "write"),
+            "shell" => (self.permissions.shell, "shell"),
+            "web_fetch" => (self.permissions.web, "web"),
+            _ if name.starts_with("mcp__") => (self.permissions.mcp, name),
             _ => return true,
         };
+        match level {
+            Level::Deny => return false,
+            Level::Allow => return true,
+            Level::Ask => (),
+        }
         let Some(tx) = &self.approvals else {
             return false;
         };
@@ -682,9 +721,11 @@ impl Engine {
             return true;
         }
         let mut data = serde_json::from_str::<Value>(args).unwrap_or_default();
-        let field = match class {
+        let field = match name {
             "shell" => "command",
-            "web" => "url",
+            "web_fetch" => "url",
+            "find_files" => "pattern",
+            "grep_search" => "query",
             _ => "path",
         };
         let key = self.inner.model.key.as_deref();
@@ -735,8 +776,15 @@ impl Engine {
         self.inner.model.clone()
     }
 
+    /// The session's settings: the levels come from `permissions`, the mode from
+    /// `execution`, which `/mode` and the Tab switch change.
     pub(crate) fn options(mut self, settings: &crate::Settings) -> Self {
-        self.plan = settings.execution == crate::Execution::Plan;
+        let mut permissions = settings.permissions;
+        permissions.mode = match settings.execution {
+            crate::Execution::Plan => Mode::Plan,
+            _ => Mode::Auto,
+        };
+        self.set_permissions(permissions);
         self.effort = settings.effort;
         self.thinking = settings.thinking;
         self.agents = settings.agents;
@@ -744,7 +792,10 @@ impl Engine {
     }
 
     pub fn planning(mut self) -> Self {
-        self.plan = true;
+        self.set_permissions(Permissions {
+            mode: Mode::Plan,
+            ..self.permissions
+        });
         self
     }
 
@@ -945,7 +996,10 @@ impl Engine {
     ) -> Result<()> {
         let detached = session.is_none();
         let progress = parent.unwrap_or(tx);
-        let ask = !detached && !self.plan && self.approvals.is_some();
+        // A live display that can prompt lets `Ask` through; nowhere else does.
+        let ask = !detached && self.approvals.is_some();
+        // Where a display can ask, every class is offered at its level; elsewhere the
+        // command line alone says what a level may allow.
         let tools = self.tools.as_ref().map(|tools| {
             if ask {
                 tools.authorized()
@@ -953,21 +1007,30 @@ impl Engine {
                 tools.clone()
             }
         });
+        let levels = self.permissions;
+        let (write, shell, web) = tools.as_ref().map_or((false, false, false), |tools| {
+            (
+                tools.can_write() && permits(levels.write, ask),
+                tools.can_shell() && permits(levels.shell, ask),
+                tools.can_web() && permits(levels.web, ask),
+            )
+        });
         let mut definitions = tools.as_ref().map_or_else(Vec::new, Tools::definitions);
+        retain_tools(&mut definitions, permits(levels.read, ask), &READ_TOOLS);
+        retain_tools(&mut definitions, write, &WRITE_TOOLS);
+        retain_tools(&mut definitions, shell, &["shell"]);
+        retain_tools(&mut definitions, web, &["web_fetch"]);
         if detached || self.plan {
-            definitions.retain(|d| {
-                matches!(
-                    d["function"]["name"].as_str(),
-                    Some("read_file" | "list_dir" | "find_files" | "grep_search")
-                )
+            definitions.retain(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| READ_TOOLS.contains(&name))
             });
         }
         if !detached {
-            if let Some(tools) = &self.tools
-                && !self.isolated_workspace
-            {
+            if self.tools.is_some() && !self.isolated_workspace {
                 definitions.push(json!({"type":"function","function":{"name":"recall_memory","description":"Read project notes. Optional substring query.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}));
-                if !self.plan && tools.can_write() {
+                if !self.plan && write {
                     definitions.push(json!({"type":"function","function":{"name":"remember","description":"Save a project note for future sessions.","parameters":{"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}}}));
                 }
             }
@@ -984,13 +1047,7 @@ impl Engine {
             }
         }
         let mut registry = None;
-        if !detached
-            && !self.plan
-            && self
-                .local
-                .as_ref()
-                .is_some_and(|l| l.skip_permissions || self.approvals.is_some())
-        {
+        if self.local.is_some() && !detached && !self.plan && permits(levels.mcp, ask) {
             let mcp = crate::mcp::Registry::discover().await;
             for failure in mcp.failures() {
                 if self.status.is_some() {
@@ -2199,7 +2256,7 @@ mod tests {
 
         // Like `-p` mode or plan mode: nothing to approve with, so the tool is never advertised.
         let local = Tools::new(&fixture.root, false, false).unwrap();
-        let quiet = fixture.engine(1, true).local(local.clone(), false);
+        let quiet = fixture.engine(1, true).local(local.clone());
         let planning = fixture.engine(1, true).planning();
         for engine in [quiet, planning] {
             let task = start(&engine, &id, "fetch");
@@ -2211,6 +2268,7 @@ mod tests {
                 "model requested an unadvertised tool"
             );
         }
+        // `--allow-web` without approvals: the fetch runs unchecked.
         let allowed = Engine::new(
             fixture.model.clone(),
             fixture.store.clone(),
@@ -2218,7 +2276,11 @@ mod tests {
             1,
         )
         .unwrap()
-        .local(local, false);
+        .with_permissions(Permissions {
+            web: Level::Allow,
+            ..Permissions::default()
+        })
+        .local(local);
         let task = start(&allowed, &id, "fetch");
         let request = fixture.request().await;
         assert!(advertised(&request));
@@ -2250,7 +2312,7 @@ mod tests {
                 .clone()
         };
 
-        let engine = fixture.engine(1, true).local(local.clone(), false);
+        let engine = fixture.engine(1, true).local(local.clone());
         let task = start(&engine, &id, "看 @shot.png");
         let request = fixture.request().await;
         let content = last_user(&request)["content"].as_array().unwrap().clone();
@@ -2285,7 +2347,7 @@ mod tests {
         let other = fixture.store.create("files").await.unwrap();
         let fresh = fixture
             .engine(1, true)
-            .local(local, false)
+            .local(local)
             .with_files(vec!["shot.png".into()]);
         let task = start(&fresh, &other, "describe");
         let request = fixture.request().await;
@@ -2315,7 +2377,7 @@ mod tests {
         let third = fixture.store.create("review-first").await.unwrap();
         let base = fixture
             .engine(1, true)
-            .local(Tools::new(&fixture.root, false, false).unwrap(), false)
+            .local(Tools::new(&fixture.root, false, false).unwrap())
             .with_files(vec!["shot.png".into()]);
         let task = start(&base.clone().reviewing(), &third, "review");
         let request = fixture.request().await;
@@ -2384,6 +2446,215 @@ mod tests {
         assert!(engine.authorize(&id, "edit_file", "{}").await);
         assert!(!engine.authorize(&id, "shell", "{}").await);
         assert!(!engine.authorize("other", "write_file", "{}").await);
+    }
+
+    #[tokio::test]
+    async fn denied_classes_are_not_advertised_and_never_ask() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("deny").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut engine = fixture
+            .engine(1, true)
+            .with_approvals(tx)
+            .with_permissions(Permissions {
+                write: Level::Deny,
+                mcp: Level::Deny,
+                ..Permissions::default()
+            })
+            .local(Tools::new(&fixture.root, true, true).unwrap());
+        let task = start(&engine, &id, "write");
+        let request = fixture.request().await;
+        let names: Vec<&str> = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|definition| definition["function"]["name"].as_str())
+            .collect();
+        for absent in ["write_file", "edit_file", "remember"] {
+            assert!(!names.contains(&absent), "{absent} follows the write level");
+        }
+        assert!(
+            !names.iter().any(|name| name.starts_with("mcp__")),
+            "{names:?}"
+        );
+        for present in ["read_file", "shell", "web_fetch"] {
+            assert!(names.contains(&present), "{present} stays at its level");
+        }
+        request.answer(call("write_file", json!({"path":"bad","content":"bad"})));
+        assert_eq!(
+            task.await.unwrap().unwrap_err().to_string(),
+            "model requested an unadvertised tool"
+        );
+        assert!(!fixture.root.join("bad").exists());
+        assert!(!engine.authorize(&id, "write_file", "{}").await);
+        assert!(!engine.authorize(&id, "mcp__fixture__echo", "{}").await);
+        engine.set_permissions(Permissions {
+            mcp: Level::Allow,
+            ..engine.permissions
+        });
+        assert!(engine.authorize(&id, "mcp__fixture__echo", "{}").await);
+        assert!(!engine.authorize(&id, "edit_file", "{}").await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "a denied class never asks"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_asks_at_ask_and_runs_unasked_at_allow() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("note.txt"), "fixture text").unwrap();
+        let id = fixture.store.create("read").await.unwrap();
+        let local = Tools::new(&fixture.root, false, false).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let engine = fixture
+            .engine(1, true)
+            .with_approvals(tx)
+            .with_permissions(Permissions {
+                read: Level::Ask,
+                ..Permissions::default()
+            })
+            .local(local.clone());
+        let task = start(&engine, &id, "read");
+        fixture
+            .request()
+            .await
+            .answer(call("read_file", json!({"path":"note.txt"})));
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (approval.name.as_str(), approval.summary.as_str()),
+            ("read_file", "note.txt")
+        );
+        assert!(approval.reply.send(Decision::Once).is_ok());
+        let follow_up = fixture.request().await;
+        assert_eq!(
+            follow_up.body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"],
+            "fixture text"
+        );
+        follow_up.answer(answer("done"));
+        task.await.unwrap().unwrap();
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let engine = fixture.engine(1, true).with_approvals(tx).local(local);
+        let task = start(&engine, &id, "read");
+        fixture
+            .request()
+            .await
+            .answer(call("read_file", json!({"path":"note.txt"})));
+        let follow_up = fixture.request().await;
+        assert_eq!(
+            follow_up.body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"],
+            "fixture text"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "the default level never asks for a read"
+        );
+        follow_up.answer(answer("done"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_display_the_command_line_capability_caps_the_level() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cap").await.unwrap();
+        let allowed = Permissions {
+            write: Level::Allow,
+            ..Permissions::default()
+        };
+        let advertised = |request: &Request| {
+            request.body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|definition| definition["function"]["name"] == "write_file")
+            })
+        };
+        for (flag, expected) in [(true, true), (false, false)] {
+            let engine = Engine::new(
+                fixture.model.clone(),
+                fixture.store.clone(),
+                Some(Tools::new(&fixture.root, flag, false).unwrap()),
+                1,
+            )
+            .unwrap()
+            .with_permissions(allowed)
+            .local(Tools::new(&fixture.root, false, false).unwrap());
+            let task = start(&engine, &id, "write");
+            let request = fixture.request().await;
+            assert_eq!(advertised(&request), expected, "--allow-write = {flag}");
+            request.answer(answer("done"));
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mirrors_the_mode_wherever_permissions_are_set() {
+        let fixture = Fixture::new();
+        let plan = Permissions {
+            mode: Mode::Plan,
+            ..Permissions::default()
+        };
+        let engine = fixture.engine(1, true);
+        assert!(!engine.plan);
+        let planning = engine.clone().planning();
+        assert!(planning.plan && planning.permissions.mode == Mode::Plan);
+        assert!(engine.clone().with_permissions(plan).plan);
+        let mut engine = engine;
+        engine.set_permissions(plan);
+        assert!(engine.plan);
+        engine.set_permissions(Permissions::default());
+        assert!(!engine.plan);
+        let review = engine.clone().reviewing();
+        assert!(review.plan && review.permissions.mode == Mode::Plan);
+        let base = crate::Settings {
+            local: true,
+            permissions: Permissions {
+                write: Level::Deny,
+                ..Permissions::default()
+            },
+            permission_cli: crate::permissions::Change::default(),
+            root: fixture.root.clone(),
+            tools: None,
+            jobs: 1,
+            compact_bytes: 0,
+            agents: 0,
+            files: Vec::new(),
+            effort: crate::Effort::None,
+            execution: crate::Execution::Auto,
+            thinking: true,
+            model: fixture.model.clone(),
+            agent: None,
+            hooks: crate::hooks::Hooks::default(),
+        };
+        let switched = crate::Settings {
+            execution: crate::Execution::Plan,
+            ..base.clone()
+        };
+        let planned = engine.clone().options(&switched);
+        assert!(
+            planned.plan && planned.permissions.mode == Mode::Plan,
+            "`/mode plan` reaches the engine"
+        );
+        let auto = engine.options(&base);
+        assert!(
+            !auto.plan && auto.permissions.write == Level::Deny,
+            "the levels come from the settings"
+        );
     }
 
     #[tokio::test]
@@ -2618,7 +2889,7 @@ mod tests {
         .unwrap();
         let engine = fixture
             .engine(1, false)
-            .local(Tools::new(root, false, false).unwrap(), false)
+            .local(Tools::new(root, false, false).unwrap())
             .configured(1, 0);
         for compact in [false, true] {
             let task = start(&engine, &id, "inspect @note");
@@ -2948,7 +3219,11 @@ mod tests {
             1,
         )
         .unwrap()
-        .local(Tools::new(root, false, false).unwrap(), false)
+        .with_permissions(Permissions {
+            shell: Level::Allow,
+            ..Permissions::default()
+        })
+        .local(Tools::new(root, false, false).unwrap())
         .with_hooks(hooks.clone());
         assert_eq!(engine.hooks().describe(), hooks.describe());
         let id = fixture.store.create("hooks").await.unwrap();
@@ -3009,7 +3284,7 @@ mod tests {
         let root = &fixture.root;
         let engine = fixture
             .engine(1, false)
-            .local(Tools::new(root, false, false).unwrap(), false)
+            .local(Tools::new(root, false, false).unwrap())
             .with_agent(Some(reviewer.clone()));
         assert_eq!(engine.agent(), Some(reviewer));
         let task = start(&engine, &id, "check");
@@ -3042,7 +3317,8 @@ mod tests {
         // An agent without an effort inherits the session's effort through `Settings::engine`.
         let settings = crate::Settings {
             local: true,
-            skip_permissions: false,
+            permissions: crate::permissions::Permissions::default(),
+            permission_cli: crate::permissions::Change::default(),
             root: fixture.root.clone(),
             tools: None,
             jobs: 1,
@@ -3078,7 +3354,7 @@ mod tests {
         let root = fixture.root.clone();
         let engine = fixture
             .engine(1, true)
-            .local(Tools::new(&root, false, false).unwrap(), false)
+            .local(Tools::new(&root, false, false).unwrap())
             .with_agent(Some(
                 crate::agents::parse("reviewer", "---\neffort: max\n---\nREVIEW PROMPT").unwrap(),
             ))

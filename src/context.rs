@@ -249,6 +249,23 @@ fn system_with(root: &Tools, global: Option<&Path>) -> String {
             ));
         }
     }
+    let lang = crate::i18n::current();
+    if lang != crate::i18n::Lang::ZhCn {
+        if !out.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!(
+            "Interface language: {} · {} ({}). Reply in this language by default unless the user writes in another language.\n",
+            lang.code(),
+            lang.native_name(),
+            lang.english_name()
+        ));
+    }
     out
 }
 
@@ -1432,5 +1449,19 @@ mod tests {
             without_data_uris(&MARKER.repeat(1000), &[]),
             MARKER.repeat(1000)
         );
+    }
+    #[test]
+    fn non_default_language_adds_a_reply_language_hint_to_the_system_prompt() {
+        let root = Root::new();
+        assert_eq!(system_with(&root.tools(), None), "");
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        let out = system_with(&root.tools(), None);
+        assert_eq!(
+            out,
+            "Interface language: en · English (English). Reply in this language by default unless the user writes in another language.\n"
+        );
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::Ja);
+        let out = system_with(&root.tools(), None);
+        assert!(out.contains("Interface language: ja · 日本語 (Japanese)."));
     }
 }

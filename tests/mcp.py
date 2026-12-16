@@ -272,7 +272,7 @@ def check(binary, port):
         replies = [m['content'] for m in requests[-1]['messages'] if m['role'] == 'tool']
         assert replies[:6] == ['ECHO:hello', 'FAKE_PIDFILE,MCP_TOKEN,PATH', '<unset>', '<unset>',
                                '[redacted]', 'MCP tool error: File not found'], replies
-        assert replies[6] == '[image content omitted]\ncaption' and replies[8] == 'pong', replies
+        assert replies[6] == '[image: image/png]\ncaption' and replies[8] == 'pong', replies
         assert re.fullmatch(r'spawned \d+', replies[7]), replies
         assert replies[9:12] == ['[redacted]', 'ping ok', 'unsupported -32601'], replies
         assert dead(int(replies[7].split()[1])), 'grandchild outlived Lyon'

@@ -1,0 +1,556 @@
+use crate::{
+    Result,
+    platform::{self, Refusal},
+};
+use serde_json::{Value, json};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+/// The most a permissions file may hold.
+const LIMIT: usize = 64 * 1024;
+
+/// What one class of tools may do: run, run once the user approved it, or never run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Level {
+    /// The next level of the cycle allow → ask → deny → allow.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Allow => Self::Ask,
+            Self::Ask => Self::Deny,
+            Self::Deny => Self::Allow,
+        }
+    }
+
+    /// The previous level of the cycle.
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Allow => Self::Deny,
+            Self::Ask => Self::Allow,
+            Self::Deny => Self::Ask,
+        }
+    }
+
+    /// The level as a permissions file spells it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "allow" => Self::Allow,
+            "ask" => Self::Ask,
+            "deny" => Self::Deny,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a session may change things or only plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Plan,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "auto" => Self::Auto,
+            "plan" => Self::Plan,
+            _ => return None,
+        })
+    }
+}
+
+/// The effective permissions of a session: the mode and a level per class of tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    pub mode: Mode,
+    pub read: Level,
+    pub write: Level,
+    pub shell: Level,
+    pub web: Level,
+    pub mcp: Level,
+}
+
+impl Default for Permissions {
+    /// Reads run; everything else waits for the user.
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            read: Level::Allow,
+            write: Level::Ask,
+            shell: Level::Ask,
+            web: Level::Ask,
+            mcp: Level::Ask,
+        }
+    }
+}
+
+impl Permissions {
+    /// These permissions with every field `change` sets replaced.
+    pub fn apply(self, change: &Change) -> Self {
+        Self {
+            mode: change.mode.unwrap_or(self.mode),
+            read: change.read.unwrap_or(self.read),
+            write: change.write.unwrap_or(self.write),
+            shell: change.shell.unwrap_or(self.shell),
+            web: change.web.unwrap_or(self.web),
+            mcp: change.mcp.unwrap_or(self.mcp),
+        }
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "mode": self.mode.label(),
+            "read": self.read.label(),
+            "write": self.write.label(),
+            "shell": self.shell.label(),
+            "web": self.web.label(),
+            "mcp": self.mcp.label(),
+        })
+    }
+}
+
+/// The fields of [`Permissions`] a configuration file or the command line sets; every
+/// other field stays what the layer below has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    pub mode: Option<Mode>,
+    pub read: Option<Level>,
+    pub write: Option<Level>,
+    pub shell: Option<Level>,
+    pub web: Option<Level>,
+    pub mcp: Option<Level>,
+}
+
+impl Change {
+    /// Whether no field is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The overlay of a permissions file: an object whose known fields name a mode or a
+    /// level; `null` and unknown fields set nothing.
+    fn parse(value: Value) -> Result<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| crate::t!("顶层必须是对象"))?;
+        let mut change = Self::default();
+        for (key, value) in object {
+            if !matches!(
+                key.as_str(),
+                "mode" | "read" | "write" | "shell" | "web" | "mcp"
+            ) || value.is_null()
+            {
+                continue;
+            }
+            let text = value
+                .as_str()
+                .ok_or_else(|| crate::t!("{key} 必须是字符串", key = key))?;
+            match key.as_str() {
+                "mode" => {
+                    change.mode = Some(
+                        Mode::parse(text).ok_or_else(|| crate::t!("mode 必须是 auto 或 plan"))?,
+                    )
+                }
+                _ => {
+                    let level = Level::parse(text)
+                        .ok_or_else(|| crate::t!("{key} 必须是 allow、ask 或 deny", key = key))?;
+                    match key.as_str() {
+                        "read" => change.read = Some(level),
+                        "write" => change.write = Some(level),
+                        "shell" => change.shell = Some(level),
+                        "web" => change.web = Some(level),
+                        _ => change.mcp = Some(level),
+                    }
+                }
+            }
+        }
+        Ok(change)
+    }
+}
+
+/// The name of the permissions file, below `.lyon` of a project and below the
+/// configuration root.
+pub const FILE: &str = "permissions.json";
+
+/// `<workspace>/.lyon/permissions.json`: the project's overlay.
+pub fn project_path(workspace: &Path) -> PathBuf {
+    workspace.join(".lyon").join(FILE)
+}
+
+/// The global overlay below the configuration root; `Err` without a configuration
+/// directory.
+pub fn global_path() -> Result<PathBuf> {
+    platform::config_root().map(|root| root.join(FILE))
+}
+
+/// The overlay stored at `path`. A missing file, or one only reachable through a link,
+/// is an empty overlay; a file that exists but cannot be used is an error.
+pub fn read(path: &Path) -> Result<Change> {
+    let file = match platform::open_config(path) {
+        Ok(file) => file,
+        Err(error) if platform::refusal(error.as_ref()) == Some(Refusal::Link) => {
+            return Ok(Change::default());
+        }
+        Err(error) => return Err(invalid(path, &error.to_string())),
+    };
+    let Some(file) = file else {
+        return Ok(Change::default());
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| invalid(path, &error.to_string()))?;
+    if bytes.len() > LIMIT {
+        return Err(invalid(path, crate::t!("超过 64 KiB")));
+    }
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid(path, crate::t!("不是合法 JSON")))?;
+    Change::parse(value).map_err(|reason| invalid(path, &reason.to_string()))
+}
+
+/// Stores `permissions` at `path` the way [`read`] accepts it: private to the user and
+/// in one rename, never through a link and never over a file with other names. Its
+/// caller is the permissions editor.
+#[allow(dead_code)]
+pub fn write(path: &Path, permissions: &Permissions) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(&permissions.json())?;
+    bytes.push(b'\n');
+    platform::atomic_config(path, &bytes)
+}
+
+/// The permissions of a session in `workspace`: the default under the global file, the
+/// project file and the command-line overlay, in that order. Without a configuration
+/// directory there is no global layer; a file that exists but is invalid is an error, so
+/// a broken configuration never grants anything.
+pub fn load(workspace: &Path, cli: &Change) -> Result<Permissions> {
+    fold(global_path().ok(), project_path(workspace), cli)
+}
+
+fn fold(global: Option<PathBuf>, project: PathBuf, cli: &Change) -> Result<Permissions> {
+    let mut permissions = Permissions::default();
+    if let Some(global) = &global {
+        permissions = permissions.apply(&read(global)?);
+    }
+    permissions = permissions.apply(&read(&project)?);
+    Ok(permissions.apply(cli))
+}
+
+fn invalid(path: &Path, reason: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    let path = platform::display_path(path);
+    crate::i18n::render("权限配置 {} 无效：{}", &[&path, &reason], &[]).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lyon-permissions-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn file(path: &Path, text: impl AsRef<[u8]>) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn default_reads_freely_asks_for_the_rest_and_levels_cycle() {
+        assert_eq!(
+            Permissions::default(),
+            Permissions {
+                mode: Mode::Auto,
+                read: Level::Allow,
+                write: Level::Ask,
+                shell: Level::Ask,
+                web: Level::Ask,
+                mcp: Level::Ask,
+            }
+        );
+        for (level, next, prev) in [
+            (Level::Allow, Level::Ask, Level::Deny),
+            (Level::Ask, Level::Deny, Level::Allow),
+            (Level::Deny, Level::Allow, Level::Ask),
+        ] {
+            assert_eq!(level.next(), next);
+            assert_eq!(level.prev(), prev);
+            assert_eq!(level.next().prev(), level);
+        }
+        assert_eq!(
+            [
+                Level::Allow.label(),
+                Level::Ask.label(),
+                Level::Deny.label()
+            ],
+            ["allow", "ask", "deny"]
+        );
+    }
+
+    #[test]
+    fn write_then_read_returns_every_field_and_a_partial_file_only_its_own() {
+        let dir = Dir::new("round-trip");
+        let path = dir.0.join(FILE);
+        let full = Permissions {
+            mode: Mode::Plan,
+            read: Level::Deny,
+            write: Level::Allow,
+            shell: Level::Deny,
+            web: Level::Allow,
+            mcp: Level::Deny,
+        };
+        write(&path, &full).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"mcp\": \"deny\",\n  \"mode\": \"plan\",\n  \"read\": \"deny\",\n  \"shell\": \"deny\",\n  \"web\": \"allow\",\n  \"write\": \"allow\"\n}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let change = Change {
+            mode: Some(Mode::Plan),
+            read: Some(Level::Deny),
+            write: Some(Level::Allow),
+            shell: Some(Level::Deny),
+            web: Some(Level::Allow),
+            mcp: Some(Level::Deny),
+        };
+        assert_eq!(read(&path).unwrap(), change);
+        assert_eq!(Permissions::default().apply(&change), full);
+
+        std::fs::write(
+            &path,
+            b"{\"write\": \"deny\", \"web\": null, \"unknown\": [1, 2]}",
+        )
+        .unwrap();
+        let partial = read(&path).unwrap();
+        assert_eq!(
+            partial,
+            Change {
+                write: Some(Level::Deny),
+                ..Change::default()
+            }
+        );
+        assert!(!partial.is_empty() && Change::default().is_empty());
+        assert_eq!(
+            Permissions::default().apply(&partial),
+            Permissions {
+                write: Level::Deny,
+                ..Permissions::default()
+            }
+        );
+        assert_eq!(read(&dir.0.join("absent.json")).unwrap(), Change::default());
+    }
+
+    #[test]
+    fn layers_apply_per_field_from_the_global_file_to_the_command_line() {
+        let dir = Dir::new("layers");
+        let global = file(
+            &dir.0.join("global").join(FILE),
+            r#"{"mode": "auto", "write": "deny", "web": "allow", "mcp": "deny"}"#,
+        );
+        let workspace = dir.0.join("project");
+        let project = file(
+            &project_path(&workspace),
+            r#"{"mode": "plan", "write": "allow"}"#,
+        );
+        let empty = Change::default();
+        assert_eq!(
+            fold(Some(global.clone()), project.clone(), &empty).unwrap(),
+            Permissions {
+                mode: Mode::Plan,
+                read: Level::Allow,
+                write: Level::Allow,
+                shell: Level::Ask,
+                web: Level::Allow,
+                mcp: Level::Deny,
+            },
+            "the project wins over the global file field by field"
+        );
+        let cli = Change {
+            read: Some(Level::Deny),
+            write: Some(Level::Allow),
+            ..Change::default()
+        };
+        assert_eq!(
+            fold(Some(global.clone()), project.clone(), &cli).unwrap(),
+            Permissions {
+                read: Level::Deny,
+                ..fold(Some(global.clone()), project.clone(), &empty).unwrap()
+            },
+            "the command line wins over every file"
+        );
+        std::fs::write(&project, r#"{"write": "deny"}"#).unwrap();
+        assert_eq!(
+            fold(Some(global.clone()), project.clone(), &cli)
+                .unwrap()
+                .write,
+            Level::Allow,
+            "the command line lifts a deny both files set"
+        );
+        assert_eq!(
+            fold(
+                Some(global.clone()),
+                project_path(&dir.0.join("empty")),
+                &empty
+            )
+            .unwrap()
+            .write,
+            Level::Deny,
+            "the global file applies where the project says nothing"
+        );
+        assert_eq!(
+            fold(None, project_path(&dir.0.join("empty")), &empty).unwrap(),
+            Permissions::default(),
+            "nothing configured leaves the defaults"
+        );
+        std::fs::write(&project, r#"{"mode": "plan"}"#).unwrap();
+        assert_eq!(
+            fold(None, project.clone(), &empty).unwrap(),
+            Permissions {
+                mode: Mode::Plan,
+                ..Permissions::default()
+            },
+            "without a configuration directory there is no global layer and no error"
+        );
+        let loaded = load(
+            &workspace,
+            &Change {
+                web: Some(Level::Allow),
+                ..Change::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (loaded.mode, loaded.web),
+            (Mode::Plan, Level::Allow),
+            "the files below the configuration root do not change what the project and the command line set"
+        );
+
+        std::fs::write(&global, b"{\"write\": \"maybe\"}").unwrap();
+        let error = fold(Some(global), project_path(&dir.0.join("empty")), &empty)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "权限配置 {} 无效：write 必须是 allow、ask 或 deny",
+                dir.0.join("global").join(FILE).display()
+            )
+        );
+        std::fs::write(&project, b"{").unwrap();
+        assert_eq!(
+            fold(None, project, &empty).unwrap_err().to_string(),
+            format!(
+                "权限配置 {} 无效：不是合法 JSON",
+                project_path(&workspace).display()
+            ),
+            "an invalid project file fails closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_read_as_absent_and_are_never_replaced() {
+        let dir = Dir::new("links");
+        let target = file(&dir.0.join("target.json"), r#"{"write": "allow"}"#);
+        let path = dir.0.join(FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(read(&path).unwrap(), Change::default(), "a link is no file");
+        assert!(write(&path, &Permissions::default()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            r#"{"write": "allow"}"#
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(read(&path).is_err(), "a file with other names is refused");
+        assert!(write(&path, &Permissions::default()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            r#"{"write": "allow"}"#
+        );
+    }
+
+    #[test]
+    fn invalid_files_name_their_path() {
+        let dir = Dir::new("invalid");
+        let path = dir.0.join(FILE);
+        for (text, reason) in [
+            ("{", "不是合法 JSON"),
+            (r#"["allow"]"#, "顶层必须是对象"),
+            (r#"{"write": "maybe"}"#, "write 必须是 allow、ask 或 deny"),
+            (r#"{"mode": "yolo"}"#, "mode 必须是 auto 或 plan"),
+            (r#"{"shell": 3}"#, "shell 必须是字符串"),
+            (r#"{"read": "Allow"}"#, "read 必须是 allow、ask 或 deny"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                read(&path).unwrap_err().to_string(),
+                format!("权限配置 {} 无效：{reason}", path.display()),
+                "{text}"
+            );
+        }
+        std::fs::create_dir_all(dir.0.join(".lyon")).unwrap();
+        assert!(
+            read(&dir.0.join(".lyon")).is_err(),
+            "a directory is not a configuration"
+        );
+        std::fs::write(&path, format!("{{\"note\": \"{}\"}}", "x".repeat(LIMIT))).unwrap();
+        assert_eq!(
+            read(&path).unwrap_err().to_string(),
+            format!("权限配置 {} 无效：超过 64 KiB", path.display())
+        );
+    }
+}

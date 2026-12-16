@@ -294,44 +294,57 @@ impl Connect {
         };
         let hint = match self.step {
             Step::Provider if rows.is_empty() => {
-                format!("选择供应商{query} · 无匹配 · Esc 取消")
+                crate::t!("选择供应商{query} · 无匹配 · Esc 取消", query = query)
             }
-            Step::Provider => format!(
-                "选择供应商{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
-                rows.len()
-            ),
-            Step::Model if rows.is_empty() => format!(
-                "{}{query} · 输入模型 ID 后 Enter 保存 · Esc 取消",
-                if self.failed {
-                    "未发现模型"
+            Step::Provider => {
+                let total = rows.len();
+                crate::i18n::render(
+                    "选择供应商{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+                    &[&total],
+                    &[("query", &query), ("start", &start), ("end", &end)],
+                )
+            }
+            Step::Model if rows.is_empty() => {
+                let state = if self.failed {
+                    crate::t!("未发现模型")
                 } else {
-                    "无匹配"
-                }
-            ),
-            Step::Model => format!(
-                "选择模型{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 保存 · 直接输入模型 ID，Ctrl+S 原样保存 · Esc 取消",
-                rows.len()
-            ),
-            Step::Base => "Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消".to_owned(),
-            Step::Key => format!(
-                "API Key · 支持 $ENV 引用 · {} · Enter 确认 · Esc 取消",
-                if self.reuse {
-                    "留空复用已有密钥"
+                    crate::t!("无匹配")
+                };
+                crate::i18n::render(
+                    "{}{query} · 输入模型 ID 后 Enter 保存 · Esc 取消",
+                    &[&state],
+                    &[("query", &query)],
+                )
+            }
+            Step::Model => {
+                let total = rows.len();
+                crate::i18n::render(
+                    "选择模型{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 保存 · 直接输入模型 ID，Ctrl+S 原样保存 · Esc 取消",
+                    &[&total],
+                    &[("query", &query), ("start", &start), ("end", &end)],
+                )
+            }
+            Step::Base => crate::t!("Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消").to_owned(),
+            Step::Key => {
+                let reuse = if self.reuse {
+                    crate::t!("留空复用已有密钥")
                 } else {
-                    "留空则不发送"
-                }
-            ),
+                    crate::t!("留空则不发送")
+                };
+                crate::t!(
+                    "API Key · 支持 $ENV 引用 · {} · Enter 确认 · Esc 取消",
+                    reuse
+                )
+            }
             Step::Discover => {
                 let elapsed = self
                     .job
                     .as_ref()
                     .map_or(Instant::now(), |job| job.started)
                     .elapsed();
-                format!(
-                    "发现模型中 {} {}s · Esc 取消",
-                    spinner(elapsed),
-                    elapsed.as_secs()
-                )
+                let spin = spinner(elapsed);
+                let seconds = elapsed.as_secs();
+                crate::i18n::render("发现模型中 {} {}s · Esc 取消", &[&spin, &seconds], &[])
             }
         };
         match &self.notice {
@@ -359,7 +372,7 @@ impl Connect {
             Step::Model => {
                 let typed = self.picker.query.trim();
                 if typed.len() > MODEL_ID_LIMIT {
-                    self.notice = Some(format!("模型 ID 不能超过 {MODEL_ID_LIMIT} 字节"));
+                    self.notice = Some(crate::t!("模型 ID 不能超过 {} 字节", MODEL_ID_LIMIT));
                     return Outcome::Keep;
                 }
                 let exact = self.picker.items.iter().any(|item| item.key == typed);
@@ -372,7 +385,7 @@ impl Connect {
                     return Outcome::Keep;
                 };
                 if model.len() > MODEL_ID_LIMIT {
-                    self.notice = Some(format!("模型 ID 不能超过 {MODEL_ID_LIMIT} 字节"));
+                    self.notice = Some(crate::t!("模型 ID 不能超过 {} 字节", MODEL_ID_LIMIT));
                     return Outcome::Keep;
                 }
                 self.chosen = Some(model);
@@ -387,18 +400,18 @@ impl Connect {
         let Some(provider) = self.provider else {
             return Outcome::Keep;
         };
-        let typed = self.field.text.trim().trim_end_matches('/');
+        let typed = crate::model::normalize_base(&self.field.text);
         let base = if typed.is_empty() {
             provider.base_url
         } else {
-            typed
+            &typed
         };
         if crate::model::Model::new(base, None, "x").is_err() {
             self.notice = Some(
                 if base.is_empty() {
-                    "请输入 Base URL，例如 http://127.0.0.1:11434/v1"
+                    crate::t!("请输入 Base URL，例如 http://127.0.0.1:11434/v1")
                 } else {
-                    "Base URL 无效，需形如 https://主机/v1"
+                    crate::t!("Base URL 无效，需形如 https://主机/v1")
                 }
                 .into(),
             );
@@ -421,6 +434,7 @@ impl Connect {
         match profiles::prepare(provider, &self.base, &input) {
             Ok(pending) => {
                 let task = self.runtime.spawn(async move {
+                    let mut pending = pending;
                     let result = pending.list().await;
                     (Some(pending), result)
                 });
@@ -451,9 +465,17 @@ impl Connect {
         let (pending, result) = task
             .now_or_never()
             .and_then(|joined| joined.ok())
-            .unwrap_or_else(|| (None, Err("发现模型中断，请重新运行 /connect".into())));
+            .unwrap_or_else(|| {
+                (
+                    None,
+                    Err(crate::t!("发现模型中断，请重新运行 /connect").into()),
+                )
+            });
         self.step = Step::Model;
         self.pending = pending;
+        if let Some(pending) = &self.pending {
+            self.base = pending.base_url().to_owned();
+        }
         self.picker.query.clear();
         match result {
             Ok(found) => {
@@ -470,9 +492,12 @@ impl Connect {
     }
 
     pub(super) fn save(self) -> crate::Result<crate::model::Model> {
-        let model = self.chosen.as_deref().ok_or("尚未选择模型")?;
+        let model = self
+            .chosen
+            .as_deref()
+            .ok_or_else(|| crate::t!("尚未选择模型"))?;
         self.pending
-            .ok_or("接入已中断，请重新运行 /connect")?
+            .ok_or_else(|| crate::t!("接入已中断，请重新运行 /connect"))?
             .save(model)
     }
 }
@@ -490,7 +515,7 @@ mod tests {
     use super::*;
     use crate::terminal::{Action, State};
     use crossterm::event::KeyModifiers;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -566,6 +591,51 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn wizard_prompts_follow_the_interface_language() {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        let runtime = runtime();
+        let mut connect = Connect::start(runtime.handle().clone());
+        let entries = rows(&connect);
+        assert!(
+            entries.iter().any(|(label, _)| label == "Ollama (local)"),
+            "{entries:?}"
+        );
+        assert!(
+            connect
+                .hint(&entries, 1, entries.len())
+                .starts_with("select provider")
+        );
+        insert(&mut connect, "ollama");
+        assert_eq!(rows(&connect)[0].0, "Ollama (local)");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert_eq!(
+            connect.hint(&[], 1, 0),
+            "Base URL · Enter confirm · Ctrl-U clear · Esc cancel"
+        );
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "ftp://host/v1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("invalid Base URL")),
+            "{:?}",
+            connect.notice
+        );
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "http://127.0.0.1:11434/v1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Key);
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .starts_with("API Key · supports $ENV references ·")
+        );
     }
 
     #[test]
@@ -696,6 +766,71 @@ mod tests {
             "trailing slash is dropped"
         );
         assert!(!connect.reuse, "nothing is stored for this provider yet");
+    }
+
+    #[test]
+    fn base_url_loses_a_copied_endpoint_path() {
+        let runtime = runtime();
+        let connect = at_key_step(
+            &runtime,
+            "custom",
+            Some(" https://example.org/v1/chat/completions/ "),
+        );
+        assert_eq!(connect.base, "https://example.org/v1");
+
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "custom");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "https://example.org/models");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(
+            connect.step,
+            Step::Key,
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+        assert_eq!(connect.base, "https://example.org");
+    }
+
+    #[test]
+    fn discovery_adopts_the_v1_base_of_a_bare_host() {
+        let runtime = runtime();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for (status, body) in [
+                ("404 Not Found", ""),
+                ("200 OK", r#"{"data":[{"id":"a-model"}]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut connect = at_key_step(&runtime, "custom", Some(&origin));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Discover);
+        assert!(matches!(settle(&mut connect), Polled::Ready));
+        assert_eq!(connect.base, format!("{origin}/v1"));
+        assert_eq!(
+            connect.pending.as_ref().map(profiles::Pending::base_url),
+            Some(format!("{origin}/v1").as_str())
+        );
+        assert_eq!(rows(&connect)[0].0, "a-model");
+        handle.join().unwrap();
     }
 
     #[test]

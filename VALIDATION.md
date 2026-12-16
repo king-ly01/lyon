@@ -1,4 +1,51 @@
-# Lyon 0.9.0 验收记录
+# Lyon 0.10.0 验收记录
+
+## 0.10.0 验收方法
+
+0.10.0 在 0.9.0 之后尚未提交的工作区直接收尾，不使用 git worktree，没有提交或推送。全部测试使用临时目录、回环 HTTP 服务与随机测试密钥，不读写 `~/.config/lyon-rust` 与 `~/.local/share/lyon-rust`。最终树的完整门禁日志保存在 `target/gate-rust-010-final.log` 与 `target/python-gate-010-final.log`，发布文件校验值是 `target/sha256-0.10.0.txt`。
+
+- 权限（`src/permissions.rs`、`src/terminal.rs`）：分层读取全局 `<配置目录>/permissions.json`、项目 `<工作区>/.lyon/permissions.json` 与命令行开关，`mode` 取 `auto`/`plan`，`read`/`write`/`shell`/`web`/`mcp` 取 `allow`/`ask`/`deny`；文件缺失、链接、硬链接、超过 64 KiB 或无效 JSON 不改变现有权限并给出带路径的错误。`/permissions`（`PermissionPanel`）在彩色终端先选范围再编辑六项，Enter 立即应用到会话并原子写入文件范围；`NO_COLOR` 打印当前生效级别与文件路径。解析错误已接入 i18n，默认中文输出不变。
+- 自我更新（`src/update.rs`、`src/commands.rs`）：`/update` 与 `/update check` 只访问 HTTPS 发布地址，10 秒超时、限重定向、限读取大小；下载平台资产与 `SHA256SUMS` 到程序目录旁的临时文件，先在内存中核对 SHA-256，再解包出唯一的普通文件并原子替换可执行文件（Windows 先改名为 `.old`，下次启动清理）；拒绝越界路径、多文件包、非文件条目与损坏包。所有成功与错误消息均走 i18n，新增 `update::tests::messages_follow_the_interface_language` 验证英文下的检查结果与错误。
+- 连接与跨平台（`src/model.rs`、`src/profiles.rs`、`src/terminal/connect.rs`、`src/platform.rs`、`src/mcp.rs`）：`/connect` 与配置保存会去掉粘贴地址末尾的 `/chat/completions`、`/responses`、`/models`，保留已有版本路径；只填主机时发现请求遇到 404 会回退到 `/v1`；带凭据的非回环地址必须 HTTPS，回环带凭据请求强制直连。`platform` 统一 Unix/Windows 的文件、目录、进程与路径显示；MCP 状态行、配置格式错误与图片结果沿用既有安全过滤并接入 i18n。
+- 界面语言（`src/i18n.rs`、`src/i18n/*.rs`、`src/commands.rs`、`src/terminal.rs`、`src/terminal/connect.rs`、`src/context.rs`、`src/main.rs`）：支持 `zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`es`、`fr`、`de`、`pt`、`ru`、`ar`、`hi` 共 12 种语言；每张非中文表 486 条，key 列表、严格排序、非空值与占位符列表由测试逐行核对（`zh_tw` 也单独纳入检查）。默认 `ZhCn` 直接返回中文源串，未翻译文案回退源文，中文界面逐字节不变。`t!` 支持位置参数、命名参数与混合占位符；`fill` 只在字面量片段折叠 `}}` 并正确跳过 `{{`，不会改写参数值。启动读取 `<配置目录>/language`，缺失、不可读、链接、超过 65 字节或非法内容都回退 `zh-CN`；`/language`（别名 `/lang`）无参数在彩色终端打开 12 语言选择器（↑/↓、Enter、按代码/母语名/英文名筛选，`NO_COLOR` 打印用法），带代码或母语名直接切换并原子保存（`0600`，拒绝链接与多重硬链接）；保存失败时当前会话仍切换并显示错误提示。切换实时作用于欢迎提示、状态栏、`/` 命令说明、审批与提问、`/permissions`、`/connect`、`/update` 与常见提示；非默认语言在系统提示末尾附加简短回复语言偏好。测试使用线程局部 `i18n::scoped` 避免并发污染，覆盖语言解析/渲染/持久化、选择器、直接切换与保存、`/connect` 英文提示、非默认语言系统提示。
+- 配额受限（`src/model.rs`）：HTTP 错误 `code` 为 `quota_exhausted`、`upstream_account_restricted`、`insufficient_quota`、`insufficient_balance`、`quota_exceeded`、`billing_hard_limit_reached`，或消息含对应配额/账号受限子串时，视为非瞬时拒绝：即使状态码是 429 或 503 也立即停止重试，并在错误末尾按当前语言附加使用 `/models` 切换备用模型的提示。普通 429/502/503/504 的 2 次重试与退避不变。
+- 文档与脚本：`README.md` 更新 0.10.0、`/connect` 地址规范化、权限与 `/update`、MCP 图片、界面语言（含彩色/`NO_COLOR`、母语名与保存失败行为）以及配额受限提示；`docs/opencode-mini-parity.md` 补 0.10.0 对照。`tests/assistant.py`、`tests/connect.py`、`tests/mcp.py`、`tests/slash.py` 随 0.10.0 的版本、权限面板标题、状态与 MCP 图片结果格式更新断言。
+
+## 0.10.0 最终结果（Linux，2026-12-17）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo check --target x86_64-pc-windows-gnu` | 通过，0 错误、0 警告；仅做编译检查，Windows 未运行。 |
+| `cargo test --locked` | 307 个单元测试、10 个集成测试（`assistant` 6、`chat` 1、`replay` 1、`terminal` 2），共 317 项通过，0 失败、0 忽略。新增 `i18n` 7 项、`update` 13 项、`permissions` 5 项，以及 `terminal` 语言选择器/切换、核心界面翻译、`/connect` 英文提示、`context` 语言提示、`model` 配额受限等测试。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.10.0`。`Cargo.toml` 为 `/update` 新增 `sha2`、`flate2`、`tar`、`zip`（`zip` 关闭默认特性，只启用 `deflate`），`Cargo.lock` 同步。 |
+| 发布版 Python 脚本 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users` 共 12 套对最终发布二进制（默认 `TMPDIR`，后三项带 `2000`）全部通过，退出码 0。 |
+| `python3 -I tests/bench.py target/release/lyon-rust` | 退出码 0，见下表。 |
+| 发布版 `/language` 实测 | tmux 隔离配置预写 `en` 启动后状态栏显示 `Ready`；执行 `/language ja` 后即刻显示日文状态栏与「準備完了」，并确认 `language` 文件写入 `ja`。 |
+
+| 指标 | 中位数 | 样本 |
+|---|---|---|
+| 冷启动 Alternate (ms) | 2.7 | 5 |
+| 冷启动 Inline (ms) | 2.2 | 5 |
+| 1000 条历史恢复 (ms) | 7.0 | 5 |
+| 峰值 RSS (MiB) | 11.4 | 5 |
+| 首个流式 token (ms) | 14.1 | 5 |
+
+发布文件 `target/release/lyon-rust`（10 871 176 字节）的 SHA-256 为 `39e5975974329a675c3e3d672826a74ecb0994fa952fe37d2c36732d9a26a6a9`。
+
+## 0.10.0 独立审查
+
+`pstack-reviewer`（独立只读）审查相对 HEAD 的全部未提交改动（含未跟踪的 `src/i18n.rs`、`src/i18n/`、`src/permissions.rs`、`src/update.rs`）。首轮发现两项需修与几项文档/测试缺口，均已处理；同一审查者复审确认无阻断缺陷。审查为静态只读，构建与运行结果由上面的门禁和实测提供。
+
+| 发现 | 级别 | 处理 |
+|---|---|---|
+| `/update` 与 `/update check` 的用户文案未走 i18n，非中文界面仍显示中文，安装成功消息也没有翻译 key | 阻断 | `src/update.rs` 所有生产路径成功/错误文案改用 `t!`/`render`，复用已有检查消息 key 并新增 28 条更新相关 key 到全部 11 张非中文表；新增英文消息测试。 |
+| `i18n::fill` 处理 `{{` 时多跳一个字符，并对最终输出全局 `replace("}}", "}")`，会改写参数值里的 `}}` | 潜在数据错误 | 重写为 `push_literal` 只处理字面量片段中的 `}}`，修正 `{{` 推进；补 `{{foo}}`、混合字面量与参数含 `}}` 的测试；修正占位符测试 helper 并让 `zh_tw` 表也接受排序/空值/占位符断言。 |
+| `README` 把 `/language` 直接参数写成「语言名」，未说明 `NO_COLOR` 下不打开选择器；保存失败仍切换内存语言未写明 | 文档不一致 | 明确为「代码或母语名」，彩色终端打开选择器、`NO_COLOR` 打印用法，保存失败仍切换当前会话并提示；`docs/opencode-mini-parity.md` 同步。 |
+| 复审指出 `README` 终端交互表仍写「语言名」 | 小修 | 统一为「代码或母语名」。 |
+
+复审另确认：`quota_restricted()` 与 `transient()` 不会误伤普通 429/503 重试；测试只使用线程局部语言覆盖，无全局竞态；默认中文输出与原有断言一致；依赖与文档中没有写入非公开供应商或个人配置。
+
 
 ## 0.9.0 验收方法
 

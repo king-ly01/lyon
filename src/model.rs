@@ -5,7 +5,7 @@ use crate::{
 use futures_util::StreamExt;
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 use tokio::sync::mpsc::Sender;
 
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -141,20 +141,56 @@ impl HttpError {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
                 && !crate::progress::credential_bearing(code, key)
         });
-        match (message, code) {
+        let text = match (message, code) {
             (Some(message), Some(code)) => {
                 format!("model HTTP {}: {message} ({code})", self.status)
             }
             (Some(message), None) => format!("model HTTP {}: {message}", self.status),
             (None, Some(code)) => format!("model HTTP {}: {code}", self.status),
             (None, None) => format!("model HTTP status {}", self.status),
+        };
+        if self.quota_restricted() {
+            crate::i18n::render(
+                "{}；上游配额或账号受限，请用 /models 切换备用模型",
+                &[&text],
+                &[],
+            )
+        } else {
+            text
         }
+    }
+
+    /// A non-transient quota or account refusal from the upstream: the same key is
+    /// final even when it arrives with 429 or 503, so retrying only delays the reply.
+    fn quota_restricted(&self) -> bool {
+        if matches!(
+            self.code.as_deref(),
+            Some(
+                "quota_exhausted"
+                    | "upstream_account_restricted"
+                    | "insufficient_quota"
+                    | "insufficient_balance"
+                    | "quota_exceeded"
+                    | "billing_hard_limit_reached"
+            )
+        ) {
+            return true;
+        }
+        self.message.as_deref().is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            message.contains("quota exhausted")
+                || message.contains("quota_exceeded")
+                || message.contains("insufficient_quota")
+                || message.contains("insufficient quota")
+                || message.contains("upstream_account_restricted")
+                || message.contains("account restricted")
+        })
     }
 
     fn transient(&self) -> bool {
         matches!(self.status, 429 | 502 | 503 | 504)
             && self.retryable != Some(false)
-            && self.code.as_deref() != Some("quota_exhausted")
+            && !self.quota_restricted()
     }
 }
 
@@ -173,6 +209,19 @@ async fn error_body(response: Response) -> Vec<u8> {
     }
     body
 }
+
+/// A models endpoint answer that is not 2xx: the status alone, never the body, so the
+/// caller can tell a missing endpoint (404) from one that refused the request.
+#[derive(Debug)]
+struct Status(u16);
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "model list HTTP status {}", self.0)
+    }
+}
+
+impl std::error::Error for Status {}
 
 #[derive(Clone)]
 pub struct Model {
@@ -221,10 +270,44 @@ impl Model {
     }
 
     pub async fn list_models(base: &str, key: Option<&str>, no_proxy: bool) -> Result<Vec<String>> {
-        let mut url = endpoint(base)?;
+        Self::discover_models(base, key, no_proxy)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    /// The models of the endpoint and the base they belong to. A base without a path
+    /// (`https://host`) whose `/models` answers 404 is asked again at `/v1/models`, and
+    /// `<base>/v1` is then the base returned; every other base is returned as given. When
+    /// the second request fails as well, the error is the first answer's.
+    pub async fn discover_models(
+        base: &str,
+        key: Option<&str>,
+        no_proxy: bool,
+    ) -> Result<(Vec<String>, String)> {
+        let base = normalize_base(base);
+        let url = endpoint(&base)?;
         require_tls(&url, key.is_some())?;
-        url.set_path(&format!("{}/models", url.path().trim_end_matches('/')));
         let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
+        let first = match Self::get_models(&client, models_url(&url), key).await {
+            Ok(models) => return Ok((models, base)),
+            Err(first) => first,
+        };
+        let bare = url.path() == "/" && matches!(first.downcast_ref::<Status>(), Some(Status(404)));
+        if !bare {
+            return Err(first);
+        }
+        let mut v1 = url.clone();
+        v1.set_path("/v1");
+        Self::get_models(&client, models_url(&v1), key)
+            .await
+            .map(|models| (models, format!("{base}/v1")))
+            .or(Err(first))
+    }
+
+    /// `GET url` for the ids a models endpoint lists: the bearer token when `key` is
+    /// given, the body bounded by `LIST_LIMIT` and every id cleared of the key; an answer
+    /// that is not 2xx is [`Status`].
+    async fn get_models(client: &Client, url: Url, key: Option<&str>) -> Result<Vec<String>> {
         let mut request = client.get(url);
         if let Some(key) = key {
             request = request.bearer_auth(key);
@@ -237,7 +320,7 @@ impl Model {
             }
         })?;
         if !response.status().is_success() {
-            return Err(format!("model list HTTP status {}", response.status().as_u16()).into());
+            return Err(Status(response.status().as_u16()).into());
         }
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
@@ -430,11 +513,32 @@ impl Model {
     }
 }
 
+/// The base URL as the program keeps it: trimmed, without trailing `/`, and without an
+/// endpoint path copied after it (`/chat/completions`, `/responses`, `/models`); `/v1`
+/// and every other path stay.
+pub fn normalize_base(input: &str) -> String {
+    let base = input.trim().trim_end_matches('/');
+    base.strip_suffix("/chat/completions")
+        .or_else(|| base.strip_suffix("/responses"))
+        .or_else(|| base.strip_suffix("/models"))
+        .unwrap_or(base)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// `<base>/models`, the one path a models listing is asked from.
+fn models_url(base: &Url) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!("{}/models", url.path().trim_end_matches('/')));
+    url
+}
+
 fn endpoint(base: &str) -> Result<Url> {
+    let base = normalize_base(base);
     if base.chars().any(char::is_control) {
         return Err("invalid model base URL".into());
     }
-    let url = Url::parse(base).map_err(|_| "invalid model base URL")?;
+    let url = Url::parse(&base).map_err(|_| "invalid model base URL")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -1335,6 +1439,112 @@ mod tests {
         );
     }
 
+    /// Serves one connection per `(status, body)` reply, each a JSON body, and records
+    /// the requests; `base` is the bare origin. A reply nobody asks for is abandoned
+    /// after two seconds, so a thread with a spare reply ends on its own.
+    fn discovery_server(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    request.push(byte[0]);
+                }
+                let _ = tx.send(String::from_utf8(request).unwrap());
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(body.as_bytes());
+            }
+        });
+        (base, rx, handle)
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_to_v1_for_a_bare_host_that_answers_404() {
+        let (origin, requests, handle) = discovery_server(vec![
+            ("404 Not Found", "{\"error\":\"no such route\"}".to_owned()),
+            (
+                "200 OK",
+                json!({"object":"list","data":[{"id":"b-model"},{"id":"a-model"}]}).to_string(),
+            ),
+        ]);
+        let (models, base) = Model::discover_models(&origin, Some("list-fixture-key"), false)
+            .await
+            .unwrap();
+        assert_eq!(models, ["a-model", "b-model"]);
+        assert_eq!(base, format!("{origin}/v1"));
+        let first = requests.recv().unwrap();
+        assert!(first.starts_with("GET /models HTTP/1.1"), "{first}");
+        let second = requests.recv().unwrap();
+        assert!(second.starts_with("GET /v1/models HTTP/1.1"), "{second}");
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("authorization: bearer list-fixture-key\r\n")
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_a_base_with_a_path_and_one_that_answers() {
+        let body = json!({"object":"list","data":[{"id":"a-model"}]}).to_string();
+        let (origin, requests, _spare) = discovery_server(vec![
+            ("404 Not Found", String::new()),
+            ("200 OK", body.clone()),
+        ]);
+        let error = Model::discover_models(&format!("{origin}/api"), None, false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "model list HTTP status 404");
+        let only = requests.recv().unwrap();
+        assert!(only.starts_with("GET /api/models HTTP/1.1"), "{only}");
+        assert!(
+            matches!(
+                requests.recv_timeout(Duration::from_millis(300)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a base with a path is never tried under /v1"
+        );
+
+        let (origin, requests, handle) = discovery_server(vec![("200 OK", body)]);
+        let (models, base) = Model::discover_models(&origin, None, false).await.unwrap();
+        assert_eq!(models, ["a-model"]);
+        assert_eq!(base, origin, "a base that answers is kept as it is");
+        assert!(requests.recv().unwrap().starts_with("GET /models HTTP/1.1"));
+        handle.join().unwrap();
+    }
+
     #[tokio::test]
     async fn dropped_future_cancels_pending_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1384,6 +1594,31 @@ mod tests {
             let error = Model::new(base, None, "test").err().unwrap();
             assert!(!error.to_string().contains("secret-test-key"));
         }
+    }
+
+    #[test]
+    fn base_urls_lose_a_copied_endpoint_path() {
+        for (given, kept) in [
+            (
+                "https://host.example/v1/chat/completions/",
+                "https://host.example/v1",
+            ),
+            ("https://host.example/models", "https://host.example"),
+            ("https://host.example/responses", "https://host.example"),
+            ("https://host.example/v1", "https://host.example/v1"),
+            ("https://host.example", "https://host.example"),
+            (
+                "https://host.example/api/v3/",
+                "https://host.example/api/v3",
+            ),
+            (" https://host.example/v1/ ", "https://host.example/v1"),
+            ("https://host.example//models//", "https://host.example"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_base(given), kept, "{given}");
+        }
+        let model = Model::new("https://host.example/v1/chat/completions", None, "test").unwrap();
+        assert_eq!(model.url.path(), "/v1/chat/completions");
     }
 
     use std::sync::Arc;
@@ -1657,7 +1892,7 @@ mod tests {
             (
                 "503 Service Unavailable",
                 r#"{"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}"#,
-                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)",
+                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)；上游配额或账号受限，请用 /models 切换备用模型",
             ),
             (
                 "429 Too Many Requests",

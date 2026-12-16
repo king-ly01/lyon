@@ -222,7 +222,7 @@ fn prepare_with(
 }
 
 fn normalize_base(provider: &Provider, base: &str) -> Result<String> {
-    let base = base.trim().trim_end_matches('/');
+    let base = crate::model::normalize_base(base);
     if base.is_empty() {
         if provider.base_url.is_empty() {
             return Err("endpoint address is required for this provider".into());
@@ -252,7 +252,9 @@ fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
 }
 
 impl Pending {
-    pub async fn list(&self) -> Result<Vec<String>> {
+    /// The models of the endpoint; the base is kept as discovery adopted it, so a bare
+    /// host whose models live under `/v1` is saved with that path.
+    pub async fn list(&mut self) -> Result<Vec<String>> {
         let reference;
         let key = match &self.secret {
             None => None,
@@ -265,7 +267,15 @@ impl Pending {
                 Some(reference.as_str())
             }
         };
-        Model::list_models(&self.base_url, key, self.provider.no_proxy).await
+        let (models, base) =
+            Model::discover_models(&self.base_url, key, self.provider.no_proxy).await?;
+        self.base_url = base;
+        Ok(models)
+    }
+
+    /// The endpoint the profile will be saved with.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn save(self, model: &str) -> Result<Model> {
@@ -1039,6 +1049,77 @@ mod tests {
     }
 
     #[test]
+    fn base_addresses_lose_a_copied_endpoint_path() {
+        let custom = provider("custom");
+        for (typed, kept) in [
+            (
+                "https://proxy.example/v1/chat/completions/",
+                "https://proxy.example/v1",
+            ),
+            ("https://proxy.example/models", "https://proxy.example"),
+            ("https://proxy.example/responses", "https://proxy.example"),
+            (
+                "https://proxy.example/api/v3/",
+                "https://proxy.example/api/v3",
+            ),
+        ] {
+            assert_eq!(normalize_base(custom, typed).unwrap(), kept, "{typed}");
+            assert_eq!(
+                prepare_with(custom, typed, "", |_| unreachable!())
+                    .unwrap()
+                    .base_url,
+                kept,
+                "a profile keeps the clean base: {typed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_keeps_the_v1_base_discovery_adopted() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for (status, body) in [
+                ("404 Not Found", ""),
+                ("200 OK", r#"{"data":[{"id":"a-model"}]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut pending = prepare_with(
+            provider("custom"),
+            &origin,
+            "typed-fixture-key",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(pending.base_url(), origin);
+        assert_eq!(pending.list().await.unwrap(), ["a-model"]);
+        assert_eq!(
+            pending.base_url(),
+            format!("{origin}/v1"),
+            "the base discovery adopted is the base the profile saves"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn detail_shows_host_and_port_without_the_path() {
         assert_eq!(host("https://api.openai.com/v1"), "api.openai.com");
         assert_eq!(
@@ -1334,7 +1415,7 @@ mod tests {
             base_url: "https://gateway.example.com/v1",
             no_proxy: true,
         };
-        let pending = prepare(
+        let mut pending = prepare(
             &DIRECT_PROVIDER,
             &format!("http://{listing}/v1"),
             "fixture-token",
@@ -1504,7 +1585,7 @@ mod tests {
         match case.as_str() {
             "direct" => {
                 let (address, requests) = model_server(2);
-                let pending = prepare(
+                let mut pending = prepare(
                     openai,
                     &format!("http://{address}/v1/"),
                     "  direct-fixture-key \n",
@@ -1698,7 +1779,7 @@ mod tests {
             }
             "env" => {
                 let (address, requests) = model_server(2);
-                let pending = prepare(
+                let mut pending = prepare(
                     custom,
                     &format!("http://{address}/v1"),
                     "$LYON_PROFILE_INTERACTIVE_KEY",

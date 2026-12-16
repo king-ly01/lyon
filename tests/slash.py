@@ -126,7 +126,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.9.1' in initial and permissions in initial, initial
+            assert 'Lyon 0.10.0' in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -257,7 +257,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.9.1" in scrollback, "inline mode must push history into native scrollback"
+                assert "Lyon 0.10.0" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.
@@ -435,7 +435,8 @@ def check(binary, tmux, mode, live):
                 send('Right', 'Enter')
                 wait('Right and Enter apply effort', lambda s: draft('')(s) and 'effort low' in s)
                 for slash, title in [('/agents', '选择 Agent'), ('/hooks', 'Hooks'),
-                                     ('/permissions', '当前权限'), ('/context', '上下文'), ('/tasks', 'Tasks')]:
+                                     ('/permissions', 'Permission Config Editor'), ('/context', '上下文'),
+                                     ('/tasks', 'Tasks')]:
                     send(slash, 'Enter')
                     wait(f'{slash} opens a panel', lambda s: title in last_nonempty(s) and 'Esc ' in last_nonempty(s))
                     send('Escape')

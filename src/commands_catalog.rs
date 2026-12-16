@@ -238,11 +238,13 @@ pub(crate) fn unknown(input: &str, names: &[String]) -> String {
     };
     let found = suggest(input, names.iter().map(String::as_str));
     if found.is_empty() {
-        format!("未找到命令 {shown}（输入 /help 查看全部）")
+        crate::t!("未找到命令 {shown}（输入 /help 查看全部）", shown = shown)
     } else {
-        format!(
+        let found = found.join("、");
+        crate::i18n::render(
             "未找到命令 {shown}，你是不是想输入：{}（输入 /help 查看全部）",
-            found.join("、")
+            &[&found],
+            &[("shown", &shown)],
         )
     }
 }

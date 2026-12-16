@@ -1,0 +1,1160 @@
+//! `/update`: asks the GitHub releases of the project whether a version newer than this
+//! build exists and, on request, installs it over the running executable. Everything that
+//! comes off the network is bounded, checked against the release's `SHA256SUMS` and
+//! unpacked in memory before anything on disk changes, and the executable itself is
+//! swapped in one rename.
+
+use crate::Result;
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use reqwest::{Client, Response, Url, redirect::Policy};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{Cursor, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+/// The GitHub release document the updater reads; the assets are downloaded from the
+/// addresses it names.
+pub const RELEASES: &str = "https://api.github.com/repos/king-ly01/lyon/releases/latest";
+/// The whole of one request, from connecting to the last byte of the body.
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const REDIRECTS: usize = 5;
+const RELEASES_LIMIT: usize = 1024 * 1024;
+const SUMS_LIMIT: usize = 64 * 1024;
+const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
+const BINARY_LIMIT: usize = 256 * 1024 * 1024;
+const SUMS: &str = "SHA256SUMS";
+
+type Version = (u64, u64, u64);
+
+/// The newest release, relative to this build.
+#[derive(Debug)]
+pub enum Status {
+    Latest,
+    Available(String),
+}
+
+/// A release: its tag, the version the tag names (`None` for a tag naming none, which is
+/// never newer than this build) and its assets by name and download address.
+#[derive(Debug)]
+pub(crate) struct Release {
+    pub(crate) tag: String,
+    pub(crate) version: Option<Version>,
+    pub(crate) assets: Vec<(String, String)>,
+}
+
+/// Asks GitHub for the newest release; the client speaks to `https` addresses only.
+pub async fn check() -> Result<Status> {
+    let client = client(true)?;
+    Ok(match fetch_release(&client, &address(RELEASES)?).await? {
+        Some(release) => Status::Available(release.tag),
+        None => Status::Latest,
+    })
+}
+
+/// Installs the newest release over the running executable; the message for the user.
+pub async fn install() -> Result<String> {
+    let exe = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
+    run(client(true)?, true, RELEASES, &exe, true).await
+}
+
+/// Removes the `<exe>.old` that replacing a running Windows executable leaves behind.
+/// There is nothing of that name after an update on Unix, and a failure to remove it is
+/// not worth reporting.
+pub fn cleanup(exe: &Path) {
+    let _ = fs::remove_file(previous(exe));
+}
+
+/// Checks for a newer release and, when `install` is set, downloads it, checks it against
+/// `SHA256SUMS` and replaces `exe`; the message for the user either way. With
+/// `https_only` an `http://` `releases` address is refused before any request is made.
+pub(crate) async fn run(
+    client: Client,
+    https_only: bool,
+    releases: &str,
+    exe: &Path,
+    install: bool,
+) -> Result<String> {
+    let releases = address(releases)?;
+    if https_only && releases.scheme() != "https" {
+        return Err(crate::t!("自动更新只接受 HTTPS 地址").into());
+    }
+    let Some(release) = fetch_release(&client, &releases).await? else {
+        return Ok(crate::t!("当前已是最新版本 Lyon {}", CURRENT));
+    };
+    if !install {
+        return Ok(crate::i18n::render(
+            "发现新版本 Lyon {tag}（当前 {}），使用 /update 更新",
+            &[&CURRENT],
+            &[("tag", &release.tag)],
+        ));
+    }
+    install_release(&client, releases.scheme(), &release, exe).await?;
+    Ok(crate::t!("已更新至 Lyon {}，重启 lyon 后生效", release.tag))
+}
+
+/// Downloads the release's `SHA256SUMS` and the asset for this platform into temporary
+/// files next to `exe`, checks the asset against the sums and replaces `exe` with the
+/// one file the asset holds. Both files go away with the returned guards, whichever way
+/// this ends.
+async fn install_release(
+    client: &Client,
+    scheme: &str,
+    release: &Release,
+    exe: &Path,
+) -> Result<()> {
+    let asset = asset_name()?;
+    let dir = exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let address_of = |name: &str| -> Result<Url> {
+        let (_, url) = release
+            .assets
+            .iter()
+            .find(|(found, _)| found == name)
+            .ok_or_else(|| crate::t!("发布中缺少 {}", name))?;
+        let url = address(url)?;
+        if url.scheme() != scheme {
+            return Err(crate::t!("下载地址无效").into());
+        }
+        Ok(url)
+    };
+    let sums = download(client, dir, &address_of(SUMS)?, SUMS_LIMIT).await?;
+    let archive = download(client, dir, &address_of(asset)?, ARCHIVE_LIMIT).await?;
+    let archive = archive.read()?;
+    verify(&sums.read()?, asset, &archive)?;
+    let binary = extract(&archive, asset)?;
+    replace(exe, &binary)?;
+    Ok(())
+}
+
+/// The client the updater makes every request with: it names itself
+/// `lyon-rust/<version>` (GitHub refuses anonymous clients), waits at most [`TIMEOUT`]
+/// and follows at most [`REDIRECTS`] redirects, to `https` addresses only when
+/// `https_only` is set.
+pub(crate) fn client(https_only: bool) -> Result<Client> {
+    Client::builder()
+        .user_agent(format!("lyon-rust/{CURRENT}"))
+        .timeout(TIMEOUT)
+        .redirect(Policy::custom(move |attempt| {
+            if attempt.previous().len() > REDIRECTS {
+                attempt.error("too many redirects")
+            } else if https_only && attempt.url().scheme() != "https" {
+                attempt.error("redirect to a non-https address")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| crate::t!("无法初始化更新客户端").into())
+}
+
+/// An `http` or `https` address with a host and no credentials; anything else is refused.
+fn address(text: &str) -> Result<Url> {
+    let url = Url::parse(text).map_err(|_| crate::t!("更新地址无效"))?;
+    if text.chars().any(char::is_control)
+        || !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(crate::t!("更新地址无效").into());
+    }
+    Ok(url)
+}
+
+/// The newest release when it is newer than this build, `None` otherwise; a tag that
+/// names no version counts as not newer.
+async fn fetch_release(client: &Client, releases: &Url) -> Result<Option<Release>> {
+    let body = fetch(client, releases, RELEASES_LIMIT).await?;
+    let release = parse_release(&body)?;
+    let current = parse_version(CURRENT);
+    Ok(release
+        .version
+        .zip(current)
+        .is_some_and(|(found, current)| newer(found, current))
+        .then_some(release))
+}
+
+/// `GET url`, keeping at most `limit` bytes of the body. A status that is not 2xx is
+/// reported as `HTTP <status>`; nothing of a body is ever shown.
+async fn fetch(client: &Client, url: &Url, limit: usize) -> Result<Vec<u8>> {
+    let mut stream = send(client, url).await?.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| crate::t!("更新数据传输中断"))?;
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(crate::t!("更新数据过大").into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// `GET url` into a new temporary file below `dir`, at most `limit` bytes; the file goes
+/// away with the returned guard unless it is renamed into place.
+async fn download(client: &Client, dir: &Path, url: &Url, limit: usize) -> Result<Temporary> {
+    let response = send(client, url).await?;
+    let (temporary, mut file) = Temporary::create(dir)?;
+    let mut stream = response.bytes_stream();
+    let mut total = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| crate::t!("更新数据传输中断"))?;
+        total = total
+            .checked_add(chunk.len())
+            .filter(|total| *total <= limit)
+            .ok_or_else(|| crate::t!("更新数据过大"))?;
+        file.write_all(&chunk)
+            .map_err(|error| crate::t!("无法写入临时文件：{error}", error = error))?;
+    }
+    Ok(temporary)
+}
+
+async fn send(client: &Client, url: &Url) -> Result<Response> {
+    let response = client.get(url.clone()).send().await.map_err(|error| {
+        if error.is_timeout() {
+            crate::t!("更新请求超时（{} 秒）", TIMEOUT.as_secs())
+        } else {
+            crate::t!("更新请求失败").to_owned()
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(crate::t!("更新服务器返回 HTTP {}", response.status().as_u16()).into());
+    }
+    Ok(response)
+}
+
+/// Reads `tag_name` and `assets[] { name, browser_download_url }` from a release
+/// document; a document without a tag is refused without being quoted.
+pub(crate) fn parse_release(body: &[u8]) -> Result<Release> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| crate::t!("无法解析版本信息"))?;
+    let tag = value["tag_name"]
+        .as_str()
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| crate::t!("版本信息中没有 tag_name"))?;
+    let assets = value["assets"]
+        .as_array()
+        .map(|assets| {
+            assets
+                .iter()
+                .filter_map(|asset| {
+                    Some((
+                        asset["name"].as_str()?.to_owned(),
+                        asset["browser_download_url"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Release {
+        tag: tag.to_owned(),
+        version: parse_version(tag),
+        assets,
+    })
+}
+
+/// The `X.Y.Z` a release tag names, with or without a leading `v`; anything else is
+/// not a version.
+pub(crate) fn parse_version(tag: &str) -> Option<Version> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let version = (
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+/// Whether `a` is a greater version than `b`.
+pub(crate) fn newer(a: Version, b: Version) -> bool {
+    a > b
+}
+
+/// The release asset for the platform this build runs on.
+pub(crate) fn asset_name() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("lyon-linux-x86_64.tar.gz"),
+        ("macos", "aarch64") => Ok("lyon-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Ok("lyon-macos-x86_64.tar.gz"),
+        ("windows", "x86_64") => Ok("lyon-windows-x86_64.zip"),
+        (os, arch) => Err(crate::i18n::render(
+            "当前平台不支持自动更新：{os}/{arch}",
+            &[],
+            &[("os", &os), ("arch", &arch)],
+        )
+        .into()),
+    }
+}
+
+/// Whether `sums`, a `SHA256SUMS` file, lists `asset` with the SHA-256 of `archive`.
+/// A missing line is as much an error as a mismatch.
+pub(crate) fn verify(sums: &[u8], asset: &str, archive: &[u8]) -> Result<()> {
+    let digest = format!("{:x}", Sha256::digest(archive));
+    let sums = std::str::from_utf8(sums).map_err(|_| crate::t!("SHA256SUMS 格式无效"))?;
+    for line in sums.lines() {
+        let Some((hash, name)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if name.trim_start_matches([' ', '*']) == asset {
+            return if hash.eq_ignore_ascii_case(&digest) {
+                Ok(())
+            } else {
+                Err(crate::t!("校验和不匹配，已放弃更新并删除下载文件（SHA256SUMS）").into())
+            };
+        }
+    }
+    Err(crate::t!("SHA256SUMS 中没有 {asset} 的校验和", asset = asset).into())
+}
+
+/// The one executable in the release archive `asset`; an archive holding any other
+/// number of regular files, or an entry whose name could lead out of it, is refused.
+pub(crate) fn extract(archive: &[u8], asset: &str) -> Result<Vec<u8>> {
+    if asset.ends_with(".tar.gz") {
+        untar(archive)
+    } else if asset.ends_with(".zip") {
+        unzip(archive)
+    } else {
+        Err(crate::t!("不支持的安装包格式").into())
+    }
+}
+
+fn single_file() -> &'static str {
+    crate::t!("安装包必须恰好包含一个文件")
+}
+
+fn broken_archive() -> &'static str {
+    crate::t!("安装包损坏或格式错误")
+}
+
+fn unsafe_name() -> &'static str {
+    crate::t!("安装包包含不安全的路径名")
+}
+
+/// Whether an archive entry name is a plain relative path, which is all the one file of
+/// a release archive needs: no parent or root component, no drive letter and no
+/// backslash, so nothing in the archive could point out of it.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains(['\\', ':'])
+        && !name.split('/').any(|part| part == "..")
+}
+
+/// Reads one archive entry to its end, at most [`BINARY_LIMIT`] bytes.
+fn bounded(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(BINARY_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| broken_archive())?;
+    if bytes.len() > BINARY_LIMIT {
+        return Err(crate::t!("安装包中的文件过大").into());
+    }
+    Ok(bytes)
+}
+
+fn untar(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut tar = tar::Archive::new(GzDecoder::new(archive));
+    let mut found = None;
+    for entry in tar.entries().map_err(|_| broken_archive())? {
+        let mut entry = entry.map_err(|_| broken_archive())?;
+        let name = entry.path().map_err(|_| broken_archive())?;
+        if !name.to_str().is_some_and(plain) {
+            return Err(unsafe_name().into());
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        if !kind.is_file() || found.is_some() {
+            return Err(single_file().into());
+        }
+        found = Some(bounded(&mut entry)?);
+    }
+    found.ok_or_else(|| single_file().into())
+}
+
+fn unzip(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|_| broken_archive())?;
+    let mut found = None;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).map_err(|_| broken_archive())?;
+        if !plain(entry.name()) {
+            return Err(unsafe_name().into());
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        // A Unix symbolic link is an entry carrying the link's mode.
+        let link = entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000);
+        if link || found.is_some() {
+            return Err(single_file().into());
+        }
+        found = Some(bounded(&mut entry)?);
+    }
+    found.ok_or_else(|| single_file().into())
+}
+
+/// Replaces `exe` with `bytes` in one rename: the new file is written next to the
+/// executable first, so the executable is never half old and half new. Windows cannot
+/// replace a running executable, so there the old one is first moved aside as
+/// `<exe>.old`, which [`cleanup`] removes at the next start.
+pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temporary, mut file) = Temporary::create(dir)?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.sync_all()
+    })();
+    drop(file);
+    written.map_err(|error| crate::t!("无法写入新的程序文件：{error}", error = error))?;
+    #[cfg(unix)]
+    temporary
+        .rename(exe)
+        .map_err(|error| crate::t!("无法替换程序文件：{error}", error = error))?;
+    #[cfg(windows)]
+    {
+        let old = previous(exe);
+        let _ = fs::remove_file(&old);
+        fs::rename(exe, &old)
+            .map_err(|error| crate::t!("无法替换程序文件：{error}", error = error))?;
+        if let Err(error) = temporary.rename(exe) {
+            let _ = fs::rename(&old, exe);
+            return Err(crate::t!("无法替换程序文件：{error}", error = error).into());
+        }
+    }
+    Ok(())
+}
+
+/// `<exe>.old`: the name the previous executable takes on Windows while it still runs.
+fn previous(exe: &Path) -> PathBuf {
+    let mut old = OsString::from(exe.as_os_str());
+    old.push(".old");
+    PathBuf::from(old)
+}
+
+/// A file created next to the executable that exists only as long as this value does,
+/// whichever way the update ends.
+struct Temporary(Option<PathBuf>);
+
+impl Temporary {
+    /// A new file below `dir`, created exclusively so nothing planted there is written
+    /// through, readable by its owner only where modes exist.
+    fn create(dir: &Path) -> Result<(Self, File)> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = dir.join(format!(".lyon-update-{}-{stamp}", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
+            .open(&path)
+            .map_err(|error| crate::t!("无法在程序目录创建临时文件：{error}", error = error))?;
+        Ok((Self(Some(path)), file))
+    }
+
+    /// The file's contents.
+    fn read(&self) -> Result<Vec<u8>> {
+        fs::read(self.0.as_deref().unwrap())
+            .map_err(|error| crate::t!("无法读取临时文件：{error}", error = error).into())
+    }
+
+    /// Renames the file over `to`; it is no longer temporary afterwards.
+    fn rename(mut self, to: &Path) -> std::io::Result<()> {
+        let result = fs::rename(self.0.as_deref().unwrap(), to);
+        if result.is_ok() {
+            self.0 = None;
+        }
+        result
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+    };
+
+    /// A reply of the loopback server: the status line, extra header lines and the body.
+    type Reply = (&'static str, String, Vec<u8>);
+
+    /// Serves one connection per reply, in order, and records every request it received.
+    fn serve(
+        listener: TcpListener,
+        replies: Vec<Reply>,
+    ) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let record = requests.clone();
+        let handle = std::thread::spawn(move || {
+            for (status, headers, body) in replies {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let Some(request) = read_request(&mut socket) else {
+                    return;
+                };
+                record.lock().unwrap().push(request);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(&body);
+            }
+        });
+        (requests, handle)
+    }
+
+    /// The request head as text; `None` when the client hangs up first.
+    fn read_request(socket: &mut TcpStream) -> Option<String> {
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).ok()?;
+            request.push(byte[0]);
+        }
+        String::from_utf8(request).ok()
+    }
+
+    /// A fresh, empty directory below the system temp directory.
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-update-{}-{}",
+            std::process::id(),
+            crate::platform::serial()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The names below `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A tarball holding the named files; a name ending in `/` is a directory entry. The
+    /// names go straight into the header because `tar` refuses to write the hostile ones.
+    fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (name, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            if name.ends_with('/') {
+                header.set_entry_type(tar::EntryType::Directory);
+            }
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            tar.append(&header, *bytes).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::FileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// A release archive holding `bytes` as `name`, in the format `asset` names.
+    fn package(asset: &str, name: &str, bytes: &[u8]) -> Vec<u8> {
+        if asset.ends_with(".zip") {
+            zip(&[(name, bytes)])
+        } else {
+            tar_gz(&[(name, bytes)])
+        }
+    }
+
+    /// A release document naming the tag and the two assets this server serves.
+    fn release(base: &str, tag: &str) -> Vec<u8> {
+        let asset = asset_name().unwrap();
+        json!({"tag_name": tag, "assets": [
+            {"name": "SHA256SUMS", "browser_download_url": format!("{base}/SHA256SUMS")},
+            {"name": asset, "browser_download_url": format!("{base}/{asset}")},
+        ]})
+        .to_string()
+        .into_bytes()
+    }
+
+    fn sums(asset: &str, archive: &[u8]) -> Vec<u8> {
+        format!("{:x}  {asset}\n", Sha256::digest(archive)).into_bytes()
+    }
+
+    #[test]
+    fn parse_version_reads_three_components_and_newer_compares_them() {
+        assert_eq!(parse_version("v0.10.0"), Some((0, 10, 0)));
+        assert_eq!(parse_version("0.9.1"), Some((0, 9, 1)));
+        for tag in [
+            "v0.10",
+            "nightly",
+            "v0.10.0-rc1",
+            "",
+            "v1.2.3.4",
+            "1.2.",
+            "v+1.2.3",
+            " v1.2.3",
+        ] {
+            assert_eq!(parse_version(tag), None, "{tag:?}");
+        }
+        assert!(newer((0, 10, 1), (0, 10, 0)));
+        assert!(!newer((0, 9, 1), (0, 10, 0)));
+        assert!(newer((1, 0, 0), (0, 9, 9)));
+        assert!(!newer((0, 10, 0), (0, 10, 0)));
+    }
+
+    #[test]
+    fn parse_release_reads_the_tag_and_the_assets_in_order() {
+        let release = parse_release(
+            br#"{"tag_name":"v0.10.0","assets":[
+                {"name":"lyon-linux-x86_64.tar.gz","browser_download_url":"https://github.com/king-ly01/lyon/releases/download/v0.10.0/lyon-linux-x86_64.tar.gz","size":1},
+                {"name":"SHA256SUMS","browser_download_url":"https://github.com/king-ly01/lyon/releases/download/v0.10.0/SHA256SUMS"},
+                {"name":"lyon-windows-x86_64.zip","browser_download_url":"https://github.com/king-ly01/lyon/releases/download/v0.10.0/lyon-windows-x86_64.zip"},
+                {"name":"no address"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(release.tag, "v0.10.0");
+        assert_eq!(release.version, Some((0, 10, 0)));
+        assert_eq!(release.assets.len(), 3);
+        assert_eq!(release.assets[0].0, "lyon-linux-x86_64.tar.gz");
+        assert_eq!(release.assets[1].0, "SHA256SUMS");
+        assert_eq!(release.assets[2].0, "lyon-windows-x86_64.zip");
+        assert!(release.assets[1].1.ends_with("/v0.10.0/SHA256SUMS"));
+        for body in [
+            &b"{}"[..],
+            &b"[]"[..],
+            &br#"{"tag_name":42,"fixture-secret":1}"#[..],
+            &b"not json fixture-secret"[..],
+            &br#"{"tag_name":"fixture-secret"#[..],
+            &[0xff, 0xfe, b'x'][..],
+        ] {
+            let error = parse_release(body).unwrap_err().to_string();
+            assert!(!error.contains("fixture-secret"), "{error}");
+        }
+        let release = parse_release(br#"{"tag_name":"nightly","assets":"none"}"#).unwrap();
+        assert_eq!(release.version, None);
+        assert!(release.assets.is_empty());
+    }
+
+    #[test]
+    fn asset_name_matches_the_platform() {
+        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "lyon-linux-x86_64.tar.gz"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "lyon-macos-arm64.tar.gz"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "lyon-macos-x86_64.tar.gz"
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            "lyon-windows-x86_64.zip"
+        } else {
+            panic!("no asset for this platform")
+        };
+        assert_eq!(asset_name().unwrap(), expected);
+    }
+
+    #[test]
+    fn verify_matches_the_asset_line_case_insensitively() {
+        let archive = b"archive bytes";
+        let digest = format!("{:x}", Sha256::digest(archive));
+        let asset = "lyon-linux-x86_64.tar.gz";
+        for sums in [
+            format!("{digest}  {asset}\n"),
+            format!("{digest} *{asset}\r\n"),
+            format!("{}  {asset}\n", digest.to_uppercase()),
+            format!("{digest}  lyon-windows-x86_64.zip\n{digest}  {asset}\n"),
+            format!("{digest}  {asset}"),
+        ] {
+            verify(sums.as_bytes(), asset, archive).unwrap();
+        }
+        let error = verify(
+            format!("{digest}  {asset}\n").as_bytes(),
+            asset,
+            b"other bytes",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("校验和不匹配，已放弃更新并删除下载文件")
+                && error.contains("SHA256SUMS"),
+            "{error}"
+        );
+        let error = verify(format!("{digest}  other.zip\n").as_bytes(), asset, archive)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("SHA256SUMS") && error.contains(asset),
+            "{error}"
+        );
+        assert!(verify(b"", asset, archive).is_err());
+        assert!(verify(&[0xff, 0xfe], asset, archive).is_err());
+        assert!(
+            verify(
+                format!("{}  {asset}\n", &digest[..63]).as_bytes(),
+                asset,
+                archive
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn extract_reads_one_file_and_refuses_anything_else() {
+        let tar_gz_asset = "lyon-linux-x86_64.tar.gz";
+        let archive = tar_gz(&[("lyon-rust", b"new binary")]);
+        assert_eq!(extract(&archive, tar_gz_asset).unwrap(), b"new binary");
+        assert_eq!(
+            extract(
+                &tar_gz(&[("./", b""), ("./lyon-rust", b"new binary")]),
+                tar_gz_asset
+            )
+            .unwrap(),
+            b"new binary"
+        );
+        for entries in [
+            &[("a", b"1".as_slice()), ("b", b"2")] as &[(&str, &[u8])],
+            &[("../evil", b"1")],
+            &[("lyon/../../evil", b"1")],
+            &[("/usr/bin/lyon-rust", b"1")],
+            &[("C:\\evil", b"1")],
+            &[("..\\evil", b"1")],
+            &[("D:/evil", b"1")],
+            &[("", b"1")],
+            &[],
+        ] {
+            let error = extract(&tar_gz(entries), tar_gz_asset)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.is_empty(), "{entries:?}");
+        }
+        assert!(extract(&archive[..archive.len() / 2], tar_gz_asset).is_err());
+        assert!(extract(b"not an archive", tar_gz_asset).is_err());
+
+        let zip_asset = "lyon-windows-x86_64.zip";
+        let archive = zip(&[("lyon.exe", b"new binary")]);
+        assert_eq!(extract(&archive, zip_asset).unwrap(), b"new binary");
+        let mut with_directory = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        with_directory
+            .add_directory("lyon", zip::write::FileOptions::default())
+            .unwrap();
+        with_directory
+            .start_file("lyon/lyon.exe", zip::write::FileOptions::default())
+            .unwrap();
+        with_directory.write_all(b"new binary").unwrap();
+        let archive = with_directory.finish().unwrap().into_inner();
+        assert_eq!(extract(&archive, zip_asset).unwrap(), b"new binary");
+        for entries in [
+            &[("a", b"1".as_slice()), ("b", b"2")] as &[(&str, &[u8])],
+            &[("..\\evil.exe", b"1")],
+            &[("../evil.exe", b"1")],
+            &[("/lyon.exe", b"1")],
+            &[],
+        ] {
+            let error = extract(&zip(entries), zip_asset).unwrap_err().to_string();
+            assert!(!error.is_empty(), "{entries:?}");
+        }
+        assert!(extract(&archive, tar_gz_asset).is_err());
+        assert!(extract(&tar_gz(&[("lyon-rust", b"x")]), zip_asset).is_err());
+        assert!(extract(&archive, "lyon-linux-x86_64.7z").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_swaps_the_executable_and_leaves_nothing_behind() {
+        let dir = scratch();
+        let exe = dir.join("lyon");
+        fs::write(&exe, b"old").unwrap();
+        replace(&exe, b"new").unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        let mode = fs::metadata(&exe).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(names(&dir), ["lyon"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_installs_the_new_release_and_leaves_nothing_behind() {
+        let dir = scratch();
+        let exe = dir.join("lyon");
+        fs::write(&exe, b"old").unwrap();
+        let asset = asset_name().unwrap();
+        let archive = package(asset, "executable", b"new binary");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![
+                ("200 OK", String::new(), release(&base, "v9.9.9")),
+                ("200 OK", String::new(), sums(asset, &archive)),
+                ("200 OK", String::new(), archive.clone()),
+            ],
+        );
+        let releases = format!("{base}/releases/latest");
+        let message = run(client(false).unwrap(), false, &releases, &exe, true)
+            .await
+            .unwrap();
+        assert_eq!(message, "已更新至 Lyon v9.9.9，重启 lyon 后生效");
+        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        let names = names(&dir);
+        assert!(
+            names.iter().all(|name| !name.starts_with(".lyon-update-")),
+            "{names:?}"
+        );
+        #[cfg(unix)]
+        assert_eq!(names, ["lyon"]);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        for (request, path) in requests.iter().zip(["/releases/latest", "/SHA256SUMS", ""]) {
+            if !path.is_empty() {
+                assert!(
+                    request.starts_with(&format!("GET {path} HTTP/1.1")),
+                    "{request}"
+                );
+            }
+        }
+        assert!(requests[2].starts_with("GET ") && requests[2].contains(asset));
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains(&format!("user-agent: lyon-rust/{CURRENT}\r\n")),
+            "{}",
+            requests[0]
+        );
+        handle.join().unwrap();
+
+        // The current version is the latest: nothing is downloaded.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![(
+                "200 OK",
+                String::new(),
+                release(&base, &format!("v{CURRENT}")),
+            )],
+        );
+        let message = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            &exe,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(message, format!("当前已是最新版本 Lyon {CURRENT}"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        handle.join().unwrap();
+
+        // Only a check: the new version is reported, not installed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![("200 OK", String::new(), release(&base, "v9.9.9"))],
+        );
+        let message = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            &exe,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            message,
+            format!("发现新版本 Lyon v9.9.9（当前 {CURRENT}），使用 /update 更新")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        handle.join().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn messages_follow_the_interface_language() {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![
+                ("200 OK", String::new(), release(&base, "v9.9.9")),
+                (
+                    "200 OK",
+                    String::new(),
+                    release(&base, &format!("v{CURRENT}")),
+                ),
+            ],
+        );
+        let message = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            message,
+            format!("new Lyon version v9.9.9 available (current {CURRENT}); use /update to update")
+        );
+        let message = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(message, format!("already the latest Lyon {CURRENT}"));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        handle.join().unwrap();
+
+        let error = run(
+            client(true).unwrap(),
+            true,
+            "http://example.invalid/releases/latest",
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "automatic updates only accept HTTPS addresses");
+        let error = parse_release(b"not json").unwrap_err().to_string();
+        assert_eq!(error, "cannot parse release information");
+        let error = verify(&[0xff], "asset.tar.gz", b"bytes")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid SHA256SUMS format"), "{error}");
+        let error = verify(b"", "asset.tar.gz", b"bytes")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("SHA256SUMS has no checksum for asset.tar.gz"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_drops_the_downloads_when_the_checksum_does_not_match() {
+        let dir = scratch();
+        let exe = dir.join("lyon");
+        fs::write(&exe, b"old").unwrap();
+        let asset = asset_name().unwrap();
+        let archive = package(asset, "executable", b"new binary");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![
+                ("200 OK", String::new(), release(&base, "v9.9.9")),
+                (
+                    "200 OK",
+                    String::new(),
+                    format!("{:x}  {asset}\n", Sha256::digest(b"other bytes")).into_bytes(),
+                ),
+                ("200 OK", String::new(), archive),
+            ],
+        );
+        let error = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            &exe,
+            true,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("校验和不匹配"), "{error}");
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        handle.join().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(names(&dir), ["lyon"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_refuses_plain_http_releases_without_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let error = run(
+            client(true).unwrap(),
+            true,
+            &format!("{base}/releases/latest"),
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "自动更新只接受 HTTPS 地址");
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_reports_a_failed_request_by_status_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![("403 Forbidden", String::new(), b"fixture-secret".to_vec())],
+        );
+        let error = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "更新服务器返回 HTTP 403");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        handle.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![("200 OK", String::new(), vec![b'x'; RELEASES_LIMIT + 1])],
+        );
+        let error = run(
+            client(false).unwrap(),
+            false,
+            &format!("{base}/releases/latest"),
+            Path::new("lyon"),
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "更新数据过大");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        handle.join().unwrap();
+
+        for releases in ["not a url", "ftp:///releases", "http://"] {
+            assert!(
+                run(
+                    client(false).unwrap(),
+                    false,
+                    releases,
+                    Path::new("lyon"),
+                    false
+                )
+                .await
+                .is_err(),
+                "{releases}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_follows_five_redirects_at_most_and_only_to_https_when_asked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let redirect = format!("Location: {base}/other\r\n");
+        let (requests, handle) = serve(
+            listener,
+            vec![("302 Found", redirect.clone(), Vec::new()); 6],
+        );
+        let error = client(false)
+            .unwrap()
+            .get(format!("{base}/start"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect(), "{error}");
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        handle.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let redirect = format!("Location: {base}/other\r\n");
+        let (requests, handle) = serve(listener, vec![("302 Found", redirect, Vec::new())]);
+        let error = client(true)
+            .unwrap()
+            .get(format!("{base}/start"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect(), "{error}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_the_previous_executable() {
+        let dir = scratch();
+        let exe = dir.join("lyon.exe");
+        fs::write(&exe, b"new").unwrap();
+        fs::write(dir.join("lyon.exe.old"), b"old").unwrap();
+        cleanup(&exe);
+        assert_eq!(names(&dir), ["lyon.exe"]);
+        cleanup(&exe);
+        assert_eq!(names(&dir), ["lyon.exe"]);
+        cleanup(&dir.join("missing.exe"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

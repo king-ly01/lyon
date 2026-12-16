@@ -6,8 +6,10 @@ mod context;
 mod engine;
 mod history;
 mod hooks;
+mod i18n;
 mod mcp;
 mod model;
+mod permissions;
 mod platform;
 mod profiles;
 mod progress;
@@ -15,6 +17,7 @@ mod render;
 mod store;
 mod terminal;
 mod tools;
+mod update;
 
 use clap::{Parser, ValueEnum};
 use std::io::{self, IsTerminal, Write};
@@ -61,7 +64,10 @@ pub(crate) fn label<T: ValueEnum>(v: T) -> String {
 #[derive(Clone)]
 struct Settings {
     local: bool,
-    skip_permissions: bool,
+    /// The effective permissions: the default under the global and project files and `permission_cli`.
+    permissions: permissions::Permissions,
+    /// What the command line set, kept so the files can be folded again after a change.
+    permission_cli: permissions::Change,
     root: PathBuf,
     execution: Execution,
     effort: Effort,
@@ -82,9 +88,11 @@ impl Settings {
     fn engine(&self, store: &store::Store) -> Result<engine::Engine> {
         let model = match self.agent.as_ref().and_then(|agent| agent.model.as_deref()) {
             Some(name) => profiles::resolve(name).map_err(|error| {
-                format!(
+                let agent = self.agent.as_ref().map_or("", |agent| agent.name.as_str());
+                crate::i18n::render(
                     "自定义 Agent {} 的模型 {name}：{error}",
-                    self.agent.as_ref().map_or("", |agent| agent.name.as_str())
+                    &[&agent],
+                    &[("name", &name), ("error", &error)],
                 )
             })?,
             None => self.model.clone(),
@@ -103,7 +111,7 @@ impl Settings {
                 Some(tools) => tools.clone(),
                 None => tools::Tools::new(&self.root, false, false)?,
             };
-            return Ok(engine.local(root, self.skip_permissions));
+            return Ok(engine.local(root));
         }
         Ok(engine)
     }
@@ -116,7 +124,7 @@ fn connect(chat: &mut Chat, model: model::Model) -> Result<String> {
     // The rebuilt engine continues the run's token count.
     chat.runtime.block_on(engine.inherit_usage(&chat.engine));
     chat.engine = engine;
-    Ok(format!("已选择 {name}，下次发送时使用。"))
+    Ok(crate::t!("已选择 {}，下次发送时使用。", name))
 }
 
 #[derive(Parser)]
@@ -225,7 +233,7 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
         (None, None) => profiles::default_name()?
             .map(|name| profiles::resolve(&name))
             .transpose(),
-        _ => Err("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL".into()),
+        _ => Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
     }
 }
 
@@ -236,7 +244,23 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// What the command line sets: every `--allow-*` flag, all five levels for
+/// `--dangerously-skip-permissions`, and the mode for `--mode plan`.
+fn permission_cli(args: &Args) -> permissions::Change {
+    let skip = args.dangerously_skip_permissions;
+    permissions::Change {
+        mode: (args.execution == Execution::Plan).then_some(permissions::Mode::Plan),
+        read: (args.allow_read || args.allow_write || args.allow_shell || args.allow_web || skip)
+            .then_some(permissions::Level::Allow),
+        write: (args.allow_write || skip).then_some(permissions::Level::Allow),
+        shell: (args.allow_shell || skip).then_some(permissions::Level::Allow),
+        web: (args.allow_web || skip).then_some(permissions::Level::Allow),
+        mcp: skip.then_some(permissions::Level::Allow),
+    }
+}
+
 fn run() -> Result<()> {
+    crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
     if args.dangerously_skip_permissions {
         args.allow_read = true;
@@ -244,6 +268,7 @@ fn run() -> Result<()> {
         args.allow_shell = true;
         args.allow_web = true;
     }
+    let permission_cli = permission_cli(&args);
     if let Some(cmd) = args.cluster.take() {
         let model = if matches!(cmd, cluster::Cluster::Worker { .. }) {
             selected_model(&args)?.map(|mut model| {
@@ -257,7 +282,7 @@ fn run() -> Result<()> {
         return runtime()?.block_on(cluster::run(cmd, model));
     }
     if args.batch.is_some() && (args.allow_write || args.allow_shell) && args.workspaces.is_none() {
-        return Err("批量写入或执行命令须指定 --workspaces 新目录".into());
+        return Err(crate::t!("批量写入或执行命令须指定 --workspaces 新目录").into());
     }
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
@@ -292,7 +317,10 @@ fn run() -> Result<()> {
                     && args.base_url.is_none()
                     && args.model.is_none() =>
             {
-                eprintln!("默认配置不可用，请用 /models 切换或 /connect 重新接入。");
+                eprintln!(
+                    "{}",
+                    crate::t!("默认配置不可用，请用 /models 切换或 /connect 重新接入。")
+                );
                 None
             }
             result => result?,
@@ -331,7 +359,7 @@ fn run() -> Result<()> {
     })?;
     if let Some(path) = args.import {
         let count = runtime.block_on(history::import(&path, &store, args.session.as_deref()))?;
-        println!("已导入 {count} 个会话");
+        println!("{}", crate::t!("已导入 {} 个会话", count));
         return Ok(());
     }
     if args.list {
@@ -351,7 +379,7 @@ fn run() -> Result<()> {
                 .block_on(store.list())?
                 .into_iter()
                 .next()
-                .ok_or("当前目录没有会话")?
+                .ok_or_else(|| crate::t!("当前目录没有会话"))?
                 .0,
         )
     } else {
@@ -377,7 +405,8 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let model = model.ok_or("请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL")?;
+    let model = model
+        .ok_or_else(|| crate::t!("请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL"))?;
     let live = args.prompt.is_none() && args.batch.is_none();
     // An added directory is only useful to the model, so the flag brings read access along.
     let allow_read = args.allow_read || !args.add_dir.is_empty();
@@ -405,7 +434,10 @@ fn run() -> Result<()> {
         Ok(path) => match hooks::Hooks::load(path) {
             Ok(hooks) => hooks,
             Err(error) if hooks::through_linked_directory(path) => {
-                eprintln!("Lyon: {error}，本次运行不启用钩子");
+                eprintln!(
+                    "{}",
+                    crate::t!("Lyon: {error}，本次运行不启用钩子", error = error)
+                );
                 hooks::Hooks::default()
             }
             Err(error) => return Err(error),
@@ -425,22 +457,34 @@ fn run() -> Result<()> {
                 .find(|agent| agent.name == *name)
                 .ok_or_else(|| {
                     let available = if available.is_empty() {
-                        "无".to_owned()
+                        crate::t!("无").to_owned()
                     } else {
                         available.join(", ")
                     };
-                    format!("未找到自定义 Agent：{name}（可用：{available}）")
+                    crate::i18n::render(
+                        "未找到自定义 Agent：{arg}（可用：{}）",
+                        &[&available],
+                        &[("arg", &name)],
+                    )
                 })?;
             Some(found)
         }
         None => None,
     };
     let jobs = usize::from(args.jobs);
+    let root = std::env::current_dir()?.canonicalize()?;
+    let permissions = permissions::load(&root, &permission_cli)?;
+    let execution = if permissions.mode == permissions::Mode::Plan {
+        Execution::Plan
+    } else {
+        args.execution
+    };
     let settings = Settings {
         local: args.batch.is_none(),
-        skip_permissions: args.dangerously_skip_permissions,
-        root: std::env::current_dir()?.canonicalize()?,
-        execution: args.execution,
+        permissions,
+        permission_cli,
+        root,
+        execution,
         effort: args.effort,
         thinking: true,
         tools,
@@ -482,8 +526,8 @@ fn run() -> Result<()> {
             tokio::pin!(turn);
             tokio::select! {
                 result = &mut turn => result.map(|_|()),
-                _ = terminate => if chat.engine.try_cancel(){Err("已终止".into())}else{turn.await.map(|_|())},
-                _ = tokio::signal::ctrl_c() => if chat.engine.try_cancel(){Err("已取消".into())}else{turn.await.map(|_|())},
+                _ = terminate => if chat.engine.try_cancel(){Err(crate::t!("已终止").into())}else{turn.await.map(|_|())},
+                _ = tokio::signal::ctrl_c() => if chat.engine.try_cancel(){Err(crate::t!("已取消").into())}else{turn.await.map(|_|())},
             }
         });
     }
@@ -498,7 +542,7 @@ fn clean(text: &str) -> String {
 
 async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(String, String)> {
     if prompt.trim().is_empty() {
-        return Err("输入不能为空".into());
+        return Err(crate::t!("输入不能为空").into());
     }
     let id = match &chat.id {
         Some(id) => id.clone(),
@@ -575,7 +619,7 @@ impl Workspace {
                 .status()
                 .await?;
             if !status.success() {
-                return Err("Git 工作副本创建失败".into());
+                return Err(crate::t!("Git 工作副本创建失败").into());
             }
         }
         let mut chat = base.clone();
@@ -601,7 +645,7 @@ async fn batch(chat: Chat, path: PathBuf, jobs: usize, workspace: Option<Workspa
     {
         *source = source.canonicalize()?;
         if !source.is_dir() {
-            return Err("--source 需要本地 Git 目录".into());
+            return Err(crate::t!("--source 需要本地 Git 目录").into());
         }
     }
     let workspace = workspace.as_ref();
@@ -635,7 +679,7 @@ async fn batch(chat: Chat, path: PathBuf, jobs: usize, workspace: Option<Workspa
         writeln!(io::stdout(), "{record}")?;
     }
     if failed {
-        return Err("部分任务失败".into());
+        return Err(crate::t!("部分任务失败").into());
     }
     Ok(())
 }
@@ -669,33 +713,35 @@ fn idle_label(chat: Option<&Chat>) -> String {
             label(c.settings.execution),
             label(c.settings.effort)
         ),
-        None => format!("未连接模型 · auto · none · {dir}"),
+        None => crate::t!("未连接模型 · auto · none · {}", dir),
     };
     clean(&text).replace(['\n', '\t'], " ")
 }
 
 fn permissions(s: &Settings) -> String {
     let mode = label(s.execution);
-    let Some(tools) = s.tools.as_ref() else {
+    if s.tools.is_none() {
         return format!("mode: {mode} · chat only");
-    };
-    let mut names = vec!["read"];
+    }
+    let levels = s.permissions;
+    let mut classes = vec![("read", levels.read)];
     if s.execution != Execution::Plan {
-        if tools.can_write() {
-            names.push("write");
-        } else {
-            names.push("write?");
-        }
-        if tools.can_shell() {
-            names.push("shell");
-        } else {
-            names.push("shell?");
-        }
-        if tools.can_web() {
-            names.push("web");
-        } else {
-            names.push("web?");
-        }
+        classes.extend([
+            ("write", levels.write),
+            ("shell", levels.shell),
+            ("web", levels.web),
+        ]);
+    }
+    let names: Vec<String> = classes
+        .into_iter()
+        .filter_map(|(name, level)| match level {
+            permissions::Level::Deny => None,
+            permissions::Level::Ask => Some(format!("{name}?")),
+            permissions::Level::Allow => Some(name.to_owned()),
+        })
+        .collect();
+    if names.is_empty() {
+        return format!("mode: {mode} · chat only");
     }
     format!(
         "mode: {mode} · tools: {} · agents: {}",
@@ -711,14 +757,14 @@ fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<
         usize::MAX
     };
     let model = chat.map_or_else(
-        || "未连接模型 · /connect 选择".into(),
+        || crate::t!("未连接模型 · /connect 选择").to_owned(),
         |c| c.engine.model().name,
     );
     let mode = chat.map_or_else(
         || "mode: auto · chat only".into(),
         |c| permissions(&c.settings),
     );
-    let path = directory(chat);
+    let path = platform::display_path(&directory(chat));
     for (i, (pixel, rgb, label)) in [
         (
             "███   ▄██▀",
@@ -726,12 +772,12 @@ fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<
             concat!("Lyon ", env!("CARGO_PKG_VERSION")),
         ),
         ("███ ▄██▀  ", "255;174;66", &model),
-        ("██████    ", "255;220;101", &path.to_string_lossy()),
+        ("██████    ", "255;220;101", &path),
         ("███ ▀██▄  ", "83;227;173", &mode),
         (
             "███   ▀██▄",
             "82;138;253",
-            "/ 命令 · Ctrl+R 历史 · F6 复制 · Ctrl+C 中断",
+            crate::t!("/ 命令 · Ctrl+R 历史 · F6 复制 · Ctrl+C 中断"),
         ),
     ]
     .into_iter()
@@ -757,6 +803,9 @@ fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<
 }
 
 fn main() {
+    if let Ok(exe) = std::env::current_exe() {
+        update::cleanup(&exe);
+    }
     if let Err(error) = run() {
         if error
             .downcast_ref::<io::Error>()
@@ -804,5 +853,98 @@ mod tests {
         assert!(args.allow_web && args.file.is_empty());
         let args = Args::try_parse_from(["Lyon", "--dangerously-skip-permissions"]).unwrap();
         assert!(args.dangerously_skip_permissions);
+    }
+
+    #[test]
+    fn permission_flags_fold_into_the_cli_overlay() {
+        let empty = Args::try_parse_from(["Lyon"]).unwrap();
+        assert!(permission_cli(&empty).is_empty());
+        let args =
+            Args::try_parse_from(["Lyon", "--allow-web", "--mode", "plan", "--effort", "low"])
+                .unwrap();
+        assert_eq!(
+            permission_cli(&args),
+            permissions::Change {
+                mode: Some(permissions::Mode::Plan),
+                read: Some(permissions::Level::Allow),
+                web: Some(permissions::Level::Allow),
+                ..permissions::Change::default()
+            }
+        );
+        // Each `--allow-*` but `--allow-read` is documented to include reading.
+        let args = Args::try_parse_from(["Lyon", "--allow-shell"]).unwrap();
+        assert_eq!(
+            permission_cli(&args),
+            permissions::Change {
+                read: Some(permissions::Level::Allow),
+                shell: Some(permissions::Level::Allow),
+                ..permissions::Change::default()
+            }
+        );
+        let args = Args::try_parse_from([
+            "Lyon",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "accept-edits",
+        ])
+        .unwrap();
+        assert_eq!(
+            permission_cli(&args),
+            permissions::Change {
+                mode: None,
+                read: Some(permissions::Level::Allow),
+                write: Some(permissions::Level::Allow),
+                shell: Some(permissions::Level::Allow),
+                web: Some(permissions::Level::Allow),
+                mcp: Some(permissions::Level::Allow),
+            }
+        );
+    }
+
+    #[test]
+    fn splash_lists_each_class_at_its_level() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lyon-splash-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let mut settings = Settings {
+            local: true,
+            permissions: permissions::Permissions::default(),
+            permission_cli: permissions::Change::default(),
+            root: root.clone(),
+            execution: Execution::Auto,
+            effort: Effort::None,
+            thinking: true,
+            tools: Some(tools::Tools::new(&root, false, false)?),
+            jobs: 1,
+            compact_bytes: 0,
+            agents: 2,
+            files: Vec::new(),
+            model: model::Model::new("http://127.0.0.1:1", None, "fixture")?,
+            agent: None,
+            hooks: hooks::Hooks::default(),
+        };
+        assert_eq!(
+            permissions(&settings),
+            "mode: auto · tools: read/write?/shell?/web? · agents: 2"
+        );
+        settings.permissions.write = permissions::Level::Allow;
+        settings.permissions.shell = permissions::Level::Deny;
+        assert_eq!(
+            permissions(&settings),
+            "mode: auto · tools: read/write/web? · agents: 2"
+        );
+        settings.execution = Execution::Plan;
+        assert_eq!(
+            permissions(&settings),
+            "mode: plan · tools: read · agents: 2"
+        );
+        settings.execution = Execution::AcceptEdits;
+        assert_eq!(
+            permissions(&settings),
+            "mode: accept-edits · tools: read/write/web? · agents: 2"
+        );
+        settings.tools = None;
+        assert_eq!(permissions(&settings), "mode: accept-edits · chat only");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

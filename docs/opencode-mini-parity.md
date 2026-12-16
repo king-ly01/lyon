@@ -1,6 +1,17 @@
 # OpenCode Mini → Lyon slash command parity
 
-Baseline: installed OpenCode Mini 2.3.2, `/home/ubuntu`, unfiltered `/` menu captured page by page in tmux: 69 entries. The menu combines built-in commands with the current OpenCode configuration; it is not a version-independent command count. Four of the entries come from the local config: `/codex-handoff-create`, `/codex-handoff-resume`, `/poteto-mode`, `/setup-pstack`. Lyon 0.8.0 has 59 of the 69 names (0.7.0 had 49, up from 44); this is not a behavioral parity count.
+Baseline: installed OpenCode Mini 2.3.2, `/home/ubuntu`, unfiltered `/` menu captured page by page in tmux: 69 entries. The menu combines built-in commands with the current OpenCode configuration; it is not a version-independent command count. Four of the entries come from the local config: `/codex-handoff-create`, `/codex-handoff-resume`, `/poteto-mode`, `/setup-pstack`. Lyon 0.10.0 has 60 of the 69 names (0.8.0 had 59, 0.7.0 had 49, up from 44); this is not a behavioral parity count.
+
+## 0.10.0 batch
+
+| OpenCode entry | Lyon behavior | Remaining difference |
+| --- | --- | --- |
+| `/update` | `/update` asks `https://api.github.com/repos/king-ly01/lyon/releases/latest` (HTTPS only, 10 s, `User-Agent: lyon-rust/<version>`), compares `X.Y.Z` with the running build, downloads the platform asset (`lyon-linux-x86_64.tar.gz`, `lyon-macos-arm64.tar.gz`, `lyon-macos-x86_64.tar.gz`, `lyon-windows-x86_64.zip`) and `SHA256SUMS` into temporary files next to the executable, verifies the SHA-256 before anything on disk changes, extracts the one regular file (names with `..`, a root, a drive letter or a backslash are refused) and swaps the executable in one rename (`lyon.exe` → `lyon.exe.old` on Windows, removed at the next start). `/update check` only reports. | Updates the Lyon executable from Lyon's own GitHub release, not OpenCode; no channel selection or rollback. |
+| `/permissions` (not in the Mini menu) | Lyon's own editor, opened by the typed command in a color terminal: step 1 picks the scope (Project `<workspace>/.lyon/permissions.json`, Global `<config root>/permissions.json`, Session), step 2 edits `mode`, `read`, `write`, `shell`, `web`, `mcp` between `allow`, `ask` and `deny`; Enter applies to the session at once and writes the two file scopes atomically (all six fields, `0600`, never through a link). Command-line `--allow-*`, `--dangerously-skip-permissions` and `--mode plan` stay above the files; `NO_COLOR` prints the effective levels and file paths instead. | No Mini equivalent was captured in the 2.3.2 menu; Mini keeps its permission rules in configuration. |
+| `/plugins` | Unchanged since 0.7.0: lists and manages OpenCode plugins through `LYON_RUST_OPENCODE`; `/plugin` is an alias. | Still acts on OpenCode's global configuration, not on Lyon. |
+| `/language`, `/lang` (not in the Mini menu) | Lyon's own 12-language interface switch: bare `/language` in a color terminal opens a picker over `zh-CN`, `zh-TW` and ten other languages with ↑/↓, Enter and fuzzy search by code, endonym or English name (`NO_COLOR` prints the usage line); `/language <code-or-native-name>` switches at once and persists to `<config root>/language`, and a failed save still switches the current session with a warning. An absent, unreadable or invalid file falls back to `zh-CN`. Core UI copy (including `/connect` and `/update`) follows the language at once and a non-default language appends a short reply-language hint to the system prompt. | No Mini equivalent was captured in the 2.3.2 menu; untranslated strings fall back to the Chinese source and the default stays Simplified Chinese. |
+
+The same 0.10.0 work also makes upstream quota and account restrictions final in `src/model.rs`: `quota_exhausted`, `upstream_account_restricted`, `insufficient_quota`, `insufficient_balance`, `quota_exceeded`, `billing_hard_limit_reached` and matching messages stop retrying even on 429/503 and append localized guidance to switch models with `/models`.
 
 ## 0.8.0 batch
 
@@ -32,7 +43,7 @@ The same batch removes the harsh replies: an unknown `/name` suggests the neares
 | Commands | What needs to be implemented or decided |
 | --- | --- |
 | `/swarm` | Fan-out over subagents with isolation; Lyon's `delegate` subtasks are the nearest piece, but there is no worker pool or worktree isolation. |
-| `/pair`, `/web`, `/restart`, `/update`, `/highlights` | Expose equivalent operations where Lyon has the relevant service and release infrastructure. Do not restart or upgrade OpenCode as a substitute. |
+| `/pair`, `/web`, `/restart`, `/highlights` | Expose equivalent operations where Lyon has the relevant service and release infrastructure. Do not restart or upgrade OpenCode as a substitute. |
 
 ## Already named in Lyon
 
@@ -40,7 +51,7 @@ The original overlap was 44 names; this is not a count of commands with equivale
 
 `/agents` `/btw` `/cd` `/clear` `/compact` `/connect` `/context` `/continue` `/copy` `/cost` `/diff` `/effort` `/exit` `/export` `/forget` `/fork` `/goal` `/help` `/history` `/mcps` `/memory` `/models` `/new` `/q` `/queue` `/quit` `/read` `/redo` `/remember` `/rename` `/review` `/sessions` `/settings` `/skills` `/stats` `/status` `/tasks` `/themes` `/thinking` `/timeline` `/undo` `/usage`.
 
-`/open` and `/resume` complete the original 44; the 0.7.0 batch added `/plugins` (`/plugin`), `/project`, `/projects`, `/open <directory>`, `/debug` and `/variants` as the `/effort` selector; the changes above address only the listed behavior. For example, Mini `/read` opens a reply reader while Lyon reads a file, Mini `/clear` opens a fresh session while Lyon clears the visible screen, and Mini `/tasks` manages subagent jobs while Lyon shows task-list output.
+`/open` and `/resume` complete the original 44; the 0.7.0 batch added `/plugins` (`/plugin`), `/project`, `/projects`, `/open <directory>`, `/debug` and `/variants` as the `/effort` selector; the 0.10.0 batch added `/update`, leaving `/swarm`, `/pair`, `/web`, `/restart` and `/highlights` of the 69 open. The changes above address only the listed behavior. For example, Mini `/read` opens a reply reader while Lyon reads a file, Mini `/clear` opens a fresh session while Lyon clears the visible screen, and Mini `/tasks` manages subagent jobs while Lyon shows task-list output.
 
 ## Verification
 

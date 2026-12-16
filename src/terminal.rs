@@ -189,6 +189,11 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
         "/permissions",
         "查看或修改权限",
     ),
+    (
+        Command::Local("/update"),
+        "/update",
+        "检查并更新 Lyon；/update check 只检查",
+    ),
     (Command::Local("/pwd"), "/pwd", "显示当前工作目录"),
     (Command::Local("/pin"), "/pin", "置顶当前或指定会话"),
     (Command::Local("/unpin"), "/unpin", "取消置顶"),
@@ -273,6 +278,16 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
         "/title",
         "终端标题（OSC 0）：/title on|off，默认 off",
     ),
+    (
+        Command::Local("/language"),
+        "/language",
+        "切换界面语言；/language 代码 直接切换",
+    ),
+    (
+        Command::Local("/language"),
+        "/lang",
+        "切换界面语言（/language 别名）",
+    ),
     (Command::Models, "/model", "搜索并切换模型"),
     (Command::Themes, "/theme", "选择终端主题"),
     (
@@ -302,6 +317,7 @@ struct State {
     search: Option<Search>,
     picker: Option<Picker>,
     mcp: Option<McpPanel>,
+    permissions: Option<PermissionPanel>,
     connect: Option<Connect>,
     theme: Theme,
     /// Where `/help` was last closed: its open tab and highlighted row. The
@@ -407,8 +423,8 @@ impl Search {
         let text = self
             .matches()
             .nth(self.index)
-            .map_or("无匹配", String::as_str);
-        format!("搜索历史 [{}] ↑↓ 选择 · Enter 填入 · Esc 返回", self.query)
+            .map_or(crate::i18n::text("无匹配"), String::as_str);
+        crate::t!("搜索历史 [{}] ↑↓ 选择 · Enter 填入 · Esc 返回", self.query)
             + "  "
             + &text.replace(['\n', '\t'], " ")
     }
@@ -426,6 +442,7 @@ enum Pick {
     Session,
     Profile,
     Skill,
+    Language,
     Setting(&'static str, &'static str),
     View(&'static str),
     /// The tabbed `/help` panel: the open tab and the text of every tab, so
@@ -514,7 +531,7 @@ impl Picker {
                     key: value.into(),
                     label: value.into(),
                     note: if value == current {
-                        "当前".into()
+                        crate::t!("当前").to_owned()
                     } else {
                         String::new()
                     },
@@ -575,7 +592,7 @@ impl Picker {
                 }
                 label.push_str(&title);
                 if Some(id.as_str()) == current {
-                    label.push_str(" · 当前");
+                    label.push_str(crate::t!(" · 当前"));
                 }
                 let note: String = id.chars().take(8).collect();
                 Choice {
@@ -597,7 +614,7 @@ impl Picker {
             .into_iter()
             .map(|(name, detail)| Choice {
                 note: if Some(name.as_str()) == current {
-                    format!("[当前] {detail}")
+                    crate::t!("[当前] {detail}", detail = detail)
                 } else {
                     detail
                 },
@@ -620,7 +637,11 @@ impl Picker {
                 label: skill.name,
                 note: format!(
                     "{} · {}",
-                    if skill.global { "全局" } else { "项目" },
+                    if skill.global {
+                        crate::t!("全局")
+                    } else {
+                        crate::t!("项目")
+                    },
                     safe(&skill.description).replace(['\n', '\t'], " ")
                 ),
             })
@@ -655,11 +676,31 @@ impl Picker {
                 .iter()
                 .map(|provider| Choice {
                     key: provider.id.to_owned(),
-                    label: provider.label.to_owned(),
+                    label: crate::i18n::text(provider.label).to_owned(),
                     note: if provider.base_url.is_empty() {
-                        "自定义地址".to_owned()
+                        crate::t!("自定义地址").to_owned()
                     } else {
                         provider.base_url.to_owned()
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    /// The 12 interface languages in menu order; the current one is noted.
+    fn languages(current: crate::i18n::Lang) -> Self {
+        Self {
+            kind: Pick::Language,
+            query: String::new(),
+            items: crate::i18n::ALL
+                .iter()
+                .map(|&lang| Choice {
+                    key: lang.code().to_owned(),
+                    label: lang.label(),
+                    note: if lang == current {
+                        crate::t!("当前").to_owned()
+                    } else {
+                        String::new()
                     },
                 })
                 .collect(),
@@ -677,7 +718,7 @@ impl Picker {
                 .enumerate()
                 .filter_map(|(index, item)| {
                     let bare = item.label.strip_prefix(PIN).unwrap_or(&item.label);
-                    bare.strip_suffix(" · 当前")
+                    bare.strip_suffix(crate::t!(" · 当前"))
                         .unwrap_or(bare)
                         .to_lowercase()
                         .contains(title.trim())
@@ -763,6 +804,7 @@ impl Picker {
             Pick::Session => format!("/resume {key}"),
             Pick::Profile => format!("/models {key}"),
             Pick::Skill => format!("/skills {key}"),
+            Pick::Language => format!("/language {key}"),
             Pick::Setting(command, _) => format!("{command} {key}"),
             Pick::View(_) | Pick::Help { .. } => unreachable!(),
         }
@@ -791,41 +833,64 @@ impl Picker {
         } else {
             format!(" [{}]", self.query)
         };
-        let title = match self.kind {
-            Pick::Session => "恢复会话",
-            Pick::Profile => "选择模型",
-            Pick::Skill => "选择技能",
-            Pick::Setting(_, title) | Pick::View(title) => title,
+        let title: String = match self.kind {
+            Pick::Session => crate::t!("恢复会话").to_owned(),
+            Pick::Profile => crate::t!("选择模型").to_owned(),
+            Pick::Skill => crate::t!("选择技能").to_owned(),
+            Pick::Language => crate::t!("Language · 选择界面语言").to_owned(),
+            Pick::Setting(_, title) | Pick::View(title) => crate::i18n::text(title).to_owned(),
             Pick::Help { .. } => unreachable!("handled above"),
         };
         let cancel = if self.kind == Pick::Session && !self.query.is_empty() {
-            "清搜索"
+            crate::t!("清搜索")
         } else {
-            "取消"
+            crate::t!("取消")
         };
         if rows.is_empty() {
-            return format!("{title}{query} · 无匹配 · Esc {cancel}");
+            return crate::t!(
+                "{title}{query} · 无匹配 · Esc {cancel}",
+                title = title,
+                query = query,
+                cancel = cancel
+            );
         }
         if height == 0 {
             return format!("[{}] · Esc {cancel}", rows[selected].0);
         }
         let confirm = match self.kind {
-            Pick::Session => "恢复",
-            Pick::Profile => "切换",
-            Pick::Skill => "填入",
-            Pick::Setting("/effort", _) => "确认",
-            Pick::Setting(_, _) => "应用",
+            Pick::Session => crate::t!("恢复"),
+            Pick::Profile => crate::t!("切换"),
+            Pick::Skill => crate::t!("填入"),
+            Pick::Language => crate::t!("切换"),
+            Pick::Setting("/effort", _) => crate::t!("确认"),
+            Pick::Setting(_, _) => crate::t!("应用"),
             Pick::Help { .. } => unreachable!("handled above"),
             Pick::View(_) => {
-                return format!(
+                let total = rows.len();
+                return crate::i18n::render(
                     "{title}{query} [{start}-{end}/{}] ↑↓ 滚动 · Esc 返回",
-                    rows.len()
+                    &[&total],
+                    &[
+                        ("title", &title),
+                        ("query", &query),
+                        ("start", &start),
+                        ("end", &end),
+                    ],
                 );
             }
         };
-        format!(
+        let total = rows.len();
+        crate::i18n::render(
             "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc {cancel}",
-            rows.len()
+            &[&total],
+            &[
+                ("title", &title),
+                ("query", &query),
+                ("start", &start),
+                ("end", &end),
+                ("confirm", &confirm),
+                ("cancel", &cancel),
+            ],
         )
     }
 }
@@ -925,7 +990,7 @@ impl McpPanel {
         if row.tools.is_empty() {
             row.status.clone()
         } else {
-            format!("{} 工具", row.tools.len())
+            crate::t!("{} 工具", row.tools.len())
         }
     }
 
@@ -941,16 +1006,19 @@ impl McpPanel {
         {
             switch = Some(entries.len());
             entries.push((
-                if enabled {
+                crate::i18n::text(if enabled {
                     "禁用服务"
                 } else {
                     "启用服务"
-                }
+                })
                 .to_owned(),
-                "后续轮次生效".to_owned(),
+                crate::i18n::text("后续轮次生效").to_owned(),
             ));
         }
-        entries.push(("返回".to_owned(), "返回列表".to_owned()));
+        entries.push((
+            crate::i18n::text("返回").to_owned(),
+            crate::i18n::text("返回列表").to_owned(),
+        ));
         (entries, switch)
     }
 
@@ -958,7 +1026,7 @@ impl McpPanel {
         match &self.view {
             McpView::Loading | McpView::Failed(_) => Vec::new(),
             McpView::List if self.rows.is_empty() && self.query.is_empty() => {
-                vec![(MCP_EMPTY.to_owned(), String::new())]
+                vec![(crate::i18n::text(MCP_EMPTY).to_owned(), String::new())]
             }
             McpView::List => self
                 .matches()
@@ -999,24 +1067,28 @@ impl McpPanel {
         let hint = match &self.view {
             McpView::Loading => {
                 let elapsed = self.started.elapsed();
-                format!(
+                crate::i18n::render(
                     "{MCP_TITLE} · 正在发现 MCP 工具 {} {}s · esc Exit",
-                    spinner(elapsed),
-                    elapsed.as_secs()
+                    &[&spinner(elapsed), &elapsed.as_secs()],
+                    &[("MCP_TITLE", &MCP_TITLE)],
                 )
             }
-            McpView::Failed(message) => {
-                format!("{MCP_TITLE} · 读取 MCP 配置失败：{message} · esc Exit")
-            }
+            McpView::Failed(message) => crate::t!(
+                "{MCP_TITLE} · 读取 MCP 配置失败：{message} · esc Exit",
+                MCP_TITLE = MCP_TITLE,
+                message = message
+            ),
             McpView::List if self.rows.is_empty() && self.query.is_empty() && height == 0 => {
                 format!("{MCP_EMPTY} · esc Exit")
             }
             McpView::List if self.rows.is_empty() && self.query.is_empty() => {
                 format!("{MCP_TITLE} · {MCP_KEYS}")
             }
-            McpView::List if entries.is_empty() => {
-                format!("{MCP_TITLE}{query} · 无匹配 · esc Exit")
-            }
+            McpView::List if entries.is_empty() => crate::t!(
+                "{MCP_TITLE}{query} · 无匹配 · esc Exit",
+                MCP_TITLE = MCP_TITLE,
+                query = query
+            ),
             McpView::List if height == 0 => format!("[{}] · {MCP_KEYS}", entries[selected].0),
             McpView::List => format!(
                 "{MCP_TITLE}{query} [{start}-{end}/{}] · {MCP_KEYS}",
@@ -1145,15 +1217,17 @@ impl McpPanel {
         let name = row.name.clone();
         match crate::mcp::set_enabled(&self.path, &name, enabled) {
             Ok(()) => {
-                self.notice = Some(format!(
+                let verb = crate::i18n::text(if enabled { "启用" } else { "禁用" });
+                self.notice = Some(crate::i18n::render(
                     "已{} {name}",
-                    if enabled { "启用" } else { "禁用" }
+                    &[&verb],
+                    &[("name", &name)],
                 ));
                 self.focus = Some(name);
                 *selected = 0;
                 self.reload();
             }
-            Err(error) => self.notice = Some(format!("修改失败：{error}")),
+            Err(error) => self.notice = Some(crate::t!("修改失败：{error}", error = error)),
         }
     }
 
@@ -1180,6 +1254,279 @@ impl McpPanel {
     }
 }
 
+/// Where a permissions file lives; `Session` applies to the running session alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    Project,
+    Global,
+    Session,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Global => "Global",
+            Self::Session => "Session",
+        }
+    }
+}
+
+const SCOPES: [Scope; 3] = [Scope::Project, Scope::Global, Scope::Session];
+
+fn mode_label(mode: crate::permissions::Mode) -> &'static str {
+    match mode {
+        crate::permissions::Mode::Auto => "auto",
+        crate::permissions::Mode::Plan => "plan",
+    }
+}
+
+/// `/permissions`: the editor in the menu area. Step 1 lists the scopes; step 2 edits
+/// the six fields of a working copy that starts from the permissions in force, so the
+/// rows show what is active. Enter writes the file (`Project`, `Global`) and folds the
+/// permissions in force over it again, or keeps the values in memory (`Session`); the
+/// result leaves as `Action::Permissions`. Nothing is written before Enter.
+struct PermissionPanel {
+    workspace: std::path::PathBuf,
+    cli: crate::permissions::Change,
+    values: crate::permissions::Permissions,
+    /// The scope whose fields are open; `None` while the scopes are listed.
+    edit: Option<Scope>,
+    notice: Option<String>,
+    /// What Enter saved: the permissions in force and their line for the transcript.
+    saved: Option<(crate::permissions::Permissions, String)>,
+}
+
+impl PermissionPanel {
+    fn open(chat: &crate::Chat) -> Self {
+        Self {
+            workspace: chat.settings.root.clone(),
+            cli: chat.settings.permission_cli,
+            values: chat.settings.permissions,
+            edit: None,
+            notice: None,
+            saved: None,
+        }
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        match self.edit {
+            None => self.scopes(),
+            Some(_) => self.fields(),
+        }
+    }
+
+    /// Step 1: each scope and where its file is, or that it cannot be reached.
+    fn scopes(&self) -> Vec<(String, String)> {
+        let presence = |path: &Path| {
+            let exists = path.exists();
+            let path = crate::platform::display_path(path);
+            if exists {
+                crate::t!("{path} · 已存在", path = path)
+            } else {
+                crate::t!("{path} · 未创建", path = path)
+            }
+        };
+        let project = crate::permissions::project_path(&self.workspace);
+        let global = crate::permissions::global_path().map_or_else(
+            |_| crate::t!("配置目录不可用").to_owned(),
+            |path| presence(&path),
+        );
+        [
+            (
+                crate::i18n::text(Scope::Project.name()).to_owned(),
+                presence(&project),
+            ),
+            (crate::i18n::text(Scope::Global.name()).to_owned(), global),
+            (
+                crate::i18n::text(Scope::Session.name()).to_owned(),
+                crate::t!("仅本次会话，不写入文件").to_owned(),
+            ),
+        ]
+        .into()
+    }
+
+    /// Step 2: the six fields with the working value in brackets.
+    fn fields(&self) -> Vec<(String, String)> {
+        [
+            ("mode", mode_label(self.values.mode)),
+            ("read", self.values.read.label()),
+            ("write", self.values.write.label()),
+            ("shell", self.values.shell.label()),
+            ("web", self.values.web.label()),
+            ("mcp", self.values.mcp.label()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), format!("[{value}]")))
+        .collect()
+    }
+
+    /// Moves field `index` one step through its cycle; the mode toggles.
+    fn cycle(&mut self, index: usize, forward: bool) {
+        let step = |level: crate::permissions::Level| {
+            if forward { level.next() } else { level.prev() }
+        };
+        match index {
+            0 => {
+                self.values.mode = match self.values.mode {
+                    crate::permissions::Mode::Auto => crate::permissions::Mode::Plan,
+                    crate::permissions::Mode::Plan => crate::permissions::Mode::Auto,
+                }
+            }
+            1 => self.values.read = step(self.values.read),
+            2 => self.values.write = step(self.values.write),
+            3 => self.values.shell = step(self.values.shell),
+            4 => self.values.web = step(self.values.web),
+            _ => self.values.mcp = step(self.values.mcp),
+        }
+    }
+
+    fn hint(
+        &self,
+        entries: &[(String, String)],
+        height: u16,
+        selected: usize,
+        width: usize,
+    ) -> String {
+        let fit = |full: String, short: String| {
+            if full.width() <= width { full } else { short }
+        };
+        let (full, short) = match self.edit {
+            None if height == 0 => (
+                crate::t!("[{row}] · Esc 关闭", row = entries[selected].0),
+                String::new(),
+            ),
+            Some(_) if height == 0 => (
+                crate::t!("[{row}] · Esc 返回", row = entries[selected].0),
+                String::new(),
+            ),
+            None => (
+                crate::t!(
+                    "Permission Config Editor · 选择配置作用域 · ↑/↓ 选择 · Enter 编辑 · Esc 关闭"
+                )
+                .to_owned(),
+                crate::t!("Permission Config Editor · ↑/↓ 选择 · Enter 编辑 · Esc 关闭").to_owned(),
+            ),
+            Some(scope) => {
+                let name = crate::i18n::text(scope.name());
+                (
+                    crate::t!(
+                        "Permission Config Editor · {scope} · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回",
+                        scope = name
+                    ),
+                    crate::t!(
+                        "{scope} · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存 · Esc 返回",
+                        scope = name
+                    ),
+                )
+            }
+        };
+        match &self.notice {
+            Some(notice) => fit(format!("{notice} · {full}"), format!("{notice} · {short}")),
+            None => fit(full, short),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, selected: &mut usize) -> Outcome {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+        {
+            return Outcome::Keep;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Outcome::Cancel;
+        }
+        let count = self.entries().len();
+        *selected = (*selected).min(count - 1);
+        self.notice = None;
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(scope) = self.edit.take() {
+                    *selected = SCOPES.iter().position(|other| *other == scope).unwrap_or(0);
+                } else {
+                    return Outcome::Cancel;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(scope) = self.edit {
+                    return self.save(scope);
+                }
+                self.edit = Some(SCOPES[*selected]);
+                *selected = 0;
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if self.edit.is_some()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.cycle(*selected, key.code != KeyCode::Left);
+            }
+            KeyCode::Up | KeyCode::Down => {
+                *selected = (*selected
+                    + if key.code == KeyCode::Up {
+                        count - 1
+                    } else {
+                        1
+                    })
+                    % count;
+            }
+            _ => (),
+        }
+        Outcome::Keep
+    }
+
+    /// Enter in step 2: `Project` and `Global` write their file and fold the permissions
+    /// in force over it again, `Session` keeps the values in memory. A file that cannot
+    /// be written or read keeps the panel open with the reason.
+    fn save(&mut self, scope: Scope) -> Outcome {
+        let saved = match scope {
+            Scope::Session => Ok((
+                self.values,
+                crate::t!("已应用会话权限（不写入文件）").to_owned(),
+            )),
+            Scope::Project | Scope::Global => {
+                self.path(scope).and_then(|path| self.store(scope, &path))
+            }
+        };
+        match saved {
+            Ok(saved) => {
+                self.saved = Some(saved);
+                Outcome::Save
+            }
+            Err(error) => {
+                self.notice = Some(crate::t!("保存失败：{error}", error = error));
+                Outcome::Keep
+            }
+        }
+    }
+
+    fn path(&self, scope: Scope) -> crate::Result<std::path::PathBuf> {
+        if scope == Scope::Project {
+            Ok(crate::permissions::project_path(&self.workspace))
+        } else {
+            crate::permissions::global_path()
+        }
+    }
+
+    /// Writes the values to `path`, then reads the permissions in force again: the
+    /// files and the command line, so a `--allow-*` argument still wins.
+    fn store(
+        &self,
+        scope: Scope,
+        path: &Path,
+    ) -> crate::Result<(crate::permissions::Permissions, String)> {
+        crate::permissions::write(path, &self.values)?;
+        let permissions = crate::permissions::load(&self.workspace, &self.cli)?;
+        let name = crate::i18n::text(scope.name());
+        let mut notice = crate::t!("已保存权限配置（{scope}）并应用", scope = name);
+        if !self.cli.is_empty() {
+            notice.push_str(crate::t!("；命令行 --allow-* 参数优先于文件"));
+        }
+        Ok((permissions, notice))
+    }
+}
+
 enum Action {
     None,
     Preview(String),
@@ -1190,6 +1537,8 @@ enum Action {
     Answer(Option<String>),
     Scroll(i32),
     CycleMode,
+    /// The permissions now in force and the line the transcript shows for them.
+    Permissions(crate::permissions::Permissions, String),
     CheatSheet,
 }
 
@@ -1206,11 +1555,11 @@ const CHEAT_SHEET: &[(&str, &str)] = &[
 ];
 
 fn cheat_sheet() -> Vec<String> {
-    std::iter::once("快捷键".to_owned())
+    std::iter::once(crate::t!("快捷键").to_owned())
         .chain(
             CHEAT_SHEET
                 .iter()
-                .map(|(keys, text)| format!("{keys}  {text}")),
+                .map(|(keys, text)| format!("{keys}  {}", crate::i18n::text(text))),
         )
         .collect()
 }
@@ -1341,6 +1690,7 @@ impl State {
         if self.search.is_some()
             || self.picker.is_some()
             || self.mcp.is_some()
+            || self.permissions.is_some()
             || self.connect.is_some()
             || !self.draft.starts_with('/')
             || self.draft.contains(char::is_whitespace)
@@ -1360,7 +1710,7 @@ impl State {
             ranks.push(
                 &query,
                 &name[1..].to_lowercase(),
-                description,
+                crate::i18n::text(description),
                 Entry::Builtin(index),
             );
         }
@@ -1391,7 +1741,11 @@ impl State {
     }
 
     fn menu(&self) -> Option<Menu> {
-        if self.connect.is_some() || self.mcp.is_some() || self.history_at.is_some() {
+        if self.connect.is_some()
+            || self.mcp.is_some()
+            || self.permissions.is_some()
+            || self.history_at.is_some()
+        {
             return None;
         }
         if !self.dismissed && !self.candidates().is_empty() {
@@ -1454,6 +1808,9 @@ impl State {
         if let Some(panel) = &self.mcp {
             return panel.entries();
         }
+        if let Some(panel) = &self.permissions {
+            return panel.entries();
+        }
         let picker = self
             .picker
             .as_ref()
@@ -1468,7 +1825,7 @@ impl State {
                 .map(|&entry| match entry {
                     Entry::Builtin(index) => {
                         let (_, name, description) = self.commands()[index];
-                        (name.to_owned(), description.to_owned())
+                        (name.to_owned(), crate::i18n::text(description).to_owned())
                     }
                     Entry::Custom(index) => {
                         let custom = &self.catalog.custom[index];
@@ -1511,6 +1868,9 @@ impl State {
         if let Some(panel) = &mut self.mcp {
             panel.insert(text);
             self.selected = 0;
+            return;
+        }
+        if self.permissions.is_some() {
             return;
         }
         if let Some(search) = &mut self.search {
@@ -1686,8 +2046,12 @@ impl State {
             );
         }
         rows.push((
-            format!("{}. {QUESTION_CUSTOM}", question.options.len() + 1),
-            QUESTION_CUSTOM_NOTE.to_owned(),
+            format!(
+                "{}. {}",
+                question.options.len() + 1,
+                crate::i18n::text(QUESTION_CUSTOM)
+            ),
+            crate::i18n::text(QUESTION_CUSTOM_NOTE).to_owned(),
         ));
         rows
     }
@@ -1883,6 +2247,23 @@ impl State {
                     Action::None
                 }
                 Outcome::Save => Action::None,
+            };
+        }
+        if let Some(panel) = self.permissions.as_mut() {
+            return match panel.key(key, &mut self.selected) {
+                Outcome::Keep => Action::None,
+                Outcome::Cancel => {
+                    self.permissions = None;
+                    self.selected = 0;
+                    Action::None
+                }
+                Outcome::Save => {
+                    let panel = self.permissions.take().unwrap();
+                    self.selected = 0;
+                    panel.saved.map_or(Action::None, |(permissions, notice)| {
+                        Action::Permissions(permissions, notice)
+                    })
+                }
             };
         }
         if let Some(mut picker) = self.picker.take() {
@@ -2253,23 +2634,27 @@ enum Job {
 impl Job {
     fn label(&self) -> String {
         match self {
-            Self::Turn { .. } => "思考中".into(),
-            Self::Compact { .. } => "压缩中".into(),
-            Self::SideQuestion { .. } => "旁问中".to_owned(),
-            Self::Plan { .. } => "规划中".into(),
-            Self::Review { .. } => "审查中".into(),
-            Self::Boost { .. } => "推进中".to_owned(),
+            Self::Turn { .. } => crate::t!("思考中").to_owned(),
+            Self::Compact { .. } => crate::t!("压缩中").to_owned(),
+            Self::SideQuestion { .. } => crate::t!("旁问中").to_owned(),
+            Self::Plan { .. } => crate::t!("规划中").to_owned(),
+            Self::Review { .. } => crate::t!("审查中").to_owned(),
+            Self::Boost { .. } => crate::t!("推进中").to_owned(),
         }
     }
 
     fn headline(&self) -> String {
         match self {
             Self::Turn { prompt, .. } => headline(prompt),
-            Self::Compact { .. } => "压缩会话".to_owned(),
-            Self::SideQuestion { prompt } => format!("旁问：{}", headline(prompt)),
-            Self::Plan { prompt, .. } => format!("规划：{}", headline(prompt)),
-            Self::Review { .. } => "审查当前改动".into(),
-            Self::Boost { prompt, .. } => format!("推进：{}", headline(prompt)),
+            Self::Compact { .. } => crate::t!("压缩会话").to_owned(),
+            Self::SideQuestion { prompt } => {
+                crate::t!("旁问：{}", headline(prompt))
+            }
+            Self::Plan { prompt, .. } => crate::t!("规划：{}", headline(prompt)),
+            Self::Review { .. } => crate::t!("审查当前改动").to_owned(),
+            Self::Boost { prompt, .. } => {
+                crate::t!("推进：{}", headline(prompt))
+            }
         }
     }
 }
@@ -2291,15 +2676,16 @@ pub(crate) fn headline(text: &str) -> String {
 fn session_title(text: &str) -> String {
     let title = headline(text);
     if title.is_empty() {
-        "新会话".to_owned()
+        crate::t!("新会话").to_owned()
     } else {
         title
     }
 }
 
 fn goal_prompt(task: &str) -> String {
-    format!(
-        "【目标】{task}\n请把上述内容作为当前目标：先确认理解并拆解步骤，再逐步执行，最后汇报结果与未完成项。"
+    crate::t!(
+        "【目标】{task}\n请把上述内容作为当前目标：先确认理解并拆解步骤，再逐步执行，最后汇报结果与未完成项。",
+        task = task
     )
 }
 
@@ -2335,7 +2721,7 @@ struct Running {
 impl Running {
     fn status_label(&self, queued: usize) -> String {
         let elapsed = self.started.elapsed();
-        format!(
+        crate::t!(
             "{} {}s · {} · 排队 {} · Ctrl+C 取消",
             spinner(elapsed),
             elapsed.as_secs(),
@@ -2448,11 +2834,11 @@ impl Reply {
     ) -> io::Result<()> {
         match event {
             Update::Delta(text) => {
-                *status = "回复中".into();
+                *status = crate::t!("回复中").to_owned();
                 self.write(out, &text)
             }
             Update::Thinking(text) => {
-                *status = "思考中".into();
+                *status = crate::t!("思考中").to_owned();
                 // Each row holds `width - 4` cells of text after the four-cell prefix.
                 let limit = out.width.saturating_sub(4).max(1);
                 for part in text.split_inclusive('\n') {
@@ -2500,12 +2886,20 @@ impl Reply {
                 reason,
             } => {
                 self.interrupt(out)?;
-                *status = format!("重试中 ({attempt}/{max})");
-                progress(out, &format!("↻ 重试中 ({attempt}/{max})… {reason}"))
+                *status = crate::t!("重试中 ({attempt}/{max})", attempt = attempt, max = max);
+                progress(
+                    out,
+                    &crate::t!(
+                        "↻ 重试中 ({attempt}/{max})… {reason}",
+                        attempt = attempt,
+                        max = max,
+                        reason = reason
+                    ),
+                )
             }
             Update::ToolStart { title, .. } => {
                 self.finish(out)?;
-                *status = format!(
+                *status = crate::t!(
                     "调用工具: {}",
                     title.split_whitespace().next().unwrap_or_default()
                 );
@@ -2518,7 +2912,7 @@ impl Reply {
                 preview,
                 ..
             } => {
-                *status = "思考中".into();
+                *status = crate::t!("思考中").to_owned();
                 let mark = if ok { '✓' } else { '✗' };
                 let time = if elapsed.as_secs() > 0 {
                     format!("{:.1}s", elapsed.as_secs_f64())
@@ -2628,11 +3022,11 @@ fn child(
     let mut shell = std::process::Command::new(crate::platform::interactive_shell());
     shell.current_dir(root);
     match terminal.suspend(out, state, || foreground(&mut shell)) {
-        Ok(Exited::Code(0)) => line(out, "已返回 Lyon。"),
-        Ok(Exited::Code(code)) => failure(out, &format!("终端以 {code} 退出。")),
+        Ok(Exited::Code(0)) => line(out, crate::t!("已返回 Lyon。")),
+        Ok(Exited::Code(code)) => failure(out, &crate::t!("终端以 {code} 退出。", code = code)),
         #[cfg(unix)]
-        Ok(Exited::Stopped) => line(out, "终端被挂起，已结束。"),
-        Err(error) => failure(out, &format!("无法启动终端：{error}")),
+        Ok(Exited::Stopped) => line(out, crate::t!("终端被挂起，已结束。")),
+        Err(error) => failure(out, &crate::t!("无法启动终端：{error}", error = error)),
     }
 }
 
@@ -2655,7 +3049,12 @@ fn unknown(name: &str, table: &[(Command, &str, &str)], catalog: &Catalog) -> St
 /// The prompt `/skills` and `/<skill>` fill the draft with or send: the skill's name and
 /// its file, then the arguments.
 fn skill_prompt(name: &str, path: &str, argument: &str) -> String {
-    format!("请阅读并遵循技能 {name}（{path}）：{argument}")
+    crate::t!(
+        "请阅读并遵循技能 {name}（{path}）：{argument}",
+        name = name,
+        path = path,
+        argument = argument
+    )
 }
 
 /// What a command says when there is no session yet, in place of the failure each one
@@ -2666,13 +3065,13 @@ fn empty_session(command: Command, compact_bytes: usize) -> Option<String> {
             crate::commands::stats_line(0, 0, &crate::model::Usage::default(), 0)
         }
         Command::Local("/context") => crate::commands::context_line(0, 0, compact_bytes),
-        Command::Local("/tasks") => "当前暂无任务清单".to_owned(),
+        Command::Local("/tasks") => crate::t!("当前暂无任务清单").to_owned(),
         Command::Timeline
         | Command::History
         | Command::Copy
         | Command::Compact
         | Command::Local("/undo" | "/redo" | "/export" | "/fork" | "/rename") => {
-            "当前还没有对话记录，发送一条消息后即可使用".to_owned()
+            crate::t!("当前还没有对话记录，发送一条消息后即可使用").to_owned()
         }
         _ => return None,
     })
@@ -2701,7 +3100,13 @@ fn reload(chat: &mut crate::Chat, catalog: &mut Catalog) -> Result<String> {
 
 /// The `/reload` report: how many of each the session can see after rereading.
 fn reloaded(models: usize, skills: usize, agents: usize, custom: usize) -> String {
-    format!("已重载配置：{models} 模型 · {skills} 技能 · {agents} Agent · {custom} 自定义命令")
+    crate::t!(
+        "已重载配置：{models} 模型 · {skills} 技能 · {agents} Agent · {custom} 自定义命令",
+        models = models,
+        skills = skills,
+        agents = agents,
+        custom = custom
+    )
 }
 
 /// Queues `text` as a user turn; a full queue keeps it in the draft instead.
@@ -2715,7 +3120,7 @@ fn enqueue(
     if queue.len() >= 8 {
         state.draft = text;
         state.cursor = state.draft.len();
-        failure(out, "队列已满（8）；输入已保留，请稍后发送。")?;
+        failure(out, crate::t!("队列已满（8）；输入已保留，请稍后发送。"))?;
         return Ok(());
     }
     queue_job(out, chat, queue, text, |id, prompt| Job::Turn {
@@ -2755,24 +3160,27 @@ fn boost(
 ) -> Result<()> {
     let task = argument.trim();
     if task.is_empty() {
-        return line(out, "用法：/boost <任务>").map_err(Into::into);
+        return line(out, crate::t!("用法：/boost <任务>")).map_err(Into::into);
     }
     if queue.len() >= 8 {
-        return Err("队列已满（8）".into());
+        return Err(crate::t!("队列已满（8）").into());
     }
     let prompt = crate::commands::boost_prompt(task);
     queue_job(
         out,
         chat,
         queue,
-        format!("推进：{task}"),
+        crate::t!("推进：{task}", task = task),
         move |id, _| Job::Boost { id, prompt },
     )?;
     if let Some(effort) = chat.engine.agent().and_then(|agent| agent.effort) {
         let effort = crate::label(effort);
         line(
             out,
-            &format!("当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。"),
+            &crate::t!(
+                "当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。",
+                effort = effort
+            ),
         )?;
     }
     Ok(())
@@ -2786,7 +3194,7 @@ fn copy_index(argument: &str) -> Result<usize> {
             .parse::<usize>()
             .ok()
             .filter(|n| *n >= 1)
-            .ok_or_else(|| "用法：/copy [N]（N 为倒数第 N 条回复）".into()),
+            .ok_or_else(|| crate::t!("用法：/copy [N]（N 为倒数第 N 条回复）").into()),
     }
 }
 
@@ -2887,22 +3295,26 @@ fn help_lines(state: &State, query: &str) -> Vec<String> {
         table
             .iter()
             .filter(|(_, name, description)| {
-                name.to_lowercase().contains(&lower) || description.to_lowercase().contains(&lower)
+                name.to_lowercase().contains(&lower)
+                    || crate::i18n::text(description)
+                        .to_lowercase()
+                        .contains(&lower)
             })
             .collect()
     };
     let mut lines: Vec<String> = matches
         .iter()
-        .map(|(_, name, description)| format!("{name}  {description}"))
+        .map(|(_, name, description)| format!("{name}  {}", crate::i18n::text(description)))
         .collect();
     if query.is_empty() && !state.snapshot && table.len() > DEFAULT_HELP_COUNT {
-        lines.push(format!(
+        let hidden = table.len() - DEFAULT_HELP_COUNT;
+        lines.push(crate::t!(
             "另有 {} 条命令未列出；输入 /help 关键词 筛选，/help / 列出全部。",
-            table.len() - DEFAULT_HELP_COUNT
+            hidden
         ));
     }
     if lines.is_empty() {
-        lines.push(format!("没有匹配“{query}”的命令。"));
+        lines.push(crate::t!("没有匹配“{query}”的命令。", query = query));
     }
     lines
 }
@@ -2910,9 +3322,10 @@ fn help_lines(state: &State, query: &str) -> Vec<String> {
 /// The `general` tab of the help panel: which Lyon this is, what it talks to
 /// and where it runs. Without a live session the rows describe the preview.
 fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
-    let mut lines = vec![format!(
+    let version = env!("CARGO_PKG_VERSION");
+    let mut lines = vec![crate::t!(
         "Lyon {} · 在终端读写代码、运行命令的编码助手",
-        env!("CARGO_PKG_VERSION")
+        version
     )];
     match chat {
         Some(chat) => {
@@ -2921,35 +3334,39 @@ fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
                 .agent
                 .as_ref()
                 .map_or_else(String::new, |agent| format!(" · Agent {}", agent.name));
-            lines.push(format!(
+            lines.push(crate::t!(
                 "模型 {}{agent} · 推理 {} · 思考 {}",
                 chat.engine.model().name,
+                agent,
                 crate::label(chat.settings.effort),
                 if chat.settings.thinking { "on" } else { "off" }
             ));
-            lines.push(format!(
+            lines.push(crate::t!(
                 "工作目录 {}",
-                crate::directory(Some(chat)).display()
+                crate::platform::display_path(&crate::directory(Some(chat)))
             ));
-            lines.push(format!(
+            lines.push(crate::t!(
                 "会话 {}",
                 chat.id
                     .as_deref()
                     .map(safe)
-                    .unwrap_or_else(|| "未创建".into())
+                    .unwrap_or_else(|| crate::t!("未创建").into())
             ));
-            lines.push(format!("权限 {}", crate::permissions(&chat.settings)));
+            lines.push(crate::t!("权限 {}", crate::permissions(&chat.settings)));
         }
         None => {
-            lines.push("模型 未连接 · /connect 选择".into());
-            lines.push(format!("工作目录 {}", crate::directory(None).display()));
-            lines.push("预览模式：命令只展示，不发送".into());
+            lines.push(crate::t!("模型 未连接 · /connect 选择").into());
+            lines.push(crate::t!(
+                "工作目录 {}",
+                crate::platform::display_path(&crate::directory(None))
+            ));
+            lines.push(crate::t!("预览模式：命令只展示，不发送").into());
         }
     }
     lines.push(if chat.is_some() {
-        "输入 / 浏览命令 · ? 打印快捷键".into()
+        crate::t!("输入 / 浏览命令 · ? 打印快捷键").into()
     } else {
-        "输入 / 浏览命令".into()
+        crate::t!("输入 / 浏览命令").into()
     });
     lines
 }
@@ -2979,13 +3396,13 @@ fn open_help(state: &mut State, chat: Option<&crate::Chat>) {
 fn help_hint(tab: HelpTab, row: Option<&str>, width: usize) -> String {
     let open = format!("[{}]", tab.name());
     if let Some(row) = row {
-        return format!("{open} · {row} · Esc 返回");
+        return crate::t!("{open} · {row} · Esc 返回", open = open, row = row);
     }
-    let full = format!("命令帮助 {} ←/→/Tab 切换 · Esc 返回", tab.strip());
+    let full = crate::t!("命令帮助 {} ←/→/Tab 切换 · Esc 返回", tab.strip());
     if full.width() <= width {
         full
     } else {
-        format!("{open} ←/→/Tab 切换 · Esc 返回")
+        crate::t!("{open} ←/→/Tab 切换 · Esc 返回", open = open)
     }
 }
 
@@ -2993,9 +3410,61 @@ fn open_picker(state: &mut State, picker: Picker) {
     state.selected = picker
         .items
         .iter()
-        .position(|item| item.note == "当前")
+        .position(|item| item.note == crate::t!("当前"))
         .unwrap_or(0);
     state.picker = Some(picker);
+}
+
+/// `/language [code]`: no code opens the 12-language picker, a code switches at once
+/// and persists the choice under `<config_root>/language`.
+fn language_command(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    argument: &str,
+    color: bool,
+) -> Result<()> {
+    language_command_with(out, state, argument, color, |lang| {
+        crate::i18n::set(lang);
+        crate::i18n::save(lang)
+    })
+}
+
+fn language_command_with(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    argument: &str,
+    color: bool,
+    commit: impl FnOnce(crate::i18n::Lang) -> Result<()>,
+) -> Result<()> {
+    let code = argument.trim();
+    if code.is_empty() {
+        if color {
+            state.picker = Some(Picker::languages(crate::i18n::current()));
+            state.selected = state
+                .picker
+                .as_ref()
+                .and_then(|picker| {
+                    picker
+                        .items
+                        .iter()
+                        .position(|item| item.note == crate::t!("当前"))
+                })
+                .unwrap_or(0);
+            return Ok(());
+        }
+        return line(out, crate::t!("用法：/language 代码 | /lang")).map_err(Into::into);
+    }
+    let Some(lang) = crate::i18n::Lang::parse(code) else {
+        let code = safe(code);
+        return Err(crate::t!("未知语言：{code}", code = code).into());
+    };
+    let label = lang.label();
+    let saved = commit(lang);
+    line(out, &crate::t!("已切换界面语言：{label}", label = label))?;
+    if let Err(error) = saved {
+        failure(out, &crate::t!("语言保存失败：{error}", error = error))?;
+    }
+    Ok(())
 }
 
 fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str) -> Result<()> {
@@ -3005,7 +3474,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
             state,
             Picker::setting(
                 "/themes",
-                "终端主题",
+                crate::t!("终端主题"),
                 &["default", "ocean", "mono"],
                 current,
             ),
@@ -3017,22 +3486,19 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
             state.theme = theme;
             line(
                 out,
-                &format!("已切换主题 {}，提示符和菜单高亮随之变化。", theme.name()),
+                &crate::t!("已切换主题 {}，提示符和菜单高亮随之变化。", theme.name()),
             )?;
         }
         None if argument.trim().is_empty() => line(
             out,
-            &format!(
+            &crate::t!(
                 "当前主题 {}。可选：default（蓝）· ocean（海蓝）· mono（单色）。用法：/themes 名称",
                 state.theme.name()
             ),
         )?,
         None => {
-            return Err(format!(
-                "未知主题 {}；可选 default · ocean · mono",
-                safe(argument.trim())
-            )
-            .into());
+            let argument = safe(argument.trim());
+            return Err(crate::t!("未知主题 {}；可选 default · ocean · mono", argument).into());
         }
     }
     Ok(())
@@ -3047,7 +3513,7 @@ fn open_profile_picker(
         Ok(choices) if !choices.is_empty() => {
             state.picker = Some(Picker::profiles(choices, current));
         }
-        Ok(_) => line(out, "暂无已配置模型，请输入 /connect 接入供应商")?,
+        Ok(_) => line(out, crate::t!("暂无已配置模型，请输入 /connect 接入供应商"))?,
         Err(error) => failure(out, &error.to_string())?,
     }
     Ok(())
@@ -3061,10 +3527,10 @@ fn title_command(
     color: bool,
 ) -> Result<()> {
     match argument {
-        "on" if !color => return Err("纯文本模式不支持终端标题。".into()),
+        "on" if !color => return Err(crate::t!("纯文本模式不支持终端标题。").into()),
         "on" => {
             state.title = true;
-            line(out, "已开启终端标题。")?;
+            line(out, crate::t!("已开启终端标题。"))?;
         }
         "off" => {
             state.title = false;
@@ -3072,16 +3538,16 @@ fn title_command(
                 write!(out, "\x1b]0;\x07")?;
             }
             state.title_text.clear();
-            line(out, "已关闭终端标题。")?;
+            line(out, crate::t!("已关闭终端标题。"))?;
         }
         "" => line(
             out,
-            &format!(
+            &crate::t!(
                 "终端标题：{}。用法：/title on|off",
                 if state.title { "on" } else { "off" }
             ),
         )?,
-        _ => return Err("用法：/title on|off".into()),
+        _ => return Err(crate::t!("用法：/title on|off").into()),
     }
     Ok(())
 }
@@ -3103,7 +3569,10 @@ fn profile_argument(
     match words.as_slice() {
         ["default", name] => {
             crate::profiles::set_default(name)?;
-            line(out, &format!("已将 {name} 设为默认配置，下次启动时使用。"))?;
+            line(
+                out,
+                &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name),
+            )?;
             Ok(None)
         }
         ["remove", name] => {
@@ -3112,22 +3581,31 @@ fn profile_argument(
             if was_default {
                 line(
                     out,
-                    &format!("已移除 {name}，并清除默认配置；密钥文件保留。"),
+                    &crate::t!("已移除 {name}，并清除默认配置；密钥文件保留。", name = name),
                 )?;
             } else {
-                line(out, &format!("已移除 {name}；密钥文件保留。"))?;
+                line(
+                    out,
+                    &crate::t!("已移除 {name}；密钥文件保留。", name = name),
+                )?;
             }
             Ok(None)
         }
         [name] => crate::profiles::resolve(name).map(Some),
-        ["default", ..] => Err("用法：/connect default NAME".into()),
-        ["remove", ..] => Err("用法：/connect remove NAME".into()),
-        _ => Err("用法：/connect NAME | /connect default NAME | /connect remove NAME".into()),
+        ["default", ..] => Err(crate::t!("用法：/connect default NAME").into()),
+        ["remove", ..] => Err(crate::t!("用法：/connect remove NAME").into()),
+        _ => Err(
+            crate::t!("用法：/connect NAME | /connect default NAME | /connect remove NAME").into(),
+        ),
     }
 }
 
 fn finish_connect(state: &mut State) -> Result<crate::model::Model> {
-    state.connect.take().ok_or("接入已取消")?.save()
+    state
+        .connect
+        .take()
+        .ok_or_else(|| crate::t!("接入已取消"))?
+        .save()
 }
 
 fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<bool> {
@@ -3140,7 +3618,10 @@ fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Resul
         out.restore()?;
         failure(
             out,
-            &format!("发现模型失败：{error}；可直接输入模型 ID 保存。"),
+            &crate::t!(
+                "发现模型失败：{error}；可直接输入模型 ID 保存。",
+                error = error
+            ),
         )?;
     }
     Ok(true)
@@ -3190,7 +3671,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
     let mut pending: Vec<(u64, String)> = Vec::new();
     loop {
         if shutdown.is_finished() {
-            return Err("已终止".into());
+            return Err(crate::t!("已终止").into());
         }
         let mut redraw = input_changed
             || state.connect.as_ref().is_some_and(Connect::discovering)
@@ -3325,13 +3806,14 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             && state.question.is_none()
             && state.connect.is_none()
             && state.mcp.is_none()
+            && state.permissions.is_none()
         {
             close_menu(&mut out, &mut state)?;
             out.restore()?;
             reply.interrupt(&mut out)?;
             while queue.len() < 8 && !pending.is_empty() {
                 let (id, prompt) = pending.remove(0);
-                line(&mut out, &format!("定时任务 #{id} 触发"))?;
+                line(&mut out, &crate::t!("定时任务 #{id} 触发", id = id))?;
                 enqueue(&mut out, &mut state, &mut chat, &mut queue, prompt)?;
             }
             // The queued prompt starts on the next pass.
@@ -3395,7 +3877,9 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.kind != KeyEventKind::Release =>
             {
-                if state.approval.is_none() && state.mcp.take().is_some() {
+                if state.approval.is_none()
+                    && (state.mcp.take().is_some() || state.permissions.take().is_some())
+                {
                     state.selected = 0;
                     continue;
                 }
@@ -3411,14 +3895,14 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     reply.finish(&mut out)?;
                     match chat.runtime.block_on(&mut active.task) {
                         Err(e) if !e.is_cancelled() => failure(&mut out, &e.to_string())?,
-                        _ => line(&mut out, "已取消当前任务。")?,
+                        _ => line(&mut out, crate::t!("已取消当前任务。"))?,
                     }
                     state.status.clear();
                     state.approval = None;
                     state.question = None;
                     continue;
                 }
-                if state.mcp.take().is_some() {
+                if state.mcp.take().is_some() || state.permissions.take().is_some() {
                     state.selected = 0;
                     continue;
                 }
@@ -3427,7 +3911,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     to_bottom(&mut out, &mut state)?;
                     close_menu(&mut out, &mut state)?;
                     out.restore()?;
-                    line(&mut out, "已取消 MCP 发现。")?;
+                    line(&mut out, crate::t!("已取消 MCP 发现。"))?;
                     continue;
                 }
                 if state.connect.take().is_some() {
@@ -3457,7 +3941,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     // highlight moved to is printed instead.
                     transcript(
                         &mut out,
-                        &format!("> {}", APPROVAL_CHOICES[state.approval_selected].0),
+                        &format!(
+                            "> {}",
+                            crate::i18n::text(APPROVAL_CHOICES[state.approval_selected].0)
+                        ),
                     )?;
                 }
                 if let Some((selected, rows, input)) = asked {
@@ -3537,8 +4024,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         return Ok(());
                     };
                     let note = match &answer {
-                        Some(text) => format!("已回答：{text}"),
-                        None => "已取消提问".to_owned(),
+                        Some(text) => {
+                            crate::t!("已回答：{text}", text = text)
+                        }
+                        None => crate::t!("已取消提问").to_owned(),
                     };
                     let _ = reply.send(answer);
                     line(&mut out, &note)?;
@@ -3554,8 +4043,21 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     state.idle = crate::idle_label(Some(&chat));
                     line(
                         &mut out,
-                        &format!("已切换模式：{}", crate::label(chat.settings.execution)),
+                        &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)),
                     )?;
+                    return Ok(());
+                }
+                Action::Permissions(permissions, notice) => {
+                    chat.settings.permissions = permissions;
+                    if permissions.mode == crate::permissions::Mode::Plan {
+                        chat.settings.execution = crate::Execution::Plan;
+                    } else if chat.settings.execution == crate::Execution::Plan {
+                        chat.settings.execution = crate::Execution::Auto;
+                    }
+                    chat.engine = chat.engine.clone().options(&chat.settings);
+                    state.status.clear();
+                    state.idle = crate::idle_label(Some(&chat));
+                    line(&mut out, &notice)?;
                     return Ok(());
                 }
                 Action::CheatSheet => {
@@ -3621,23 +4123,25 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             match command {
                 Command::Exit => (),
                 Command::Status => {
+                    let session = chat
+                        .id
+                        .as_deref()
+                        .map(safe)
+                        .unwrap_or_else(|| crate::t!("未创建").into());
+                    let state_text = if running.is_some() {
+                        crate::t!("运行中")
+                    } else {
+                        crate::t!("空闲")
+                    };
                     line(
                         &mut out,
-                        &format!(
-                            "会话：{} · {} · 排队 {}",
-                            chat.id
-                                .as_deref()
-                                .map(safe)
-                                .unwrap_or_else(|| "未创建".into()),
-                            if running.is_some() {
-                                "运行中"
-                            } else {
-                                "空闲"
-                            },
-                            queue.len()
-                        ),
+                        &crate::t!("会话：{} · {} · 排队 {}", session, state_text, queue.len()),
                     )?;
                     extra(&mut out, &mut chat, "/settings", "", busy)?;
+                }
+                Command::Local("/language") => {
+                    language_command(&mut out, &mut state, &argument, color)?;
+                    state.idle = crate::idle_label(Some(&chat));
                 }
                 Command::Local("/mcps" | "/mcp") if argument.is_empty() && color => {
                     let path = crate::mcp::path()?;
@@ -3657,16 +4161,20 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     {
                         task.abort();
                     }
-                    line(&mut out, "正在发现 MCP 工具…")?;
+                    line(&mut out, crate::t!("正在发现 MCP 工具…"))?;
                 }
                 Command::Local("/mcp") => extra(&mut out, &mut chat, "/mcps", &argument, busy)?,
+                Command::Local("/permissions") if argument.is_empty() && color => {
+                    state.permissions = Some(PermissionPanel::open(&chat));
+                    state.selected = 0;
+                }
                 Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
                     let current = crate::label(chat.settings.effort);
                     open_picker(
                         &mut state,
                         Picker::setting(
                             "/effort",
-                            "推理强度",
+                            crate::t!("推理强度"),
                             &["none", "low", "medium", "high", "max"],
                             &current,
                         ),
@@ -3686,11 +4194,12 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         .agent
                         .as_ref()
                         .map_or("off", |agent| agent.name.as_str());
-                    let mut picker = Picker::setting("/agents", "选择 Agent", &["off"], current);
+                    let mut picker =
+                        Picker::setting("/agents", crate::t!("选择 Agent"), &["off"], current);
                     picker.items[0].label = "default".into();
                     picker.items.extend(agents.into_iter().map(|agent| Choice {
                         note: if agent.name == current {
-                            "当前".into()
+                            crate::t!("当前").to_owned()
                         } else {
                             agent.description
                         },
@@ -3700,7 +4209,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     open_picker(&mut state, picker);
                 }
                 Command::Local("/project" | "/projects") if color && argument.is_empty() => {
-                    let mut picker = Picker::setting("/project", "近期项目", &[], "");
+                    let mut picker = Picker::setting("/project", crate::t!("近期项目"), &[], "");
                     picker.items = chat
                         .runtime
                         .block_on(chat.store.projects())?
@@ -3712,7 +4221,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         })
                         .map(|path| Choice {
                             note: if std::path::Path::new(&path) == chat.settings.root {
-                                "当前".into()
+                                crate::t!("当前").to_owned()
                             } else {
                                 String::new()
                             },
@@ -3721,20 +4230,22 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         })
                         .collect();
                     if picker.items.is_empty() {
-                        line(&mut out, "尚无可打开的近期项目。用法：/project 目录")?;
+                        line(
+                            &mut out,
+                            crate::t!("尚无可打开的近期项目。用法：/project 目录"),
+                        )?;
                     } else {
                         open_picker(&mut state, picker);
                     }
                 }
-                Command::Local(
-                    name @ ("/hooks" | "/permissions" | "/context" | "/diff" | "/tasks" | "/debug"),
-                ) if color && argument.is_empty() => {
+                Command::Local(name @ ("/hooks" | "/context" | "/diff" | "/tasks" | "/debug"))
+                    if color && argument.is_empty() =>
+                {
                     let title = match name {
                         "/hooks" => "Hooks",
-                        "/permissions" => "当前权限（只读）",
-                        "/context" => "上下文",
-                        "/diff" => "工作区变更",
-                        "/debug" => "本地诊断",
+                        "/context" => crate::t!("上下文"),
+                        "/diff" => crate::t!("工作区变更"),
+                        "/debug" => crate::t!("本地诊断"),
                         _ => "Tasks",
                     };
                     let text = crate::commands::execute(&mut chat, name, &argument, busy)?;
@@ -3747,7 +4258,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     )?;
                     let list = crate::context::skill_list(&tools);
                     if list.is_empty() {
-                        line(&mut out, "未找到 SKILL.md")?;
+                        line(&mut out, crate::t!("未找到 SKILL.md"))?;
                     } else {
                         state.picker = Some(Picker::skills(list, argument));
                         state.selected = 0;
@@ -3763,11 +4274,17 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Local(name) => extra(&mut out, &mut chat, name, &argument, busy)?,
                 Command::Timeline => {
-                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    let id = chat
+                        .id
+                        .as_deref()
+                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
                 }
                 Command::Connect | Command::Models if busy => {
-                    line(&mut out, "请等待队列完成或取消当前任务后切换模型。")?;
+                    line(
+                        &mut out,
+                        crate::t!("请等待队列完成或取消当前任务后切换模型。"),
+                    )?;
                 }
                 Command::Models if argument.is_empty() => {
                     let current = chat.engine.model().profile;
@@ -3796,7 +4313,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                         queue!(out, cursor::SavePosition)?;
                     } else {
-                        line(&mut out, "已清理当前输入，滚动历史保留。")?;
+                        line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?;
                     }
                 }
                 Command::List => {
@@ -3807,19 +4324,22 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                 }
                 Command::New | Command::Resume | Command::Continue if busy => {
-                    line(&mut out, "请等待队列完成或取消当前任务后切换会话。")?;
+                    line(
+                        &mut out,
+                        crate::t!("请等待队列完成或取消当前任务后切换会话。"),
+                    )?;
                 }
                 Command::New => {
                     let id = chat
                         .runtime
                         .block_on(chat.store.create(&session_title(&argument)))?;
-                    line(&mut out, &format!("新会话：{}", safe(&id)))?;
+                    line(&mut out, &crate::t!("新会话：{}", safe(&id)))?;
                     chat.id = Some(id);
                 }
                 Command::Resume if argument.is_empty() => {
                     let sessions = chat.runtime.block_on(chat.store.list())?;
                     if sessions.is_empty() {
-                        return Err("没有可恢复的会话".into());
+                        return Err(crate::t!("没有可恢复的会话").into());
                     }
                     let pinned = chat.store.pinned()?;
                     state.picker = Some(Picker::sessions(sessions, chat.id.as_deref(), &pinned));
@@ -3830,18 +4350,21 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                             .block_on(chat.store.list())?
                             .into_iter()
                             .next()
-                            .ok_or("没有可恢复的会话")?
+                            .ok_or_else(|| crate::t!("没有可恢复的会话"))?
                             .0
                     } else {
                         argument
                     };
                     let messages = chat.runtime.block_on(chat.store.load(&id))?;
                     show_messages(&mut out, &messages)?;
-                    line(&mut out, &format!("已恢复：{}", safe(&id)))?;
+                    line(&mut out, &crate::t!("已恢复：{}", safe(&id)))?;
                     chat.id = Some(id);
                 }
                 Command::History => {
-                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    let id = chat
+                        .id
+                        .as_deref()
+                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
                     let prompts = messages
                         .iter()
@@ -3856,43 +4379,50 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         index: 0,
                     });
                 }
-                Command::Copy if !color => return Err("纯文本模式不支持 OSC 52 复制".into()),
+                Command::Copy if !color => {
+                    return Err(crate::t!("纯文本模式不支持 OSC 52 复制").into());
+                }
                 Command::Copy => {
                     let index = copy_index(&argument)?;
-                    let id = chat.id.as_deref().ok_or("尚无当前会话")?;
+                    let id = chat
+                        .id
+                        .as_deref()
+                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
-                    let text = safe(nth_reply(&messages, index).ok_or("没有可复制的回复")?);
+                    let text = safe(
+                        nth_reply(&messages, index).ok_or_else(|| crate::t!("没有可复制的回复"))?,
+                    );
                     if local_copy(&text, CLIPBOARD_PROGRAMS) {
-                        line(&mut out, "已复制到系统剪贴板。")?;
+                        line(&mut out, crate::t!("已复制到系统剪贴板。"))?;
                     } else {
                         if text.len() > 74000 {
-                            return Err("回复超过终端复制上限，请选择文本复制".into());
+                            return Err(crate::t!("回复超过终端复制上限，请选择文本复制").into());
                         }
                         execute!(
                             out,
                             crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
                         )?;
-                        line(&mut out, "已向终端发送复制请求。")?;
+                        line(&mut out, crate::t!("已向终端发送复制请求。"))?;
                     }
                 }
                 Command::Compact => {
-                    let id = chat.id.clone().ok_or("尚无当前会话")?;
+                    let id = chat.id.clone().ok_or_else(|| crate::t!("尚无当前会话"))?;
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     queue.push_back(Job::Compact { id });
-                    line(&mut out, "压缩已排队。")?;
+                    line(&mut out, crate::t!("压缩已排队。"))?;
                 }
                 Command::Plan => {
                     let task = argument.trim();
                     if task.is_empty() {
-                        return Err("用法：/plan 任务".into());
+                        return Err(crate::t!("用法：/plan 任务").into());
                     }
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     let id = get_or_create_session(&mut chat, task)?;
-                    user_line(&mut out, &format!("计划：{task}"))?;
+                    user_line(&mut out, &crate::t!("计划：{task}", task = task))?;
                     chat.settings.files.clear();
                     queue.push_back(Job::Plan {
                         id,
@@ -3902,13 +4432,13 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 Command::Goal => {
                     let task = argument.trim();
                     if task.is_empty() {
-                        return Err("用法：/goal 目标".into());
+                        return Err(crate::t!("用法：/goal 目标").into());
                     }
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     let id = get_or_create_session(&mut chat, task)?;
-                    user_line(&mut out, &format!("目标：{task}"))?;
+                    user_line(&mut out, &crate::t!("目标：{task}", task = task))?;
                     queue.push_back(Job::Turn {
                         id,
                         prompt: goal_prompt(task),
@@ -3916,13 +4446,13 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Review => {
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     if chat.settings.tools.is_none() {
-                        return Err("请先启用 --allow-read".into());
+                        return Err(crate::t!("请先启用 --allow-read").into());
                     }
-                    let id = get_or_create_session(&mut chat, "代码审查")?;
-                    user_line(&mut out, "审查当前改动")?;
+                    let id = get_or_create_session(&mut chat, crate::t!("代码审查"))?;
+                    user_line(&mut out, crate::t!("审查当前改动"))?;
                     queue.push_back(Job::Review {
                         id,
                         root: chat.settings.root.clone(),
@@ -3931,14 +4461,15 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 Command::Btw => {
                     let prompt = argument.trim();
                     if prompt.is_empty() {
-                        return Err("用法：/btw 问题".into());
+                        return Err(crate::t!("用法：/btw 问题").into());
                     }
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
+                    let prompt = safe(prompt);
                     line(
                         &mut out,
-                        &format!("旁问（独立回答，不写入会话）：{}", safe(prompt)),
+                        &crate::t!("旁问（独立回答，不写入会话）：{}", prompt),
                     )?;
                     queue.push_back(Job::SideQuestion {
                         prompt: prompt.to_owned(),
@@ -3946,13 +4477,13 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Command::Init => {
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     queue_job(
                         &mut out,
                         &mut chat,
                         &mut queue,
-                        "初始化：分析仓库并生成或更新 LYON.md".to_owned(),
+                        crate::t!("初始化：分析仓库并生成或更新 LYON.md").to_owned(),
                         |id, _| Job::Turn {
                             id,
                             prompt: crate::commands::init_prompt(),
@@ -3969,14 +4500,14 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         }
                     };
                     if queue.len() >= 8 {
-                        return Err("队列已满（8）".into());
+                        return Err(crate::t!("队列已满（8）").into());
                     }
                     let prompt = crate::commands::handoff_prompt(&path);
                     queue_job(
                         &mut out,
                         &mut chat,
                         &mut queue,
-                        format!("交接记录：{path}"),
+                        crate::t!("交接记录：{path}", path = path),
                         move |id, _| Job::Turn { id, prompt },
                     )?;
                 }
@@ -3990,13 +4521,16 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 Command::Queue if argument.eq_ignore_ascii_case("clear") => {
                     let count = queue.len();
                     queue.clear();
-                    line(&mut out, &format!("已清空排队（{count} 项）。"))?;
+                    line(
+                        &mut out,
+                        &crate::t!("已清空排队（{count} 项）。", count = count),
+                    )?;
                 }
                 Command::Queue => {
                     if queue.is_empty() {
-                        line(&mut out, "队列为空。")?;
+                        line(&mut out, crate::t!("队列为空。"))?;
                     } else {
-                        line(&mut out, &format!("排队 {} 项：", queue.len()))?;
+                        line(&mut out, &crate::t!("排队 {} 项：", queue.len()))?;
                         for (index, job) in queue.iter().enumerate() {
                             line(&mut out, &format!("{}. {}", index + 1, job.headline()))?;
                         }
@@ -4019,7 +4553,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         }
         if exiting {
             drop(running);
-            line(&mut out, "已退出。")?;
+            line(&mut out, crate::t!("已退出。"))?;
             out.flush()?;
             return Ok(());
         }
@@ -4451,19 +4985,22 @@ fn edited(
         Ok(Exited::Code(0)) => match file.read()? {
             // Exited well and left nothing: the draft is not taken for emptied on
             // purpose.
-            Left::Nothing => line(out, "编辑器没有留下文件；草稿未改动。"),
+            Left::Nothing => line(out, crate::t!("编辑器没有留下文件；草稿未改动。")),
             Left::Text(text, truncated) => {
                 state.fill_draft(text);
                 if truncated {
-                    line(out, "编辑内容超过 64 KiB，已截断。")?;
+                    line(out, crate::t!("编辑内容超过 64 KiB，已截断。"))?;
                 }
-                line(out, "已载入编辑内容，按 Enter 发送。")
+                line(out, crate::t!("已载入编辑内容，按 Enter 发送。"))
             }
         },
-        Ok(Exited::Code(code)) => failure(out, &format!("编辑器以 {code} 退出；草稿未改动。")),
+        Ok(Exited::Code(code)) => failure(
+            out,
+            &crate::t!("编辑器以 {code} 退出；草稿未改动。", code = code),
+        ),
         #[cfg(unix)]
-        Ok(Exited::Stopped) => line(out, "编辑器被挂起，已结束；草稿保持不变。"),
-        Err(error) => failure(out, &format!("无法启动编辑器：{error}")),
+        Ok(Exited::Stopped) => line(out, crate::t!("编辑器被挂起，已结束；草稿保持不变。")),
+        Err(error) => failure(out, &crate::t!("无法启动编辑器：{error}", error = error)),
     }
 }
 
@@ -4764,7 +5301,11 @@ fn click_completion(state: &mut State, _column: u16, row: u16) -> io::Result<()>
     if (top..top + state.menu_rows).contains(&row) {
         let size = page_size(rows);
         let index = state.selected / size * size + usize::from(row - top);
-        if state.picker.is_some() || state.connect.is_some() || state.mcp.is_some() {
+        if state.picker.is_some()
+            || state.connect.is_some()
+            || state.mcp.is_some()
+            || state.permissions.is_some()
+        {
             if index < state.entries().len() {
                 state.selected = index;
             }
@@ -4940,15 +5481,17 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
                 panel.hint(&entries, start + 1, end, height, state.selected),
                 "",
             )
+        } else if let Some(panel) = &state.permissions {
+            (panel.hint(&entries, height, state.selected, width), "")
         } else {
             let hint = match menu {
-                Some(Menu::Mention { .. }) => format!(
+                Some(Menu::Mention { .. }) => crate::t!(
                     "[@ {}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认  Esc 关闭",
                     start + 1,
                     end,
                     entries.len()
                 ),
-                _ => format!(
+                _ => crate::t!(
                     "[{}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认",
                     start + 1,
                     end,
@@ -4967,25 +5510,35 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
             panel.hint(&entries, start + 1, end, height, state.selected),
             "",
         )
+    } else if let Some(panel) = &state.permissions {
+        (panel.hint(&entries, height, state.selected, width), "")
     } else if entries.is_empty() && state.status.is_empty() {
-        (state.idle.clone(), "就绪")
+        (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
         (format!("[{name}]"), "")
     } else {
         (state.status.clone(), "")
     };
     if state.scroll.is_some() {
-        right = SCROLL_HINT;
+        right = crate::i18n::text(SCROLL_HINT);
     }
     if !right.is_empty() {
         hint = status_line(&hint, right, width);
     }
     if rows >= FOOTER {
-        queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
+        queue!(
+            out,
+            cursor::MoveTo(0, rows - FOOTER),
+            Clear(ClearType::CurrentLine)
+        )?;
         write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
     }
     if rows >= 2 {
-        queue!(out, cursor::MoveTo(0, rows - 1))?;
+        queue!(
+            out,
+            cursor::MoveTo(0, rows - 1),
+            Clear(ClearType::CurrentLine)
+        )?;
         write!(
             out,
             "{}",
@@ -4996,7 +5549,11 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
             )
         )?;
     }
-    queue!(out, cursor::MoveTo(0, rows.saturating_sub(2)))?;
+    queue!(
+        out,
+        cursor::MoveTo(0, rows.saturating_sub(2)),
+        Clear(ClearType::CurrentLine)
+    )?;
     let (text, cursor) = state.prompt();
     let mut available = width.saturating_sub(2);
     let mut start = cursor;
@@ -5076,6 +5633,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             } else {
                 format!(" {name}")
             };
+            queue!(out, Clear(ClearType::CurrentLine))?;
             if selected && let Some(code) = theme.highlight(color) {
                 write!(out, "{code}")?;
             }
@@ -5104,15 +5662,17 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
                 panel.hint(&entries, start + 1, end, height, state.selected),
                 "",
             )
+        } else if let Some(panel) = &state.permissions {
+            (panel.hint(&entries, height, state.selected, width), "")
         } else {
             let hint = match menu {
-                Some(Menu::Mention { .. }) => format!(
+                Some(Menu::Mention { .. }) => crate::t!(
                     "[@ {}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认  Esc 关闭",
                     start + 1,
                     end,
                     entries.len()
                 ),
-                _ => format!(
+                _ => crate::t!(
                     "[{}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认",
                     start + 1,
                     end,
@@ -5131,8 +5691,10 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             panel.hint(&entries, start + 1, end, height, state.selected),
             "",
         )
+    } else if let Some(panel) = &state.permissions {
+        (panel.hint(&entries, height, state.selected, width), "")
     } else if entries.is_empty() && state.status.is_empty() {
-        (state.idle.clone(), "就绪")
+        (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
         (format!("[{name}]"), "")
     } else {
@@ -5141,6 +5703,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     if !right.is_empty() {
         hint = status_line(&hint, right, width);
     }
+    queue!(out, Clear(ClearType::CurrentLine))?;
     write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
     let (text, cursor) = state.prompt();
     let mut available = width.saturating_sub(2);
@@ -5154,6 +5717,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         start_idx = i;
     }
     let visible = text[start_idx..].replace('\n', "↵");
+    queue!(out, Clear(ClearType::CurrentLine))?;
     if let Some(code) = state.display_theme().prompt(color) {
         write!(out, "{code}")?;
     }
@@ -5165,6 +5729,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     let hint = safe(&hint).replace(['\n', '\t'], " ");
     let hint = clip(&hint, width);
     out.inline_hint_width = hint.width();
+    queue!(out, Clear(ClearType::CurrentLine))?;
     write!(out, "{}", styled(hint, "2", color))?;
     let cursor_column = 2 + text[start_idx..cursor]
         .chars()
@@ -5256,6 +5821,19 @@ fn list_rows(
     execute!(out, cursor::Hide)
 }
 
+/// The three approval choices in the current interface language; the order matches
+/// [`APPROVAL_CHOICES`] so the row index still selects the decision.
+fn approval_choices() -> [(&'static str, &'static str); 3] {
+    [
+        (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),
+        (
+            crate::t!("2. 本会话允许同类"),
+            crate::t!("本会话内自动放行同类工具"),
+        ),
+        (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
+    ]
+}
+
 fn approval_rows(
     out: &mut Screen<impl Write>,
     view: &ListView,
@@ -5264,7 +5842,7 @@ fn approval_rows(
     rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    list_rows(out, view, &APPROVAL_CHOICES, color, theme, rows, width)
+    list_rows(out, view, &approval_choices(), color, theme, rows, width)
 }
 
 /// A list prompt in Inline mode: the same rows as Alternate mode written one after
@@ -5321,7 +5899,7 @@ fn approval_inline(
     theme: Theme,
     width: usize,
 ) -> io::Result<()> {
-    list_inline(out, view, &APPROVAL_CHOICES, color, theme, width)
+    list_inline(out, view, &approval_choices(), color, theme, width)
 }
 
 fn status_line(label: &str, right: &str, width: usize) -> String {
@@ -5335,11 +5913,9 @@ fn status_line(label: &str, right: &str, width: usize) -> String {
 
 fn approval_head(tool: &str, summary: &str) -> String {
     let one_line = |text: &str| safe(text).split_whitespace().collect::<Vec<_>>().join(" ");
-    format!(
-        "需要授权：{} ({})",
-        one_line(tool),
-        safe(summary).replace(['\n', '\t'], " ")
-    )
+    let tool = one_line(tool);
+    let summary = safe(summary).replace(['\n', '\t'], " ");
+    crate::t!("需要授权：{} ({})", tool, summary)
 }
 
 /// What Enter sends for the highlighted row.
@@ -5381,7 +5957,7 @@ fn list_view(
         selected,
         page: pages[*page].clone(),
         hint: if paged {
-            format!("{hint}{APPROVAL_PAGES}")
+            format!("{hint}{}", crate::i18n::text(APPROVAL_PAGES))
         } else {
             hint.to_owned()
         },
@@ -5400,7 +5976,7 @@ fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
         &approval_head(&approval.name, &approval.summary),
         &mut state.approval_page,
         state.approval_selected,
-        APPROVAL_HINT,
+        crate::i18n::text(APPROVAL_HINT),
         safe(&state.status),
         width,
         true,
@@ -5415,11 +5991,14 @@ fn question_head(question: &str) -> String {
 /// The hint under the question: the keys of the list for its mode, or of the input.
 fn question_hint(multi: bool, options: usize, input: bool) -> String {
     if input {
-        QUESTION_HINT_INPUT.to_owned()
+        crate::i18n::text(QUESTION_HINT_INPUT).to_owned()
     } else if multi {
-        QUESTION_HINT_MULTI.to_owned()
+        crate::i18n::text(QUESTION_HINT_MULTI).to_owned()
     } else {
-        format!("↑↓ 选择 · Enter 确认 · 1-{options} 快捷 · Esc 取消")
+        crate::t!(
+            "↑↓ 选择 · Enter 确认 · 1-{options} 快捷 · Esc 取消",
+            options = options
+        )
     }
 }
 
@@ -5472,8 +6051,12 @@ fn question_plain(question: &str, options: &[String], multi: bool, width: usize)
     }
     rows.extend(wrap(
         &row_text(
-            &format!("{}. {QUESTION_CUSTOM}", options.len() + 1),
-            QUESTION_CUSTOM_NOTE,
+            &format!(
+                "{}. {}",
+                options.len() + 1,
+                crate::i18n::text(QUESTION_CUSTOM)
+            ),
+            crate::i18n::text(QUESTION_CUSTOM_NOTE),
         ),
         width,
     ));
@@ -5500,7 +6083,7 @@ fn question_plain_note(
     };
     let list_hint = question_hint(question.multi, question.options.len(), false);
     match (state.question_input.as_deref(), input_before) {
-        (Some(_), None) => transcript(out, QUESTION_HINT_INPUT),
+        (Some(_), None) => transcript(out, crate::i18n::text(QUESTION_HINT_INPUT)),
         // Typing: `plain_input` echoes the text in place of the prompt.
         (Some(_), Some(_)) => Ok(()),
         (None, None) => {
@@ -5528,10 +6111,10 @@ fn question_plain_note(
 /// hint carries no paging suffix.
 fn approval_plain(tool: &str, summary: &str, width: usize) -> Vec<String> {
     let mut rows = wrap(&approval_head(tool, summary), width);
-    for (label, note) in APPROVAL_CHOICES {
+    for (label, note) in approval_choices() {
         rows.extend(wrap(&format!("{label}  {note}"), width));
     }
-    rows.extend(wrap(APPROVAL_HINT, width));
+    rows.extend(wrap(crate::i18n::text(APPROVAL_HINT), width));
     rows
 }
 
@@ -5546,9 +6129,13 @@ fn approval_cells(hint: &str, width: usize, max: usize) -> Vec<String> {
 fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
     let name = safe(name);
     match decision {
-        crate::engine::Decision::Once => format!("已允许一次：{name}"),
-        crate::engine::Decision::Session => format!("本会话允许同类：{name}"),
-        crate::engine::Decision::Deny => format!("已拒绝：{name}"),
+        crate::engine::Decision::Once => {
+            crate::t!("已允许一次：{name}", name = name)
+        }
+        crate::engine::Decision::Session => {
+            crate::t!("本会话允许同类：{name}", name = name)
+        }
+        crate::engine::Decision::Deny => crate::t!("已拒绝：{name}", name = name),
     }
 }
 
@@ -5824,7 +6411,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 Ok(model) => {
                     line(
                         &mut out,
-                        &format!(
+                        &crate::t!(
                             "已选择 {}，下次发送时使用。",
                             model.profile.as_deref().unwrap_or(&model.name)
                         ),
@@ -5845,7 +6432,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     if argument.is_empty() {
                         state.fill_draft(prompt);
                     } else {
-                        line(&mut out, &format!("仅预览，未发送：{prompt}"))?;
+                        line(
+                            &mut out,
+                            &crate::t!("仅预览，未发送：{prompt}", prompt = prompt),
+                        )?;
                     }
                     continue;
                 }
@@ -5854,7 +6444,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     if argument.is_empty() {
                         state.fill_draft(prompt);
                     } else {
-                        line(&mut out, &format!("仅预览，未发送：{prompt}"))?;
+                        line(
+                            &mut out,
+                            &crate::t!("仅预览，未发送：{prompt}", prompt = prompt),
+                        )?;
                     }
                     continue;
                 }
@@ -5865,14 +6458,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 }
             },
             Action::Preview(text) if !text.is_empty() => {
-                line(&mut out, &format!("仅预览，未发送：{text}"))?;
+                line(&mut out, &crate::t!("仅预览，未发送：{text}", text = text))?;
                 continue;
             }
             _ => continue,
         };
         match command {
             Command::Exit => {
-                line(&mut out, "已退出。")?;
+                line(&mut out, crate::t!("已退出。"))?;
                 out.flush()?;
                 return Ok(None);
             }
@@ -5886,14 +6479,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                         cursor::SavePosition
                     )?;
                 } else {
-                    line(&mut out, "已清理当前输入，滚动历史保留。")?;
+                    line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?;
                 }
             }
             Command::Help if argument.is_empty() && out.color && !state.snapshot => {
                 open_help(&mut state, None);
             }
             Command::Help => {
-                line(&mut out, "可用命令：")?;
+                line(&mut out, crate::t!("可用命令："))?;
                 for text in help_lines(&state, &argument) {
                     line(&mut out, &text)?;
                 }
@@ -5901,7 +6494,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             Command::Connect | Command::Models if db.is_some() => {
                 line(
                     &mut out,
-                    "预览模式不连接模型。请配置 lyon-rust/profiles.json 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL 后启动实时会话。",
+                    crate::t!(
+                        "预览模式不连接模型。请配置 lyon-rust/profiles.json 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL 后启动实时会话。"
+                    ),
                 )?;
             }
             Command::Models if argument.is_empty() => {
@@ -5934,20 +6529,27 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 Ok(None) => (),
                 Err(error) => failure(&mut out, &error.to_string())?,
             },
+            Command::Local("/language") => {
+                let color = out.color;
+                language_command(&mut out, &mut state, &argument, color)?;
+                state.idle = crate::idle_label(None);
+            }
             Command::Themes => theme_command(&mut out, &mut state, &argument)?,
             Command::List => {
                 let mut listing = Vec::new();
                 let result = match db {
                     Some(path) => history::show(path, true, None, None, false, &mut listing),
-                    None => Err("请用 --db 或 LYON_RUST_DB 指定数据库副本".into()),
+                    None => Err(crate::t!("请用 --db 或 LYON_RUST_DB 指定数据库副本").into()),
                 };
                 match result {
-                    Ok(()) if listing.is_empty() => line(&mut out, "当前目录没有会话。")?,
+                    Ok(()) if listing.is_empty() => {
+                        line(&mut out, crate::t!("当前目录没有会话。"))?
+                    }
                     Ok(()) => line(&mut out, &String::from_utf8_lossy(&listing))?,
                     Err(error) => failure(&mut out, &error.to_string())?,
                 }
             }
-            Command::Status => line(&mut out, "预览模式 · 未连接模型")?,
+            Command::Status => line(&mut out, crate::t!("预览模式 · 未连接模型"))?,
             // A plain preview has no store to add worktrees to; the listing is read-only.
             Command::Worktrees if argument.trim().is_empty() || argument.trim() == "list" => {
                 let current = std::env::current_dir()?;
@@ -5965,7 +6567,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             )?,
             _ => line(
                 &mut out,
-                "此命令需要实时会话。请先用 /connect NAME 选择模型。",
+                crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"),
             )?,
         }
     }
@@ -6331,6 +6933,7 @@ mod tests {
                 "/cost",
                 "/settings",
                 "/permissions",
+                "/update",
                 "/pwd",
                 "/pin",
                 "/unpin",
@@ -6344,6 +6947,7 @@ mod tests {
                 "/plugins",
                 "/plugin",
                 "/reload",
+                "/language",
             ]
         );
         for (command, name, description) in COMMANDS {
@@ -6382,7 +6986,7 @@ mod tests {
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
         assert_eq!(
-            names[COMMANDS.len() - 22..],
+            names[COMMANDS.len() - 24..],
             [
                 "/themes",
                 "/add-dir",
@@ -6402,6 +7006,8 @@ mod tests {
                 "/boost",
                 "/schedule",
                 "/title",
+                "/language",
+                "/lang",
                 "/model",
                 "/theme",
                 "/agent",
@@ -6542,8 +7148,8 @@ mod tests {
         }
         assert_eq!(
             help_lines(&state, "别名").len(),
-            6,
-            "every alias is listed: mcp, plugin, skill, hook, agent, q"
+            7,
+            "every alias is listed: mcp, plugin, skill, hook, agent, lang, q"
         );
     }
 
@@ -7693,6 +8299,326 @@ mod tests {
         );
     }
 
+    /// A scratch workspace below the temp dir, resolved: the configuration reader
+    /// refuses a path that passes through a link.
+    fn permissions_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "lyon-terminal-permissions-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    fn permissions_state(
+        root: &Path,
+        cli: crate::permissions::Change,
+        values: crate::permissions::Permissions,
+    ) -> State {
+        State {
+            permissions: Some(PermissionPanel {
+                workspace: root.to_path_buf(),
+                cli,
+                values,
+                edit: None,
+                notice: None,
+                saved: None,
+            }),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn permissions_panel_lists_scopes_then_edits_the_six_fields() -> Result<()> {
+        use crate::permissions::{Level, Mode, Permissions};
+        let root = permissions_root("scopes");
+        let (_rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        chat.settings.permissions = Permissions {
+            mode: Mode::Plan,
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        let mut s = State {
+            permissions: Some(PermissionPanel::open(&chat)),
+            ..State::default()
+        };
+        assert!(
+            s.candidates().is_empty() && s.menu().is_none(),
+            "the panel replaces the slash menu"
+        );
+        let project = crate::permissions::project_path(&root);
+        let entries = s.entries();
+        assert_eq!(entries[0].0, "Project");
+        assert_eq!(
+            entries[0].1,
+            format!("{} · 未创建", crate::platform::display_path(&project))
+        );
+        assert_eq!(entries[1].0, "Global");
+        assert!(
+            entries[1].1.ends_with("已存在")
+                || entries[1].1.ends_with("未创建")
+                || entries[1].1 == "配置目录不可用",
+            "{}",
+            entries[1].1
+        );
+        assert_eq!(
+            (entries[2].0.as_str(), entries[2].1.as_str()),
+            ("Session", "仅本次会话，不写入文件")
+        );
+        let panel = s.permissions.as_ref().unwrap();
+        assert_eq!(
+            panel.hint(&entries, 3, 0, 80),
+            "Permission Config Editor · 选择配置作用域 · ↑/↓ 选择 · Enter 编辑 · Esc 关闭"
+        );
+        assert_eq!(
+            panel.hint(&entries, 3, 2, 64),
+            "Permission Config Editor · ↑/↓ 选择 · Enter 编辑 · Esc 关闭"
+        );
+        assert_eq!(panel.hint(&entries, 0, 2, 64), "[Session] · Esc 关闭");
+        s.insert("/permissions");
+        assert_eq!(s.entries(), entries, "typing does not reach the draft");
+
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        let entries = s.entries();
+        assert_eq!(
+            entries,
+            [
+                ("mode".to_owned(), "[plan]".to_owned()),
+                ("read".to_owned(), "[allow]".to_owned()),
+                ("write".to_owned(), "[ask]".to_owned()),
+                ("shell".to_owned(), "[deny]".to_owned()),
+                ("web".to_owned(), "[ask]".to_owned()),
+                ("mcp".to_owned(), "[ask]".to_owned()),
+            ],
+            "the rows start from what is in force"
+        );
+        let panel = s.permissions.as_ref().unwrap();
+        assert_eq!(panel.edit, Some(Scope::Project));
+        assert_eq!(
+            panel.hint(&entries, 6, 0, 100),
+            "Permission Config Editor · Project · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回"
+        );
+        assert_eq!(
+            panel.hint(&entries, 6, 0, 64),
+            "Project · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存 · Esc 返回"
+        );
+        assert_eq!(panel.hint(&entries, 0, 3, 64), "[shell] · Esc 返回");
+        assert!(!project.exists(), "nothing is written before Enter");
+
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Char(' '));
+        assert_eq!(s.entries()[1].1, "[ask]", "Space cycles forward");
+        key(&mut s, KeyCode::Right);
+        assert_eq!(s.entries()[1].1, "[deny]", "→ cycles forward");
+        key(&mut s, KeyCode::Left);
+        assert_eq!(s.entries()[1].1, "[ask]", "← cycles backward");
+        key(&mut s, KeyCode::Up);
+        key(&mut s, KeyCode::Left);
+        assert_eq!(s.entries()[0].1, "[auto]", "the mode toggles either way");
+        key(&mut s, KeyCode::Right);
+        assert_eq!(s.entries()[0].1, "[plan]");
+        for _ in 0..5 {
+            key(&mut s, KeyCode::Down);
+        }
+        assert_eq!(s.selected, 5);
+        key(&mut s, KeyCode::Right);
+        assert_eq!(s.entries()[5].1, "[deny]");
+
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.entries().len(), 3, "Esc goes back to the scopes");
+        assert_eq!(
+            s.selected, 0,
+            "the scope that was open stays under the cursor"
+        );
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Global));
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.selected, 1, "the step-1 selection is kept");
+        assert_eq!(s.entries()[1].0, "Global");
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(
+            s.entries()[1].1,
+            "[ask]",
+            "the working values survive the round trip"
+        );
+
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, None);
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(s.permissions.is_none());
+        assert_eq!(s.selected, 0);
+
+        let mut s = State {
+            permissions: Some(PermissionPanel::open(&chat)),
+            ..State::default()
+        };
+        key(&mut s, KeyCode::Enter);
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                Action::None
+            ) && s.permissions.is_none(),
+            "Ctrl+C closes the panel instead of exiting"
+        );
+        drop(chat);
+        drop(_rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_panel_applies_the_session_and_writes_the_project_file() -> Result<()> {
+        use crate::permissions::{Change, Level, Mode, Permissions};
+        let root = permissions_root("apply");
+        let cli = Change {
+            shell: Some(Level::Deny),
+            ..Change::default()
+        };
+        let values = Permissions {
+            mode: Mode::Plan,
+            write: Level::Allow,
+            shell: Level::Allow,
+            ..Permissions::default()
+        };
+        let project = crate::permissions::project_path(&root);
+
+        let mut s = permissions_state(&root, Change::default(), values);
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.selected, 0);
+        key(&mut s, KeyCode::Char(' '));
+        let Action::Permissions(applied, notice) = key(&mut s, KeyCode::Enter) else {
+            panic!("Session applies the edited values")
+        };
+        assert_eq!(
+            applied,
+            Permissions {
+                mode: Mode::Auto,
+                ..values
+            }
+        );
+        assert_eq!(notice, "已应用会话权限（不写入文件）");
+        assert!(
+            s.permissions.is_none() && !project.exists(),
+            "Session writes nothing"
+        );
+
+        let mut s = permissions_state(&root, cli, values);
+        key(&mut s, KeyCode::Enter);
+        let Action::Permissions(loaded, notice) = key(&mut s, KeyCode::Enter) else {
+            panic!("Project saves")
+        };
+        assert_eq!(
+            notice,
+            "已保存权限配置（Project）并应用；命令行 --allow-* 参数优先于文件"
+        );
+        assert_eq!(
+            Permissions::default().apply(&crate::permissions::read(&project)?),
+            values,
+            "all six fields are written"
+        );
+        assert_eq!(
+            loaded,
+            crate::permissions::load(&root, &cli)?,
+            "the files and the command line are folded again"
+        );
+        assert_eq!(
+            loaded.shell,
+            Level::Deny,
+            "the command line wins over the file"
+        );
+
+        // The Global scope stores the same way wherever its file lives; the real
+        // configuration directory is not touched here.
+        let panel = PermissionPanel {
+            workspace: root.clone(),
+            cli,
+            values,
+            edit: Some(Scope::Global),
+            notice: None,
+            saved: None,
+        };
+        let aside = root.join("aside").join(crate::permissions::FILE);
+        let (loaded, notice) = panel.store(Scope::Global, &aside)?;
+        assert_eq!(
+            notice,
+            "已保存权限配置（Global）并应用；命令行 --allow-* 参数优先于文件"
+        );
+        assert_eq!(
+            Permissions::default().apply(&crate::permissions::read(&aside)?),
+            values
+        );
+        assert_eq!(loaded, crate::permissions::load(&root, &cli)?);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_panel_keeps_the_fields_open_when_the_file_cannot_be_written() -> Result<()> {
+        use crate::permissions::{Change, Permissions};
+        let root = permissions_root("refused");
+        std::fs::write(root.join(".lyon"), "")?;
+        let mut s = permissions_state(&root, Change::default(), Permissions::default());
+        key(&mut s, KeyCode::Enter);
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::None),
+            "a failed save keeps the panel"
+        );
+        let entries = s.entries();
+        let panel = s.permissions.as_ref().unwrap();
+        assert_eq!(panel.edit, Some(Scope::Project));
+        let notice = panel.notice.as_deref().unwrap();
+        assert!(notice.starts_with("保存失败："), "{notice}");
+        let hint = panel.hint(&entries, 6, 0, 200);
+        assert!(
+            hint.starts_with(notice) && hint.ends_with("Esc 返回"),
+            "{hint}"
+        );
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(
+            s.permissions.as_ref().unwrap().notice.is_none(),
+            "the next key clears the notice"
+        );
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, None);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_sits_after_permissions_and_takes_check_as_its_only_argument() {
+        let names: Vec<&str> = COMMANDS.iter().map(|(_, name, _)| *name).collect();
+        let at = names
+            .iter()
+            .position(|name| *name == "/permissions")
+            .unwrap();
+        assert_eq!(names[at + 1], "/update");
+        assert_eq!(COMMANDS[at + 1].2, "检查并更新 Lyon；/update check 只检查");
+        assert_eq!(
+            parse("/update", COMMANDS),
+            Some((Command::Local("/update"), ""))
+        );
+        assert_eq!(
+            parse("/update check", COMMANDS),
+            Some((Command::Local("/update"), "check"))
+        );
+        let mut s = State::default();
+        s.insert("/update");
+        assert_eq!(
+            s.entries()[s.selected].0,
+            "/update",
+            "the exact name ranks first"
+        );
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Local("/update"))
+        ));
+    }
+
     #[test]
     fn profile_argument_rejects_incomplete_forms_before_touching_config() {
         let mut out = Screen::new(Vec::new(), false);
@@ -7853,7 +8779,7 @@ mod tests {
     #[test]
     fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
         let general = vec![
-            "Lyon 0.9.1 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            "Lyon 0.10.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
             "模型 slash-test · 推理 none · 思考 off".to_owned(),
             "工作目录 /tmp/lyon-help".to_owned(),
         ];
@@ -10451,5 +11377,126 @@ mod tests {
 
     fn reply_save(out: &mut Screen<Vec<u8>>) {
         out.save().unwrap();
+    }
+    #[test]
+    fn language_picker_shows_all_languages_and_filters_by_code_or_name() {
+        let picker = Picker::languages(crate::i18n::Lang::Ja);
+        assert_eq!(picker.items.len(), 12);
+        assert_eq!(picker.items[3].key, "ja");
+        assert_eq!(picker.items[3].note, "当前");
+        assert_eq!(picker.items[0].key, "zh-CN");
+        assert!(picker.items[0].note.is_empty());
+        let mut picker = Picker::languages(crate::i18n::Lang::ZhCn);
+        picker.insert("日本語");
+        assert_eq!(picker.matches(), vec![3]);
+        assert_eq!(picker.chosen(0).unwrap().key, "ja");
+        assert_eq!(picker.command("ja"), "/language ja");
+        picker.query.clear();
+        picker.insert("english");
+        assert_eq!(picker.matches(), vec![2]);
+        picker.query.clear();
+        picker.insert("zh-tw");
+        assert_eq!(picker.matches(), vec![1]);
+    }
+
+    #[test]
+    fn language_command_switches_at_once_and_persists_to_the_config_file() {
+        let root = std::env::temp_dir().join(format!("lyon-terminal-lang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("language");
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        let mut out = Screen::new(Vec::new(), false);
+        let mut state = State::default();
+        let mut committed = None;
+        language_command_with(&mut out, &mut state, " ja ", true, |lang| {
+            committed = Some(lang);
+            crate::platform::atomic_config(&file, format!("{}\n", lang.code()).as_bytes())
+        })
+        .unwrap();
+        assert_eq!(committed, Some(crate::i18n::Lang::Ja));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ja\n");
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            text.contains("interface language switched to: ja · 日本語 (Japanese)"),
+            "{text:?}"
+        );
+
+        let mut rejected = None;
+        let mut out = Screen::new(Vec::new(), false);
+        let error = language_command_with(&mut out, &mut state, "xx", true, |lang| {
+            rejected = Some(lang);
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "unknown language: xx");
+        assert_eq!(rejected, None, "an invalid code commits nothing");
+
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let invalid_path = blocker.join("language");
+        let mut out = Screen::new(Vec::new(), false);
+        language_command_with(&mut out, &mut state, "en", true, |lang| {
+            crate::platform::atomic_config(&invalid_path, format!("{}\n", lang.code()).as_bytes())
+        })
+        .unwrap();
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            text.contains("interface language switched to: en"),
+            "{text:?}"
+        );
+        assert!(text.contains("failed to save the language:"), "{text:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_picker_enter_returns_the_language_command() {
+        let mut state = State {
+            picker: Some(Picker::languages(crate::i18n::Lang::ZhCn)),
+            ..State::default()
+        };
+        state.insert("en");
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter),
+            Action::Preview(text) if text == "/language en"
+        ));
+    }
+
+    #[test]
+    fn core_ui_surfaces_follow_the_interface_language() {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        assert_eq!(
+            approval_head("read_file", "src/a\nb"),
+            "authorization needed: read_file (src/a b)"
+        );
+        assert_eq!(
+            decision_note("read_file", &crate::engine::Decision::Once),
+            "allowed once: read_file"
+        );
+        assert_eq!(
+            question_hint(false, 3, false),
+            "↑↓ select · Enter confirm · 1-3 shortcut · Esc cancel"
+        );
+        assert_eq!(
+            question_hint(true, 3, false),
+            "↑↓ select · Space check · Enter submit · Esc cancel"
+        );
+        assert_eq!(
+            question_hint(false, 3, true),
+            "type an answer · Enter submit · Esc back"
+        );
+        let plain = approval_plain("read_file", "src/a", 80);
+        assert!(plain[0].starts_with("authorization needed:"));
+        assert!(plain.iter().any(|row| row.contains("1. Allow once")));
+        let rows = cheat_sheet();
+        assert_eq!(
+            rows[0],
+            crate::i18n::lookup(crate::i18n::Lang::En, "快捷键")
+        );
+        let picker = Picker::languages(crate::i18n::Lang::En);
+        let entries = picker.entries();
+        let hint = picker.hint(&entries, 1, 12, 10, 0);
+        assert!(hint.starts_with("Language · select the interface language"));
     }
 }

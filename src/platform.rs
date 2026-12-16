@@ -6,9 +6,9 @@
 //! handle is asked what it is: a reparse point (a symbolic link or junction) or anything
 //! but the expected kind of entry is refused.
 //!
-//! The process layer lives here as well: the shell a command runs through, the group a
+//! The process layer lives here as well: the shell a command runs through, the tree a
 //! child leads, and the signal that ends this program. The Unix arm of each is the system
-//! call; the Windows arm is built from `std` alone.
+//! call; the Windows arm is built from `std` and the few Win32 calls declared here.
 
 use crate::Result;
 use std::{
@@ -42,6 +42,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
+        io::OwnedHandle,
     },
 };
 
@@ -68,9 +69,18 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const ERROR_DIRECTORY: i32 = 267;
-/// The child leads no group on Windows; this only keeps a console Ctrl+C from reaching it.
+/// Keeps a console Ctrl+C from reaching the child on Windows, where the tree it leads is
+/// a job object, not a group.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+/// `JobObjectExtendedLimitInformation`: the class of information a job's limits go in as.
+#[cfg(windows)]
+#[allow(non_upper_case_globals)]
+const JobObjectExtendedLimitInformation: i32 = 9;
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: the job ends every process in it once its last
+/// handle closes.
+#[cfg(windows)]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
 /// A path component that is a symbolic link, a junction or another reparse point.
 #[cfg(windows)]
@@ -89,10 +99,16 @@ impl std::error::Error for Reparse {}
 
 /// `GetFileInformationByHandle`: the number of names an open file has. Stable `std` keeps
 /// that number behind an unstable API, and NTFS hard links are the same risk as on Unix,
-/// so the one Win32 call is declared here rather than adding a crate for it.
+/// so the one Win32 call is declared here rather than adding a crate for it. The job
+/// object calls below it are here for the same reason: `std` has no job at all.
 #[cfg(windows)]
 mod raw {
-    use std::{ffi::c_void, fs::File, os::windows::io::AsRawHandle};
+    use super::{JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation};
+    use std::{
+        ffi::c_void,
+        fs::File,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -145,6 +161,128 @@ mod raw {
             return Err(std::io::Error::last_os_error());
         }
         Ok(info.links)
+    }
+
+    /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        PerProcessUserTimeLimit: i64,
+        PerJobUserTimeLimit: i64,
+        LimitFlags: u32,
+        MinimumWorkingSetSize: usize,
+        MaximumWorkingSetSize: usize,
+        ActiveProcessLimit: u32,
+        Affinity: usize,
+        PriorityClass: u32,
+        SchedulingClass: u32,
+    }
+
+    /// `IO_COUNTERS`.
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct IO_COUNTERS {
+        ReadOperationCount: u64,
+        WriteOperationCount: u64,
+        OtherOperationCount: u64,
+        ReadTransferCount: u64,
+        WriteTransferCount: u64,
+        OtherTransferCount: u64,
+    }
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        IoInfo: IO_COUNTERS,
+        ProcessMemoryLimit: usize,
+        JobMemoryLimit: usize,
+        PeakProcessMemoryUsed: usize,
+        PeakJobMemoryUsed: usize,
+    }
+
+    unsafe extern "system" {
+        #[link_name = "CreateJobObjectW"]
+        fn create_job_object_w(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        #[link_name = "SetInformationJobObject"]
+        fn set_information_job_object(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+        #[link_name = "AssignProcessToJobObject"]
+        fn assign_process_to_job_object(job: *mut c_void, process: *mut c_void) -> i32;
+        #[link_name = "TerminateJobObject"]
+        fn terminate_job_object(job: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    /// A job object that ends every process in it once its last handle closes, with
+    /// `child` as its first process. `None` when the system refuses a step (a job inside
+    /// a job that forbids nesting, on an older Windows): nothing is left open and the
+    /// child keeps `kill_on_drop` alone.
+    pub(super) fn job(child: &tokio::process::Child) -> Option<OwnedHandle> {
+        // SAFETY: no attributes and no name make a job nobody else holds a handle to; a
+        // null handle is the only failure.
+        let handle = unsafe { create_job_object_w(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: the handle was just created and nothing else owns it.
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                PerProcessUserTimeLimit: 0,
+                PerJobUserTimeLimit: 0,
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                MinimumWorkingSetSize: 0,
+                MaximumWorkingSetSize: 0,
+                ActiveProcessLimit: 0,
+                Affinity: 0,
+                PriorityClass: 0,
+                SchedulingClass: 0,
+            },
+            IoInfo: IO_COUNTERS {
+                ReadOperationCount: 0,
+                WriteOperationCount: 0,
+                OtherOperationCount: 0,
+                ReadTransferCount: 0,
+                WriteTransferCount: 0,
+                OtherTransferCount: 0,
+            },
+            ProcessMemoryLimit: 0,
+            JobMemoryLimit: 0,
+            PeakProcessMemoryUsed: 0,
+            PeakJobMemoryUsed: 0,
+        };
+        // SAFETY: the handle is an open job and the buffer is one whole
+        // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+        let set = unsafe {
+            set_information_job_object(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            return None;
+        }
+        // The handle is gone once the child has exited; there is nothing left to lead.
+        let process = child.raw_handle()?;
+        // SAFETY: the process handle is open for as long as the child runs and is only
+        // lent to the job, never closed here.
+        if unsafe { assign_process_to_job_object(job.as_raw_handle(), process) } == 0 {
+            return None;
+        }
+        Some(job)
+    }
+
+    /// Ends every process in the job now.
+    pub(super) fn terminate(job: &OwnedHandle) {
+        // SAFETY: the handle is an open job object.
+        unsafe { terminate_job_object(job.as_raw_handle(), 1) };
     }
 }
 
@@ -847,6 +985,25 @@ pub fn open_plain(dir: &Dir, name: impl AsRef<OsStr>) -> Option<File> {
     dir.open_plain(name)
 }
 
+/// The way a path is shown to the user: a Windows verbatim path loses the prefix only
+/// the system needs, so `\\?\UNC\server\share\dir` reads `\\server\share\dir` and
+/// `\\?\C:\dir` reads `C:\dir`; anything else, Unix paths included, is unchanged.
+pub fn display_path(path: &Path) -> String {
+    plain(&path.display().to_string())
+}
+
+/// The text rule of [`display_path`], kept apart from `Path` so it is testable everywhere.
+fn plain(text: &str) -> String {
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text
+            .strip_prefix(r"\\?\")
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(text)
+            .to_owned(),
+    }
+}
+
 /// The user's home directory.
 #[cfg(unix)]
 pub fn home() -> Option<PathBuf> {
@@ -914,14 +1071,34 @@ pub fn shell_command(command: &str) -> std::process::Command {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut shell = std::process::Command::new(
             std::env::var_os("COMSPEC")
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "cmd.exe".into()),
         );
-        shell.arg("/C").arg(command);
+        shell.raw_arg(cmd_line(command));
         shell
     }
+}
+
+/// The argument line `shell_command` hands `cmd.exe` on Windows, passed raw so the quotes
+/// inside `command` reach the shell as written. AutoRun is off, the UTF-8 code page is
+/// selected first so `dir` and the like report in UTF-8, and `command` runs in a block:
+/// its lines run in order, and control characters that would cut the line short are
+/// dropped.
+#[cfg(any(windows, test))]
+fn cmd_line(command: &str) -> String {
+    let block = command
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" & ");
+    let block: String = block
+        .chars()
+        .filter(|c| *c == '\t' || !c.is_control())
+        .collect();
+    format!("/D /S /C \"chcp 65001 >nul & ({block})\"")
 }
 
 /// The program `/terminal` starts: `$SHELL`, else `/bin/sh`, on Unix; `%COMSPEC%`, else
@@ -944,9 +1121,10 @@ pub fn interactive_shell() -> PathBuf {
 }
 
 /// Starts `command` in a process group of its own on Unix, so the whole tree below it can
-/// be ended at once. Windows has no groups: the child only gets the flag that keeps a
-/// console Ctrl+C from reaching it (`CREATE_NEW_PROCESS_GROUP`), and `kill_on_drop(true)`
-/// on the child is the cleanup there.
+/// be ended at once. Windows has no groups: the child gets the flag that keeps a console
+/// Ctrl+C from reaching it (`CREATE_NEW_PROCESS_GROUP`), and [`Group::of`] later puts it
+/// at the head of a job object that ends the tree the same way; when the system refuses
+/// the job, `kill_on_drop(true)` on the child is the cleanup there.
 pub fn own_group(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     command.process_group(0);
@@ -1001,14 +1179,16 @@ pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
     }
 }
 
-/// The process group a child started through [`own_group`] leads, ended with everything
-/// in it when dropped. On Windows there is no group: the guard holds nothing and the
-/// child's `kill_on_drop` is all there is.
+/// The tree a child started through [`own_group`] leads, ended with everything in it
+/// when dropped. On Unix it is the child's process group. On Windows it is the job
+/// object the child was made the first process of, closed here so that
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends the tree; `None` inside means the system
+/// refused the job and the child's `kill_on_drop` is all there is.
 #[derive(Debug)]
-pub struct Group(#[cfg(unix)] Pid);
+pub struct Group(#[cfg(unix)] Pid, #[cfg(windows)] Option<OwnedHandle>);
 
 impl Group {
-    /// The group of `child`; `None` when the child has no id, meaning it never started.
+    /// The tree `child` leads; `None` when the child has no id, meaning it never started.
     pub fn of(child: &tokio::process::Child) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -1016,14 +1196,19 @@ impl Group {
         }
         #[cfg(windows)]
         {
-            child.id().map(|_| Self())
+            child.id()?;
+            Some(Self(raw::job(child)))
         }
     }
 
-    /// Ends every process in the group now.
+    /// Ends every process in the tree now.
     pub fn kill(&self) {
         #[cfg(unix)]
         let _ = kill_process_group(self.0, Signal::KILL);
+        #[cfg(windows)]
+        if let Some(job) = &self.0 {
+            raw::terminate(job);
+        }
     }
 }
 
@@ -1085,6 +1270,31 @@ mod tests {
     }
 
     #[test]
+    fn cmd_line_keeps_quotes_and_selects_the_utf8_code_page() {
+        assert_eq!(
+            cmd_line("curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid"),
+            "/D /S /C \"chcp 65001 >nul & (curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid)\""
+        );
+        assert_eq!(
+            cmd_line("dir 中文"),
+            "/D /S /C \"chcp 65001 >nul & (dir 中文)\""
+        );
+    }
+
+    #[test]
+    fn cmd_line_runs_each_line_and_drops_control_characters() {
+        assert_eq!(
+            cmd_line("cd \\tmp\r\n\r\ndir /b\n"),
+            "/D /S /C \"chcp 65001 >nul & (cd \\tmp & dir /b)\""
+        );
+        assert_eq!(
+            cmd_line("echo a\0b\x07\tc\x7f"),
+            "/D /S /C \"chcp 65001 >nul & (echo ab\tc)\""
+        );
+        assert_eq!(cmd_line(" \n\t\n"), "/D /S /C \"chcp 65001 >nul & ()\"");
+    }
+
+    #[test]
     fn interactive_shell_names_a_program() {
         let shell = interactive_shell();
         assert!(
@@ -1126,5 +1336,31 @@ mod tests {
         let status = child.wait().await.unwrap();
         assert_eq!(status.code(), None, "the shell was killed");
         assert!(gone(started), "the program the shell started survived");
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_not_shown() {
+        assert_eq!(plain(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
+        assert_eq!(plain(r"\\?\C:\Users\x"), r"C:\Users\x");
+        assert_eq!(plain("/home/me"), "/home/me");
+        assert_eq!(plain(r"\\?\"), r"\\?\", "a prefix alone stays");
+        assert_eq!(plain(""), "");
+        assert_eq!(plain(r"\\server\share\dir"), r"\\server\share\dir");
+    }
+
+    #[test]
+    fn paths_display_the_same_way_on_every_platform() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\dir")),
+            r"\\server\share\dir"
+        );
+        assert_eq!(display_path(Path::new(r"\\?\C:\Users\x")), r"C:\Users\x");
+        assert_eq!(display_path(Path::new("/home/me")), "/home/me");
+        assert_eq!(display_path(Path::new("")), "");
     }
 }

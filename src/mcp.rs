@@ -11,6 +11,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const CONFIG_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
 const DISCOVERY_LIMIT: usize = 512 * 1024;
+/// The most one `tools/call` answer may take on the wire: two images of `IMAGE_LIMIT` bytes
+/// in base64 and the text around them.
+const RESULT_LIMIT: usize = 12 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_LIMIT: usize = 32;
 const TOOL_LIMIT: usize = 128;
@@ -18,6 +21,11 @@ const SKIP_LIMIT: usize = 1024;
 const NAME_LIMIT: usize = 64;
 /// The only protocol version Lyon speaks; servers answering anything else are dropped.
 const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Decoded bytes one image may hold, and how many a single tool result may carry.
+const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
+const IMAGES: usize = 2;
+/// The image types Lyon forwards to the model, as `mimeType` names them.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 #[cfg(unix)]
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 #[cfg(windows)]
@@ -362,7 +370,7 @@ pub(crate) struct McpRow {
 }
 
 fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> {
-    let value: Value = serde_json::from_slice(data).map_err(|_| "MCP 配置格式错误")?;
+    let value: Value = serde_json::from_slice(data).map_err(|_| crate::t!("MCP 配置格式错误"))?;
     let enabled = parse_servers(&value)?;
     let tools = registry.map(Registry::tools_by_server);
     let mut rows = Vec::new();
@@ -380,11 +388,11 @@ fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> 
             let active = enabled.iter().any(|config| config.name == *name);
             let listed = tools.as_ref().and_then(|tools| tools.get(name.as_str()));
             let status = if remote {
-                "HTTP · 仅展示".to_owned()
+                crate::t!("HTTP · 仅展示").to_owned()
             } else if !active {
-                "stdio · 已禁用".to_owned()
+                crate::t!("stdio · 已禁用").to_owned()
             } else if let Some(reason) = registry.and_then(|registry| registry.failed(name)) {
-                format!("stdio · 启动失败：{reason}")
+                crate::t!("stdio · 启动失败：{reason}", reason = reason)
             } else {
                 match listed {
                     Some(names) if !names.is_empty() => {
@@ -397,10 +405,14 @@ fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> 
                         if names.len() > SUMMARY_TOOLS {
                             summary.push_str(&format!(" …(+{})", names.len() - SUMMARY_TOOLS));
                         }
-                        format!("stdio · {} 工具：{summary}", names.len())
+                        crate::i18n::render(
+                            "stdio · {} 工具：{summary}",
+                            &[&names.len()],
+                            &[("summary", &summary)],
+                        )
                     }
-                    Some(_) => "stdio · 未提供工具".to_owned(),
-                    None => "stdio · 按需连接".to_owned(),
+                    Some(_) => crate::t!("stdio · 未提供工具").to_owned(),
+                    None => crate::t!("stdio · 按需连接").to_owned(),
                 }
             };
             rows.push(McpRow {
@@ -668,10 +680,10 @@ impl Session {
             message["params"] = params;
         }
         self.send(&message.to_string()).await?;
-        let limit = if method == "tools/list" {
-            DISCOVERY_LIMIT
-        } else {
-            MESSAGE_LIMIT
+        let limit = match method {
+            "tools/list" => DISCOVERY_LIMIT,
+            "tools/call" => RESULT_LIMIT,
+            _ => MESSAGE_LIMIT,
         };
         let mut remaining = limit;
         for _ in 0..SKIP_LIMIT {
@@ -925,12 +937,67 @@ fn arguments(args: &str) -> crate::Result<Value> {
     }
 }
 
-fn text(result: &Value) -> crate::Result<String> {
+/// An image a tool returned, kept as the base64 the server sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub mime: String,
+    pub data: String,
+}
+
+/// What a tool call leaves for the model: the text, in which every image is a placeholder
+/// naming its type, and the images themselves, which never enter the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+/// Standard base64 decoding to at most `IMAGE_LIMIT` bytes: the 64-letter alphabet, `=` only
+/// as padding at the end (at most two of it) and no lone character left after the padding.
+fn valid_base64(data: &str) -> bool {
+    let body = data.trim_end_matches('=');
+    let padding = data.len() - body.len();
+    padding <= 2
+        && !body.is_empty()
+        && body.len() % 4 != 1
+        && body.len() * 3 / 4 <= IMAGE_LIMIT
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+}
+
+/// The canonical MIME type and data of an image item of a type Lyon forwards; `None` for
+/// any other `mimeType`, which is no image to Lyon.
+fn image(item: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
+    let mime = item.get("mimeType").and_then(Value::as_str)?;
+    let mime = IMAGE_TYPES
+        .iter()
+        .copied()
+        .find(|known| mime.trim().eq_ignore_ascii_case(known))?;
+    Some((
+        mime,
+        item.get("data").and_then(Value::as_str).unwrap_or_default(),
+    ))
+}
+
+fn omitted(kind: &str) -> String {
+    format!(
+        "[{} content omitted]",
+        if kind.is_empty() { "unknown" } else { kind }
+    )
+}
+
+/// Reduces a `tools/call` result to what the model and the store keep plus the images to
+/// forward: at most `IMAGES` of the types in `IMAGE_TYPES`, each valid base64 of at most
+/// `IMAGE_LIMIT` bytes.
+fn content(result: &Value) -> crate::Result<ToolResult> {
     let invalid = "MCP server returned an invalid tool result";
     if !result.is_object() {
         return Err(invalid.into());
     }
+    let error = result.get("isError") == Some(&Value::Bool(true));
     let mut parts = Vec::new();
+    let mut images = Vec::new();
     let mut prose = false;
     if let Some(items) = result.get("content") {
         let items = items.as_array().ok_or(invalid)?;
@@ -960,10 +1027,18 @@ fn text(result: &Value) -> crate::Result<String> {
                         }
                     }
                 }
-                _ => parts.push(format!(
-                    "[{} content omitted]",
-                    if kind.is_empty() { "unknown" } else { kind }
-                )),
+                "image" if !error && images.len() < IMAGES => match image(item) {
+                    Some((mime, data)) if valid_base64(data) => {
+                        parts.push(format!("[image: {mime}]"));
+                        images.push(Image {
+                            mime: mime.to_owned(),
+                            data: data.to_owned(),
+                        });
+                    }
+                    Some(_) => parts.push("[invalid image content omitted]".into()),
+                    None => parts.push(omitted(kind)),
+                },
+                _ => parts.push(omitted(kind)),
             }
         }
     }
@@ -974,10 +1049,15 @@ fn text(result: &Value) -> crate::Result<String> {
     if text.is_empty() {
         text = "(no content)".into();
     }
-    if result.get("isError") == Some(&Value::Bool(true)) {
+    if error {
         text = format!("MCP tool error: {text}");
     }
-    Ok(text)
+    Ok(ToolResult { text, images })
+}
+
+#[cfg(test)]
+fn text(result: &Value) -> crate::Result<String> {
+    content(result).map(|out| out.text)
 }
 
 fn failure(name: &str, reason: &str) -> String {
@@ -1060,6 +1140,13 @@ impl Registry {
     }
 
     pub async fn call(&mut self, name: &str, args: &str) -> crate::Result<String> {
+        self.call_with_images(name, args).await.map(|out| out.text)
+    }
+
+    /// Calls a tool: the text is what the model and the store keep, every image a placeholder
+    /// in it, and the images are what the engine forwards. A result carrying one of the
+    /// server's secrets, in its text or its image data, is `"[redacted]"` alone.
+    pub async fn call_with_images(&mut self, name: &str, args: &str) -> crate::Result<ToolResult> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone().into());
         }
@@ -1081,15 +1168,31 @@ impl Registry {
             )
             .await
             .map_err(|error| failure(&self.servers[index].config.name, &error.to_string()))?;
-        if self.servers[index].config.leaks(&result) {
-            return Ok("[redacted]".into());
+        let config = &self.servers[index].config;
+        if config.leaks(&result) {
+            return Ok(ToolResult {
+                text: "[redacted]".into(),
+                images: Vec::new(),
+            });
         }
-        let output = text(&result)?;
-        if output.len() > MESSAGE_LIMIT {
-            return Err("MCP output exceeds limit".into());
+        let output = content(&result)?;
+        if output.text.len() > MESSAGE_LIMIT {
+            // The answer arrived whole, but a server that floods its result is ended like
+            // one whose message could not be read.
+            let name = self.servers[index].config.name.clone();
+            self.servers[index].session = None;
+            return Err(failure(&name, "output exceeds limit").into());
         }
-        if self.servers[index].config.contains_secret(&output) {
-            return Ok("[redacted]".into());
+        if config.contains_secret(&output.text)
+            || output
+                .images
+                .iter()
+                .any(|image| config.contains_secret(&image.data))
+        {
+            return Ok(ToolResult {
+                text: "[redacted]".into(),
+                images: Vec::new(),
+            });
         }
         Ok(output)
     }
@@ -1230,7 +1333,8 @@ def call(name, args):
     if name == "fail":
         return {"content": [{"type": "text", "text": "File not found"}], "isError": True}
     if name == "image":
-        return {"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        data = "AAAA" + os.environ.get("TOKEN", "") + "AAAA" if args.get("kind") == "leak" else "A" * 102400 if args.get("kind") == "big" else "AAAA"
+        return {"content": [{"type": "image", "data": data, "mimeType": "image/png"},
                             {"type": "text", "text": "caption"}]}
     if name == "structured":
         return {"content": [], "structuredContent": {"ok": True}}
@@ -1278,6 +1382,8 @@ for line in sys.stdin:
             ask("ping", {"x": 1})
         elif mode == "flood":
             reply["result"] = {"content": [{"type": "text", "text": "x" * 70000}]}
+        elif mode == "flood_wire":
+            reply["result"] = {"content": [{"type": "text", "text": "x" * (12 * 1024 * 1024 + 1024)}]}
         elif mode == "garbage":
             sys.stdout.write("secret-fixture\n")
             sys.stdout.flush()
@@ -1492,7 +1598,7 @@ for line in sys.stdin:
                                       {"type": "text", "text": "caption"}]})
             )
             .unwrap(),
-            "[image content omitted]\ncaption"
+            "[image: image/png]\ncaption"
         );
         assert_eq!(
             text(&json!({"content": [{"type": "resource", "resource": {"uri": "file:///x", "text": "inside"}}]}))
@@ -1526,6 +1632,146 @@ for line in sys.stdin:
         for args in ["[1]", "x", "{\"a\":1} trailing"] {
             assert!(arguments(args).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn tool_results_attach_images_within_limits() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let item =
+            |mime: &str, data: &str| json!({"type": "image", "mimeType": mime, "data": data});
+        let expected = |mime: &str, data: &str| Image {
+            mime: mime.into(),
+            data: data.into(),
+        };
+        let plain = |text: &str| ToolResult {
+            text: text.into(),
+            images: Vec::new(),
+        };
+        let caption = ToolResult {
+            text: "[image: image/png]\ncaption".into(),
+            images: vec![expected("image/png", png)],
+        };
+        assert_eq!(
+            content(
+                &json!({"content": [item("image/png", png), {"type": "text", "text": "caption"}]})
+            )
+            .unwrap(),
+            caption,
+            "valid base64 is kept exactly as received"
+        );
+        assert_eq!(
+            content(
+                &json!({"content": [item("image/png", "AAAA"), item("image/png", "AAAA"), item("image/png", "AAAA")]})
+            )
+            .unwrap(),
+            ToolResult {
+                text: "[image: image/png]\n[image: image/png]\n[image content omitted]".into(),
+                images: vec![expected("image/png", "AAAA"), expected("image/png", "AAAA")],
+            }
+        );
+        for data in [
+            "A", "AAAA-", "A===", "", "A=", "==", "AA=A", "AA\n", "AAAA A",
+        ] {
+            assert_eq!(
+                content(
+                    &json!({"content": [item("image/png", data), {"type": "text", "text": "caption"}]})
+                )
+                .unwrap(),
+                plain("[invalid image content omitted]\ncaption"),
+                "{data:?}"
+            );
+        }
+        for data in ["AAAA", "AAA", "AA", "AA=", "AA==", "a+b/c098AZ"] {
+            assert_eq!(
+                content(&json!({"content": [item("image/png", data)]})).unwrap(),
+                ToolResult {
+                    text: "[image: image/png]".into(),
+                    images: vec![expected("image/png", data)],
+                },
+                "{data:?}"
+            );
+        }
+        for not_an_image in [
+            item("text/plain", "AAAA"),
+            item("image/svg+xml", "AAAA"),
+            json!({"type": "image", "data": "AAAA"}),
+            json!({"type": "image", "data": "AAAA", "mimeType": 5}),
+        ] {
+            assert_eq!(
+                content(&json!({"content": [not_an_image]})).unwrap(),
+                plain("[image content omitted]"),
+                "{not_an_image}"
+            );
+        }
+        for without_data in [
+            json!({"type": "image", "mimeType": "image/png"}),
+            json!({"type": "image", "data": 5, "mimeType": "image/png"}),
+            json!({"type": "image", "data": null, "mimeType": "image/png"}),
+        ] {
+            assert_eq!(
+                content(&json!({"content": [without_data]})).unwrap(),
+                plain("[invalid image content omitted]"),
+                "{without_data}"
+            );
+        }
+
+        let encoded = |bytes: usize| {
+            let padding = (3 - bytes % 3) % 3;
+            format!(
+                "{}{}",
+                "A".repeat(bytes.div_ceil(3) * 4 - padding),
+                "=".repeat(padding)
+            )
+        };
+        let fits = encoded(IMAGE_LIMIT);
+        assert_eq!(
+            (fits.len(), fits.trim_end_matches('=').len()),
+            (5592408, 5592406)
+        );
+        assert_eq!(
+            content(&json!({"content": [item("image/png", &fits)]})).unwrap(),
+            ToolResult {
+                text: "[image: image/png]".into(),
+                images: vec![expected("image/png", &fits)],
+            },
+            "exactly 4 MiB decoded is attached"
+        );
+        assert_eq!(
+            content(&json!({"content": [item("image/png", &encoded(IMAGE_LIMIT + 1))]})).unwrap(),
+            plain("[invalid image content omitted]"),
+            "one byte more is not"
+        );
+
+        assert_eq!(
+            content(
+                &json!({"content": [item("image/png", png), {"type": "text", "text": "File not found"}],
+                        "isError": true})
+            )
+            .unwrap(),
+            plain("MCP tool error: [image content omitted]\nFile not found"),
+            "an error result attaches nothing"
+        );
+        for (given, stored) in [
+            ("image/png", "image/png"),
+            ("image/jpeg", "image/jpeg"),
+            ("IMAGE/JPEG", "image/jpeg"),
+            ("image/webp", "image/webp"),
+            (" Image/Gif ", "image/gif"),
+        ] {
+            assert_eq!(
+                content(&json!({"content": [item(given, "AAAA")]})).unwrap(),
+                ToolResult {
+                    text: format!("[image: {stored}]"),
+                    images: vec![expected(stored, "AAAA")],
+                },
+                "{given:?}"
+            );
+        }
+        assert_eq!(
+            content(&json!({"content": [], "structuredContent": {"ok": true}})).unwrap(),
+            plain(r#"{"ok":true}"#)
+        );
+        assert_eq!(content(&json!({})).unwrap(), plain("(no content)"));
     }
 
     fn argv_secrets(args: &[&str]) -> Vec<(String, bool)> {
@@ -1788,7 +2034,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             registry.call("mcp__fixture__image", "{}").await.unwrap(),
-            "[image content omitted]\ncaption"
+            "[image: image/png]\ncaption"
         );
         assert_eq!(
             registry
@@ -1808,6 +2054,81 @@ for line in sys.stdin:
         assert!(registry.failures().is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_calls_forward_images_and_redact_secrets_inside_them() {
+        let timeout = Duration::from_secs(20);
+        let mut registry = launch(vec![config("fixture", "ok")], timeout).await;
+        assert!(registry.failures().is_empty(), "{:?}", registry.failures());
+        let plain = |text: &str| ToolResult {
+            text: text.into(),
+            images: Vec::new(),
+        };
+        let png = Image {
+            mime: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        assert_eq!(
+            registry
+                .call_with_images("mcp__fixture__image", "{}")
+                .await
+                .unwrap(),
+            ToolResult {
+                text: "[image: image/png]\ncaption".into(),
+                images: vec![png]
+            }
+        );
+        assert_eq!(
+            registry.call("mcp__fixture__image", "{}").await.unwrap(),
+            "[image: image/png]\ncaption",
+            "`call` is the text of `call_with_images`"
+        );
+        let big = registry
+            .call_with_images("mcp__fixture__image", r#"{"kind":"big"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                big.images.len(),
+                big.images[0].data.len(),
+                big.images[0].mime.as_str()
+            ),
+            (1, 102400, "image/png"),
+            "an image larger than the text limit arrives whole"
+        );
+        assert_eq!(
+            registry
+                .call_with_images("mcp__fixture__image", r#"{"kind":"leak"}"#)
+                .await
+                .unwrap(),
+            plain("[redacted]"),
+            "a secret inside image data hides the whole result"
+        );
+        assert_eq!(
+            registry
+                .call_with_images("mcp__fixture__fail", "{}")
+                .await
+                .unwrap(),
+            plain("MCP tool error: File not found")
+        );
+        assert_eq!(
+            registry
+                .call_with_images("mcp__fixture__echo", r#"{"text":"hello"}"#)
+                .await
+                .unwrap(),
+            plain("ECHO:hello")
+        );
+        for (name, args) in [
+            ("mcp__fixture__missing", "{}"),
+            ("mcp__fixture__echo", "[1]"),
+        ] {
+            assert!(
+                registry.call_with_images(name, args).await.is_err(),
+                "{name} {args}"
+            );
+        }
+        assert!(registry.failures().is_empty());
     }
 
     #[tokio::test]
@@ -1874,6 +2195,7 @@ for line in sys.stdin:
 
         for (mode, reason) in [
             ("flood", "output exceeds limit"),
+            ("flood_wire", "output exceeds limit"),
             ("garbage", "sent an unreadable message"),
             ("die", "exited"),
         ] {

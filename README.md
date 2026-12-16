@@ -1,4 +1,4 @@
-# Lyon 0.9.0
+# Lyon 0.10.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -20,8 +20,8 @@ cargo test --locked
 首次接入时，启动 `lyon-rust`，输入 `/connect`。预览和实时会话都能使用向导。按 Esc 取消。
 
 1. 输入关键词筛选供应商，用 ↑/↓ 和 Enter 选择。可选 OpenAI、DeepSeek、火山方舟、智谱 GLM、OpenRouter、Ollama 或自定义 OpenAI 兼容端点。
-2. 确认或编辑 Base URL。地址应包含版本路径，例如 `http://127.0.0.1:11434/v1`。带凭据的非回环地址必须使用 HTTPS。带凭据的回环 HTTP 请求强制直连；自定义端点可在本地 `profiles.json` 中按需设置 `"no_proxy": true`。
-3. 在掩码框内输入或粘贴密钥，或输入 `$AI_UNION_API_KEY` 这类环境变量引用。看到复用提示时，留空使用已有密钥。免认证的本地服务可以直接回车。
+2. 确认或编辑 Base URL。地址应包含版本路径，例如 `http://127.0.0.1:11434/v1`。粘贴完整端点时，末尾的 `/chat/completions`、`/responses` 或 `/models` 会自动去掉；只填主机（如 `https://example.com`）而 `<地址>/models` 返回 404 时，Lyon 改试 `<地址>/v1/models`，并把 `<地址>/v1` 记为 Base URL。带凭据的非回环地址必须使用 HTTPS。带凭据的回环 HTTP 请求强制直连；自定义端点可在本地 `profiles.json` 中按需设置 `"no_proxy": true`。
+3. 在掩码框内输入或粘贴密钥，或输入 `$OPENAI_API_KEY` 这类环境变量引用。看到复用提示时，留空使用已有密钥。免认证的本地服务可以直接回车。
 4. 输入关键词筛选，Enter 选择模型。输入完整模型 ID 时优先精确匹配，Ctrl+S 原样保存输入的 ID。Lyon 请求 `<Base URL>/models`，超时为 10 秒，最多读取 2 MiB，不跟随重定向。发现失败时可手动输入 ID。
 5. 确认模型后可立即发送消息。首次保存且没有默认配置时，该模型成为默认值。
 
@@ -51,7 +51,7 @@ cargo test --locked
 
 `-r` 和 `--resume` 等同于 `--session`。`-p` 默认输出文本。`json` 成功时输出一个含 `type=result`、`session`、`text` 的对象。`stream-json` 按发生顺序每行输出一个事件，每个事件都含 `session`。错误写入标准错误，进程返回非零状态。
 
-模型服务返回非 2xx 时，最多读取 8 KiB 错误体，解析 OpenAI 风格的 `{"error":{"message","code","retryable"}}`。消息去掉控制字符、折叠空白、遮盖当前密钥并截断到 200 字符，`code` 只保留由字母、数字、`_`、`.`、`-` 组成的短标记，显示为 `model HTTP 503: individual weekly quota exhausted (quota_exhausted)`；错误体无法解析时显示 `model HTTP status 503`。429、502、503、504 自动重试，最多 2 次，间隔 500 ms 和 1000 ms；`retryable` 为 `false` 或 `code` 为 `quota_exhausted` 时不重试。实时界面状态栏显示「重试中 (1/2)」，`stream-json` 发出 `retry` 事件，Ctrl+C 取消重试等待。
+模型服务返回非 2xx 时，最多读取 8 KiB 错误体，解析 OpenAI 风格的 `{"error":{"message","code","retryable"}}`。消息去掉控制字符、折叠空白、遮盖当前密钥并截断到 200 字符，`code` 只保留由字母、数字、`_`、`.`、`-` 组成的短标记，显示为 `model HTTP 503: individual weekly quota exhausted (quota_exhausted)`；错误体无法解析时显示 `model HTTP status 503`。429、502、503、504 自动重试，最多 2 次，间隔 500 ms 和 1000 ms；`retryable` 为 `false` 时不重试。`code` 为 `quota_exhausted`、`upstream_account_restricted`、`insufficient_quota`、`insufficient_balance`、`quota_exceeded`、`billing_hard_limit_reached`，或消息含 `quota exhausted`、`quota_exceeded`、`insufficient_quota`、`insufficient quota`、`upstream_account_restricted`、`account restricted` 时，按上游配额或账号受限处理：即使状态是 429 或 503 也立即停止重试，并按当前界面语言附加「上游配额或账号受限，请用 /models 切换备用模型」提示。实时界面状态栏显示「重试中 (1/2)」，`stream-json` 发出 `retry` 事件，Ctrl+C 取消重试等待。
 
 | `type` | 字段 |
 |---|---|
@@ -103,7 +103,15 @@ cargo test --locked
 
 彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页（状态行显示 `PgUp/PgDn n/m`），翻页只影响查看，任何一页都能直接作答。Alternate、`inline` 与 `NO_COLOR` 下是同一组行，`NO_COLOR` 用纯文本换行并在移动高亮时打印 `> 2. 本会话允许同类`，实时会话仍开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
 
-`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 授予全部四种权限，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、`web_fetch` 和 MCP。集群 Worker 只调用模型。
+权限由 `mode`（`auto`、`plan`）和五类工具 `read`、`write`、`shell`、`web`、`mcp` 组成，每类有 `allow`、`ask`、`deny` 三个级别：`allow` 直接执行，`ask` 执行前询问，`deny` 不向模型提供该类工具，模型仍请求时收到拒绝。默认 `read=allow`，其余为 `ask`。配置分三层，按字段叠加：全局 `<配置目录>/permissions.json`，项目 `<工作目录>/.lyon/permissions.json`，最后是命令行（`--allow-read`、`--allow-write`、`--allow-shell`、`--allow-web`、`--dangerously-skip-permissions` 把对应类别设为 `allow`，其中 `--allow-write`、`--allow-shell`、`--allow-web` 也包含读取；`--mode plan` 等同于 `mode: plan`）。文件示例：
+
+```json
+{"mode": "auto", "read": "allow", "write": "ask", "shell": "deny", "web": "ask", "mcp": "allow"}
+```
+
+文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步六行 `mode`、`read`、`write`、`shell`、`web`、`mcp`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部六个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
+
+`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、`web_fetch` 和 MCP。集群 Worker 只调用模型。
 
 | 参数 | 能力 |
 |---|---|
@@ -132,7 +140,7 @@ cargo test --locked
 {"mcpServers":{"docs":{"command":"/opt/tools/docs-server","args":["--stdio"],"env":{}}}}
 ```
 
-只配置可信的本地程序。`command` 使用绝对路径或可执行文件名。子进程只继承默认 `PATH=/usr/bin:/bin` 和配置的 `env`。服务默认启用，用 `"disabled": true` 或 `"enabled": false` 关闭。最多启用 16 个服务。发现工具时 Lyon 会启动服务进程，完成 JSON-RPC 初始化并请求 `tools/list`。审批控制的是 `tools/call`。模型看到的名称为 `mcp__docs__工具名`。每次调用默认限时 15 秒，输出上限 64 KiB。服务使用独立进程组，任务结束时清理。`/mcps` 列出配置，不显示参数或环境变量。
+只配置可信的本地程序。`command` 使用绝对路径或可执行文件名。子进程只继承默认 `PATH=/usr/bin:/bin` 和配置的 `env`。服务默认启用，用 `"disabled": true` 或 `"enabled": false` 关闭。最多启用 16 个服务。发现工具时 Lyon 会启动服务进程，完成 JSON-RPC 初始化并请求 `tools/list`。审批控制的是 `tools/call`。模型看到的名称为 `mcp__docs__工具名`。每次调用默认限时 15 秒，文本输出上限 64 KiB。工具结果里的 `image` 内容（`image/png`、`image/jpeg`、`image/webp`、`image/gif`，每张解码后不超过 4 MiB，每次最多 2 张）作为图片随下一次请求发给模型，文本部分用 `[image: image/png]` 占位；图片数据不会写入会话库、历史、导出或终端，回放显示 `含 N 张图片`。无法解码或类型不支持的内容以 `[invalid image content omitted]`、`[image content omitted]` 占位，调用照常进行。服务使用独立进程组，任务结束时清理。`/mcps` 列出配置，不显示参数或环境变量。
 
 服务应支持 `2025-06-18` 协议。客户端会回应请求期间的 `ping`。服务端若需凭据，使用专用 `env` 字段，避免在进程参数里传递令牌。
 
@@ -161,9 +169,13 @@ cargo test --locked
 
 使用 SQLite 一致性快照；`--db` 优先于环境变量。`--list` 和 `-c` 按当前目录精确匹配未归档主会话，`-s` 按完整 ID 查询。回放上限按数据库消息数计算，非显示消息也占用额度。`--import` 将当前目录主会话或 `-s ID` 选中的会话写入独立 Rust 库，保留 ID 和文本顺序，排除已撤销消息、内部摘要和工具内容。不迁移附件或原模型配置。重复导入相同会话会跳过，同 ID 内容冲突则整批回滚。导入时需在内存中容纳所选历史。
 
+## 界面语言
+
+界面默认简体中文（`zh-CN`），可切换为繁體中文（`zh-TW`）、English（`en`）、日本語（`ja`）、한국어（`ko`）、Español（`es`）、Français（`fr`）、Deutsch（`de`）、Português（`pt`）、Русский（`ru`）、العربية（`ar`）或 हिन्दी（`hi`）。启动时读取 `<配置目录>/language`；文件不存在、无法读取、超过大小限制或内容无效时使用 `zh-CN`。彩色终端实时会话输入 `/language`（别名 `/lang`）打开 12 种语言的选择器，用 ↑/↓ 移动、Enter 确认，并可按代码、母语名或英文名筛选；`NO_COLOR` 下直接打印用法。`/language <代码或母语名>` 直接切换，大小写与 `-`/`_` 均可，并原子写入 `language` 文件（权限 `0600`，拒绝符号链接和多重硬链接）；写入失败时当前会话仍切换为新语言并显示保存失败提示。切换立即作用于欢迎提示、状态栏、`/` 命令说明、审批与提问弹窗、权限面板、`/connect` 向导和提示消息等核心界面文案；非默认语言启动时在系统提示末尾附加简短的回复语言偏好。未翻译的文案回退为中文源文，默认中文输出保持不变。
+
 ## 终端交互
 
-全屏模式下，收起菜单后用 PgUp、PgDn 或鼠标滚轮回看输出。状态栏显示“↑ 回看中 · End 跳回底部”。按 End 或发送新消息返回底部。`inline` 使用终端原生滚动历史。
+全屏模式下，收起菜单后用 PgUp、PgDn 或鼠标滚轮回看输出。状态栏显示“↑ 回看中 · End 跳回底部”。按 End 或发送新消息返回底部。`inline` 使用终端原生滚动历史。菜单、面板和底部各行在重绘前先清除整行，面板打开、切换或关闭后不会留下上一帧的残余字符。
 
 空草稿时按 `?` 在对话中打印快捷键速查（Shift+Tab、Ctrl+R、F6、Tab、PgUp/PgDn、Ctrl+C、`@`、`/`），不输入字符。输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。菜单展开时 Tab 或鼠标点击可补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 先收起菜单并保留输入，Tab 可重新打开；再次按 Esc 清空草稿。Ctrl+C 在空闲且无面板时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
 
@@ -180,8 +192,9 @@ cargo test --locked
 | 项目 | `/cd [目录]` 查看或切换工作区，`/project`、`/projects` 浏览近期项目。`/project 目录` 或 `/open 目录` 切换并创建新会话；不带参数的 `/open` 仍列出本会话工具读写过的文件。`/pwd` 查看目录，`/add-dir [路径]` 列出或附加工作目录。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。`/worktrees` 或 `/worktrees list` 列出仓库的工作树（路径 · 分支 · 提交，当前工作树带「当前」），`/worktrees add 分支 [路径]` 检出已有分支或新建分支，默认创建在会话库目录的 `worktrees/<目录名>/<分支>`，显式路径必须位于当前目录或该工作树目录内；会话目录不变，用 `/open 路径` 切换，链接工作树中 `/diff` 和 `/review` 不读取差异并提示切回主工作树根目录。分支名只接受字母、数字和 `._-/`，本地配置含过滤器或工作树重定向的仓库会被拒绝，拒绝时不创建任何目录。 |
 | 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。`/reload` 重新读取 `profiles.json`、全局和项目的 `skills`、`agents`、`hooks.json` 与自定义命令（`mcp.json` 每个回合都会重新读取，不需要重载），输出「已重载配置：N 模型 · N 技能 · N Agent · N 自定义命令」。`/skill`、`/agent`、`/hook`、`/worktree` 分别是 `/skills`、`/agents`、`/hooks`、`/worktrees` 的别名。 |
 | 外部程序 | `/editor` 在 `$VISUAL`、`$EDITOR`（按空白拆成程序和参数，回退 `vi`、`nano`）中编辑当前草稿，编辑器退出后内容回到草稿，按 Enter 才发送；编辑器无法启动、以非零退出，或退出后没有留下文件时，草稿都不变并说明原因。`/terminal` 打开 `$SHELL`（回退 `/bin/sh`），退出后回到 Lyon。两者都暂时释放终端并交给子进程，返回后重绘界面；子进程被 Ctrl-Z 挂起时直接结束，草稿不变。 |
-| 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/debug` 查看版本、进程和工作目录，不显示原始配置。`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
-| 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono` 直接应用。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
+| 诊断 | `/status`、`/settings` 查看运行状态或有效配置（含每类工具的级别），`/permissions` 打开权限配置编辑器（`NO_COLOR` 下输出级别和配置文件路径），`/debug` 查看版本、进程和工作目录，不显示原始配置。`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
+| 更新 | `/update` 向 `https://api.github.com/repos/king-ly01/lyon/releases/latest` 询问最新版本（只接受 HTTPS，10 秒超时，`User-Agent: lyon-rust/<版本>`），有新版本时下载本平台的安装包和 `SHA256SUMS` 到程序所在目录的临时文件，核对 SHA-256 后原子替换当前可执行文件，输出 `已更新至 Lyon vX.Y.Z，重启 lyon 后生效`；已是最新则输出 `当前已是最新版本 Lyon X.Y.Z`。`/update check` 只检查。校验和不匹配时放弃并删除下载文件；安装包必须恰好包含一个普通文件且路径不能指向包外；任何失败都输出 `更新失败：…`，不显示响应内容。Windows 上正在运行的 `lyon.exe` 先改名为 `lyon.exe.old`，下次启动时清理。 |
+| 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono` 直接应用。`/language`（别名 `/lang`）选择或切换界面语言，`/language <代码或母语名>` 直接切换并保存，见上文「界面语言」。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
 | 钩子 | `/hooks` 列出已加载的 pre_tool / post_tool 钩子。 |
 
 设置 `LYON_RUST_OPENCODE` 为可信 OpenCode 程序的绝对路径后，本地实时会话可用 `/plugins`（别名 `/plugin`）查看 OpenCode 插件，并用 `/plugins check`、`/plugins add 包`、`/plugins update 包` 或 `/plugins remove 包` 管理。操作使用当前用户的 OpenCode 配置，不会把插件加载到 Lyon；空闲且非 plan 模式时才可运行。安装或更新只应使用你信任的软件包。见 [OpenCode Mini 命令对照](docs/opencode-mini-parity.md)。
@@ -207,7 +220,8 @@ cargo test --locked
 ### 平台差异
 
 - 文件安全：Unix 以目录描述符为根，`openat` + `NOFOLLOW` 逐级打开，目录列表也经描述符读取；Windows 先 `canonicalize`，再对每一级用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并检查句柄，符号链接、junction 与其他 reparse point 一律拒绝，普通文件还要求单个硬链接（`GetFileInformationByHandle`）。Windows 上中间各级是先按路径检查再使用，检查与使用之间的间隙没有消除，不如 Unix 的描述符逐级打开严密。配置写入都是临时文件 + 原子替换。
-- 进程：Unix 下 shell、钩子、MCP 服务和 `/plugins` 在自己的进程组里运行，结束时整组结束；Windows 没有进程组，只结束直接子进程（`kill_on_drop`），子进程带 `CREATE_NEW_PROCESS_GROUP`，避免 Ctrl+C 直接传给它。
+- 进程：Unix 下 shell、钩子、MCP 服务和 `/plugins` 在自己的进程组里运行，结束时整组结束；Windows 把每个子进程放进 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），Lyon 退出或结束任务时整棵进程树一起结束，Job Object 创建失败时退回只结束直接子进程（`kill_on_drop`）。子进程带 `CREATE_NEW_PROCESS_GROUP`，避免 Ctrl+C 直接传给它。
+- 路径显示：Windows 的 verbatim 路径在状态栏、欢迎行、`/settings`、`/permissions`、`/debug` 等处去掉系统前缀，`\\?\C:\dir` 显示为 `C:\dir`，`\\?\UNC\server\share\dir` 显示为 `\\server\share\dir`。
 - Shell：`shell` 工具与钩子在 Unix 走 `/bin/sh -c`，在 Windows 走 `cmd.exe /C`（PATH 只含 System32），命令语法按平台写。
 - `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
 - 剪贴板 `/copy`：macOS `pbcopy`，Linux `wl-copy`、`xclip`、`xsel`，Windows `clip.exe`，都没有时回退 OSC 52。
