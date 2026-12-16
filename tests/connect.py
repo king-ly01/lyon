@@ -223,7 +223,7 @@ def run(binary, root, server, mode):
         assert mcp.stat().st_ino != before
         send('/mcps add slow /bin/sleep 30\r', '已添加 MCP')
         send('/mcps\r', '正在发现 MCP 工具')
-        send('\x03', '已取消 MCP 发现')
+        send('\x03', '就绪')
         send('/mcps remove slow\r', '已移除 MCP')
         send('/exit\r', '已退出')
         assert proc.wait(timeout=5) == 0 and profiles()['default'] == first

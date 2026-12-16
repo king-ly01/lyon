@@ -11,6 +11,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const CONFIG_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
+const DISCOVERY_LIMIT: usize = 512 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_LIMIT: usize = 32;
 const TOOL_LIMIT: usize = 128;
@@ -350,11 +351,19 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
     Ok(configs)
 }
 
-pub(crate) fn describe(data: &[u8], registry: Option<&Registry>) -> crate::Result<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct McpRow {
+    pub name: String,
+    pub status: String,
+    pub tools: Vec<String>,
+    pub enabled: Option<bool>, // HTTP entries are display-only.
+}
+
+fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> {
     let value: Value = serde_json::from_slice(data).map_err(|_| "MCP 配置格式错误")?;
     let enabled = parse_servers(&value)?;
     let tools = registry.map(Registry::tools_by_server);
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     if let Some(servers) = value["mcpServers"].as_object() {
         for (name, server) in servers {
             let remote = server.get("url").is_some();
@@ -366,14 +375,16 @@ pub(crate) fn describe(data: &[u8], registry: Option<&Registry>) -> crate::Resul
             {
                 continue;
             }
+            let active = enabled.iter().any(|config| config.name == *name);
+            let listed = tools.as_ref().and_then(|tools| tools.get(name.as_str()));
             let status = if remote {
                 "HTTP · 仅展示".to_owned()
-            } else if !enabled.iter().any(|config| config.name == *name) {
+            } else if !active {
                 "stdio · 已禁用".to_owned()
             } else if let Some(reason) = registry.and_then(|registry| registry.failed(name)) {
                 format!("stdio · 启动失败：{reason}")
             } else {
-                match tools.as_ref().and_then(|tools| tools.get(name.as_str())) {
+                match listed {
                     Some(names) if !names.is_empty() => {
                         let mut summary = names
                             .iter()
@@ -390,14 +401,42 @@ pub(crate) fn describe(data: &[u8], registry: Option<&Registry>) -> crate::Resul
                     None => "stdio · 按需连接".to_owned(),
                 }
             };
-            lines.push(format!("{name} · {status}"));
+            rows.push(McpRow {
+                name: name.clone(),
+                status,
+                tools: listed.map_or_else(Vec::new, |names| {
+                    names.iter().copied().map(str::to_owned).collect()
+                }),
+                enabled: (!remote).then_some(active),
+            });
         }
     }
+    Ok(rows)
+}
+
+pub(crate) fn describe(data: &[u8], registry: Option<&Registry>) -> crate::Result<String> {
+    let rows = rows(data, registry)?;
+    let mut lines = rows
+        .iter()
+        .map(|row| format!("{} · {}", row.name, row.status))
+        .collect::<Vec<_>>();
     let count = lines.len();
     if let Some(error) = registry.and_then(|registry| registry.failure.as_deref()) {
         lines.push(format!("✗ {error}"));
     }
     Ok(format!("MCP {count}\n{}", lines.join("\n")))
+}
+
+pub(crate) async fn panel_rows(path: &Path, discover: bool) -> crate::Result<Vec<McpRow>> {
+    let Some(data) = read(path)? else {
+        return Ok(Vec::new());
+    };
+    let registry = if discover {
+        Some(Registry::discover_config(&data).await)
+    } else {
+        None
+    };
+    rows(&data, registry.as_ref())
 }
 
 pub(crate) fn path() -> crate::Result<PathBuf> {
@@ -512,6 +551,34 @@ pub(crate) fn remove(path: &Path, name: &str) -> crate::Result<()> {
     })
 }
 
+pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Result<()> {
+    if !valid_server_name(name) {
+        return Err(NAME_RULE.into());
+    }
+    if read(path)?.is_none() {
+        return Err(format!("MCP server '{name}' is not configured").into());
+    }
+    update_servers(path, |servers| -> crate::Result<()> {
+        let server = servers
+            .get_mut(name)
+            .ok_or_else(|| format!("MCP server '{name}' is not configured"))?;
+        let entry = server
+            .as_object_mut()
+            .ok_or("MCP server must be an object")?;
+        if entry.contains_key("url") {
+            return Err(format!("MCP server '{name}' is not a local stdio server").into());
+        }
+        if let Some(Value::Bool(flag)) = entry.get_mut("enabled") {
+            *flag = enabled;
+        } else if let Some(Value::Bool(flag)) = entry.get_mut("disabled") {
+            *flag = !enabled;
+        } else {
+            entry.insert("enabled".to_owned(), Value::Bool(enabled));
+        }
+        Ok(())
+    })
+}
+
 struct Session {
     child: Child,
     group: rustix::process::Pid,
@@ -601,9 +668,14 @@ impl Session {
             message["params"] = params;
         }
         self.send(&message.to_string()).await?;
-        let mut remaining = MESSAGE_LIMIT;
+        let limit = if method == "tools/list" {
+            DISCOVERY_LIMIT
+        } else {
+            MESSAGE_LIMIT
+        };
+        let mut remaining = limit;
         for _ in 0..SKIP_LIMIT {
-            let line = read_line(&mut self.stdout).await?;
+            let line = read_line(&mut self.stdout, limit).await?;
             remaining = remaining
                 .checked_sub(line.len())
                 .ok_or("output exceeds limit")?;
@@ -664,7 +736,10 @@ impl Failure {
     }
 }
 
-async fn read_line(reader: &mut BufReader<ChildStdout>) -> Result<String, &'static str> {
+async fn read_line(
+    reader: &mut BufReader<ChildStdout>,
+    limit: usize,
+) -> Result<String, &'static str> {
     let mut line = Vec::new();
     loop {
         let chunk = reader.fill_buf().await.map_err(|_| "could not be read")?;
@@ -680,7 +755,7 @@ async fn read_line(reader: &mut BufReader<ChildStdout>) -> Result<String, &'stat
             Some(end) => (end + 1, end),
             None => (chunk.len(), chunk.len()),
         };
-        if line.len() + content > MESSAGE_LIMIT {
+        if line.len() + content > limit {
             return Err("output exceeds limit");
         }
         line.extend_from_slice(&chunk[..taken]);
@@ -2211,6 +2286,218 @@ for line in sys.stdin:
         let grouped = wide.tools_by_server();
         assert_eq!(grouped["wide"].len(), 10);
         assert_eq!(grouped.keys().copied().collect::<Vec<_>>(), ["wide"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_enabled_switches_local_stdio_entries_and_keeps_every_other_field() {
+        let root = scratch("toggle");
+        let missing = root.join("nowhere/lyon-rust/mcp.json");
+        let error = set_enabled(&missing, "docs", true).unwrap_err().to_string();
+        assert!(error.contains("not configured"), "{error}");
+        assert!(!root.join("nowhere").exists(), "nothing is created");
+
+        let xdg = root.join("xdg");
+        let path = xdg.join("lyon-rust/mcp.json");
+        let original = json!({"mcpServers": {
+            "keep": {"command": "/bin/true", "args": ["-x"], "env": {"TOKEN": "secret-fixture", "A": "b"}, "enabled": true},
+            "off": {"command": "/bin/secret-fixture", "disabled": true},
+            "plain": {"command": "/bin/true"},
+            "bare": {"disabled": true},
+            "remote": {"url": "https://secret-fixture", "headers": {"authorization": "Bearer secret-fixture"}}}})
+        .to_string();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        let servers = |path: &Path| saved(path)["mcpServers"].as_object().unwrap().clone();
+        let before: serde_json::Map<String, Value> = servers(&path);
+        let refused = |change: &dyn Fn() -> crate::Result<()>| {
+            let error = change().err().unwrap().to_string();
+            assert!(!error.contains("secret-fixture"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{error}");
+            error
+        };
+        assert!(refused(&|| set_enabled(&path, "missing", false)).contains("not configured"));
+        assert!(refused(&|| set_enabled(&path, "bad name", true)).contains("server name"));
+        assert!(
+            refused(&|| set_enabled(&path, "remote", false)).contains("not a local stdio server")
+        );
+        assert!(refused(&|| set_enabled(&path, "bare", true)).contains("command"));
+        std::fs::hard_link(&path, xdg.join("copy.json")).unwrap();
+        assert_eq!(
+            refused(&|| set_enabled(&path, "off", true)),
+            "MCP configuration must be a regular file with a single link"
+        );
+        std::fs::remove_file(xdg.join("copy.json")).unwrap();
+        assert_eq!(
+            mode(&path),
+            0o644,
+            "refused changes do not touch permissions"
+        );
+
+        set_enabled(&path, "keep", false).unwrap();
+        assert_eq!(servers(&path)["keep"]["enabled"], json!(false));
+        assert_eq!(servers(&path)["keep"]["args"], json!(["-x"]));
+        assert_eq!(servers(&path)["keep"]["env"], before["keep"]["env"]);
+        assert_eq!(mode(&path), 0o600);
+        set_enabled(&path, "off", true).unwrap();
+        assert_eq!(
+            servers(&path)["off"],
+            json!({"command": "/bin/secret-fixture", "disabled": false}),
+            "the field the entry uses is kept"
+        );
+        set_enabled(&path, "plain", false).unwrap();
+        assert_eq!(
+            servers(&path)["plain"],
+            json!({"command": "/bin/true", "enabled": false}),
+            "an entry without either field gains enabled"
+        );
+        assert_eq!(
+            load(Ok(path.clone()))
+                .unwrap()
+                .iter()
+                .map(|config| config.name.as_str())
+                .collect::<Vec<_>>(),
+            ["off"],
+            "keep and plain are off, off is on"
+        );
+        set_enabled(&path, "keep", true).unwrap();
+        set_enabled(&path, "off", false).unwrap();
+        set_enabled(&path, "plain", true).unwrap();
+        let after = servers(&path);
+        for name in ["keep", "off", "remote"] {
+            assert_eq!(
+                after[name], before[name],
+                "{name} is back to its original entry"
+            );
+        }
+        assert_eq!(
+            after["plain"],
+            json!({"command": "/bin/true", "enabled": true})
+        );
+        assert_eq!(
+            load(Ok(path.clone())).unwrap().len(),
+            2,
+            "keep and plain are on, off and bare stay off"
+        );
+        assert!(
+            set_enabled(&path, "off", false).is_ok(),
+            "repeating is harmless"
+        );
+        assert_eq!(servers(&path)["off"], before["off"]);
+
+        let mut full = json!({"mcpServers": {}});
+        for index in 0..16 {
+            full["mcpServers"][format!("s{index}")] = json!({"command": "/bin/true"});
+        }
+        full["mcpServers"]["spare"] = json!({"command": "/bin/true", "disabled": true});
+        std::fs::write(&path, full.to_string()).unwrap();
+        let full = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            set_enabled(&path, "spare", true).unwrap_err().to_string(),
+            "too many MCP servers"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+        set_enabled(&path, "s0", false).unwrap();
+        set_enabled(&path, "spare", true).unwrap();
+        assert_eq!(load(Ok(path.clone())).unwrap().len(), 16);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn panel_rows_share_describe_statuses_and_expose_names_only() {
+        let root = scratch("panel");
+        let path = root.join("lyon-rust/mcp.json");
+        assert!(panel_rows(&path, true).await.unwrap().is_empty());
+        assert!(!root.join("lyon-rust").exists(), "listing creates nothing");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = json!({"mcpServers": {
+            "fixture": {"command": python(), "args": ["-I", "-c", FAKE, "--name=fixture"], "env": {"FAKE": "normal", "TOKEN": "secret-fixture"}},
+            "bare": {"command": python(), "args": ["-I", "-c", FAKE], "env": {"FAKE": "bare"}},
+            "broken": {"command": "/nonexistent/secret-fixture"},
+            "off": {"command": "/bin/secret-fixture", "disabled": true},
+            "remote": {"url": "https://secret-fixture"}}})
+        .to_string();
+        std::fs::write(&path, &original).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let row = |name: &str, status: &str, tools: &[&str], enabled: Option<bool>| McpRow {
+            name: name.into(),
+            status: status.into(),
+            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            enabled,
+        };
+        let quiet = panel_rows(&path, false).await.unwrap();
+        assert_eq!(
+            quiet,
+            [
+                row("bare", "stdio · 按需连接", &[], Some(true)),
+                row("broken", "stdio · 按需连接", &[], Some(true)),
+                row("fixture", "stdio · 按需连接", &[], Some(true)),
+                row("off", "stdio · 已禁用", &[], Some(false)),
+                row("remote", "HTTP · 仅展示", &[], None),
+            ]
+        );
+        let registry = Registry::open(Ok(path.clone()), Duration::from_secs(20)).await;
+        let found = panel_rows(&path, true).await.unwrap();
+        assert_eq!(found, rows(&data, Some(&registry)).unwrap());
+        assert_eq!(quiet, rows(&data, None).unwrap());
+        let tools = [
+            tool_name("fixture", "a.b"),
+            "mcp__fixture__argv".to_owned(),
+            "mcp__fixture__echo".to_owned(),
+            "mcp__fixture__env".to_owned(),
+            "mcp__fixture__fail".to_owned(),
+            "mcp__fixture__image".to_owned(),
+            "mcp__fixture__leaky".to_owned(),
+            "mcp__fixture__structured".to_owned(),
+        ];
+        let summary = tools.join(", ");
+        assert_eq!(
+            found,
+            [
+                row("bare", "stdio · 未提供工具", &[], Some(true)),
+                row(
+                    "broken",
+                    "stdio · 启动失败：could not be started (NotFound)",
+                    &[],
+                    Some(true)
+                ),
+                row(
+                    "fixture",
+                    &format!("stdio · 8 工具：{summary}"),
+                    &tools.iter().map(String::as_str).collect::<Vec<_>>(),
+                    Some(true)
+                ),
+                quiet[3].clone(),
+                quiet[4].clone(),
+            ]
+        );
+        for (text, listed) in [
+            (describe(&data, None).unwrap(), &quiet),
+            (describe(&data, Some(&registry)).unwrap(), &found),
+        ] {
+            assert_eq!(
+                text,
+                format!(
+                    "MCP {}\n{}",
+                    listed.len(),
+                    listed
+                        .iter()
+                        .map(|row| format!("{} · {}", row.name, row.status))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            );
+        }
+        assert!(!format!("{quiet:?}{found:?}").contains("secret-fixture"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        std::fs::write(&path, "{secret-fixture").unwrap();
+        for discover in [false, true] {
+            let error = panel_rows(&path, discover).await.err().unwrap().to_string();
+            assert_eq!(error, "MCP 配置格式错误", "{discover}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

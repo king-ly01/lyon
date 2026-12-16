@@ -132,7 +132,7 @@ cargo test --locked
 
 服务应支持 `2025-06-18` 协议。客户端会回应请求期间的 `ping`。服务端若需凭据，使用专用 `env` 字段，避免在进程参数里传递令牌。
 
-实时会话中输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务。参数按空白拆分，包含空格的参数请写入 `mcp.json`。运行 `/mcps` 会启动启用的 stdio 服务并显示工具摘要。输入 `/mcps remove docs` 移除配置。`plan` 模式只列出配置，不启动服务或修改文件。
+实时会话中，`/mcp`（或 `/mcps`）打开 MCP 面板：↑/↓ 选服务，Enter 查看工具或启停 stdio 服务，Esc 返回。发现进度和错误只显示在面板内；`NO_COLOR` 仍输出文本摘要。输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务，`/mcps remove docs` 移除配置。参数按空白拆分，包含空格的参数请写入 `mcp.json`。`plan` 模式只列配置，不启动服务或修改文件。
 
 ## 自定义 Agent 和工具钩子
 
@@ -161,7 +161,7 @@ cargo test --locked
 
 全屏模式下，收起菜单后用 PgUp、PgDn 或鼠标滚轮回看输出。状态栏显示“↑ 回看中 · End 跳回底部”。按 End 或发送新消息返回底部。`inline` 使用终端原生滚动历史。
 
-空草稿时按 `?` 在对话中打印快捷键速查（Shift+Tab、Ctrl+R、F6、Tab、PgUp/PgDn、Ctrl+C、`@`、`/`），不输入字符。输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。Tab 和鼠标点击只补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 取消草稿，Ctrl+C 在空闲时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
+空草稿时按 `?` 在对话中打印快捷键速查（Shift+Tab、Ctrl+R、F6、Tab、PgUp/PgDn、Ctrl+C、`@`、`/`），不输入字符。输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。菜单展开时 Tab 或鼠标点击可补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 先收起菜单并保留输入，Tab 可重新打开；再次按 Esc 清空草稿。Ctrl+C 在空闲且无面板时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
 
 未连接时用 `/connect` 接入供应商，或用 `/models` 选择已有配置。显式 `--db` 快照模式只展示只读预览命令。
 
@@ -174,7 +174,7 @@ cargo test --locked
 | 项目 | `/cd [目录]` 查看或切换工作区，`/pwd` 查看目录，`/add-dir [路径]` 列出或附加工作目录，`/open` 列出本会话工具读写过的文件。`/read 路径` 预览文件。`/diff` 查看 Git 状态与统计，`/review` 在轮到该任务时读取状态和已暂存、未暂存差异，提交模型只读审查。这些读取操作需读权限。 |
 | 记忆和配置 | `/remember 内容`、`/memory [关键词]`、`/forget ID或关键词` 管理独立项目记忆。`/skills` 扫描配置目录的 `skills` 和项目 `.lyon/skills`。`/mcps` 查看服务和工具摘要。`/mcps add NAME COMMAND [ARGS...]` 添加 stdio 服务，`/mcps remove NAME` 移除服务。变更原子写入配置目录的 `mcp.json`，保留其他服务的 `env`。 |
 | 诊断 | `/status`、`/settings`、`/permissions` 查看运行状态或有效配置，`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
-| 界面 | `/themes [default\|ocean\|mono]` 切换配色，`/title on\|off` 开关终端标题（OSC 0，跟随状态栏，默认 off），`/help [关键词]` 过滤命令，`/exit`、`/quit`、`/q` 退出。 |
+| 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono` 直接应用。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
 | 钩子 | `/hooks` 列出已加载的 pre_tool / post_tool 钩子。 |
 
 `/clear` 在备用屏幕清理当前界面，在 inline 仅重置当前输入，保留滚动历史。

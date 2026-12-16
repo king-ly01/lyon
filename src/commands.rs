@@ -181,7 +181,7 @@ fn hooks(chat: &Chat, path: &Path) -> Result<String> {
 /// The custom agents from the global directory and the project's `.lyon/agents`. The project
 /// directory is read through the session's tools, or through a read-only handle when the
 /// session has none: agent definitions are configuration, like `--agent` reads them.
-fn agent_list(chat: &Chat, global: Option<&Path>) -> Result<Vec<crate::agents::Agent>> {
+pub(crate) fn agent_list(chat: &Chat, global: Option<&Path>) -> Result<Vec<crate::agents::Agent>> {
     let project = match &chat.settings.tools {
         Some(tools) => tools.open_dir(".lyon/agents").ok(),
         None => Tools::new(&chat.settings.root, false, false)?

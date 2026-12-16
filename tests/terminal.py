@@ -81,7 +81,8 @@ def check(mode):
             start = len(output)
             send("/\x1b[A")
             assert b"[/list]" in output[start:]
-            send("\x1b")
+            send("\x1b")  # hide the picker
+            send("\x1b")  # clear the retained slash
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
             send("\x1b[200~粘贴\x1b[2J\n\r\x03\x1b[201~")
             assert process.poll() is None
@@ -113,12 +114,14 @@ def check(mode):
             for command in (b"/help", b"/exit", b"/clear", b"/list"):
                 assert command in output[start:]
             send("\x1b")
+            send("\x1b")
             start = len(output)
             send("\x1b[Z")  # Shift+Tab cycles modes only in a live session
             send("?\r")  # and `?` is plain text in the preview
             assert "仅预览，未发送：?".encode() in output[start:]
             assert "已切换模式".encode() not in output[start:] and "快捷键".encode() not in output[start:]
             send("/exit\x1b")
+            send("\x1b")
             assert process.poll() is None
             send("/\x1b[B\r")
             assert process.poll() is None

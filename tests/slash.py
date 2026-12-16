@@ -17,18 +17,21 @@ class Model(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
         prompt = body['messages'][-1]['content']
-        if prompt in ('stream-probe', 'fence-probe'):
+        if prompt in ('stream-probe', 'fence-probe', 'mcps-probe'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
             chunks = [('A' * 65, None), ('B**done**', 'stop')] if prompt == 'stream-probe' else [
                 ('```rust\nfirst_line\n', None), ('**literal**\n```\n' + '中' * 100 + 'TAIL', 'stop')]
+            if prompt == 'mcps-probe':
+                chunks = [('BEFORE', None), ('MIDDLE', None), ('LAST', 'stop')]
             for text, reason in chunks:
                 event = dict(choices=[dict(index=0, delta=dict(content=text), finish_reason=reason)])
                 self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
                 self.wfile.flush()
                 if reason is None:
                     self.server.resume.wait(5)
+                    self.server.resume.clear()
             self.wfile.write(b'data: [DONE]\n\n')
             return
         reply = json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
@@ -127,6 +130,16 @@ def check(binary, tmux, mode, live):
             send("/")
             wait("/ must show /help and /connect together",
                  lambda s: draft("/")(s) and "/help" in s and "/connect" in s)
+            send('Escape')
+            wait('Escape hides slash suggestions but preserves /', lambda s: draft('/')(s) and '[/help]' not in s)
+            send('Tab')
+            wait('Tab reopens dismissed slash suggestions', lambda s: draft('/')(s) and '[/help]' in s)
+            if live and mode == 'inline':
+                tm('resize-window', '-x', '54', '-y', '24')
+                wait('narrow menu keeps transcript', lambda s: draft('/')(s) and nonempty(s)[-3] == '─' * 53
+                     and 'SLASH_MODEL_OK' in s and s.count('[/help]') == 1)
+                tm('resize-window', '-x', '65', '-y', '24')
+                wait('menu restored', lambda s: draft('/')(s) and nonempty(s)[-3] == '─' * 64 and '[/help]' in s)
             send("NPage")
             page = wait("PageDown must reveal /resume and /history together",
                         lambda s: draft("/")(s) and "[/resume]" in s and "/history" in s)
@@ -153,21 +166,156 @@ def check(binary, tmux, mode, live):
             assert '[/connect]' not in restored and '/cost' not in restored and '/continue' not in restored, restored
             if mode == "alternate":
                 assert restored.count('SLASH_MODEL_OK') == int(live), restored
-            send("C-u", "/", "PPage")
-            wait("last page lists the engine lane's commands and /title",
-                 lambda s: draft("/")(s) and "[/hooks]" in s and "/open" in s and "/title" in s)
+            send('C-u', '/hook')
+            wait('filter finds engine hooks command', lambda s: draft('/hook')(s) and '[/hooks]' in s)
             send("C-u", "/he", "Enter", "Enter")
-            wait("rapid double Enter", lambda s: "/quit  退出 Lyon" in s and draft("")(s))
+            # Bare /help opens one picker with three tabs; the tab bar names the open tab.
+            wait('rapid double Enter opens the tabbed help panel on general',
+                 lambda s: draft('')(s) and '命令帮助' in s and '[general]' in s and '工作目录' in s)
+            send("Escape")
+            wait('help closes without printing',
+                 lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
                 assert "Lyon 0.7.0" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
+            # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.
+            send("/he", "Enter", "Enter")
+            wait('reopen lands on general', lambda s: draft('')(s) and '[general]' in s and '工作目录' in s)
+            send("Down", "Down")
+            send("Tab")
+            wait('Tab shows commands from the first row',
+                 lambda s: '[commands]' in s and '[/help' in s and '工作目录' not in s)
+            send("Tab")
+            wait('Tab again shows shortcuts', lambda s: '[shortcuts]' in s and 'Shift+Tab' in s)
+            send("Tab")
+            wait('a third Tab reopens general', lambda s: '[general]' in s and '工作目录' in s)
+            send("Left")
+            wait('Left wraps back to shortcuts', lambda s: '[shortcuts]' in s)
+            send("BTab")
+            time.sleep(.3)
+            assert '[shortcuts]' in frame(), "Shift+Tab must not switch help tabs"
+            send("Right")
+            wait('Right returns to general', lambda s: '[general]' in s)
+            send("Escape")
+            wait('tab navigation closes without printing',
+                 lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
+            # Esc remembers the tab and the highlighted row (agy parity); a tab switch
+            # starts the next tab from its first row, even when switching back.
+            send("/he", "Enter", "Enter")
+            wait('reopen lands on the remembered general', lambda s: draft('')(s) and '[general]' in s and '工作目录' in s)
+            send("Right", "Down")
+            wait('Right then Down highlights the second command', lambda s: '[commands]' in s and '[/exit  退出]' in s)
+            send("Escape")
+            wait('closes with the second command highlighted',
+                 lambda s: draft('')(s) and '命令帮助' not in s and '[commands]' not in s)
+            send("/he", "Enter", "Enter")
+            wait('reopen keeps the commands tab and its highlighted row',
+                 lambda s: draft('')(s) and '[commands]' in s and '[/exit  退出]' in s and '工作目录' not in s)
+            send("Tab")
+            wait('Tab starts shortcuts from its first row', lambda s: '[shortcuts]' in s and '[快捷键]' in s)
+            send("Left")
+            wait('Left back to commands starts from the first row again',
+                 lambda s: '[commands]' in s and '[/help' in s and '[/exit  退出]' not in s)
+            # Typing into the panel is ignored: characters, Backspace and Ctrl+U neither
+            # filter nor move nor reach the draft.
+            send("Down")
+            wait('Down highlights the second command', lambda s: '[commands]' in s and '[/exit  退出]' in s)
+            send("zzz", "BSpace", "C-u")
+            time.sleep(.3)
+            ignored = frame()
+            assert 'zzz' not in ignored and '[/exit  退出]' in ignored, ignored
+            send("Escape")
+            wait('Escape closes with the draft untouched',
+                 lambda s: draft('')(s) and '命令帮助' not in s and '[commands]' not in s)
+            # Narrow terminals still name the open tab in the footer, with rows or without.
+            send("/he", "Enter", "Enter")
+            wait('reopen keeps commands where it was left', lambda s: draft('')(s) and '[commands]' in s)
+            send("Tab")
+            wait('shortcuts', lambda s: '[shortcuts]' in s and 'Shift+Tab' in s)
+            tm('resize-window', '-x', '24', '-y', '12')
+            wait('a 24-column footer still names the open tab',
+                 lambda s: '[shortcuts] ←/→/Tab' in last_nonempty(s) and 'Shift+Tab' in s)
+            tm('resize-window', '-x', '32', '-y', '4')
+            wait('four rows leave no room for menu rows and the footer names the tab and row',
+                 lambda s: '[shortcuts] · 快捷键 · Esc 返回' in last_nonempty(s))
+            tm('resize-window', '-x', '65', '-y', '24')
+            wait('restored', lambda s: draft('')(s) and '命令帮助' in s and '[shortcuts]' in s and 'Shift+Tab' in s
+                 and len(nonempty(s)) >= 3 and nonempty(s)[-3] == '─' * 64)
+            send("Escape")
+            wait('narrow navigation closes without printing',
+                 lambda s: draft('')(s) and '命令帮助' not in s and '[shortcuts]' not in s)
+            send("/help 关键词", "Enter")
+            wait('explicit /help query still prints filtered lines',
+                 lambda s: '/help 关键词 筛选' in s and '[general]' not in s and draft('')(s))
             send("/status", "Enter")
             wait("exact command", lambda s: ("排队 0" if live else "未连接模型") in s and draft("")(s))
             assert len(server.requests) == int(live), "completion contacted the model"
 
+            # /theme previews the highlighted palette live; Esc rolls back, Enter commits.
+            OCEAN_PROMPT, OCEAN_ROW, DEFAULT_PROMPT = '\x1b[38;5;39m', '38;5;51', '\x1b[94m'
+
+            def colored():
+                return tm("capture-pane", "-p", "-e", "-t", "slash:0.0").stdout
+
+            send('/theme', 'Enter')
+            wait('singular /theme opens the selector on the committed theme',
+                 lambda s: '终端主题' in s and '[default]' in s and '当前' in s)
+            send('Down')
+            wait('Down previews ocean while the current mark stays', lambda s: '[ocean]' in s and '当前' in s)
+            previewed = colored()
+            assert OCEAN_PROMPT + '›' in previewed and OCEAN_ROW in previewed, repr(previewed)
+            send('Escape')
+            wait('theme closes without applying', lambda s: draft('')(s) and '[default]' not in s and '[ocean]' not in s)
+            rolled_back = colored()
+            assert OCEAN_PROMPT not in rolled_back and OCEAN_ROW not in rolled_back, repr(rolled_back)
+            assert DEFAULT_PROMPT + '›' in rolled_back, repr(rolled_back)
+            send('/theme', 'Enter')
+            wait('reopen lands on the still-committed default', lambda s: '终端主题' in s and '[default]' in s)
+            send('Down', 'Enter')
+            wait('Enter applies ocean through the existing command',
+                 lambda s: draft('')(s) and '已切换主题 ocean' in s)
+            committed = colored()
+            assert OCEAN_PROMPT + '›' in committed, repr(committed)
+            send('/theme', 'Enter')
+            wait('reopen lands on the committed ocean', lambda s: '终端主题' in s and '[ocean]' in s)
+            send('Down', 'Escape')
+            wait('Esc from the mono preview keeps ocean', lambda s: draft('')(s) and '终端主题' not in s)
+            kept = colored()
+            assert OCEAN_PROMPT + '›' in kept, repr(kept)
+            send('/themes default', 'Enter')
+            wait('restore default', lambda s: draft('')(s) and '已切换主题 default' in s)
+            restored = colored()
+            assert DEFAULT_PROMPT + '›' in restored and OCEAN_PROMPT not in restored, repr(restored)
+
             if live:
+                profile = root / 'config/lyon-rust/profiles.json'
+                profile.parent.mkdir(parents=True, exist_ok=True)
+                profile.write_text(json.dumps({'profiles': {'fixture': {
+                    'base_url': env['LYON_RUST_BASE_URL'], 'model': 'slash-test'}}}))
+                send('/model', 'Enter')
+                wait('singular /model opens the Lyon model picker', lambda s: '选择模型' in s and '[fixture]' in s)
+                send('Escape')
+                wait('model picker closes', lambda s: draft('')(s) and '选择模型' not in s)
+                send('/effort', 'Enter')
+                wait('effort opens at its current value', lambda s: '推理强度' in s and '[none]' in s)
+                send('Right', 'Enter')
+                wait('Right and Enter apply effort', lambda s: draft('')(s) and 'effort low' in s)
+                for slash, title in [('/agents', '选择 Agent'), ('/hooks', 'Hooks'),
+                                     ('/permissions', '当前权限'), ('/context', '上下文'), ('/tasks', 'Tasks')]:
+                    send(slash, 'Enter')
+                    wait(f'{slash} opens a panel', lambda s: title in last_nonempty(s) and 'Esc ' in last_nonempty(s))
+                    send('Escape')
+                    wait(f'{slash} closes its panel', lambda s: draft('')(s) and title not in last_nonempty(s))
+                subprocess.run(['/usr/bin/git', 'init', '-q'], cwd=root, env=env, check=True)
+                long_path = 'a' * 65 + 'visible-file-tail.txt'
+                (root / long_path).touch()
+                send('/diff', 'Enter')
+                wait('diff wraps a long path without dropping its tail',
+                     lambda s: '工作区变更' in last_nonempty(s) and 'visible-file-tail.txt' in s)
+                send('Escape')
+                wait('diff closes', lambda s: draft('')(s) and '工作区变更' not in last_nonempty(s))
                 # Shift+Tab cycles the execution mode without contacting the model.
                 for execution in ("accept-edits", "plan", "auto"):
                     send("BTab")
@@ -206,6 +354,79 @@ def check(binary, tmux, mode, live):
                 send("/copy", "Enter")
                 wait("/copy uses a local clipboard or the terminal",
                      lambda s: draft("")(s) and ("已复制到系统剪贴板。" in s or "已向终端发送复制请求。" in s))
+                mcp = root / "config/lyon-rust/mcp.json"
+                mcp.parent.mkdir(parents=True, exist_ok=True)
+                send('/mcp', 'Enter')
+                wait('empty MCP panel', lambda s: 'MCP Servers' in s and 'No MCP servers configured' in s)
+                send('Escape')
+                wait('empty MCP panel closes', lambda s: draft('')(s) and 'MCP Servers' not in s)
+                mcp.write_text('{')
+                send('/mcp', 'Enter')
+                wait('malformed config stays in MCP panel', lambda s: 'MCP Servers' in s and '配置' in s)
+                send('Escape')
+                wait('configuration error disappears with panel', lambda s: draft('')(s) and 'MCP Servers' not in s and '配置失败' not in s)
+                release = root / 'release-mcp'
+                started = root / 'mcp-started'
+                probe = ('import os, sys, time\nsys.stdin.readline()\n'
+                         'open(sys.argv[2], "w").close()\n'
+                         'while not os.path.exists(sys.argv[1]): time.sleep(0.01)')
+                servers = json.dumps({"mcpServers": {"slashDemo": {
+                    "command": sys.executable, "args": ["-I", "-c", probe, str(release), str(started)]}}})
+                mcp.write_text(servers)
+                send('/mode plan', 'Enter')
+                wait('plan label before MCP', lambda s: ' · plan · ' in last_nonempty(s))
+                send('/mcp', 'Enter')
+                wait('plan MCP lists config without discovery', lambda s: 'MCP Servers' in s and '按需连接' in s)
+                send('Enter')
+                actions = wait('plan MCP actions are read-only', lambda s: '[返回]' in s)
+                assert '禁用服务' not in actions and not started.exists(), actions
+                send('Escape')
+                wait('plan actions return to MCP list', lambda s: 'MCP Servers' in s and '按需连接' in s)
+                send('Escape')
+                wait('plan panel closes', lambda s: draft('')(s) and 'MCP Servers' not in s)
+                send('/mode auto', 'Enter')
+                wait('auto label before MCP discovery', lambda s: ' · auto · ' in last_nonempty(s))
+                send('/mcp', 'Enter')
+                wait('discovery stays in panel', lambda s: 'MCP Servers' in s and '正在发现' in s)
+                release.touch()
+                wait('named MCP result in panel', lambda s: 'MCP Servers' in s and 'slashDemo' in s and '启动失败' in s)
+                send('Enter')
+                wait('server actions', lambda s: 'slashDemo' in s and ('禁用' in s or 'Disable' in s))
+                send('Escape')
+                wait('back to MCP list', lambda s: 'MCP Servers' in s and 'slashDemo' in s)
+                send('Enter')
+                wait('disable is available for a local server', lambda s: '[禁用服务]' in s)
+                send('Enter')
+                wait('server disabled in panel', lambda s: 'slashDemo' in s and 'stdio · 已禁用' in s)
+                assert json.loads(mcp.read_text())['mcpServers']['slashDemo']['enabled'] is False
+                send('Enter')
+                wait('enable is available for a disabled server', lambda s: '[启用服务]' in s)
+                send('Enter')
+                wait('server enabled in panel', lambda s: 'slashDemo' in s and '启动失败' in s)
+                send('Escape')
+                wait('MCP results are not added to chat', lambda s: draft('')(s) and 'slashDemo' not in s and 'MCP Servers' not in s)
+                release.unlink()
+                send("/mcps", "Enter")
+                wait('legacy alias opens panel', lambda s: 'MCP Servers' in s and '正在发现' in s)
+                send('Escape')
+                wait('Esc cancels discovery without transcript noise', lambda s: draft('')(s) and '正在发现' not in s and 'MCP Servers' not in s)
+                mcp.unlink()
+                send("mcps-probe", "Enter")
+                wait("streaming reply before its line ends", lambda s: "BEFORE" in s and "回复中" in s)
+                mcp.write_text(servers)
+                send("/mcps", "Enter")
+                wait('discovery during the stream', lambda s: 'BEFORE' in s and 'MCP Servers' in s)
+                server.resume.set()
+                wait('stream continues during discovery', lambda s: 'MIDDLE' in s and 'MCP Servers' in s)
+                release.touch()
+                wait('MCP result appears in panel during stream', lambda s: 'slashDemo' in s and '启动失败' in s)
+                send('C-c')
+                wait('Ctrl+C closes only the MCP panel during streaming', lambda s: 'MIDDLE' in s and '回复中' in s and 'slashDemo' not in s and 'MCP Servers' not in s)
+                server.resume.set()
+                wait("stream finished after the result",
+                     lambda s: "LAST" in s and draft("")(s) and "就绪" in last_nonempty(s))
+                server.resume.clear()
+                mcp.unlink()
             # After text, `?` is an ordinary character; /help / lists every command.
             send("-l", "ab?")
             wait("? joins a non-empty draft", draft("ab?"))
@@ -217,6 +438,13 @@ def check(binary, tmux, mode, live):
                  and draft("")(s))
 
             if live:
+                send('草稿', 'C-r', 'missing')
+                wait('history query', lambda s: '搜索历史 [missing]' in s)
+                send('C-u')
+                wait('clear history query', lambda s: '搜索历史 []' in s)
+                send('C-c')
+                wait('cancel search without quitting', lambda s: draft('草稿')(s) and '就绪' in s)
+                send('C-u')
                 send('stream-probe', 'Enter')
                 wait('increment before line end', lambda s: 'A' * 65 in s and '回复中' in s)
                 send('/co')
@@ -224,6 +452,8 @@ def check(binary, tmux, mode, live):
                 server.resume.set()
                 wait('stream with open menu', lambda s: 'Bdone' in s)
                 send('Escape')
+                wait('Escape preserves draft after stream', lambda s: draft('/co')(s) and '[/connect]' not in s)
+                send('C-u')
                 final = wait('idle after streaming', lambda s: draft('')(s) and '就绪' in s)
                 assert 'A' * 65 + '\nBdone' in final, final
                 server.resume.clear()
@@ -256,7 +486,7 @@ def check(binary, tmux, mode, live):
                     break
             else:
                 raise AssertionError(f"{label}: second Enter did not exit\n{frame()}")
-            assert len(server.requests) == 3 * int(live), "slash commands contacted the model"
+            assert len(server.requests) == 4 * int(live), "slash commands contacted the model"
             print(f"PASS {label}")
         finally:
             tm("kill-server", check=False)
