@@ -579,8 +579,8 @@ mod tests {
         );
         let entries = rows(&connect);
         assert!(
-            entries.iter().any(|(label, _)| label == "AI Union"),
-            "the preset list names AI Union first: {entries:?}"
+            entries.iter().any(|(label, _)| label == "OpenAI"),
+            "the preset list names OpenAI first: {entries:?}"
         );
         assert!(
             connect

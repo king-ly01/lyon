@@ -103,7 +103,7 @@ def check(mode):
             start = len(output)
             send('/connect\r')
             send('/models\r')
-            assert b'AI Union' not in output[start:] and b'API Key' not in output[start:]
+            assert b'OpenAI' not in output[start:] and b'API Key' not in output[start:]
             assert open(dbpath, "rb").read() == original
             os.unlink(dbpath)
             send("/list\r")

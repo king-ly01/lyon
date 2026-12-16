@@ -216,7 +216,7 @@ def check(binary, server, mode):
 
         try:
             send('', '› ')
-            send('/connect\r', 'AI Union')
+            send('/connect\r', 'OpenAI')
             send('\x1b', '就绪')
             send('/models\r', 'alpha')
             send('\x1b[B\r', '已选择 beta')

@@ -438,24 +438,30 @@ impl Dir {
         mode: Option<Permissions>,
     ) -> Result<()> {
         let temporary = temporary_name();
-        #[cfg(unix)]
-        let mut file = File::from(openat(
-            &self.file,
-            temporary.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        #[cfg(windows)]
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.below(temporary.as_str())?)?;
         let result = (|| -> Result<()> {
-            file.write_all(content)?;
-            if let Some(mode) = mode {
-                file.set_permissions(mode)?;
+            {
+                #[cfg(unix)]
+                let mut file = File::from(openat(
+                    &self.file,
+                    temporary.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )?);
+                #[cfg(windows)]
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(self.below(temporary.as_str())?)?;
+                file.write_all(content)?;
+                if let Some(mode) = mode {
+                    file.set_permissions(mode)?;
+                }
+                file.sync_all()?;
             }
-            file.sync_all()?;
             #[cfg(unix)]
             renameat(&self.file, temporary.as_str(), &self.file, name.as_ref())?;
             #[cfg(windows)]
@@ -518,7 +524,34 @@ impl Dir {
         }
         #[cfg(windows)]
         {
-            let file = open_checked(&self.path, true)?;
+            // Win32 LockFileEx does not support directory handles (returns ERROR_INVALID_PARAMETER,
+            // os error 87). Validate the target directory first, then lock a deterministic regular
+            // file in the per-user temp lock directory so workspaces and config dirs stay clean.
+            open_checked(&self.path, true)?;
+            let canonical = self
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| self.path.clone());
+            let mut hash_a: u64 = 0xcbf29ce484222325;
+            let mut hash_b: u64 = 0x100000001b3;
+            for unit in canonical.as_os_str().encode_wide() {
+                hash_a = (hash_a ^ u64::from(unit)).wrapping_mul(0x100000001b3);
+                hash_b = (hash_b ^ u64::from(unit).rotate_left(7)).wrapping_mul(0x9e3779b97f4a7c15);
+            }
+            let locks_dir = std::env::temp_dir().join("lyon-locks");
+            std::fs::create_dir_all(&locks_dir)?;
+            let lock_path = locks_dir.join(format!("{hash_a:016x}{hash_b:016x}.lock"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&lock_path)?;
+            let metadata = file.metadata()?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file()
+            {
+                return Err(Reparse.into());
+            }
             file.lock()?;
             Ok(LockGuard { file })
         }

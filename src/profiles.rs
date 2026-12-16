@@ -22,12 +22,6 @@ pub struct Provider {
 
 pub const PROVIDERS: &[Provider] = &[
     Provider {
-        id: "ai-union",
-        label: "AI Union",
-        base_url: "https://tsen.ai-union.club/v1",
-        no_proxy: true,
-    },
-    Provider {
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
@@ -867,7 +861,6 @@ mod tests {
         assert_eq!(
             PROVIDERS.iter().map(|p| p.id).collect::<Vec<_>>(),
             [
-                "ai-union",
                 "openai",
                 "deepseek",
                 "volcengine-ark",
@@ -880,7 +873,6 @@ mod tests {
         assert_eq!(
             PROVIDERS.iter().map(|p| p.base_url).collect::<Vec<_>>(),
             [
-                "https://tsen.ai-union.club/v1",
                 "https://api.openai.com/v1",
                 "https://api.deepseek.com/v1",
                 "https://ark.cn-beijing.volces.com/api/v3",
@@ -893,7 +885,6 @@ mod tests {
         assert_eq!(
             PROVIDERS.iter().map(|p| p.label).collect::<Vec<_>>(),
             [
-                "AI Union",
                 "OpenAI",
                 "DeepSeek",
                 "火山方舟",
@@ -903,14 +894,7 @@ mod tests {
                 "自定义 OpenAI 兼容端点"
             ]
         );
-        assert_eq!(
-            PROVIDERS
-                .iter()
-                .filter(|p| p.no_proxy)
-                .map(|p| p.id)
-                .collect::<Vec<_>>(),
-            ["ai-union"]
-        );
+        assert!(PROVIDERS.iter().all(|p| !p.no_proxy));
         for provider in PROVIDERS {
             assert!(valid_name(provider.id), "{}", provider.id);
             if provider.base_url.is_empty() {
@@ -1344,8 +1328,14 @@ mod tests {
         }
         let (direct, _direct_request) = endpoint();
         let (listing, requests) = model_server(1);
+        const DIRECT_PROVIDER: Provider = Provider {
+            id: "direct-gateway",
+            label: "Direct Gateway",
+            base_url: "https://gateway.example.com/v1",
+            no_proxy: true,
+        };
         let pending = prepare(
-            provider("ai-union"),
+            &DIRECT_PROVIDER,
             &format!("http://{listing}/v1"),
             "fixture-token",
         )
@@ -1566,23 +1556,31 @@ mod tests {
                     Some("openai")
                 );
             }
-            "ai_union" => {
-                prepare(provider("ai-union"), "", "union-fixture-key")
+            "direct_no_proxy" => {
+                const DIRECT_PROVIDER: Provider = Provider {
+                    id: "direct-gateway",
+                    label: "Direct Gateway",
+                    base_url: "https://gateway.example.com/v1",
+                    no_proxy: true,
+                };
+                prepare(&DIRECT_PROVIDER, "", "direct-fixture-key")
                     .unwrap()
                     .save("ep-fixture")
                     .unwrap();
                 let value = contents();
-                assert_eq!(value["profiles"]["ai-union"]["no_proxy"], true);
+                assert_eq!(value["profiles"]["direct-gateway"]["no_proxy"], true);
                 assert_eq!(
-                    value["profiles"]["ai-union"]["base_url"],
-                    "https://tsen.ai-union.club/v1"
+                    value["profiles"]["direct-gateway"]["base_url"],
+                    "https://gateway.example.com/v1"
                 );
-                let key = value["profiles"]["ai-union"]["key_file"].as_str().unwrap();
-                assert!(key.ends_with("/keys/ai-union.key"), "{key}");
-                assert_eq!(std::fs::read(key).unwrap(), b"union-fixture-key");
+                let key = value["profiles"]["direct-gateway"]["key_file"]
+                    .as_str()
+                    .unwrap();
+                assert!(key.ends_with("/keys/direct-gateway.key"), "{key}");
+                assert_eq!(std::fs::read(key).unwrap(), b"direct-fixture-key");
                 assert_eq!(
-                    resolve("ai-union").unwrap().profile.as_deref(),
-                    Some("ai-union")
+                    resolve("direct-gateway").unwrap().profile.as_deref(),
+                    Some("direct-gateway")
                 );
             }
             "names" => {
@@ -1863,7 +1861,7 @@ mod tests {
         let root = key_dir("interactive");
         for case in [
             "direct",
-            "ai_union",
+            "direct_no_proxy",
             "names",
             "reuse",
             "custom_isolation",

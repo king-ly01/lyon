@@ -1,2 +1,10 @@
 /target/
 *.db*
+profiles.json
+mcp.json
+hooks.json
+pinned.json
+*.key
+keys/
+.env
+.env.*

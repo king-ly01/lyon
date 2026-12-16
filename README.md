@@ -19,8 +19,8 @@ cargo test --locked
 
 首次接入时，启动 `lyon-rust`，输入 `/connect`。预览和实时会话都能使用向导。按 Esc 取消。
 
-1. 输入关键词筛选供应商，用 ↑/↓ 和 Enter 选择。可选 AI Union、OpenAI、DeepSeek、火山方舟、智谱 GLM、OpenRouter、Ollama 或自定义兼容端点。
-2. 确认或编辑 Base URL。地址应包含版本路径，例如 `http://127.0.0.1:11434/v1`。带凭据的非回环地址必须使用 HTTPS。带凭据的回环 HTTP 请求强制直连，AI Union 默认直连。
+1. 输入关键词筛选供应商，用 ↑/↓ 和 Enter 选择。可选 OpenAI、DeepSeek、火山方舟、智谱 GLM、OpenRouter、Ollama 或自定义 OpenAI 兼容端点。
+2. 确认或编辑 Base URL。地址应包含版本路径，例如 `http://127.0.0.1:11434/v1`。带凭据的非回环地址必须使用 HTTPS。带凭据的回环 HTTP 请求强制直连；自定义端点可在本地 `profiles.json` 中按需设置 `"no_proxy": true`。
 3. 在掩码框内输入或粘贴密钥，或输入 `$AI_UNION_API_KEY` 这类环境变量引用。看到复用提示时，留空使用已有密钥。免认证的本地服务可以直接回车。
 4. 输入关键词筛选，Enter 选择模型。输入完整模型 ID 时优先精确匹配，Ctrl+S 原样保存输入的 ID。Lyon 请求 `<Base URL>/models`，超时为 10 秒，最多读取 2 MiB，不跟随重定向。发现失败时可手动输入 ID。
 5. 确认模型后可立即发送消息。首次保存且没有默认配置时，该模型成为默认值。

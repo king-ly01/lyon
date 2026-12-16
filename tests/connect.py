@@ -73,7 +73,7 @@ def plain(binary):
                                 stdin=slave, stdout=slave, stderr=slave)
         try:
             output = bytearray()
-            for keys, marker in [('', '› '), ('/connect\r', 'AI Union'), ('ollama\r', '11434'),
+            for keys, marker in [('', '› '), ('/connect\r', 'OpenAI'), ('ollama\r', '11434'),
                                  ('\r', 'API Key'), ('\x1b[200~' + KEY + '\n\x1b[201~', '•' * len(KEY)), ('\x1b', '› ')]:
                 start = len(output)
                 if keys:
@@ -128,7 +128,7 @@ def run(binary, root, server, mode):
                     raise AssertionError('credential visible in terminal output')
 
     def wizard(url=base):
-        send('/connect\r', 'AI Union')
+        send('/connect\r', 'OpenAI')
         send('custom\r', 'Base URL')
         send(url + '\r', 'API Key')
 
@@ -157,7 +157,7 @@ def run(binary, root, server, mode):
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
-        send('z-last\r', 'Lyon 0.9.0', ready=True)
+        send('z-last\r', 'Lyon 0.9.1', ready=True)
         first = profiles()['default']
         entry = profiles()['profiles'][first]
         assert entry['model'] == 'z-last' and entry['base_url'] == base

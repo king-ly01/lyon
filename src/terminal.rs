@@ -7853,7 +7853,7 @@ mod tests {
     #[test]
     fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
         let general = vec![
-            "Lyon 0.9.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            "Lyon 0.9.1 · 在终端读写代码、运行命令的编码助手".to_owned(),
             "模型 slash-test · 推理 none · 思考 off".to_owned(),
             "工作目录 /tmp/lyon-help".to_owned(),
         ];
