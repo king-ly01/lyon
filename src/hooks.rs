@@ -1,8 +1,8 @@
 use crate::{
     Result,
-    tools::{ProcessGroup, bounded_read},
+    platform::{self, Refusal},
+    tools::bounded_read,
 };
-use rustix::io::Errno;
 use serde_json::Value;
 use std::{
     io::Read,
@@ -18,7 +18,14 @@ const MAX_HOOKS: usize = 32;
 const TOOL_LIMIT: usize = 64;
 const COMMAND_LIMIT: usize = 4096;
 const SUMMARY: usize = 200;
+#[cfg(unix)]
 const SHELL: &str = "/bin/sh";
+#[cfg(windows)]
+const SHELL: &str = "cmd.exe";
+#[cfg(unix)]
+const SHELL_PATH: &str = "/usr/bin:/bin";
+#[cfg(windows)]
+const SHELL_PATH: &str = r"C:\Windows\System32;C:\Windows";
 const INVALID: &str = "hooks 配置无效";
 const REFUSED: &str = "hooks 配置必须是单链接的常规文件";
 
@@ -67,7 +74,7 @@ pub struct Hooks {
 }
 
 pub(crate) fn path() -> Result<PathBuf> {
-    crate::profiles::config_path().map(|path| path.with_file_name("hooks.json"))
+    platform::config_root().map(|root| root.join("hooks.json"))
 }
 
 /// Whether the directory holding `hooks.json` is only reachable through a symbolic link.
@@ -88,7 +95,7 @@ impl Hooks {
         if !path.is_absolute() {
             return Err("hooks 配置路径必须是绝对路径".into());
         }
-        let file = match crate::tools::open_config(path) {
+        let file = match platform::open_config(path) {
             Ok(file) => file,
             Err(error) if refused(error.as_ref()) => return Err(REFUSED.into()),
             Err(error) => return Err(format!("hooks 配置无法读取：{error}").into()),
@@ -210,24 +217,30 @@ fn text(value: Option<&Value>, field: &str, limit: usize) -> std::result::Result
 /// that is not a plain single-link regular file.
 fn refused(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     matches!(
-        error.downcast_ref::<Errno>(),
-        Some(&Errno::LOOP | &Errno::NOTDIR)
-    ) || error.to_string().contains("hardlinked")
+        platform::refusal(error),
+        Some(Refusal::Link | Refusal::Irregular)
+    )
 }
 
 /// Starts the hook's shell with nothing but its own environment. One that cannot start
 /// counts as one that refused: the tool is blocked rather than running unhooked.
 fn spawn(program: &str, hook: &Hook, tool: &str) -> std::result::Result<Child, String> {
-    tokio::process::Command::new(program)
-        .args(["-c", &hook.command])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+    let mut command = tokio::process::Command::new(program);
+    #[cfg(unix)]
+    command.args(["-c", &hook.command]).env_clear();
+    #[cfg(windows)]
+    command.arg("/C").arg(&hook.command).env_clear();
+    #[cfg(windows)]
+    platform::keep_basics(&mut command);
+    command
+        .env("PATH", SHELL_PATH)
         .env("LYON_HOOK_EVENT", hook.event.name())
         .env("LYON_HOOK_TOOL", tool)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
+        .stderr(Stdio::piped());
+    platform::own_group(&mut command);
+    command
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("could not start: {error}"))
@@ -238,14 +251,9 @@ async fn execute(program: &str, hook: &Hook, tool: &str, input: String) -> Optio
         Ok(child) => child,
         Err(reason) => return Some(reason),
     };
-    let Some(pid) = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    else {
+    let Some(_group) = platform::Group::of(&child) else {
         return Some("could not start".into());
     };
-    let _group = ProcessGroup(pid);
     let (Some(mut stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {

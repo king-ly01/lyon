@@ -4,12 +4,11 @@
 
 use crate::{
     context::Skill,
+    platform::{self, Dir},
     tools::{self, Tools},
 };
 use std::{
     collections::BTreeMap,
-    fs::{File, read_dir},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
 
@@ -77,10 +76,10 @@ impl Catalog {
 
 /// Every custom command below the global directory and the project's `.lyon/commands`,
 /// sorted by name. A project command with the same name replaces the global one.
-pub fn commands(global: Option<&Path>, project: Option<&File>) -> Vec<CustomCommand> {
+pub fn commands(global: Option<&Path>, project: Option<&Dir>) -> Vec<CustomCommand> {
     let mut commands = BTreeMap::new();
     if let Some(global) = global
-        && let Ok(dir) = tools::open_absolute_dir(global)
+        && let Ok(dir) = platform::open_absolute_dir(global)
     {
         collect(&dir, &format!("{}/", global.display()), &mut commands);
     }
@@ -90,14 +89,14 @@ pub fn commands(global: Option<&Path>, project: Option<&File>) -> Vec<CustomComm
     commands.into_values().collect()
 }
 
-fn collect(dir: &File, prefix: &str, commands: &mut BTreeMap<String, CustomCommand>) {
-    let Ok(entries) = read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
+fn collect(dir: &Dir, prefix: &str, commands: &mut BTreeMap<String, CustomCommand>) {
+    let Ok(entries) = dir.entry_names() else {
         return;
     };
     let mut names: Vec<String> = entries
+        .into_iter()
         .take(FILES)
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.into_string().ok())
         .filter(|name| name.ends_with(".md"))
         .collect();
     names.sort();
@@ -106,7 +105,7 @@ fn collect(dir: &File, prefix: &str, commands: &mut BTreeMap<String, CustomComma
         if !valid_name(stem) {
             continue;
         }
-        let Some(file) = tools::open_plain(dir, &name) else {
+        let Some(file) = platform::open_plain(dir, &name) else {
             continue;
         };
         let Ok((bytes, over)) = tools::read_up_to(&file, LIMIT) else {
@@ -402,7 +401,7 @@ mod tests {
 
         let list = commands(
             Some(&global_dir),
-            tools::open_absolute_dir(&project_dir).ok().as_ref(),
+            platform::open_absolute_dir(&project_dir).ok().as_ref(),
         );
         let names: Vec<&str> = list.iter().map(|command| command.name.as_str()).collect();
         assert_eq!(names, ["alpha", "beta", "delta", "gamma"]);

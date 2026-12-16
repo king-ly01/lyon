@@ -3,9 +3,13 @@
 Run with: python3 -I tests/live.py /absolute/path/to/lyon-rust
 
 A loopback model answers scripted prompts so the terminal can be driven by real keystrokes:
-the approval question (y / a / n / Esc, swallowed keys, Ctrl+C leaving nothing stale), the
+the approval question drawn as a list (↑/↓ move the highlight and Enter confirms it, 1/2/3 or
+y/a/n answer at once, Esc denies, swallowed keys, Ctrl+C leaving nothing stale, and PgUp/PgDn
+paging a long header without ever gating the answer), the model's own `ask_question` list
+(↓ Enter and 1-3 pick an option, the custom row takes typed text, Esc cancels, Space checks
+options of a multi question, Ctrl+C leaves no popup, and the reply is the tool result), the
 alternate-screen transcript review (PgUp/PgDn, wheel, End, any key, streaming while held),
-the `@` completion menu, and the NO_COLOR rendering of the question in a narrow terminal.
+the `@` completion menu, and the NO_COLOR rendering of both questions in a narrow terminal.
 """
 
 import fcntl
@@ -26,7 +30,15 @@ import unicodedata
 from pathlib import Path
 
 ESC = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-HINT = '[y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝'
+HINT = '↑↓ 选择 · Enter 确认 · 1/2/3 或 y/a/n 快捷 · Esc 拒绝'
+PAGED = ' · PgUp/PgDn 查看完整'
+ROWS = ['1. 允许一次  本次放行该工具调用', '2. 本会话允许同类  本会话内自动放行同类工具',
+        '3. 拒绝  拒绝本次调用']
+QUESTION = '? 用哪个方案？'
+QROWS = ['1. 方案 A：轻量', '2. 方案 B：完整', '3. 方案 C：延后', '4. 自定义输入… 输入自己的答案']
+QHINT = '↑↓ 选择 · Enter 确认 · 1-3 快捷 · Esc 取消'
+QHINT_MULTI = '↑↓ 选择 · Space 勾选 · Enter 提交 · Esc 取消'
+QHINT_INPUT = '输入答案 · Enter 提交 · Esc 返回'
 REVIEW = '↑ 回看中 · End 跳回底部'
 
 
@@ -53,6 +65,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             events = calls('shell', dict(command='echo ' + 'x'*260 + ' END_MARKER'), 'long-shell')
         elif prompt == 'ask-shell':
             events = calls('shell', dict(command='echo ok'), 's')
+        elif prompt.startswith('ask-question'):
+            events = calls('ask_question', dict(question='用哪个方案？', options=['方案 A：轻量', '方案 B：完整', '方案 C：延后'],
+                                                multi_select=prompt.endswith('multi')), 'q')
         elif prompt == 'long':
             events = [(dict(content=''.join(f'L{i:02d}\n' for i in range(1, 61))), 'stop')]
         elif prompt == 'stream':
@@ -217,12 +232,16 @@ def check_alternate(binary, server, root, env):
         out = s.idle(s.send('\r', 'ANSWER_'))
         assert content(server) == '@docs/r', content(server)
 
-        # y: only the answer keys count; the file appears and the model continues.
+        # The question is a list: the first row highlighted, the others one space in, the
+        # hint on the input row; y still answers at once, the file appears and the model
+        # continues.
         out = ask('ask-write one.txt\r')
         assert re.search(r'需要授权：write_file \(one\.txt\)', out), out[-600:]
-        assert HINT in ESC.sub('', out), 'a wide footer keeps the hint on one row'
+        plain = ESC.sub('', out)
+        assert HINT in plain, 'a wide footer keeps the hint on one row'
+        assert '[1. 允许一次]' in plain and ' 2. 本会话允许同类' in plain and ' 3. 拒绝' in plain, plain[-600:]
         before = len(server.requests)
-        s.send('x\r', None)
+        s.send('x', None)
         s.drain(0.3)
         assert len(server.requests) == before and not (root / 'one.txt').exists()
         out = s.idle(s.send('y', '· 已允许一次：write_file'))
@@ -236,6 +255,25 @@ def check_alternate(binary, server, root, env):
         ask('ask-write two.txt\r')
         out = s.idle(s.send('n', '· 已拒绝：write_file'))
         assert not (root / 'two.txt').exists() and 'ANSWER_tool-result' in out, out[-500:]
+        assert 'denied by user' in tool_result(server), tool_result(server)
+
+        # ↑/↓ move the highlight, wrapping at both ends; Enter confirms the highlighted row:
+        # the first row writes the file, the third denies like n.
+        ask('ask-write arrow.txt\r')
+        s.send('\x1b[B', '[2. 本会话允许同类]')
+        s.send('\x1b[B', '[3. 拒绝]')
+        s.send('\x1b[A', '[2. 本会话允许同类]')
+        s.send('\x1b[A', '[1. 允许一次]')
+        s.send('\x1b[A', '[3. 拒绝]')
+        out = s.send('\x1b[B', '[1. 允许一次]')
+        assert '[3. 拒绝]' not in ESC.sub('', out).split('[1. 允许一次]')[-1], out[-600:]
+        out = s.idle(s.send('\r', '· 已允许一次：write_file'))
+        assert (root / 'arrow.txt').read_text() == 'ok' and 'ANSWER_tool-result' in out, out[-500:]
+        ask('ask-write enter.txt\r')
+        out = s.send('\x1b[B\x1b[B', '[3. 拒绝]')
+        assert '[1. 允许一次]' not in ESC.sub('', out).split('[3. 拒绝]')[-1], out[-600:]
+        out = s.idle(s.send('\r', '· 已拒绝：write_file'))
+        assert not (root / 'enter.txt').exists() and 'ANSWER_tool-result' in out, out[-500:]
         assert 'denied by user' in tool_result(server), tool_result(server)
 
         # Esc denies and the draft typed while the model was thinking survives untouched.
@@ -255,15 +293,98 @@ def check_alternate(binary, server, root, env):
         assert (root / 'three.txt').exists() and 'ANSWER_tool-result' in out, out[-500:]
         out = s.idle(s.send('ask-write four.txt\r', 'ANSWER_'))
         assert '需要授权' not in out and (root / 'four.txt').exists(), out[-600:]
+        # A long header pages with PgUp/PgDn: the hint carries the suffix, the status row
+        # counts pages and the last page shows the end of the summary. Paging never gates
+        # the answer: n denies from the last page, y answers the same question on page 0.
         out = ask('ask-long\r')
-        assert 'PgDn 继续查看' in out
-        s.send('y\x1b[6~', 'PgUp/PgDn 2/3')
-        s.send('\x1b[6~', 'END_MARKER')
+        plain = ESC.sub('', out)
+        assert PAGED in plain and '[1. 允许一次]' in plain, plain[-600:]
+        assert 'PgUp/PgDn 1/3' in s.status(out), out[-600:]
+        s.send('\x1b[6~', 'PgUp/PgDn 2/3')
+        out = s.send('\x1b[6~', 'PgUp/PgDn 3/3')
+        assert 'END_MARKER' in ESC.sub('', out) and '[1. 允许一次]' in ESC.sub('', out), out[-600:]
         s.idle(s.send('n', '· 已拒绝：shell'))
+        start = len(s.raw)
+        out = ask('ask-long\r')
+        assert 'PgUp/PgDn 1/3' in s.status(out), out[-600:]
+        out = s.idle(s.send('y', '· 已允许一次：shell'))
+        assert 'ANSWER_tool-result' in out and 'END_MARKER' in tool_result(server), out[-500:]
+        assert 'PgUp/PgDn 2/3' not in s.raw[start:].decode(errors='replace'), 'y answers without paging'
         out = ask('ask-shell\r')
         assert re.search(r'需要授权：shell \(echo ok\)', out), out[-600:]
         out = s.idle(s.send('n', '· 已拒绝：shell'))
         assert 'ANSWER_tool-result' in out, out[-500:]
+
+        # The model's question is a list too: numbered options and a custom row, the first
+        # one highlighted, the hint on the input row; keys are swallowed while it waits,
+        # ↓ Enter answers with the second option and the reply is the tool result.
+        askq = lambda keys: s.send(keys, QUESTION)  # noqa: E731
+        out = askq('ask-question\r')
+        plain = ESC.sub('', out)
+        assert QHINT in plain, 'a wide footer keeps the hint on one row: ' + plain[-600:]
+        assert '[1. 方案 A：轻量]' in plain and ' 2. 方案 B：完整' in plain and ' 3. 方案 C：延后' in plain, plain[-600:]
+        assert '4. 自定义输入… 输入自己的答案' in plain, plain[-600:]
+        before = len(server.requests)
+        s.send('x', None)
+        s.drain(0.3)
+        assert len(server.requests) == before, 'the turn waits for the answer'
+        out = s.send('\x1b[B', '[2. 方案 B：完整]')
+        assert '[1. 方案 A：轻量]' not in ESC.sub('', out).split('[2. 方案 B：完整]')[-1], out[-600:]
+        out = s.idle(s.send('\r', '· 已回答：方案 B：完整'))
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '方案 B：完整', out[-500:]
+        s.send('\r', None)
+        s.drain(0.3)
+        assert len(server.requests) == before + 1, 'swallowed keys never reached the draft'
+
+        # A digit answers at once; the custom row opens an input that takes typed text.
+        askq('ask-question\r')
+        out = s.idle(s.send('3', '· 已回答：方案 C：延后'))
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '方案 C：延后', out[-500:]
+        askq('ask-question\r')
+        s.send('\x1b[B\x1b[B\x1b[B', '[4. 自定义输入…]')
+        out = s.send('\r', QHINT_INPUT)
+        out = s.send('都不要', '> 都不要')
+        assert '> 都不要' in s.status(out), 'the typed text shows on the status row: ' + out[-600:]
+        out = s.idle(s.send('\r', '· 已回答：都不要'))
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '都不要', out[-500:]
+        askq('ask-question\r')
+        s.send('\x1b[B\x1b[B\x1b[B', '[4. 自定义输入…]')
+        s.send('\r', QHINT_INPUT)
+        out = s.send('x', None)
+        out = s.send('\x1b', QHINT)
+        assert QHINT_INPUT not in s.status(out), 'Esc returns from the input to the list: ' + out[-600:]
+
+        # Esc cancels: the tool reports the cancellation and the turn goes on.
+        out = s.idle(s.send('\x1b', '· 已取消提问'))
+        assert 'ANSWER_tool-result' in out and tool_result(server) == 'user cancelled question', out[-500:]
+
+        # A multi question boxes its options: Space checks the highlighted one, Enter
+        # submits every checked option in order; Esc cancels it the same way.
+        out = askq('ask-question multi\r')
+        plain = ESC.sub('', out)
+        assert QHINT_MULTI in plain and '[[ ] 1. 方案 A：轻量]' in plain and ' [ ] 2. 方案 B：完整' in plain, plain[-600:]
+        out = s.send(' ', '[[x] 1. 方案 A：轻量]')
+        out = s.send('\x1b[B\x1b[B', '[[ ] 3. 方案 C：延后]')
+        out = s.send(' ', '[[x] 3. 方案 C：延后]')
+        out = s.idle(s.send('\r', '· 已回答：方案 A：轻量, 方案 C：延后'))
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '方案 A：轻量, 方案 C：延后', out[-500:]
+        askq('ask-question multi\r')
+        out = s.idle(s.send('\x1b', '· 已取消提问'))
+        assert tool_result(server) == 'user cancelled question' and 'ANSWER_tool-result' in out, out[-500:]
+
+        # Ctrl+C while the question is open cancels the job, leaves no popup and no stale
+        # keys: the next prompt runs a fresh turn.
+        server.gates['ask-question ctrlc'] = threading.Event()
+        s.send('ask-question ctrlc\r', 'Ctrl+C 取消')
+        server.gates['ask-question ctrlc'].set()
+        askq('')
+        out = s.send('\x03', '已取消当前任务。')
+        assert '用哪个方案' not in out.split('已取消当前任务。')[-1], out[-600:]
+        out = s.send('2', '\x1b[0m2\x1b[')
+        assert '已回答' not in out and 'ANSWER_' not in out, out[-600:]
+        s.send('\x15', '\x1b[0m\x1b[')
+        out = s.idle(s.send('ping\r', 'ANSWER_ping'))
+        assert '用哪个方案' not in out, out[-600:]
 
         # The grant belongs to the session: a new session asks again, and Ctrl+C there
         # cancels the job without leaving a pending question.
@@ -330,7 +451,8 @@ def check_alternate(binary, server, root, env):
         assert s.proc.wait(timeout=4) == 0
         s.drain(0.2)
         assert b'\x1b[?1002l' in s.raw and b'\x1b[?1049l' in s.raw, 'mouse and screen restored'
-        print('PASS alternate: @ completion, y/a/n/Esc, swallowed keys, cancel, PgUp/PgDn/wheel/End review')
+        print('PASS alternate: @ completion, ↑/↓ + Enter list, y/a/n/Esc, swallowed keys, cancel, '
+              'paging never gates, ask_question single/multi/custom/Esc/Ctrl+C, PgUp/PgDn/wheel/End review')
     finally:
         s.close()
 
@@ -342,15 +464,44 @@ def check_inline(binary, server, root, env):
         assert '\x1b[?1049h' not in first and b'\x1b[?1000h' not in s.raw, 'inline keeps native scrolling'
         out = s.send('ask-write inline.txt\r', '需要授权：')
         assert HINT in ESC.sub('', out), out[-500:]
-        out = s.idle(s.send('y', '· 已允许一次：write_file'))
+        # The same rows drawn in the scrollback area: ↑/↓ move the highlight, Enter confirms
+        # the second row, the list is erased before the answer and never drawn again.
+        out = s.send('\x1b[B\x1b[B', '[3. 拒绝]')
+        assert ' 1. 允许一次' in ESC.sub('', out), out[-600:]
+        out = s.send('\x1b[A', '[2. 本会话允许同类]')
+        assert '[3. 拒绝]' not in ESC.sub('', out).split('[2. 本会话允许同类]')[-1], out[-600:]
+        out = s.idle(s.send('\r', '· 本会话允许同类：write_file'))
         assert (root / 'inline.txt').exists(), out[-500:]
+        erased, _, after = out.partition('· 本会话允许同类：write_file')
+        assert re.search(r'\x1b\[6A\x1b\[1G\x1b\[J', erased), 'the list is erased before the answer: ' + erased[:600]
+        assert '3. 拒绝' not in ESC.sub('', after) and '需要授权' not in ESC.sub('', after), out[-600:]
+        # The model's question in the scrollback: the same numbered rows, ↓ Enter answers,
+        # the list is erased before the answer; a multi question checks with Space.
+        out = s.send('ask-question\r', QUESTION)
+        plain = ESC.sub('', out)
+        assert QHINT in plain and '[1. 方案 A：轻量]' in plain and ' 4. 自定义输入… 输入自己的答案' in plain, plain[-600:]
+        out = s.send('\x1b[B', '[2. 方案 B：完整]')
+        out = s.idle(s.send('\r', '· 已回答：方案 B：完整'))
+        erased, _, after = out.partition('· 已回答：方案 B：完整')
+        assert re.search(r'\x1b\[7A\x1b\[1G\x1b\[J', erased), 'the list is erased before the answer: ' + erased[:600]
+        assert ('? 用哪个方案？' not in ESC.sub('', after) and '2. 方案 B：完整' not in ESC.sub('', after)
+                and '自定义输入' not in ESC.sub('', after)), 'the list is never drawn again: ' + out[-600:]
+        assert '✓ Ask 用哪个方案？ · Answered 方案 B：完整' in ESC.sub('', after), out[-600:]
+        assert tool_result(server) == '方案 B：完整', tool_result(server)
+        out = s.send('ask-question multi\r', QUESTION)
+        assert QHINT_MULTI in ESC.sub('', out), out[-600:]
+        out = s.send(' ', '[[x] 1. 方案 A：轻量]')
+        out = s.idle(s.send('\r', '· 已回答：方案 A：轻量'))
+        erased, _, after = out.partition('· 已回答：方案 A：轻量')
+        assert re.search(r'\x1b\[7A\x1b\[1G\x1b\[J', erased) and '[x] 1.' not in ESC.sub('', after), out[-600:]
+        assert tool_result(server) == '方案 A：轻量', tool_result(server)
         s.send('\x1b[5~', None)
         s.drain(0.4)
         assert '回看中' not in s.raw.decode(errors='replace'), 'inline never reviews a buffer'
         assert b'\x1b[?1000h' not in s.raw, 'no mouse capture outside menus'
         s.send('/exit\r', '已退出')
         assert s.proc.wait(timeout=4) == 0
-        print('PASS inline: native scrollback and menu-only mouse untouched')
+        print('PASS inline: ↑/↓ + Enter list in the scrollback, ask_question single and multi, native scrollback and menu-only mouse untouched')
     finally:
         s.close()
 
@@ -362,16 +513,49 @@ def check_plain_narrow(binary, server, root, env):
         out = s.send('ask-write narrow.txt\r', '需要授权：')
         s.drain(0.4)
         assert '\x1b' not in out, 'NO_COLOR prints no escapes'
+        # The header, the three rows and the hint, each wrapped to 40 columns; the row the
+        # highlight moves to is named in the transcript since nothing can be redrawn.
         lines = []
         for line in out[out.index('需要授权：'):].splitlines():
             lines.append(line)
-            if '拒绝' in line:
+            if 'Esc 拒绝' in line:
                 break
         assert all(0 < width(line.rstrip()) <= 40 for line in lines), lines
         squashed = lambda text: ' '.join(text.split())  # noqa: E731
-        assert squashed(' '.join(lines)) == squashed(f'需要授权：write_file (narrow.txt) {HINT}'), lines
+        assert squashed(' '.join(lines)) == squashed(f'需要授权：write_file (narrow.txt) {" ".join(ROWS)} {HINT}'), lines
+        out = s.send('\x1b[B', '> 2. 本会话允许同类')
+        assert '\x1b' not in out, out[-400:]
+        out = s.send('\x1b[A', '> 1. 允许一次')
+        assert '\x1b' not in out, out[-400:]
         out = s.send('y', '· 已允许一次：write_file', settle=0.6)
         assert 'ANSWER_tool-result' in out and (root / 'narrow.txt').exists(), out[-400:]
+        assert '\x1b' not in out, out[-400:]
+        # The model's question, wrapped the same way; ↑/↓, a toggle of a multi question and
+        # a custom answer are named in the transcript, the typed text echoed in place of
+        # the prompt.
+        out = s.send('ask-question\r', QUESTION)
+        s.drain(0.4)
+        assert '\x1b' not in out, 'NO_COLOR prints no escapes'
+        lines = []
+        for line in out[out.index(QUESTION):].splitlines():
+            lines.append(line)
+            if 'Esc 取消' in line:
+                break
+        assert all(0 < width(line.rstrip()) <= 40 for line in lines), lines
+        assert squashed(' '.join(lines)) == squashed(f'{QUESTION} {" ".join(QROWS)} {QHINT}'), lines
+        out = s.send('\x1b[B', '> 2. 方案 B：完整')
+        assert '\x1b' not in out, out[-400:]
+        out = s.send('\r', '· 已回答：方案 B：完整', settle=0.6)
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '方案 B：完整', out[-400:]
+        assert '\x1b' not in out, out[-400:]
+        out = s.send('ask-question multi\r', QUESTION)
+        out = s.send(' ', '> [x] 1. 方案 A：轻量')
+        assert '\x1b' not in out, out[-400:]
+        out = s.send('\x1b[B\x1b[B\x1b[B\r', QHINT_INPUT)
+        out = s.send('都不要\r', '> 都不要')
+        assert QHINT_MULTI in out, 'back in the list: ' + out[-400:]
+        out = s.send('\r', '· 已回答：方案 A：轻量, 都不要', settle=0.6)
+        assert 'ANSWER_tool-result' in out and tool_result(server) == '方案 A：轻量, 都不要', out[-400:]
         assert '\x1b' not in out, out[-400:]
         out = s.send('@src/a', '[@src/alpha.rs]')
         out = s.send('\t', '› @src/alpha.rs ')
@@ -379,7 +563,7 @@ def check_plain_narrow(binary, server, root, env):
         s.send('\x15', '› ')
         s.send('/exit\r', '已退出')
         assert s.proc.wait(timeout=4) == 0
-        print('PASS NO_COLOR narrow: question wrapped to 40 columns, @ menu in plain text')
+        print('PASS NO_COLOR narrow: lists wrapped to 40 columns, ↑/↓ and toggles named in the transcript, @ menu in plain text')
     finally:
         s.close()
 

@@ -1,5 +1,4 @@
 use futures_util::future::join_all;
-use rustix::io::Errno;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -19,7 +18,10 @@ const SKIP_LIMIT: usize = 1024;
 const NAME_LIMIT: usize = 64;
 /// The only protocol version Lyon speaks; servers answering anything else are dropped.
 const PROTOCOL_VERSION: &str = "2025-06-18";
+#[cfg(unix)]
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
+#[cfg(windows)]
+const DEFAULT_PATH: &str = r"C:\Windows\System32;C:\Windows";
 const THROUGH_LINKS: &str = "MCP configuration path must not pass through links or non-directories";
 /// Words in an environment or flag name that mark its value as a credential.
 const SENSITIVE: [&str; 7] = [
@@ -447,7 +449,7 @@ pub(crate) fn read(path: &Path) -> crate::Result<Option<Vec<u8>>> {
     if !path.is_absolute() {
         return Err("MCP configuration path must be absolute".into());
     }
-    let Some(file) = crate::tools::open_config(path).map_err(|error| {
+    let Some(file) = crate::platform::open_config(path).map_err(|error| {
         if link_error(error.as_ref()) {
             THROUGH_LINKS
         } else {
@@ -468,10 +470,7 @@ pub(crate) fn read(path: &Path) -> crate::Result<Option<Vec<u8>>> {
 }
 
 fn link_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<Errno>(),
-        Some(&Errno::LOOP | &Errno::NOTDIR)
-    )
+    crate::platform::refusal(error) == Some(crate::platform::Refusal::Link)
 }
 
 fn load(path: crate::Result<PathBuf>) -> crate::Result<Vec<ServerConfig>> {
@@ -485,7 +484,7 @@ fn update_servers(
     path: &Path,
     change: impl FnOnce(&mut serde_json::Map<String, Value>) -> crate::Result<()>,
 ) -> crate::Result<()> {
-    let _lock = crate::tools::config_lock(path).map_err(|error| {
+    let _lock = crate::platform::config_lock(path).map_err(|error| {
         if link_error(error.as_ref()) {
             THROUGH_LINKS.into()
         } else {
@@ -515,7 +514,7 @@ fn update_servers(
     if bytes.len() > CONFIG_LIMIT {
         return Err("MCP configuration exceeds 1 MiB".into());
     }
-    crate::tools::atomic_config(path, bytes.as_bytes())
+    crate::platform::atomic_config(path, bytes.as_bytes())
 }
 
 pub(crate) fn add(path: &Path, name: &str, command: &str, args: &[String]) -> crate::Result<()> {
@@ -581,7 +580,7 @@ pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Resu
 
 struct Session {
     child: Child,
-    group: rustix::process::Pid,
+    group: crate::platform::Group,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -589,28 +588,29 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
+        self.group.kill();
         let _ = self.child.start_kill();
     }
 }
 
 impl Session {
     fn spawn(config: &ServerConfig) -> crate::Result<Self> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
-            .env_clear()
+        let mut command = Command::new(&config.command);
+        command.args(&config.args).env_clear();
+        #[cfg(windows)]
+        crate::platform::keep_basics(&mut command);
+        command
             .env("PATH", DEFAULT_PATH)
             .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
+            .stderr(Stdio::null());
+        crate::platform::own_group(&mut command);
+        let mut child = command
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("could not be started ({:?})", error.kind()))?;
-        let group =
-            rustix::process::Pid::from_raw(child.id().ok_or("could not be started")? as i32)
-                .ok_or("could not be started")?;
+        let group = crate::platform::Group::of(&child).ok_or("could not be started")?;
         let stdin = child.stdin.take().ok_or("could not be started")?;
         let stdout = child.stdout.take().ok_or("could not be started")?;
         Ok(Self {

@@ -1,4 +1,7 @@
-use crate::Result;
+use crate::{
+    Result,
+    platform::{Dir, Refusal, refusal},
+};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
@@ -31,9 +34,51 @@ pub struct Store {
     cwd: Arc<String>,
     /// An open handle to the store directory, the only way `pinned.json` and the
     /// project memory are reached: by name below this directory, never through a link.
-    dirfd: Arc<std::fs::File>,
+    dirfd: Arc<Dir>,
     directory: Arc<PathBuf>,
     memory_name: Arc<std::ffi::OsString>,
+}
+
+/// Whether the open store is one of ours: the application id, the schema version and
+/// every table as this build creates them.
+fn checked(db: &Connection) -> Result<()> {
+    let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let mut stmt = db.prepare(
+        "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let objects = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let expected = schema();
+    let normalize = |sql: &str| {
+        sql.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    if app != APPLICATION_ID
+        || version != 1
+        || objects.len() != expected.len()
+        || objects
+            .iter()
+            .zip(&expected)
+            .any(|((name, sql), (wanted, definition))| {
+                name != wanted || normalize(sql) != normalize(definition)
+            })
+    {
+        return Err("not a supported private Lyon store".into());
+    }
+    Ok(())
+}
+
+/// Whether a read-only check refused the store because a writer died mid-transaction:
+/// the hot journal needs a rollback, which a read-only connection cannot do.
+fn hot_journal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    )
 }
 
 impl Store {
@@ -63,34 +108,14 @@ impl Store {
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "trusted_schema", false)?;
-        {
-            let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
-            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let mut stmt = db.prepare(
-                "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
-            )?;
-            let objects = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let expected = schema();
-            let normalize = |sql: &str| {
-                sql.chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-            };
-            if app != APPLICATION_ID
-                || version != 1
-                || objects.len() != expected.len()
-                || objects
-                    .iter()
-                    .zip(&expected)
-                    .any(|((name, sql), (wanted, definition))| {
-                        name != wanted || normalize(sql) != normalize(definition)
-                    })
-            {
-                return Err("not a supported private Lyon store".into());
+        if let Err(error) = checked(&db) {
+            if !hot_journal(error.as_ref()) {
+                return Err(error);
             }
-            drop(stmt);
+            // A writer that died mid-transaction left a hot journal behind, which a
+            // read-only connection cannot roll back. Opened for writing once, the store
+            // recovers itself as it does for any program opening it; then it is checked
+            // like any other.
             drop(db);
             db = Connection::open_with_flags(
                 path,
@@ -98,7 +123,15 @@ impl Store {
             )?;
             db.busy_timeout(Duration::from_secs(5))?;
             db.pragma_update(None, "trusted_schema", false)?;
+            checked(&db)?;
         }
+        drop(db);
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "trusted_schema", false)?;
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
         memory_name.push(".lyon-memory.json");
@@ -109,7 +142,7 @@ impl Store {
             .to_path_buf();
         Ok(Self {
             memory_name: Arc::new(memory_name),
-            dirfd: Arc::new(std::fs::File::open(&directory)?),
+            dirfd: Arc::new(Dir::open_absolute(&directory)?),
             directory: Arc::new(directory),
             db: Arc::new(Mutex::new(db)),
             cwd: Arc::new(cwd.to_owned()),
@@ -419,41 +452,39 @@ enum Memory {
 }
 
 impl Memory {
-    fn apply(self, root: &std::fs::File, name: &std::ffi::OsStr, cwd: &str) -> Result<String> {
-        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
-        use std::{
-            collections::BTreeMap,
-            fs::File,
-            io::{Read, Write},
-            os::unix::fs::MetadataExt,
-        };
-        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let dir = File::from(openat(
-            root,
-            ".",
-            flags | OFlags::RDONLY | OFlags::DIRECTORY,
-            Mode::empty(),
-        )?);
-        dir.lock()?;
-        let mut all: BTreeMap<String, BTreeMap<u64, String>> =
-            match openat(&dir, name, flags | OFlags::RDONLY, Mode::empty()) {
-                Ok(fd) => {
-                    let file = File::from(fd);
-                    let meta = file.metadata()?;
-                    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4 * 1024 * 1024 {
-                        return Err("不安全或过大的记忆文件".into());
-                    }
-                    let (format, projects): (String, _) =
-                        serde_json::from_reader(file.take(4 * 1024 * 1024))
-                            .map_err(|_| "项目记忆格式错误")?;
-                    if format != "lyon-memory-v1" {
-                        return Err("不支持的项目记忆格式".into());
-                    }
-                    projects
+    fn apply(self, root: &Dir, name: &std::ffi::OsStr, cwd: &str) -> Result<String> {
+        use std::{collections::BTreeMap, io::Read};
+        let dir = root.reopen()?;
+        let _lock = dir.lock()?;
+        let mut all: BTreeMap<String, BTreeMap<u64, String>> = match dir.open_file(name) {
+            Ok(Some((file, _))) => {
+                let meta = file.metadata()?;
+                #[cfg(unix)]
+                let linked = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.nlink() != 1
+                };
+                #[cfg(not(unix))]
+                let linked = false;
+                if !meta.is_file() || linked || meta.len() > 4 * 1024 * 1024 {
+                    return Err("不安全或过大的记忆文件".into());
                 }
-                Err(rustix::io::Errno::NOENT) => BTreeMap::new(),
-                Err(e) => return Err(e.into()),
-            };
+                let (format, projects): (String, _) =
+                    serde_json::from_reader(file.take(4 * 1024 * 1024))
+                        .map_err(|_| "项目记忆格式错误")?;
+                if format != "lyon-memory-v1" {
+                    return Err("不支持的项目记忆格式".into());
+                }
+                projects
+            }
+            Ok(None) => BTreeMap::new(),
+            // Anything but a single-link regular file: the same verdict as a file that is
+            // too large, not a failure to read it.
+            Err(error) if refusal(error.as_ref()) == Some(Refusal::Irregular) => {
+                return Err("不安全或过大的记忆文件".into());
+            }
+            Err(error) => return Err(error),
+        };
         let notes = all.entry(cwd.into()).or_default();
         let response = match self {
             Self::Read(query) => {
@@ -508,54 +539,42 @@ impl Memory {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err("记忆容量已满".into());
         }
-        let temp = format!(
-            ".memory-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        );
-        let mut file = File::from(openat(
-            &dir,
-            &temp,
-            flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        let result = (|| -> Result<String> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            renameat(&dir, &temp, &dir, name)?;
-            Ok(response)
-        })();
-        if result.is_err() {
-            let _ = unlinkat(&dir, &temp, AtFlags::empty());
-        }
-        result
+        dir.write(name, &bytes, private())?;
+        Ok(response)
+    }
+}
+
+/// The permissions of a replaced pin or memory file: owner-only where there are modes.
+fn private() -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
 /// `pinned.json` below the store directory, read without following links. Only a regular
 /// file of at most 64 KiB holding a JSON array of strings counts; everything else is no
 /// pins, so a listing never fails because of it. Only an unexpected I/O error fails.
-fn read_pinned(root: &std::fs::File) -> Result<BTreeSet<String>> {
-    use rustix::fs::{Mode, OFlags, openat};
-    use std::{fs::File, io::Read};
-    let fd = match openat(
-        root,
-        PINNED,
-        OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::RDONLY,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(
-            rustix::io::Errno::NOENT
-            | rustix::io::Errno::LOOP
-            | rustix::io::Errno::NOTDIR
-            | rustix::io::Errno::NXIO,
-        ) => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error.into()),
+fn read_pinned(root: &Dir) -> Result<BTreeSet<String>> {
+    use std::io::Read;
+    let file = match root.open_file(PINNED) {
+        Ok(Some((file, _))) => file,
+        Ok(None) => return Ok(BTreeSet::new()),
+        // A link, a directory or a file with other names is no pin file, not a failure.
+        Err(error)
+            if matches!(
+                refusal(error.as_ref()),
+                Some(Refusal::Missing | Refusal::Link | Refusal::Irregular)
+            ) =>
+        {
+            return Ok(BTreeSet::new());
+        }
+        Err(error) => return Err(error),
     };
-    let file = File::from(fd);
     let metadata = file.metadata()?;
     let mut bytes = Vec::new();
     if !metadata.is_file() || metadata.len() > PINNED_LIMIT as u64 {
@@ -573,44 +592,14 @@ fn read_pinned(root: &std::fs::File) -> Result<BTreeSet<String>> {
 /// Replaces `pinned.json` the way the project memory is written: a private temporary
 /// file below the store directory is renamed over the name, so a link planted there is
 /// never followed, and the next write replaces it.
-fn write_pinned(root: &std::fs::File, pinned: &BTreeSet<String>) -> Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
-    use std::{fs::File, io::Write};
-    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let dir = File::from(openat(
-        root,
-        ".",
-        flags | OFlags::RDONLY | OFlags::DIRECTORY,
-        Mode::empty(),
-    )?);
-    dir.lock()?;
+fn write_pinned(root: &Dir, pinned: &BTreeSet<String>) -> Result<()> {
+    let dir = root.reopen()?;
+    let _lock = dir.lock()?;
     let bytes = serde_json::to_vec(&pinned.iter().collect::<Vec<_>>())?;
     if bytes.len() > PINNED_LIMIT {
         return Err("置顶的会话过多".into());
     }
-    let temp = format!(
-        ".pinned-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    );
-    let mut file = File::from(openat(
-        &dir,
-        &temp,
-        flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        renameat(&dir, &temp, &dir, PINNED)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = unlinkat(&dir, &temp, AtFlags::empty());
-    }
-    result
+    dir.write(PINNED, &bytes, private())
 }
 
 fn schema() -> Vec<(String, String)> {
@@ -656,17 +645,9 @@ fn initialize(path: &Path) -> Result<()> {
         tx.pragma_update(None, "user_version", 1)?;
         tx.commit()?;
         drop(db);
-        let publish_if_absent = rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &temporary,
-            rustix::fs::CWD,
-            path,
-            rustix::fs::RenameFlags::NOREPLACE,
-        );
-        match publish_if_absent {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        // Published under the final name only when nothing is there yet, so a store
+        // another process created meanwhile is never replaced.
+        crate::platform::publish_new(&temporary, path)
     })();
     let cleanup = std::fs::remove_file(&temporary);
     result?;
@@ -712,6 +693,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A writer that dies mid-transaction leaves a hot journal behind; the next Lyon to
+    /// open the store rolls it back instead of refusing to start. The child is this test
+    /// binary run again with `LYON_TEST_CRASHING_WRITER`: it writes enough to spill the
+    /// journal and aborts.
+    #[test]
+    fn a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open() -> Result<()> {
+        const ENV: &str = "LYON_TEST_CRASHING_WRITER";
+        if let Some(path) = std::env::var_os(ENV) {
+            let db = Connection::open_with_flags(
+                Path::new(&path),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.execute_batch("PRAGMA cache_size=10; BEGIN IMMEDIATE; CREATE TABLE crashed(x)")?;
+            for _ in 0..200 {
+                db.execute("INSERT INTO crashed VALUES(randomblob(10000))", [])?;
+            }
+            std::process::abort();
+        }
+        let temp = Temp::new();
+        let path = temp.db();
+        drop(Store::open(&path)?);
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store::tests::a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open",
+                "--quiet",
+            ])
+            .env(ENV, &path)
+            .output()?;
+        assert!(!output.status.success(), "the writer crashed");
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        assert!(Path::new(&journal).exists(), "the journal is left behind");
+        let store = Store::open(&path)?;
+        let crashed: i64 = store.db.lock().unwrap().query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'crashed'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(crashed, 0, "the crashed transaction is rolled back");
+        assert!(!Path::new(&journal).exists(), "and the journal is gone");
+        Ok(())
     }
 
     #[tokio::test]

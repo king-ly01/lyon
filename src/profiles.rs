@@ -1,11 +1,13 @@
-use crate::{Result, model::Model};
+use crate::{Result, model::Model, platform};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 const KEY_FILE_LIMIT: u64 = 4096;
 const KEY_DIR: &str = "keys";
@@ -176,10 +178,10 @@ fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Res
         return Err("invalid profile name".into());
     }
     let path = config_path()?;
-    if crate::tools::open_config(&path)?.is_none() {
+    if platform::open_config(&path)?.is_none() {
         return Err("profile not found".into());
     }
-    let _lock = crate::tools::config_lock(&path)?;
+    let _lock = platform::config_lock(&path)?;
     let mut config = read(&path)?;
     change(&mut config, name)?;
     write(&path, &config.bytes()?)
@@ -278,7 +280,7 @@ impl Pending {
             return Err("model must be nonempty printable text".into());
         }
         let path = config_path()?;
-        let _lock = crate::tools::config_lock(&path)?;
+        let _lock = platform::config_lock(&path)?;
         let mut config = read(&path)?;
         let name = config.fresh_name(self.provider.id);
         let mut new_key = None;
@@ -331,7 +333,7 @@ fn key_path(config: &Path, provider: &Provider, entries: &Config) -> Result<Path
         let referenced = entries.profiles.values().any(
             |p| matches!(&p.credential, Some(Credential::File(file)) if Path::new(file) == path),
         );
-        if crate::tools::open_config(&path)?.is_none() && !referenced {
+        if platform::open_config(&path)?.is_none() && !referenced {
             return Ok(path);
         }
         suffix += 1;
@@ -339,7 +341,7 @@ fn key_path(config: &Path, provider: &Provider, entries: &Config) -> Result<Path
 }
 
 fn store_key(path: &Path, key: &[u8]) -> Result<()> {
-    crate::tools::atomic_config(path, key).map_err(|_| "could not store the profile key")?;
+    platform::atomic_config(path, key).map_err(|_| "could not store the profile key")?;
     let stored = file_credential(path.to_str().ok_or("key path must be UTF-8")?)?;
     if stored.as_bytes() != key {
         return Err("stored profile key did not read back".into());
@@ -348,18 +350,7 @@ fn store_key(path: &Path, key: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn config_path() -> Result<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let root = match xdg {
-        Some(path) if path.is_absolute() => path,
-        Some(_) => return Err("XDG_CONFIG_HOME must be absolute".into()),
-        None => std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(|home| PathBuf::from(home).join(".config"))
-            .ok_or("HOME or XDG_CONFIG_HOME is required for profiles")?,
-    };
-    Ok(root.join("lyon-rust/profiles.json"))
+    platform::config_root().map(|root| root.join("profiles.json"))
 }
 
 fn load() -> Result<Config> {
@@ -368,7 +359,7 @@ fn load() -> Result<Config> {
 
 fn read(path: &Path) -> Result<Config> {
     let Some(file) =
-        crate::tools::open_config(path).map_err(|_| "could not read profiles configuration")?
+        platform::open_config(path).map_err(|_| "could not read profiles configuration")?
     else {
         return Ok(Config::default());
     };
@@ -383,7 +374,7 @@ fn read(path: &Path) -> Result<Config> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::tools::atomic_config(path, bytes)
+    platform::atomic_config(path, bytes)
         .map_err(|_| "could not write profiles configuration".into())
 }
 
@@ -428,14 +419,19 @@ fn file_credential(value: &str) -> Result<String> {
         }
         None => PathBuf::from(value),
     };
-    let file = crate::tools::open_absolute(&path).map_err(
+    let file = platform::open_absolute(&path).map_err(
         |_| "profile key_file must be an existing readable regular file with a single hard link",
     )?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "could not inspect profile key_file")?;
-    if metadata.mode() & 0o77 != 0 {
-        return Err("profile key_file must not be accessible by group or others".into());
+    // Only Unix has mode bits for group and others; a Windows profile relies on the ACLs
+    // of the user's own directories.
+    #[cfg(unix)]
+    {
+        let metadata = file
+            .metadata()
+            .map_err(|_| "could not inspect profile key_file")?;
+        if metadata.mode() & 0o77 != 0 {
+            return Err("profile key_file must not be accessible by group or others".into());
+        }
     }
     let mut bytes = Vec::new();
     file.take(KEY_FILE_LIMIT + 1)

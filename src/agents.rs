@@ -1,9 +1,11 @@
-use crate::{Effort, Result, tools};
+use crate::{
+    Effort, Result,
+    platform::{self, Dir},
+    tools,
+};
 use clap::ValueEnum;
 use std::{
     collections::BTreeMap,
-    fs::{File, read_dir},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
 
@@ -31,16 +33,16 @@ pub struct Agent {
 }
 
 pub fn global_dir() -> Result<PathBuf> {
-    crate::profiles::config_path().map(|path| path.with_file_name("agents"))
+    platform::config_root().map(|root| root.join("agents"))
 }
 
 /// Every agent below the global directory and the project's `.lyon/agents`, sorted by name.
 /// A project agent with the same name replaces the global one. A source that cannot be
 /// opened through a `NOFOLLOW` chain contributes nothing.
-pub fn load(global: Option<&Path>, project: Option<&File>) -> Result<Vec<Agent>> {
+pub fn load(global: Option<&Path>, project: Option<&Dir>) -> Result<Vec<Agent>> {
     let mut agents = BTreeMap::new();
     if let Some(global) = global
-        && let Ok(dir) = tools::open_absolute_dir(global)
+        && let Ok(dir) = platform::open_absolute_dir(global)
     {
         collect(&dir, Origin::Global, &mut agents);
     }
@@ -50,20 +52,20 @@ pub fn load(global: Option<&Path>, project: Option<&File>) -> Result<Vec<Agent>>
     Ok(agents.into_values().collect())
 }
 
-fn collect(dir: &File, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
-    let Ok(entries) = read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
+fn collect(dir: &Dir, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
+    let Ok(entries) = dir.entry_names() else {
         return;
     };
     let mut names: Vec<String> = entries
+        .into_iter()
         .take(FILES)
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.into_string().ok())
         .filter(|name| name.ends_with(".md"))
         .collect();
     names.sort();
     for name in names {
         let stem = &name[..name.len() - 3];
-        let Some(file) = tools::open_plain(dir, &name) else {
+        let Some(file) = platform::open_plain(dir, &name) else {
             continue;
         };
         let Ok((bytes, over)) = tools::read_up_to(&file, LIMIT) else {

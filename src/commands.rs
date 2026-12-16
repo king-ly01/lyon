@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     time::Duration,
@@ -244,15 +243,12 @@ fn editor_from(
     path: Option<OsString>,
 ) -> Result<Command> {
     for value in [visual, editor].into_iter().flatten() {
-        let mut words = value
-            .as_bytes()
-            .split(|b| b.is_ascii_whitespace())
-            .filter(|word| !word.is_empty());
+        let mut words = words(&value).into_iter();
         let Some(program) = words.next() else {
             continue;
         };
-        let mut command = Command::new(OsStr::from_bytes(program));
-        command.args(words.map(OsStr::from_bytes));
+        let mut command = Command::new(program);
+        command.args(words);
         return Ok(command);
     }
     for name in ["vi", "nano"] {
@@ -263,15 +259,59 @@ fn editor_from(
     Err("未找到编辑器，请设置 $EDITOR".into())
 }
 
-/// The first executable regular file called `name` in `path`, a `PATH`-style list.
+/// `value` split on whitespace, with the empty words left out.
+#[cfg(unix)]
+fn words(value: &OsString) -> Vec<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    value
+        .as_bytes()
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+        .map(|word| OsStr::from_bytes(word).to_owned())
+        .collect()
+}
+
+#[cfg(windows)]
+fn words(value: &OsString) -> Vec<OsString> {
+    value
+        .to_string_lossy()
+        .split_whitespace()
+        .map(OsString::from)
+        .collect()
+}
+
+/// The first executable regular file called `name` in `path`, a `PATH`-style list; on
+/// Windows the name is also tried with every extension of `PATHEXT`, since a program
+/// there is `nano.exe` or `nano.cmd`.
 fn on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(windows)]
+    let extensions: Vec<PathBuf> = std::env::var_os("PATHEXT")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
     std::env::split_paths(path?).find_map(|dir| {
+        #[cfg(unix)]
         let candidate = dir.join(name);
+        #[cfg(windows)]
+        let candidate = std::iter::once(dir.join(name))
+            .chain(extensions.iter().map(|extension| {
+                let mut with_extension = OsString::from(name);
+                with_extension.push(extension);
+                dir.join(with_extension)
+            }))
+            .find(|candidate| candidate.is_file())?;
         let Ok(metadata) = std::fs::metadata(&candidate) else {
             return None;
         };
-        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+        #[cfg(unix)]
+        {
+            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+        }
+        #[cfg(windows)]
+        {
+            metadata.is_file().then_some(candidate)
+        }
     })
 }
 
@@ -571,67 +611,66 @@ fn tools(chat: &Chat) -> Result<&Tools> {
         .ok_or_else(|| "请先启用 --allow-read".into())
 }
 
-async fn opencode_plugins(binary: &Path, home: &Path, arg: &str) -> Result<String> {
-    let (action, target) = arg
-        .split_once(char::is_whitespace)
-        .map_or((arg, ""), |(action, target)| (action, target.trim()));
-    let action = if action.is_empty() { "list" } else { action };
-    if !match action {
-        "list" | "check" => target.is_empty(),
-        "add" | "update" | "remove" => {
-            !target.is_empty() && !target.starts_with('-') && !target.chars().any(char::is_control)
+fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
+    let action = arg.trim();
+    let reloaded = match action {
+        "" | "list" => false,
+        "reload" => {
+            if busy {
+                return Err("请等当前回复完成后再重载扩展".into());
+            }
+            let hooks_path = crate::hooks::path().ok();
+            let global_agents = crate::agents::global_dir().ok();
+            reload(chat, hooks_path.as_deref(), global_agents.as_deref())?;
+            true
         }
-        _ => false,
-    } {
-        return Err("用法：/plugins [list | check | add 包 | update 包 | remove 包]".into());
-    }
-    let mut command = tokio::process::Command::new(binary);
-    command
-        .current_dir(home)
-        .args(["plugin", action])
-        .env_clear()
-        .env("HOME", home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true);
-    for name in [
-        "PATH",
-        "LANG",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-        "SSH_AUTH_SOCK",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    if !target.is_empty() {
-        command.arg(target);
-    }
-    let mut child = command.spawn().map_err(|_| "无法启动配置的 OpenCode")?;
-    let _group = crate::tools::ProcessGroup(
-        rustix::process::Pid::from_raw(child.id().ok_or("OpenCode 子进程缺少 PID")? as i32)
-            .ok_or("OpenCode 子进程 PID 无效")?,
-    );
-    let output = child.stdout.take().ok_or("无法读取 OpenCode 输出")?;
-    let (output, status) = tokio::time::timeout(std::time::Duration::from_secs(45), async {
-        tokio::try_join!(crate::tools::bounded_read(output), async {
-            Ok(child.wait().await?)
+        _ => return Err("用法：/plugins [list | reload]".into()),
+    };
+    let catalog =
+        crate::commands_catalog::Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
+    let mcp_rows = crate::mcp::path()
+        .ok()
+        .and_then(|path| {
+            chat.runtime
+                .block_on(crate::mcp::panel_rows(&path, false))
+                .ok()
         })
-    })
-    .await
-    .map_err(|_| "OpenCode 插件操作超时，请检查当前状态再重试")??;
-    if !status.success() {
-        return Err("OpenCode 插件操作失败；请在 OpenCode 中查看详情".into());
-    }
+        .unwrap_or_default();
+    let mcp_enabled = mcp_rows
+        .iter()
+        .filter(|row| row.enabled == Some(true))
+        .count();
+    let global_agents = crate::agents::global_dir().ok();
+    let agents = agent_list(chat, global_agents.as_deref()).unwrap_or_default();
+    let active_agent = chat
+        .settings
+        .agent
+        .as_ref()
+        .map(|agent| format!("（当前：{}）", agent.name))
+        .unwrap_or_default();
+    let hooks_status = if chat.settings.hooks.is_empty() {
+        "未配置"
+    } else {
+        "已启用"
+    };
+    let header = if reloaded {
+        "Lyon 扩展（已重载）"
+    } else {
+        "Lyon 扩展"
+    };
     Ok(format!(
-        "OpenCode 插件（不加载到 Lyon）\n{}",
-        String::from_utf8_lossy(&output).trim()
+        "{header}\n\
+         - Skills：{} 项 · 用 /skills 选择\n\
+         - MCP：{} 个已启用 / 共 {} 个 · 用 /mcps 管理\n\
+         - Agents：{} 个{active_agent} · 用 /agents 切换\n\
+         - Commands：{} 个自定义命令 · 直接 /<名称> 调用\n\
+         - Hooks：{hooks_status} · 用 /hooks 查看\n\
+         提示：/plugins reload 重新加载 Hooks 与 Agents。",
+        catalog.skills.len(),
+        mcp_enabled,
+        mcp_rows.len(),
+        agents.len(),
+        catalog.custom.len(),
     ))
 }
 
@@ -887,20 +926,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/forget" => rt.block_on(store.forget(arg)),
         "/skills" => Ok(crate::context::skills(tools(chat)?)),
         "/mcps" => mcps(chat, &crate::mcp::path()?, arg),
-        "/plugin" | "/plugins" => {
-            if !settings.local || settings.execution == Execution::Plan || busy {
-                return Err("请在空闲且非 plan 模式下管理 OpenCode 插件".into());
-            }
-            let path = std::env::var_os("LYON_RUST_OPENCODE")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or("请用 LYON_RUST_OPENCODE 指定可信 OpenCode 可执行文件的绝对路径")?;
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or("HOME 必须是绝对路径")?;
-            rt.block_on(opencode_plugins(&path, &home, arg))
-        }
+        "/plugin" | "/plugins" => native_plugins(chat, arg, busy),
         "/debug" if !arg.is_empty() => Err("用法：/debug".into()),
         "/debug" => Ok(format!(
             "Lyon {} · {} {}\n进程 PID {}\n工作目录：{}\n会话：{}\n模式：{}\n不显示凭据、环境变量或原始配置。",
@@ -1786,34 +1812,23 @@ mod tests {
     }
 
     #[test]
-    fn plugins_call_only_the_requested_cli_action_with_literal_arguments() -> Result<()> {
-        let rt = crate::runtime()?;
+    fn plugins_lists_and_reloads_native_lyon_extensions() -> Result<()> {
         let root = std::env::temp_dir().join(format!("lyon-test-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
-        let fixture = root.join("oc");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&fixture, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n")?;
-        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
-        for (arg, expected) in [
-            ("", "<plugin>\n<list>"),
-            ("check", "<plugin>\n<check>"),
-            (
-                "add @scope/package@1.2.3",
-                "<plugin>\n<add>\n<@scope/package@1.2.3>",
-            ),
-            (
-                "update example@>=1.0 <2",
-                "<plugin>\n<update>\n<example@>=1.0 <2>",
-            ),
-            ("remove example", "<plugin>\n<remove>\n<example>"),
-        ] {
-            assert!(
-                rt.block_on(opencode_plugins(&fixture, &root, arg))?
-                    .ends_with(expected)
-            );
+        let (_rt, mut chat) = chat(&root)?;
+        for arg in ["", "list"] {
+            let out = native_plugins(&mut chat, arg, false)?;
+            assert!(out.contains("Lyon 扩展"));
+            assert!(out.contains("Skills："));
+            assert!(out.contains("MCP："));
+            assert!(!out.contains("OpenCode"));
         }
-        for arg in ["update", "remove --server", "unknown", "list extra"] {
-            assert!(rt.block_on(opencode_plugins(&fixture, &root, arg)).is_err());
+        let reloaded = native_plugins(&mut chat, "reload", false)?;
+        assert!(reloaded.contains("Lyon 扩展（已重载）"));
+        assert!(native_plugins(&mut chat, "reload", true).is_err());
+        for arg in ["unknown", "list extra", "add foo"] {
+            assert!(native_plugins(&mut chat, arg, false).is_err());
         }
         std::fs::remove_dir_all(root)?;
         Ok(())

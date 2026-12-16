@@ -239,12 +239,12 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (
         Command::Local("/plugins"),
         "/plugins",
-        "管理 OpenCode 插件（需显式配置）",
+        "查看或重载 Lyon 原生扩展",
     ),
     (
         Command::Local("/plugin"),
         "/plugin",
-        "管理 OpenCode 插件（/plugins 别名）",
+        "查看或重载 Lyon 原生扩展（/plugins 别名）",
     ),
     (
         Command::Worktrees,
@@ -313,7 +313,18 @@ struct State {
     mentions: Option<(String, Vec<(String, String)>)>,
     approval: Option<crate::engine::Approval>,
     approval_page: usize,
-    approval_more: bool,
+    approval_selected: usize,
+    /// The question the model asked, with the highlighted row over its options, the
+    /// custom answers added in multi mode and the custom-input row (last); the
+    /// boxes of its options, the header page and the text being typed once the
+    /// custom row is opened.
+    question: Option<crate::engine::Question>,
+    question_selected: usize,
+    question_checked: Vec<bool>,
+    question_page: usize,
+    question_input: Option<String>,
+    /// Custom answers of a multi question, each checked, shown after the options.
+    question_extras: Vec<(String, bool)>,
     scrollable: bool,
     scroll: Option<usize>,
     title: bool,
@@ -1175,6 +1186,8 @@ enum Action {
     Run(Command),
     Connect,
     Approve(crate::engine::Decision),
+    /// The answer to the model's question: the chosen text, or `None` when cancelled.
+    Answer(Option<String>),
     Scroll(i32),
     CycleMode,
     CheatSheet,
@@ -1203,11 +1216,16 @@ fn cheat_sheet() -> Vec<String> {
 }
 
 /// Programs that take the clipboard text on stdin, tried in order by `/copy`.
+#[cfg(all(unix, not(target_os = "macos")))]
 const CLIPBOARD_PROGRAMS: &[&[&str]] = &[
     &["wl-copy"],
     &["xclip", "-selection", "clipboard"],
     &["xsel", "--clipboard", "--input"],
 ];
+#[cfg(target_os = "macos")]
+const CLIPBOARD_PROGRAMS: &[&[&str]] = &[&["pbcopy"]];
+#[cfg(windows)]
+const CLIPBOARD_PROGRAMS: &[&[&str]] = &[&["clip.exe"]];
 
 /// How long `/copy` waits for a clipboard program to accept the text.
 const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1472,7 +1490,16 @@ impl State {
     }
 
     fn insert(&mut self, text: &str) {
-        if self.approval.is_some() {
+        if let Some(input) = &mut self.question_input {
+            // A paste lands in the custom answer being typed.
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if input.chars().count() < QUESTION_INPUT_CHARS {
+                    input.push(c);
+                }
+            }
+            return;
+        }
+        if self.approval.is_some() || self.question.is_some() {
             return;
         }
         self.completed = false;
@@ -1612,14 +1639,216 @@ impl State {
                 self.approval_page = self.approval_page.saturating_sub(1);
                 Action::None
             }
-            KeyCode::Char('y' | 'Y' | 'a' | 'A') if self.approval_more => Action::None,
-            KeyCode::Char('y' | 'Y') => Action::Approve(crate::engine::Decision::Once),
-            KeyCode::Char('a' | 'A') => Action::Approve(crate::engine::Decision::Session),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+            KeyCode::Up | KeyCode::Down => {
+                self.approval_selected = (self.approval_selected
+                    + if key.code == KeyCode::Down {
+                        1
+                    } else {
+                        APPROVAL_CHOICES.len() - 1
+                    })
+                    % APPROVAL_CHOICES.len();
+                Action::None
+            }
+            KeyCode::Enter => Action::Approve(approval_decision(self.approval_selected)),
+            KeyCode::Char('1' | 'y' | 'Y') => Action::Approve(crate::engine::Decision::Once),
+            KeyCode::Char('2' | 'a' | 'A') => Action::Approve(crate::engine::Decision::Session),
+            KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => {
                 Action::Approve(crate::engine::Decision::Deny)
             }
             _ => Action::None,
         }
+    }
+
+    /// The rows of the pending question in order: the numbered options (each with its
+    /// box in multi mode), the custom answers added so far (multi mode) and the
+    /// custom-input row last, as label and note.
+    fn question_rows(&self) -> Vec<(String, String)> {
+        let Some(question) = &self.question else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(String, String)> = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let checked = self.question_checked.get(index).copied().unwrap_or(false);
+                (
+                    question_option(question.multi, index + 1, option, checked),
+                    String::new(),
+                )
+            })
+            .collect();
+        if question.multi {
+            rows.extend(
+                self.question_extras
+                    .iter()
+                    .map(|(text, checked)| (question_box(*checked, text), String::new())),
+            );
+        }
+        rows.push((
+            format!("{}. {QUESTION_CUSTOM}", question.options.len() + 1),
+            QUESTION_CUSTOM_NOTE.to_owned(),
+        ));
+        rows
+    }
+
+    /// Checks or unchecks row `index` of a multi question: an option, or a custom answer.
+    fn question_toggle(&mut self, index: usize) {
+        let options = self
+            .question
+            .as_ref()
+            .map_or(0, |question| question.options.len());
+        if index < options {
+            if let Some(checked) = self.question_checked.get_mut(index) {
+                *checked = !*checked;
+            }
+        } else if let Some((_, checked)) = self.question_extras.get_mut(index - options) {
+            *checked = !*checked;
+        }
+    }
+
+    /// A custom answer of a multi question: the option it names is checked, or the
+    /// text becomes a checked row after the options.
+    fn question_add(&mut self, text: &str) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        if let Some(index) = question.options.iter().position(|option| option == text) {
+            if let Some(checked) = self.question_checked.get_mut(index) {
+                *checked = true;
+            }
+        } else if let Some((_, checked)) = self
+            .question_extras
+            .iter_mut()
+            .find(|(known, _)| known == text)
+        {
+            *checked = true;
+        } else {
+            self.question_extras.push((text.to_owned(), true));
+        }
+    }
+
+    /// What Enter submits for a multi question: every checked option in order, then
+    /// the checked custom answers; `None` while nothing is checked.
+    fn question_answer(&self) -> Option<String> {
+        let question = self.question.as_ref()?;
+        let mut picked: Vec<&str> = question
+            .options
+            .iter()
+            .zip(&self.question_checked)
+            .filter(|(_, checked)| **checked)
+            .map(|(option, _)| option.as_str())
+            .collect();
+        picked.extend(
+            self.question_extras
+                .iter()
+                .filter(|(_, checked)| *checked)
+                .map(|(text, _)| text.as_str()),
+        );
+        (!picked.is_empty()).then(|| picked.join(", "))
+    }
+
+    /// The text of option `index` of the pending question.
+    fn question_option(&self, index: usize) -> Option<String> {
+        self.question.as_ref()?.options.get(index).cloned()
+    }
+
+    /// The keys of a pending question. In the list, ↑/↓ move over the options, the
+    /// custom answers and the custom-input row; Enter picks, a digit picks or toggles
+    /// its option, Space toggles (or opens the input on the custom row), Esc cancels
+    /// and PgUp/PgDn page a long header. With the input open, characters build the
+    /// answer, Enter submits it and Esc discards it. The draft is never touched, and
+    /// Ctrl+C keeps its meaning of cancelling the job.
+    fn answer(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::None;
+        }
+        let multi = self
+            .question
+            .as_ref()
+            .is_some_and(|question| question.multi);
+        if let Some(input) = &mut self.question_input {
+            match key.code {
+                KeyCode::Char(c)
+                    if !c.is_control() && input.chars().count() < QUESTION_INPUT_CHARS =>
+                {
+                    input.push(c)
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Enter if !input.trim().is_empty() => {
+                    let typed = input.trim().to_owned();
+                    self.question_input = None;
+                    if !multi {
+                        return Action::Answer(Some(typed));
+                    }
+                    self.question_add(&typed);
+                }
+                KeyCode::Esc => self.question_input = None,
+                _ => (),
+            }
+            return Action::None;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return Action::None;
+        }
+        let (options, extras) = self.question.as_ref().map_or((0, 0), |question| {
+            (question.options.len(), self.question_extras.len())
+        });
+        let custom = options + extras;
+        match key.code {
+            KeyCode::PageDown => {
+                self.question_page = self.question_page.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.question_page = self.question_page.saturating_sub(1);
+            }
+            KeyCode::Up | KeyCode::Down => {
+                self.question_selected = (self.question_selected
+                    + if key.code == KeyCode::Down { 1 } else { custom })
+                    % (custom + 1);
+            }
+            KeyCode::Enter => {
+                if self.question_selected == custom {
+                    self.question_input = Some(String::new());
+                } else if multi {
+                    return self
+                        .question_answer()
+                        .map_or(Action::None, |text| Action::Answer(Some(text)));
+                } else {
+                    return self
+                        .question_option(self.question_selected)
+                        .map_or(Action::None, |text| Action::Answer(Some(text)));
+                }
+            }
+            KeyCode::Char(digit @ '1'..='9') => {
+                let index = usize::from(digit as u8 - b'1');
+                if index < options {
+                    if multi {
+                        self.question_toggle(index);
+                    } else {
+                        return self
+                            .question_option(index)
+                            .map_or(Action::None, |text| Action::Answer(Some(text)));
+                    }
+                }
+            }
+            KeyCode::Char(' ') if multi => {
+                if self.question_selected == custom {
+                    self.question_input = Some(String::new());
+                } else {
+                    self.question_toggle(self.question_selected);
+                }
+            }
+            KeyCode::Esc => return Action::Answer(None),
+            _ => (),
+        }
+        Action::None
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
@@ -1630,6 +1859,9 @@ impl State {
         }
         if self.approval.is_some() {
             return self.approve(key);
+        }
+        if self.question.is_some() {
+            return self.answer(key);
         }
         if let Some(wizard) = &mut self.connect {
             return match wizard.key(key, &mut self.selected) {
@@ -2095,6 +2327,7 @@ struct Running {
     events: tokio::sync::mpsc::Receiver<Update>,
     notices: tokio::sync::mpsc::Receiver<String>,
     approvals: tokio::sync::mpsc::Receiver<crate::engine::Approval>,
+    questions: tokio::sync::mpsc::Receiver<crate::engine::Question>,
     started: std::time::Instant,
     status: String,
 }
@@ -2305,6 +2538,7 @@ impl Reply {
 fn start_job(chat: &crate::Chat, job: Job) -> Running {
     let (status_tx, notices) = tokio::sync::mpsc::channel(128);
     let (approval_tx, approvals) = tokio::sync::mpsc::channel(8);
+    let (question_tx, questions) = tokio::sync::mpsc::channel(8);
     let engine = match &job {
         Job::Review { .. } => chat.engine.clone().reviewing(),
         Job::Plan { .. } => chat.engine.clone().planning(),
@@ -2314,7 +2548,8 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
     let engine = engine
         .cancellable_job()
         .with_status(status_tx)
-        .with_approvals(approval_tx);
+        .with_approvals(approval_tx)
+        .with_questions(question_tx);
     let control = engine.clone();
     let status = job.label();
     let (tx, events) = tokio::sync::mpsc::channel(128);
@@ -2341,6 +2576,7 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
         job: control,
         notices,
         approvals,
+        questions,
         started: std::time::Instant::now(),
         status,
     }
@@ -2389,14 +2625,12 @@ fn child(
         let result = terminal.suspend(out, state, || foreground(&mut editor));
         return edited(out, state, file, result);
     }
-    let shell = std::env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let mut shell = std::process::Command::new(shell);
+    let mut shell = std::process::Command::new(crate::platform::interactive_shell());
     shell.current_dir(root);
     match terminal.suspend(out, state, || foreground(&mut shell)) {
         Ok(Exited::Code(0)) => line(out, "已返回 Lyon。"),
         Ok(Exited::Code(code)) => failure(out, &format!("终端以 {code} 退出。")),
+        #[cfg(unix)]
         Ok(Exited::Stopped) => line(out, "终端被挂起，已结束。"),
         Err(error) => failure(out, &format!("无法启动终端：{error}")),
     }
@@ -2629,9 +2863,7 @@ fn copy_with(program: &[&str], text: &str) -> Clip {
             Ok(Phase::Exited(status)) => Clip::Exited(status),
             // Still writing after the whole window: the program never read its stdin.
             _ => {
-                if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-                }
+                crate::platform::kill(pid);
                 Clip::Stuck
             }
         },
@@ -2924,10 +3156,10 @@ fn harvest_mcp(state: &mut State) -> bool {
 }
 
 pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
-    let mut terminate = chat.runtime.block_on(async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    })?;
-    let shutdown = chat.runtime.spawn(async move { terminate.recv().await });
+    let terminate = chat
+        .runtime
+        .block_on(async { crate::platform::terminate() })?;
+    let shutdown = chat.runtime.spawn(terminate);
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.inline = mode == Mode::Inline;
@@ -3010,11 +3242,12 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             }
             if !finished
                 && state.approval.is_none()
+                && state.question.is_none()
                 && let Ok(approval) = active.approvals.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
                 state.approval_page = 0;
-                state.approval_more = false;
+                state.approval_selected = 0;
                 state.approval = Some(approval);
                 if !color {
                     out.restore()?;
@@ -3025,6 +3258,35 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         transcript(&mut out, row)?;
                     }
                 }
+                redraw = true;
+            }
+            // The model's question waits for the user like an approval does; the tools run
+            // one at a time, so never both are pending, and the guards keep it so.
+            if !finished
+                && state.approval.is_none()
+                && state.question.is_none()
+                && let Ok(question) = active.questions.try_recv()
+            {
+                to_bottom(&mut out, &mut state)?;
+                state.question_page = 0;
+                state.question_selected = 0;
+                state.question_checked = vec![false; question.options.len()];
+                state.question_extras.clear();
+                state.question_input = None;
+                if !color {
+                    out.restore()?;
+                    reply.interrupt(&mut out)?;
+                    let rows = question_plain(
+                        &question.question,
+                        &question.options,
+                        question.multi,
+                        out.width,
+                    );
+                    for row in &rows {
+                        transcript(&mut out, row)?;
+                    }
+                }
+                state.question = Some(question);
                 redraw = true;
             }
             let done = finished && active.events.is_empty();
@@ -3041,6 +3303,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 state.status.clear();
                 state.approval = None;
+                state.question = None;
                 if !queue.is_empty() {
                     input_changed = true;
                     continue;
@@ -3048,8 +3311,8 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             }
         }
         // A timer that fired leaves the schedule at once; its prompt waits in `pending`
-        // while a picker, an approval, the provider list or the MCP panel is open, or
-        // the queue is full, so the draft is never touched for it.
+        // while a picker, an approval, a question, the provider list or the MCP panel
+        // is open, or the queue is full, so the draft is never touched for it.
         while let Ok(id) = schedule.fired.try_recv() {
             if let Some(prompt) = schedule.take(id) {
                 pending.push((id, prompt));
@@ -3059,6 +3322,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             && queue.len() < 8
             && state.picker.is_none()
             && state.approval.is_none()
+            && state.question.is_none()
             && state.connect.is_none()
             && state.mcp.is_none()
         {
@@ -3124,6 +3388,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
             repaint(&mut out, &mut state)?;
         }
         let scrolled = state.scroll.is_some();
+        let highlighted = state.approval_selected;
         let action = match event {
             Event::Key(key)
                 if key.code == KeyCode::Char('c')
@@ -3150,6 +3415,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     }
                     state.status.clear();
                     state.approval = None;
+                    state.question = None;
                     continue;
                 }
                 if state.mcp.take().is_some() {
@@ -3177,8 +3443,36 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                 }
                 Action::Run(Command::Exit)
             }
-            Event::Key(key) => state.key(key),
-            Event::Mouse(_) if state.approval.is_some() => Action::None,
+            Event::Key(key) => {
+                let asked = (!color && state.question.is_some()).then(|| {
+                    (
+                        state.question_selected,
+                        state.question_rows(),
+                        state.question_input.clone(),
+                    )
+                });
+                let action = state.key(key);
+                if !color && state.approval.is_some() && state.approval_selected != highlighted {
+                    // The plain transcript cannot redraw the list, so the row the
+                    // highlight moved to is printed instead.
+                    transcript(
+                        &mut out,
+                        &format!("> {}", APPROVAL_CHOICES[state.approval_selected].0),
+                    )?;
+                }
+                if let Some((selected, rows, input)) = asked {
+                    question_plain_note(
+                        &mut out,
+                        &state,
+                        selected,
+                        &rows,
+                        input.as_deref(),
+                        key.code,
+                    )?;
+                }
+                action
+            }
+            Event::Mouse(_) if state.approval.is_some() || state.question.is_some() => Action::None,
             Event::Paste(text) => {
                 if scrolled {
                     state.scroll = None;
@@ -3235,6 +3529,18 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     };
                     let note = decision_note(&name, &decision);
                     let _ = reply.send(decision);
+                    line(&mut out, &note)?;
+                    return Ok(());
+                }
+                Action::Answer(answer) => {
+                    let Some(crate::engine::Question { reply, .. }) = state.question.take() else {
+                        return Ok(());
+                    };
+                    let note = match &answer {
+                        Some(text) => format!("已回答：{text}"),
+                        None => "已取消提问".to_owned(),
+                    };
+                    let _ = reply.send(answer);
                     line(&mut out, &note)?;
                     return Ok(());
                 }
@@ -3721,7 +4027,24 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
 }
 
 const FOOTER: u16 = 3;
-const APPROVAL_HINT: &str = "[y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝";
+const APPROVAL_HINT: &str = "↑↓ 选择 · Enter 确认 · 1/2/3 或 y/a/n 快捷 · Esc 拒绝";
+const APPROVAL_PAGES: &str = " · PgUp/PgDn 查看完整";
+/// The rows of the approval list, in order: the label with the number that is also
+/// its shortcut, and the note. Enter answers with the highlighted row, which sends
+/// `Once`, `Session` or `Deny` in that order.
+const APPROVAL_CHOICES: [(&str, &str); 3] = [
+    ("1. 允许一次", "本次放行该工具调用"),
+    ("2. 本会话允许同类", "本会话内自动放行同类工具"),
+    ("3. 拒绝", "拒绝本次调用"),
+];
+/// The hint of a multi question; a single question's hint names its shortcuts, so
+/// [`question_hint`] builds it.
+const QUESTION_HINT_MULTI: &str = "↑↓ 选择 · Space 勾选 · Enter 提交 · Esc 取消";
+const QUESTION_HINT_INPUT: &str = "输入答案 · Enter 提交 · Esc 返回";
+const QUESTION_CUSTOM: &str = "自定义输入…";
+const QUESTION_CUSTOM_NOTE: &str = "输入自己的答案";
+/// The most characters a custom answer takes.
+const QUESTION_INPUT_CHARS: usize = 1024;
 const SCROLL_HINT: &str = "↑ 回看中 · End 跳回底部";
 const WHEEL_ROWS: i32 = 3;
 
@@ -3871,17 +4194,20 @@ enum Exited {
     /// killed it, as a shell reports.
     Code(i32),
     /// The child stopped itself; it was killed instead of being left in the background.
+    #[cfg(unix)]
     Stopped,
 }
 
 /// SIGTTOU and SIGTTIN ignored for as long as this lives: the foreground moves to the
 /// child's group and back while this process is in the background, and a background
 /// process asking for the terminal is stopped unless both are ignored.
+#[cfg(unix)]
 struct Ignored {
     ttou: libc::sighandler_t,
     ttin: libc::sighandler_t,
 }
 
+#[cfg(unix)]
 impl Ignored {
     fn new() -> Self {
         // SAFETY: `signal` changes one disposition and returns the previous one; both
@@ -3895,6 +4221,7 @@ impl Ignored {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Ignored {
     fn drop(&mut self) {
         // SAFETY: the previous dispositions go back; `SIG_ERR` marks one that could not
@@ -3912,11 +4239,13 @@ impl Drop for Ignored {
 
 /// Hands the foreground of the terminal back to `pgrp` when dropped, if this process
 /// group held it before the child took it.
+#[cfg(unix)]
 struct Foreground {
     restore: bool,
     pgrp: rustix::process::Pid,
 }
 
+#[cfg(unix)]
 impl Drop for Foreground {
     fn drop(&mut self) {
         if self.restore {
@@ -3937,6 +4266,7 @@ impl Drop for Foreground {
 /// the guard that returns the foreground is made before the spawn: made after it, a
 /// failed exec would leave this process in the background with SIGTTOU no longer
 /// ignored, and the first `tcsetattr` on the way back would stop it.
+#[cfg(unix)]
 fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
     use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, setpgid, waitpid};
     use std::os::unix::process::CommandExt;
@@ -4001,12 +4331,20 @@ fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
     }
 }
 
+/// Windows has no process groups and no foreground to hand over: the child shares the
+/// console, which `suspend` already gave back, and is simply waited for.
+#[cfg(windows)]
+fn foreground(command: &mut std::process::Command) -> io::Result<Exited> {
+    let status = command.spawn()?.wait()?;
+    Ok(Exited::Code(status.code().unwrap_or(1)))
+}
+
 /// The draft's file while `/editor` runs: created private with the draft in it and removed
 /// when dropped, whatever the editor did. It is reached through the temp directory's
 /// handle, never through a link, and read again by name once the editor has returned:
 /// an editor may replace the file instead of rewriting it.
 struct EditorFile {
-    dir: std::fs::File,
+    dir: crate::platform::Dir,
     /// The temp directory as an absolute path. The editor runs from the project, so a
     /// relative `TMPDIR` would name a directory there, not the one `dir` is a handle of.
     dir_path: std::path::PathBuf,
@@ -4033,10 +4371,9 @@ impl EditorFile {
     }
 
     fn create(draft: &str) -> io::Result<Self> {
-        use rustix::fs::{Mode, OFlags, openat};
         use std::io::Write;
         let dir_path = std::path::absolute(std::env::temp_dir())?;
-        let dir = std::fs::File::open(&dir_path)?;
+        let dir = crate::platform::Dir::open_absolute(&dir_path).map_err(io::Error::other)?;
         let name = format!(
             "lyon-editor-{}-{}.md",
             std::process::id(),
@@ -4048,17 +4385,7 @@ impl EditorFile {
         .into();
         // Opened before the guard exists: a failed `openat` leaves nothing to remove, and
         // a name that exists already is never taken for ours and unlinked.
-        let mut file = std::fs::File::from(openat(
-            &dir,
-            &name,
-            OFlags::NOFOLLOW
-                | OFlags::CLOEXEC
-                | OFlags::NONBLOCK
-                | OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL,
-            Mode::RUSR | Mode::WUSR,
-        )?);
+        let mut file = dir.create_exclusive(&name)?;
         // Complete before the write can fail, so the file is removed on the way out.
         let this = Self {
             dir,
@@ -4073,26 +4400,15 @@ impl EditorFile {
     /// whether that cut anything; one trailing newline is dropped. No file, or anything
     /// but a regular file under the name, is `Nothing`; an empty file is text.
     fn read(&self) -> io::Result<Left> {
-        use rustix::fs::{Mode, OFlags, openat};
         use std::io::Read;
-        let file = match openat(
-            &self.dir,
-            &self.name,
-            OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::RDONLY,
-            Mode::empty(),
-        ) {
-            Ok(file) => std::fs::File::from(file),
-            Err(
-                rustix::io::Errno::NOENT
-                | rustix::io::Errno::LOOP
-                | rustix::io::Errno::NOTDIR
-                | rustix::io::Errno::NXIO,
-            ) => return Ok(Left::Nothing),
-            Err(error) => return Err(error.into()),
+        let file = match self.dir.open_file(&self.name) {
+            Ok(Some((file, _))) => file,
+            Ok(None) => return Ok(Left::Nothing),
+            Err(error) if crate::platform::refusal(error.as_ref()).is_some() => {
+                return Ok(Left::Nothing);
+            }
+            Err(error) => return Err(io::Error::other(error)),
         };
-        if !file.metadata()?.is_file() {
-            return Ok(Left::Nothing);
-        }
         let mut bytes = Vec::new();
         file.take(Self::LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         let truncated = bytes.len() > Self::LIMIT;
@@ -4117,7 +4433,7 @@ impl EditorFile {
 
 impl Drop for EditorFile {
     fn drop(&mut self) {
-        let _ = rustix::fs::unlinkat(&self.dir, &self.name, rustix::fs::AtFlags::empty());
+        let _ = self.dir.remove(&self.name);
     }
 }
 
@@ -4145,6 +4461,7 @@ fn edited(
             }
         },
         Ok(Exited::Code(code)) => failure(out, &format!("编辑器以 {code} 退出；草稿未改动。")),
+        #[cfg(unix)]
         Ok(Exited::Stopped) => line(out, "编辑器被挂起，已结束；草稿保持不变。"),
         Err(error) => failure(out, &format!("无法启动编辑器：{error}")),
     }
@@ -4463,6 +4780,16 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
     if state.approval.is_some() || out.column != 0 {
         return out.flush();
     }
+    if let Some(text) = &state.question_input {
+        // The custom answer being typed, in place of the prompt.
+        let text = clip(text, out.width.saturating_sub(2));
+        write!(out, "\r> {text}")?;
+        out.plain_draft = 2 + text.width();
+        return out.flush();
+    }
+    if state.question.is_some() {
+        return out.flush();
+    }
     let entries = state.entries();
     if let Some((name, desc)) = entries.get(state.selected) {
         write!(out, "\r\n[{}] {}\r\n", safe(name), safe(desc))?;
@@ -4524,23 +4851,29 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     }
     let color = out.color;
     let (columns, rows) = terminal::size()?;
-    let entries = if state.approval.is_some() {
-        Vec::new()
-    } else {
-        state.entries()
-    };
+    let width = columns.saturating_sub(1) as usize;
+    let approval = approval_view(state, width);
+    // The question replaces the prompt like the approval does; never both at once.
+    let mut question: Option<(ListView, Vec<(String, String)>)> = None;
+    if approval.is_none()
+        && let Some(view) = question_view(state, width)
+    {
+        question = Some((view, state.question_rows()));
+    }
+    let list = approval.is_some() || question.is_some();
+    let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
         state.selected = state.selected.min(entries.len() - 1);
     }
-    let menu = if state.approval.is_some() {
-        None
-    } else {
-        state.shown()
-    };
+    let menu = if list { None } else { state.shown() };
     let size = page_size(rows);
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
-    let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
+    let height = match (&approval, &question) {
+        (Some(_), _) => list_height(APPROVAL_CHOICES.len(), rows),
+        (_, Some((_, items))) => list_height(items.len(), rows),
+        _ => (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2)),
+    };
     if state.menu_rows != height {
         close_menu(out, state)?;
         if height > 0 {
@@ -4565,31 +4898,11 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
         cursor::MoveTo(0, top),
         Clear(ClearType::FromCursorDown)
     )?;
-    let width = columns.saturating_sub(1) as usize;
-    if let Some(approval) = &state.approval {
-        let head = approval_head(&approval.name, &approval.summary);
-        let pages = cells(&head, width.max(2));
-        state.approval_page = state.approval_page.min(pages.len() - 1);
-        state.approval_more = state.approval_page + 1 < pages.len() || width < 2 || rows < FOOTER;
-        let hint = if state.approval_more {
-            "PgDn 继续查看 · n/Esc 拒绝"
-        } else {
-            APPROVAL_HINT
-        };
-        let status = if pages.len() > 1 {
-            format!("PgUp/PgDn {}/{}", state.approval_page + 1, pages.len())
-        } else {
-            state.status.clone()
-        };
-        return approval_rows(
-            out,
-            &pages[state.approval_page],
-            hint,
-            &status,
-            rows,
-            width,
-            color,
-        );
+    if let Some(view) = &approval {
+        return approval_rows(out, view, color, state.display_theme(), rows, width);
+    }
+    if let Some((view, items)) = &question {
+        return list_rows(out, view, items, color, state.display_theme(), rows, width);
     }
     let (mut hint, mut right) = if let Some(search) = &state.search {
         (search.hint(), "")
@@ -4720,19 +5033,12 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     out.restore()?;
     let color = out.color;
     let (columns, rows) = terminal::size()?;
-    let entries = if state.approval.is_some() {
-        Vec::new()
-    } else {
-        state.entries()
-    };
+    let list = state.approval.is_some() || state.question.is_some();
+    let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
         state.selected = state.selected.min(entries.len() - 1);
     }
-    let menu = if state.approval.is_some() {
-        None
-    } else {
-        state.shown()
-    };
+    let menu = if list { None } else { state.shown() };
     let size = page_size(rows);
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
@@ -4749,34 +5055,16 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         out.inline_midline = true;
     }
     let width = columns.saturating_sub(1) as usize;
-    if let Some(approval) = &state.approval {
-        let head = approval_head(&approval.name, &approval.summary);
-        let pages = cells(&head, width.max(2));
-        state.approval_page = state.approval_page.min(pages.len() - 1);
-        state.approval_more = state.approval_page + 1 < pages.len() || width < 2 || rows < FOOTER;
-        let hint = if state.approval_more {
-            "PgDn 继续查看 · n/Esc 拒绝"
-        } else {
-            APPROVAL_HINT
-        };
-        let status = if pages.len() > 1 {
-            format!("PgUp/PgDn {}/{}", state.approval_page + 1, pages.len())
-        } else {
-            state.status.clone()
-        };
-        let mut keys = approval_cells(hint, width, 2).into_iter();
-        let first = keys.next().unwrap_or_default();
-        let rest = keys.next().unwrap_or_else(|| safe(&status));
-        write!(
-            out,
-            "{}\r\n{}\r\n{}",
-            styled(clip(&pages[state.approval_page], width), "1;33", color),
-            styled(&first, "1", color),
-            styled(clip(&rest, width), "2", color)
-        )?;
-        out.inline_up = 2;
-        out.inline_drawn = true;
-        return out.flush();
+    if let Some(view) = &approval_view(state, width) {
+        let height = APPROVAL_CHOICES.len() as u16 + 1;
+        out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
+        return approval_inline(out, view, color, state.display_theme(), width);
+    }
+    if let Some(view) = question_view(state, width) {
+        let items = state.question_rows();
+        let height = items.len() as u16 + 1;
+        out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
+        return list_inline(out, &view, &items, color, state.display_theme(), width);
     }
     if height > 0 {
         let selected_idx = state.selected - start;
@@ -4905,31 +5193,135 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     Ok(())
 }
 
-fn approval_rows(
+/// The rows a list prompt of `len` rows takes above the footer on a terminal of
+/// `rows` rows: the header and every row, or what fits above the footer and the
+/// two footer rows the scroll region keeps free.
+fn list_height(len: usize, rows: u16) -> u16 {
+    (len as u16 + 1).min(rows.saturating_sub(FOOTER + 2))
+}
+
+/// A list prompt (the approval or the question) in Alternate mode: the header page
+/// and a window of the rows in the menu area above the footer, cut to what fits on
+/// a small screen and scrolled so the highlighted row stays visible, then the
+/// separator, the hint on the input row and the status. Every key answers whether
+/// or not a row is visible.
+fn list_rows(
     out: &mut Screen<impl Write>,
-    head: &str,
-    hint: &str,
-    status: &str,
+    view: &ListView,
+    items: &[(impl AsRef<str>, impl AsRef<str>)],
+    color: bool,
+    theme: Theme,
     rows: u16,
     width: usize,
-    color: bool,
 ) -> io::Result<()> {
-    let mut keys = approval_cells(hint, width, 2).into_iter();
+    let height = list_height(items.len(), rows);
+    if height > 0 {
+        let shown = usize::from(height - 1).min(items.len());
+        let start = view
+            .selected
+            .saturating_add(1)
+            .saturating_sub(shown)
+            .min(items.len() - shown);
+        let top = rows.saturating_sub(FOOTER + height);
+        queue!(out, cursor::MoveTo(0, top))?;
+        write!(out, "{}", styled(clip(&view.page, width), "1;33", color))?;
+        draw_rows(
+            out,
+            &items[start..start + shown],
+            top + 1,
+            view.selected.saturating_sub(start),
+            color,
+            theme,
+            width,
+        )?;
+    }
+    let mut keys = approval_cells(&view.hint, width, 2).into_iter();
     if rows >= FOOTER {
         queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
-        write!(out, "{}", styled(clip(head, width), "1;33", color))?;
+        write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
     }
     if rows >= 2 {
         queue!(out, cursor::MoveTo(0, rows - 2))?;
-        let first = keys.next().unwrap_or_default();
-        write!(out, "{}", styled(&first, "1", color))?;
+        write!(
+            out,
+            "{}",
+            styled(&keys.next().unwrap_or_default(), "1", color)
+        )?;
     }
     if rows >= 1 {
         queue!(out, cursor::MoveTo(0, rows - 1))?;
-        let rest = keys.next().unwrap_or_else(|| safe(status));
+        let rest = keys.next().unwrap_or_else(|| view.status.clone());
         write!(out, "{}", styled(clip(&rest, width), "2", color))?;
     }
     execute!(out, cursor::Hide)
+}
+
+fn approval_rows(
+    out: &mut Screen<impl Write>,
+    view: &ListView,
+    color: bool,
+    theme: Theme,
+    rows: u16,
+    width: usize,
+) -> io::Result<()> {
+    list_rows(out, view, &APPROVAL_CHOICES, color, theme, rows, width)
+}
+
+/// A list prompt in Inline mode: the same rows as Alternate mode written one after
+/// another, so the next redraw erases exactly them. Only SGR codes are emitted;
+/// nothing positions the cursor.
+fn list_inline(
+    out: &mut Screen<impl Write>,
+    view: &ListView,
+    items: &[(impl AsRef<str>, impl AsRef<str>)],
+    color: bool,
+    theme: Theme,
+    width: usize,
+) -> io::Result<()> {
+    let header = clip(&view.page, width);
+    out.inline_menu_widths.push(header.width());
+    write!(out, "{}\r\n", styled(header, "1;33", color))?;
+    for (offset, (label, note)) in items.iter().enumerate() {
+        let selected_row = offset == view.selected;
+        let label = if selected_row {
+            format!("[{}]", label.as_ref())
+        } else {
+            format!(" {}", label.as_ref())
+        };
+        if selected_row && let Some(code) = theme.highlight(color) {
+            write!(out, "{code}")?;
+        }
+        let row = safe(&row_text(&label, note.as_ref())).replace(['\n', '\t'], " ");
+        let row = clip(&row, width);
+        out.inline_menu_widths.push(row.width());
+        write!(out, "{row}")?;
+        if selected_row && color {
+            write!(out, "\x1b[0m")?;
+        }
+        write!(out, "\r\n")?;
+    }
+    write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
+    let mut keys = approval_cells(&view.hint, width, 2).into_iter();
+    let first = keys.next().unwrap_or_default();
+    let status = keys.next().unwrap_or_else(|| view.status.clone());
+    let rest = clip(&status, width);
+    out.inline_menu_widths.push(first.width());
+    out.inline_menu_widths.push(rest.width());
+    write!(out, "{}\r\n", styled(&first, "1", color))?;
+    write!(out, "{}", styled(rest, "2", color))?;
+    out.inline_up = items.len() as u16 + 3;
+    out.inline_drawn = true;
+    out.flush()
+}
+
+fn approval_inline(
+    out: &mut Screen<impl Write>,
+    view: &ListView,
+    color: bool,
+    theme: Theme,
+    width: usize,
+) -> io::Result<()> {
+    list_inline(out, view, &APPROVAL_CHOICES, color, theme, width)
 }
 
 fn status_line(label: &str, right: &str, width: usize) -> String {
@@ -4950,11 +5342,197 @@ fn approval_head(tool: &str, summary: &str) -> String {
     )
 }
 
-fn approval_plain(tool: &str, summary: &str, width: usize) -> Vec<String> {
-    wrap(
-        &format!("{}  {APPROVAL_HINT}", approval_head(tool, summary)),
+/// What Enter sends for the highlighted row.
+fn approval_decision(row: usize) -> crate::engine::Decision {
+    match row {
+        0 => crate::engine::Decision::Once,
+        1 => crate::engine::Decision::Session,
+        _ => crate::engine::Decision::Deny,
+    }
+}
+
+/// A list prompt laid out for one width: the highlighted row, the header page on
+/// screen, the hint (with its paging suffix once the header has more than one page)
+/// and the status row. The page only picks the visible part of a long header; the
+/// keys answer at once whatever page is shown.
+struct ListView {
+    selected: usize,
+    page: String,
+    hint: String,
+    status: String,
+}
+
+/// Lays out a list prompt: `page` is clamped to the header's last page. With
+/// `paging` off (the question's input mode) the status row keeps the text being
+/// typed and the hint carries no paging suffix.
+fn list_view(
+    header: &str,
+    page: &mut usize,
+    selected: usize,
+    hint: &str,
+    status: String,
+    width: usize,
+    paging: bool,
+) -> ListView {
+    let pages = cells(header, width.max(2));
+    *page = (*page).min(pages.len() - 1);
+    let paged = paging && pages.len() > 1;
+    ListView {
+        selected,
+        page: pages[*page].clone(),
+        hint: if paged {
+            format!("{hint}{APPROVAL_PAGES}")
+        } else {
+            hint.to_owned()
+        },
+        status: if paged {
+            format!("PgUp/PgDn {}/{}", *page + 1, pages.len())
+        } else {
+            status
+        },
+    }
+}
+
+/// The view of the pending approval, with `approval_page` clamped to its last page.
+fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
+    let approval = state.approval.as_ref()?;
+    Some(list_view(
+        &approval_head(&approval.name, &approval.summary),
+        &mut state.approval_page,
+        state.approval_selected,
+        APPROVAL_HINT,
+        safe(&state.status),
         width,
-    )
+        true,
+    ))
+}
+
+/// The header of the question: one line, whatever the model wrote.
+fn question_head(question: &str) -> String {
+    format!("? {}", safe(question).replace(['\n', '\t'], " "))
+}
+
+/// The hint under the question: the keys of the list for its mode, or of the input.
+fn question_hint(multi: bool, options: usize, input: bool) -> String {
+    if input {
+        QUESTION_HINT_INPUT.to_owned()
+    } else if multi {
+        QUESTION_HINT_MULTI.to_owned()
+    } else {
+        format!("↑↓ 选择 · Enter 确认 · 1-{options} 快捷 · Esc 取消")
+    }
+}
+
+/// The box of a multi question in front of `text`: `[x] ` when checked.
+fn question_box(checked: bool, text: &str) -> String {
+    format!("{}{text}", if checked { "[x] " } else { "[ ] " })
+}
+
+/// One option of the question as a row label: its number, which is also its
+/// shortcut, with its box in multi mode.
+fn question_option(multi: bool, number: usize, option: &str, checked: bool) -> String {
+    if multi {
+        question_box(checked, &format!("{number}. {option}"))
+    } else {
+        format!("{number}. {option}")
+    }
+}
+
+/// The view of the pending question, with `question_page` clamped to its last
+/// page; the status row shows the text being typed once the input is open.
+fn question_view(state: &mut State, width: usize) -> Option<ListView> {
+    let question = state.question.as_ref()?;
+    let input = state.question_input.is_some();
+    let hint = question_hint(question.multi, question.options.len(), input);
+    let status = match &state.question_input {
+        Some(text) => format!("> {text}"),
+        None => safe(&state.status),
+    };
+    Some(list_view(
+        &question_head(&question.question),
+        &mut state.question_page,
+        state.question_selected,
+        &hint,
+        status,
+        width,
+        !input,
+    ))
+}
+
+/// The question for the plain transcript: the header, the options (boxed in multi
+/// mode), the custom row and the hint, each wrapped to `width`. The whole header
+/// is printed, so the hint carries no paging suffix.
+fn question_plain(question: &str, options: &[String], multi: bool, width: usize) -> Vec<String> {
+    let mut rows = wrap(&question_head(question), width);
+    for (index, option) in options.iter().enumerate() {
+        rows.extend(wrap(
+            &question_option(multi, index + 1, option, false),
+            width,
+        ));
+    }
+    rows.extend(wrap(
+        &row_text(
+            &format!("{}. {QUESTION_CUSTOM}", options.len() + 1),
+            QUESTION_CUSTOM_NOTE,
+        ),
+        width,
+    ));
+    rows.extend(wrap(&question_hint(multi, options.len(), false), width));
+    rows
+}
+
+/// The plain transcript cannot redraw the question, so the row the highlight moved
+/// to or a toggle changed is printed instead, like a custom answer submitted to a
+/// multi question, and the hint of the mode entered: the input, or the list again
+/// once the input is left. `key` is the key that was pressed: only Enter submits the
+/// text, Esc discards it.
+fn question_plain_note(
+    out: &mut Screen<impl Write>,
+    state: &State,
+    selected_before: usize,
+    rows_before: &[(String, String)],
+    input_before: Option<&str>,
+    key: KeyCode,
+) -> io::Result<()> {
+    out.restore()?;
+    let Some(question) = &state.question else {
+        return Ok(());
+    };
+    let list_hint = question_hint(question.multi, question.options.len(), false);
+    match (state.question_input.as_deref(), input_before) {
+        (Some(_), None) => transcript(out, QUESTION_HINT_INPUT),
+        // Typing: `plain_input` echoes the text in place of the prompt.
+        (Some(_), Some(_)) => Ok(()),
+        (None, None) => {
+            let rows = state.question_rows();
+            let moved = state.question_selected != selected_before || rows != rows_before;
+            if !moved {
+                return Ok(());
+            }
+            let row = &rows[state.question_selected.min(rows.len() - 1)].0;
+            transcript(out, &format!("> {row}"))
+        }
+        // A single question's custom answer is the answer, noted with the transcript line.
+        (None, Some(_)) if !question.multi => Ok(()),
+        // Submitted to a multi question: the answer, then the hint of the list.
+        (None, Some(text)) if key == KeyCode::Enter && !text.trim().is_empty() => {
+            transcript(out, &format!("> {}", text.trim()))?;
+            transcript(out, &list_hint)
+        }
+        (None, Some(_)) => transcript(out, &list_hint),
+    }
+}
+
+/// The approval prompt for the plain transcript: the header, the three choices
+/// and the hint, each wrapped to `width`. The whole header is printed, so the
+/// hint carries no paging suffix.
+fn approval_plain(tool: &str, summary: &str, width: usize) -> Vec<String> {
+    let mut rows = wrap(&approval_head(tool, summary), width);
+    for (label, note) in APPROVAL_CHOICES {
+        rows.extend(wrap(&format!("{label}  {note}"), width));
+    }
+    rows.extend(wrap(APPROVAL_HINT, width));
+    rows
 }
 
 fn approval_cells(hint: &str, width: usize, max: usize) -> Vec<String> {
@@ -5147,6 +5725,9 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
 }
 
 fn row_text(label: &str, description: &str) -> String {
+    if description.is_empty() {
+        return label.to_owned();
+    }
     let used = label.width();
     let padding = 14usize.saturating_sub(used).max(1);
     format!("{label}{}{description}", " ".repeat(padding))
@@ -5154,7 +5735,7 @@ fn row_text(label: &str, description: &str) -> String {
 
 fn draw_rows(
     out: &mut impl Write,
-    entries: &[(String, String)],
+    entries: &[(impl AsRef<str>, impl AsRef<str>)],
     top: u16,
     selected: usize,
     color: bool,
@@ -5164,9 +5745,9 @@ fn draw_rows(
     for (offset, (label, description)) in entries.iter().enumerate() {
         let selected_row = offset == selected;
         let label = if selected_row {
-            format!("[{label}]")
+            format!("[{}]", label.as_ref())
         } else {
-            format!(" {label}")
+            format!(" {}", label.as_ref())
         };
         queue!(out, cursor::MoveTo(0, top + offset as u16))?;
         if let Some(code) = theme.highlight(color)
@@ -5174,7 +5755,7 @@ fn draw_rows(
         {
             write!(out, "{code}")?;
         }
-        let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
+        let row = safe(&row_text(&label, description.as_ref())).replace(['\n', '\t'], " ");
         write!(out, "{}", clip(&row, width))?;
         if color && selected_row {
             write!(out, "\x1b[0m")?;
@@ -6316,6 +6897,7 @@ mod tests {
 
     /// Runs `sh -c` in the foreground of this process, without a terminal: the path a
     /// test takes. The child still gets a group of its own, and one that stops is ended.
+    #[cfg(unix)]
     #[test]
     fn foreground_child_runs_in_its_own_group_and_a_stopped_one_is_reaped() -> io::Result<()> {
         fn sh(script: &str) -> std::process::Command {
@@ -6359,7 +6941,7 @@ mod tests {
         let report =
             std::env::temp_dir().join(format!("lyon-foreground-{}.txt", std::process::id()));
         let script = format!(
-            "read pid comm state ppid pgid rest < /proc/self/stat; echo \"$$ $pgid\" > '{}'",
+            "pgid=$(ps -o pgid= -p $$ | tr -d ' '); echo \"$$ $pgid\" > '{}'",
             report.display()
         );
         assert_eq!(foreground(&mut sh(&script))?, Exited::Code(0));
@@ -6409,8 +6991,11 @@ mod tests {
         );
 
         // A stopped editor and one that could not start say so.
-        let file = EditorFile::create("x")?;
-        edited(&mut out, &mut state, file, Ok(Exited::Stopped))?;
+        #[cfg(unix)]
+        {
+            let file = EditorFile::create("x")?;
+            edited(&mut out, &mut state, file, Ok(Exited::Stopped))?;
+        }
         let file = EditorFile::create("x")?;
         edited(
             &mut out,
@@ -6420,6 +7005,7 @@ mod tests {
         )?;
         assert_eq!(state.draft, "第一行\n第二行");
         let text = String::from_utf8(out.writer).unwrap();
+        #[cfg(unix)]
         assert!(
             text.contains("· 编辑器被挂起，已结束；草稿保持不变。\r\n"),
             "{text}"
@@ -7267,7 +7853,7 @@ mod tests {
     #[test]
     fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
         let general = vec![
-            "Lyon 0.8.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            "Lyon 0.9.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
             "模型 slash-test · 推理 none · 思考 off".to_owned(),
             "工作目录 /tmp/lyon-help".to_owned(),
         ];
@@ -8336,15 +8922,21 @@ mod tests {
     }
 
     #[test]
-    fn approval_question_only_takes_y_a_n_and_esc() {
+    fn approval_question_takes_arrows_enter_and_every_shortcut_on_any_page() {
         use crate::engine::Decision;
+        let same =
+            |a: &Decision, b: &Decision| std::mem::discriminant(a) == std::mem::discriminant(b);
         let (mut s, mut decision) = approval();
+        s.draft = "kept".into();
         for code in [
-            KeyCode::Enter,
             KeyCode::Tab,
             KeyCode::Backspace,
-            KeyCode::Up,
+            KeyCode::Char(' '),
             KeyCode::Char('x'),
+            KeyCode::Delete,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::F(6),
         ] {
             assert!(matches!(key(&mut s, code), Action::None), "{code:?}");
         }
@@ -8366,33 +8958,115 @@ mod tests {
             ),
             "Ctrl+y is not an answer"
         );
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+                Action::None
+            ),
+            "Alt+↓ is not a move"
+        );
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+                Action::None
+            ),
+            "Ctrl+Enter is not an answer"
+        );
         s.insert("typed meanwhile");
         s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(s.draft.is_empty() && s.approval.is_some());
+        assert_eq!(
+            s.draft, "kept",
+            "nothing typed or deleted reaches the draft"
+        );
+        assert!(s.approval.is_some() && s.approval_selected == 0);
         assert!(matches!(
             decision.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        assert!(matches!(
-            key(&mut s, KeyCode::Char('a')),
-            Action::Approve(Decision::Session)
-        ));
-        assert!(matches!(
-            key(&mut s, KeyCode::Esc),
-            Action::Approve(Decision::Deny)
-        ));
-        assert!(matches!(
-            key(&mut s, KeyCode::Char('N')),
-            Action::Approve(Decision::Deny)
-        ));
-        assert!(matches!(
-            key(&mut s, KeyCode::Char('Y')),
-            Action::Approve(Decision::Once)
-        ));
+        // ↑/↓ cycle the highlight over the three rows and wrap at both ends; a
+        // move answers nothing.
+        for expected in [1, 2, 0] {
+            assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+            assert_eq!(s.approval_selected, expected);
+        }
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.approval_selected, 2, "↑ wraps before the first row");
+        assert!(s.approval.is_some() && s.draft == "kept");
+
+        // Enter sends the highlighted row: the first one by default, the second
+        // and third after ↓, the first again once ↓ wraps round.
+        let answers = |s: &mut State, code: KeyCode, expected: &Decision| matches!(key(s, code), Action::Approve(d) if same(&d, expected));
+        for (moves, expected) in [
+            (0, Decision::Once),
+            (1, Decision::Session),
+            (2, Decision::Deny),
+            (3, Decision::Once),
+        ] {
+            s.approval_selected = 0;
+            for _ in 0..moves {
+                key(&mut s, KeyCode::Down);
+            }
+            assert!(
+                answers(&mut s, KeyCode::Enter, &expected),
+                "{moves} ↓ then Enter"
+            );
+        }
+        s.approval_selected = 0;
+        key(&mut s, KeyCode::Up);
+        assert!(
+            answers(&mut s, KeyCode::Enter, &Decision::Deny),
+            "↑ from the first row wraps to the last"
+        );
+
+        // The number of a row and the letter of a decision answer at once.
+        for (code, expected) in [
+            (KeyCode::Char('1'), Decision::Once),
+            (KeyCode::Char('2'), Decision::Session),
+            (KeyCode::Char('3'), Decision::Deny),
+            (KeyCode::Char('y'), Decision::Once),
+            (KeyCode::Char('Y'), Decision::Once),
+            (KeyCode::Char('a'), Decision::Session),
+            (KeyCode::Char('A'), Decision::Session),
+            (KeyCode::Char('n'), Decision::Deny),
+            (KeyCode::Char('N'), Decision::Deny),
+            (KeyCode::Esc, Decision::Deny),
+        ] {
+            assert!(answers(&mut s, code, &expected), "{code:?}");
+        }
+
+        // A long summary pages the header, never the answer: on page 0 every key
+        // answers at once, and so it does on any later page.
+        let (reply, mut long) = tokio::sync::oneshot::channel();
+        s.approval = Some(crate::engine::Approval {
+            name: "shell".into(),
+            summary: "x".repeat(5000),
+            reply,
+        });
+        s.approval_page = 0;
+        s.approval_selected = 2;
+        assert!(answers(&mut s, KeyCode::Char('y'), &Decision::Once));
+        assert!(answers(&mut s, KeyCode::Enter, &Decision::Deny));
+        assert!(answers(&mut s, KeyCode::Char('2'), &Decision::Session));
+        assert_eq!(s.approval_page, 0, "nothing was paged to answer");
+        for page in 1..=40 {
+            assert!(matches!(key(&mut s, KeyCode::PageDown), Action::None));
+            assert_eq!(s.approval_page, page);
+        }
+        assert!(s.approval.is_some() && s.approval_selected == 2);
+        assert!(
+            answers(&mut s, KeyCode::Enter, &Decision::Deny),
+            "Enter still answers on the last page"
+        );
+        assert!(matches!(key(&mut s, KeyCode::PageUp), Action::None));
+        assert_eq!(s.approval_page, 39);
+        assert!(answers(&mut s, KeyCode::Char('n'), &Decision::Deny));
+        assert!(matches!(key(&mut s, KeyCode::PageUp), Action::None));
+        assert_eq!(s.approval_page, 38, "PgUp only moves the page");
+
         let sent = s.approval.take().unwrap().reply;
         assert!(sent.send(Decision::Once).is_ok());
-        assert!(matches!(decision.try_recv(), Ok(Decision::Once)));
+        assert!(matches!(long.try_recv(), Ok(Decision::Once)));
         let (orphan, _) = approval();
         assert!(orphan.approval.unwrap().reply.send(Decision::Once).is_err());
 
@@ -8415,17 +9089,22 @@ mod tests {
         assert_eq!(
             wide,
             [
-                "需要授权：write_file (Write src/sample.rs)  [y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝"
+                "需要授权：write_file (Write src/sample.rs)",
+                "1. 允许一次  本次放行该工具调用",
+                "2. 本会话允许同类  本会话内自动放行同类工具",
+                "3. 拒绝  拒绝本次调用",
+                APPROVAL_HINT,
             ]
+        );
+        let squashed = |text: &str| text.replace(' ', "");
+        let whole = format!(
+            "{head} 1. 允许一次 本次放行该工具调用 2. 本会话允许同类 本会话内自动放行同类工具 3. 拒绝 拒绝本次调用 {APPROVAL_HINT}"
         );
         for width in [12, 24, 40, 47] {
             let rows = approval_plain("write_file", "Write src/sample.rs", width);
-            let squashed = |text: &str| text.replace(' ', "");
             assert_eq!(
                 squashed(&rows.concat()),
-                squashed(
-                    "需要授权：write_file (Write src/sample.rs) [y] 允许一次 [a] 本会话允许同类 [n/Esc] 拒绝"
-                ),
+                squashed(&whole),
                 "width {width}: {rows:?}"
             );
             assert!(
@@ -8443,22 +9122,33 @@ mod tests {
             &"x".repeat(10),
             &"x".repeat(10),
             &"x".repeat(10),
-            "x)  [y]",
+            "x)",
+            "1.",
             "允许一次",
-            "[a]",
+            "本次放行该",
+            "工具调用",
+            "2.",
             "本会话允许",
             "同类",
-            "[n/Esc]",
-            "拒绝",
+            "本会话内自",
+            "动放行同类",
+            "工具",
+            "3. 拒绝",
+            "拒绝本次调",
+            "用",
+            "↑↓ 选择 ·",
+            "Enter 确认",
+            "· 1/2/3 或",
+            "y/a/n 快捷",
+            "· Esc 拒绝",
         ]
         .join("\n");
         assert_eq!(
             approval_plain("shell", &x, 10).join("\n"),
             long,
-            "a summary without spaces is split by cells"
+            "a summary without spaces is split by cells, every row within the width"
         );
-        let squashed = |text: &str| text.replace(' ', "");
-        for width in [24, 25, 30, 40, 47, 48, 80] {
+        for width in [30, 40, 47, 48, 80] {
             let rows = approval_cells(APPROVAL_HINT, width, 2);
             assert!(rows.len() <= 2, "width {width}: {rows:?}");
             assert!(
@@ -8471,30 +9161,56 @@ mod tests {
                 "width {width}: {rows:?}"
             );
         }
+        for width in [24, 25] {
+            let rows = approval_cells(APPROVAL_HINT, width, 2);
+            assert_eq!(rows.len(), 2, "width {width}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "width {width}: {rows:?}"
+            );
+            assert!(
+                squashed(APPROVAL_HINT).starts_with(&squashed(&rows.concat())),
+                "only the end of the hint is clipped: {rows:?}"
+            );
+            assert!(
+                rows.concat().contains("Enter")
+                    && rows.concat().contains("y/a/n")
+                    && rows.concat().contains("Esc"),
+                "every key stays visible: {rows:?}"
+            );
+        }
         let tiny = approval_cells(APPROVAL_HINT, 10, 2);
         assert_eq!(
             tiny,
-            ["[y] 允许一", "次  [a] 本"],
+            ["↑↓ 选择 · ", "Enter 确认"],
             "clipped rows stay in bounds"
         );
         assert_eq!(
             approval_cells(APPROVAL_HINT, 80, 2),
-            ["[y] 允许一次  [a] 本会话允许同类  [n/Esc] 拒绝"]
+            [APPROVAL_HINT],
+            "a wide footer keeps the hint on one row"
         );
         assert_eq!(
             approval_cells(APPROVAL_HINT, 40, 2),
-            ["[y] 允许一次  [a] 本会话允许同类", "[n/Esc] 拒绝"],
-            "whole segments while they fit"
+            ["↑↓ 选择 · Enter 确认 · 1/2/3 或 y/a/n", "快捷 · Esc 拒绝"],
+            "whole words while they fit"
         );
         assert_eq!(
             approval_cells(APPROVAL_HINT, 24, 2),
-            ["[y] 允许一次  [a] 本会话", "允许同类  [n/Esc] 拒绝"],
+            ["↑↓ 选择 · Enter 确认 · 1", "/2/3 或 y/a/n 快捷 · Esc"],
             "a narrow footer still shows every key"
         );
         assert_eq!(
-            approval_cells(APPROVAL_HINT, 22, 2),
-            ["[y] 允许一次  [a] 本会", "话允许同类  [n/Esc] 拒"],
-            "below 24 columns every key stays visible and only the last word is clipped"
+            approval_cells(&format!("{APPROVAL_HINT}{APPROVAL_PAGES}"), 80, 2),
+            [format!("{APPROVAL_HINT}{APPROVAL_PAGES}")],
+            "the paging suffix fits a wide footer on the same row"
+        );
+        assert_eq!(
+            approval_cells(&format!("{APPROVAL_HINT}{APPROVAL_PAGES}"), 40, 2),
+            [
+                "↑↓ 选择 · Enter 确认 · 1/2/3 或 y/a/n",
+                "快捷 · Esc 拒绝 · PgUp/PgDn 查看完整",
+            ]
         );
         assert_eq!(cells("中a", 2), ["中", "a"]);
         assert!(
@@ -8515,59 +9231,866 @@ mod tests {
             "已拒绝：shell[2J"
         );
 
+        // The view: one header page on screen, the running status below the hint,
+        // and no paging suffix until the header has more than one page.
+        let mut state = State::default();
+        assert!(approval_view(&mut state, 80).is_none());
+        let pending = |summary: &str| {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            crate::engine::Approval {
+                name: "shell".into(),
+                summary: summary.into(),
+                reply,
+            }
+        };
+        state.status = "⠋ 3s · 调用工具".into();
+        state.approval = Some(pending("echo ok"));
+        let view = approval_view(&mut state, 100).unwrap();
+        assert_eq!(view.page, "需要授权：shell (echo ok)");
+        assert_eq!(view.hint, APPROVAL_HINT);
+        assert_eq!(view.status, "⠋ 3s · 调用工具");
+        assert_eq!(state.approval_page, 0);
+
+        // Alternate mode: the header page and the three choices in the menu area,
+        // the footer below it, the first row highlighted.
         let mut out = Screen::new(Vec::new(), true);
-        let head = approval_head("shell", "echo ok");
-        approval_rows(
-            &mut out,
-            &head,
-            APPROVAL_HINT,
-            "⠋ 3s · 调用工具",
-            24,
-            30,
-            true,
-        )
-        .unwrap();
+        approval_rows(&mut out, &view, true, Theme::Default, 24, 100).unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(
-            text.contains("\x1b[1;33m需要授权：shell (echo ok)\x1b[0m"),
+            text.starts_with("\x1b[18;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m"),
             "{text:?}"
         );
         assert!(
-            text.contains("\x1b[23;1H\x1b[1m[y] 允许一次  [a]")
-                && text.contains("\x1b[24;1H\x1b[2m本会话允许同类  [n/Esc] 拒绝"),
-            "keys on the input row, the rest on the status row: {text:?}"
+            text.contains("\x1b[19;1H\x1b[1;36m[1. 允许一次] 本次放行该工具调用\x1b[0m\x1b[20;1H 2. 本会话允许同类 本会话内自动放行同类工具\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            "the first row highlighted, the other two plain: {text:?}"
         );
         assert!(
-            !text.contains("调用工具"),
-            "the keys take the status row when narrow: {text:?}"
+            text.ends_with(&format!(
+                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{APPROVAL_HINT}\x1b[0m\x1b[24;1H\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?25l",
+                "─".repeat(100)
+            )),
+            "separator, hint on the input row, the running status on the status row, cursor hidden: {text:?}"
         );
-        let mut wide = Screen::new(Vec::new(), true);
-        approval_rows(
-            &mut wide,
-            &head,
-            APPROVAL_HINT,
-            "⠋ 3s · 调用工具",
-            24,
-            100,
-            true,
-        )
-        .unwrap();
-        let text = String::from_utf8(wide.writer).unwrap();
+        assert_eq!(text.matches("\x1b[1;36m").count(), 1, "{text:?}");
         assert!(
-            text.contains(APPROVAL_HINT) && text.contains("\x1b[24;1H\x1b[2m⠋ 3s · 调用工具"),
-            "a wide footer keeps the status: {text:?}"
-        );
-        assert!(
-            !text.contains("›"),
+            !text.contains('›'),
             "no prompt or cursor while the question waits: {text:?}"
         );
+        state.approval_selected = 1;
+        let view = approval_view(&mut state, 100).unwrap();
+        assert_eq!(view.selected, 1, "the view carries the highlighted row");
+        let mut moved = Screen::new(Vec::new(), true);
+        approval_rows(&mut moved, &view, true, Theme::Default, 24, 100).unwrap();
+        let text = String::from_utf8(moved.writer).unwrap();
+        assert!(
+            text.contains("\x1b[19;1H 1. 允许一次  本次放行该工具调用\x1b[20;1H\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            "the highlight follows the selected row: {text:?}"
+        );
+        assert_eq!(text.matches("\x1b[1;36m").count(), 1, "{text:?}");
+        state.approval_selected = 0;
+
+        // Narrow: every row clips to the width and the hint takes both footer rows.
+        let view = approval_view(&mut state, 30).unwrap();
+        let keys = approval_cells(APPROVAL_HINT, 30, 2);
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        let mut narrow = Screen::new(Vec::new(), true);
+        approval_rows(&mut narrow, &view, true, Theme::Default, 24, 30).unwrap();
+        let text = String::from_utf8(narrow.writer).unwrap();
+        assert!(
+            text.contains("\x1b[18;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[19;1H\x1b[1;36m[1. 允许一次] 本次放行该工具调\x1b[0m\x1b[20;1H 2. 本会话允许同类 本会话内自\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            "rows clip to the width: {text:?}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{}\x1b[0m\x1b[24;1H\x1b[2m{}\x1b[0m\x1b[?25l",
+                "─".repeat(30),
+                keys[0],
+                keys[1]
+            )) && !text.contains("调用工具"),
+            "the hint takes both footer rows when narrow: {text:?}"
+        );
+
+        // A terminal too small for the list draws the footer alone.
+        let keys = approval_cells(APPROVAL_HINT, 10, 2);
+        let mut small = Screen::new(Vec::new(), true);
+        approval_rows(&mut small, &view, true, Theme::Default, 2, 10).unwrap();
+        let text = String::from_utf8(small.writer).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "\x1b[1;1H\x1b[1m{}\x1b[0m\x1b[2;1H\x1b[2m{}\x1b[0m\x1b[?25l",
+                keys[0], keys[1]
+            ),
+            "no list and no separator on a two-row terminal"
+        );
+
+        // A terminal with room for the header and one row shows the header and the
+        // highlighted row; the keys still answer for every row.
+        state.approval = Some(pending("echo ok"));
+        state.approval_selected = 1;
+        let view = approval_view(&mut state, 100).unwrap();
+        let mut short = Screen::new(Vec::new(), true);
+        approval_rows(&mut short, &view, true, Theme::Default, 7, 100).unwrap();
+        let text = String::from_utf8(short.writer).unwrap();
+        assert!(
+            text.contains("\x1b[3;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[4;1H\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[5;1H\x1b[2m")
+                && !text.contains("允许一次"),
+            "the header and the highlighted row above the footer: {text:?}"
+        );
+
+        // A long header pages: the suffix joins the hint and the status counts pages;
+        // the page is clamped to the last one when the terminal narrows.
+        let pages = cells(&approval_head("shell", &"x".repeat(5000)), 80);
+        assert!(pages.len() > 40);
+        state.approval = Some(pending(&"x".repeat(5000)));
+        state.approval_page = 5;
+        let view = approval_view(&mut state, 80).unwrap();
+        assert_eq!(view.page, pages[5]);
+        assert_eq!(view.hint, format!("{APPROVAL_HINT}{APPROVAL_PAGES}"));
+        assert_eq!(view.status, format!("PgUp/PgDn 6/{}", pages.len()));
+        state.approval_page = pages.len() + 3;
+        let view = approval_view(&mut state, 80).unwrap();
+        assert_eq!(state.approval_page, pages.len() - 1);
+        assert_eq!(view.page, pages[pages.len() - 1]);
+        assert_eq!(
+            view.status,
+            format!("PgUp/PgDn {}/{}", pages.len(), pages.len())
+        );
+
+        // NO_COLOR keeps the rows and the positioning, without any style.
+        state.approval = Some(pending("echo ok"));
+        state.approval_page = 0;
+        state.approval_selected = 0;
+        let view = approval_view(&mut state, 30).unwrap();
         let mut plain = Screen::new(Vec::new(), false);
-        approval_rows(&mut plain, &head, APPROVAL_HINT, "", 24, 24, false).unwrap();
+        approval_rows(&mut plain, &view, false, Theme::Default, 24, 30).unwrap();
         let text = String::from_utf8(plain.writer).unwrap();
         assert!(
-            !text.contains("\x1b[1;33m") && !text.contains("\x1b[0m") && !text.contains("\x1b[1m"),
+            text.contains(
+                "\x1b[19;1H[1. 允许一次] 本次放行该工具调\x1b[20;1H 2. 本会话允许同类 本会话内自"
+            ),
+            "NO_COLOR keeps the row text: {text:?}"
+        );
+        assert!(
+            !text.contains("\x1b[1;36m")
+                && !text.contains("\x1b[1;33m")
+                && !text.contains("\x1b[0m")
+                && !text.contains("\x1b[1m")
+                && !text.contains("\x1b[2m"),
             "NO_COLOR drops the styles and keeps only positioning: {text:?}"
         );
+
+        // Inline mode: the same rows, one after another, ended by the status row;
+        // the next redraw erases all of them and nothing but SGR codes are emitted.
+        state.status.clear();
+        state.approval = Some(pending("echo ok"));
+        state.approval_selected = 2;
+        let view = approval_view(&mut state, 100).unwrap();
+        let mut inline = Screen::new(Vec::new(), true);
+        inline.inline = true;
+        approval_inline(&mut inline, &view, true, Theme::Default, 100).unwrap();
+        assert_eq!(
+            view.status, "",
+            "no running status leaves the status row empty"
+        );
+        let text = String::from_utf8(inline.writer.clone()).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\r\n 1. 允许一次  本次放行该工具调用\r\n 2. 本会话允许同类 本会话内自动放行同类工具\r\n\x1b[1;36m[3. 拒绝]     拒绝本次调用\x1b[0m\r\n\x1b[2m{}\x1b[0m\r\n\x1b[1m{APPROVAL_HINT}\x1b[0m\r\n",
+                "─".repeat(100)
+            ),
+            "the highlighted row follows `selected` and the status row is last: {text:?}"
+        );
+        assert!(inline.inline_drawn && inline.inline_up == 6);
+        assert_eq!(
+            inline.inline_menu_widths,
+            [25, 32, 43, 26, APPROVAL_HINT.width(), 0],
+            "every row is booked for a narrowing redraw, the empty status included"
+        );
+        for at in text.match_indices("\x1b[").map(|(at, _)| at) {
+            let tail = &text[at + 2..];
+            let end = tail
+                .find(|c: char| !c.is_ascii_digit() && c != ';')
+                .unwrap();
+            assert_eq!(tail.as_bytes()[end], b'm', "only SGR codes: {text:?}");
+        }
+        inline.restore().unwrap();
+        let erased = String::from_utf8(inline.writer).unwrap();
+        assert!(
+            erased.ends_with("\x1b[?25l\x1b[6A\x1b[1G\x1b[J"),
+            "the next redraw erases exactly the six rows above the status: {erased:?}"
+        );
+        assert!(!inline.inline_drawn && inline.inline_up == 0);
+
+        // A running status closes the prompt and is booked like the rows above it,
+        // so a narrower terminal counts its wraps before erasing.
+        state.status = "⠋ 2s · 调用工具: Write · 排队 0 · Ctrl+C 取消".into();
+        let view = approval_view(&mut state, 100).unwrap();
+        let mut running = Screen::new(Vec::new(), true);
+        running.inline = true;
+        approval_inline(&mut running, &view, true, Theme::Default, 100).unwrap();
+        let text = String::from_utf8(running.writer.clone()).unwrap();
+        assert!(
+            text.ends_with(&format!(
+                "\x1b[1m{APPROVAL_HINT}\x1b[0m\r\n\x1b[2m{}\x1b[0m",
+                state.status
+            )),
+            "the status row is last: {text:?}"
+        );
+        assert_eq!(
+            running.inline_menu_widths,
+            [25, 32, 43, 26, APPROVAL_HINT.width(), state.status.width()],
+            "the status row is booked after the hint: {:?}",
+            running.inline_menu_widths
+        );
+        assert!(
+            running.inline_up == 6,
+            "the status row still ends the prompt"
+        );
+    }
+
+    const OPTIONS: [&str; 3] = ["方案 A：轻量", "方案 B：完整", "方案 C：延后"];
+    const SINGLE_HINT: &str = "↑↓ 选择 · Enter 确认 · 1-3 快捷 · Esc 取消";
+
+    fn question(
+        multi: bool,
+        options: &[&str],
+    ) -> (State, tokio::sync::oneshot::Receiver<Option<String>>) {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let state = State {
+            question: Some(crate::engine::Question {
+                question: "用哪个方案？".into(),
+                options: options.iter().map(|option| (*option).to_owned()).collect(),
+                multi,
+                reply,
+            }),
+            question_checked: vec![false; options.len()],
+            ..State::default()
+        };
+        (state, answer)
+    }
+
+    #[test]
+    fn question_popup_single_takes_arrows_numbers_custom_and_esc() {
+        use tokio::sync::oneshot::error::TryRecvError::Empty;
+        let (mut s, mut answer) = question(false, &OPTIONS);
+        s.draft = "kept".into();
+        let typed = |s: &mut State, text: &str| {
+            for c in text.chars() {
+                key(s, KeyCode::Char(c));
+            }
+        };
+        let answered = |s: &mut State, code: KeyCode, expected: Option<&str>| matches!(key(s, code), Action::Answer(a) if a.as_deref() == expected);
+
+        // Keys that are no answer leave the question, the highlight and the draft
+        // alone; a held or modified key is no answer either.
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Char(' '),
+            KeyCode::Char('x'),
+            KeyCode::Char('4'),
+            KeyCode::Char('9'),
+            KeyCode::F(6),
+        ] {
+            assert!(matches!(key(&mut s, code), Action::None), "{code:?}");
+        }
+        for event in [
+            KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(
+                matches!(s.key(event), Action::None),
+                "a held or modified key must not answer: {event:?}"
+            );
+        }
+        assert!(s.question.is_some() && s.question_selected == 0 && s.draft == "kept");
+        assert!(matches!(answer.try_recv(), Err(Empty)));
+        s.insert("typed meanwhile");
+        assert_eq!(s.draft, "kept", "nothing typed reaches the draft");
+
+        // ↑/↓ cycle the highlight over the options and the custom row, wrapping at
+        // both ends; a move answers nothing.
+        for expected in [1, 2, 3, 0] {
+            assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+            assert_eq!(s.question_selected, expected);
+        }
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.question_selected, 3, "↑ wraps before the first row");
+        assert_eq!(
+            s.question_rows()[3].0,
+            format!("4. {QUESTION_CUSTOM}"),
+            "the custom row is last"
+        );
+
+        // Enter sends the highlighted option.
+        for (moves, expected) in [(0, OPTIONS[0]), (1, OPTIONS[1]), (2, OPTIONS[2])] {
+            s.question_selected = 0;
+            for _ in 0..moves {
+                key(&mut s, KeyCode::Down);
+            }
+            assert!(
+                answered(&mut s, KeyCode::Enter, Some(expected)),
+                "{moves} ↓ then Enter"
+            );
+        }
+
+        // The number of an option answers at once; the custom row has no shortcut.
+        for (digit, expected) in [('1', OPTIONS[0]), ('2', OPTIONS[1]), ('3', OPTIONS[2])] {
+            assert!(
+                answered(&mut s, KeyCode::Char(digit), Some(expected)),
+                "{digit}"
+            );
+        }
+        assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::None));
+        assert!(s.question_input.is_none());
+
+        // PgUp/PgDn only move the page of a long header, never the answer.
+        key(&mut s, KeyCode::PageDown);
+        key(&mut s, KeyCode::PageDown);
+        key(&mut s, KeyCode::PageUp);
+        assert_eq!(s.question_page, 1);
+        assert!(s.question.is_some() && s.question_selected == 2);
+        assert!(
+            answered(&mut s, KeyCode::Enter, Some(OPTIONS[2])),
+            "the page does not change what Enter sends"
+        );
+
+        // The custom row opens the input; list keys do nothing there, characters
+        // build the answer, a paste lands in it and the draft is never touched.
+        s.question_selected = 3;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.question_input.as_deref(), Some(""));
+        assert!(matches!(answer.try_recv(), Err(Empty)));
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::Tab,
+            KeyCode::Home,
+        ] {
+            assert!(matches!(key(&mut s, code), Action::None), "{code:?}");
+        }
+        assert_eq!(s.question_input.as_deref(), Some(""), "still empty");
+        assert_eq!((s.question_selected, s.question_page), (3, 1));
+        typed(&mut s, "都不要");
+        s.insert(" pasted");
+        assert_eq!(s.question_input.as_deref(), Some("都不要 pasted"));
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.question_input.as_deref(), Some("都不要 paste"));
+        assert_eq!(s.draft, "kept", "Backspace edits the answer, not the draft");
+        s.question_input = Some("  ".into());
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::None),
+            "whitespace alone submits nothing"
+        );
+        assert_eq!(s.question_input.as_deref(), Some("  "));
+
+        // Esc leaves the input for the list without answering; the answer is sent
+        // trimmed once Enter follows text.
+        s.question_input = Some("draft answer".into());
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert_eq!(s.question_input, None);
+        assert!(s.question.is_some() && s.question_selected == 3);
+        assert!(matches!(answer.try_recv(), Err(Empty)));
+        key(&mut s, KeyCode::Enter);
+        typed(&mut s, "  都不要  ");
+        assert!(answered(&mut s, KeyCode::Enter, Some("都不要")));
+        assert_eq!(s.question_input, None);
+
+        // Esc in the list cancels; the display sends whichever it got.
+        assert!(answered(&mut s, KeyCode::Esc, None));
+        assert!(
+            matches!(answer.try_recv(), Err(Empty)),
+            "the key only decides"
+        );
+        let sent = s.question.take().unwrap().reply;
+        assert!(sent.send(Some("方案 A".into())).is_ok());
+        assert_eq!(answer.try_recv(), Ok(Some("方案 A".into())));
+        let (orphan, _) = question(false, &OPTIONS);
+        assert!(orphan.question.unwrap().reply.send(None).is_err());
+
+        // Without a question the keys go to the draft.
+        let mut s = State::default();
+        key(&mut s, KeyCode::Char('y'));
+        assert_eq!(s.draft, "y");
+    }
+
+    #[test]
+    fn question_popup_multi_toggles_with_space_and_submits_checked() {
+        use tokio::sync::oneshot::error::TryRecvError::Empty;
+        let (mut s, mut answer) = question(true, &OPTIONS);
+        s.draft = "kept".into();
+        let checked = |s: &State, expected: &[bool]| s.question_checked == expected;
+        let rows = |s: &State| {
+            s.question_rows()
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        let typed = |s: &mut State, text: &str| {
+            for c in text.chars() {
+                key(s, KeyCode::Char(c));
+            }
+        };
+        assert_eq!(
+            rows(&s),
+            [
+                "[ ] 1. 方案 A：轻量",
+                "[ ] 2. 方案 B：完整",
+                "[ ] 3. 方案 C：延后",
+                "4. 自定义输入…"
+            ]
+        );
+        assert_eq!(s.question_rows()[3].1, QUESTION_CUSTOM_NOTE);
+        assert!(
+            s.question_rows()[..3]
+                .iter()
+                .all(|(_, note)| note.is_empty())
+        );
+
+        // Enter with nothing checked submits nothing; the question stays.
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(s.question.is_some());
+
+        // Space toggles the highlighted row and a digit toggles its option, whatever
+        // is highlighted; the answer lists the checked options in their own order.
+        assert!(matches!(key(&mut s, KeyCode::Char(' ')), Action::None));
+        assert!(checked(&s, &[true, false, false]));
+        assert!(matches!(key(&mut s, KeyCode::Char('3')), Action::None));
+        assert!(checked(&s, &[true, false, true]));
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Char(' '));
+        assert!(checked(&s, &[true, true, true]));
+        key(&mut s, KeyCode::Char(' '));
+        assert!(checked(&s, &[true, false, true]));
+        assert_eq!(
+            rows(&s)[..3],
+            [
+                "[x] 1. 方案 A：轻量",
+                "[ ] 2. 方案 B：完整",
+                "[x] 3. 方案 C：延后"
+            ]
+        );
+        assert!(matches!(answer.try_recv(), Err(Empty)));
+        assert!(
+            matches!(
+                key(&mut s, KeyCode::Enter),
+                Action::Answer(text) if text == Some("方案 A：轻量, 方案 C：延后".into())
+            ),
+            "the answer is the checked options joined with a comma"
+        );
+
+        // A custom answer becomes a checked row between the options and the custom
+        // row; an option's own text checks that option instead.
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.question_selected, 3, "the custom row");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(s.question_input.is_some());
+        typed(&mut s, "都不要");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.question_input, None, "back in the list");
+        assert_eq!(s.question_extras, [("都不要".to_owned(), true)]);
+        assert_eq!(s.question_selected, 3, "the new row is the highlighted one");
+        assert_eq!(
+            rows(&s),
+            [
+                "[x] 1. 方案 A：轻量",
+                "[ ] 2. 方案 B：完整",
+                "[x] 3. 方案 C：延后",
+                "[x] 都不要",
+                "4. 自定义输入…"
+            ]
+        );
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.question_selected, 4, "the custom row moved down");
+        assert!(
+            matches!(key(&mut s, KeyCode::Char(' ')), Action::None),
+            "Space opens the input on the custom row"
+        );
+        assert!(s.question_input.is_some());
+        typed(&mut s, OPTIONS[1]);
+        key(&mut s, KeyCode::Enter);
+        assert!(
+            checked(&s, &[true, true, true]),
+            "an option's text checks it"
+        );
+        assert_eq!(s.question_extras.len(), 1);
+        key(&mut s, KeyCode::Enter);
+        assert!(s.question_input.is_some());
+        typed(&mut s, "都不要");
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(
+            s.question_extras,
+            [("都不要".to_owned(), true)],
+            "the same answer again checks the existing row"
+        );
+
+        // The extra row toggles like an option and joins the answer after them.
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.question_selected, 3);
+        key(&mut s, KeyCode::Char(' '));
+        assert_eq!(s.question_extras, [("都不要".to_owned(), false)]);
+        assert!(
+            matches!(
+                key(&mut s, KeyCode::Enter),
+                Action::Answer(text) if text == Some("方案 A：轻量, 方案 B：完整, 方案 C：延后".into())
+            ),
+            "an unchecked custom answer is left out"
+        );
+        key(&mut s, KeyCode::Char(' '));
+        for digit in ['1', '2', '3'] {
+            key(&mut s, KeyCode::Char(digit));
+        }
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::Answer(text) if text == Some("都不要".into())),
+            "a custom answer alone is the answer"
+        );
+
+        // ↑/↓ wrap over the options, the custom answer and the custom row.
+        s.question_selected = 0;
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.question_selected, 4);
+        for expected in 0..=4 {
+            key(&mut s, KeyCode::Down);
+            assert_eq!(s.question_selected, expected);
+        }
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::Answer(None)));
+        assert!(matches!(answer.try_recv(), Err(Empty)));
+        assert_eq!(s.draft, "kept");
+    }
+
+    #[test]
+    fn question_popup_plain_wraps_and_inline_books_its_rows() {
+        let options: Vec<String> = OPTIONS.iter().map(|option| (*option).to_owned()).collect();
+        let custom_label = format!("4. {QUESTION_CUSTOM}");
+        let custom = row_text(&custom_label, QUESTION_CUSTOM_NOTE);
+        assert!(
+            custom.starts_with(&custom_label) && custom.ends_with(QUESTION_CUSTOM_NOTE),
+            "the custom row is its label, padded to the note column, then the note: {custom:?}"
+        );
+        assert_eq!(question_head("用哪个方案？"), "? 用哪个方案？");
+        assert_eq!(
+            question_head("用哪个方案？\n\x1b[2J\tx"),
+            "? 用哪个方案？ [2J x",
+            "control codes and line breaks cannot forge a second line"
+        );
+        assert_eq!(question_hint(false, 3, false), SINGLE_HINT);
+        assert_eq!(
+            question_hint(false, 9, false),
+            "↑↓ 选择 · Enter 确认 · 1-9 快捷 · Esc 取消"
+        );
+        assert_eq!(question_hint(true, 3, false), QUESTION_HINT_MULTI);
+        assert_eq!(question_hint(false, 3, true), QUESTION_HINT_INPUT);
+        assert_eq!(
+            question_plain("用哪个方案？", &options, false, 200),
+            [
+                "? 用哪个方案？",
+                "1. 方案 A：轻量",
+                "2. 方案 B：完整",
+                "3. 方案 C：延后",
+                &custom,
+                SINGLE_HINT,
+            ]
+        );
+        assert_eq!(
+            question_plain("用哪个方案？", &options, true, 200),
+            [
+                "? 用哪个方案？",
+                "[ ] 1. 方案 A：轻量",
+                "[ ] 2. 方案 B：完整",
+                "[ ] 3. 方案 C：延后",
+                custom.as_str(),
+                QUESTION_HINT_MULTI,
+            ]
+        );
+        let squashed = |text: &str| text.replace(' ', "");
+        let whole = format!(
+            "? 用哪个方案？ 1. 方案 A：轻量 2. 方案 B：完整 3. 方案 C：延后 4. {QUESTION_CUSTOM} {QUESTION_CUSTOM_NOTE} {SINGLE_HINT}"
+        );
+        for width in [10, 12, 24, 40, 47] {
+            let rows = question_plain("用哪个方案？", &options, false, width);
+            assert_eq!(
+                squashed(&rows.concat()),
+                squashed(&whole),
+                "width {width}: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.width() <= width && !row.is_empty()),
+                "width {width}: {rows:?}"
+            );
+        }
+        assert_eq!(
+            question_plain("用哪个方案？", &options, false, 10)[..3],
+            ["?", "用哪个方案", "？"],
+            "a header without spaces is split by cells, every row within the width"
+        );
+
+        // The view: the header page, the hint of the mode and the running status; the
+        // input shows the typed text instead and never pages.
+        let (mut state, _answer) = question(false, &OPTIONS);
+        state.status = "⠋ 3s · 调用工具".into();
+        state.question_selected = 1;
+        let view = question_view(&mut state, 100).unwrap();
+        assert_eq!(view.page, "? 用哪个方案？");
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.hint, SINGLE_HINT);
+        assert_eq!(view.status, "⠋ 3s · 调用工具");
+        let (reply, _) = tokio::sync::oneshot::channel();
+        state.question = Some(crate::engine::Question {
+            question: "x".repeat(5000),
+            options: options.clone(),
+            multi: false,
+            reply,
+        });
+        let pages = cells(&question_head(&"x".repeat(5000)), 80);
+        assert!(pages.len() > 40);
+        state.question_page = 5;
+        let view = question_view(&mut state, 80).unwrap();
+        assert_eq!(view.page, pages[5]);
+        assert_eq!(view.hint, format!("{SINGLE_HINT}{APPROVAL_PAGES}"));
+        assert_eq!(view.status, format!("PgUp/PgDn 6/{}", pages.len()));
+        state.question_page = pages.len() + 3;
+        let view = question_view(&mut state, 80).unwrap();
+        assert_eq!(
+            state.question_page,
+            pages.len() - 1,
+            "clamped to the last page"
+        );
+        assert_eq!(view.page, pages[pages.len() - 1]);
+        state.question_input = Some("答案".into());
+        let view = question_view(&mut state, 80).unwrap();
+        assert_eq!(
+            view.hint, QUESTION_HINT_INPUT,
+            "the input carries no paging suffix"
+        );
+        assert_eq!(view.status, "> 答案");
+        let mut none = State::default();
+        assert!(question_view(&mut none, 100).is_none());
+
+        // Alternate mode: the header page and the rows in the menu area, the footer
+        // below it, the highlighted row marked.
+        let (mut state, _answer) = question(false, &OPTIONS);
+        state.status = "⠋ 3s · 调用工具".into();
+        let view = question_view(&mut state, 100).unwrap();
+        let items = state.question_rows();
+        let mut out = Screen::new(Vec::new(), true);
+        list_rows(&mut out, &view, &items, true, Theme::Default, 24, 100).unwrap();
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(
+            text.starts_with("\x1b[17;1H\x1b[1;33m? 用哪个方案？\x1b[0m"),
+            "{text:?}"
+        );
+        assert!(
+            text.contains(&format!(
+                "\x1b[18;1H\x1b[1;36m[1. 方案 A：轻量]\x1b[0m\x1b[19;1H 2. 方案 B：完整\x1b[20;1H 3. 方案 C：延后\x1b[21;1H {custom}"
+            )),
+            "the first row highlighted, the others plain, the custom row with its note: {text:?}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{SINGLE_HINT}\x1b[0m\x1b[24;1H\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?25l",
+                "─".repeat(100)
+            )),
+            "separator, hint, status, cursor hidden: {text:?}"
+        );
+        assert_eq!(text.matches("\x1b[1;36m").count(), 1, "{text:?}");
+        assert!(
+            !text.contains('›'),
+            "no prompt while the question waits: {text:?}"
+        );
+
+        // A small terminal keeps the highlighted row visible.
+        state.question_selected = 3;
+        let view = question_view(&mut state, 100).unwrap();
+        let mut short = Screen::new(Vec::new(), true);
+        list_rows(&mut short, &view, &items, true, Theme::Default, 7, 100).unwrap();
+        let text = String::from_utf8(short.writer).unwrap();
+        assert!(
+            text.contains(&format!(
+                "\x1b[3;1H\x1b[1;33m? 用哪个方案？\x1b[0m\x1b[4;1H\x1b[1;36m{}\x1b[0m\x1b[5;1H\x1b[2m",
+                row_text(&format!("[4. {QUESTION_CUSTOM}]"), QUESTION_CUSTOM_NOTE)
+            )) && !text.contains("方案 A"),
+            "the header and the highlighted row above the footer: {text:?}"
+        );
+
+        // Multi rows carry their boxes, the custom answers between options and the
+        // custom row; NO_COLOR keeps the text and the positioning without a style.
+        let (mut state, _answer) = question(true, &OPTIONS);
+        state.question_checked = vec![true, false, true];
+        state.question_extras = vec![("都不要".into(), false)];
+        state.question_selected = 3;
+        let view = question_view(&mut state, 100).unwrap();
+        assert_eq!(view.hint, QUESTION_HINT_MULTI);
+        let items = state.question_rows();
+        assert_eq!(
+            items
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "[x] 1. 方案 A：轻量",
+                "[ ] 2. 方案 B：完整",
+                "[x] 3. 方案 C：延后",
+                "[ ] 都不要",
+                "4. 自定义输入…"
+            ]
+        );
+        let mut plain = Screen::new(Vec::new(), false);
+        list_rows(&mut plain, &view, &items, false, Theme::Default, 24, 30).unwrap();
+        let text = String::from_utf8(plain.writer).unwrap();
+        assert!(
+            text.contains("\x1b[16;1H? 用哪个方案？\x1b[17;1H [x] 1. 方案 A：轻量\x1b[18;1H [ ] 2. 方案 B：完整\x1b[19;1H [x] 3. 方案 C：延后\x1b[20;1H[[ ] 都不要]\x1b[21;1H 4. 自定义输入… 输入自己的答案"),
+            "NO_COLOR keeps the rows, the highlighted one bracketed: {text:?}"
+        );
+        assert!(
+            !text.contains("\x1b[1;36m")
+                && !text.contains("\x1b[1;33m")
+                && !text.contains("\x1b[0m")
+                && !text.contains("\x1b[1m")
+                && !text.contains("\x1b[2m"),
+            "NO_COLOR drops the styles and keeps only positioning: {text:?}"
+        );
+
+        // Inline mode: the same rows one after another, the status row last, booked
+        // for the next redraw; only SGR codes are emitted.
+        let (mut state, _answer) = question(false, &OPTIONS);
+        state.question_selected = 1;
+        let view = question_view(&mut state, 100).unwrap();
+        let items = state.question_rows();
+        let mut inline = Screen::new(Vec::new(), true);
+        inline.inline = true;
+        list_inline(&mut inline, &view, &items, true, Theme::Default, 100).unwrap();
+        assert_eq!(
+            view.status, "",
+            "no running status leaves the status row empty"
+        );
+        let text = String::from_utf8(inline.writer.clone()).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "\x1b[1;33m? 用哪个方案？\x1b[0m\r\n 1. 方案 A：轻量\r\n\x1b[1;36m[2. 方案 B：完整]\x1b[0m\r\n 3. 方案 C：延后\r\n {custom}\r\n\x1b[2m{}\x1b[0m\r\n\x1b[1m{SINGLE_HINT}\x1b[0m\r\n",
+                "─".repeat(100)
+            ),
+            "the highlighted row follows `selected`: {text:?}"
+        );
+        assert!(inline.inline_drawn && inline.inline_up == 7);
+        assert_eq!(
+            inline.inline_menu_widths,
+            [
+                "? 用哪个方案？".width(),
+                " 1. 方案 A：轻量".width(),
+                "[2. 方案 B：完整]".width(),
+                " 3. 方案 C：延后".width(),
+                format!(" {custom}").width(),
+                SINGLE_HINT.width(),
+                0
+            ],
+            "every row is booked for a narrowing redraw, the empty status included"
+        );
+        for at in text.match_indices("\x1b[").map(|(at, _)| at) {
+            let tail = &text[at + 2..];
+            let end = tail
+                .find(|c: char| !c.is_ascii_digit() && c != ';')
+                .unwrap();
+            assert_eq!(tail.as_bytes()[end], b'm', "only SGR codes: {text:?}");
+        }
+        inline.restore().unwrap();
+        let erased = String::from_utf8(inline.writer).unwrap();
+        assert!(
+            erased.ends_with("\x1b[?25l\x1b[7A\x1b[1G\x1b[J"),
+            "the next redraw erases exactly the seven rows above the status: {erased:?}"
+        );
+        assert!(!inline.inline_drawn && inline.inline_up == 0);
+
+        // The plain transcript prints the row the highlight moved to, a toggle and a
+        // custom answer, and the hint of the mode entered, instead of redrawing.
+        let (mut state, _answer) = question(true, &OPTIONS);
+        let noted = |out: &mut Screen<Vec<u8>>, state: &mut State, code: KeyCode| -> String {
+            let before = (
+                state.question_selected,
+                state.question_rows(),
+                state.question_input.clone(),
+            );
+            assert!(matches!(key(state, code), Action::None), "{code:?}");
+            let written = out.writer.len();
+            question_plain_note(out, state, before.0, &before.1, before.2.as_deref(), code)
+                .unwrap();
+            String::from_utf8(out.writer[written..].to_vec()).unwrap()
+        };
+        let mut plain = Screen::new(Vec::new(), false);
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Down),
+            "> [ ] 2. 方案 B：完整\r\n"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Char(' ')),
+            "> [x] 2. 方案 B：完整\r\n"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Char('2')),
+            "> [ ] 2. 方案 B：完整\r\n"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::PageDown),
+            "",
+            "paging prints nothing"
+        );
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::Down);
+        assert_eq!(state.question_selected, 3);
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Enter),
+            format!("{QUESTION_HINT_INPUT}\r\n"),
+            "opening the input prints its hint"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Char('都')),
+            "",
+            "typing is echoed in place"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Esc),
+            format!("{QUESTION_HINT_MULTI}\r\n"),
+            "Esc discards the typed text: only the hint of the list returns"
+        );
+        assert!(state.question_extras.is_empty());
+        key(&mut state, KeyCode::Enter);
+        state.question_input = Some("都不要".into());
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Enter),
+            format!("> 都不要\r\n{QUESTION_HINT_MULTI}\r\n"),
+            "a custom answer, then the hint of the list"
+        );
+        assert_eq!(
+            noted(&mut plain, &mut state, KeyCode::Up),
+            "> [ ] 3. 方案 C：延后\r\n"
+        );
+
+        // In the plain transcript the prompt line echoes the answer being typed in
+        // place of the draft, and shows nothing while the list waits.
+        state.question_input = Some("都不要".into());
+        plain.width = 20;
+        plain_input(&mut plain, &mut state).unwrap();
+        assert!(
+            plain.writer.ends_with("\r> 都不要".as_bytes()),
+            "the answer replaces the prompt: {:?}",
+            plain.writer
+        );
+        assert_eq!(plain.plain_draft, 2 + "都不要".width());
+        state.question_input = None;
+        plain_input(&mut plain, &mut state).unwrap();
+        assert_eq!(plain.plain_draft, 0, "the echo is erased with the input");
+        assert_eq!(state.draft, "");
     }
 
     #[test]

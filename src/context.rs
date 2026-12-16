@@ -1,11 +1,11 @@
 use crate::{
     Result,
+    platform::{self, Dir, Refusal},
     tools::{self, Tools},
 };
 use std::{
     collections::HashSet,
-    fs::{File, read_dir},
-    os::fd::AsRawFd,
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -310,7 +310,7 @@ fn catalog_with_budget(root: &Tools, global: Option<&Path>, mut budget: usize) -
         );
     }
     if let Some(global) = global
-        && let Ok(dir) = tools::open_absolute_dir(global)
+        && let Ok(dir) = platform::open_absolute_dir(global)
     {
         collect(
             &dir,
@@ -323,19 +323,19 @@ fn catalog_with_budget(root: &Tools, global: Option<&Path>, mut budget: usize) -
     skills
 }
 
-fn collect(dir: &File, prefix: &str, global: bool, budget: &mut usize, skills: &mut Vec<Skill>) {
-    let Ok(entries) = read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
+fn collect(dir: &Dir, prefix: &str, global: bool, budget: &mut usize, skills: &mut Vec<Skill>) {
+    let Ok(entries) = dir.entry_names() else {
         return;
     };
     let mut names: Vec<_> = entries
+        .into_iter()
         .take(SKILL_FILES)
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.into_string().ok())
         .filter(|name| !name.chars().any(char::is_control))
         .collect();
     names.sort();
     for folder in names {
-        let Ok(file) = tools::skill_file(dir, &folder) else {
+        let Ok(file) = platform::skill_file(dir, &folder) else {
             continue;
         };
         let path = format!("{folder}/SKILL.md");
@@ -631,9 +631,7 @@ fn reference(root: &Tools, mut path: &str) -> Option<String> {
         match root.open(path) {
             Ok(Some(_)) => return Some(parts.join("/")),
             Ok(None) => (),
-            Err(error)
-                if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => {
-            }
+            Err(error) if platform::refusal(error.as_ref()) == Some(Refusal::Missing) => {}
             Err(_) => return None,
         }
         path = &path[..path.len() - last.len_utf8()];

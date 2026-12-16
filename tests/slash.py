@@ -68,10 +68,6 @@ def check(binary, tmux, mode, live):
         if live:
             env.update(LYON_RUST_MODEL="slash-test",
                        LYON_RUST_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1")
-            oc = root / 'mock-opencode'
-            oc.write_text('#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = plugin ] && [ "$2" = list ] && echo PLUGIN_LIST_OK\n')
-            oc.chmod(0o700)
-            env['LYON_RUST_OPENCODE'] = str(oc)
         command = [tmux, "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
 
         def tm(*args, check=True):
@@ -130,7 +126,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.8.0' in initial and permissions in initial, initial
+            assert 'Lyon 0.9.0' in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -261,7 +257,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.8.0" in scrollback, "inline mode must push history into native scrollback"
+                assert "Lyon 0.9.0" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.
@@ -642,7 +638,7 @@ def check(binary, tmux, mode, live):
                      lambda s: '请阅读并遵循技能 Demo Skill（' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
                 assert server.requests[-1]['messages'][-1]['content'] == '请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）：请这样做', server.requests[-1]['messages'][-1]
                 send('/plugins', 'Enter')
-                wait('plugin bridge lists inventory', lambda s: 'PLUGIN_LIST_OK' in s and draft('')(s))
+                wait('native plugins overview lists extensions', lambda s: 'Lyon 扩展' in s and draft('')(s))
                 send('/variants', 'Enter')
                 wait('variants opens the effort selector', lambda s: '推理强度' in s and 'Enter 确认' in s)
                 send('Escape')

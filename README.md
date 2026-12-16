@@ -1,6 +1,6 @@
-# Lyon 0.8.0
+# Lyon 0.9.0
 
-Linux 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
+Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
 ## 编译与运行
 
@@ -10,6 +10,10 @@ cargo test --locked
 ./target/release/lyon-rust
 ./target/release/lyon-rust inline
 ```
+
+从 Releases 获取：四个资产 `lyon-linux-x86_64.tar.gz`、`lyon-macos-arm64.tar.gz`、`lyon-macos-x86_64.tar.gz`、`lyon-windows-x86_64.zip`（内含 `lyon.exe`），以及合并的 `SHA256SUMS`，用 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）校验。tag `v*` 或手动触发 `.github/workflows/release.yml` 构建。
+
+从源码构建：Linux/macOS 执行 `cargo build --release --locked`，产物为 `./target/release/lyon-rust`；Windows PowerShell 执行同一命令，产物为 `.\target\release\lyon-rust.exe`。macOS 需要 Xcode 命令行工具，Windows 需要 MSVC Build Tools（依赖里的 `ring` 编译 C 代码）。Linux 上交叉检查其他平台：`rustup target add x86_64-pc-windows-gnu` 后 `cargo check --target x86_64-pc-windows-gnu`；在 Mac 上 `cargo check --target x86_64-apple-darwin`。
 
 ## 模型和独立会话
 
@@ -95,9 +99,9 @@ cargo test --locked
 
 ## 工具权限
 
-实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问。按 `y` 允许一次，`a` 允许本会话同类操作，`n` 或 Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
+实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问，弹出三行列表：`[1. 允许一次] 本次放行该工具调用`、`2. 本会话允许同类 本会话内自动放行同类工具`、`3. 拒绝 拒绝本次调用`，默认高亮第一行。`↑`/`↓` 移动高亮（首尾循环），Enter 确认高亮行；`1`/`y` 允许一次，`2`/`a` 本会话允许同类，`3`/`n`/Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
 
-彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页，翻到末页才能允许。`NO_COLOR` 使用纯文本换行，实时会话仍会开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
+彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页（状态行显示 `PgUp/PgDn n/m`），翻页只影响查看，任何一页都能直接作答。Alternate、`inline` 与 `NO_COLOR` 下是同一组行，`NO_COLOR` 用纯文本换行并在移动高亮时打印 `> 2. 本会话允许同类`，实时会话仍开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
 
 `-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 授予全部四种权限，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、`web_fetch` 和 MCP。集群 Worker 只调用模型。
 
@@ -196,6 +200,21 @@ cargo test --locked
 
 回复过程中可排队 8 项任务。Ctrl+C 在保存开始前取消当前任务，随后运行下一项；开始保存后等待写入结果。退出会丢弃排队项。
 
+### 让模型提问
+
+实时会话里模型可以调用内置工具 `ask_question`（`question` 必填，`options` 2 到 9 个，`multi_select` 可选）向用户提问，终端弹出 `? 问题` 与编号选项，最后一行是 `自定义输入…`。单选：`↑`/`↓` 选择，Enter 确认，数字 `1`-`N` 直接选；多选：Space 勾选 `[x]`，Enter 提交，结果以 `, ` 连接；自定义输入：在最后一行按 Enter 输入自己的答案，Enter 提交，Esc 返回列表。Esc 取消提问，模型收到 `user cancelled question`，会话继续；Ctrl+C 取消当前任务。回答记录为 `· 已回答：…` 或 `· 已取消提问`。`--mode plan` 下同样提供。`-p`、`--batch`、集群和子任务没有显示，不提供该工具。
+
+### 平台差异
+
+- 文件安全：Unix 以目录描述符为根，`openat` + `NOFOLLOW` 逐级打开，目录列表也经描述符读取；Windows 先 `canonicalize`，再对每一级用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并检查句柄，符号链接、junction 与其他 reparse point 一律拒绝，普通文件还要求单个硬链接（`GetFileInformationByHandle`）。Windows 上中间各级是先按路径检查再使用，检查与使用之间的间隙没有消除，不如 Unix 的描述符逐级打开严密。配置写入都是临时文件 + 原子替换。
+- 进程：Unix 下 shell、钩子、MCP 服务和 `/plugins` 在自己的进程组里运行，结束时整组结束；Windows 没有进程组，只结束直接子进程（`kill_on_drop`），子进程带 `CREATE_NEW_PROCESS_GROUP`，避免 Ctrl+C 直接传给它。
+- Shell：`shell` 工具与钩子在 Unix 走 `/bin/sh -c`，在 Windows 走 `cmd.exe /C`（PATH 只含 System32），命令语法按平台写。
+- `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
+- 剪贴板 `/copy`：macOS `pbcopy`，Linux `wl-copy`、`xclip`、`xsel`，Windows `clip.exe`，都没有时回退 OSC 52。
+- 配置与数据目录：Linux 遵循 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`（否则 `~/.config/lyon-rust`、`~/.local/share/lyon-rust`）；macOS 同 Linux（`HOME` 下同样路径）；Windows 为 `%APPDATA%\lyon-rust` 与 `%LOCALAPPDATA%\lyon-rust`。Windows 上的 `%APPDATA%` 等目录按用户配置文件私有，不再额外设置权限位。
+- 信号：Unix 的 `-p` 模式响应 SIGTERM 与 Ctrl+C；Windows 只有 Ctrl+C。
+- Windows 与 macOS 的运行行为未在本次验收的机器上实测（只做了编译检查），见 VALIDATION.md。
+
 ## 多用户和跨节点执行
 
 调度端分别从 `LYON_CLUSTER_USERS`、`LYON_CLUSTER_WORKERS` 读取名称到令牌的 JSON 对象。为每个身份生成独立的随机令牌（至少 32 字节）。Worker 进程只需自己的 `LYON_CLUSTER_WORKER_TOKEN` 和模型配置。两端只使用回环地址；跨主机时在 Worker 机通过 SSH 本地转发连接调度端。
@@ -215,10 +234,14 @@ ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 broker-host
 
 ```sh
 cargo fmt --check
-export TMPDIR="$PWD/target"
+# 临时目录须在任何 Git 仓库之外（默认 /tmp）：不要把 TMPDIR 指进本仓库的 target/
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 cargo build --release
+# 交叉检查只需编译；先 rustup target add x86_64-pc-windows-gnu
+cargo check --target x86_64-pc-windows-gnu
+# 在 Mac 上
+cargo check --target x86_64-apple-darwin --all-targets
 target/release/lyon-rust --version
 python3 -I tests/slash.py target/release/lyon-rust
 python3 -I tests/terminal.py "$PWD/target/release/lyon-rust"

@@ -8,6 +8,7 @@ mod history;
 mod hooks;
 mod mcp;
 mod model;
+mod platform;
 mod profiles;
 mod progress;
 mod render;
@@ -323,12 +324,7 @@ fn run() -> Result<()> {
     let store = store::Store::open(&match args.store {
         Some(path) => path,
         None => {
-            let home = std::env::var_os("XDG_DATA_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|s| PathBuf::from(s).join(".local/share")))
-                .ok_or("请指定 --store")?;
-            let dir = home.join("lyon-rust");
+            let dir = platform::data_root()?;
             std::fs::create_dir_all(&dir)?;
             dir.join("sessions.db")
         }
@@ -481,12 +477,12 @@ fn run() -> Result<()> {
             ..chat
         };
         return runtime.block_on(async {
-            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let terminate = crate::platform::terminate()?;
             let turn=ask(&chat,prompt,Some(args.output_format));
             tokio::pin!(turn);
             tokio::select! {
                 result = &mut turn => result.map(|_|()),
-                _ = terminate.recv() => if chat.engine.try_cancel(){Err("已终止".into())}else{turn.await.map(|_|())},
+                _ = terminate => if chat.engine.try_cancel(){Err("已终止".into())}else{turn.await.map(|_|())},
                 _ = tokio::signal::ctrl_c() => if chat.engine.try_cancel(){Err("已取消".into())}else{turn.await.map(|_|())},
             }
         });

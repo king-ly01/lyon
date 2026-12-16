@@ -183,6 +183,15 @@ pub fn safe_line(text: &str, key: Option<&str>) -> String {
     line.chars().take(240).collect()
 }
 
+/// `text` without the characters [`safe_line`] drops and with the key redacted — nothing
+/// else: a question is the model's own wording, shown to the user to answer and returned to
+/// the model as the answer, so it stays as written (a commit id or any other token remains
+/// readable, unlike text fetched from outside) and nothing is cut.
+pub fn safe_text(text: &str, key: Option<&str>) -> String {
+    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    redact(&line, key)
+}
+
 pub struct Thought {
     requested: Instant,
     visible: bool,

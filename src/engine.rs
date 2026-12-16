@@ -7,7 +7,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 
-use crate::progress::{Event, safe_line};
+use crate::progress::{Event, safe_line, safe_text};
 use crate::{
     Result,
     agents::Agent,
@@ -21,6 +21,8 @@ const MAX_STEPS: usize = 16;
 const MAX_TOOL_CALLS: usize = 64;
 const GREP_PREVIEW: usize = 3;
 const SHELL_PREVIEW: usize = 4;
+/// What `ask_question` reports when the user cancelled or no display could ask.
+const CANCELLED_QUESTION: &str = "user cancelled question";
 
 /// The ordered stream of model deltas, thoughts and tool progress for one turn.
 type Events = mpsc::Sender<Event>;
@@ -35,6 +37,15 @@ pub struct Approval {
     pub name: String,
     pub summary: String,
     pub reply: oneshot::Sender<Decision>,
+}
+
+/// A question the model asks the user; the turn waits for the reply.
+pub struct Question {
+    pub question: String,
+    pub options: Vec<String>,
+    pub multi: bool,
+    /// `Some(text)` is the answer; `None` means the user cancelled.
+    pub reply: oneshot::Sender<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -218,6 +229,10 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
             Some(query) => labeled("Recall memory", &shield(query, key)),
             None => "Recall memory".to_owned(),
         },
+        "ask_question" => labeled(
+            "Ask",
+            &shield(&one_line(call.text("question").unwrap_or("")), key),
+        ),
         _ if name.starts_with("mcp__") => format!(
             "MCP {}",
             name.strip_prefix("mcp__")
@@ -397,6 +412,13 @@ fn tool_summary(
                 counted(notes, "note", "notes")
             });
         }
+        "ask_question" => {
+            parts.push(tool_title(name, call, key));
+            parts.push(labeled("Answered", &shield(&one_line(output), key)));
+            if output == CANCELLED_QUESTION {
+                ok = false;
+            }
+        }
         _ if name.starts_with("mcp__") => {
             parts.push(tool_title(name, call, key));
             if let Some(error) = output.strip_prefix("MCP tool error: ") {
@@ -424,6 +446,7 @@ fn tool_summary(
 pub struct Engine {
     local: Option<Local>,
     approvals: Option<mpsc::Sender<Approval>>,
+    questions: Option<mpsc::Sender<Question>>,
     plan: bool,
     effort: crate::Effort,
     thinking: bool,
@@ -462,6 +485,7 @@ impl Engine {
         Ok(Self {
             local: None,
             approvals: None,
+            questions: None,
             plan: false,
             effort: crate::Effort::None,
             thinking: true,
@@ -503,6 +527,7 @@ impl Engine {
         Self {
             local: None,
             approvals: None,
+            questions: None,
             isolated_workspace: true,
             tools: Some(tools),
             ..self.clone()
@@ -582,6 +607,57 @@ impl Engine {
     pub fn with_approvals(mut self, tx: mpsc::Sender<Approval>) -> Self {
         self.approvals = Some(tx);
         self
+    }
+
+    /// Where `ask_question` reaches the user; only a live display installs it.
+    pub fn with_questions(mut self, tx: mpsc::Sender<Question>) -> Self {
+        self.questions = Some(tx);
+        self
+    }
+
+    /// Asks the user to choose; the turn waits for the reply, which is the chosen
+    /// text or, when the user cancels or the display goes away, a cancellation the
+    /// model can read like any other tool result.
+    async fn ask_user(&self, args: &str) -> Result<String> {
+        let call = Call::parse(args);
+        let question = call
+            .text("question")
+            .map(str::trim)
+            .filter(|question| !question.is_empty())
+            .ok_or("ask_question: question is required")?;
+        let mut options = Vec::new();
+        if let Some(items) = call.0["options"].as_array() {
+            options.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty()),
+            );
+        }
+        if !(2..=9).contains(&options.len()) {
+            return Err("ask_question: 2 to 9 non-empty options are required".into());
+        }
+        let multi = call.0["multi_select"].as_bool().unwrap_or(false);
+        let Some(tx) = &self.questions else {
+            return Err("ask_question is only available in a live session".into());
+        };
+        let key = self.inner.model.key.as_deref();
+        let (reply, rx) = oneshot::channel();
+        let sent = tx
+            .send(Question {
+                question: safe_text(&one_line(question), key),
+                options: options
+                    .iter()
+                    .map(|option| safe_text(&one_line(option), key))
+                    .collect(),
+                multi,
+                reply,
+            })
+            .await
+            .is_ok();
+        let answer = if sent { rx.await.ok().flatten() } else { None };
+        Ok(answer.unwrap_or_else(|| CANCELLED_QUESTION.into()))
     }
 
     async fn authorize(&self, session: &str, name: &str, args: &str) -> bool {
@@ -898,6 +974,11 @@ impl Engine {
             if self.status.is_some() && !self.plan {
                 definitions.push(definition("update_tasks", "Replace the task checklist. Status is pending, in_progress or completed.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"text":{"type":"string"},"status":{"enum":["pending","in_progress","completed"]}},"required":["text","status"],"additionalProperties":false}}})));
             }
+            // Only a live display can ask: without one the model's call is refused like any
+            // unadvertised tool. Planning may ask too: a question changes nothing.
+            if self.questions.is_some() {
+                definitions.push(json!({"type":"function","function":{"name":"ask_question","description":"Ask the user to choose among options when the next step depends on their preference. The user cancelling (Esc) returns a cancellation.","parameters":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","minItems":2,"maxItems":9,"items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question","options"],"additionalProperties":false}}}));
+            }
             if self.agents > 0 {
                 definitions.push(definition("delegate", "Run independent read-only research tasks. Supply all relevant context in each prompt. No recursive delegation.", json!({"tasks":{"type":"array","minItems":1,"maxItems":self.agents,"items":{"type":"string"}}})));
             }
@@ -1000,6 +1081,8 @@ impl Engine {
                         .await;
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
+                } else if name == "ask_question" {
+                    self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
                     registry
                         .as_mut()
@@ -1349,6 +1432,8 @@ mod tests {
         root: PathBuf,
         store: Store,
         model: Model,
+        /// The loopback endpoint of `model`, for a second model with a key.
+        base: String,
         requests: mpsc::UnboundedReceiver<Request>,
         stop: Arc<AtomicBool>,
     }
@@ -1365,12 +1450,8 @@ mod tests {
             let store = Store::open(&root.join("sessions.sqlite")).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
-            let model = Model::new(
-                &format!("http://{}/v1", listener.local_addr().unwrap()),
-                None,
-                "test",
-            )
-            .unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let model = Model::new(&base, None, "test").unwrap();
             let (send, requests) = mpsc::unbounded_channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
@@ -1392,6 +1473,7 @@ mod tests {
                 root,
                 store,
                 model,
+                base,
                 requests,
                 stop,
             }
@@ -1498,6 +1580,23 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(async move { engine.compact(&id, tx).await });
         (task, rx)
+    }
+
+    /// A detached side question (`btw`), drained like `start` does.
+    fn start_btw(engine: &Engine, prompt: &str) -> tokio::task::JoinHandle<Result<()>> {
+        let engine = engine.clone();
+        let prompt = prompt.to_owned();
+        tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel(4);
+            let turn = engine.btw(&prompt, tx);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    result = &mut turn => return result,
+                    _ = rx.recv() => {}
+                }
+            }
+        })
     }
 
     fn answer(text: &str) -> Value {
@@ -2308,6 +2407,198 @@ mod tests {
         assert!(approval.reply.send(Decision::Session).is_err());
         assert!(!fixture.root.join("cancelled").exists());
         assert!(fixture.store.load(&id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ask_question_is_advertised_only_with_a_live_display_and_awaits_the_reply() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("ask").await.unwrap();
+        let ask = |question: &str, options: Value| {
+            call(
+                "ask_question",
+                json!({"question": question, "options": options}),
+            )
+        };
+        let advertised = |request: &Request| {
+            request.body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|definition| definition["function"]["name"] == "ask_question")
+            })
+        };
+        let last_content = |request: &Request| {
+            request.body["messages"].as_array().unwrap().last().unwrap()["content"].clone()
+        };
+        let unadvertised = "model requested an unadvertised tool";
+
+        // No display to ask on, like `-p`: the tool is not advertised and the call fails the turn.
+        let task = start(&fixture.engine(1, true), &id, "which");
+        let request = fixture.request().await;
+        assert!(!advertised(&request));
+        request.answer(ask("Which?", json!(["A", "B"])));
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
+
+        // With a display: the question arrives trimmed and on one line, as the model wrote
+        // it — a commit id in an option stays readable, so the user can pick it and the model
+        // gets that very option back; the reply is the tool result and the turn finishes with
+        // the model's answer. The transcript title keeps the keyword policy of every tool.
+        let commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let secret = "sk-live-question-key-1234567890";
+        let keyed = Model::new(&fixture.base, Some(secret.to_owned()), "test").unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let engine = Engine::new(keyed, fixture.store.clone(), None, 1)
+            .unwrap()
+            .with_questions(tx);
+        async fn next_question(rx: &mut mpsc::Receiver<Question>) -> Question {
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("the question reaches the display")
+                .expect("the display is still open")
+        }
+        let (task, events) = start_events(&engine, &id, "which");
+        let request = fixture.request().await;
+        assert!(
+            advertised(&request),
+            "a live session advertises ask_question"
+        );
+        request.answer(ask(
+            "用哪个方案？\ntoken 还是 cookie",
+            json!([
+                "方案 A",
+                "用 token 认证",
+                "  方案 C  ",
+                format!("回滚到 {commit}")
+            ]),
+        ));
+        let question = next_question(&mut rx).await;
+        assert_eq!(
+            question.question, "用哪个方案？ token 还是 cookie",
+            "on one line and as written; the model key alone would be redacted"
+        );
+        assert_eq!(
+            question.options,
+            [
+                "方案 A",
+                "用 token 认证",
+                "方案 C",
+                format!("回滚到 {commit}").as_str()
+            ],
+            "options are trimmed and shown as written, a commit id included"
+        );
+        assert!(!question.multi);
+        assert!(question.reply.send(Some("方案 A".to_owned())).is_ok());
+        let request = fixture.request().await;
+        assert_eq!(
+            last_content(&request),
+            "方案 A",
+            "the reply is the tool result"
+        );
+        request.answer(answer("方案 A then"));
+        task.await.unwrap().unwrap();
+        let ends = tool_ends(&events.lock().unwrap());
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].0, "ask_question");
+        assert_eq!(ends[0].1, "Ask [redacted] · Answered 方案 A");
+        assert!(ends[0].2);
+
+        // An echo of the model key itself is refused one layer earlier: the turn fails
+        // and nothing reaches the display.
+        let task = start(&engine, &id, "which");
+        fixture
+            .request()
+            .await
+            .answer(ask(&format!("key {secret}?"), json!(["A", "B"])));
+        assert_eq!(
+            task.await.unwrap().unwrap_err().to_string(),
+            "model returned a credential"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Esc: the tool reports the cancellation and the turn goes on.
+        let (task, events) = start_events(&engine, &id, "which");
+        fixture.request().await.answer(call(
+            "ask_question",
+            json!({"question":"用哪个方案？", "options":["方案 A", "方案 B"], "multi_select":true}),
+        ));
+        let question = next_question(&mut rx).await;
+        assert!(question.multi, "multi_select reaches the display");
+        assert!(question.reply.send(None).is_ok());
+        let request = fixture.request().await;
+        assert_eq!(last_content(&request), "user cancelled question");
+        request.answer(answer("cancelled then"));
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            tool_ends(&events.lock().unwrap()),
+            [(
+                "ask_question".to_owned(),
+                "Ask 用哪个方案？ · Answered user cancelled question".to_owned(),
+                false
+            )]
+        );
+
+        // A dropped reply, as when the display went away, reads as a cancellation too.
+        let (task, _) = start_events(&engine, &id, "which");
+        fixture
+            .request()
+            .await
+            .answer(ask("用哪个方案？", json!(["方案 A", "方案 B"])));
+        drop(next_question(&mut rx).await);
+        let request = fixture.request().await;
+        assert_eq!(last_content(&request), "user cancelled question");
+        request.answer(answer("cancelled then"));
+        task.await.unwrap().unwrap();
+
+        // Bad arguments end the turn with the tool's error and never reach the display.
+        for (question, options, error) in [
+            (
+                "用哪个方案？",
+                json!(["方案 A"]),
+                "ask_question: 2 to 9 non-empty options are required",
+            ),
+            (
+                "用哪个方案？",
+                json!(["方案 A", " ", ""]),
+                "ask_question: 2 to 9 non-empty options are required",
+            ),
+            (
+                "  ",
+                json!(["方案 A", "方案 B"]),
+                "ask_question: question is required",
+            ),
+        ] {
+            let task = start(&engine, &id, "which");
+            fixture.request().await.answer(ask(question, options));
+            assert_eq!(task.await.unwrap().unwrap_err().to_string(), error);
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "nothing was asked"
+            );
+        }
+
+        // A detached run never advertises it, channel or not; a planning one asks like any
+        // other live session.
+        let task = start_btw(&engine, "which");
+        let request = fixture.request().await;
+        assert!(!advertised(&request), "a side question has no display");
+        request.answer(ask("Which?", json!(["A", "B"])));
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), unadvertised);
+        let task = start(&engine.planning(), &id, "which");
+        let request = fixture.request().await;
+        assert!(advertised(&request), "plan mode may ask");
+        request.answer(ask("Which?", json!(["A", "B"])));
+        let question = next_question(&mut rx).await;
+        assert!(question.reply.send(Some("A".to_owned())).is_ok());
+        let request = fixture.request().await;
+        assert_eq!(
+            last_content(&request),
+            "A",
+            "the reply reaches a planning model"
+        );
+        request.answer(answer("planned"));
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

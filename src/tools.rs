@@ -1,29 +1,27 @@
+use crate::platform::{self, Dir};
 use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect::Policy};
-use rustix::{
-    fs::{
-        AtFlags, CWD, FileType, Mode, OFlags, fchmod, mkdirat, openat, renameat, statat, unlinkat,
-    },
-    io::Errno,
-};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::OsStr,
-    fs::{File, Permissions, read_dir},
+    fs::File,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
+
+#[cfg(unix)]
+use {
+    crate::platform::{dir_flags, file_flags, is_link_or_gone},
+    rustix::{
+        fs::{Mode, openat},
+        io::Errno,
+    },
+    std::os::unix::fs::MetadataExt,
+};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
@@ -31,6 +29,14 @@ const SCAN_LIMIT: usize = 50_000;
 const DEPTH_LIMIT: usize = 64;
 const MAX_SHELL_TIMEOUT: u64 = 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const SHELL_PATH: &str = "/usr/bin:/bin";
+#[cfg(windows)]
+const SHELL_PATH: &str = r"C:\Windows\System32;C:\Windows";
+#[cfg(unix)]
+const SHELL_NOTE: &str = "";
+#[cfg(windows)]
+const SHELL_NOTE: &str = " Runs through cmd.exe.";
 const SKIPPED_NAMES: [&str; 3] = [".git", "target", "node_modules"];
 const COMPLETIONS: usize = 200;
 const COMPLETION_PATH: usize = 1024;
@@ -40,38 +46,23 @@ const WEB_URL_LIMIT: usize = 2048;
 const WEB_CHARS: (usize, usize) = (1000, 32 * 1024); // max_chars range
 const WEB_DEFAULT_CHARS: usize = 8000;
 const WEB_TIMEOUT: Duration = Duration::from_secs(15);
-static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 static SHELL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 static FILE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
-
-fn dir_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
-
-fn file_flags() -> OFlags {
-    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
-}
-
-/// Whether a failed `openat` means the entry is a link or socket, or has vanished since the
-/// listing; anything else is a real failure.
-fn is_link_or_gone(error: &Errno) -> bool {
-    *error == Errno::LOOP || *error == Errno::NOENT || *error == Errno::NXIO
-}
 
 /// A directory added to the workspace beyond the main root, reachable as `@alias/...`.
 #[derive(Clone, Debug)]
 struct ExtraDir {
     alias: String,
     path: PathBuf,
-    dir: Arc<File>,
+    dir: Arc<Dir>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Tools {
-    root: Arc<File>,
+    root: Arc<Dir>,
     root_path: PathBuf,
     extra: Vec<ExtraDir>,
-    skills_root: Option<(PathBuf, Arc<File>)>,
+    skills_root: Option<(PathBuf, Arc<Dir>)>,
     write: bool,
     shell: bool,
     web: bool,
@@ -89,7 +80,7 @@ impl Tools {
 
     pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
         let root_path = root.canonicalize()?;
-        let fd = openat(CWD, &root_path, dir_flags(), Mode::empty())?;
+        let dir = Dir::open_absolute(&root_path)?;
         let skills_root = crate::profiles::config_path()
             .ok()
             .map(|p| p.with_file_name("skills"))
@@ -99,11 +90,11 @@ impl Tools {
                     return None;
                 }
                 let canonical = p.canonicalize().ok()?;
-                let dir = open_absolute_dir(&canonical).ok()?;
+                let dir = platform::open_absolute_dir(&canonical).ok()?;
                 Some((canonical, Arc::new(dir)))
             });
         Ok(Self {
-            root: Arc::new(File::from(fd)),
+            root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
             skills_root,
@@ -139,7 +130,7 @@ impl Tools {
         if self.extra.iter().any(|extra| extra.alias == alias) {
             return Err(format!("工作区别名冲突：@{alias}").into());
         }
-        let dir = Arc::new(open_absolute_dir(&path)?);
+        let dir = Arc::new(platform::open_absolute_dir(&path)?);
         self.extra.push(ExtraDir {
             alias: alias.to_owned(),
             path,
@@ -226,10 +217,13 @@ impl Tools {
                 json!(["path"]),
             ));
         }
+        let shell_description = format!(
+            "Run an arbitrary shell command with root as working directory, NOT a sandbox. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{SHELL_NOTE}"
+        );
         if self.shell {
             specs.push((
                 "shell",
-                "Run an arbitrary shell command with root as working directory, NOT a sandbox. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.",
+                &shell_description,
                 json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}}),
                 json!(["command"]),
             ));
@@ -303,7 +297,7 @@ impl Tools {
         &self,
         path: &'a str,
         allow_readonly: bool,
-    ) -> crate::Result<(File, Vec<&'a str>, String)> {
+    ) -> crate::Result<(Dir, Vec<&'a str>, String)> {
         if let Some(rest) = path.strip_prefix('@') {
             let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
             let extra = self
@@ -311,13 +305,13 @@ impl Tools {
                 .iter()
                 .find(|extra| extra.alias == alias)
                 .ok_or("未知工作区别名")?;
-            let dir = File::from(openat(&extra.dir, ".", dir_flags(), Mode::empty())?);
+            let dir = extra.dir.reopen()?;
             return Ok((dir, Self::parts(rest)?, format!("@{alias}/")));
         }
         if Path::new(path).is_absolute() {
             for extra in &self.extra {
                 if let Ok(rest) = Path::new(path).strip_prefix(&extra.path) {
-                    let dir = File::from(openat(&extra.dir, ".", dir_flags(), Mode::empty())?);
+                    let dir = extra.dir.reopen()?;
                     return Ok((
                         dir,
                         Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
@@ -329,7 +323,7 @@ impl Tools {
                 && let Some((skills_path, skills_dir)) = &self.skills_root
                 && let Ok(rest) = Path::new(path).strip_prefix(skills_path)
             {
-                let dir = File::from(openat(skills_dir, ".", dir_flags(), Mode::empty())?);
+                let dir = skills_dir.reopen()?;
                 return Ok((
                     dir,
                     Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
@@ -338,7 +332,7 @@ impl Tools {
             }
             return Err("path must be relative and cannot traverse parents".into());
         }
-        let dir = File::from(openat(&self.root, ".", dir_flags(), Mode::empty())?);
+        let dir = self.root.reopen()?;
         Ok((dir, Self::parts(path)?, String::new()))
     }
 
@@ -347,20 +341,20 @@ impl Tools {
         path: &str,
         create: bool,
         allow_readonly: bool,
-    ) -> crate::Result<(File, String)> {
+    ) -> crate::Result<(Dir, String)> {
         let (root, mut parts, _) = self.locate(path, allow_readonly)?;
         let name = parts.pop().unwrap_or(".").to_owned();
-        Ok((descend(root, &parts, create)?, name))
+        Ok((platform::descend(root, &parts, create)?, name))
     }
 
     pub(crate) fn open(&self, path: &str) -> crate::Result<Option<File>> {
         let (dir, name) = self.parent(path, false, true)?;
-        Ok(open_single_link_file(&dir, &name)?.map(|(file, _)| file))
+        Ok(dir.open_file(&name)?.map(|(file, _)| file))
     }
 
-    pub(crate) fn open_dir(&self, path: &str) -> crate::Result<File> {
+    pub(crate) fn open_dir(&self, path: &str) -> crate::Result<Dir> {
         let (dir, name) = self.parent(path, false, true)?;
-        Ok(File::from(openat(&dir, name, dir_flags(), Mode::empty())?))
+        dir.child(&name)
     }
 
     pub fn completions(&self, query: &str) -> Vec<String> {
@@ -414,9 +408,9 @@ impl Tools {
                     return Err("file exceeds write limit".into());
                 }
                 let (dir, name) = self.parent(text("path"), true, false)?;
-                dir.lock()?;
-                let mode = open_single_link_file(&dir, &name)?.map(|(_, mode)| mode);
-                replace(&dir, &name, content.as_bytes(), mode)?;
+                let _lock = dir.lock()?;
+                let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
+                dir.write(&name, content.as_bytes(), mode)?;
                 return Ok("File written.".into());
             }
             _ => (),
@@ -424,15 +418,15 @@ impl Tools {
         let (dir, name) = self.parent(text("path"), false, tool != "edit_file")?;
         match tool {
             "edit_file" => {
-                dir.lock()?;
+                let _lock = dir.lock()?;
                 self.edit(&dir, &name, args)
             }
             "list_dir" => {
-                let dir = File::from(openat(&dir, name.as_str(), dir_flags(), Mode::empty())?);
+                let dir = dir.child(&name)?;
                 let mut names = Vec::new();
                 let mut bytes = 2;
-                for entry in read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
-                    let name = entry?.file_name().to_string_lossy().into_owned();
+                for name in dir.entry_names()? {
+                    let name = name.to_string_lossy().into_owned();
                     bytes += serde_json::to_string(&name)?.len() + 1;
                     if bytes > OUTPUT_LIMIT {
                         return Err("listing exceeds output limit".into());
@@ -442,7 +436,7 @@ impl Tools {
                 json_list(&mut names)
             }
             "read_file" => {
-                let Some((file, _)) = open_single_link_file(&dir, &name)? else {
+                let Some((file, _)) = dir.open_file(&name)? else {
                     return Err("file does not exist".into());
                 };
                 let start = args["start_line"].as_u64();
@@ -460,7 +454,7 @@ impl Tools {
         }
     }
 
-    fn edit(&self, dir: &File, name: &str, args: &Value) -> crate::Result<String> {
+    fn edit(&self, dir: &Dir, name: &str, args: &Value) -> crate::Result<String> {
         let edits: Vec<(&str, &str)> = match args.get("edits") {
             Some(Value::Array(edits)) => edits
                 .iter()
@@ -476,7 +470,7 @@ impl Tools {
                 args["replacement"].as_str().unwrap(),
             )],
         };
-        let Some((file, mode)) = open_single_link_file(dir, name)? else {
+        let Some((file, mode)) = dir.open_file(name)? else {
             return Err("file does not exist".into());
         };
         let (bytes, over) = read_up_to(&file, WRITE_LIMIT)?;
@@ -507,7 +501,7 @@ impl Tools {
                 return Err("file exceeds write limit".into());
             }
         }
-        replace(dir, name, content.as_bytes(), Some(mode))?;
+        dir.write(name, content.as_bytes(), Some(mode))?;
         Ok("File edited.".into())
     }
 
@@ -519,7 +513,7 @@ impl Tools {
         let mut paths = Vec::new();
         let mut budget = Budget::default();
         walk(
-            &self.root.try_clone()?,
+            &self.root.reopen()?,
             "",
             0,
             &mut budget,
@@ -579,7 +573,7 @@ impl Tools {
             Ok(())
         };
         match path {
-            None => walk(&self.root.try_clone()?, "", 0, &mut budget, &mut visit)?,
+            None => walk(&self.root.reopen()?, "", 0, &mut budget, &mut visit)?,
             Some(path) => {
                 let (_, parts, prefix) = self.locate(path, true)?;
                 if parts.iter().any(|part| SKIPPED_NAMES.contains(part)) {
@@ -593,15 +587,15 @@ impl Tools {
                 } else {
                     format!("{full}/")
                 };
-                match openat(&dir, name.as_str(), dir_flags(), Mode::empty()) {
-                    Ok(fd) => walk(&File::from(fd), &folder, 0, &mut budget, &mut visit)?,
-                    Err(error) if error == Errno::NOTDIR => {
-                        let Some((file, _)) = open_single_link_file(&dir, &name)? else {
+                match dir.child(&name) {
+                    Ok(dir) => walk(&dir, &folder, 0, &mut budget, &mut visit)?,
+                    Err(error) if platform::not_directory(error.as_ref()) => {
+                        let Some((file, _)) = dir.open_file(&name)? else {
                             return Err("file does not exist".into());
                         };
                         visit(&mut budget, &full, &file)?;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -631,21 +625,19 @@ impl Tools {
 
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
         use std::process::Stdio;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", command])
-            .current_dir(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+        let mut command = tokio::process::Command::from(platform::shell_command(command));
+        command.current_dir(&self.root_path).env_clear();
+        #[cfg(windows)]
+        platform::keep_basics(&mut command);
+        command
+            .env("PATH", SHELL_PATH)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let _group = ProcessGroup(
-            rustix::process::Pid::from_raw(child.id().ok_or("missing child PID")? as i32)
-                .ok_or("invalid child PID")?,
-        );
+            .stderr(Stdio::piped());
+        platform::own_group(&mut command);
+        command.kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let _group = platform::Group::of(&child).ok_or("missing child PID")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         let output = tokio::time::timeout(timeout, async {
@@ -656,186 +648,14 @@ impl Tools {
     }
 }
 
-fn replace(dir: &File, name: &str, content: &[u8], mode: Option<Permissions>) -> crate::Result<()> {
-    let temporary = format!(
-        ".lyon-{}-{}",
-        std::process::id(),
-        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut file = File::from(openat(
-        dir,
-        temporary.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let result = (|| -> crate::Result<()> {
-        file.write_all(content)?;
-        if let Some(mode) = mode {
-            file.set_permissions(mode)?;
-        }
-        file.sync_all()?;
-        renameat(dir, temporary.as_str(), dir, name)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = unlinkat(dir, temporary.as_str(), AtFlags::empty());
-    }
-    result
-}
-
-fn descend(mut dir: File, parts: &[&str], create: bool) -> crate::Result<File> {
-    for part in parts {
-        dir = match openat(&dir, *part, dir_flags(), Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            Err(error) if create && error == Errno::NOENT => {
-                match mkdirat(
-                    &dir,
-                    *part,
-                    Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
-                ) {
-                    Ok(()) | Err(Errno::EXIST) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                File::from(openat(&dir, *part, dir_flags(), Mode::empty())?)
-            }
-            Err(error) => return Err(error.into()),
-        };
-    }
-    Ok(dir)
-}
-
-fn absolute(path: &Path) -> crate::Result<Vec<&str>> {
-    let mut components = path.components();
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return Err("path must be absolute".into());
-    }
-    let mut parts = Vec::new();
-    for component in components {
-        match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
-            Component::CurDir => (),
-            _ => return Err("path must be absolute and cannot traverse parents".into()),
-        }
-    }
-    Ok(parts)
-}
-
-pub fn open_absolute(path: &Path) -> crate::Result<File> {
-    open_config(path)?.ok_or_else(|| "file does not exist".into())
-}
-
-pub(crate) fn open_config(path: &Path) -> crate::Result<Option<File>> {
-    let mut parts = absolute(path)?;
-    let name = parts.pop().unwrap_or(".").to_owned();
-    let dir = match descend(root_dir()?, &parts, false) {
-        Ok(dir) => dir,
-        Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    Ok(open_single_link_file(&dir, &name)?.map(|(file, _)| file))
-}
-
-pub(crate) fn open_absolute_dir(path: &Path) -> crate::Result<File> {
-    descend(root_dir()?, &absolute(path)?, false)
-}
-
-fn root_dir() -> crate::Result<File> {
-    Ok(File::from(openat(CWD, "/", dir_flags(), Mode::empty())?))
-}
-
-fn private_dir(path: &Path) -> crate::Result<(File, String)> {
-    let mut parts = absolute(path)?;
-    let name = parts
-        .pop()
-        .filter(|name| !name.is_empty())
-        .ok_or("path must name a file")?
-        .to_owned();
-    let mut dir = root_dir()?;
-    let last = parts.len();
-    for (index, part) in parts.iter().enumerate() {
-        dir = match openat(&dir, *part, dir_flags(), Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => {
-                match mkdirat(&dir, *part, Mode::RWXU) {
-                    Ok(()) | Err(Errno::EXIST) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                let created = File::from(openat(&dir, *part, dir_flags(), Mode::empty())?);
-                fchmod(&created, Mode::RWXU)?;
-                created
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if index + 1 == last && dir.metadata()?.mode() & 0o777 != 0o700 {
-            fchmod(&dir, Mode::RWXU)?;
-        }
-    }
-    Ok((dir, name))
-}
-
-pub(crate) fn atomic_config(path: &Path, data: &[u8]) -> crate::Result<()> {
-    let (dir, name) = private_dir(path)?;
-    match statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
-            return Err("refusing to replace a symbolic link".into());
-        }
-        Ok(stat)
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                || stat.st_nlink != 1 =>
-        {
-            return Err("refusing to replace a non-regular or hardlinked file".into());
-        }
-        Ok(_) => (),
-        Err(Errno::NOENT) => (),
-        Err(error) => return Err(error.into()),
-    }
-    replace(&dir, &name, data, Some(PermissionsExt::from_mode(0o600)))?;
-    dir.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn config_lock(path: &Path) -> crate::Result<File> {
-    let (dir, _) = private_dir(path)?;
-    dir.lock()?;
-    Ok(dir)
-}
-
-pub(crate) fn skill_file(dir: &File, folder: &str) -> crate::Result<File> {
-    if folder.contains('/') || matches!(folder, "." | "..") {
-        return Err("invalid skill folder".into());
-    }
-    let folder = File::from(openat(dir, folder, dir_flags(), Mode::empty())?);
-    open_single_link_file(&folder, "SKILL.md")?
-        .map(|(file, _)| file)
-        .ok_or_else(|| "missing SKILL.md".into())
-}
-
-/// A regular file directly below `dir`, opened without following a link at its own name.
-/// `None` when it is missing, a symlink, or anything but a regular file.
-pub(crate) fn open_plain(dir: &File, name: &str) -> Option<File> {
-    let file = File::from(openat(dir, name, file_flags(), Mode::empty()).ok()?);
-    file.metadata()
-        .ok()
-        .filter(|meta| meta.is_file())
-        .map(|_| file)
-}
-
-fn open_single_link_file(dir: &File, name: &str) -> crate::Result<Option<(File, Permissions)>> {
-    let file = match openat(dir, name, file_flags(), Mode::empty()) {
-        Ok(fd) => File::from(fd),
-        Err(Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err("refusing non-regular or hardlinked file".into());
-    }
-    let mode = PermissionsExt::from_mode(metadata.mode() & 0o777);
-    Ok(Some((file, mode)))
+/// Whether `open_file` refused the entry: nothing to visit, and no failure of the search.
+#[cfg(windows)]
+fn not_visited(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    platform::refusal(error).is_some()
 }
 
 fn walk(
-    dir: &File,
+    dir: &Dir,
     prefix: &str,
     depth: usize,
     budget: &mut Budget,
@@ -844,12 +664,11 @@ fn walk(
     if depth > DEPTH_LIMIT {
         return Err("search exceeds depth limit".into());
     }
-    for entry in read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
-        let name = entry?.file_name();
+    for name in dir.entry_names()? {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name == "." || name == ".." || SKIPPED_NAMES.contains(&name) {
+        if SKIPPED_NAMES.contains(&name) {
             continue;
         }
         budget.entries += 1;
@@ -857,16 +676,17 @@ fn walk(
             return Err("search exceeds entry limit".into());
         }
         let relative = format!("{prefix}{name}");
-        match openat(dir, name, dir_flags(), Mode::empty()) {
+        #[cfg(unix)]
+        match openat(dir.file(), name, dir_flags(), Mode::empty()) {
             Ok(fd) => walk(
-                &File::from(fd),
+                &Dir::from(fd),
                 &format!("{relative}/"),
                 depth + 1,
                 &mut *budget,
                 &mut *visit,
             )?,
             Err(error) if error == Errno::NOTDIR => {
-                let fd = match openat(dir, name, file_flags(), Mode::empty()) {
+                let fd = match openat(dir.file(), name, file_flags(), Mode::empty()) {
                     Ok(fd) => fd,
                     Err(error) if is_link_or_gone(&error) => continue,
                     Err(error) => return Err(error.into()),
@@ -879,6 +699,24 @@ fn walk(
             }
             Err(error) if is_link_or_gone(&error) => (),
             Err(error) => return Err(error.into()),
+        }
+        #[cfg(windows)]
+        match dir.child(name) {
+            Ok(nested) => walk(
+                &nested,
+                &format!("{relative}/"),
+                depth + 1,
+                &mut *budget,
+                &mut *visit,
+            )?,
+            Err(error) if platform::not_directory(error.as_ref()) => match dir.open_file(name) {
+                Ok(Some((file, _))) => visit(&mut *budget, &relative, &file)?,
+                Ok(None) => (),
+                Err(error) if not_visited(error.as_ref()) => (),
+                Err(error) => return Err(error),
+            },
+            Err(error) if platform::refusal(error.as_ref()).is_some() => (),
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -1255,15 +1093,6 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         _ => (),
     }
     Ok(())
-}
-
-/// Kills the whole process group when dropped, so a hook or shell that spawned background
-/// processes leaves none behind.
-pub(crate) struct ProcessGroup(pub(crate) rustix::process::Pid);
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
-    }
 }
 
 pub(crate) async fn bounded_read(
@@ -1687,10 +1516,15 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::symlink, path::PathBuf, time::Instant};
+    use crate::platform::{atomic_config, config_lock, open_absolute, open_absolute_dir};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+        time::Instant,
+    };
 
     struct Root(std::path::PathBuf);
     impl Root {
@@ -1698,7 +1532,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "lyon-tools-test-{}-{}",
                 std::process::id(),
-                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+                platform::serial()
             ));
             std::fs::create_dir(&path).unwrap();
             Self(path)
@@ -2784,9 +2618,11 @@ mod tests {
             "absolute"
         );
         let dir = open_absolute_dir(&root.0.join("nested/dir")).unwrap();
-        let mut listed: Vec<_> = read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        let mut listed: Vec<_> = dir
+            .entry_names()
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
             .collect();
         listed.sort();
         assert_eq!(listed, ["file.txt"]);
@@ -2835,6 +2671,52 @@ mod tests {
             std::fs::read_to_string(outside.0.join("secret")).unwrap(),
             "hidden"
         );
+    }
+
+    #[test]
+    fn listings_never_name_a_directory_by_path() {
+        let by_path = concat!("/proc", "/self", "/fd");
+        fn check(dir: &Path, by_path: &str) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    check(&path, by_path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !source.contains(by_path),
+                        "{} names a directory by path under {by_path}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        check(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            by_path,
+        );
+
+        let root = Root::new();
+        std::fs::write(root.0.join("a.txt"), "a").unwrap();
+        std::fs::write(root.0.join("b.txt"), "b").unwrap();
+        std::fs::create_dir(root.0.join("sub")).unwrap();
+        symlink("a.txt", root.0.join("link")).unwrap();
+        let dir = open_absolute_dir(&root.0).unwrap();
+        let mut listed: Vec<String> = dir
+            .entry_names()
+            .unwrap()
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["a.txt", "b.txt", "link", "sub"]);
+        let mut expected: Vec<String> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
     }
 
     fn config_root(tag: &str) -> PathBuf {

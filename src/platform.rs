@@ -1,0 +1,1097 @@
+//! The file layer: the one place the program opens files and directories for its own
+//! configuration and for the tools. On Unix a directory is a descriptor and everything
+//! below it is reached with `openat` and `NOFOLLOW`, so no link on the way is followed and
+//! no listing is redirected. On Windows a directory is a canonical path, and every
+//! component of a chain is opened by path with `FILE_FLAG_OPEN_REPARSE_POINT`, then the
+//! handle is asked what it is: a reparse point (a symbolic link or junction) or anything
+//! but the expected kind of entry is refused.
+//!
+//! The process layer lives here as well: the shell a command runs through, the group a
+//! child leads, and the signal that ends this program. The Unix arm of each is the system
+//! call; the Windows arm is built from `std` alone.
+
+use crate::Result;
+use std::{
+    ffi::{OsStr, OsString},
+    fmt,
+    fs::{File, Permissions},
+    io::Write,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(unix)]
+use {
+    rustix::{
+        fs::{
+            AtFlags, CWD, Dir as RawDir, FileType, Mode, OFlags, fchmod, mkdirat, openat, renameat,
+            statat, unlinkat,
+        },
+        io::Errno,
+        process::{Pid, Signal, kill_process, kill_process_group},
+    },
+    std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
+};
+
+#[cfg(windows)]
+use std::{
+    fs::OpenOptions,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+};
+
+/// Names temporary files take between their creation and the rename over the real name.
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// A number no temporary file and no test directory shares.
+pub(crate) fn serial() -> u64 {
+    NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn temporary_name() -> String {
+    format!(".lyon-{}-{}", std::process::id(), serial())
+}
+
+// The Win32 values, which `std` keeps to itself; the `windows` crate is not a dependency.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+/// Opens the entry itself, never what it points to.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// Allows the entry to be a directory.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const ERROR_DIRECTORY: i32 = 267;
+/// The child leads no group on Windows; this only keeps a console Ctrl+C from reaching it.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+
+/// A path component that is a symbolic link, a junction or another reparse point.
+#[cfg(windows)]
+#[derive(Debug)]
+struct Reparse;
+
+#[cfg(windows)]
+impl fmt::Display for Reparse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("path is a symbolic link, junction or reparse point")
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for Reparse {}
+
+/// `GetFileInformationByHandle`: the number of names an open file has. Stable `std` keeps
+/// that number behind an unstable API, and NTFS hard links are the same risk as on Unix,
+/// so the one Win32 call is declared here rather than adding a crate for it.
+#[cfg(windows)]
+mod raw {
+    use std::{ffi::c_void, fs::File, os::windows::io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    struct BY_HANDLE_FILE_INFORMATION {
+        attributes: u32,
+        created: FileTime,
+        accessed: FileTime,
+        written: FileTime,
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandle"]
+        fn get_file_information_by_handle(
+            handle: *mut c_void,
+            info: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> i32;
+    }
+
+    /// The number of names the open file has.
+    pub(super) fn links(file: &File) -> std::io::Result<u32> {
+        let time = FileTime { low: 0, high: 0 };
+        let mut info = BY_HANDLE_FILE_INFORMATION {
+            attributes: 0,
+            created: time,
+            accessed: time,
+            written: time,
+            volume: 0,
+            size_high: 0,
+            size_low: 0,
+            links: 0,
+            index_high: 0,
+            index_low: 0,
+        };
+        // SAFETY: the handle is open for the call and the buffer is one whole
+        // `BY_HANDLE_FILE_INFORMATION`.
+        if unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.links)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+pub(crate) fn file_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+/// Whether a failed `openat` means the entry is a link or socket, or has vanished since
+/// the listing; anything else is a real failure.
+#[cfg(unix)]
+pub(crate) fn is_link_or_gone(error: &Errno) -> bool {
+    *error == Errno::LOOP || *error == Errno::NOENT || *error == Errno::NXIO
+}
+
+/// Why a path could not be opened: nothing of that name, a link (or something that is
+/// not the directory it should be) where a plain directory or file was required, or a
+/// file that is not a single-link regular one where one was required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Missing,
+    Link,
+    Irregular,
+}
+
+/// The entry is there but is not a single-link regular file: a directory, a device, or
+/// a file with other names. The message says whether it was to be read or replaced.
+#[derive(Debug)]
+struct Irregular(&'static str);
+
+impl fmt::Display for Irregular {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Irregular {}
+
+/// Classifies an error of this module as one of the [`Refusal`]s; `None` for every other
+/// failure.
+pub fn refusal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<Refusal> {
+    if error.downcast_ref::<Irregular>().is_some() {
+        return Some(Refusal::Irregular);
+    }
+    #[cfg(unix)]
+    {
+        match error.downcast_ref::<Errno>() {
+            Some(&Errno::NOENT) => Some(Refusal::Missing),
+            Some(&Errno::LOOP | &Errno::NOTDIR | &Errno::NXIO) => Some(Refusal::Link),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        if error.downcast_ref::<Reparse>().is_some() {
+            return Some(Refusal::Link);
+        }
+        match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+        {
+            // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+            Some(2 | 3) => Some(Refusal::Missing),
+            Some(ERROR_DIRECTORY) => Some(Refusal::Link),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the error says the entry does not exist.
+fn missing(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    refusal(error) == Some(Refusal::Missing)
+}
+
+/// Whether a directory that was opened turned out to be a file (`ENOTDIR`,
+/// `ERROR_DIRECTORY`): the entry is there, but not a directory.
+pub fn not_directory(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    #[cfg(unix)]
+    {
+        error.downcast_ref::<Errno>() == Some(&Errno::NOTDIR)
+    }
+    #[cfg(windows)]
+    {
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(ERROR_DIRECTORY)
+    }
+}
+
+/// An open directory: the only way to reach what lies below it. On Unix a descriptor
+/// opened with `NOFOLLOW`, on Windows the path of a directory every component of which
+/// was checked on the way down.
+#[derive(Debug)]
+pub struct Dir {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(windows)]
+    path: PathBuf,
+}
+
+impl Dir {
+    /// Opens an absolute directory by its path: on Unix the kernel resolves the path, so
+    /// a link on the way is followed (the system temp directory and a workspace root may
+    /// be reached through one) while a link at the last component is refused; on Windows
+    /// the path is canonicalized first and every component below the drive root is
+    /// checked.
+    pub fn open_absolute(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                file: File::from(openat(CWD, path, dir_flags(), Mode::empty())?),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let canonical = path.canonicalize()?;
+            let (root, parts) = rooted(&canonical)?;
+            descend(Self::open_root(root)?, &parts, false)
+        }
+    }
+
+    /// A fresh handle to the same directory, checked again on Windows.
+    pub fn reopen(&self) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            self.child(".")
+        }
+        #[cfg(windows)]
+        {
+            let (root, parts) = rooted(&self.path)?;
+            descend(Self::open_root(root)?, &parts, false)
+        }
+    }
+
+    /// The directory `name` directly below this one. A link, a file or anything else
+    /// but a directory is an error.
+    pub fn child(&self, name: &str) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                file: File::from(openat(&self.file, name, dir_flags(), Mode::empty())?),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let path = self.below(name)?;
+            open_checked(&path, true)?;
+            Ok(Self { path })
+        }
+    }
+
+    /// [`Self::child`], creating the directory when it is missing, readable by everyone
+    /// like any directory.
+    pub fn child_or_create(&self, name: &str) -> Result<Self> {
+        self.make(name, false)
+    }
+
+    /// [`Self::child`], creating the directory when it is missing, private to the user.
+    #[cfg(unix)]
+    pub fn create_private(&self, name: &str) -> Result<Self> {
+        self.make(name, true)
+    }
+
+    /// Creates `name` below this directory unless it exists, then opens it like
+    /// [`Self::child`]. `private` asks for owner-only permissions, which only Unix has.
+    fn make(&self, name: &str, private: bool) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let mode = if private {
+                Mode::RWXU
+            } else {
+                Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+            };
+            match mkdirat(&self.file, name, mode) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+            let created = self.child(name)?;
+            if private {
+                fchmod(created.file(), Mode::RWXU)?;
+            }
+            Ok(created)
+        }
+        #[cfg(windows)]
+        {
+            // Permissions are a Unix concept; the profile directory is the user's own.
+            let _ = private;
+            let path = self.below(name)?;
+            match std::fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error.into()),
+            }
+            self.child(name)
+        }
+    }
+
+    /// A regular file directly below this directory, opened without following a link at
+    /// its own name, with its permissions. `None` when it is missing; anything but a
+    /// regular file with a single link is an error.
+    pub fn open_file(&self, name: impl AsRef<OsStr>) -> Result<Option<(File, Permissions)>> {
+        #[cfg(unix)]
+        {
+            let file = match openat(&self.file, name.as_ref(), file_flags(), Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                return Err(Irregular("refusing non-regular or hardlinked file").into());
+            }
+            let mode = PermissionsExt::from_mode(metadata.mode() & 0o777);
+            Ok(Some((file, mode)))
+        }
+        #[cfg(windows)]
+        {
+            let path = self.below(name)?;
+            let file = match open_checked(&path, false) {
+                Ok(file) => file,
+                Err(error) if missing(error.as_ref()) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || raw::links(&file)? != 1 {
+                return Err(Irregular("refusing non-regular or hardlinked file").into());
+            }
+            Ok(Some((file, metadata.permissions())))
+        }
+    }
+
+    /// A regular file directly below this directory, opened without following a link at
+    /// its own name. `None` when it is missing, a symlink, or anything but a regular file.
+    pub fn open_plain(&self, name: impl AsRef<OsStr>) -> Option<File> {
+        #[cfg(unix)]
+        {
+            let file =
+                File::from(openat(&self.file, name.as_ref(), file_flags(), Mode::empty()).ok()?);
+            file.metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|_| file)
+        }
+        #[cfg(windows)]
+        {
+            let file = open_checked(&self.below(name).ok()?, false).ok()?;
+            file.metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|_| file)
+        }
+    }
+
+    /// The names of the entries of this directory, read through its descriptor on Unix:
+    /// the directory is never named by a path, so no link on the way can redirect the
+    /// listing.
+    pub fn entry_names(&self) -> std::io::Result<Vec<OsString>> {
+        #[cfg(unix)]
+        {
+            let mut names = Vec::new();
+            for entry in RawDir::read_from(&self.file)? {
+                let entry = entry?;
+                let name = OsStr::from_bytes(entry.file_name().to_bytes());
+                if name != "." && name != ".." {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
+        }
+        #[cfg(windows)]
+        {
+            std::fs::read_dir(&self.path)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        }
+    }
+
+    /// Replaces `name` below this directory by `content`: a private temporary file is
+    /// written, flushed and renamed over the name, so a link planted there is never
+    /// followed. `mode` is what the replaced file had, so permissions are kept.
+    pub fn write(
+        &self,
+        name: impl AsRef<OsStr>,
+        content: &[u8],
+        mode: Option<Permissions>,
+    ) -> Result<()> {
+        let temporary = temporary_name();
+        #[cfg(unix)]
+        let mut file = File::from(openat(
+            &self.file,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        #[cfg(windows)]
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.below(temporary.as_str())?)?;
+        let result = (|| -> Result<()> {
+            file.write_all(content)?;
+            if let Some(mode) = mode {
+                file.set_permissions(mode)?;
+            }
+            file.sync_all()?;
+            #[cfg(unix)]
+            renameat(&self.file, temporary.as_str(), &self.file, name.as_ref())?;
+            #[cfg(windows)]
+            std::fs::rename(self.below(temporary.as_str())?, self.below(name)?)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            #[cfg(unix)]
+            let _ = unlinkat(&self.file, temporary.as_str(), AtFlags::empty());
+            #[cfg(windows)]
+            let _ = std::fs::remove_file(self.below(temporary.as_str())?);
+        }
+        result
+    }
+
+    /// A new file `name` below this directory, written through a fresh descriptor that no
+    /// link can redirect: created exclusively, private to the user, never following a link
+    /// at its own name.
+    pub fn create_exclusive(&self, name: impl AsRef<OsStr>) -> std::io::Result<File> {
+        #[cfg(unix)]
+        {
+            Ok(File::from(openat(
+                &self.file,
+                name.as_ref(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?))
+        }
+        #[cfg(windows)]
+        {
+            Ok(OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(self.below(name).map_err(std::io::Error::other)?)?)
+        }
+    }
+
+    /// Removes the file `name` below this directory.
+    pub fn remove(&self, name: impl AsRef<OsStr>) -> Result<()> {
+        #[cfg(unix)]
+        {
+            Ok(unlinkat(&self.file, name.as_ref(), AtFlags::empty())?)
+        }
+        #[cfg(windows)]
+        {
+            Ok(std::fs::remove_file(self.below(name)?)?)
+        }
+    }
+
+    /// Locks the directory for exclusive use until the guard is dropped. The lock is
+    /// advisory and sits on the directory itself, so every writer that reaches a file
+    /// through this directory agrees on it.
+    pub fn lock(&self) -> Result<LockGuard> {
+        #[cfg(unix)]
+        {
+            let dir = self.reopen()?;
+            dir.file.lock()?;
+            Ok(LockGuard { dir })
+        }
+        #[cfg(windows)]
+        {
+            let file = open_checked(&self.path, true)?;
+            file.lock()?;
+            Ok(LockGuard { file })
+        }
+    }
+
+    /// Flushes what was written below it: on Unix the directory's entries; on Windows the
+    /// written file was flushed before its rename, which the file system journals itself.
+    pub fn sync_all(&self) -> Result<()> {
+        #[cfg(unix)]
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// The descriptor, for the `openat` calls that read a directory listing.
+    #[cfg(unix)]
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    #[cfg(windows)]
+    fn open_root(root: PathBuf) -> Result<Self> {
+        open_checked(&root, true)?;
+        Ok(Self { path: root })
+    }
+
+    /// The path of `name` below this directory: the one thing that may reach `openat` on
+    /// Unix, so here it must be exactly one ordinary name: no drive or root that `join`
+    /// would substitute for the whole path, no `.`, no `..`, no separator, and no `:` that
+    /// Win32 would read as a stream of the entry.
+    #[cfg(windows)]
+    fn below(&self, name: impl AsRef<OsStr>) -> Result<PathBuf> {
+        let name = name.as_ref();
+        if name == "." {
+            return Ok(self.path.clone());
+        }
+        let mut components = Path::new(name).components();
+        let single = matches!(components.next(), Some(Component::Normal(part)) if part == name)
+            && components.next().is_none()
+            && !name.encode_wide().any(|unit| unit == u16::from(b':'));
+        if !single {
+            return Err("path must name an entry directly below the directory".into());
+        }
+        Ok(self.path.join(name))
+    }
+}
+
+/// A descriptor `openat` returned, for the one search walk that opens entries directly.
+#[cfg(unix)]
+impl From<rustix::fd::OwnedFd> for Dir {
+    fn from(fd: rustix::fd::OwnedFd) -> Self {
+        Self {
+            file: File::from(fd),
+        }
+    }
+}
+
+/// A directory held under an exclusive lock until this is dropped.
+#[derive(Debug)]
+pub struct LockGuard {
+    // Held for its drop alone: the lock leaves when the descriptor does.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    dir: Dir,
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    file: File,
+}
+
+/// Opens `path` by walking down from the root of the file system through plain
+/// directories only; a missing directory is created when `create` is set.
+pub(crate) fn descend(mut dir: Dir, parts: &[&str], create: bool) -> Result<Dir> {
+    for part in parts {
+        dir = match dir.child(part) {
+            Ok(dir) => dir,
+            Err(error) if create && missing(error.as_ref()) => dir.child_or_create(part)?,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(dir)
+}
+
+/// The components of an absolute path without `..`, each UTF-8.
+#[cfg(unix)]
+fn absolute(path: &Path) -> Result<Vec<&str>> {
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err("path must be absolute".into());
+    }
+    let mut parts = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::CurDir => (),
+            _ => return Err("path must be absolute and cannot traverse parents".into()),
+        }
+    }
+    Ok(parts)
+}
+
+/// The drive or share root of an absolute path, and the components below it without `..`,
+/// each UTF-8. `path` is not resolved: a link stays a component to refuse.
+#[cfg(windows)]
+fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
+    let mut components = path.components();
+    let prefix = match components.next() {
+        Some(component @ Component::Prefix(_)) => component,
+        _ => return Err("path must be absolute".into()),
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err("path must be absolute".into());
+    }
+    let mut root = PathBuf::new();
+    root.push(prefix.as_os_str());
+    root.push(Component::RootDir);
+    let mut parts = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::CurDir => (),
+            _ => return Err("path must be absolute and cannot traverse parents".into()),
+        }
+    }
+    Ok((root, parts))
+}
+
+/// The root of the file system holding the absolute `path`, and the components below it.
+fn root_and_parts(path: &Path) -> Result<(Dir, Vec<&str>)> {
+    #[cfg(unix)]
+    {
+        Ok((root_dir()?, absolute(path)?))
+    }
+    #[cfg(windows)]
+    {
+        let (root, parts) = rooted(path)?;
+        Ok((Dir::open_root(root)?, parts))
+    }
+}
+
+#[cfg(unix)]
+fn root_dir() -> Result<Dir> {
+    Ok(Dir {
+        file: File::from(openat(CWD, "/", dir_flags(), Mode::empty())?),
+    })
+}
+
+/// Opens an entry by path without following a link: the handle is to the entry itself,
+/// and it says whether that is a reparse point. A directory is required when `directory`
+/// is set; the error is then the one the system gives for a file used as a directory.
+#[cfg(windows)]
+fn open_checked(path: &Path, directory: bool) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(Reparse.into());
+    }
+    if directory && !metadata.is_dir() {
+        return Err(std::io::Error::from_raw_os_error(ERROR_DIRECTORY).into());
+    }
+    Ok(file)
+}
+
+/// A single-link regular file at the absolute `path`, reached through plain directories
+/// only. `None` when the path or the file does not exist.
+pub(crate) fn open_config(path: &Path) -> Result<Option<File>> {
+    let (root, mut parts) = root_and_parts(path)?;
+    let name = parts.pop().unwrap_or(".").to_owned();
+    let dir = match descend(root, &parts, false) {
+        Ok(dir) => dir,
+        Err(error) if missing(error.as_ref()) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(dir.open_file(name)?.map(|(file, _)| file))
+}
+
+/// A single-link regular file at the absolute `path`, reached through plain directories
+/// only; a missing file is an error.
+pub fn open_absolute(path: &Path) -> Result<File> {
+    open_config(path)?.ok_or_else(|| "file does not exist".into())
+}
+
+/// The directory at the absolute `path`, reached through plain directories only.
+pub fn open_absolute_dir(path: &Path) -> Result<Dir> {
+    let (root, parts) = root_and_parts(path)?;
+    descend(root, &parts, false)
+}
+
+/// The directory the file at `path` belongs in, created private to the user where it is
+/// missing, and the file name; a directory that exists but is open to others is closed.
+#[cfg(unix)]
+fn private_dir(path: &Path) -> Result<(Dir, String)> {
+    let mut parts = absolute(path)?;
+    let name = parts
+        .pop()
+        .filter(|name| !name.is_empty())
+        .ok_or("path must name a file")?
+        .to_owned();
+    let mut dir = root_dir()?;
+    let last = parts.len();
+    for (index, part) in parts.iter().enumerate() {
+        dir = match dir.child(part) {
+            Ok(dir) => dir,
+            Err(error) if missing(error.as_ref()) => dir.create_private(part)?,
+            Err(error) => return Err(error),
+        };
+        if index + 1 == last && dir.file().metadata()?.mode() & 0o777 != 0o700 {
+            fchmod(dir.file(), Mode::RWXU)?;
+        }
+    }
+    Ok((dir, name))
+}
+
+/// The directory the file at `path` belongs in, created where it is missing. Only the
+/// user's profile makes a directory private on Windows; there is no mode to set.
+#[cfg(windows)]
+fn private_dir(path: &Path) -> Result<(Dir, String)> {
+    let (root, mut parts) = root_and_parts(path)?;
+    let name = parts
+        .pop()
+        .filter(|name| !name.is_empty())
+        .ok_or("path must name a file")?
+        .to_owned();
+    Ok((descend(root, &parts, true)?, name))
+}
+
+/// Replaces the file at the absolute `path` by `data`, private to the user, in one
+/// rename: never through a link, never over a file with other names.
+pub(crate) fn atomic_config(path: &Path, data: &[u8]) -> Result<()> {
+    let (dir, name) = private_dir(path)?;
+    #[cfg(unix)]
+    let private = Some(PermissionsExt::from_mode(0o600));
+    #[cfg(windows)]
+    let private: Option<Permissions> = None;
+    #[cfg(unix)]
+    match statat(dir.file(), name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            return Err("refusing to replace a symbolic link".into());
+        }
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_nlink != 1 =>
+        {
+            return Err(Irregular("refusing to replace a non-regular or hardlinked file").into());
+        }
+        Ok(_) => (),
+        Err(Errno::NOENT) => (),
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(windows)]
+    match open_checked(&dir.below(name.as_str())?, false) {
+        Err(error) if missing(error.as_ref()) => (),
+        Err(error) if refusal(error.as_ref()) == Some(Refusal::Link) => {
+            return Err("refusing to replace a symbolic link".into());
+        }
+        Err(error) => return Err(error),
+        Ok(file) => {
+            let stat = file.metadata()?;
+            if !stat.is_file() || raw::links(&file)? != 1 {
+                return Err(
+                    Irregular("refusing to replace a non-regular or hardlinked file").into(),
+                );
+            }
+        }
+    }
+    dir.write(&name, data, private)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Locks the directory the file at the absolute `path` belongs in, creating it the way
+/// [`atomic_config`] does; the lock lasts as long as the guard does.
+pub fn config_lock(path: &Path) -> Result<LockGuard> {
+    private_dir(path)?.0.lock()
+}
+
+/// The `SKILL.md` of the skill folder `folder` below `dir`. A file elsewhere, a folder
+/// name that is not one component, or a missing `SKILL.md` is an error.
+pub fn skill_file(dir: &Dir, folder: &str) -> Result<File> {
+    if folder.contains('/') || matches!(folder, "." | "..") {
+        return Err("invalid skill folder".into());
+    }
+    dir.child(folder)?
+        .open_file("SKILL.md")?
+        .map(|(file, _)| file)
+        .ok_or_else(|| "missing SKILL.md".into())
+}
+
+/// A regular file directly below `dir`, opened without following a link at its own name.
+/// `None` when it is missing, a symlink, or anything but a regular file.
+pub fn open_plain(dir: &Dir, name: impl AsRef<OsStr>) -> Option<File> {
+    dir.open_plain(name)
+}
+
+/// The user's home directory.
+#[cfg(unix)]
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The directory the configuration lives in: `lyon-rust` below `XDG_CONFIG_HOME`, or
+/// below `.config` in the home directory; `%APPDATA%` on Windows.
+pub fn config_root() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let root = match std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            Some(path) if path.is_absolute() => path,
+            Some(_) => return Err("XDG_CONFIG_HOME must be absolute".into()),
+            None => home()
+                .map(|home| home.join(".config"))
+                .ok_or("HOME or XDG_CONFIG_HOME is required for profiles")?,
+        };
+        Ok(root.join("lyon-rust"))
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .ok_or("APPDATA is required for profiles")?;
+        Ok(PathBuf::from(root).join("lyon-rust"))
+    }
+}
+
+/// The directory the session store lives in: `lyon-rust` below `XDG_DATA_HOME`, or below
+/// `.local/share` in the home directory; `%LOCALAPPDATA%` on Windows.
+pub fn data_root() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let root = std::env::var_os("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
+            .ok_or("请指定 --store")?;
+        Ok(root.join("lyon-rust"))
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .ok_or("请指定 --store")?;
+        Ok(PathBuf::from(root).join("lyon-rust"))
+    }
+}
+
+/// The shell every command runs through: `/bin/sh -c` on Unix, `cmd.exe /C` on Windows.
+pub fn shell_command(command: &str) -> std::process::Command {
+    #[cfg(unix)]
+    {
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", command]);
+        shell
+    }
+    #[cfg(windows)]
+    {
+        let mut shell = std::process::Command::new(
+            std::env::var_os("COMSPEC")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "cmd.exe".into()),
+        );
+        shell.arg("/C").arg(command);
+        shell
+    }
+}
+
+/// The program `/terminal` starts: `$SHELL`, else `/bin/sh`, on Unix; `%COMSPEC%`, else
+/// `cmd.exe`, on Windows.
+pub fn interactive_shell() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::var_os("SHELL")
+            .filter(|shell| !shell.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/bin/sh"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("COMSPEC")
+            .filter(|shell| !shell.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+    }
+}
+
+/// Starts `command` in a process group of its own on Unix, so the whole tree below it can
+/// be ended at once. Windows has no groups: the child only gets the flag that keeps a
+/// console Ctrl+C from reaching it (`CREATE_NEW_PROCESS_GROUP`), and `kill_on_drop(true)`
+/// on the child is the cleanup there.
+pub fn own_group(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command
+            .as_std_mut()
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Keeps the variables a Windows program needs to start at all after `env_clear`
+/// (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `PATH`, `TEMP`, `TMP`): call it after the clear
+/// and before `PATH` is set again. Unix callers set `PATH` themselves and need nothing
+/// else.
+#[cfg(windows)]
+pub fn keep_basics(command: &mut tokio::process::Command) {
+    for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Gives the file at `temporary` its final name `path` only when nothing of that name
+/// exists, so a file another process published meanwhile is never replaced. The caller
+/// removes the temporary name when it is left behind.
+pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            temporary,
+            rustix::fs::CWD,
+            path,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) | Err(Errno::EXIST) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // A second name for the same file, refused when the name is taken; the temporary
+        // name goes away with the caller's cleanup and leaves a single link behind.
+        match std::fs::hard_link(temporary, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// The process group a child started through [`own_group`] leads, ended with everything
+/// in it when dropped. On Windows there is no group: the guard holds nothing and the
+/// child's `kill_on_drop` is all there is.
+#[derive(Debug)]
+pub struct Group(#[cfg(unix)] Pid);
+
+impl Group {
+    /// The group of `child`; `None` when the child has no id, meaning it never started.
+    pub fn of(child: &tokio::process::Child) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Pid::from_raw(child.id()? as i32).map(Self)
+        }
+        #[cfg(windows)]
+        {
+            child.id().map(|_| Self())
+        }
+    }
+
+    /// Ends every process in the group now.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        let _ = kill_process_group(self.0, Signal::KILL);
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill()
+    }
+}
+
+/// Ends the process `pid` at once, whatever state it is in.
+pub fn kill(pid: u32) {
+    #[cfg(unix)]
+    if let Some(pid) = Pid::from_raw(pid as i32) {
+        let _ = kill_process(pid, Signal::KILL);
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", pid.to_string().as_str(), "/F"])
+        .status();
+}
+
+/// Resolves when the process is asked to terminate: SIGTERM where signals exist; never on
+/// Windows, where Ctrl+C (`tokio::signal::ctrl_c`) is the only request.
+pub fn terminate()
+-> std::io::Result<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+    #[cfg(unix)]
+    {
+        let mut stream = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        Ok(Box::pin(async move {
+            let _ = stream.recv().await;
+        }))
+    }
+    #[cfg(windows)]
+    {
+        Ok(Box::pin(std::future::pending()))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncBufReadExt;
+
+    /// Whether `pid` is gone, waiting up to two seconds for the system to reap it.
+    fn gone(pid: Pid) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rustix::process::test_kill_process(pid).is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rustix::process::test_kill_process(pid).is_err()
+    }
+
+    #[test]
+    fn shell_command_runs_through_the_shell() {
+        let output = shell_command("echo hi").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "hi\n");
+    }
+
+    #[test]
+    fn interactive_shell_names_a_program() {
+        let shell = interactive_shell();
+        assert!(
+            shell.file_name().is_some_and(|name| !name.is_empty()),
+            "{}",
+            shell.display()
+        );
+    }
+
+    #[test]
+    fn kill_ends_a_stuck_program() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(child.id() as i32).unwrap();
+        kill(child.id());
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), None, "killed, not run to its end");
+        assert!(gone(pid));
+    }
+
+    #[tokio::test]
+    async fn a_group_ends_the_whole_tree() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        own_group(&mut command);
+        command.kill_on_drop(true);
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let started = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
+        Group::of(&child).unwrap().kill();
+        let status = child.wait().await.unwrap();
+        assert_eq!(status.code(), None, "the shell was killed");
+        assert!(gone(started), "the program the shell started survived");
+    }
+}
