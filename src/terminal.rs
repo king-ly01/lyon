@@ -160,6 +160,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "/mcps",
         "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除",
     ),
+    (
+        Command::Local("/mcp"),
+        "/mcp",
+        "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）",
+    ),
     (Command::Local("/stats"), "/stats", "查看会话统计"),
     (Command::Local("/usage"), "/usage", "查看用量"),
     (Command::Local("/cost"), "/cost", "查看费用"),
@@ -196,6 +201,8 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         "/title",
         "终端标题（OSC 0）：/title on|off，默认 off",
     ),
+    (Command::Models, "/model", "搜索并切换模型"),
+    (Command::Themes, "/theme", "选择终端主题"),
     (Command::Exit, "/q", "退出（/exit 别名）"),
 ];
 
@@ -217,8 +224,14 @@ struct State {
     idle: String,
     search: Option<Search>,
     picker: Option<Picker>,
+    mcp: Option<McpPanel>,
     connect: Option<Connect>,
     theme: Theme,
+    /// Where `/help` was last closed: its open tab and highlighted row. The
+    /// next `/help` reopens there; the renderer clamps the row to what the
+    /// current width wraps the tab into.
+    help_tab: HelpTab,
+    help_row: usize,
     tools: Option<crate::tools::Tools>,
     mentions: Option<(String, Vec<(String, String)>)>,
     approval: Option<crate::engine::Approval>,
@@ -318,11 +331,65 @@ struct Choice {
     note: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Pick {
     Session,
     Profile,
     Skill,
+    Setting(&'static str, &'static str),
+    View(&'static str),
+    /// The tabbed `/help` panel: the open tab and the text of every tab, so
+    /// Left/Right/Tab rebuild the rows without a second modal.
+    Help {
+        tab: HelpTab,
+        tabs: [Vec<String>; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum HelpTab {
+    #[default]
+    General,
+    Commands,
+    Shortcuts,
+}
+
+impl HelpTab {
+    const ALL: [Self; 3] = [Self::General, Self::Commands, Self::Shortcuts];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Commands => "commands",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    /// The next tab in display order; `forward` is Right/Tab, otherwise Left.
+    fn step(self, forward: bool) -> Self {
+        let length = Self::ALL.len();
+        let offset = if forward { 1 } else { length - 1 };
+        Self::ALL[(self.index() + offset) % length]
+    }
+
+    /// The tab bar with the open tab in brackets: `[general] commands shortcuts`.
+    fn strip(self) -> String {
+        Self::ALL
+            .iter()
+            .map(|tab| {
+                if *tab == self {
+                    format!("[{}]", tab.name())
+                } else {
+                    tab.name().to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -333,6 +400,71 @@ struct Picker {
 }
 
 impl Picker {
+    fn text(lines: impl IntoIterator<Item = String>) -> Vec<Choice> {
+        lines
+            .into_iter()
+            .map(|line| Choice {
+                key: String::new(),
+                label: line,
+                note: String::new(),
+            })
+            .collect()
+    }
+
+    fn setting(command: &'static str, title: &'static str, values: &[&str], current: &str) -> Self {
+        Self {
+            kind: Pick::Setting(command, title),
+            query: String::new(),
+            items: values
+                .iter()
+                .map(|&value| Choice {
+                    key: value.into(),
+                    label: value.into(),
+                    note: if value == current {
+                        "当前".into()
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn view(title: &'static str, text: String) -> Self {
+        Self {
+            kind: Pick::View(title),
+            query: String::new(),
+            items: Self::text(text.lines().map(str::to_owned)),
+        }
+    }
+
+    /// `/help`: the general, commands and shortcuts pages, opened on `tab`.
+    fn help(
+        tab: HelpTab,
+        general: Vec<String>,
+        commands: Vec<String>,
+        shortcuts: Vec<String>,
+    ) -> Self {
+        let mut picker = Self {
+            kind: Pick::Help {
+                tab,
+                tabs: [general, commands, shortcuts],
+            },
+            query: String::new(),
+            items: Vec::new(),
+        };
+        picker.show_tab(tab);
+        picker
+    }
+
+    /// Shows one help tab from its first row.
+    fn show_tab(&mut self, tab: HelpTab) {
+        if let Pick::Help { tab: at, tabs, .. } = &mut self.kind {
+            *at = tab;
+            self.items = Self::text(tabs[tab.index()].iter().cloned());
+        }
+    }
+
     fn sessions(list: Vec<(String, String)>, current: Option<&str>) -> Self {
         let items = list
             .into_iter()
@@ -437,12 +569,15 @@ impl Picker {
         if query.is_empty() {
             return (0..self.items.len()).collect();
         }
+        let mut exact = Vec::new();
         let mut prefix = Vec::new();
         let mut label_contains = Vec::new();
         let mut other = Vec::new();
         for (index, choice) in self.items.iter().enumerate() {
             let label = choice.label.to_lowercase();
-            if label.starts_with(&query) {
+            if label == query {
+                exact.push(index);
+            } else if label.starts_with(&query) {
                 prefix.push(index);
             } else if label.contains(&query) {
                 label_contains.push(index);
@@ -452,15 +587,48 @@ impl Picker {
                 other.push(index);
             }
         }
-        prefix.extend(label_contains);
-        prefix.extend(other);
-        prefix
+        exact.extend(prefix);
+        exact.extend(label_contains);
+        exact.extend(other);
+        exact
     }
 
     fn chosen(&self, selected: usize) -> Option<&Choice> {
         self.matches()
             .get(selected)
             .map(|&index| &self.items[index])
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        let matches = self.matches();
+        if matches!(self.kind, Pick::View(_) | Pick::Help { .. }) {
+            let width = usize::from(terminal::size().map_or(80, |(cols, _)| cols));
+            return matches
+                .into_iter()
+                .flat_map(|index| {
+                    let text = safe(&self.items[index].label).replace('\t', "    ");
+                    if text.is_empty() {
+                        vec![text]
+                    } else {
+                        cells(&text, width.saturating_sub(3).max(2))
+                    }
+                })
+                .map(|label| (label, String::new()))
+                .collect();
+        }
+        matches
+            .into_iter()
+            .map(|index| {
+                let choice = &self.items[index];
+                (choice.label.clone(), choice.note.clone())
+            })
+            .collect()
+    }
+
+    /// Whether typing edits the filter. The help panel takes no typing, as in
+    /// agy: characters, Backspace and Ctrl+U leave its rows and cursor alone.
+    fn filters_typing(&self) -> bool {
+        !matches!(self.kind, Pick::Help { .. })
     }
 
     fn insert(&mut self, text: &str) {
@@ -476,6 +644,8 @@ impl Picker {
             Pick::Session => format!("/resume {key}"),
             Pick::Profile => format!("/models {key}"),
             Pick::Skill => format!("/skills {key}"),
+            Pick::Setting(command, _) => format!("{command} {key}"),
+            Pick::View(_) | Pick::Help { .. } => unreachable!(),
         }
     }
 
@@ -487,6 +657,16 @@ impl Picker {
         height: u16,
         selected: usize,
     ) -> String {
+        if let Pick::Help { tab, .. } = self.kind {
+            let width =
+                usize::from(terminal::size().map_or(80, |(cols, _)| cols)).saturating_sub(1);
+            let row = if height == 0 {
+                rows.get(selected).map(|row| row.0.as_str())
+            } else {
+                None
+            };
+            return help_hint(tab, row, width);
+        }
         let query = if self.query.is_empty() {
             String::new()
         } else {
@@ -496,6 +676,8 @@ impl Picker {
             Pick::Session => "恢复会话",
             Pick::Profile => "选择模型",
             Pick::Skill => "选择技能",
+            Pick::Setting(_, title) | Pick::View(title) => title,
+            Pick::Help { .. } => unreachable!("handled above"),
         };
         if rows.is_empty() {
             return format!("{title}{query} · 无匹配 · Esc 取消");
@@ -507,11 +689,370 @@ impl Picker {
             Pick::Session => "恢复",
             Pick::Profile => "切换",
             Pick::Skill => "填入",
+            Pick::Setting("/effort", _) => "确认",
+            Pick::Setting(_, _) => "应用",
+            Pick::Help { .. } => unreachable!("handled above"),
+            Pick::View(_) => {
+                return format!(
+                    "{title}{query} [{start}-{end}/{}] ↑↓ 滚动 · Esc 返回",
+                    rows.len()
+                );
+            }
         };
         format!(
             "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc 取消",
             rows.len()
         )
+    }
+}
+
+const MCP_TITLE: &str = "MCP Servers";
+const MCP_KEYS: &str = "↑/↓ Navigate  enter Actions  esc Exit";
+const MCP_EMPTY: &str = "No MCP servers configured.";
+
+#[derive(Clone, Debug, PartialEq)]
+enum McpView {
+    Loading,
+    List,
+    Actions {
+        row: usize,
+    },
+    /// The configuration could not be read; the message stays in the panel
+    /// until Esc so a broken file never reads as "nothing configured".
+    Failed(String),
+}
+
+/// `/mcps` and `/mcp`: a transient list drawn in the menu area like the
+/// pickers. Rows arrive typed from `mcp::panel_rows` and are shown as they
+/// are; the panel lists tool names and switches servers but never calls a tool.
+struct McpPanel {
+    runtime: tokio::runtime::Handle,
+    path: std::path::PathBuf,
+    /// Plan mode reads the configuration without starting servers or writing.
+    plan: bool,
+    rows: Vec<crate::mcp::McpRow>,
+    task: Option<tokio::task::JoinHandle<crate::Result<Vec<crate::mcp::McpRow>>>>,
+    started: std::time::Instant,
+    view: McpView,
+    query: String,
+    focus: Option<String>,
+    notice: Option<String>,
+}
+
+impl Drop for McpPanel {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+impl McpPanel {
+    fn open(runtime: tokio::runtime::Handle, path: std::path::PathBuf, plan: bool) -> Self {
+        let mut panel = Self {
+            runtime,
+            path,
+            plan,
+            rows: Vec::new(),
+            task: None,
+            started: std::time::Instant::now(),
+            view: McpView::Loading,
+            query: String::new(),
+            focus: None,
+            notice: None,
+        };
+        panel.reload();
+        panel
+    }
+
+    fn reload(&mut self) {
+        let path = self.path.clone();
+        let discover = !self.plan;
+        self.task = Some(
+            self.runtime
+                .spawn(async move { crate::mcp::panel_rows(&path, discover).await }),
+        );
+        self.started = std::time::Instant::now();
+        self.view = McpView::Loading;
+    }
+
+    fn loading(&self) -> bool {
+        self.view == McpView::Loading
+    }
+
+    fn matches(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                query.is_empty()
+                    || row.name.to_lowercase().contains(&query)
+                    || row
+                        .tools
+                        .iter()
+                        .any(|tool| tool.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn brief(row: &crate::mcp::McpRow) -> String {
+        if row.tools.is_empty() {
+            row.status.clone()
+        } else {
+            format!("{} 工具", row.tools.len())
+        }
+    }
+
+    fn actions(&self, row: usize) -> (Vec<(String, String)>, Option<usize>) {
+        let mut entries: Vec<(String, String)> = self.rows[row]
+            .tools
+            .iter()
+            .map(|tool| (tool.clone(), String::new()))
+            .collect();
+        let mut switch = None;
+        if !self.plan
+            && let Some(enabled) = self.rows[row].enabled
+        {
+            switch = Some(entries.len());
+            entries.push((
+                if enabled {
+                    "禁用服务"
+                } else {
+                    "启用服务"
+                }
+                .to_owned(),
+                "后续轮次生效".to_owned(),
+            ));
+        }
+        entries.push(("返回".to_owned(), "返回列表".to_owned()));
+        (entries, switch)
+    }
+
+    fn entries(&self) -> Vec<(String, String)> {
+        match &self.view {
+            McpView::Loading | McpView::Failed(_) => Vec::new(),
+            McpView::List if self.rows.is_empty() && self.query.is_empty() => {
+                vec![(MCP_EMPTY.to_owned(), String::new())]
+            }
+            McpView::List => self
+                .matches()
+                .into_iter()
+                .map(|index| {
+                    let row = &self.rows[index];
+                    (row.name.clone(), Self::brief(row))
+                })
+                .collect(),
+            McpView::Actions { row } => self.actions(*row).0,
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        if self.view != McpView::List {
+            return;
+        }
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(64usize.saturating_sub(self.query.chars().count())),
+        );
+    }
+
+    fn hint(
+        &self,
+        entries: &[(String, String)],
+        start: usize,
+        end: usize,
+        height: u16,
+        selected: usize,
+    ) -> String {
+        let query = if self.query.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.query)
+        };
+        let hint = match &self.view {
+            McpView::Loading => {
+                let elapsed = self.started.elapsed();
+                format!(
+                    "{MCP_TITLE} · 正在发现 MCP 工具 {} {}s · esc Exit",
+                    spinner(elapsed),
+                    elapsed.as_secs()
+                )
+            }
+            McpView::Failed(message) => {
+                format!("{MCP_TITLE} · 读取 MCP 配置失败：{message} · esc Exit")
+            }
+            McpView::List if self.rows.is_empty() && self.query.is_empty() && height == 0 => {
+                format!("{MCP_EMPTY} · esc Exit")
+            }
+            McpView::List if self.rows.is_empty() && self.query.is_empty() => {
+                format!("{MCP_TITLE} · {MCP_KEYS}")
+            }
+            McpView::List if entries.is_empty() => {
+                format!("{MCP_TITLE}{query} · 无匹配 · esc Exit")
+            }
+            McpView::List if height == 0 => format!("[{}] · {MCP_KEYS}", entries[selected].0),
+            McpView::List => format!(
+                "{MCP_TITLE}{query} [{start}-{end}/{}] · {MCP_KEYS}",
+                entries.len()
+            ),
+            McpView::Actions { .. } if height == 0 => {
+                format!("[{}] · esc Go Back", entries[selected].0)
+            }
+            McpView::Actions { row } => self.rows.get(*row).map_or_else(
+                || MCP_TITLE.to_owned(),
+                |row| {
+                    format!(
+                        "{} · {}  ↑/↓ Navigate  enter Select  esc Go Back",
+                        row.name,
+                        Self::brief(row)
+                    )
+                },
+            ),
+        };
+        match &self.notice {
+            Some(notice) => format!("{notice} · {hint}"),
+            None => hint,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, selected: &mut usize) -> Outcome {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+        {
+            return Outcome::Keep;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
+            return Outcome::Cancel;
+        }
+        if matches!(self.view, McpView::Failed(_)) {
+            return if key.code == KeyCode::Esc {
+                Outcome::Cancel
+            } else {
+                Outcome::Keep
+            };
+        }
+        self.notice = None;
+        let entries = self.entries();
+        let count = entries.len();
+        match key.code {
+            KeyCode::Esc => match &self.view {
+                McpView::Actions { row } => self.back(*row, selected),
+                _ => return Outcome::Cancel,
+            },
+            KeyCode::Enter => match self.view {
+                McpView::List => {
+                    if let Some(&row) = self.matches().get(*selected) {
+                        self.view = McpView::Actions { row };
+                        *selected = 0;
+                    }
+                }
+                McpView::Actions { row } => {
+                    let (actions, switch) = self.actions(row);
+                    if Some(*selected) == switch {
+                        self.switch(row, selected);
+                    } else if *selected + 1 == actions.len() {
+                        self.back(row, selected);
+                    }
+                }
+                McpView::Loading | McpView::Failed(_) => (),
+            },
+            KeyCode::Char('u') if control && self.view == McpView::List => {
+                self.query.clear();
+                *selected = 0;
+            }
+            KeyCode::Backspace if self.view == McpView::List => {
+                self.query.pop();
+                *selected = 0;
+            }
+            KeyCode::Up | KeyCode::Down if count > 0 => {
+                *selected = (*selected
+                    + if key.code == KeyCode::Up {
+                        count - 1
+                    } else {
+                        1
+                    })
+                    % count;
+            }
+            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
+                let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
+                let pages = count.div_ceil(size);
+                let step = if key.code == KeyCode::PageUp {
+                    pages - 1
+                } else {
+                    1
+                };
+                *selected = ((*selected / size + step) % pages) * size;
+            }
+            KeyCode::Char(c)
+                if self.view == McpView::List
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                self.insert(&c.to_string());
+                *selected = 0;
+            }
+            _ => (),
+        }
+        Outcome::Keep
+    }
+
+    fn back(&mut self, row: usize, selected: &mut usize) {
+        self.view = McpView::List;
+        *selected = self
+            .matches()
+            .iter()
+            .position(|&index| index == row)
+            .unwrap_or(0);
+    }
+
+    fn switch(&mut self, row: usize, selected: &mut usize) {
+        let Some(row) = self.rows.get(row) else {
+            return;
+        };
+        let Some(enabled) = row.enabled.map(|enabled| !enabled) else {
+            return;
+        };
+        let name = row.name.clone();
+        match crate::mcp::set_enabled(&self.path, &name, enabled) {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "已{} {name}",
+                    if enabled { "启用" } else { "禁用" }
+                ));
+                self.focus = Some(name);
+                *selected = 0;
+                self.reload();
+            }
+            Err(error) => self.notice = Some(format!("修改失败：{error}")),
+        }
+    }
+
+    fn poll(&mut self, selected: &mut usize) -> bool {
+        if !self.loading() || !self.task.as_ref().is_some_and(|task| task.is_finished()) {
+            return false;
+        }
+        let task = self.task.take().unwrap();
+        match self.runtime.block_on(task) {
+            Ok(Ok(rows)) => {
+                self.rows = rows;
+                self.view = McpView::List;
+                let focus = self.focus.take();
+                *selected = self
+                    .matches()
+                    .iter()
+                    .position(|&index| Some(&self.rows[index].name) == focus.as_ref())
+                    .unwrap_or(0);
+            }
+            Ok(Err(error)) => self.view = McpView::Failed(error.to_string()),
+            Err(error) => self.view = McpView::Failed(error.to_string()),
+        }
+        true
     }
 }
 
@@ -586,6 +1127,7 @@ impl State {
     fn candidates(&self) -> Vec<usize> {
         if self.search.is_some()
             || self.picker.is_some()
+            || self.mcp.is_some()
             || self.connect.is_some()
             || !self.draft.starts_with('/')
             || self.draft.contains(char::is_whitespace)
@@ -597,12 +1139,15 @@ impl State {
         if query.is_empty() {
             return (0..commands.len()).collect();
         }
+        let mut exact = Vec::new();
         let mut prefix = Vec::new();
         let mut contains = Vec::new();
         let mut desc = Vec::new();
         for (i, (_, name, description)) in commands.iter().enumerate() {
             let short = name[1..].to_lowercase();
-            if short.starts_with(&query) {
+            if short == query {
+                exact.push(i);
+            } else if short.starts_with(&query) {
                 prefix.push(i);
             } else if short.contains(&query) {
                 contains.push(i);
@@ -610,20 +1155,22 @@ impl State {
                 desc.push(i);
             }
         }
-        let include_desc =
-            !query.is_ascii() || query.len() >= 3 || (prefix.is_empty() && contains.is_empty());
-        prefix.extend(contains);
+        let include_desc = !query.is_ascii()
+            || query.len() >= 3
+            || (exact.is_empty() && prefix.is_empty() && contains.is_empty());
+        exact.extend(prefix);
+        exact.extend(contains);
         if include_desc {
-            prefix.extend(desc);
+            exact.extend(desc);
         }
-        prefix
+        exact
     }
 
     fn menu(&self) -> Option<Menu> {
-        if self.connect.is_some() {
+        if self.connect.is_some() || self.mcp.is_some() || self.history_at.is_some() {
             return None;
         }
-        if !self.candidates().is_empty() {
+        if !self.dismissed && !self.candidates().is_empty() {
             return Some(Menu::Slash);
         }
         if !self.dismissed
@@ -680,19 +1227,15 @@ impl State {
     }
 
     fn entries(&mut self) -> Vec<(String, String)> {
+        if let Some(panel) = &self.mcp {
+            return panel.entries();
+        }
         let picker = self
             .picker
             .as_ref()
             .or_else(|| self.connect.as_ref().and_then(Connect::picker));
         if let Some(picker) = picker {
-            return picker
-                .matches()
-                .into_iter()
-                .map(|index| {
-                    let choice = &picker.items[index];
-                    (choice.label.clone(), choice.note.clone())
-                })
-                .collect();
+            return picker.entries();
         }
         match self.shown() {
             Some(Menu::Slash) => self
@@ -718,6 +1261,11 @@ impl State {
             connect.insert(text, &mut self.selected);
             return;
         }
+        if let Some(panel) = &mut self.mcp {
+            panel.insert(text);
+            self.selected = 0;
+            return;
+        }
         if let Some(search) = &mut self.search {
             search.query.extend(
                 text.chars()
@@ -728,10 +1276,13 @@ impl State {
             return;
         }
         if let Some(picker) = &mut self.picker {
-            picker.insert(text);
-            self.selected = 0;
+            if picker.filters_typing() {
+                picker.insert(text);
+                self.selected = 0;
+            }
             return;
         }
+        self.history_at = None;
         for c in text.chars().filter(|c| !c.is_control() || *c == '\n') {
             if self.draft.len() + c.len_utf8() > 65_536 {
                 break;
@@ -742,11 +1293,35 @@ impl State {
         self.selected = 0;
     }
 
+    /// Drops a closed picker. The help panel leaves its tab and highlighted row
+    /// for the next `/help`, whether Esc or Ctrl+C closed it.
+    fn close_picker(&mut self, picker: Picker) {
+        if let Pick::Help { tab, .. } = picker.kind {
+            self.help_tab = tab;
+            self.help_row = self.selected;
+        }
+        self.selected = 0;
+    }
+
     fn prompt(&self) -> (Cow<'_, str>, usize) {
+        if let Some(panel) = &self.mcp {
+            return (Cow::Borrowed(panel.query.as_str()), panel.query.len());
+        }
         self.connect.as_ref().map_or(
             (Cow::Borrowed(self.draft.as_str()), self.cursor),
             Connect::prompt,
         )
+    }
+
+    /// The theme to paint with: while the theme picker is open, the highlighted
+    /// candidate is previewed transiently; `theme` itself only changes on Enter.
+    fn display_theme(&self) -> Theme {
+        self.picker
+            .as_ref()
+            .filter(|picker| matches!(picker.kind, Pick::Setting("/themes", _)))
+            .and_then(|picker| picker.chosen(self.selected))
+            .and_then(|choice| Theme::parse(&choice.key))
+            .unwrap_or(self.theme)
     }
 
     fn remember(&mut self) {
@@ -775,8 +1350,13 @@ impl State {
                 if let Some((label, _)) = entries.get(position)
                     && let Some(path) = label.strip_prefix('@')
                 {
-                    let end = at + 1 + query.len();
+                    let mut end = at + 1 + query.len();
                     if path != query {
+                        if let Some(suffix) = path.strip_prefix(&query)
+                            && self.draft[end..].starts_with(suffix)
+                        {
+                            end += suffix.len();
+                        }
                         self.draft.replace_range(at + 1..end, path);
                     }
                     self.cursor = at + 1 + path.len();
@@ -842,17 +1422,36 @@ impl State {
                 Outcome::Save => Action::Connect,
             };
         }
+        if let Some(panel) = self.mcp.as_mut() {
+            return match panel.key(key, &mut self.selected) {
+                Outcome::Keep => Action::None,
+                Outcome::Cancel => {
+                    self.mcp = None;
+                    self.selected = 0;
+                    Action::None
+                }
+                Outcome::Save => Action::None,
+            };
+        }
         if let Some(mut picker) = self.picker.take() {
-            let count = picker.matches().len();
+            let reading = matches!(picker.kind, Pick::View(_) | Pick::Help { .. });
+            let count = if reading {
+                picker.entries().len()
+            } else {
+                picker.matches().len()
+            };
+            self.selected = self.selected.min(count.saturating_sub(1));
             let mut keep = true;
             match key.code {
                 KeyCode::Esc => keep = false,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => keep = false,
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('u')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && picker.filters_typing() =>
+                {
                     picker.query.clear();
                     self.selected = 0;
                 }
-                KeyCode::Enter => {
+                KeyCode::Enter if !reading => {
                     if let Some(choice) = picker.chosen(self.selected).cloned() {
                         if picker.kind == Pick::Skill {
                             self.draft =
@@ -870,6 +1469,27 @@ impl State {
                         return Action::Preview(text);
                     }
                 }
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab
+                    if matches!(picker.kind, Pick::Help { .. }) =>
+                {
+                    let tab = match picker.kind {
+                        Pick::Help { tab, .. } => tab,
+                        _ => unreachable!("guarded above"),
+                    };
+                    picker.show_tab(tab.step(key.code != KeyCode::Left));
+                    self.selected = 0;
+                }
+                KeyCode::Left | KeyCode::Right
+                    if count != 0 && matches!(picker.kind, Pick::Setting("/effort", _)) =>
+                {
+                    self.selected = (self.selected
+                        + if key.code == KeyCode::Left {
+                            count - 1
+                        } else {
+                            1
+                        })
+                        % count;
+                }
                 KeyCode::Up | KeyCode::Down if count != 0 => {
                     self.selected = (self.selected
                         + if key.code == KeyCode::Up {
@@ -879,17 +1499,21 @@ impl State {
                         })
                         % count;
                 }
-                KeyCode::PageUp | KeyCode::PageDown if count != 0 => {
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Left | KeyCode::Right
+                    if count != 0
+                        && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                            || picker.kind == Pick::Session) =>
+                {
                     let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
                     let pages = count.div_ceil(size);
-                    let step = if key.code == KeyCode::PageUp {
+                    let step = if matches!(key.code, KeyCode::PageUp | KeyCode::Left) {
                         pages - 1
                     } else {
                         1
                     };
                     self.selected = ((self.selected / size + step) % pages) * size;
                 }
-                KeyCode::Backspace => {
+                KeyCode::Backspace if picker.filters_typing() => {
                     picker.query.pop();
                     self.selected = 0;
                 }
@@ -897,7 +1521,8 @@ impl State {
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !c.is_control() =>
+                        && !c.is_control()
+                        && picker.filters_typing() =>
                 {
                     picker.insert(&c.to_string());
                     self.selected = 0;
@@ -907,13 +1532,17 @@ impl State {
             if keep {
                 self.picker = Some(picker);
             } else {
-                self.selected = 0;
+                self.close_picker(picker);
             }
             return Action::None;
         }
         if let Some(s) = &mut self.search {
             match key.code {
                 KeyCode::Esc => self.search = None,
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    s.query.clear();
+                    s.index = 0;
+                }
                 KeyCode::Enter => {
                     let found = s.matches().nth(s.index).cloned();
                     self.search = None;
@@ -946,6 +1575,7 @@ impl State {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('u') {
+                self.history_at = None;
                 self.draft.drain(..self.cursor);
                 self.cursor = 0;
                 self.selected = 0;
@@ -966,6 +1596,13 @@ impl State {
             if matches!(key.code, KeyCode::End | KeyCode::Esc) {
                 return Action::None;
             }
+        }
+        let visible = self.shown();
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc | KeyCode::Tab
+        ) {
+            self.history_at = None;
         }
         let menu = self.menu();
         let count = self.count(&menu);
@@ -995,6 +1632,10 @@ impl State {
                 self.dismissed = true;
                 self.selected = 0;
             }
+            KeyCode::Esc if matches!(visible, Some(Menu::Slash)) => {
+                self.dismissed = true;
+                self.selected = 0;
+            }
             KeyCode::Esc => {
                 self.draft.clear();
                 self.cursor = 0;
@@ -1016,27 +1657,27 @@ impl State {
                     self.draft.drain(self.cursor..self.cursor + c.len_utf8());
                 }
             }
-            KeyCode::Left => {
-                self.cursor = self.draft[..self.cursor]
-                    .char_indices()
-                    .next_back()
-                    .map_or(0, |(i, _)| i);
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
+                let previous = self.cursor;
+                self.cursor = match key.code {
+                    KeyCode::Left => self.draft[..self.cursor]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(i, _)| i),
+                    KeyCode::Right => {
+                        self.cursor
+                            + self.draft[self.cursor..]
+                                .chars()
+                                .next()
+                                .map_or(0, char::len_utf8)
+                    }
+                    KeyCode::Home => 0,
+                    _ => self.draft.len(),
+                };
                 self.dismissed = false;
-            }
-            KeyCode::Right => {
-                self.cursor += self.draft[self.cursor..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8);
-                self.dismissed = false;
-            }
-            KeyCode::Home => {
-                self.cursor = 0;
-                self.dismissed = false;
-            }
-            KeyCode::End => {
-                self.cursor = self.draft.len();
-                self.dismissed = false;
+                if previous != self.cursor && matches!(menu, Some(Menu::Mention { .. })) {
+                    self.selected = 0;
+                }
             }
             KeyCode::Up | KeyCode::Down if count > 0 => {
                 self.selected = (self.selected
@@ -1047,14 +1688,19 @@ impl State {
                     })
                     % count;
             }
+            KeyCode::Tab if visible.is_none() && !self.candidates().is_empty() => {
+                self.dismissed = false;
+                self.selected = 0;
+            }
             KeyCode::Tab | KeyCode::Enter if count > 0 => {
                 let confirmed =
                     match &menu {
                         Some(Menu::Slash) if key.code == KeyCode::Enter => self
-                            .commands()
-                            .iter()
-                            .find(|(_, name, _)| *name == self.draft)
-                            .map(|(command, _, _)| Action::Run(*command)),
+                            .candidates()
+                            .get(self.selected)
+                            .map(|&index| self.commands()[index])
+                            .filter(|(_, name, _)| *name == self.draft)
+                            .map(|(command, _, _)| Action::Run(command)),
                         Some(Menu::Mention { query, .. }) if key.code == KeyCode::Enter => {
                             let exact = self.mentions(query).get(self.selected).is_some_and(
                                 |(label, _)| label.strip_prefix('@') == Some(query.as_str()),
@@ -1623,7 +2269,111 @@ fn help_lines(state: &State, query: &str) -> Vec<String> {
     lines
 }
 
+/// The `general` tab of the help panel: which Lyon this is, what it talks to
+/// and where it runs. Without a live session the rows describe the preview.
+fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Lyon {} · 在终端读写代码、运行命令的编码助手",
+        env!("CARGO_PKG_VERSION")
+    )];
+    match chat {
+        Some(chat) => {
+            let agent = chat
+                .settings
+                .agent
+                .as_ref()
+                .map_or_else(String::new, |agent| format!(" · Agent {}", agent.name));
+            lines.push(format!(
+                "模型 {}{agent} · 推理 {} · 思考 {}",
+                chat.engine.model().name,
+                crate::label(chat.settings.effort),
+                if chat.settings.thinking { "on" } else { "off" }
+            ));
+            lines.push(format!(
+                "工作目录 {}",
+                crate::directory(Some(chat)).display()
+            ));
+            lines.push(format!(
+                "会话 {}",
+                chat.id
+                    .as_deref()
+                    .map(safe)
+                    .unwrap_or_else(|| "未创建".into())
+            ));
+            lines.push(format!("权限 {}", crate::permissions(&chat.settings)));
+        }
+        None => {
+            lines.push("模型 未连接 · /connect 选择".into());
+            lines.push(format!("工作目录 {}", crate::directory(None).display()));
+            lines.push("预览模式：命令只展示，不发送".into());
+        }
+    }
+    lines.push(if chat.is_some() {
+        "输入 / 浏览命令 · ? 打印快捷键".into()
+    } else {
+        "输入 / 浏览命令".into()
+    });
+    lines
+}
+
+/// The tabbed `/help` panel; the commands tab is the full listing and the
+/// shortcuts tab is the `?` cheat sheet.
+fn help_picker(state: &State, chat: Option<&crate::Chat>) -> Picker {
+    Picker::help(
+        state.help_tab,
+        help_general(chat),
+        help_lines(state, "/"),
+        cheat_sheet(),
+    )
+}
+
+/// Opens `/help` where it was last closed: the remembered tab and row.
+fn open_help(state: &mut State, chat: Option<&crate::Chat>) {
+    let picker = help_picker(state, chat);
+    let row = state.help_row;
+    open_picker(state, picker);
+    state.selected = row;
+}
+
+/// The help footer. The open tab leads so a narrow terminal still names it:
+/// with no room for rows the highlighted row's text follows it, a footer too
+/// narrow for the tab bar keeps the switch keys, and a wide one shows the bar.
+fn help_hint(tab: HelpTab, row: Option<&str>, width: usize) -> String {
+    let open = format!("[{}]", tab.name());
+    if let Some(row) = row {
+        return format!("{open} · {row} · Esc 返回");
+    }
+    let full = format!("命令帮助 {} ←/→/Tab 切换 · Esc 返回", tab.strip());
+    if full.width() <= width {
+        full
+    } else {
+        format!("{open} ←/→/Tab 切换 · Esc 返回")
+    }
+}
+
+fn open_picker(state: &mut State, picker: Picker) {
+    state.selected = picker
+        .items
+        .iter()
+        .position(|item| item.note == "当前")
+        .unwrap_or(0);
+    state.picker = Some(picker);
+}
+
 fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str) -> Result<()> {
+    if argument.is_empty() && out.color && !state.snapshot {
+        let current = state.theme.name();
+        open_picker(
+            state,
+            Picker::setting(
+                "/themes",
+                "终端主题",
+                &["default", "ocean", "mono"],
+                current,
+            ),
+        );
+        return Ok(());
+    }
     match Theme::parse(argument) {
         Some(theme) => {
             state.theme = theme;
@@ -1758,6 +2508,15 @@ fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Resul
     Ok(true)
 }
 
+/// Applies a finished MCP listing; a configuration that cannot be read stays
+/// in the panel as its `Failed` view rather than a transcript line.
+fn harvest_mcp(state: &mut State) -> bool {
+    state
+        .mcp
+        .as_mut()
+        .is_some_and(|panel| panel.poll(&mut state.selected))
+}
+
 pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
     let mut terminate = chat.runtime.block_on(async {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -1790,8 +2549,13 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         if shutdown.is_finished() {
             return Err("已终止".into());
         }
-        let mut redraw = input_changed || state.connect.as_ref().is_some_and(Connect::discovering);
+        let mut redraw = input_changed
+            || state.connect.as_ref().is_some_and(Connect::discovering)
+            || state.mcp.as_ref().is_some_and(McpPanel::loading);
         if discovery.as_ref().is_some_and(|task| task.is_finished()) {
+            close_menu(&mut out, &mut state)?;
+            out.restore()?;
+            reply.interrupt(&mut out)?;
             match chat.runtime.block_on(discovery.take().unwrap())? {
                 Ok(summary) => line(&mut out, &summary)?,
                 Err(error) => failure(&mut out, &error.to_string())?,
@@ -1875,6 +2639,9 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         if state.connect.is_some() {
             redraw |= harvest_connect(&mut out, &mut state)?;
         }
+        if state.mcp.is_some() {
+            redraw |= harvest_mcp(&mut state);
+        }
         if redraw {
             if running.is_none() {
                 state.idle = crate::idle_label(Some(&chat));
@@ -1889,7 +2656,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
         }
         input_changed = false;
         if !event::poll(std::time::Duration::from_millis(
-            if running.is_some() || state.connect.as_ref().is_some_and(Connect::discovering) {
+            if running.is_some()
+                || state.connect.as_ref().is_some_and(Connect::discovering)
+                || state.mcp.as_ref().is_some_and(McpPanel::loading)
+            {
                 8
             } else {
                 200
@@ -1911,6 +2681,10 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.kind != KeyEventKind::Release =>
             {
+                if state.approval.is_none() && state.mcp.take().is_some() {
+                    state.selected = 0;
+                    continue;
+                }
                 if let Some(mut active) = running.take() {
                     if active.task.is_finished() || !active.job.try_cancel() {
                         running = Some(active);
@@ -1929,8 +2703,15 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     state.approval = None;
                     continue;
                 }
+                if state.mcp.take().is_some() {
+                    state.selected = 0;
+                    continue;
+                }
                 if let Some(task) = discovery.take() {
                     task.abort();
+                    to_bottom(&mut out, &mut state)?;
+                    close_menu(&mut out, &mut state)?;
+                    out.restore()?;
                     line(&mut out, "已取消 MCP 发现。")?;
                     continue;
                 }
@@ -1938,9 +2719,11 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     state.selected = 0;
                     continue;
                 }
-                if state.picker.is_some() {
-                    state.picker = None;
-                    state.selected = 0;
+                if let Some(picker) = state.picker.take() {
+                    state.close_picker(picker);
+                    continue;
+                }
+                if state.search.take().is_some() {
                     continue;
                 }
                 Action::Run(Command::Exit)
@@ -2085,7 +2868,16 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                     )?;
                     extra(&mut out, &mut chat, "/settings", "", busy)?;
                 }
-                Command::Local("/mcps")
+                Command::Local("/mcps" | "/mcp") if argument.is_empty() && color => {
+                    let path = crate::mcp::path()?;
+                    state.mcp = Some(McpPanel::open(
+                        chat.runtime.clone(),
+                        path,
+                        chat.settings.execution == crate::Execution::Plan,
+                    ));
+                    state.selected = 0;
+                }
+                Command::Local("/mcps" | "/mcp")
                     if argument.is_empty() && chat.settings.execution != crate::Execution::Plan =>
                 {
                     let path = crate::mcp::path()?;
@@ -2095,6 +2887,63 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         task.abort();
                     }
                     line(&mut out, "正在发现 MCP 工具…")?;
+                }
+                Command::Local("/mcp") => extra(&mut out, &mut chat, "/mcps", &argument, busy)?,
+                Command::Local("/effort") if color && argument.is_empty() => {
+                    let current = crate::label(chat.settings.effort);
+                    open_picker(
+                        &mut state,
+                        Picker::setting(
+                            "/effort",
+                            "推理强度",
+                            &["none", "low", "medium", "high", "max"],
+                            &current,
+                        ),
+                    );
+                }
+                Command::Local("/thinking") if color && argument.is_empty() => {
+                    let next = if chat.settings.thinking { "off" } else { "on" };
+                    extra(&mut out, &mut chat, "/thinking", next, busy)?;
+                }
+                Command::Local("/agents") if color && argument.is_empty() => {
+                    let agents = crate::commands::agent_list(
+                        &chat,
+                        crate::agents::global_dir().ok().as_deref(),
+                    )?;
+                    let current = chat
+                        .settings
+                        .agent
+                        .as_ref()
+                        .map_or("off", |agent| agent.name.as_str());
+                    let mut picker = Picker::setting("/agents", "选择 Agent", &["off"], current);
+                    picker.items[0].label = "default".into();
+                    picker.items.extend(agents.into_iter().map(|agent| Choice {
+                        note: if agent.name == current {
+                            "当前".into()
+                        } else {
+                            agent.description
+                        },
+                        label: agent.name.clone(),
+                        key: agent.name,
+                    }));
+                    open_picker(&mut state, picker);
+                }
+                Command::Local(
+                    name @ ("/hooks" | "/permissions" | "/context" | "/diff" | "/tasks"),
+                ) if color && argument.is_empty() => {
+                    let title = match name {
+                        "/hooks" => "Hooks",
+                        "/permissions" => "当前权限（只读）",
+                        "/context" => "上下文",
+                        "/diff" => "工作区变更",
+                        _ => "Tasks",
+                    };
+                    let text = if chat.id.is_none() && name == "/tasks" {
+                        "暂无任务清单".into()
+                    } else {
+                        crate::commands::execute(&mut chat, name, &argument, busy)?
+                    };
+                    open_picker(&mut state, Picker::view(title, text));
                 }
                 Command::Local("/skills") if color => {
                     let tools = chat.settings.tools.clone().map_or_else(
@@ -2129,6 +2978,9 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
                         let message = crate::connect(&mut chat, model)?;
                         line(&mut out, &message)?;
                     }
+                }
+                Command::Help if color && argument.is_empty() => {
+                    open_help(&mut state, Some(&chat));
                 }
                 Command::Help => {
                     for text in help_lines(&state, &argument) {
@@ -2404,6 +3256,8 @@ struct Screen<W> {
     inline: bool,
     inline_drawn: bool,
     inline_up: u16,
+    inline_menu_widths: Vec<usize>,
+    inline_hint_width: usize,
     inline_midline: bool,
     inline_row: u16,
     lines: std::collections::VecDeque<String>,
@@ -2431,6 +3285,8 @@ impl<W: Write> Screen<W> {
             inline: false,
             inline_drawn: false,
             inline_up: 0,
+            inline_menu_widths: Vec::new(),
+            inline_hint_width: 0,
             inline_midline: false,
             inline_row: 0,
             lines: Default::default(),
@@ -2502,6 +3358,8 @@ impl<W: Write> Screen<W> {
                 }
                 self.inline_drawn = false;
                 self.inline_up = 0;
+                self.inline_menu_widths.clear();
+                self.inline_hint_width = 0;
                 self.inline_midline = false;
             }
         } else if self.color {
@@ -2565,15 +3423,29 @@ fn measure(
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     let (columns, rows) = terminal::size()?;
     if out.inline {
-        let had_menu = state.menu_rows > 0;
-        let shrunk = usize::from(columns.max(1)) < out.width;
+        let width = usize::from(columns.max(1));
+        if out.inline_drawn
+            && width < out.width
+            && (state.menu_rows > 0 || out.inline_row <= rows.saturating_sub(FOOTER))
+        {
+            let wrapped = out
+                .inline_menu_widths
+                .iter()
+                .copied()
+                .chain([out.width - 1])
+                .map(|cells| cells.saturating_sub(1) / width)
+                .sum::<usize>();
+            let extra = wrapped.min(rows as usize) as u16;
+            out.inline_up = out.inline_up.saturating_add(extra);
+            let hint_wraps = out.inline_hint_width.saturating_sub(1) / width;
+            out.inline_row = out
+                .inline_row
+                .saturating_sub(extra)
+                .saturating_sub(hint_wraps as u16);
+        }
         close_menu(out, state)?;
         out.restore()?;
-        if had_menu && shrunk {
-            queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
-            out.inline_row = 0;
-        }
-        out.width = usize::from(columns.max(1));
+        out.width = width;
         return Ok(());
     }
     close_menu(out, state)?;
@@ -2667,7 +3539,7 @@ fn click_completion(state: &mut State, _column: u16, row: u16) -> io::Result<()>
     if (top..top + state.menu_rows).contains(&row) {
         let size = page_size(rows);
         let index = state.selected / size * size + usize::from(row - top);
-        if state.picker.is_some() || state.connect.is_some() {
+        if state.picker.is_some() || state.connect.is_some() || state.mcp.is_some() {
             if index < state.entries().len() {
                 state.selected = index;
             }
@@ -2749,6 +3621,9 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     } else {
         state.entries()
     };
+    if !entries.is_empty() {
+        state.selected = state.selected.min(entries.len() - 1);
+    }
     let menu = if state.approval.is_some() {
         None
     } else {
@@ -2818,7 +3693,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
                 top,
                 state.selected - start,
                 color,
-                state.theme,
+                state.display_theme(),
                 width,
             )?;
         }
@@ -2830,13 +3705,18 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
             top,
             state.selected - start,
             color,
-            state.theme,
+            state.display_theme(),
             width,
         )?;
 
         if let Some(picker) = &state.picker {
             (
                 picker.hint(&entries, start + 1, end, height, state.selected),
+                "",
+            )
+        } else if let Some(panel) = &state.mcp {
+            (
+                panel.hint(&entries, start + 1, end, height, state.selected),
                 "",
             )
         } else {
@@ -2861,12 +3741,17 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
             picker.hint(&entries, start + 1, end, height, state.selected),
             "",
         )
+    } else if let Some(panel) = &state.mcp {
+        (
+            panel.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), "就绪")
-    } else if entries.is_empty() {
-        (state.status.clone(), "")
+    } else if let Some((name, _)) = entries.get(state.selected) {
+        (format!("[{name}]"), "")
     } else {
-        (format!("[{}]", entries[state.selected].0), "")
+        (state.status.clone(), "")
     };
     if state.scroll.is_some() {
         right = SCROLL_HINT;
@@ -2904,7 +3789,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     }
     let visible = text[start..].replace('\n', "↵");
 
-    if let Some(code) = state.theme.prompt(color) {
+    if let Some(code) = state.display_theme().prompt(color) {
         write!(out, "{code}")?;
     }
     write!(out, "{}", clip("› ", width))?;
@@ -2932,6 +3817,9 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     } else {
         state.entries()
     };
+    if !entries.is_empty() {
+        state.selected = state.selected.min(entries.len() - 1);
+    }
     let menu = if state.approval.is_some() {
         None
     } else {
@@ -2984,6 +3872,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     }
     if height > 0 {
         let selected_idx = state.selected - start;
+        let theme = state.display_theme();
         for (offset, (name, description)) in entries[start..end].iter().enumerate() {
             let selected = offset == selected_idx;
             let label = if selected {
@@ -2991,11 +3880,13 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             } else {
                 format!(" {name}")
             };
-            if selected && let Some(code) = state.theme.highlight(color) {
+            if selected && let Some(code) = theme.highlight(color) {
                 write!(out, "{code}")?;
             }
             let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
-            write!(out, "{}", clip(&row, width))?;
+            let row = clip(&row, width);
+            out.inline_menu_widths.push(row.width());
+            write!(out, "{row}")?;
             if selected && color {
                 write!(out, "\x1b[0m")?;
             }
@@ -3010,6 +3901,11 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         if let Some(picker) = &state.picker {
             (
                 picker.hint(&entries, start + 1, end, height, state.selected),
+                "",
+            )
+        } else if let Some(panel) = &state.mcp {
+            (
+                panel.hint(&entries, start + 1, end, height, state.selected),
                 "",
             )
         } else {
@@ -3034,12 +3930,17 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             picker.hint(&entries, start + 1, end, height, state.selected),
             "",
         )
+    } else if let Some(panel) = &state.mcp {
+        (
+            panel.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), "就绪")
-    } else if entries.is_empty() {
-        (state.status.clone(), "")
+    } else if let Some((name, _)) = entries.get(state.selected) {
+        (format!("[{name}]"), "")
     } else {
-        (format!("[{}]", entries[state.selected].0), "")
+        (state.status.clone(), "")
     };
     if !right.is_empty() {
         hint = status_line(&hint, right, width);
@@ -3057,7 +3958,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         start_idx = i;
     }
     let visible = text[start_idx..].replace('\n', "↵");
-    if let Some(code) = state.theme.prompt(color) {
+    if let Some(code) = state.display_theme().prompt(color) {
         write!(out, "{code}")?;
     }
     write!(out, "{}", clip("› ", width))?;
@@ -3065,15 +3966,10 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         write!(out, "\x1b[0m")?;
     }
     write!(out, "{}\r\n", clip(&visible, width.saturating_sub(2)))?;
-    write!(
-        out,
-        "{}",
-        styled(
-            clip(&safe(&hint).replace(['\n', '\t'], " "), width),
-            "2",
-            color
-        )
-    )?;
+    let hint = safe(&hint).replace(['\n', '\t'], " ");
+    let hint = clip(&hint, width);
+    out.inline_hint_width = hint.width();
+    write!(out, "{}", styled(hint, "2", color))?;
     let cursor_column = 2 + text[start_idx..cursor]
         .chars()
         .map(|c| if c == '\n' { 1 } else { c.width().unwrap_or(0) })
@@ -3086,6 +3982,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     )?;
     out.inline_up = height + 1;
     out.inline_drawn = true;
+    out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
     if height > 0 {
         let total = height + FOOTER;
         let max_top = rows.saturating_sub(total);
@@ -3477,6 +4374,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     line(&mut out, "已清理当前输入，滚动历史保留。")?;
                 }
             }
+            Command::Help if argument.is_empty() && out.color && !state.snapshot => {
+                open_help(&mut state, None);
+            }
             Command::Help => {
                 line(&mut out, "可用命令：")?;
                 for text in help_lines(&state, &argument) {
@@ -3661,6 +4561,134 @@ mod tests {
     }
 
     #[test]
+    fn exact_slash_name_outranks_longer_prefix_for_tab_and_enter() {
+        let mut s = State::default();
+        s.insert("/MODE");
+        assert_eq!(s.entries()[s.selected].0, "/mode");
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(s.draft, "/mode");
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Local("/mode"))
+        ));
+
+        s.insert("/q");
+        assert_eq!(s.entries()[s.selected].0, "/q");
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.entries()[s.selected].0, "/queue");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.draft, "/queue");
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Queue)
+        ));
+    }
+
+    #[test]
+    fn slash_picker_esc_hides_and_tab_or_typing_reopens_like_agy() {
+        let mut s = State::default();
+        s.insert("/co");
+        assert_eq!(s.shown(), Some(Menu::Slash));
+        assert_eq!(s.entries()[0].0, "/connect");
+
+        // The first Esc hides the picker and keeps the draft; Tab brings it back untouched.
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.draft, "/co");
+        assert_eq!(s.shown(), None, "Esc hides the picker");
+        assert!(
+            s.entries().is_empty(),
+            "nothing is drawn while it is hidden"
+        );
+        assert!(matches!(key(&mut s, KeyCode::Tab), Action::None));
+        assert_eq!(
+            s.shown(),
+            Some(Menu::Slash),
+            "Tab reopens the hidden picker"
+        );
+        assert_eq!(s.draft, "/co", "without completing");
+        assert_eq!(s.selected, 0, "the reopened picker starts at the top");
+
+        // Typing and editing reopen it as well.
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.shown(), None);
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.draft, "/c");
+        assert_eq!(
+            s.shown(),
+            Some(Menu::Slash),
+            "editing brings the picker back"
+        );
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.shown(), None);
+        key(&mut s, KeyCode::Char('o'));
+        assert_eq!(s.draft, "/co");
+        assert_eq!(
+            s.shown(),
+            Some(Menu::Slash),
+            "typing brings the picker back"
+        );
+
+        // A hidden picker never completes: Enter sends the draft as typed, and the
+        // second Esc clears it like before.
+        key(&mut s, KeyCode::Esc);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/co"));
+        s.insert("/co");
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.draft, "/co");
+        key(&mut s, KeyCode::Esc);
+        assert!(s.draft.is_empty(), "the second Esc clears the draft");
+
+        // Enter completes the highlighted entry first and runs only an exact name; the
+        // completion hides the picker and Tab reopens it without touching the draft.
+        s.insert("/co");
+        key(&mut s, KeyCode::Down);
+        let highlighted = s.entries()[s.selected].0.clone();
+        assert_eq!(highlighted, "/copy");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.draft, highlighted);
+        assert_eq!(s.shown(), None, "the completion hides the picker");
+        assert!(matches!(key(&mut s, KeyCode::Tab), Action::None));
+        assert_eq!(
+            s.shown(),
+            Some(Menu::Slash),
+            "Tab reopens it after a completion too"
+        );
+        assert_eq!(s.draft, highlighted);
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Copy)
+        ));
+        assert!(s.draft.is_empty());
+        assert_eq!(s.history.last(), Some(&highlighted));
+    }
+
+    #[test]
+    fn history_browses_past_slash_commands_and_restores_the_draft() {
+        let mut s = State::default();
+        for command in ["/pwd", "/status"] {
+            s.insert(command);
+            key(&mut s, KeyCode::Enter);
+        }
+        s.insert("草稿");
+        for (code, expected) in [
+            (KeyCode::Up, "/status"),
+            (KeyCode::Left, "/status"),
+            (KeyCode::Up, "/pwd"),
+            (KeyCode::Down, "/status"),
+            (KeyCode::Down, "草稿"),
+        ] {
+            key(&mut s, code);
+            assert_eq!(s.draft, expected);
+        }
+        key(&mut s, KeyCode::Up);
+        key(&mut s, KeyCode::Esc);
+        key(&mut s, KeyCode::Down);
+        assert!(s.draft.is_empty());
+    }
+
+    #[test]
     fn unicode_editing_paste_and_cancel() {
         let mut s = State::default();
         s.insert("中文\x1b\n\r\t\x03");
@@ -3671,6 +4699,8 @@ mod tests {
         assert_eq!(s.draft, "中");
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "中"));
         s.insert("/help");
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.draft, "/help", "the first Esc only hides the picker");
         key(&mut s, KeyCode::Esc);
         assert!(s.draft.is_empty());
         assert!(matches!(
@@ -3763,6 +4793,7 @@ mod tests {
                 "/forget",
                 "/skills",
                 "/mcps",
+                "/mcp",
                 "/stats",
                 "/usage",
                 "/cost",
@@ -3809,8 +4840,10 @@ mod tests {
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
         assert_eq!(
-            names[COMMANDS.len() - 6..],
-            ["/themes", "/add-dir", "/hooks", "/open", "/title", "/q"],
+            names[COMMANDS.len() - 8..],
+            [
+                "/themes", "/add-dir", "/hooks", "/open", "/title", "/model", "/theme", "/q"
+            ],
             "the engine lane's commands sit before the /q alias"
         );
         assert_eq!(parse("/title on", COMMANDS), Some((Command::Title, "on")));
@@ -3898,7 +4931,10 @@ mod tests {
         );
         assert_eq!(
             help_lines(&state, "主题"),
-            [format!("/themes  {}", description("/themes"))]
+            [
+                format!("/themes  {}", description("/themes")),
+                format!("/theme  {}", description("/theme"))
+            ]
         );
         let connect = help_lines(&state, "CONNECT");
         assert_eq!(
@@ -4072,6 +5108,417 @@ mod tests {
     }
 
     #[test]
+    fn skill_picker_ranks_the_exact_name_before_longer_prefixes() {
+        let skills = ["aaa-plugin", "aaa"]
+            .into_iter()
+            .map(|name| crate::context::Skill {
+                name: name.to_owned(),
+                description: String::new(),
+                location: format!("{name}/SKILL.md"),
+                global: false,
+            })
+            .collect();
+        let mut s = State {
+            picker: Some(Picker::skills(skills, String::new())),
+            ..State::default()
+        };
+        s.insert("AAA");
+        assert_eq!(s.entries()[s.selected].0, "aaa");
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.draft, "请阅读并遵循技能 aaa（aaa/SKILL.md）：");
+    }
+
+    fn mcp_row(
+        name: &str,
+        status: &str,
+        tools: &[&str],
+        enabled: Option<bool>,
+    ) -> crate::mcp::McpRow {
+        crate::mcp::McpRow {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            enabled,
+        }
+    }
+
+    /// A runtime that keeps running spawned listings in the background.
+    fn mcp_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A panel whose listing already arrived.
+    fn mcp_panel(
+        runtime: &tokio::runtime::Runtime,
+        path: std::path::PathBuf,
+        rows: Vec<crate::mcp::McpRow>,
+        plan: bool,
+    ) -> State {
+        State {
+            mcp: Some(McpPanel {
+                runtime: runtime.handle().clone(),
+                path,
+                plan,
+                rows,
+                task: None,
+                started: std::time::Instant::now(),
+                view: McpView::List,
+                query: String::new(),
+                focus: None,
+                notice: None,
+            }),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn mcp_alias_sits_beside_mcps_without_moving_other_commands() {
+        let names: Vec<&str> = COMMANDS.iter().map(|(_, name, _)| *name).collect();
+        let at = names.iter().position(|name| *name == "/mcps").unwrap();
+        assert_eq!(names[at + 1], "/mcp");
+        assert_eq!(names[COMMANDS.len() - 1], "/q", "the /q alias stays last");
+        assert_eq!(parse("/mcp", COMMANDS), Some((Command::Local("/mcp"), "")));
+        assert_eq!(
+            parse("/mcp add docs /bin/true", COMMANDS),
+            Some((Command::Local("/mcp"), "add docs /bin/true")),
+            "add/remove arguments pass through the alias"
+        );
+        let mut s = State::default();
+        s.insert("/mcp");
+        assert_eq!(
+            s.entries()[s.selected].0,
+            "/mcp",
+            "the exact name ranks first"
+        );
+        s.insert("s");
+        assert_eq!(s.draft, "/mcps");
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Run(Command::Local("/mcps"))
+        ));
+    }
+
+    #[test]
+    fn mcp_panel_lists_short_status_and_shows_tools_in_actions() {
+        let runtime = mcp_runtime();
+        let mut s = mcp_panel(
+            &runtime,
+            std::path::PathBuf::new(),
+            vec![
+                mcp_row(
+                    "docs",
+                    "stdio · 2 工具：search, read",
+                    &["search", "read"],
+                    Some(true),
+                ),
+                mcp_row("remote", "HTTP · 仅展示", &[], None),
+                mcp_row("off", "stdio · 已禁用", &[], Some(false)),
+            ],
+            false,
+        );
+        assert!(
+            s.candidates().is_empty() && s.menu().is_none(),
+            "the panel replaces the slash menu"
+        );
+        let entries = s.entries();
+        assert_eq!(
+            entries,
+            [
+                ("docs".to_owned(), "2 工具".to_owned()),
+                ("remote".to_owned(), "HTTP · 仅展示".to_owned()),
+                ("off".to_owned(), "stdio · 已禁用".to_owned()),
+            ],
+            "tool names stay in the actions view; rows without tools keep their status"
+        );
+        let panel = s.mcp.as_ref().unwrap();
+        let hint = panel.hint(&entries, 1, 3, 3, 0);
+        assert_eq!(
+            hint,
+            "MCP Servers [1-3/3] · ↑/↓ Navigate  enter Actions  esc Exit"
+        );
+        assert_eq!(s.prompt().0, "", "the prompt row shows the filter query");
+
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.entries()[s.selected].0, "remote");
+        s.insert("READ");
+        assert_eq!(
+            s.entries().len(),
+            1,
+            "the filter matches server and tool names"
+        );
+        assert_eq!(s.entries()[0].0, "docs");
+        assert_eq!(s.prompt().0, "READ");
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.prompt().0, "");
+        s.insert("zzz");
+        assert!(s.entries().is_empty());
+        let entries = s.entries();
+        assert_eq!(
+            s.mcp.as_ref().unwrap().hint(&entries, 1, 0, 0, 0),
+            "MCP Servers [zzz] · 无匹配 · esc Exit"
+        );
+        assert!(
+            matches!(key(&mut s, KeyCode::Enter), Action::None),
+            "nothing to open"
+        );
+        key(&mut s, KeyCode::Backspace);
+        key(&mut s, KeyCode::Backspace);
+        key(&mut s, KeyCode::Backspace);
+        assert_eq!(s.entries().len(), 3);
+
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.selected, 0);
+        let entries = s.entries();
+        assert_eq!(
+            entries,
+            [
+                ("search".to_owned(), String::new()),
+                ("read".to_owned(), String::new()),
+                ("禁用服务".to_owned(), "后续轮次生效".to_owned()),
+                ("返回".to_owned(), "返回列表".to_owned()),
+            ]
+        );
+        let hint = s.mcp.as_ref().unwrap().hint(&entries, 1, 4, 4, 0);
+        assert_eq!(
+            hint,
+            "docs · 2 工具  ↑/↓ Navigate  enter Select  esc Go Back"
+        );
+        assert_eq!(
+            s.mcp.as_ref().unwrap().hint(&entries, 1, 0, 0, 2),
+            "[禁用服务] · esc Go Back"
+        );
+        assert!(
+            s.prompt().0.is_empty(),
+            "typing in the actions view does not filter"
+        );
+        s.insert("x");
+        assert_eq!(s.entries().len(), 4);
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(
+            s.entries()[s.selected].0,
+            "docs",
+            "Esc returns to the list on the same server"
+        );
+
+        key(&mut s, KeyCode::Enter);
+        for _ in 0..3 {
+            key(&mut s, KeyCode::Down);
+        }
+        assert_eq!(s.entries()[s.selected].0, "返回");
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.mcp.as_ref().unwrap().view, McpView::List);
+
+        key(&mut s, KeyCode::Esc);
+        assert!(
+            s.mcp.is_none() && s.selected == 0 && s.draft.is_empty(),
+            "Esc exits the panel without touching the draft"
+        );
+    }
+
+    #[test]
+    fn mcp_panel_switches_servers_and_plan_mode_only_lists() {
+        let root = std::env::temp_dir().join(format!("lyon-terminal-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("mcp.json");
+        std::fs::write(
+            &path,
+            br#"{"mcpServers":{"docs":{"command":"/bin/false"}}}"#,
+        )
+        .unwrap();
+
+        let runtime = mcp_runtime();
+        let mut s = mcp_panel(
+            &runtime,
+            path.clone(),
+            vec![mcp_row("docs", "stdio · 启动失败：exited", &[], Some(true))],
+            false,
+        );
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.entries()[0].0, "禁用服务");
+        key(&mut s, KeyCode::Enter);
+        let panel = s.mcp.as_ref().unwrap();
+        assert_eq!(panel.view, McpView::Loading, "a switch reloads the rows");
+        assert!(panel.loading());
+        assert!(s.entries().is_empty());
+        let entries = Vec::new();
+        let hint = s.mcp.as_ref().unwrap().hint(&entries, 1, 0, 0, 0);
+        assert!(
+            hint.starts_with("已禁用 docs · MCP Servers · 正在发现 MCP 工具"),
+            "{hint}"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"enabled\": false"), "{text}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !s
+            .mcp
+            .as_ref()
+            .unwrap()
+            .task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "discovery did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(harvest_mcp(&mut s));
+        let panel = s.mcp.as_ref().unwrap();
+        assert_eq!(panel.view, McpView::List);
+        assert_eq!(panel.rows[0].name, "docs");
+        assert_eq!(
+            panel.rows[0].enabled,
+            Some(false),
+            "the reloaded row reflects the write"
+        );
+        assert_eq!(s.selected, 0, "the switched server stays under the cursor");
+        assert_eq!(s.entries()[0].0, "docs");
+        assert!(
+            s.entries()[0].1.contains("禁用"),
+            "status text comes from the listing: {}",
+            s.entries()[0].1
+        );
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(
+            s.entries()[0].0,
+            "启用服务",
+            "the action flips with the state"
+        );
+        key(&mut s, KeyCode::Esc);
+        assert!(
+            matches!(
+                s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                Action::None
+            ) && s.mcp.is_none(),
+            "Ctrl+C closes the panel instead of exiting"
+        );
+
+        let mut plan = mcp_panel(
+            &runtime,
+            path.clone(),
+            vec![mcp_row("docs", "stdio · 已禁用", &[], Some(false))],
+            true,
+        );
+        key(&mut plan, KeyCode::Enter);
+        assert_eq!(
+            plan.entries(),
+            [("返回".to_owned(), "返回列表".to_owned())],
+            "plan mode lists tools and the way back but offers no switch"
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(matches!(key(&mut plan, KeyCode::Enter), Action::None));
+        assert_eq!(plan.mcp.as_ref().unwrap().view, McpView::List);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "plan mode writes nothing"
+        );
+        key(&mut plan, KeyCode::Esc);
+        assert!(plan.mcp.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mcp_panel_reports_empty_loading_and_failed_states_in_place() {
+        let runtime = mcp_runtime();
+        let mut empty = mcp_panel(&runtime, std::path::PathBuf::new(), Vec::new(), false);
+        assert_eq!(empty.entries(), [(MCP_EMPTY.to_owned(), String::new())]);
+        let entries = empty.entries();
+        assert_eq!(
+            empty.mcp.as_ref().unwrap().hint(&entries, 1, 1, 1, 0),
+            "MCP Servers · ↑/↓ Navigate  enter Actions  esc Exit"
+        );
+        assert_eq!(
+            empty.mcp.as_ref().unwrap().hint(&entries, 1, 0, 0, 0),
+            "No MCP servers configured. · esc Exit"
+        );
+        assert!(
+            matches!(key(&mut empty, KeyCode::Enter), Action::None),
+            "nothing to act on"
+        );
+        assert!(empty.mcp.is_some());
+
+        let mut loading = State {
+            mcp: Some(McpPanel::open(
+                runtime.handle().clone(),
+                std::path::PathBuf::new(),
+                true,
+            )),
+            ..State::default()
+        };
+        assert!(loading.mcp.as_ref().unwrap().loading());
+        assert!(
+            loading.entries().is_empty(),
+            "the loading view draws no rows"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !loading
+            .mcp
+            .as_ref()
+            .unwrap()
+            .task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listing did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(harvest_mcp(&mut loading));
+        let view = loading.mcp.as_ref().unwrap().view.clone();
+        assert!(matches!(view, McpView::Failed(_)), "empty path: {view:?}");
+        assert!(!loading.mcp.as_ref().unwrap().loading());
+        drop(loading);
+
+        let mut failed = mcp_panel(&runtime, std::path::PathBuf::new(), Vec::new(), false);
+        failed.mcp.as_mut().unwrap().view = McpView::Failed("MCP 配置格式错误".to_owned());
+        assert!(
+            failed.entries().is_empty(),
+            "a broken file is not an empty list"
+        );
+        let entries = failed.entries();
+        assert_eq!(
+            failed.mcp.as_ref().unwrap().hint(&entries, 1, 0, 0, 0),
+            "MCP Servers · 读取 MCP 配置失败：MCP 配置格式错误 · esc Exit"
+        );
+        for code in [KeyCode::Enter, KeyCode::Up, KeyCode::Backspace] {
+            assert!(matches!(key(&mut failed, code), Action::None) && failed.mcp.is_some());
+        }
+        assert_eq!(
+            failed.mcp.as_ref().unwrap().view,
+            McpView::Failed("MCP 配置格式错误".to_owned())
+        );
+        key(&mut failed, KeyCode::Esc);
+        assert!(failed.mcp.is_none());
+    }
+
+    #[test]
+    fn mcp_panel_rows_use_the_shared_menu_renderer() {
+        let runtime = mcp_runtime();
+        let mut s = mcp_panel(
+            &runtime,
+            std::path::PathBuf::new(),
+            vec![mcp_row("docs", "stdio · 1 工具", &["search"], Some(true))],
+            false,
+        );
+        let entries = s.entries();
+        let mut output = Vec::new();
+        draw_rows(&mut output, &entries, 20, 0, true, Theme::Default, 64).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("[docs]") && text.contains("1 工具") && !text.contains("search"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
     fn profile_argument_rejects_incomplete_forms_before_touching_config() {
         let mut out = Screen::new(Vec::new(), false);
         let mut error = |argument: &str| {
@@ -4136,6 +5583,257 @@ mod tests {
         theme_command(&mut output, &mut s, "mono").unwrap();
         assert_eq!(s.theme, Theme::Mono);
         assert_eq!(s.theme.name(), "mono");
+    }
+
+    #[test]
+    fn theme_picker_previews_candidate_and_only_enter_commits() {
+        let mut out = Screen::new(Vec::new(), true);
+        let mut s = State::default();
+        // Bare `/theme` in a colorful session opens the picker at the committed theme.
+        theme_command(&mut out, &mut s, "").unwrap();
+        assert!(matches!(
+            s.picker.as_ref().unwrap().kind,
+            Pick::Setting("/themes", _)
+        ));
+        assert_eq!(s.selected, 0, "opens on the current theme");
+        assert_eq!(s.display_theme(), Theme::Default);
+
+        // Moving the cursor previews the candidate in both paint sites while the
+        // committed theme, and the `当前` mark, stay where they were.
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.display_theme(), Theme::Ocean);
+        assert_eq!(s.display_theme().prompt(true), Some("\x1b[38;5;39m"));
+        let entries = s.entries();
+        let mut rows = Vec::new();
+        draw_rows(
+            &mut rows,
+            &entries,
+            20,
+            s.selected,
+            true,
+            s.display_theme(),
+            64,
+        )
+        .unwrap();
+        let text = String::from_utf8(rows).unwrap();
+        assert!(text.contains("\x1b[1;38;5;51m[ocean]"), "{text:?}");
+        assert!(text.contains(" default      当前"), "{text:?}");
+        assert!(
+            !text.contains("\x1b[1;36m"),
+            "default's highlight is gone: {text:?}"
+        );
+        assert_eq!(s.theme, Theme::Default, "previewing never commits");
+
+        // Esc closes and rolls the preview back to the committed theme.
+        key(&mut s, KeyCode::Esc);
+        assert!(s.picker.is_none());
+        assert_eq!(s.theme, Theme::Default);
+        assert_eq!(s.display_theme(), Theme::Default);
+        assert_eq!(s.display_theme().prompt(true), Some("\x1b[94m"));
+
+        // Ctrl+C leaves the committed theme alone too.
+        theme_command(&mut out, &mut s, "").unwrap();
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.display_theme(), Theme::Ocean);
+        s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(s.picker.is_none() && s.theme == Theme::Default);
+
+        // Enter runs the existing command, which is the only thing that commits.
+        theme_command(&mut out, &mut s, "").unwrap();
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.theme, Theme::Default, "still only a preview");
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Preview(text) if text == "/themes ocean"
+        ));
+        assert_eq!(
+            s.display_theme(),
+            Theme::Default,
+            "closed picker paints the commit"
+        );
+        theme_command(&mut out, &mut s, "ocean").unwrap();
+        assert_eq!(s.theme, Theme::Ocean);
+        assert_eq!(s.display_theme(), Theme::Ocean);
+
+        // Reopening lands on the committed theme; mono previews without color.
+        theme_command(&mut out, &mut s, "").unwrap();
+        assert_eq!(s.selected, 1, "opens on ocean");
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.display_theme(), Theme::Mono);
+        assert_eq!(s.display_theme().prompt(true), None);
+        assert_eq!(s.theme, Theme::Ocean);
+        key(&mut s, KeyCode::Esc);
+        assert_eq!(s.theme, Theme::Ocean);
+
+        // A filter with no match previews nothing and falls back to the commit.
+        theme_command(&mut out, &mut s, "").unwrap();
+        s.insert("zzz");
+        assert!(s.entries().is_empty());
+        assert_eq!(s.display_theme(), Theme::Ocean);
+        for theme in [Theme::Default, Theme::Ocean, Theme::Mono] {
+            assert_eq!(theme.prompt(false), None, "NO_COLOR never previews");
+        }
+    }
+
+    #[test]
+    fn help_panel_remembers_tab_and_row_and_takes_no_typing() {
+        let general = vec![
+            "Lyon 0.7.0 · 在终端读写代码、运行命令的编码助手".to_owned(),
+            "模型 slash-test · 推理 none · 思考 off".to_owned(),
+            "工作目录 /tmp/lyon-help".to_owned(),
+        ];
+        let picker = Picker::help(
+            HelpTab::General,
+            general.clone(),
+            help_lines(&State::default(), "/"),
+            cheat_sheet(),
+        );
+        assert!(matches!(
+            picker.kind,
+            Pick::Help {
+                tab: HelpTab::General,
+                ..
+            }
+        ));
+        let Pick::Help { tabs, .. } = &picker.kind else {
+            panic!("help picker");
+        };
+        assert_eq!(tabs[0], general);
+        assert_eq!(
+            tabs[1].len(),
+            COMMANDS.len(),
+            "commands tab lists everything"
+        );
+        assert_eq!(tabs[2], cheat_sheet(), "shortcuts tab is the cheat sheet");
+        let mut s = State {
+            picker: Some(picker),
+            ..State::default()
+        };
+        let tab = |s: &State| match &s.picker.as_ref().unwrap().kind {
+            Pick::Help { tab, .. } => *tab,
+            _ => panic!("help picker"),
+        };
+        // Logical rows: `entries()` wraps them by the terminal running the test.
+        let row = |s: &State, at: usize| s.picker.as_ref().unwrap().items[at].label.clone();
+        assert_eq!(tab(&s), HelpTab::General);
+        assert_eq!(row(&s, 0), general[0]);
+        assert!(
+            s.candidates().is_empty(),
+            "the panel replaces the slash menu"
+        );
+
+        // Left/Right/Tab switch tabs from the first row; Shift+Tab does not.
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.selected, 2);
+        assert!(matches!(key(&mut s, KeyCode::Tab), Action::None));
+        assert_eq!(tab(&s), HelpTab::Commands);
+        assert_eq!(s.selected, 0, "a switch starts the tab from its first row");
+        assert_eq!(row(&s, 0), "/help  本地命令帮助；/help 关键词 筛选");
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(tab(&s), HelpTab::Shortcuts);
+        assert_eq!(row(&s, 0), "快捷键");
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(tab(&s), HelpTab::General, "Tab wraps back to general");
+        key(&mut s, KeyCode::Left);
+        assert_eq!(tab(&s), HelpTab::Shortcuts, "Left wraps to shortcuts");
+        key(&mut s, KeyCode::Right);
+        assert_eq!(tab(&s), HelpTab::General);
+        s.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(tab(&s), HelpTab::General, "Shift+Tab is not a tab switch");
+
+        // Typing is ignored as in agy: no filter, no draft, and characters,
+        // Backspace and Ctrl+U all leave the highlighted row alone.
+        key(&mut s, KeyCode::Down);
+        s.insert("zzz");
+        key(&mut s, KeyCode::Char('z'));
+        key(&mut s, KeyCode::Backspace);
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.picker.as_ref().unwrap().items.len(), general.len());
+        assert!(s.picker.as_ref().unwrap().query.is_empty() && s.draft.is_empty());
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(
+            s.picker.is_some(),
+            "Enter neither runs nor closes the panel"
+        );
+
+        // Esc closes quietly and leaves the tab and row for the next `/help`.
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(s.picker.is_none() && s.draft.is_empty() && s.history.is_empty());
+        assert_eq!((s.help_tab, s.help_row), (HelpTab::General, 1));
+        open_help(&mut s, None);
+        assert_eq!(tab(&s), HelpTab::General);
+        assert_eq!(s.selected, 1, "reopens on the remembered row");
+        assert_eq!(
+            row(&s, 0),
+            general[0],
+            "general is still the open tab's text"
+        );
+        // A remembered row past what the width wraps is clamped to the last row.
+        s.help_row = usize::MAX;
+        open_help(&mut s, None);
+        let count = s.entries().len();
+        assert!(matches!(key(&mut s, KeyCode::Char('z')), Action::None));
+        assert_eq!(s.selected, count - 1);
+        // Ctrl+C remembers too, and switching away and back starts from row zero.
+        key(&mut s, KeyCode::Tab);
+        key(&mut s, KeyCode::Down);
+        s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(s.picker.is_none());
+        assert_eq!((s.help_tab, s.help_row), (HelpTab::Commands, 1));
+        open_help(&mut s, None);
+        assert_eq!(tab(&s), HelpTab::Commands);
+        assert_eq!(s.selected, 1);
+        key(&mut s, KeyCode::Right);
+        key(&mut s, KeyCode::Left);
+        assert_eq!((tab(&s), s.selected), (HelpTab::Commands, 0));
+        assert_eq!(row(&s, 1), "/exit  退出");
+
+        // The footer names the open tab at every width and with no room for rows.
+        assert_eq!(
+            help_hint(HelpTab::Commands, None, 61),
+            "命令帮助 general [commands] shortcuts ←/→/Tab 切换 · Esc 返回"
+        );
+        assert_eq!(
+            help_hint(HelpTab::Shortcuts, None, 23),
+            "[shortcuts] ←/→/Tab 切换 · Esc 返回"
+        );
+        assert_eq!(
+            help_hint(HelpTab::Commands, None, 60),
+            "[commands] ←/→/Tab 切换 · Esc 返回"
+        );
+        let exit = [("/exit  退出".to_owned(), String::new())];
+        assert_eq!(
+            s.picker.as_ref().unwrap().hint(&exit, 0, 0, 0, 0),
+            "[commands] · /exit  退出 · Esc 返回"
+        );
+        let entries = s.entries();
+        assert!(
+            s.picker
+                .as_ref()
+                .unwrap()
+                .hint(&entries, 1, 6, 6, 0)
+                .contains("[commands]")
+        );
+
+        let preview = help_general(None);
+        assert_eq!(
+            preview[0],
+            format!(
+                "Lyon {} · 在终端读写代码、运行命令的编码助手",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert!(preview.iter().any(|line| line.contains("未连接")));
+        assert!(preview.iter().any(|line| line.contains("预览模式")));
+        assert!(
+            !preview.iter().any(|line| line.contains("快捷键")),
+            "? is live only"
+        );
+        assert_eq!(HelpTab::General.step(false), HelpTab::Shortcuts);
+        assert_eq!(HelpTab::Shortcuts.step(true), HelpTab::General);
+        assert_eq!(HelpTab::Commands.strip(), "general [commands] shortcuts");
     }
 
     #[test]
@@ -4987,6 +6685,16 @@ mod tests {
         };
         let tab = |s: &mut State| key(s, KeyCode::Tab);
 
+        s.insert("@src/alpha.rs，继续");
+        for _ in 0..6 {
+            key(&mut s, KeyCode::Left);
+        }
+        tab(&mut s);
+        assert_eq!(s.draft, "@src/alpha.rs，继续");
+        assert_eq!(s.cursor, "@src/alpha.rs".len());
+        key(&mut s, KeyCode::End);
+        key(&mut s, KeyCode::Esc);
+
         s.insert("请看@src/a");
         assert_eq!(
             s.menu(),
@@ -5097,6 +6805,22 @@ mod tests {
         assert!(matches!(key(&mut s, KeyCode::Backspace), Action::None));
         assert!(s.menu().is_some(), "editing brings the dismissed menu back");
 
+        key(&mut s, KeyCode::End);
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("@src/a");
+        for code in [KeyCode::Right, KeyCode::Left, KeyCode::Home, KeyCode::End] {
+            key(&mut s, KeyCode::Home);
+            key(&mut s, KeyCode::Right);
+            assert_eq!(s.entries().len(), 3, "the cursor after @ lists every file");
+            key(&mut s, KeyCode::Down);
+            key(&mut s, KeyCode::Down);
+            assert_eq!(s.selected, 2);
+            key(&mut s, code);
+            assert_eq!(s.selected, 0, "{code:?} restarts the @ selection");
+        }
+        assert!(matches!(tab(&mut s), Action::None));
+        assert_eq!(s.draft, "@src/alpha.rs ");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5108,8 +6832,10 @@ mod tests {
         };
         s.insert("/");
         assert!(matches!(key(&mut s, KeyCode::PageUp), Action::None));
+        let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
+        let last_page = (s.entries().len() - 1) / size * size;
         assert_eq!(
-            s.selected, 48,
+            s.selected, last_page,
             "the open slash menu pages first: its last page"
         );
         key(&mut s, KeyCode::Esc);
@@ -5133,6 +6859,12 @@ mod tests {
             ),
             "inline and plain modes keep their native scrollback"
         );
+        assert_eq!(
+            s.draft, "/",
+            "the first Esc hid the picker and kept the draft"
+        );
+        key(&mut s, KeyCode::Esc);
+        assert!(s.draft.is_empty(), "the second Esc clears it");
 
         s.insert("hello");
         s.scroll = Some(4);
