@@ -87,7 +87,8 @@ def check(mode):
             send("\x1b[200~粘贴\x1b[2J\n\r\x03\x1b[201~")
             assert process.poll() is None
             send("\r")
-            assert "仅预览，未发送：粘贴[2J".encode() in output
+            assert "仅预览，未发送：粘贴".encode() in output
+            assert "仅预览，未发送：粘贴[2J".encode() not in output
             start = len(output)
             send("/he\r")
             assert "可用命令：".encode() not in output[start:]

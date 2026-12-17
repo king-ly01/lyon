@@ -287,9 +287,10 @@ def check_alternate(binary, server, root, env):
         assert not (root / 'esc.txt').exists() and '\x1b[0mkeepme' in out, out[-500:]
         s.send('\x15', '\x1b[0m\x1b[')
 
-        # a: the same kind is not asked again in this session; another kind still is.
+        # a highlights session-allow without immediately granting; Enter confirms.
         ask('ask-write three.txt\r')
-        out = s.idle(s.send('a', '· 本会话允许同类：write_file'))
+        s.send('a', '[2. 本会话允许同类]')
+        out = s.idle(s.send('\r', '· 本会话允许同类：write_file'))
         assert (root / 'three.txt').exists() and 'ANSWER_tool-result' in out, out[-500:]
         out = s.idle(s.send('ask-write four.txt\r', 'ANSWER_'))
         assert '需要授权' not in out and (root / 'four.txt').exists(), out[-600:]

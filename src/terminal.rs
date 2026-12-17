@@ -2188,7 +2188,7 @@ impl State {
             || self.connect.is_some()
             || self.search.is_some();
         self.approval_selected = if interrupted { 2 } else { 0 };
-        self.approval_opened_at = Some(std::time::Instant::now());
+        self.approval_opened_at = interrupted.then(std::time::Instant::now);
         self.approval = Some(approval);
     }
 
@@ -5150,11 +5150,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Command::Resume | Command::Continue => {
                     let id = if argument.is_empty() || argument == "latest" {
                         chat.runtime
-                            .block_on(chat.store.list())?
-                            .into_iter()
-                            .next()
+                            .block_on(chat.store.latest())?
                             .ok_or_else(|| crate::t!("没有可恢复的会话"))?
-                            .0
                     } else {
                         argument
                     };

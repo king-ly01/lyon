@@ -416,11 +416,8 @@ fn run() -> Result<()> {
     let id = if args.latest {
         Some(
             runtime
-                .block_on(store.list())?
-                .into_iter()
-                .next()
-                .ok_or_else(|| crate::t!("当前目录没有会话"))?
-                .0,
+                .block_on(store.latest())?
+                .ok_or_else(|| crate::t!("当前目录没有会话"))?,
         )
     } else {
         args.session
