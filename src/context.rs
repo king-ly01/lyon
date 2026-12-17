@@ -265,6 +265,8 @@ pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+const WORKSPACE_GUIDE: &str = "Lyon workspace guide:\n- To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.\n\n";
+
 fn system_with(root: &Tools, global: Option<&Path>) -> String {
     let mut out = String::new();
     for name in INSTRUCTION_FILES {
@@ -282,16 +284,12 @@ fn system_with(root: &Tools, global: Option<&Path>) -> String {
             ));
         }
     }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(WORKSPACE_GUIDE);
     let lang = crate::i18n::current();
     if lang != crate::i18n::Lang::ZhCn {
-        if !out.is_empty() {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-        }
         out.push_str(&format!(
             "Interface language: {} · {} ({}). Reply in this language by default unless the user writes in another language.\n",
             lang.code(),
@@ -764,8 +762,11 @@ mod tests {
         let root = Root::new();
         let global = Root::new();
         let outside = Root::new();
-        assert_eq!(system_with(&root.tools(), None), "");
-        assert_eq!(system_with(&root.tools(), Some(&global.join("skills"))), "");
+        assert_eq!(system_with(&root.tools(), None), WORKSPACE_GUIDE);
+        assert_eq!(
+            system_with(&root.tools(), Some(&global.join("skills"))),
+            WORKSPACE_GUIDE
+        );
         assert_eq!(skills_with(&root.tools(), None), "未找到 SKILL.md");
 
         root.write("LYON.md", "# Rules\nUse cargo.\n");
@@ -813,7 +814,9 @@ mod tests {
             out.starts_with("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n\nProject instructions from AGENTS.md:\nBe terse.\n\n"),
             "{out}"
         );
+        let out = system_with(&root.tools(), Some(&global_dir));
         let entries = out.split(CATALOG).nth(1).unwrap();
+        let entries = entries.split(WORKSPACE_GUIDE).next().unwrap();
         assert_eq!(
             entries,
             [
@@ -840,7 +843,9 @@ mod tests {
                 ),
             ]
             .concat()
+                + "\n"
         );
+        assert!(out.ends_with(WORKSPACE_GUIDE), "{out}");
         for hidden in [
             "evil",
             "linked skill",
@@ -922,13 +927,14 @@ mod tests {
             format!("{}\u{4e2d} tail", "y".repeat(INSTRUCTION_LIMIT - 2)),
         );
         let out = system_with(&root.tools(), None);
-        let expected = format!(
+        let mut expected = format!(
             "Project instructions from LYON.md:\n{}\u{4e2d}\n[truncated at 16 KiB]\n\nProject instructions from AGENTS.md:\n{}\n[truncated at 16 KiB]\n\n",
             "x".repeat(INSTRUCTION_LIMIT - 3),
             "y".repeat(INSTRUCTION_LIMIT - 2)
         );
+        expected.push_str(WORKSPACE_GUIDE);
         assert_eq!(out, expected);
-        assert!(out.len() <= 2 * (INSTRUCTION_LIMIT + 64));
+        assert!(out.len() <= 2 * (INSTRUCTION_LIMIT + 64) + WORKSPACE_GUIDE.len());
 
         let description = format!("{} 00", "d".repeat(DESCRIPTION_LIMIT - 8));
         root.skill(
@@ -958,6 +964,8 @@ mod tests {
         let fits = SKILL_LIMIT / cost;
         let out = system_with(&root.tools(), Some(&global.join("skills")));
         let entries = out.split(CATALOG).nth(1).unwrap();
+        let entries = entries.split(WORKSPACE_GUIDE).next().unwrap();
+        let entries = entries.trim_end_matches('\n');
         assert_eq!(entries.lines().count(), fits, "{fits}");
         assert!(entries.len() <= SKILL_LIMIT, "{}", entries.len());
         assert!(SKILL_LIMIT - entries.len() < cost + 8);
@@ -1504,15 +1512,45 @@ mod tests {
     #[test]
     fn non_default_language_adds_a_reply_language_hint_to_the_system_prompt() {
         let root = Root::new();
-        assert_eq!(system_with(&root.tools(), None), "");
+        assert_eq!(system_with(&root.tools(), None), WORKSPACE_GUIDE);
         let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
         let out = system_with(&root.tools(), None);
         assert_eq!(
             out,
-            "Interface language: en · English (English). Reply in this language by default unless the user writes in another language.\n"
+            format!(
+                "{WORKSPACE_GUIDE}Interface language: en · English (English). Reply in this language by default unless the user writes in another language.\n"
+            )
         );
         let _guard = crate::i18n::scoped(crate::i18n::Lang::Ja);
         let out = system_with(&root.tools(), None);
-        assert!(out.contains("Interface language: ja · 日本語 (Japanese)."));
+        assert!(
+            out.starts_with(WORKSPACE_GUIDE)
+                && out.contains("Interface language: ja · 日本語 (Japanese).")
+        );
+    }
+
+    #[test]
+    fn system_prompt_carries_the_workspace_guide_alongside_instruction_files() {
+        let root = Root::new();
+        let global = Root::new();
+        root.write("LYON.md", "# Rules\nUse cargo.\n");
+        root.skill(
+            SKILL_DIR,
+            "review",
+            "name: review\ndescription: Review changes carefully\n",
+        );
+        global.skill("skills", "deploy", "name: deploy\ndescription: Ship it\n");
+        let out = system_with(&root.tools(), Some(&global.join("skills")));
+        assert!(
+            out.starts_with("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("- review: Review changes carefully (.lyon/skills/review/SKILL.md)\n"),
+            "{out}"
+        );
+        assert!(out.ends_with(WORKSPACE_GUIDE), "{out}");
+        assert_eq!(out.matches("Lyon workspace guide:").count(), 1);
+        assert_eq!(out.matches("read_file on the file").count(), 1);
     }
 }

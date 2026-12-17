@@ -1,8 +1,8 @@
 # OpenCode Mini → Lyon slash command parity
 
-The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.14.0 recognizes 61 of those names. A shared name does not imply identical behavior.
+The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.14.1 recognizes 61 of those names. A shared name does not imply identical behavior.
 
-## Lyon 0.14.0 workspace and recovery behavior
+## Lyon 0.14.1 workspace and recovery behavior
 
 `/trust` shows the current workspace status. `allow` or `on` trusts its canonical path. `revoke` or `off` removes it. Saving Project settings in `/permissions` grants trust. An untrusted checkout can only restrict permissions. A trusted checkout still cannot override a global denial or weaken an explicit global sandbox. `/cd` and `/open` rebind hooks. Each batch workspace loads its own policy before CLI overrides.
 
@@ -22,7 +22,7 @@ Lyon journals side-effecting tool calls before execution. After a crash, the nex
 | Checklist and skills | `read_tasks` reads successful `update_tasks` calls. `load_skill` reads a project or global skill by name. |
 | Background commands | `background_run` and `manage_task` provide session-local start, list, status and kill operations. |
 | Execution | Read-only batches can overlap. Results keep their original order. A failed tool returns an error to the model. Approval time is excluded. |
-| Model transport | A profile can select `chat` or `responses`. MCP images travel in the next request only. Saved tool messages contain placeholders. |
+| Model transport | A profile can select `chat` or `responses`. `/connect` saves GPT-5/6, o3/o4 and codex models with `"api":"responses"`; a 404 or 405 from `/responses` retries the turn through `/chat/completions`, remembered for the session. MCP images travel in the next request only. Saved tool messages contain placeholders. |
 
 `/permissions` sets `sandbox` for the project, global configuration or session. `workspace-write` allows writes in the workspace, added directories and temporary storage. `read-only` blocks file writes. `off` disables the filesystem policy. Project and session overrides cannot weaken an explicit global policy. `/settings`, `/status` and `/debug` show the active backend. Linux uses Landlock when available. macOS uses Seatbelt. Windows Job Objects control process lifetime only.
 
@@ -63,7 +63,7 @@ The same batch removes the harsh replies: an unknown `/name` suggests the neares
 | `/plugins` | With `LYON_RUST_OPENCODE` set to a trusted absolute binary path, lists OpenCode plugins and supports `check`, `add <package>`, `update <target>` and `remove <package>`. `/plugin` is an alias. | Uses OpenCode's global environment from HOME, not a native Lyon plugin host or project plugin inventory. Mutations act on OpenCode, not Lyon. |
 | `/project`, `/projects`, `/open <directory>` | Browse recent Lyon session directories, or explicitly open a path and create a fresh session there. | Bare `/open` still lists files touched in the Lyon session. Lyon does not move an existing conversation when opening a directory. |
 | `/debug` | Opens a local diagnostic view with Lyon version, PID, directory, session and execution mode. | No OpenCode server diagnostics or credentials. |
-| `/variants` | Opens Lyon's `/effort` selector. | Lyon reasoning levels, not arbitrary per-provider variants. |
+| `/variants` | Opens Lyon's `/effort` selector. A typed or picked level applies at once and is saved as the profile's `effort`, or as the top-level `effort` without a profile. A new session takes the profile's `effort`, else the top-level `effort`, else `high` for reasoning models (GPT-5/6, o1/o3/o4, codex, R1, QwQ, thinking) and `none` for others; `--effort` overrides both. | Lyon reasoning levels, not arbitrary per-provider variants. |
 | `/resume` | `title:` restricts matching to titles; Esc clears the search before closing. | No grouping, secondary source, rename or delete from the picker. |
 
 ## Initially absent; still pending

@@ -237,6 +237,7 @@ def check(binary, server, mode):
             assert 'THOUGHT_PROBE' not in out and '○ Thought for ' in out and 'ANSWER_probe' in out
             req = server.requests[-1]
             assert req['model'] == 'beta' and req['reasoning_effort'] == 'high'
+            assert json.loads((config / 'profiles.json').read_text())['profiles']['beta']['effort'] == 'high'
             assert req['messages'][0]['role'] == 'system'
             send('/thinking on\r', 'thinking on ·')
             assert 'THOUGHT_PROBE' in send('visible\r', None)

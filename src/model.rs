@@ -415,8 +415,8 @@ impl Model {
         tools: &[Value],
         tx: &Sender<Event>,
     ) -> Result<(Value, Usage)> {
-        let mut body = json!({"model": self.name, "messages": messages, "stream": true});
-        let history = body["messages"].as_array_mut().unwrap();
+        let mut base_body = json!({"model": self.name, "messages": messages, "stream": true});
+        let history = base_body["messages"].as_array_mut().unwrap();
         for msg in history.iter_mut() {
             if let Some(obj) = msg.as_object_mut() {
                 obj.remove("lyon_elapsed_ms");
@@ -428,23 +428,30 @@ impl Model {
         if self.plan {
             history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
-        match self.api {
-            Api::Chat => {
-                if self.effort != crate::Effort::None {
-                    body["reasoning_effort"] = json!(crate::label(self.effort));
+        let build_body = |api: Api| -> Result<Value> {
+            let mut body = base_body.clone();
+            match api {
+                Api::Chat => {
+                    if self.effort != crate::Effort::None {
+                        body["reasoning_effort"] = json!(crate::label(self.effort));
+                    }
+                    if !tools.is_empty() {
+                        body["tools"] = json!(tools);
+                    }
                 }
-                if !tools.is_empty() {
-                    body["tools"] = json!(tools);
-                }
+                Api::Responses => responses::convert(&mut body, tools, self.effort)?,
             }
-            Api::Responses => responses::convert(&mut body, tools, self.effort)?,
-        }
+            Ok(body)
+        };
+        let mut api = self.api;
+        let mut url = self.url.clone();
+        let mut body = build_body(api)?;
         let key = self.key.as_deref();
         let mut requested;
         let mut attempt = 0;
         let response = loop {
             requested = std::time::Instant::now();
-            let mut request = self.client.post(self.url.clone()).json(&body);
+            let mut request = self.client.post(url.clone()).json(&body);
             if let Some(key) = &self.key {
                 request = request.bearer_auth(key);
             }
@@ -452,6 +459,16 @@ impl Model {
             let status = response.status();
             if status.is_success() {
                 break response;
+            }
+            if api == Api::Responses
+                && matches!(status.as_u16(), 404 | 405)
+                && let Some(prefix) = url.path().strip_suffix("/responses")
+            {
+                let chat_path = format!("{prefix}/chat/completions");
+                url.set_path(&chat_path);
+                api = Api::Chat;
+                body = build_body(Api::Chat)?;
+                continue;
             }
             let retry_after = response
                 .headers()
@@ -493,7 +510,7 @@ impl Model {
         let mut buffer = Vec::new();
         let mut total = 0usize;
         let mut decoder = Decoder {
-            api: self.api,
+            api,
             credential: key,
             thought: self
                 .progress

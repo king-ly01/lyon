@@ -4500,6 +4500,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Command::Editor | Command::Terminal => {
                     child(&guard, &mut out, &mut state, &chat.settings.root, command)?
                 }
+                // A level, typed or picked, also becomes what the profile (or the preference
+                // without one) starts with next time. The busy guard and a failed level
+                // return before this point; a failed save keeps the change for the session.
+                Command::Local(name @ ("/effort" | "/variants")) if !argument.is_empty() => {
+                    extra(&mut out, chat, name, &argument, busy)?;
+                    if let Err(error) = crate::profiles::set_effort(
+                        chat.settings.model.profile.as_deref(),
+                        chat.settings.effort,
+                    ) {
+                        failure(&mut out, &error.to_string())?;
+                    }
+                }
                 Command::Local(name) => extra(&mut out, chat, name, &argument, busy)?,
                 Command::Timeline => {
                     let id = chat
@@ -4507,12 +4519,6 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         .as_deref()
                         .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
-                }
-                Command::Connect | Command::Models if busy => {
-                    line(
-                        &mut out,
-                        crate::t!("请等待队列完成或取消当前任务后切换模型。"),
-                    )?;
                 }
                 Command::Models if argument.is_empty() => {
                     let current = chat.engine.model().profile;

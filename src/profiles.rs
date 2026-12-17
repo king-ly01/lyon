@@ -1,8 +1,9 @@
 use crate::{
-    Result,
+    Effort, Result,
     model::{Api, Model},
     platform,
 };
+use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -87,6 +88,9 @@ pub struct Pending {
     provider: &'static Provider,
     base_url: String,
     secret: Option<Secret>,
+    /// The API the caller named; the wizard has no prompt for it, so a saved profile
+    /// takes the Responses API from its model name when this is `None`.
+    api: Option<Api>,
 }
 
 struct Profile {
@@ -95,11 +99,16 @@ struct Profile {
     model: String,
     credential: Option<Credential>,
     no_proxy: bool,
+    /// What `/effort` saved for this profile; `None` follows the global preference.
+    effort: Option<Effort>,
 }
 
 #[derive(Default)]
 struct Config {
     default: Option<String>,
+    /// The effort behind every profile without its own, and of a model connected
+    /// without a profile.
+    effort: Option<Effort>,
     profiles: BTreeMap<String, Profile>,
 }
 
@@ -172,6 +181,45 @@ pub fn remove(name: &str) -> Result<()> {
     edit(name, Config::remove)
 }
 
+/// The effort saved for the profile a session is connected through, or the preference
+/// of every session without one when `profile` is `None`.
+pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
+    if let Some(name) = profile {
+        return edit(name, |config, name| config.set_effort(name, effort));
+    }
+    // The preference is the one setting saved into a configuration that does not exist
+    // yet; the lock creates its directory privately and the write stays `0600`.
+    let path = config_path()?;
+    let _lock = platform::config_lock(&path)?;
+    let mut config = read(&path)?;
+    config.effort = Some(effort);
+    write(&path, &config.bytes()?)
+}
+
+/// The effort a session starts with when neither its profile nor the command line names
+/// one; `None` when nothing is saved or the configuration cannot be read.
+pub fn preference() -> Option<Effort> {
+    load().ok()?.effort
+}
+
+/// Whether a model is asked to reason by default: the reasoning families in its ID.
+pub(crate) fn reasoning_model(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "r1", "qwq", "thinking",
+    ]
+    .iter()
+    .any(|family| name.contains(family))
+}
+
+/// Whether a model is spoken to over the Responses API by default.
+pub(crate) fn responses_model(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["gpt-5", "gpt-6", "o3", "o4", "codex"]
+        .iter()
+        .any(|family| name.contains(family))
+}
+
 fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Result<()> {
     if !valid_name(name) {
         return Err("invalid profile name".into());
@@ -223,6 +271,7 @@ fn prepare_with(
         provider,
         base_url,
         secret,
+        api: None,
     })
 }
 
@@ -309,11 +358,14 @@ impl Pending {
         config.profiles.insert(
             name.clone(),
             Profile {
-                api: None,
+                api: self
+                    .api
+                    .or_else(|| responses_model(model).then_some(Api::Responses)),
                 base_url: self.base_url,
                 model: model.to_owned(),
                 credential: stored,
                 no_proxy: self.provider.no_proxy,
+                effort: None,
             },
         );
         if config.default.is_none() {
@@ -415,6 +467,14 @@ fn valid_env(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+/// An `effort` setting: one of the `/effort` names, read like the command reads them.
+fn parse_effort(value: &Value, field: &str) -> Result<Effort> {
+    value
+        .as_str()
+        .and_then(|name| Effort::from_str(name, false).ok())
+        .ok_or_else(|| format!("{field} must be none, low, medium, high or max").into())
+}
+
 fn credential(key: &str) -> Result<String> {
     std::env::var(key).map_err(|_| "profile credential environment variable is unavailable".into())
 }
@@ -481,7 +541,11 @@ impl Config {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
-        let root = object(&value, &["default", "profiles"])?;
+        let root = object(&value, &["default", "effort", "profiles"])?;
+        let effort = match root.get("effort") {
+            None => None,
+            Some(value) => Some(parse_effort(value, "effort")?),
+        };
         let entries = root
             .get("profiles")
             .and_then(Value::as_object)
@@ -494,7 +558,7 @@ impl Config {
             let fields = object(
                 value,
                 &[
-                    "base_url", "model", "key_env", "key_file", "no_proxy", "api",
+                    "base_url", "model", "key_env", "key_file", "no_proxy", "api", "effort",
                 ],
             )?;
             let api = match fields.get("api") {
@@ -542,6 +606,10 @@ impl Config {
                 Some(Value::Bool(value)) => *value,
                 Some(_) => return Err("profile no_proxy must be a boolean".into()),
             };
+            let effort = match fields.get("effort") {
+                None => None,
+                Some(value) => Some(parse_effort(value, "profile effort")?),
+            };
             if base_url.trim() != base_url
                 || base_url.chars().any(char::is_control)
                 || model.trim().is_empty()
@@ -562,6 +630,7 @@ impl Config {
                     model: model.into(),
                     credential,
                     no_proxy,
+                    effort,
                 },
             );
         }
@@ -570,13 +639,20 @@ impl Config {
             Some(Value::String(name)) if profiles.contains_key(name) => Some(name.clone()),
             Some(_) => return Err("default must name a configured profile".into()),
         };
-        Ok(Self { default, profiles })
+        Ok(Self {
+            default,
+            effort,
+            profiles,
+        })
     }
 
     fn to_value(&self) -> Value {
         let mut root = Map::new();
         if let Some(default) = &self.default {
             root.insert("default".into(), json!(default));
+        }
+        if let Some(effort) = self.effort {
+            root.insert("effort".into(), json!(crate::label(effort)));
         }
         let mut profiles = Map::new();
         for (name, profile) in &self.profiles {
@@ -591,6 +667,9 @@ impl Config {
                         Api::Responses => "responses",
                     }),
                 );
+            }
+            if let Some(effort) = profile.effort {
+                fields.insert("effort".into(), json!(crate::label(effort)));
             }
             match &profile.credential {
                 Some(Credential::Env(name)) => {
@@ -638,6 +717,14 @@ impl Config {
         Ok(())
     }
 
+    fn set_effort(&mut self, name: &str, effort: Effort) -> Result<()> {
+        self.profiles
+            .get_mut(name)
+            .ok_or("profile not found")?
+            .effort = Some(effort);
+        Ok(())
+    }
+
     fn resolve(
         &self,
         name: &str,
@@ -665,6 +752,14 @@ impl Config {
             profile.api.unwrap_or_default(),
         )?;
         model.profile = Some(name.to_owned());
+        // The profile's own effort, else the preference, else what the model asks for.
+        model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
+            if reasoning_model(&profile.model) {
+                Effort::High
+            } else {
+                Effort::None
+            }
+        });
         Ok(model)
     }
 }
@@ -1182,6 +1277,7 @@ mod tests {
                 model: "a".into(),
                 credential: None,
                 no_proxy: false,
+                effort: None,
             },
         );
         assert_eq!(edited.fresh_name("alpha"), "alpha-3");
@@ -1226,6 +1322,165 @@ mod tests {
     }
 
     #[test]
+    fn effort_round_trips_at_both_levels_and_is_omitted_when_absent() {
+        let bare =
+            parse(json!({"profiles":{"local":{"base_url":"http://127.0.0.1/v1", "model":"test"}}}))
+                .unwrap();
+        assert_eq!(
+            bare.to_value(),
+            json!({"profiles":{"local":{"base_url":"http://127.0.0.1/v1", "model":"test"}}}),
+            "no null effort"
+        );
+        assert!(bare.effort.is_none() && bare.profiles["local"].effort.is_none());
+        let config = parse(json!({"effort":"low", "profiles":{
+            "local":{"base_url":"http://127.0.0.1/v1", "model":"test", "effort":"max"},
+            "other":{"base_url":"http://127.0.0.1/v1", "model":"test"}
+        }}))
+        .unwrap();
+        assert_eq!(config.effort, Some(Effort::Low));
+        assert_eq!(config.profiles["local"].effort, Some(Effort::Max));
+        assert!(config.profiles["other"].effort.is_none());
+        let round = parse(config.to_value()).unwrap();
+        assert_eq!(round.to_value(), config.to_value());
+        assert_eq!(round.to_value()["effort"], "low");
+        assert_eq!(round.to_value()["profiles"]["local"]["effort"], "max");
+        assert!(
+            round.to_value()["profiles"]["other"]
+                .get("effort")
+                .is_none()
+        );
+        for name in ["none", "low", "medium", "high", "max"] {
+            let config = parse(json!({"effort": name, "profiles":{
+                "local":{"base_url":"http://127.0.0.1/v1", "model":"test", "effort": name}
+            }}))
+            .unwrap();
+            assert_eq!(config.to_value()["effort"], name);
+            assert_eq!(config.to_value()["profiles"]["local"]["effort"], name);
+        }
+        for bad in [
+            json!("extreme"),
+            json!("HIGH"),
+            json!(""),
+            json!(null),
+            json!(1),
+            json!(["high"]),
+            json!("secret-fixture"),
+        ] {
+            for (field, document) in [
+                ("effort", json!({"effort": bad, "profiles":{}})),
+                (
+                    "profile effort",
+                    json!({"profiles":{"local":{
+                        "base_url":"http://127.0.0.1/v1", "model":"test", "effort": bad
+                    }}}),
+                ),
+            ] {
+                assert_eq!(
+                    parse(document).err().unwrap().to_string(),
+                    format!("{field} must be none, low, medium, high or max"),
+                    "{bad}"
+                );
+            }
+        }
+        assert!(
+            parse(json!({"efforts":"high", "profiles":{}})).is_err(),
+            "the schema stays strict"
+        );
+        assert!(
+            parse(json!({"profiles":{"local":{
+                "base_url":"http://127.0.0.1/v1", "model":"test", "efforts":"high"
+            }}}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn model_families_are_matched_case_insensitively() {
+        for (name, reasoning, responses) in [
+            ("gpt-5", true, true),
+            ("GPT-5-Mini", true, true),
+            ("openai/gpt-5.1", true, true),
+            ("gpt-6", true, true),
+            ("o3-mini", true, true),
+            ("o4-mini", true, true),
+            ("codex-mini-latest", true, true),
+            ("o1-preview", true, false),
+            ("DeepSeek-R1", true, false),
+            ("QwQ-32B", true, false),
+            ("kimi-k2-thinking", true, false),
+            ("alpha", false, false),
+            ("slash-test", false, false),
+            ("fixture", false, false),
+            ("test", false, false),
+            ("gpt-4o", false, false),
+            ("llama3", false, false),
+        ] {
+            assert_eq!(reasoning_model(name), reasoning, "{name}");
+            assert_eq!(responses_model(name), responses, "{name}");
+        }
+    }
+
+    #[test]
+    fn resolve_takes_the_profile_effort_then_the_preference_then_the_model() {
+        let effort = |preference: Option<&str>, model: &str, profile: Option<&str>| {
+            let mut document = json!({"profiles":{"local":{
+                "base_url":"http://127.0.0.1/v1", "model":model
+            }}});
+            if let Some(effort) = preference {
+                document["effort"] = json!(effort);
+            }
+            if let Some(effort) = profile {
+                document["profiles"]["local"]["effort"] = json!(effort);
+            }
+            parse(document)
+                .unwrap()
+                .resolve("local", |_| unreachable!("no credential to read"))
+                .unwrap()
+                .effort
+        };
+        for model in [
+            "gpt-5",
+            "GPT-5-Mini",
+            "openai/gpt-5.1",
+            "gpt-6",
+            "o1-preview",
+            "o3-mini",
+            "o4-mini",
+            "codex-mini-latest",
+            "DeepSeek-R1",
+            "QwQ-32B",
+            "kimi-k2-thinking",
+        ] {
+            assert_eq!(effort(None, model, None), Effort::High, "{model}");
+        }
+        for model in ["alpha", "slash-test", "fixture", "test", "gpt-4o", "llama3"] {
+            assert_eq!(effort(None, model, None), Effort::None, "{model}");
+        }
+        assert_eq!(
+            effort(Some("low"), "gpt-5", None),
+            Effort::Low,
+            "the preference beats the model"
+        );
+        assert_eq!(effort(Some("low"), "alpha", None), Effort::Low);
+        assert_eq!(effort(None, "gpt-5", Some("max")), Effort::Max);
+        assert_eq!(
+            effort(Some("low"), "gpt-5", Some("max")),
+            Effort::Max,
+            "the profile beats the preference"
+        );
+        assert_eq!(
+            effort(Some("low"), "gpt-5", Some("none")),
+            Effort::None,
+            "a saved none is kept"
+        );
+        assert_eq!(
+            effort(Some("none"), "gpt-5", None),
+            Effort::None,
+            "a saved none is kept over the model"
+        );
+    }
+
+    #[test]
     fn public_api_child() {
         let Ok(case) = std::env::var("LYON_PROFILES_TEST_CASE") else {
             return;
@@ -1265,6 +1520,10 @@ mod tests {
             }
             "invalid" => {
                 assert!(names().is_err());
+                assert!(
+                    preference().is_none(),
+                    "an unreadable preference must not fail startup"
+                );
             }
             _ => panic!("unknown case"),
         }
@@ -2060,6 +2319,91 @@ mod tests {
                 );
                 assert!(!root.exists(), "failed edits write nothing");
             }
+            "effort" => {
+                assert!(preference().is_none(), "nothing saved yet");
+                assert_eq!(
+                    set_effort(Some("missing"), Effort::High)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    set_effort(Some("bad name"), Effort::High)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "invalid profile name"
+                );
+                assert!(!root.exists(), "failed edits write nothing");
+                set_effort(None, Effort::Low).unwrap();
+                assert_eq!(contents(), json!({"effort":"low", "profiles":{}}));
+                assert_eq!(preference(), Some(Effort::Low));
+                let mode =
+                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(&config), 0o600);
+                assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                for model in ["gpt-5", "o3-mini", "manual"] {
+                    prepare(openai, "", "").unwrap().save(model).unwrap();
+                }
+                let mut explicit = prepare(openai, "", "").unwrap();
+                explicit.api = Some(Api::Chat);
+                explicit.save("codex-mini-latest").unwrap();
+                let value = contents();
+                assert_eq!(
+                    value["effort"], "low",
+                    "saving a profile keeps the preference"
+                );
+                for (name, api) in [
+                    ("openai", "responses"),
+                    ("openai-2", "responses"),
+                    ("openai-4", "chat"),
+                ] {
+                    assert_eq!(value["profiles"][name]["api"], json!(api), "{name}");
+                }
+                assert_eq!(
+                    value["profiles"]["openai-3"],
+                    json!({"base_url":"https://api.openai.com/v1", "model":"manual"}),
+                    "other models keep the chat API"
+                );
+                assert_eq!(
+                    resolve("openai").unwrap().effort,
+                    Effort::Low,
+                    "the preference beats the model"
+                );
+                set_effort(Some("openai"), Effort::Max).unwrap();
+                set_effort(None, Effort::Medium).unwrap();
+                let value = contents();
+                assert_eq!(value["effort"], "medium");
+                assert_eq!(value["profiles"]["openai"]["effort"], "max");
+                assert!(value["profiles"]["openai-2"].get("effort").is_none());
+                assert_eq!(preference(), Some(Effort::Medium));
+                for (name, effort) in [
+                    ("openai", Effort::Max),
+                    ("openai-2", Effort::Medium),
+                    ("openai-3", Effort::Medium),
+                    ("openai-4", Effort::Medium),
+                ] {
+                    assert_eq!(
+                        resolve(name).unwrap().effort,
+                        effort,
+                        "{name}: the profile beats the preference"
+                    );
+                }
+                let before = std::fs::read(&config).unwrap();
+                assert_eq!(
+                    set_effort(Some("missing"), Effort::High)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "profile not found"
+                );
+                assert_eq!(
+                    std::fs::read(&config).unwrap(),
+                    before,
+                    "failed edits write nothing"
+                );
+            }
             _ => panic!("unknown case"),
         }
     }
@@ -2079,6 +2423,7 @@ mod tests {
             "remove",
             "links",
             "no_writes",
+            "effort",
         ] {
             let home = root.join(case);
             std::fs::create_dir_all(&home).unwrap();

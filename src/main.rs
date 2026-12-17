@@ -149,12 +149,20 @@ impl Settings {
 
 fn connect(chat: &mut Chat, model: model::Model) -> Result<String> {
     let name = model.profile.clone().unwrap_or_else(|| model.name.clone());
+    // The effort belongs to the model: a profile brings its own, found when it was
+    // resolved, so switching is also switching back to what that profile asks for.
+    chat.settings.effort = model.effort;
     chat.settings.model = model;
     let engine = chat.settings.engine(&chat.store)?;
     // The rebuilt engine continues the run's token count.
     chat.runtime.block_on(engine.inherit_usage(&chat.engine));
     chat.engine = engine;
     Ok(crate::t!("已选择 {}，下次发送时使用。", name))
+}
+
+/// The effort a run starts with: what `--effort` set, else the model's own.
+fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
+    flag.unwrap_or(model.effort)
 }
 
 #[derive(Parser)]
@@ -239,9 +247,9 @@ struct Args {
     /// 授权读取、写入、Shell、web_fetch 和本地 MCP 工具
     #[arg(long)]
     dangerously_skip_permissions: bool,
-    /// 推理强度，none 不发送 reasoning_effort
-    #[arg(long, value_enum, default_value = "none")]
-    effort: Effort,
+    /// 推理强度；未指定时沿用配置文件保存的值，否则按模型推断
+    #[arg(long, value_enum)]
+    effort: Option<Effort>,
     /// 执行模式，plan 只提供只读能力
     #[arg(long = "mode", value_enum, default_value = "auto")]
     execution: Execution,
@@ -255,11 +263,12 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
         return profiles::resolve(profile).map(Some);
     }
     match (&args.base_url, &args.model) {
-        (Some(base), Some(name)) => Ok(Some(model::Model::new(
-            base,
-            std::env::var("LYON_RUST_API_KEY").ok(),
-            name,
-        )?)),
+        (Some(base), Some(name)) => {
+            let mut model = model::Model::new(base, std::env::var("LYON_RUST_API_KEY").ok(), name)?;
+            // Without a profile the saved preference is the only thing above the default.
+            model.effort = profiles::preference().unwrap_or(Effort::None);
+            Ok(Some(model))
+        }
         (None, None) => profiles::default_name()?
             .map(|name| profiles::resolve(&name))
             .transpose(),
@@ -303,7 +312,7 @@ fn run() -> Result<()> {
     if let Some(cmd) = args.cluster.take() {
         let model = if matches!(cmd, cluster::Cluster::Worker { .. }) {
             selected_model(&args)?.map(|mut model| {
-                model.effort = args.effort;
+                model.effort = startup_effort(args.effort, &model);
                 model.plan = args.execution == Execution::Plan;
                 model
             })
@@ -404,6 +413,8 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // Read before `args.session` moves out of `args`.
+    let effort_flag = args.effort;
     let id = if args.latest {
         Some(
             runtime
@@ -517,7 +528,7 @@ fn run() -> Result<()> {
         permission_cli,
         root,
         execution,
-        effort: args.effort,
+        effort: startup_effort(effort_flag, &model),
         thinking: true,
         tools,
         jobs,
@@ -953,6 +964,55 @@ mod tests {
                 sandbox: None,
             }
         );
+    }
+
+    #[test]
+    fn effort_flag_is_optional_and_overrides_the_model() -> Result<()> {
+        let args = Args::try_parse_from(["Lyon"]).unwrap();
+        assert_eq!(args.effort, None, "no flag keeps the model's own effort");
+        let model = model::Model::new("http://127.0.0.1:1", None, "fixture")?;
+        let mut resolved = model.clone();
+        resolved.effort = Effort::High;
+        assert_eq!(startup_effort(args.effort, &model), Effort::None);
+        assert_eq!(startup_effort(args.effort, &resolved), Effort::High);
+        let args = Args::try_parse_from(["Lyon", "--effort", "max"]).unwrap();
+        assert_eq!(args.effort, Some(Effort::Max));
+        assert_eq!(startup_effort(args.effort, &resolved), Effort::Max);
+        assert!(
+            Args::try_parse_from(["Lyon", "--effort", "HIGH"]).is_err(),
+            "the flag reads the level like /effort does"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn connect_takes_the_effort_of_the_new_model() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lyon-connect-effort-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let (rt, mut chat) =
+            commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        chat.settings.effort = Effort::Max;
+        let mut model = model::Model::new("http://127.0.0.1:1", None, "gpt-5")?;
+        model.profile = Some("gpt".into());
+        model.effort = Effort::High;
+        assert_eq!(
+            connect(&mut chat, model)?,
+            crate::t!("已选择 gpt，下次发送时使用。")
+        );
+        assert_eq!(chat.settings.effort, Effort::High);
+        assert_eq!(chat.settings.model.profile.as_deref(), Some("gpt"));
+        assert_eq!(chat.engine.model().name, "gpt-5");
+        let mut plain = model::Model::new("http://127.0.0.1:1", None, "fixture")?;
+        plain.effort = Effort::None;
+        connect(&mut chat, plain)?;
+        assert_eq!(
+            chat.settings.effort,
+            Effort::None,
+            "switching back re-derives the effort as well"
+        );
+        drop((chat, rt));
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

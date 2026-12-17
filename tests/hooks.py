@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     first, second, third = take(3)
     assert outputs(third) == ['extra notes', 'tool error (read_file): path must be relative and cannot traverse parents']
     assert 'tools' in first, 'an added directory brings read access along'
-    assert first['messages'] == [dict(role='user', content='read the notes')]
+    assert first['messages'][-1] == dict(role='user', content='read the notes') and first['messages'][0]['role'] == 'system'
     assert outputs(second) == ['extra notes'], second
     assert not server.requests
     server.script = [tool('read_file', dict(path='@extra/notes.txt'), 'a'),

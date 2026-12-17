@@ -1,4 +1,4 @@
-# Lyon 0.14.0
+# Lyon 0.14.1
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -48,6 +48,8 @@ cargo test --locked
 | `/connect default NAME`、`/models default NAME` | 设置下次启动的默认配置。 |
 | `/connect remove NAME` | 移除配置。如果它是默认值，同时清除默认设置。保留密钥文件。 |
 
+`/models`、`/models NAME`、`/connect NAME` 在任务运行或排队中也能切换：正在进行的请求不受影响，下一轮改用新模型，状态栏随切换更新；Ctrl+C 中止当前请求。
+
 设置 `LYON_RUST_BASE_URL` 为兼容 Chat Completions 的模型服务地址，包含 `/v1`。设置 `LYON_RUST_MODEL` 为模型 ID。需要认证时，通过环境变量 `LYON_RUST_API_KEY` 提供令牌。程序不会自动导入现有凭据。
 
 ```sh
@@ -84,7 +86,7 @@ cargo test --locked
 
 无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
 
-每个配置可选 `api`。默认 `"chat"` 请求 `<base_url>/chat/completions`。在上例的 `local` 对象内加入 `"api":"responses"` 即可改用 `/v1/responses`。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
+每个配置可选 `api`。默认 `"chat"` 请求 `<base_url>/chat/completions`。在上例的 `local` 对象内加入 `"api":"responses"` 即可改用 `/v1/responses`。`/connect` 保存 GPT-5/6、o3/o4、codex 模型时默认写入 `"api":"responses"`，其余模型保持 `"chat"`；`/responses` 返回 404 或 405 时，本次会话内改走 `/chat/completions` 重试并记住该选择。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
 
 `key_file` 和 `key_env` 只能选一个。文件路径必须是绝对路径或以 `~/` 开头。仅接受硬链接数为 1 的普通文件，组和其他用户不能有任何权限，建议设为 `0600` 或 `0400`。路径中不允许符号链接。文件最多 4096 字节，去掉首尾换行后必须是非空的合法 HTTP 头值。`no_proxy` 默认 `false`，设为 `true` 可跳过宿主代理直连模型服务。
 
@@ -168,9 +170,9 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 | `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。写入范围由 `sandbox` 单独控制。 |
 | `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
 
-文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 64 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
+文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 256 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
 
-`--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`。默认 `none` 省略 `reasoning_effort`。
+`--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`，优先于配置文件和模型推断。实时会话中 `/effort 级别`（`/variants 级别` 同）立即生效，并保存到当前配置的 `effort`；未通过配置连接（`--model`、`LYON_RUST_MODEL`）时保存到 `profiles.json` 顶层的 `effort`，重启后沿用，保存失败时会话内仍生效并提示原因。取值顺序为配置的 `effort`、顶层 `effort`、按模型推断：模型 ID 含 GPT-5/6、o1/o3/o4、codex、R1、QwQ、thinking 等推理模型时为 `high`，其余为 `none`（省略 `reasoning_effort`）。`/models`、`/connect` 切换后按新配置重新取值。
 
 ## 查看实时过程
 

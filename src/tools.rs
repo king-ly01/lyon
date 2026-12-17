@@ -27,6 +27,7 @@ use {
 };
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const FILE_LIMIT: usize = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
 const SCAN_LIMIT: usize = 50_000;
 const DEPTH_LIMIT: usize = 64;
@@ -190,7 +191,7 @@ impl Tools {
         let mut specs = vec![
             (
                 "read_file",
-                "Read a UTF-8 text file within the opted-in root (64 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly.",
+                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly.",
                 json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ),
@@ -483,7 +484,7 @@ impl Tools {
                 if start.is_some() || end.is_some() {
                     return numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX));
                 }
-                let (bytes, over) = read_up_to(&file, OUTPUT_LIMIT)?;
+                let (bytes, over) = read_up_to(&file, FILE_LIMIT)?;
                 if over {
                     return Err("file exceeds output limit".into());
                 }
@@ -981,7 +982,7 @@ fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
             if at_start {
                 write!(output, "{number}: ")?;
             }
-            if output.len() + length > OUTPUT_LIMIT {
+            if output.len() + length > FILE_LIMIT {
                 return Err("file exceeds output limit".into());
             }
             output.extend_from_slice(&chunk[..length]);
@@ -995,7 +996,7 @@ fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
     if !at_start && !output.is_empty() {
         output.push(b'\n');
     }
-    if output.len() > OUTPUT_LIMIT {
+    if output.len() > FILE_LIMIT {
         return Err("file exceeds output limit".into());
     }
     Ok(String::from_utf8(output)?)
@@ -1912,7 +1913,7 @@ mod tests {
     async fn output_and_write_sizes_are_bounded() {
         let root = Root::new();
         let tools = root.tools(true, true);
-        std::fs::write(root.0.join("large"), vec![b'a'; OUTPUT_LIMIT + 1]).unwrap();
+        std::fs::write(root.0.join("large"), vec![b'a'; FILE_LIMIT + 1]).unwrap();
         assert!(
             call(&tools, "read_file", json!({"path":"large"}))
                 .await
@@ -1933,13 +1934,22 @@ mod tests {
                 .await
                 .is_err()
         );
-        std::fs::write(root.0.join("lines"), "\n".repeat(OUTPUT_LIMIT)).unwrap();
+        std::fs::create_dir(root.0.join("crowded")).unwrap();
+        let stem = "n".repeat(250);
+        for index in 0..=OUTPUT_LIMIT / 256 {
+            std::fs::write(root.0.join("crowded").join(format!("{stem}{index:04}")), "").unwrap();
+        }
+        let error = call(&tools, "list_dir", json!({"path":"crowded"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        std::fs::write(root.0.join("lines"), "\n".repeat(FILE_LIMIT)).unwrap();
         assert_eq!(
             call(&tools, "read_file", json!({"path":"lines"}))
                 .await
                 .unwrap()
                 .len(),
-            OUTPUT_LIMIT
+            FILE_LIMIT
         );
         let error = call(&tools, "read_file", json!({"path":"lines", "start_line":1}))
             .await
@@ -1962,23 +1972,42 @@ mod tests {
         let root = Root::new();
         std::fs::write(
             root.0.join("long"),
-            format!("{}\ntail", "a".repeat(OUTPUT_LIMIT + 1)),
+            format!("{}\ntail", "a".repeat(FILE_LIMIT - 5)),
         )
         .unwrap();
+        let tools = root.tools(false, false);
         assert_eq!(
-            call(
-                &root.tools(false, false),
-                "read_file",
-                json!({"path":"long","start_line":2})
-            )
-            .await
-            .unwrap(),
+            call(&tools, "read_file", json!({"path":"long"}))
+                .await
+                .unwrap()
+                .len(),
+            FILE_LIMIT
+        );
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"long","start_line":2}))
+                .await
+                .unwrap(),
+            "2: tail\n"
+        );
+        std::fs::write(
+            root.0.join("over"),
+            format!("{}\ntail", "a".repeat(FILE_LIMIT - 4)),
+        )
+        .unwrap();
+        assert!(
+            call(&tools, "read_file", json!({"path":"over"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"over","start_line":2}))
+                .await
+                .unwrap(),
             "2: tail\n"
         );
         std::fs::write(root.0.join("lines.txt"), "one\ntwo\nthree\nfour\n").unwrap();
         std::fs::write(root.0.join("bare.txt"), "a\nb").unwrap();
         std::fs::write(root.0.join("empty.txt"), "").unwrap();
-        let tools = root.tools(false, false);
         assert_eq!(
             call(&tools, "read_file", json!({"path":"lines.txt"}))
                 .await
