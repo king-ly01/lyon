@@ -177,7 +177,7 @@ struct Args {
     #[arg(long,conflicts_with_all=["db","batch","prompt","latest","list","replay_limit"])]
     import: Option<PathBuf>,
     /// 自动压缩的上下文字节阈值，0 关闭
-    #[arg(long, default_value_t = 196608)]
+    #[arg(long, default_value_t = 786432)]
     compact_bytes: usize,
     /// 允许模型并发委派的子任务数，0 关闭
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u16).range(0..=2048))]

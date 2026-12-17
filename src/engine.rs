@@ -1554,7 +1554,10 @@ impl Engine {
             let _permit = self.inner.permits.acquire().await?;
             let (sink, mut rx) = mpsc::channel(16);
             let mut model = self.model();
-            model.effort = self.effort;
+            model.effort = match self.effort {
+                crate::Effort::None => crate::Effort::None,
+                _ => crate::Effort::Low,
+            };
             let completion = model.complete_with_usage(&messages, &[], &sink);
             tokio::pin!(completion);
             loop {
