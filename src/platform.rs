@@ -242,6 +242,92 @@ mod raw {
         fn nt_resume_process(process: *mut c_void) -> i32;
     }
 
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        #[link_name = "RegGetValueW"]
+        fn reg_get_value_w(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            data_type: *mut u32,
+            data: *mut c_void,
+            data_len: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x8000_0001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+    pub(super) fn system_proxy() -> Option<String> {
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let enable_name = wide("ProxyEnable");
+        let mut enabled: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            reg_get_value_w(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                enable_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut enabled as *mut u32).cast::<c_void>(),
+                &mut len,
+            )
+        };
+        if status != 0 || enabled == 0 {
+            return None;
+        }
+        let server_name = wide("ProxyServer");
+        let mut bytes: u32 = 0;
+        let status = unsafe {
+            reg_get_value_w(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                server_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != 0 || bytes == 0 || bytes > 8192 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut out_bytes = (buf.len() * 2) as u32;
+        let status = unsafe {
+            reg_get_value_w(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                server_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut out_bytes,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let units = (out_bytes as usize) / 2;
+        let trimmed = buf
+            .get(..units)
+            .unwrap_or(&buf)
+            .iter()
+            .copied()
+            .take_while(|&u| u != 0)
+            .collect::<Vec<_>>();
+        let raw = String::from_utf16(&trimmed).ok()?;
+        super::parse_windows_proxy_server(&raw)
+    }
+
     /// A job object that ends every process in it once its last handle closes, with
     /// the suspended `child` assigned as its first process and resumed only after
     /// assignment succeeds. Returns `None` if any step fails so callers fail closed
@@ -1146,6 +1232,153 @@ fn plain(text: &str) -> String {
     }
 }
 
+/// Returns the OS system proxy URL when enabled and no explicit proxy environment variable
+/// (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`) is set:
+/// - Windows: WinINET registry (`HKCU\...\Internet Settings`)
+/// - Linux: GNOME / desktop `gsettings` (`org.gnome.system.proxy`)
+/// - macOS: `scutil --proxy`
+pub fn system_proxy_url() -> Option<String> {
+    if [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        raw::system_proxy()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_system_proxy()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_system_proxy()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_system_proxy() -> Option<String> {
+    let read = |schema: &str, key: &str| -> Option<String> {
+        let out = std::process::Command::new("gsettings")
+            .args(["get", schema, key])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .to_owned(),
+        )
+    };
+    if read("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
+        return None;
+    }
+    for (sub, scheme) in [
+        ("org.gnome.system.proxy.https", "http"),
+        ("org.gnome.system.proxy.http", "http"),
+        ("org.gnome.system.proxy.socks", "socks5h"),
+    ] {
+        let host = read(sub, "host").unwrap_or_default();
+        let port: u16 = read(sub, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
+        if !host.is_empty() && !host.chars().any(char::is_control) && port > 0 {
+            return Some(format!("{scheme}://{host}:{port}"));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_proxy() -> Option<String> {
+    let out = std::process::Command::new("scutil")
+        .arg("--proxy")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_scutil_proxy(raw: &str) -> Option<String> {
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim(), v.trim());
+        }
+    }
+    let pick = |enable_key: &str, host_key: &str, port_key: &str, scheme: &str| -> Option<String> {
+        if map.get(enable_key).copied() != Some("1") {
+            return None;
+        }
+        let host = map.get(host_key).copied().filter(|h| !h.is_empty())?;
+        let port: u16 = map.get(port_key)?.parse().ok()?;
+        (port > 0).then(|| format!("{scheme}://{host}:{port}"))
+    };
+    pick("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http")
+        .or_else(|| pick("HTTPEnable", "HTTPProxy", "HTTPPort", "http"))
+        .or_else(|| pick("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"))
+}
+
+/// Parses a Windows `ProxyServer` registry value (`host:port`, `http://host:port`, or
+/// `http=host:port;https=host:port;socks=host:port`) into a proxy URL suitable for `reqwest`.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let normalize = |addr: &str, default_scheme: &str| -> Option<String> {
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return None;
+        }
+        if addr.contains("://") {
+            Some(addr.to_owned())
+        } else {
+            Some(format!("{default_scheme}://{addr}"))
+        }
+    };
+    if !raw.contains('=') {
+        return normalize(raw, "http");
+    }
+    let mut https = None;
+    let mut http = None;
+    let mut socks = None;
+    for part in raw.split(';') {
+        let Some((scheme, addr)) = part.split_once('=') else {
+            continue;
+        };
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "https" => https = normalize(addr, "http"),
+            "http" => http = normalize(addr, "http"),
+            "socks" | "socks5" => socks = normalize(addr, "socks5h"),
+            _ => (),
+        }
+    }
+    https.or(http).or(socks)
+}
+
 /// The user's home directory.
 #[cfg(unix)]
 pub fn home() -> Option<PathBuf> {
@@ -1537,5 +1770,29 @@ mod display_tests {
         assert_eq!(display_path(Path::new(r"\\?\C:\Users\x")), r"C:\Users\x");
         assert_eq!(display_path(Path::new("/home/me")), "/home/me");
         assert_eq!(display_path(Path::new("")), "");
+    }
+
+    #[test]
+    fn windows_proxy_server_parses_plain_and_protocol_forms() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(parse_windows_proxy_server(""), None);
+        assert_eq!(
+            parse_macos_scutil_proxy(
+                "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n}\n"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
     }
 }
