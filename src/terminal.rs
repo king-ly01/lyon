@@ -3734,7 +3734,14 @@ fn enqueue(
     text: String,
 ) -> Result<()> {
     if let SessionPeer::Attached { client, .. } = peer {
-        client.submit(text);
+        if !client.submit(text.clone()) {
+            state.draft = text;
+            state.cursor = state.draft.len();
+            failure(
+                out,
+                crate::t!("宿主队列已满或连接已断开；输入已保留，请稍后重试。"),
+            )?;
+        }
         return Ok(());
     }
     if queue.len() >= 8 {
@@ -5778,6 +5785,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         )?;
                         line(&mut out, crate::t!("已向终端发送复制请求。"))?;
                     }
+                }
+                Command::Compact
+                | Command::Plan
+                | Command::Goal
+                | Command::Swarm
+                | Command::Review
+                    if peer.is_attached() =>
+                {
+                    return Err(
+                        crate::t!("当前为附着终端，请在宿主终端执行该命令或退出附着后重试。")
+                            .into(),
+                    );
                 }
                 Command::Compact => {
                     let id = chat.id.clone().ok_or_else(|| crate::t!("尚无当前会话"))?;

@@ -503,8 +503,27 @@ impl SessionClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn submit(&self, prompt: String) {
-        self.post_json("/prompt", json!({ "text": prompt }));
+    pub fn submit(&self, prompt: String) -> bool {
+        let client = self.client.clone();
+        let url = format!("{}/prompt", self.base_url);
+        let token = self.token.clone();
+        let closed = self.closed.clone();
+        self.runtime.block_on(async move {
+            match client
+                .post(url)
+                .bearer_auth(token)
+                .timeout(CMD_TIMEOUT)
+                .json(&json!({ "text": prompt }))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.status().is_success(),
+                Err(_) => {
+                    closed.store(true, Ordering::Release);
+                    false
+                }
+            }
+        })
     }
 
     pub fn approve(&self, id: u64, decision: Decision) {
@@ -639,7 +658,7 @@ async fn events_handler(
     if !authorized(&headers, &state.token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let mut rx = state.tx.subscribe();
+    let rx = state.tx.subscribe();
     let replay: Vec<(u64, WireEvent)> = if let Ok(snap) = state.snapshot.lock() {
         let mut list = Vec::with_capacity(snap.turn_events.len() + 2);
         list.push((
@@ -677,15 +696,14 @@ async fn events_handler(
         Vec::new()
     };
 
-    let stream = async_stream_events(replay, &mut rx);
+    let stream = async_stream_events(replay, rx);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 fn async_stream_events(
     replay: Vec<(u64, WireEvent)>,
-    rx: &mut broadcast::Receiver<(u64, WireEvent)>,
+    mut rx: broadcast::Receiver<(u64, WireEvent)>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
-    let mut rx = rx.resubscribe();
     let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     tokio::spawn(async move {
         let mut last_replayed = 0u64;

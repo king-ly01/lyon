@@ -9,6 +9,8 @@ pub(crate) struct Tree {
     root: PathBuf,
     path: PathBuf,
     branch: String,
+    base: String,
+    checked_out: bool,
     keep: bool,
 }
 
@@ -48,13 +50,16 @@ pub(crate) fn create(root: &Path, count: usize) -> Result<Vec<Tree>> {
             let _ = std::fs::remove_dir(&path);
             return Err(error);
         }
-        let tree = Tree {
+        let mut tree = Tree {
             root: root.to_owned(),
             path,
             branch,
+            base: base.trim().to_owned(),
+            checked_out: false,
             keep: false,
         };
         git(root, &["worktree", "add", tree.location(), &tree.branch])?;
+        tree.checked_out = true;
         trees.push(tree);
     }
     Ok(trees)
@@ -102,11 +107,25 @@ impl Tree {
             self.location()
         ))
     }
+    fn is_confirmed_clean(&self) -> bool {
+        let Ok(status) = git(&self.path, &["status", "--porcelain", "--untracked-files=all"])
+        else {
+            return false;
+        };
+        if !status.trim().is_empty() {
+            return false;
+        }
+        let Ok(ahead) = git(&self.path, &["rev-list", "--count", "HEAD", "--not", &self.base])
+        else {
+            return false;
+        };
+        ahead.trim() == "0"
+    }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        if !self.keep {
+        if !self.keep && (!self.checked_out || self.is_confirmed_clean()) {
             let _ = git(
                 &self.root,
                 &["worktree", "remove", "--force", "--force", self.location()],

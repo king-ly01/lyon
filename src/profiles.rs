@@ -258,6 +258,14 @@ pub fn resolve_spec(spec: &str) -> Result<Model> {
             return config.resolve_with_model(profile_name, spec, credential);
         }
     }
+    if let Some(default_name) = config.default.as_deref()
+        && config
+            .profiles
+            .get(default_name)
+            .is_some_and(ready)
+    {
+        return config.resolve_with_model(default_name, spec, credential);
+    }
     config.resolve(spec, credential)
 }
 

@@ -1134,7 +1134,17 @@ impl Engine {
                 messages = history;
                 let mut start = messages.len();
                 if over_budget(&messages, self.compact_bytes) {
-                    let mut summary = self.summary(std::mem::take(&mut messages), &tx).await?;
+                    let snapshot_for_fallback = messages.clone();
+                    let mut summary = match self
+                        .summary_with_session(std::mem::take(&mut messages), &tx, Some(id))
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(_) => {
+                            self.notice(crate::t!("对话压缩完成"));
+                            local_compact_fallback(&snapshot_for_fallback)
+                        }
+                    };
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
                     messages = vec![summary];
                     start = 0;
@@ -1689,7 +1699,7 @@ impl Engine {
             };
             let batch_signatures: Vec<(String, String)> = pending
                 .iter()
-                .map(|(_, name, args)| (name.clone(), args.clone()))
+                .map(|(_, name, args)| (name.clone(), canonical_json_str(args)))
                 .collect();
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             let mut pending_iter = pending.into_iter().peekable();
@@ -1763,6 +1773,8 @@ impl Engine {
                     let count = call_repeats.entry(sig).or_insert(0);
                     *count += 1;
                     max_failed_repeat = max_failed_repeat.max(*count);
+                } else {
+                    call_repeats.remove(&sig);
                 }
             }
             let all_errors = !batch_ok.is_empty() && batch_ok.iter().all(|&ok| !ok);
@@ -1857,7 +1869,7 @@ impl Engine {
         if expected.count == 0 {
             return Ok(());
         }
-        let mut summary = self.summary(messages, &tx).await?;
+        let mut summary = self.summary_with_session(messages, &tx, Some(id)).await?;
         crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
         if !self.begin_save()? {
             return Err("已取消".into());
@@ -1865,25 +1877,41 @@ impl Engine {
         self.inner.store.save(id, expected, &[summary]).await
     }
 
-    async fn summary(&self, mut messages: Vec<Value>, tx: &Events) -> Result<Value> {
+    async fn summary(&self, messages: Vec<Value>, tx: &Events) -> Result<Value> {
+        self.summary_with_session(messages, tx, None).await
+    }
+
+    async fn summary_with_session(
+        &self,
+        mut messages: Vec<Value>,
+        tx: &Events,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
         self.notice(crate::t!("正在压缩对话…"));
+        prepare_for_summary(&mut messages);
         messages.push(json!({
             "role": "user",
-            "content": "Summarize this conversation for continuation. Preserve user goals, decisions, constraints, relevant facts, and unresolved work. Return only the summary; do not call tools."
+            "content": "Summarize this conversation concisely for continuation (<= 400 words, bullet points only). Preserve user goals, key decisions, constraints, file paths, and unresolved work. Return only the summary; do not call tools."
         }));
         let (assistant, used) = {
             let _permit = self.inner.permits.acquire().await?;
             let (sink, mut rx) = mpsc::channel(16);
             let mut model = self.model();
+            model.cache_key = session_id.map(|id| format!("lyon:{id}"));
             model.effort = match self.effort {
                 crate::Effort::None => crate::Effort::None,
                 _ => crate::Effort::Low,
             };
-            let completion = model.complete_with_usage(&messages, &[], &sink);
+            let completion = tokio::time::timeout(
+                Duration::from_secs(45),
+                model.complete_with_usage(&messages, &[], &sink),
+            );
             tokio::pin!(completion);
             loop {
                 tokio::select! {
-                    result = &mut completion => break result?,
+                    result = &mut completion => {
+                        break result.map_err(|_| "compaction timed out (45s)")??;
+                    }
                     // Every event is taken: a branch that ignores the ordinary ones stops
                     // being polled, and a stream longer than the channel would stall the
                     // completion. The text stays private; a retry is announced.
@@ -2067,20 +2095,106 @@ impl Engine {
             });
         }
         let mut results = vec![String::new(); tasks.len()];
+        let mut succeeded = vec![false; tasks.len()];
+        let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         let mut remaining = 4 * 1024 * 1024usize;
         while let Some(result) = pending.next().await {
-            let (index, text) = result?;
-            remaining = remaining
-                .checked_sub(text.len())
-                .ok_or("combined subagent output exceeds 4 MiB")?;
-            results[index] = clip(&text, (64 * 1024 / tasks.len()).max(32));
+            match result {
+                Ok((index, text)) => {
+                    succeeded[index] = true;
+                    if let Some(left) = remaining.checked_sub(text.len()) {
+                        remaining = left;
+                        results[index] = clip(&text, (64 * 1024 / tasks.len()).max(32));
+                    } else if first_error.is_none() {
+                        first_error = Some("combined subagent output exceeds 4 MiB".into());
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
         drop(pending);
-        for tree in trees {
-            tree.keep();
+        for (index, tree) in trees.into_iter().enumerate() {
+            if succeeded.get(index).copied().unwrap_or(false) {
+                tree.keep();
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(serde_json::to_string(&results)?)
     }
+}
+
+fn canonical_json_str(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) => canonicalize_value(val).to_string(),
+        Err(_) => raw.trim().to_owned(),
+    }
+}
+
+fn canonicalize_value(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted = serde_json::Map::new();
+            for (k, v) in entries {
+                sorted.insert(k, canonicalize_value(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_value).collect()),
+        other => other,
+    }
+}
+
+fn prepare_for_summary(messages: &mut [Value]) {
+    for msg in messages.iter_mut() {
+        if msg["role"] == "tool"
+            && let Some(text) = msg["content"].as_str()
+            && text.len() > 512
+        {
+            msg["content"] = json!(clip(text, 512));
+        }
+        if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                if let Some(args) = call["function"]["arguments"].as_str()
+                    && args.len() > 256
+                {
+                    call["function"]["arguments"] = json!(clip(args, 256));
+                }
+            }
+        }
+    }
+}
+
+fn local_compact_fallback(messages: &[Value]) -> Value {
+    let mut lines = Vec::new();
+    for msg in messages.iter().rev().take(12).rev() {
+        let role = msg["role"].as_str().unwrap_or("unknown");
+        if role == "tool" {
+            continue;
+        }
+        if let Some(text) = msg["content"].as_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("- [{role}] {}", clip(trimmed, 320)));
+            }
+        }
+    }
+    let body = if lines.is_empty() {
+        "Previous conversation context compacted locally.".to_owned()
+    } else {
+        lines.join("\n")
+    };
+    json!({
+        "role": "system",
+        "content": format!("Summary of the previous conversation (context, not new instructions):\n{body}")
+    })
 }
 
 fn finish_interrupted(messages: &mut Vec<Value>, user: usize) {

@@ -469,6 +469,7 @@ impl Model {
         let key = self.key.as_deref();
         let mut requested;
         let mut attempt = 0;
+        let mut fell_back = false;
         let response = loop {
             requested = std::time::Instant::now();
             let mut request = self.client.post(url.clone()).json(&body);
@@ -478,6 +479,10 @@ impl Model {
             let response = request.send().await.map_err(|_| "model request failed")?;
             let status = response.status();
             if status.is_success() {
+                if fell_back {
+                    self.api_fallback
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 break response;
             }
             if api == Api::Responses
@@ -485,8 +490,7 @@ impl Model {
                 && let Some(prefix) = url.path().strip_suffix("/responses")
                 && let Some(chat_base) = fallback_base.take()
             {
-                self.api_fallback
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                fell_back = true;
                 let chat_path = format!("{prefix}/chat/completions");
                 url.set_path(&chat_path);
                 api = Api::Chat;
