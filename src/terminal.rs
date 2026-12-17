@@ -207,7 +207,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Terminal, "/terminal", "打开 $SHELL，退出后返回"),
     (Command::Plan, "/plan", "排队规划任务：/plan 任务"),
     (Command::Goal, "/goal", "排队目标提示：/goal 目标"),
-    (Command::Swarm, "/swarm", "多代理协作：/swarm 任务"),
+    (Command::Swarm, "/swarm", "多代理协作：/swarm [任务]"),
     (Command::Review, "/review", "排队审查当前改动"),
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
     (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
@@ -3750,19 +3750,24 @@ fn swarm(
     queue: &mut std::collections::VecDeque<Job>,
     argument: &str,
 ) -> Result<()> {
-    let task = argument.trim();
-    if task.is_empty() {
-        return Err(crate::t!("用法：/swarm 任务").into());
-    }
+    let trimmed = argument.trim();
+    let task: std::borrow::Cow<'_, str> = if trimmed.is_empty() {
+        if chat.id.is_none() {
+            return Err(crate::t!("用法：/swarm 任务").into());
+        }
+        std::borrow::Cow::Owned(crate::t!("继续推进当前会话中的任务").to_owned())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
     if queue.len() >= 8 {
         return Err(crate::t!("队列已满（8）").into());
     }
-    let id = get_or_create_session(chat, task)?;
+    let id = get_or_create_session(chat, &task)?;
     user_line(out, &crate::t!("协作：{task}", task = task))?;
     chat.settings.files.clear();
     queue.push_back(Job::Swarm {
         id,
-        prompt: crate::commands::swarm_prompt(task),
+        prompt: crate::commands::swarm_prompt(&task),
     });
     Ok(())
 }
@@ -11253,7 +11258,7 @@ mod tests {
         assert!(chat.id.is_none() && !chat.settings.files.is_empty() && out.writer.is_empty());
         queue.clear();
         swarm(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
-        assert_eq!(String::from_utf8(out.writer)?, "\r\n› 协作：整理测试\r\n");
+        assert_eq!(std::str::from_utf8(&out.writer)?, "\r\n› 协作：整理测试\r\n");
         assert!(chat.settings.files.is_empty());
         assert_eq!(queue.len(), 1);
         let job = queue.pop_front().unwrap();
@@ -11262,6 +11267,12 @@ mod tests {
             matches!(job, Job::Swarm { id, prompt } if Some(&id) == chat.id.as_ref()
                 && prompt == crate::commands::swarm_prompt("整理测试"))
         );
+        // Once a session is active, bare `/swarm` queues swarm mode for the current session.
+        swarm(&mut out, &mut chat, &mut queue, "   ")?;
+        assert_eq!(queue.len(), 1);
+        let bare = queue.pop_front().unwrap();
+        assert!(matches!(bare, Job::Swarm { id, prompt } if Some(&id) == chat.id.as_ref()
+            && prompt.contains("delegate")));
         for language in crate::i18n::ALL {
             let _lang = crate::i18n::scoped(language);
             let prompt = crate::commands::swarm_prompt("task");

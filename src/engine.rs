@@ -1273,8 +1273,12 @@ impl Engine {
         let mut call_ids = HashSet::new();
         let mut model = self.model();
         model.effort = self.effort;
+        model.cache_key = session.map(|id| format!("lyon:{id}"));
         if let Some(local) = &self.local {
-            model.project = crate::context::system(&local.root);
+            let root = local.root.clone();
+            model.project = tokio::task::spawn_blocking(move || crate::context::system(&root))
+                .await
+                .unwrap_or_default();
             // A delegated subagent has no `local` and keeps its own instructions and effort.
             if let Some(agent) = &self.agent {
                 model.project.push_str(&format!(
@@ -1421,12 +1425,28 @@ impl Engine {
             }
             latest = messages.len();
             messages.push(assistant);
-            let parallel = pending.len() > 1
-                && self.hooks.is_empty()
-                && pending.iter().all(|(_, name, _)| {
-                    matches!(name.as_str(), "read_tasks" | "recall_memory")
-                        || (READ_TOOLS.contains(&name.as_str()) && levels.read == Level::Allow)
+            let read_preapproved = levels.read == Level::Allow
+                || session.is_some_and(|s| {
+                    self.inner
+                        .grants
+                        .lock()
+                        .unwrap()
+                        .contains(&(s.to_owned(), "read".to_owned()))
                 });
+            let web_preapproved = levels.web == Level::Allow
+                || session.is_some_and(|s| {
+                    self.inner
+                        .grants
+                        .lock()
+                        .unwrap()
+                        .contains(&(s.to_owned(), "web".to_owned()))
+                });
+            let is_parallel_safe = |name: &str| -> bool {
+                self.hooks.is_empty()
+                    && (matches!(name, "read_tasks" | "recall_memory")
+                        || (READ_TOOLS.contains(&name) && read_preapproved)
+                        || (matches!(name, "web_fetch" | "web_search") && web_preapproved))
+            };
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
@@ -1606,26 +1626,37 @@ impl Engine {
                 .map(|(_, name, args)| (name.clone(), args.clone()))
                 .collect();
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
-            if parallel {
-                let start = messages.len();
-                messages.resize(start + pending.len(), Value::Null);
-                let (history, slots) = messages.split_at_mut(start);
-                let batches = futures_util::future::try_join_all(
-                    pending
-                        .into_iter()
-                        .zip(slots)
-                        .map(|(call, slot)| execute(call, None, history, slot)),
-                )
-                .await?;
-                for (ok, imgs) in batches {
-                    batch_ok.push(ok);
-                    attachments.extend(imgs);
-                }
-            } else {
-                for call in pending {
+            let mut pending_iter = pending.into_iter().peekable();
+            while let Some(first) = pending_iter.next() {
+                if is_parallel_safe(&first.1)
+                    && pending_iter
+                        .peek()
+                        .is_some_and(|next| is_parallel_safe(&next.1))
+                {
+                    let mut wave = vec![first];
+                    while let Some(next) = pending_iter.peek() {
+                        if !is_parallel_safe(&next.1) {
+                            break;
+                        }
+                        wave.push(pending_iter.next().unwrap());
+                    }
+                    let start = messages.len();
+                    messages.resize(start + wave.len(), Value::Null);
+                    let (history, slots) = messages.split_at_mut(start);
+                    let batches = futures_util::future::try_join_all(
+                        wave.into_iter()
+                            .zip(slots)
+                            .map(|(call, slot)| execute(call, None, history, slot)),
+                    )
+                    .await?;
+                    for (ok, imgs) in batches {
+                        batch_ok.push(ok);
+                        attachments.extend(imgs);
+                    }
+                } else {
                     messages.push(Value::Null);
                     let (slot, history) = messages.split_last_mut().unwrap();
-                    let (ok, imgs) = execute(call, registry.as_deref(), history, slot).await?;
+                    let (ok, imgs) = execute(first, registry.as_deref(), history, slot).await?;
                     batch_ok.push(ok);
                     attachments.extend(imgs);
                 }

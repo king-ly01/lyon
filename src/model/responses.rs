@@ -1,7 +1,12 @@
 use super::*;
 
 /// Only the wire format changes. History, persisted messages and the tool loop stay in chat form.
-pub(super) fn convert(body: &mut Value, tools: &[Value], effort: crate::Effort) -> Result<()> {
+pub(super) fn convert(
+    body: &mut Value,
+    tools: &[Value],
+    effort: crate::Effort,
+    cache_key: Option<&str>,
+) -> Result<()> {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     let messages = body.as_object_mut().unwrap().remove("messages").unwrap();
@@ -64,6 +69,9 @@ pub(super) fn convert(body: &mut Value, tools: &[Value], effort: crate::Effort) 
         body["instructions"] = json!(instructions.join("\n\n"));
     }
     body["store"] = json!(false);
+    if let Some(key) = cache_key.filter(|k| !k.is_empty()) {
+        body["prompt_cache_key"] = json!(key);
+    }
     if effort != crate::Effort::None {
         body["reasoning"] = json!({"effort":crate::label(effort)});
     }

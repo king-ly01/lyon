@@ -261,8 +261,11 @@ impl std::error::Error for Status {}
 #[derive(Clone)]
 pub struct Model {
     api: Api,
+    /// Set once a `/responses` endpoint answers 404/405 so subsequent steps skip the doomed RTT.
+    api_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub profile: Option<String>,
     pub(crate) project: String,
+    pub(crate) cache_key: Option<String>,
     client: Client,
     url: Url,
     pub(crate) key: Option<String>,
@@ -302,8 +305,10 @@ impl Model {
         let client = build_client(&url, key.is_some(), no_proxy, Duration::from_secs(300))?;
         Ok(Self {
             api,
+            api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             profile: None,
             project: String::new(),
+            cache_key: None,
             client,
             url,
             key,
@@ -432,8 +437,17 @@ impl Model {
         if self.plan {
             history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
-        let build_body = |api: Api| -> Result<Value> {
-            let mut body = base_body.clone();
+        let (mut api, mut url) = if self.api == Api::Responses
+            && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(prefix) = self.url.path().strip_suffix("/responses")
+        {
+            let mut chat_url = self.url.clone();
+            chat_url.set_path(&format!("{prefix}/chat/completions"));
+            (Api::Chat, chat_url)
+        } else {
+            (self.api, self.url.clone())
+        };
+        let build_body = |api: Api, mut body: Value| -> Result<Value> {
             match api {
                 Api::Chat => {
                     if self.effort != crate::Effort::None {
@@ -443,13 +457,14 @@ impl Model {
                         body["tools"] = json!(tools);
                     }
                 }
-                Api::Responses => responses::convert(&mut body, tools, self.effort)?,
+                Api::Responses => {
+                    responses::convert(&mut body, tools, self.effort, self.cache_key.as_deref())?
+                }
             }
             Ok(body)
         };
-        let mut api = self.api;
-        let mut url = self.url.clone();
-        let mut body = build_body(api)?;
+        let mut fallback_base = (api == Api::Responses).then(|| base_body.clone());
+        let mut body = build_body(api, base_body)?;
         let key = self.key.as_deref();
         let mut requested;
         let mut attempt = 0;
@@ -467,11 +482,14 @@ impl Model {
             if api == Api::Responses
                 && matches!(status.as_u16(), 404 | 405)
                 && let Some(prefix) = url.path().strip_suffix("/responses")
+                && let Some(chat_base) = fallback_base.take()
             {
+                self.api_fallback
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 let chat_path = format!("{prefix}/chat/completions");
                 url.set_path(&chat_path);
                 api = Api::Chat;
-                body = build_body(Api::Chat)?;
+                body = build_body(Api::Chat, chat_base)?;
                 continue;
             }
             let retry_after = response
@@ -681,6 +699,10 @@ fn build_client(
 ) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout);
     if no_proxy || (authenticated && url.scheme() == "http") {
@@ -2475,5 +2497,115 @@ mod tests {
         let result = target.as_str().unwrap();
         assert!(result.starts_with("0,1,2,"));
         assert!(result.ends_with(",1998,1999,"));
+    }
+
+    #[tokio::test]
+    async fn responses_404_fallback_is_cached_across_subsequent_calls() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_bg = Arc::clone(&paths);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = socket.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                paths_bg.lock().unwrap().push(path.clone());
+                if path.ends_with("/responses") {
+                    let body = r#"{"error":{"message":"not found"}}"#;
+                    write!(
+                        socket,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                } else {
+                    let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let mut model =
+            Model::configure(&format!("{base}/v1"), None, "gpt-6.3-astra", true, Api::Responses)
+                .unwrap();
+        model.cache_key = Some("lyon:sess-1".into());
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let first = model
+            .complete(&[json!({"role":"user","content":"step 1"})], &[], &tx)
+            .await
+            .unwrap();
+        assert_eq!(first["content"], "ok");
+        // Second call (even on a clone!) must go straight to /chat/completions without hitting /responses again.
+        let cloned = model.clone();
+        let second = cloned
+            .complete(&[json!({"role":"user","content":"step 2"})], &[], &tx)
+            .await
+            .unwrap();
+        assert_eq!(second["content"], "ok");
+        handle.join().unwrap();
+        assert_eq!(
+            *paths.lock().unwrap(),
+            vec![
+                "/v1/responses",
+                "/v1/chat/completions",
+                "/v1/chat/completions"
+            ]
+        );
+    }
+
+    #[test]
+    fn responses_convert_includes_prompt_cache_key_when_set() {
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        });
+        responses::convert(&mut body, &[], crate::Effort::None, Some("lyon:abc")).unwrap();
+        assert_eq!(body["prompt_cache_key"], "lyon:abc");
     }
 }
