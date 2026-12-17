@@ -85,6 +85,7 @@ const WRITE_TOOLS: [&str; 3] = ["write_file", "edit_file", "apply_patch"];
 /// The ordered stream of model deltas, thoughts and tool progress for one turn.
 type Events = mpsc::Sender<Event>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Once,
     Session,
@@ -1276,6 +1277,8 @@ impl Engine {
         let mut window: Option<Vec<Value>> = None;
         let mut latest = user + 1;
         let mut summary_failed = false;
+        let mut call_repeats: HashMap<(String, String), usize> = HashMap::new();
+        let mut consecutive_errors: usize = 0;
         for step in 0..MAX_STEPS {
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
@@ -1328,8 +1331,40 @@ impl Engine {
                         .push(json!({"role":"user","content":std::mem::take(&mut attachments)}));
                     &attached
                 };
-                let (mut assistant, used) =
-                    model.complete_with_usage(history, &definitions, tx).await?;
+                let (tee_tx, mut tee_rx) = mpsc::channel::<Event>(32);
+                let forward_tx = tx.clone();
+                let thinking_task = tokio::spawn(async move {
+                    let mut thought = String::new();
+                    const THINKING_LIMIT: usize = 16 * 1024;
+                    while let Some(ev) = tee_rx.recv().await {
+                        if let Event::Thinking(ref text) = ev
+                            && thought.len() < THINKING_LIMIT
+                        {
+                            let room = THINKING_LIMIT - thought.len();
+                            let slice = if text.len() <= room {
+                                text.as_str()
+                            } else {
+                                &text[..text.floor_char_boundary(room)]
+                            };
+                            thought.push_str(slice);
+                        }
+                        if forward_tx.send(ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    thought
+                });
+                let result = model
+                    .complete_with_usage(history, &definitions, &tee_tx)
+                    .await;
+                drop(tee_tx);
+                let captured_thinking = thinking_task.await.unwrap_or_default();
+                let (mut assistant, used) = result?;
+                if !captured_thinking.trim().is_empty()
+                    && let Some(obj) = assistant.as_object_mut()
+                {
+                    obj.insert("lyon_thinking".into(), json!(captured_thinking));
+                }
                 if has_images {
                     let images = crate::context::image_urls(history.last().unwrap());
                     crate::context::scrub_images(std::slice::from_mut(&mut assistant), &images);
@@ -1551,6 +1586,11 @@ impl Engine {
                     .await?;
                 Ok(images)
             };
+            let batch_signatures: Vec<(String, String)> = pending
+                .iter()
+                .map(|(_, name, args)| (name.clone(), args.clone()))
+                .collect();
+            let batch_start = messages.len();
             if parallel {
                 let start = messages.len();
                 messages.resize(start + pending.len(), Value::Null);
@@ -1569,6 +1609,47 @@ impl Engine {
                     let (slot, history) = messages.split_last_mut().unwrap();
                     attachments.extend(execute(call, registry.as_deref(), history, slot).await?);
                 }
+            }
+            let batch_results = &messages[batch_start..];
+            let mut max_failed_repeat = 0usize;
+            for (sig, res) in batch_signatures.into_iter().zip(batch_results.iter()) {
+                let failed = res["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("error:"));
+                if failed {
+                    let count = call_repeats.entry(sig).or_insert(0);
+                    *count += 1;
+                    max_failed_repeat = max_failed_repeat.max(*count);
+                }
+            }
+            let all_errors = !batch_results.is_empty()
+                && batch_results.iter().all(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("error:"))
+                });
+            if all_errors {
+                consecutive_errors += 1;
+            } else {
+                consecutive_errors = 0;
+            }
+            if max_failed_repeat >= 5 || consecutive_errors >= 8 {
+                if let Some(window) = &mut window {
+                    window.extend_from_slice(&messages[latest..]);
+                }
+                return Err(
+                    "检测到重复失败循环，已自动中止以避免无效耗时。请换一种方案或调整指令后重试。"
+                        .into(),
+                );
+            }
+            if (max_failed_repeat == 3 || consecutive_errors == 4)
+                && let Some(last_tool) = messages.last_mut()
+                && let Some(content) = last_tool["content"].as_str()
+            {
+                let steered = format!(
+                    "{content}\n[提示：检测到重复调用或连续工具失败，请勿继续重复相同尝试；请换一种思路排查根因，或直接向用户简明说明当前卡点。]"
+                );
+                last_tool["content"] = json!(steered);
             }
             if let Some(window) = &mut window {
                 window.extend_from_slice(&messages[latest..]);

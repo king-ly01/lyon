@@ -423,6 +423,7 @@ impl Model {
         for msg in history.iter_mut() {
             if let Some(obj) = msg.as_object_mut() {
                 obj.remove("lyon_elapsed_ms");
+                obj.remove("lyon_thinking");
             }
         }
         if !self.project.is_empty() {
@@ -601,6 +602,7 @@ impl Model {
                 obj.remove("reasoning");
                 obj.remove("thinking");
                 obj.remove("lyon_elapsed_ms");
+                obj.remove("lyon_thinking");
             }
             if let Some(text) = message["content"].as_str() {
                 send_text(tx, text).await?;

@@ -3232,20 +3232,96 @@ impl Reply {
 
 fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -> io::Result<()> {
     for message in messages {
-        let Some(text) = message["content"].as_str() else {
-            continue;
-        };
         match message["role"].as_str() {
-            Some("user") => user_line(out, text)?,
-            Some("assistant") if !text.is_empty() => {
-                let mut reply = Reply::default();
-                reply.write(out, text)?;
-                reply.finish(out)?;
+            Some("user") => {
+                if let Some(text) = message["content"].as_str() {
+                    user_line(out, text)?;
+                }
+            }
+            Some("assistant") => {
+                if let Some(thinking) = message["lyon_thinking"].as_str()
+                    && !thinking.trim().is_empty()
+                {
+                    let mut reply = Reply::default();
+                    let mut status = String::new();
+                    reply.update(out, Update::Thinking(thinking.to_owned()), &mut status)?;
+                    reply.finish(out)?;
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                        let brief = compact_tool_args(raw_args);
+                        let header = if brief.is_empty() {
+                            format!("● {name}")
+                        } else {
+                            format!("● {name} {brief}")
+                        };
+                        progress(out, &header)?;
+                    }
+                }
+                if let Some(text) = message["content"].as_str()
+                    && !text.is_empty()
+                {
+                    let mut reply = Reply::default();
+                    reply.write(out, text)?;
+                    reply.finish(out)?;
+                }
+            }
+            Some("tool") => {
+                if let Some(text) = message["content"].as_str()
+                    && !text.is_empty()
+                {
+                    let is_err = text.starts_with("error:");
+                    let mut shown = 0usize;
+                    for line_text in text.lines() {
+                        if line_text.trim().is_empty() {
+                            continue;
+                        }
+                        if shown >= 3 {
+                            progress(out, "  │ …")?;
+                            break;
+                        }
+                        let prefix = if shown == 0 && is_err {
+                            "  ✗ "
+                        } else {
+                            "  │ "
+                        };
+                        let clipped = clip_chars(line_text, 140);
+                        progress(out, &format!("{prefix}{clipped}"))?;
+                        shown += 1;
+                    }
+                }
             }
             _ => (),
         }
     }
     Ok(())
+}
+
+fn compact_tool_args(raw: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(obj) = val.as_object()
+    {
+        for key in ["path", "command", "query", "url", "name", "pattern"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                return clip_chars(s.lines().next().unwrap_or(""), 100);
+            }
+        }
+    }
+    clip_chars(raw.lines().next().unwrap_or(""), 80)
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
@@ -3549,23 +3625,102 @@ fn reloaded(models: usize, skills: usize, agents: usize, custom: usize) -> Strin
 }
 
 /// Queues `text` as a user turn; a full queue keeps it in the draft instead.
+enum SessionPeer {
+    None,
+    Host {
+        broker: crate::broker::SessionHost,
+        pending_approval_id: Option<u64>,
+    },
+    Attached {
+        client: crate::broker::SessionClient,
+        pending_approval_id: Option<u64>,
+        remote_busy: bool,
+        remote_status: String,
+    },
+}
+
+impl SessionPeer {
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Host { broker, .. } => Some(broker.session_id()),
+            Self::Attached { client, .. } => Some(client.session_id()),
+        }
+    }
+
+    fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached { .. })
+    }
+
+    fn remote_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Attached {
+                remote_busy: true,
+                ..
+            }
+        )
+    }
+}
+
+fn sync_session_peer(
+    peer: &mut SessionPeer,
+    session_id: Option<&str>,
+    runtime: &tokio::runtime::Handle,
+    out: &mut Screen<impl Write>,
+) -> io::Result<()> {
+    if peer.session_id() == session_id {
+        return Ok(());
+    }
+    *peer = SessionPeer::None;
+    let Some(id) = session_id else {
+        return Ok(());
+    };
+    if let Some(client) = crate::broker::SessionClient::try_attach(id, runtime) {
+        *peer = SessionPeer::Attached {
+            client,
+            pending_approval_id: None,
+            remote_busy: false,
+            remote_status: String::new(),
+        };
+        line(out, "已连接到活跃会话（多终端实时同步中）")?;
+    } else if let Some(broker) = crate::broker::SessionHost::start(id, runtime) {
+        *peer = SessionPeer::Host {
+            broker,
+            pending_approval_id: None,
+        };
+    }
+    Ok(())
+}
+
 fn enqueue(
     out: &mut Screen<impl Write>,
     state: &mut State,
     chat: &mut crate::Chat,
     queue: &mut std::collections::VecDeque<Job>,
+    peer: &mut SessionPeer,
     text: String,
 ) -> Result<()> {
+    if let SessionPeer::Attached { client, .. } = peer {
+        client.submit(text);
+        return Ok(());
+    }
     if queue.len() >= 8 {
         state.draft = text;
         state.cursor = state.draft.len();
         failure(out, crate::t!("队列已满（8）；输入已保留，请稍后发送。"))?;
         return Ok(());
     }
+    let prompt_copy = text.clone();
     queue_job(out, chat, queue, text, |id, prompt| Job::Turn {
         id,
         prompt,
-    })
+    })?;
+    sync_session_peer(peer, chat.id.as_deref(), &chat.runtime, out)?;
+    if let SessionPeer::Host { broker, .. } = peer {
+        broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+    }
+    Ok(())
 }
 
 /// Queues a turn after the room check: the session it belongs to, the line the user
@@ -4330,6 +4485,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     }
     let mut queue = std::collections::VecDeque::new();
     let mut running: Option<Running> = None;
+    let mut peer = SessionPeer::None;
+    sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
     type ModelRefreshTask = (tokio::task::JoinHandle<Result<(usize, usize)>>, bool);
     let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut model_refresh: Option<ModelRefreshTask> = None;
@@ -4344,10 +4501,173 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if shutdown.is_finished() {
             return Err(crate::t!("已终止").into());
         }
+        sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
         let now = std::time::Instant::now();
         let loading = state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading);
         let mut redraw = input_changed || loading_throttle.should_redraw(loading, now);
+        if let SessionPeer::Host {
+            broker,
+            pending_approval_id,
+        } = &mut peer
+        {
+            while let Some(cmd) = broker.try_recv() {
+                match cmd {
+                    crate::broker::RemoteCommand::Submit { prompt } => {
+                        close_menu(&mut out, &mut state)?;
+                        out.restore()?;
+                        reply.interrupt(&mut out)?;
+                        if queue.len() < 8 {
+                            let prompt_copy = prompt.clone();
+                            queue_job(&mut out, chat, &mut queue, prompt, |id, prompt| {
+                                Job::Turn { id, prompt }
+                            })?;
+                            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            redraw = true;
+                        }
+                    }
+                    crate::broker::RemoteCommand::Approve { id, decision } => {
+                        if *pending_approval_id == Some(id)
+                            && let Some(crate::engine::Approval {
+                                name,
+                                summary: _,
+                                reply: tx,
+                            }) = state.clear_approval()
+                        {
+                            *pending_approval_id = None;
+                            let note = decision_note(&name, &decision);
+                            let _ = tx.send(decision);
+                            out.restore()?;
+                            reply.interrupt(&mut out)?;
+                            line(&mut out, &note)?;
+                            broker.publish(crate::broker::WireEvent::ApprovalResolved {
+                                id,
+                                decision: note,
+                            });
+                            redraw = true;
+                        }
+                    }
+                    crate::broker::RemoteCommand::Cancel => {
+                        if let Some(mut active) = running.take() {
+                            if active.task.is_finished() || !active.job.try_cancel() {
+                                running = Some(active);
+                            } else {
+                                to_bottom(&mut out, &mut state)?;
+                                close_menu(&mut out, &mut state)?;
+                                out.restore()?;
+                                reply.finish(&mut out)?;
+                                match chat.runtime.block_on(&mut active.task) {
+                                    Ok(Err(error)) if error != "已取消" => {
+                                        failure(&mut out, &error)?;
+                                        broker.publish(crate::broker::WireEvent::Error {
+                                            text: error,
+                                        });
+                                    }
+                                    Err(e) if !e.is_cancelled() => {
+                                        let msg = e.to_string();
+                                        failure(&mut out, &msg)?;
+                                        broker
+                                            .publish(crate::broker::WireEvent::Error { text: msg });
+                                    }
+                                    _ => {
+                                        let msg = crate::t!("已取消当前任务。").to_owned();
+                                        line(&mut out, &msg)?;
+                                        broker
+                                            .publish(crate::broker::WireEvent::Line { text: msg });
+                                    }
+                                }
+                                state.status.clear();
+                                state.clear_approval();
+                                state.clear_question();
+                                *pending_approval_id = None;
+                                broker.publish(crate::broker::WireEvent::TurnDone);
+                                redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut promote_host = false;
+        if let SessionPeer::Attached {
+            client,
+            pending_approval_id,
+            remote_busy,
+            remote_status,
+        } = &mut peer
+        {
+            while let Some(ev) = client.try_recv() {
+                redraw = true;
+                out.restore()?;
+                match ev {
+                    crate::broker::WireEvent::Prompt { text } => {
+                        reply.interrupt(&mut out)?;
+                        user_line(&mut out, &text)?;
+                    }
+                    crate::broker::WireEvent::Progress(event) => {
+                        reply.update(&mut out, event, remote_status)?;
+                    }
+                    crate::broker::WireEvent::Line { text } => {
+                        reply.interrupt(&mut out)?;
+                        line(&mut out, &text)?;
+                    }
+                    crate::broker::WireEvent::Error { text } => {
+                        reply.interrupt(&mut out)?;
+                        failure(&mut out, &text)?;
+                    }
+                    crate::broker::WireEvent::State {
+                        status,
+                        queued: _,
+                        busy,
+                    } => {
+                        *remote_busy = busy;
+                        *remote_status = status.clone();
+                        state.status = if busy { status } else { String::new() };
+                    }
+                    crate::broker::WireEvent::ApprovalRequested { id, name, summary } => {
+                        *pending_approval_id = Some(id);
+                        to_bottom(&mut out, &mut state)?;
+                        let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
+                        state.open_approval(crate::engine::Approval {
+                            name,
+                            summary,
+                            reply: dummy_tx,
+                        });
+                    }
+                    crate::broker::WireEvent::ApprovalResolved { id, decision } => {
+                        if *pending_approval_id == Some(id) {
+                            *pending_approval_id = None;
+                            state.clear_approval();
+                        }
+                        reply.interrupt(&mut out)?;
+                        line(&mut out, &decision)?;
+                    }
+                    crate::broker::WireEvent::TurnDone => {
+                        reply.finish(&mut out)?;
+                        *remote_busy = false;
+                        state.status.clear();
+                        *pending_approval_id = None;
+                        state.clear_approval();
+                    }
+                    crate::broker::WireEvent::HostClosing => {
+                        promote_host = true;
+                    }
+                }
+            }
+            if client.is_closed() {
+                promote_host = true;
+            }
+        }
+        if promote_host {
+            peer = SessionPeer::None;
+            reply.finish(&mut out)?;
+            state.status.clear();
+            state.clear_approval();
+            out.restore()?;
+            line(&mut out, "原宿主终端已退出，已切换为本地模式")?;
+            sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
+            redraw = true;
+        }
         if let Some(result) = state.update.poll(&chat.runtime) {
             close_menu(&mut out, &mut state)?;
             out.restore()?;
@@ -4458,6 +4778,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let Ok(event) = active.events.try_recv() else {
                         break;
                     };
+                    if let SessionPeer::Host { broker, .. } = &peer {
+                        broker.publish(crate::broker::WireEvent::Progress(event.clone()));
+                    }
                     reply.update(&mut out, event, &mut active.status)?;
                 }
             }
@@ -4467,6 +4790,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(approval) = active.approvals.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
+                if let SessionPeer::Host {
+                    broker,
+                    pending_approval_id,
+                } = &mut peer
+                {
+                    let id = broker.next_approval_id();
+                    *pending_approval_id = Some(id);
+                    broker.publish(crate::broker::WireEvent::ApprovalRequested {
+                        id,
+                        name: approval.name.clone(),
+                        summary: approval.summary.clone(),
+                    });
+                }
                 state.open_approval(approval);
                 if !color {
                     out.restore()?;
@@ -4507,15 +4843,45 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             let done = finished && active.events.is_empty();
             let status = active.status_label(queue.len());
-            redraw |= state.status != status;
+            if state.status != status {
+                redraw = true;
+                if let SessionPeer::Host { broker, .. } = &peer {
+                    broker.publish(crate::broker::WireEvent::State {
+                        status: status.clone(),
+                        queued: queue.len(),
+                        busy: !done,
+                    });
+                }
+            }
             state.status = status;
             if done {
                 reply.finish(&mut out)?;
                 let mut active = running.take().unwrap();
                 match chat.runtime.block_on(&mut active.task) {
                     Ok(Ok(())) => (),
-                    Ok(Err(error)) => failure(&mut out, &error)?,
-                    Err(error) => failure(&mut out, &error.to_string())?,
+                    Ok(Err(error)) => {
+                        if let SessionPeer::Host { broker, .. } = &peer {
+                            broker.publish(crate::broker::WireEvent::Error {
+                                text: error.clone(),
+                            });
+                        }
+                        failure(&mut out, &error)?;
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if let SessionPeer::Host { broker, .. } = &peer {
+                            broker.publish(crate::broker::WireEvent::Error { text: msg.clone() });
+                        }
+                        failure(&mut out, &msg)?;
+                    }
+                }
+                if let SessionPeer::Host {
+                    broker,
+                    pending_approval_id,
+                } = &mut peer
+                {
+                    *pending_approval_id = None;
+                    broker.publish(crate::broker::WireEvent::TurnDone);
                 }
                 state.status.clear();
                 state.clear_approval();
@@ -4548,7 +4914,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Some((id, prompt)) = schedule.pop_matching(&current_scope)
             {
                 line(&mut out, &crate::t!("定时任务 #{id} 触发", id = id))?;
-                enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
+                enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
             }
             // The queued prompt starts on the next pass.
             input_changed = true;
@@ -4581,6 +4947,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         input_changed = false;
         let wait = if running.is_some() {
             8
+        } else if peer.remote_busy() {
+            16
+        } else if peer.is_attached() {
+            50
         } else if state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading)
         {
@@ -4626,6 +4996,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     && (state.mcp.take().is_some() || state.permissions.take().is_some())
                 {
                     state.selected = 0;
+                    continue;
+                }
+                if let SessionPeer::Attached {
+                    client,
+                    remote_busy: true,
+                    ..
+                } = &peer
+                {
+                    client.cancel();
                     continue;
                 }
                 if let Some(mut active) = running.take() {
@@ -4767,6 +5146,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return crate::update::save_skipped_version(&version);
                 }
                 Action::Approve(decision) => {
+                    if let SessionPeer::Attached {
+                        client,
+                        pending_approval_id,
+                        ..
+                    } = &mut peer
+                    {
+                        if let Some(id) = pending_approval_id.take() {
+                            state.clear_approval();
+                            client.approve(id, decision);
+                        }
+                        return Ok(());
+                    }
                     let Some(crate::engine::Approval {
                         name,
                         summary: _,
@@ -4777,6 +5168,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     };
                     let note = decision_note(&name, &decision);
                     let _ = reply.send(decision);
+                    if let SessionPeer::Host {
+                        broker,
+                        pending_approval_id,
+                    } = &mut peer
+                        && let Some(id) = pending_approval_id.take()
+                    {
+                        broker.publish(crate::broker::WireEvent::ApprovalResolved {
+                            id,
+                            decision: note.clone(),
+                        });
+                    }
                     line(&mut out, &note)?;
                     return Ok(());
                 }
@@ -4842,7 +5244,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         if argument.is_empty() {
                             state.fill_draft(prompt);
                         } else {
-                            enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
+                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
                         }
                         return Ok(());
                     }
@@ -4851,7 +5253,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         if argument.is_empty() {
                             state.fill_draft(prompt);
                         } else {
-                            enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
+                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
                         }
                         return Ok(());
                     }
@@ -4862,7 +5264,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     }
                 },
                 Action::Preview(text) if !text.is_empty() => {
-                    return enqueue(&mut out, &mut state, chat, &mut queue, text);
+                    return enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, text);
                 }
                 _ => return Ok(()),
             };

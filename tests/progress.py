@@ -253,7 +253,7 @@ def run(root, server):
             assert tail[0]['content'] == prompt and tail[-1]['content'] == '工具执行后回合中止。', tail
             assert tail[1]['tool_calls'][0]['id'] == tail[2]['tool_call_id'] and output in tail[2]['content']
         history = ''.join(row[0] for row in db.execute('select data from messages'))
-        assert 'FINAL_OK' in history and all(s not in history for s in ['先检查文件内容', '最后让子任务', '准备运行检查', '○ Thought for', '● Read', '✓ exit'])
+        assert 'FINAL_OK' in history and 'lyon_thinking' in history and all(s not in history for s in ['○ Thought for', '● Read', '✓ exit'])
 
 
 if __name__ == '__main__':

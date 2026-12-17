@@ -1,4 +1,5 @@
 mod agents;
+mod broker;
 mod cluster;
 mod commands;
 mod commands_catalog;

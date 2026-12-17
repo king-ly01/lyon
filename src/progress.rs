@@ -4,7 +4,7 @@ use tokio::sync::mpsc::Sender;
 
 const FOLD: &str = "\n… (思考已折叠)";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Delta(String),
     Thinking(String),

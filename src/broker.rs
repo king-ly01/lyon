@@ -1,0 +1,857 @@
+//! Local multi-terminal session broker (`SessionHost` / `SessionClient`).
+//!
+//! When a terminal opens or resumes a session `id`:
+//! - If another live terminal is already hosting `id`, [`SessionClient::try_attach`]
+//!   connects to its loopback HTTP/SSE broker so both terminals mirror live streaming
+//!   output, tool progress, approvals, and can submit prompts into the same execution
+//!   thread.
+//! - Otherwise [`SessionHost::start`] binds an ephemeral loopback port protected by a
+//!   random bearer token and publishes a private descriptor under
+//!   `<data_root>/runtime/<id>.json`.
+
+use crate::{engine::Decision, platform, progress::Event};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event as SseEvent, KeepAlive, Sse},
+    routing::{get, post},
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{broadcast, mpsc};
+
+const RING_LIMIT: usize = 256;
+const BROADCAST_CAP: usize = 512;
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WireEvent {
+    Prompt {
+        text: String,
+    },
+    Progress(Event),
+    Line {
+        text: String,
+    },
+    Error {
+        text: String,
+    },
+    State {
+        status: String,
+        queued: usize,
+        busy: bool,
+    },
+    ApprovalRequested {
+        id: u64,
+        name: String,
+        summary: String,
+    },
+    ApprovalResolved {
+        id: u64,
+        decision: String,
+    },
+    TurnDone,
+    HostClosing,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RemoteCommand {
+    Submit { prompt: String },
+    Approve { id: u64, decision: Decision },
+    Cancel,
+}
+
+impl WireEvent {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Prompt { text } => json!({"type": "prompt", "text": text}),
+            Self::Progress(ev) => match ev {
+                Event::Delta(text) => json!({"type": "delta", "text": text}),
+                Event::Thinking(text) => json!({"type": "thinking", "text": text}),
+                Event::Thought(d) => json!({"type": "thought", "elapsed_ms": d.as_millis() as u64}),
+                Event::Retry {
+                    attempt,
+                    max,
+                    reason,
+                } => json!({"type": "retry", "attempt": attempt, "max": max, "reason": reason}),
+                Event::ToolStart { name, title } => {
+                    json!({"type": "tool_start", "name": name, "title": title})
+                }
+                Event::ToolEnd {
+                    name,
+                    summary,
+                    ok,
+                    elapsed,
+                    preview,
+                } => json!({
+                    "type": "tool_end",
+                    "name": name,
+                    "summary": summary,
+                    "ok": ok,
+                    "elapsed_ms": elapsed.as_millis() as u64,
+                    "preview": preview,
+                }),
+            },
+            Self::Line { text } => json!({"type": "line", "text": text}),
+            Self::Error { text } => json!({"type": "error", "text": text}),
+            Self::State {
+                status,
+                queued,
+                busy,
+            } => json!({"type": "state", "status": status, "queued": queued, "busy": busy}),
+            Self::ApprovalRequested { id, name, summary } => {
+                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary})
+            }
+            Self::ApprovalResolved { id, decision } => {
+                json!({"type": "approval_resolved", "id": id, "decision": decision})
+            }
+            Self::TurnDone => json!({"type": "turn_done"}),
+            Self::HostClosing => json!({"type": "host_closing"}),
+        }
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let kind = value.get("type")?.as_str()?;
+        match kind {
+            "prompt" => Some(Self::Prompt {
+                text: value.get("text")?.as_str()?.to_owned(),
+            }),
+            "delta" => Some(Self::Progress(Event::Delta(
+                value.get("text")?.as_str()?.to_owned(),
+            ))),
+            "thinking" => Some(Self::Progress(Event::Thinking(
+                value.get("text")?.as_str()?.to_owned(),
+            ))),
+            "thought" => Some(Self::Progress(Event::Thought(Duration::from_millis(
+                value.get("elapsed_ms")?.as_u64()?,
+            )))),
+            "retry" => Some(Self::Progress(Event::Retry {
+                attempt: value.get("attempt")?.as_u64()? as usize,
+                max: value.get("max")?.as_u64()? as usize,
+                reason: value.get("reason")?.as_str()?.to_owned(),
+            })),
+            "tool_start" => Some(Self::Progress(Event::ToolStart {
+                name: value.get("name")?.as_str()?.to_owned(),
+                title: value.get("title")?.as_str()?.to_owned(),
+            })),
+            "tool_end" => Some(Self::Progress(Event::ToolEnd {
+                name: value.get("name")?.as_str()?.to_owned(),
+                summary: value.get("summary")?.as_str()?.to_owned(),
+                ok: value.get("ok")?.as_bool()?,
+                elapsed: Duration::from_millis(value.get("elapsed_ms")?.as_u64()?),
+                preview: value
+                    .get("preview")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })),
+            "line" => Some(Self::Line {
+                text: value.get("text")?.as_str()?.to_owned(),
+            }),
+            "error" => Some(Self::Error {
+                text: value.get("text")?.as_str()?.to_owned(),
+            }),
+            "state" => Some(Self::State {
+                status: value.get("status")?.as_str()?.to_owned(),
+                queued: value.get("queued")?.as_u64()? as usize,
+                busy: value.get("busy")?.as_bool()?,
+            }),
+            "approval_requested" => Some(Self::ApprovalRequested {
+                id: value.get("id")?.as_u64()?,
+                name: value.get("name")?.as_str()?.to_owned(),
+                summary: value.get("summary")?.as_str()?.to_owned(),
+            }),
+            "approval_resolved" => Some(Self::ApprovalResolved {
+                id: value.get("id")?.as_u64()?,
+                decision: value.get("decision")?.as_str()?.to_owned(),
+            }),
+            "turn_done" => Some(Self::TurnDone),
+            "host_closing" => Some(Self::HostClosing),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostSnapshot {
+    status: String,
+    queued: usize,
+    busy: bool,
+    pending_approval: Option<(u64, String, String)>,
+    turn_events: VecDeque<WireEvent>,
+}
+
+struct BrokerState {
+    session_id: String,
+    token: String,
+    tx: broadcast::Sender<WireEvent>,
+    cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
+    snapshot: Mutex<HostSnapshot>,
+}
+
+pub struct SessionHost {
+    session_id: String,
+    descriptor: PathBuf,
+    token: String,
+    state: Arc<BrokerState>,
+    cmd_rx: mpsc::UnboundedReceiver<RemoteCommand>,
+    server: tokio::task::JoinHandle<()>,
+    next_approval: AtomicU64,
+}
+
+pub struct SessionClient {
+    session_id: String,
+    base_url: String,
+    token: String,
+    client: reqwest::Client,
+    runtime: tokio::runtime::Handle,
+    rx: mpsc::UnboundedReceiver<WireEvent>,
+    closed: Arc<AtomicBool>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl SessionHost {
+    pub fn start(session_id: &str, runtime: &tokio::runtime::Handle) -> Option<Self> {
+        let descriptor = descriptor_path(session_id).ok()?;
+        Self::start_at(session_id, descriptor, runtime)
+    }
+
+    fn start_at(
+        session_id: &str,
+        descriptor: PathBuf,
+        runtime: &tokio::runtime::Handle,
+    ) -> Option<Self> {
+        if !valid_session_id(session_id) {
+            return None;
+        }
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .ok()?;
+        let addr = listener.local_addr().ok()?;
+        let token = random_token();
+        let (tx, _) = broadcast::channel(BROADCAST_CAP);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(BrokerState {
+            session_id: session_id.to_owned(),
+            token: token.clone(),
+            tx,
+            cmd_tx,
+            snapshot: Mutex::new(HostSnapshot::default()),
+        });
+        let router = Router::new()
+            .route("/health", get(health_handler))
+            .route("/events", get(events_handler))
+            .route("/prompt", post(prompt_handler))
+            .route("/approve", post(approve_handler))
+            .route("/cancel", post(cancel_handler))
+            .with_state(state.clone());
+
+        let server = runtime.spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let payload = json!({
+            "pid": std::process::id(),
+            "addr": addr.to_string(),
+            "token": token,
+            "session_id": session_id,
+            "started_at": now_secs(),
+        });
+        if write_descriptor(&descriptor, &payload).is_err() {
+            server.abort();
+            return None;
+        }
+
+        Some(Self {
+            session_id: session_id.to_owned(),
+            descriptor,
+            token,
+            state,
+            cmd_rx,
+            server,
+            next_approval: AtomicU64::new(1),
+        })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn next_approval_id(&self) -> u64 {
+        self.next_approval.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn publish(&self, event: WireEvent) {
+        if let Ok(mut snap) = self.state.snapshot.lock() {
+            match &event {
+                WireEvent::State {
+                    status,
+                    queued,
+                    busy,
+                } => {
+                    snap.status = status.clone();
+                    snap.queued = *queued;
+                    snap.busy = *busy;
+                }
+                WireEvent::Prompt { .. } => {
+                    snap.turn_events.clear();
+                    snap.turn_events.push_back(event.clone());
+                }
+                WireEvent::TurnDone => {
+                    snap.busy = false;
+                    snap.pending_approval = None;
+                    snap.turn_events.clear();
+                }
+                WireEvent::ApprovalRequested { id, name, summary } => {
+                    snap.pending_approval = Some((*id, name.clone(), summary.clone()));
+                }
+                WireEvent::ApprovalResolved { id, .. } => {
+                    if snap
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|(cur, _, _)| cur == id)
+                    {
+                        snap.pending_approval = None;
+                    }
+                }
+                WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
+                    if snap.turn_events.len() >= RING_LIMIT {
+                        snap.turn_events.pop_front();
+                    }
+                    snap.turn_events.push_back(event.clone());
+                }
+                WireEvent::HostClosing => {
+                    snap.busy = false;
+                    snap.pending_approval = None;
+                }
+            }
+        }
+        let _ = self.state.tx.send(event);
+    }
+
+    pub fn try_recv(&mut self) -> Option<RemoteCommand> {
+        self.cmd_rx.try_recv().ok()
+    }
+}
+
+impl Drop for SessionHost {
+    fn drop(&mut self) {
+        let _ = self.state.tx.send(WireEvent::HostClosing);
+        self.server.abort();
+        // Only remove the descriptor if it still belongs to us.
+        if let Some((_, existing_token)) = read_descriptor(&self.descriptor, &self.session_id)
+            && existing_token == self.token
+        {
+            let _ = std::fs::remove_file(&self.descriptor);
+        }
+    }
+}
+
+impl SessionClient {
+    pub fn try_attach(session_id: &str, runtime: &tokio::runtime::Handle) -> Option<Self> {
+        let descriptor = descriptor_path(session_id).ok()?;
+        Self::try_attach_at(session_id, &descriptor, runtime)
+    }
+
+    fn try_attach_at(
+        session_id: &str,
+        descriptor: &Path,
+        runtime: &tokio::runtime::Handle,
+    ) -> Option<Self> {
+        let (addr, token) = read_descriptor(descriptor, session_id)?;
+        let base_url = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(HEALTH_TIMEOUT)
+            .build()
+            .ok()?;
+
+        let healthy = runtime.block_on(async {
+            let resp = client
+                .get(format!("{base_url}/health"))
+                .bearer_auth(&token)
+                .timeout(HEALTH_TIMEOUT)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: Value = resp.json().await.ok()?;
+            (body.get("session_id").and_then(Value::as_str) == Some(session_id)).then_some(())
+        });
+        healthy?;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader_closed = closed.clone();
+        let reader_client = client.clone();
+        let reader_url = format!("{base_url}/events");
+        let reader_token = token.clone();
+        let reader = runtime.spawn(async move {
+            let ok = stream_events(reader_client, reader_url, reader_token, tx).await;
+            let _ = ok;
+            reader_closed.store(true, Ordering::Release);
+        });
+
+        Some(Self {
+            session_id: session_id.to_owned(),
+            base_url,
+            token,
+            client,
+            runtime: runtime.clone(),
+            rx,
+            closed,
+            reader,
+        })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn try_recv(&mut self) -> Option<WireEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn submit(&self, prompt: String) {
+        self.post_json("/prompt", json!({ "text": prompt }));
+    }
+
+    pub fn approve(&self, id: u64, decision: Decision) {
+        let label = match decision {
+            Decision::Once => "once",
+            Decision::Session => "session",
+            Decision::Deny => "deny",
+        };
+        self.post_json("/approve", json!({ "id": id, "decision": label }));
+    }
+
+    pub fn cancel(&self) {
+        self.post_json("/cancel", json!({}));
+    }
+
+    fn post_json(&self, path: &str, body: Value) {
+        let client = self.client.clone();
+        let url = format!("{}{}", self.base_url, path);
+        let token = self.token.clone();
+        let closed = self.closed.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .post(url)
+                .bearer_auth(token)
+                .timeout(CMD_TIMEOUT)
+                .json(&body)
+                .send()
+                .await;
+            if res.is_err() {
+                closed.store(true, Ordering::Release);
+            }
+        });
+    }
+}
+
+impl Drop for SessionClient {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+async fn stream_events(
+    client: reqwest::Client,
+    url: String,
+    token: String,
+    tx: mpsc::UnboundedSender<WireEvent>,
+) -> Option<()> {
+    let resp = client.get(url).bearer_auth(token).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let mut data_lines = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let mut line = buf.drain(..=pos).collect::<Vec<_>>();
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            let text = String::from_utf8_lossy(&line);
+            if text.is_empty() {
+                if !data_lines.is_empty() {
+                    let joined = data_lines.join("\n");
+                    data_lines.clear();
+                    if let Ok(val) = serde_json::from_str::<Value>(&joined)
+                        && let Some(ev) = WireEvent::from_json(&val)
+                    {
+                        let closing = matches!(ev, WireEvent::HostClosing);
+                        if tx.send(ev).is_err() || closing {
+                            return Some(());
+                        }
+                    }
+                }
+            } else if let Some(rest) = text.strip_prefix("data:") {
+                data_lines.push(rest.trim_start().to_owned());
+            }
+        }
+    }
+    Some(())
+}
+
+fn authorized(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(raw) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(token) = raw.strip_prefix("Bearer ") else {
+        return false;
+    };
+    token.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+async fn health_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (busy, queued) = state
+        .snapshot
+        .lock()
+        .map(|s| (s.busy, s.queued))
+        .unwrap_or((false, 0));
+    Ok(Json(json!({
+        "session_id": state.session_id,
+        "busy": busy,
+        "queued": queued,
+    })))
+}
+
+async fn events_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut rx = state.tx.subscribe();
+    let replay: Vec<WireEvent> = if let Ok(snap) = state.snapshot.lock() {
+        let mut list = Vec::with_capacity(snap.turn_events.len() + 2);
+        list.push(WireEvent::State {
+            status: snap.status.clone(),
+            queued: snap.queued,
+            busy: snap.busy,
+        });
+        list.extend(snap.turn_events.iter().cloned());
+        if let Some((id, name, summary)) = &snap.pending_approval {
+            list.push(WireEvent::ApprovalRequested {
+                id: *id,
+                name: name.clone(),
+                summary: summary.clone(),
+            });
+        }
+        list
+    } else {
+        Vec::new()
+    };
+
+    let stream = async_stream_events(replay, &mut rx);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+fn async_stream_events(
+    replay: Vec<WireEvent>,
+    rx: &mut broadcast::Receiver<WireEvent>,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
+    let mut rx = rx.resubscribe();
+    let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    tokio::spawn(async move {
+        for ev in replay {
+            let item = SseEvent::default().data(ev.to_json().to_string());
+            if tx.send(Ok(item)).is_err() {
+                return;
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let closing = matches!(ev, WireEvent::HostClosing);
+                    let item = SseEvent::default().data(ev.to_json().to_string());
+                    if tx.send(Ok(item)).is_err() || closing {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    futures_util::stream::unfold(out_rx, |mut r| async move {
+        r.recv().await.map(|item| (item, r))
+    })
+}
+
+async fn prompt_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(text) = body.get("text").and_then(Value::as_str) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if text.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    let _ = state.cmd_tx.send(RemoteCommand::Submit {
+        prompt: text.to_owned(),
+    });
+    StatusCode::ACCEPTED
+}
+
+async fn approve_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(id) = body.get("id").and_then(Value::as_u64) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let decision = match body.get("decision").and_then(Value::as_str) {
+        Some("once") => Decision::Once,
+        Some("session") => Decision::Session,
+        Some("deny") => Decision::Deny,
+        _ => return StatusCode::BAD_REQUEST,
+    };
+    let _ = state.cmd_tx.send(RemoteCommand::Approve { id, decision });
+    StatusCode::ACCEPTED
+}
+
+async fn cancel_handler(State(state): State<Arc<BrokerState>>, headers: HeaderMap) -> StatusCode {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let _ = state.cmd_tx.send(RemoteCommand::Cancel);
+    StatusCode::ACCEPTED
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn descriptor_path(session_id: &str) -> crate::Result<PathBuf> {
+    if !valid_session_id(session_id) {
+        return Err("invalid session id".into());
+    }
+    Ok(platform::data_root()?
+        .join("runtime")
+        .join(format!("{session_id}.json")))
+}
+
+fn write_descriptor(path: &Path, payload: &Value) -> crate::Result<()> {
+    let bytes = serde_json::to_vec(payload)?;
+    platform::atomic_config(path, &bytes)
+}
+
+fn read_descriptor(path: &Path, expected_session: &str) -> Option<(String, String)> {
+    let file = platform::open_config(path).ok()??;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 16 * 1024), &mut bytes).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    if value.get("session_id").and_then(Value::as_str) != Some(expected_session) {
+        return None;
+    }
+    let addr = value.get("addr").and_then(Value::as_str)?.to_owned();
+    let token = value.get("token").and_then(Value::as_str)?.to_owned();
+    if addr.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some((addr, token))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn random_token() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 32];
+        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+            hasher.update(buf);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_descriptor(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-broker-{tag}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("sess1.json")
+    }
+
+    #[test]
+    fn host_broadcasts_live_and_replay_events_and_accepts_remote_commands() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("live");
+        let mut host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+
+        let mut client_a = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+
+        // Publish prompt + delta + approval while client A is attached.
+        host.publish(WireEvent::State {
+            status: "Working".into(),
+            queued: 0,
+            busy: true,
+        });
+        host.publish(WireEvent::Prompt {
+            text: "hello".into(),
+        });
+        host.publish(WireEvent::Progress(Event::Delta("world".into())));
+        let aid = host.next_approval_id();
+        host.publish(WireEvent::ApprovalRequested {
+            id: aid,
+            name: "write_file".into(),
+            summary: "Write a.txt".into(),
+        });
+
+        // Client B attaches mid-turn and must immediately receive the replayed state,
+        // in-flight events, and pending approval.
+        let mut client_b = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+
+        let collect = |client: &mut SessionClient| -> Vec<WireEvent> {
+            let mut got = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                while let Some(ev) = client.try_recv() {
+                    got.push(ev);
+                }
+                if got
+                    .iter()
+                    .any(|e| matches!(e, WireEvent::ApprovalRequested { .. }))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            got
+        };
+
+        let a_events = collect(&mut client_a);
+        let b_events = collect(&mut client_b);
+        assert!(
+            a_events
+                .iter()
+                .any(|e| matches!(e, WireEvent::Progress(Event::Delta(t)) if t == "world")),
+            "{a_events:?}"
+        );
+        assert!(
+            b_events
+                .iter()
+                .any(|e| matches!(e, WireEvent::Prompt { text } if text == "hello")),
+            "{b_events:?}"
+        );
+        assert!(
+            b_events
+                .iter()
+                .any(|e| matches!(e, WireEvent::ApprovalRequested { id, .. } if *id == aid)),
+            "{b_events:?}"
+        );
+
+        // Client B submits a prompt, approves, and cancels -> Host receives all 3 commands.
+        client_b.submit("from client b".into());
+        client_b.approve(aid, Decision::Once);
+        client_b.cancel();
+
+        let mut cmds = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && cmds.len() < 3 {
+            while let Some(cmd) = host.try_recv() {
+                cmds.push(cmd);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(cmds.contains(&RemoteCommand::Submit {
+            prompt: "from client b".into()
+        }));
+        assert!(cmds.contains(&RemoteCommand::Approve {
+            id: aid,
+            decision: Decision::Once
+        }));
+        assert!(cmds.contains(&RemoteCommand::Cancel));
+
+        // Dropping host notifies clients and removes descriptor.
+        drop(host);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !client_a.is_closed() {
+            let _ = client_a.try_recv();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(client_a.is_closed());
+        assert!(!desc.exists());
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+}
