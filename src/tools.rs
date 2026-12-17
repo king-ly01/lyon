@@ -689,13 +689,14 @@ impl Tools {
         platform::own_group(&mut command);
         command.kill_on_drop(true);
         let mut child = command.spawn()?;
-        let _group = platform::Group::of(&child).ok_or("missing child PID")?;
+        let mut group = platform::Group::of(&child).ok_or("missing child PID")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         let output = tokio::time::timeout(timeout, async {
             let (stdout, stderr, status) = tokio::try_join!(bounded_read(stdout), bounded_read(stderr), async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(child.wait().await?) })?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(json!({"status":status.code(),"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr)}).to_string())
         }).await.map_err(|_| "shell timed out")??;
+        group.disarm();
         Ok(output)
     }
 }

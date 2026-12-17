@@ -293,6 +293,46 @@ mod raw {
         Some(job)
     }
 
+    /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so surviving processes (such as a GUI app
+    /// launched by a shell command that exited normally) stay alive after the job handle closes.
+    pub(super) fn clear_kill_on_close(job: &OwnedHandle) {
+        let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                PerProcessUserTimeLimit: 0,
+                PerJobUserTimeLimit: 0,
+                LimitFlags: 0,
+                MinimumWorkingSetSize: 0,
+                MaximumWorkingSetSize: 0,
+                ActiveProcessLimit: 0,
+                Affinity: 0,
+                PriorityClass: 0,
+                SchedulingClass: 0,
+            },
+            IoInfo: IO_COUNTERS {
+                ReadOperationCount: 0,
+                WriteOperationCount: 0,
+                OtherOperationCount: 0,
+                ReadTransferCount: 0,
+                WriteTransferCount: 0,
+                OtherTransferCount: 0,
+            },
+            ProcessMemoryLimit: 0,
+            JobMemoryLimit: 0,
+            PeakProcessMemoryUsed: 0,
+            PeakJobMemoryUsed: 0,
+        };
+        // SAFETY: the handle is an open job and the buffer is one whole
+        // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+        let _ = unsafe {
+            set_information_job_object(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+    }
+
     /// Ends every process in the job now.
     pub(super) fn terminate(job: &OwnedHandle) {
         // SAFETY: the handle is an open job object.
@@ -1272,28 +1312,48 @@ pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends the tree; `None` inside means the system
 /// refused the job and the child's `kill_on_drop` is all there is.
 #[derive(Debug)]
-pub struct Group(#[cfg(unix)] Pid, #[cfg(windows)] Option<OwnedHandle>);
+pub struct Group {
+    #[cfg(unix)]
+    pid: Pid,
+    #[cfg(windows)]
+    job: Option<OwnedHandle>,
+    armed: bool,
+}
 
 impl Group {
     /// The tree `child` leads; `None` when the child has no id, meaning it never started.
     pub fn of(child: &tokio::process::Child) -> Option<Self> {
         #[cfg(unix)]
         {
-            Pid::from_raw(child.id()? as i32).map(Self)
+            Pid::from_raw(child.id()? as i32).map(|pid| Self { pid, armed: true })
         }
         #[cfg(windows)]
         {
             child.id()?;
-            Some(Self(raw::job(child)))
+            Some(Self {
+                job: raw::job(child),
+                armed: true,
+            })
+        }
+    }
+
+    /// Releases the guard after a normal exit so detached GUI apps launched by the command
+    /// survive instead of being terminated on drop. Timeouts and cancellations leave the guard
+    /// armed so runaway trees are still killed.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            raw::clear_kill_on_close(job);
         }
     }
 
     /// Ends every process in the tree now.
     pub fn kill(&self) {
         #[cfg(unix)]
-        let _ = kill_process_group(self.0, Signal::KILL);
+        let _ = kill_process_group(self.pid, Signal::KILL);
         #[cfg(windows)]
-        if let Some(job) = &self.0 {
+        if let Some(job) = &self.job {
             raw::terminate(job);
         }
     }
@@ -1301,7 +1361,9 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        self.kill()
+        if self.armed {
+            self.kill();
+        }
     }
 }
 
