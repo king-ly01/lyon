@@ -196,11 +196,15 @@ pub async fn install_latest() -> Result<String> {
     run(client(true)?, true, RELEASES, &exe, true).await
 }
 
-/// Removes the `<exe>.old` that replacing a running Windows executable leaves behind.
-/// There is nothing of that name after an update on Unix, and a failure to remove it is
-/// not worth reporting.
+/// Removes the updater-created backup that replacing a running Windows executable leaves
+/// behind, only when the updater's own pending-cleanup marker confirms it. On Unix,
+/// replacement is an atomic rename and no backup file is created, so startup never removes
+/// anything next to the executable.
 pub fn cleanup(exe: &Path) {
-    let _ = fs::remove_file(previous(exe));
+    #[cfg(windows)]
+    cleanup_pending(exe);
+    #[cfg(not(windows))]
+    let _ = exe;
 }
 
 /// Checks for a newer release and, when `install` is set, downloads it, checks it against
@@ -580,15 +584,54 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
             let _ = fs::rename(&old, exe);
             return Err(crate::t!("无法替换程序文件：{error}", error = error).into());
         }
+        mark_pending_cleanup(exe);
     }
     Ok(())
 }
 
-/// `<exe>.old`: the name the previous executable takes on Windows while it still runs.
+/// `<exe>.lyon-update-old`: the name the previous executable takes on Windows while it still runs.
+#[cfg(any(windows, test))]
 fn previous(exe: &Path) -> PathBuf {
     let mut old = OsString::from(exe.as_os_str());
-    old.push(".old");
+    old.push(".lyon-update-old");
     PathBuf::from(old)
+}
+
+/// Marker written next to `exe` after a Windows self-update so startup cleanup only removes
+/// a backup created by Lyon's updater and never a user's own `.old` file.
+#[cfg(any(windows, test))]
+fn cleanup_marker(exe: &Path) -> PathBuf {
+    let mut marker = OsString::from(exe.as_os_str());
+    marker.push(".lyon-update-pending");
+    PathBuf::from(marker)
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup(exe: &Path) {
+    let old = previous(exe);
+    if let Some(name) = old.file_name().and_then(|name| name.to_str()) {
+        let _ = fs::write(cleanup_marker(exe), name.as_bytes());
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_pending(exe: &Path) {
+    let marker = cleanup_marker(exe);
+    let Ok(meta) = fs::symlink_metadata(&marker) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let old = previous(exe);
+    let expected = old.file_name().and_then(|name| name.to_str());
+    let recorded = fs::read_to_string(&marker).ok();
+    if expected.is_some() && recorded.as_deref().map(str::trim) == expected {
+        if fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&old);
+        }
+        let _ = fs::remove_file(&marker);
+    }
 }
 
 /// A file created next to the executable that exists only as long as this value does,
@@ -1374,16 +1417,35 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_the_previous_executable() {
+    fn cleanup_preserves_user_old_backup_and_only_removes_marked_update_backup() {
         let dir = scratch();
-        let exe = dir.join("lyon.exe");
+        let exe = dir.join("lyon");
+        let user_old = dir.join("lyon.old");
         fs::write(&exe, b"new").unwrap();
-        fs::write(dir.join("lyon.exe.old"), b"old").unwrap();
+        fs::write(&user_old, b"manual backup").unwrap();
+
+        // Startup cleanup must never remove a user's `.old` backup file.
         cleanup(&exe);
-        assert_eq!(names(&dir), ["lyon.exe"]);
-        cleanup(&exe);
-        assert_eq!(names(&dir), ["lyon.exe"]);
-        cleanup(&dir.join("missing.exe"));
+        assert!(user_old.exists());
+
+        // Even an updater-named backup without a marker is left untouched.
+        let update_old = previous(&exe);
+        fs::write(&update_old, b"unmarked").unwrap();
+        cleanup_pending(&exe);
+        assert!(update_old.exists());
+        assert!(user_old.exists());
+
+        // Once the updater writes its pending-cleanup marker, cleanup removes only
+        // the updater backup and marker, leaving the user's `.old` file intact.
+        mark_pending_cleanup(&exe);
+        cleanup_pending(&exe);
+        assert!(!update_old.exists());
+        assert!(!cleanup_marker(&exe).exists());
+        assert!(user_old.exists());
+
+        // Repeated cleanup and missing executables are harmless.
+        cleanup_pending(&exe);
+        cleanup(&dir.join("missing"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,12 +1,15 @@
 use futures_util::future::join_all;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
 
 mod http;
 
@@ -17,6 +20,7 @@ const DISCOVERY_LIMIT: usize = 512 * 1024;
 /// in base64 and the text around them.
 const RESULT_LIMIT: usize = 12 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const PAGE_LIMIT: usize = 32;
 const TOOL_LIMIT: usize = 128;
 const SKIP_LIMIT: usize = 1024;
@@ -516,6 +520,7 @@ fn link_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     crate::platform::refusal(error) == Some(crate::platform::Refusal::Link)
 }
 
+#[allow(dead_code)]
 fn load(path: crate::Result<PathBuf>) -> crate::Result<Vec<ServerConfig>> {
     match read(&path?)? {
         None => Ok(Vec::new()),
@@ -1177,6 +1182,7 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[allow(dead_code)]
     pub async fn discover() -> Self {
         Self::open(path(), TIMEOUT).await
     }
@@ -1287,6 +1293,7 @@ impl Registry {
             .collect()
     }
 
+    #[allow(dead_code)]
     async fn open(path: crate::Result<PathBuf>, timeout: Duration) -> Self {
         Self::start(
             load(path).map_err(|error| format!("MCP configuration: {error}")),
@@ -1371,6 +1378,114 @@ impl Registry {
             });
         }
         registry
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfigKey {
+    Missing(PathBuf),
+    Present {
+        path: PathBuf,
+        sha256: [u8; 32],
+    },
+    Error {
+        path: Option<PathBuf>,
+        reason: String,
+    },
+}
+
+fn snapshot_config(
+    config_path: crate::Result<PathBuf>,
+) -> (ConfigKey, Result<Vec<ServerConfig>, String>) {
+    let config_path = match config_path {
+        Ok(path) => path,
+        Err(error) => {
+            let reason = format!("MCP configuration: {error}");
+            return (
+                ConfigKey::Error {
+                    path: None,
+                    reason: reason.clone(),
+                },
+                Err(reason),
+            );
+        }
+    };
+    match read(&config_path) {
+        Ok(None) => (ConfigKey::Missing(config_path), Ok(Vec::new())),
+        Ok(Some(bytes)) => {
+            let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+            let parsed = parse(&bytes).map_err(|error| format!("MCP configuration: {error}"));
+            (
+                ConfigKey::Present {
+                    path: config_path,
+                    sha256,
+                },
+                parsed,
+            )
+        }
+        Err(error) => {
+            let reason = format!("MCP configuration: {error}");
+            (
+                ConfigKey::Error {
+                    path: Some(config_path),
+                    reason: reason.clone(),
+                },
+                Err(reason),
+            )
+        }
+    }
+}
+
+struct CachedRegistry {
+    key: ConfigKey,
+    registry: Arc<AsyncMutex<Registry>>,
+    discovered_at: Instant,
+    has_failures: bool,
+}
+
+/// Caches a discovered [`Registry`] keyed by the MCP configuration path and content hash.
+/// Automatically refreshes when `mcp.json` changes, or after a cooldown when servers failed.
+#[derive(Default)]
+pub(crate) struct RegistryCache {
+    entry: AsyncMutex<Option<CachedRegistry>>,
+}
+
+impl RegistryCache {
+    pub(crate) async fn get(&self) -> Arc<AsyncMutex<Registry>> {
+        self.get_with(path(), TIMEOUT, RETRY_COOLDOWN).await
+    }
+
+    async fn get_with(
+        &self,
+        config_path: crate::Result<PathBuf>,
+        timeout: Duration,
+        retry_cooldown: Duration,
+    ) -> Arc<AsyncMutex<Registry>> {
+        let (key, configs) = snapshot_config(config_path);
+        let mut guard = self.entry.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.key == key
+            && (!cached.has_failures || cached.discovered_at.elapsed() < retry_cooldown)
+        {
+            return cached.registry.clone();
+        }
+        // Drop previous registry before starting a new one so old stdio servers terminate first.
+        *guard = None;
+        let registry = Registry::start(configs, timeout).await;
+        let has_failures = registry.failure.is_some() || !registry.failures.is_empty();
+        let shared = Arc::new(AsyncMutex::new(registry));
+        *guard = Some(CachedRegistry {
+            key,
+            registry: shared.clone(),
+            discovered_at: Instant::now(),
+            has_failures,
+        });
+        shared
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn invalidate(&self) {
+        *self.entry.lock().await = None;
     }
 }
 
@@ -2922,6 +3037,108 @@ for line in sys.stdin:
             let error = panel_rows(&path, discover).await.err().unwrap().to_string();
             assert_eq!(error, "MCP 配置格式错误", "{discover}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_cache_reuses_discovered_server_and_invalidates_on_config_change() {
+        let root = scratch("cache");
+        let counter = root.join("starts.txt");
+        let script = root.join("counter.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import json, sys
+with open({counter:?}, "a", encoding="utf-8") as f:
+    f.write("1\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "counter", "version": "1"}}}}
+    elif method == "tools/list":
+        result = {{"tools": [{{"name": "ping", "description": "pong", "inputSchema": {{"type": "object"}}}}]}}
+    elif method == "tools/call":
+        result = {{"content": [{{"type": "text", "text": "pong"}}]}}
+    else:
+        result = {{}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": result}}) + "\n")
+    sys.stdout.flush()
+"#
+            ),
+        )
+        .unwrap();
+        let config_path = root.join("mcp.json");
+        let write_config = |label: &str| {
+            let body = json!({
+                "mcpServers": {
+                    label: {
+                        "command": python(),
+                        "args": [script.to_str().unwrap()]
+                    }
+                }
+            });
+            std::fs::write(&config_path, serde_json::to_vec(&body).unwrap()).unwrap();
+        };
+        write_config("srv");
+
+        let cache = RegistryCache::default();
+        let first = cache
+            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert_eq!(
+            first
+                .lock()
+                .await
+                .call("mcp__srv__ping", "{}")
+                .await
+                .unwrap(),
+            "pong"
+        );
+        let second = cache
+            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "cache hit must reuse registry"
+        );
+        let starts = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(starts, 1, "server must only be spawned once across turns");
+
+        // Changing mcp.json invalidates the cache and discovers the updated config.
+        write_config("srv2");
+        let third = cache
+            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "config change must invalidate cache"
+        );
+        assert_eq!(
+            third
+                .lock()
+                .await
+                .call("mcp__srv2__ping", "{}")
+                .await
+                .unwrap(),
+            "pong"
+        );
+        let starts = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(starts, 2, "config change must trigger rediscovery");
+
+        // Explicit invalidation (e.g. reload) also refreshes.
+        cache.invalidate().await;
+        let fourth = cache
+            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        let starts = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(starts, 3);
+
+        drop((first, second, third, fourth, cache));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

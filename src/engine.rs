@@ -524,6 +524,8 @@ pub struct Engine {
     /// Whether only the read tools are available: always `permissions.mode == Plan`.
     plan: bool,
     permissions: Permissions,
+    /// Whether `self.inner.session_policy` should scope session-level permissions to one session.
+    use_session_policy: bool,
     effort: crate::Effort,
     thinking: bool,
     isolated_workspace: bool,
@@ -542,9 +544,23 @@ pub struct Engine {
     agent: Option<Arc<Agent>>,
 }
 
+#[derive(Clone)]
+enum SessionPolicy {
+    Active {
+        session: Option<String>,
+        override_permissions: Permissions,
+        base_permissions: Permissions,
+    },
+    Cleared {
+        base_permissions: Permissions,
+    },
+}
+
 struct Inner {
     background: background::Tasks,
-    grants: Mutex<HashSet<(String, String)>>,
+    mcp: crate::mcp::RegistryCache,
+    grants: std::sync::Mutex<HashSet<(String, String)>>,
+    session_policy: std::sync::Mutex<Option<SessionPolicy>>,
     usage: Mutex<Usage>,
     model: Model,
     store: Store,
@@ -565,6 +581,7 @@ impl Engine {
             questions: None,
             plan: false,
             permissions: Permissions::default(),
+            use_session_policy: false,
             effort: crate::Effort::None,
             thinking: true,
             isolated_workspace: false,
@@ -579,7 +596,9 @@ impl Engine {
             agent: None,
             inner: Arc::new(Inner {
                 background: background::Tasks::default(),
-                grants: Mutex::default(),
+                mcp: crate::mcp::RegistryCache::default(),
+                grants: std::sync::Mutex::default(),
+                session_policy: std::sync::Mutex::default(),
                 usage: Mutex::default(),
                 model,
                 store,
@@ -592,6 +611,23 @@ impl Engine {
 
     pub(crate) fn clear_tasks(&self, session: &str) {
         self.inner.background.clear(session);
+        self.inner
+            .grants
+            .lock()
+            .unwrap()
+            .retain(|(granted_session, _)| granted_session != session);
+        let mut policy = self.inner.session_policy.lock().unwrap();
+        if let Some(SessionPolicy::Active {
+            session: bound,
+            base_permissions,
+            ..
+        }) = policy.as_ref()
+            && (bound.is_none() || bound.as_deref() == Some(session))
+        {
+            *policy = Some(SessionPolicy::Cleared {
+                base_permissions: *base_permissions,
+            });
+        }
     }
 
     /// Token usage reported by the provider so far, turns and compaction alike.
@@ -690,6 +726,7 @@ impl Engine {
         Self {
             permissions,
             plan: permissions.mode == Mode::Plan,
+            use_session_policy: false,
             ..self
         }
     }
@@ -698,6 +735,41 @@ impl Engine {
     pub fn set_permissions(&mut self, permissions: Permissions) {
         self.plan = permissions.mode == Mode::Plan;
         self.permissions = permissions;
+        self.use_session_policy = false;
+    }
+
+    /// Resolves effective permissions for `session`, ensuring session-scoped policy
+    /// overrides never leak to another session or detached run.
+    fn effective_permissions(&self, session: Option<&str>) -> Permissions {
+        if !self.use_session_policy {
+            return self.permissions;
+        }
+        let mut policy = self.inner.session_policy.lock().unwrap();
+        let mut resolved = match policy.as_mut() {
+            Some(SessionPolicy::Active {
+                session: bound,
+                override_permissions,
+                base_permissions,
+            }) => match session {
+                Some(id) => {
+                    if bound.is_none() {
+                        *bound = Some(id.to_owned());
+                    }
+                    if bound.as_deref() == Some(id) {
+                        *override_permissions
+                    } else {
+                        *base_permissions
+                    }
+                }
+                None => *base_permissions,
+            },
+            Some(SessionPolicy::Cleared { base_permissions }) => *base_permissions,
+            None => self.permissions,
+        };
+        if self.plan {
+            resolved.mode = Mode::Plan;
+        }
+        resolved
     }
 
     pub fn with_approvals(mut self, tx: mpsc::Sender<Approval>) -> Self {
@@ -760,17 +832,16 @@ impl Engine {
     /// and one at `Deny` never does, without a prompt; one at `Ask` needs the display's
     /// approval, remembered for the class (the tool, for MCP) once granted for the session.
     async fn authorize(&self, session: &str, name: &str, args: &str) -> bool {
+        let permissions = self.effective_permissions((!session.is_empty()).then_some(session));
         let (level, class) = match name {
-            _ if READ_TOOLS.contains(&name) => (self.permissions.read, "read"),
-            "recall_memory" => (self.permissions.read, "read"),
-            _ if WRITE_TOOLS.contains(&name) => (self.permissions.write, "write"),
-            "remember" => (self.permissions.write, "write"),
-            "delegate" if Call::parse(args).0["writable"] == true => {
-                (self.permissions.write, "write")
-            }
-            "shell" | "background_run" | "manage_task" => (self.permissions.shell, "shell"),
-            "web_fetch" | "web_search" => (self.permissions.web, "web"),
-            _ if name.starts_with("mcp__") => (self.permissions.mcp, name),
+            _ if READ_TOOLS.contains(&name) => (permissions.read, "read"),
+            "recall_memory" => (permissions.read, "read"),
+            _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write"),
+            "remember" => (permissions.write, "write"),
+            "delegate" if Call::parse(args).0["writable"] == true => (permissions.write, "write"),
+            "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
+            "web_fetch" | "web_search" => (permissions.web, "web"),
+            _ if name.starts_with("mcp__") => (permissions.mcp, name),
             _ => return true,
         };
         match level {
@@ -781,8 +852,10 @@ impl Engine {
         let Some(tx) = &self.approvals else {
             return false;
         };
-        let grant = (session.to_owned(), class.to_owned());
-        if self.inner.grants.lock().await.contains(&grant) {
+        let grant = (!session.is_empty()).then(|| (session.to_owned(), class.to_owned()));
+        if let Some(grant) = &grant
+            && self.inner.grants.lock().unwrap().contains(grant)
+        {
             return true;
         }
         let mut data = serde_json::from_str::<Value>(args).unwrap_or_default();
@@ -834,7 +907,9 @@ impl Engine {
         match rx.await {
             Ok(Decision::Once) => true,
             Ok(Decision::Session) => {
-                self.inner.grants.lock().await.insert(grant);
+                if let Some(grant) = grant {
+                    self.inner.grants.lock().unwrap().insert(grant);
+                }
                 true
             }
             _ => false,
@@ -853,7 +928,20 @@ impl Engine {
             crate::Execution::Plan => Mode::Plan,
             _ => Mode::Auto,
         };
-        self.set_permissions(permissions);
+        if settings.session_policy {
+            let base = crate::permissions::load(&settings.root, &settings.permission_cli)
+                .unwrap_or(self.permissions);
+            *self.inner.session_policy.lock().unwrap() = Some(SessionPolicy::Active {
+                session: None,
+                override_permissions: permissions,
+                base_permissions: base,
+            });
+            self.set_permissions(permissions);
+            self.use_session_policy = true;
+        } else {
+            *self.inner.session_policy.lock().unwrap() = None;
+            self.set_permissions(permissions);
+        }
         self.effort = settings.effort;
         self.thinking = settings.thinking;
         self.agents = settings.agents;
@@ -1084,15 +1172,16 @@ impl Engine {
         let ask = !detached && self.approvals.is_some();
         // Where a display can ask, every class is offered at its level; elsewhere the
         // command line alone says what a level may allow.
+        let levels = self.effective_permissions(session);
+        let plan = levels.mode == Mode::Plan;
         let tools = self.tools.as_ref().map(|tools| {
             let tools = if ask {
                 tools.authorized()
             } else {
                 tools.clone()
             };
-            tools.with_sandbox(self.permissions.effective_sandbox())
+            tools.with_sandbox(levels.effective_sandbox())
         });
-        let levels = self.permissions;
         let (write, shell, web) = tools.as_ref().map_or((false, false, false), |tools| {
             (
                 tools.can_write() && permits(levels.write, ask),
@@ -1105,20 +1194,20 @@ impl Engine {
         retain_tools(&mut definitions, write, &WRITE_TOOLS);
         retain_tools(&mut definitions, shell, &["shell"]);
         retain_tools(&mut definitions, web, &["web_fetch", "web_search"]);
-        if detached || self.plan {
+        if detached || plan {
             definitions.retain(|definition| {
                 definition["function"]["name"].as_str().is_some_and(|name| {
                     READ_TOOLS.contains(&name)
                         || (parent.is_some()
                             && self.isolated_workspace
                             && write
-                            && !self.plan
+                            && !plan
                             && WRITE_TOOLS.contains(&name))
                 })
             });
         }
         if !detached {
-            if shell && !self.plan {
+            if shell && !plan {
                 definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
                 definitions.push(json!({"type":"function","function":{"name":"manage_task","description":"List background tasks, get status and recent output, or kill a task. Supply task_id for status and kill.","parameters":{"type":"object","properties":{"action":{"enum":["list","status","kill"]},"task_id":{"type":"string"}},"required":["action"],"additionalProperties":false}}}));
             }
@@ -1126,14 +1215,14 @@ impl Engine {
                 if permits(levels.read, ask) {
                     definitions.push(json!({"type":"function","function":{"name":"recall_memory","description":"Read project notes. Optional substring query.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}));
                 }
-                if !self.plan && write {
+                if !plan && write {
                     definitions.push(json!({"type":"function","function":{"name":"remember","description":"Save a project note for future sessions.","parameters":{"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}}}));
                 }
             }
             if self.status.is_some() || self.tools.is_some() {
                 definitions.push(json!({"type":"function","function":{"name":"read_tasks","description":"Read the current session checklist.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}));
             }
-            if self.status.is_some() && !self.plan {
+            if self.status.is_some() && !plan {
                 definitions.push(definition("update_tasks", "Replace the task checklist. Status is pending, in_progress or completed.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"text":{"type":"string"},"status":{"enum":["pending","in_progress","completed"]}},"required":["text","status"],"additionalProperties":false}}})));
             }
             // Only a live display can ask: without one the model's call is refused like any
@@ -1143,23 +1232,26 @@ impl Engine {
             }
             if self.agents > 0 {
                 let mut properties = json!({"tasks":{"type":"array","minItems":1,"maxItems":self.agents,"items":{"type":"string"}}});
-                if write && !self.plan {
+                if write && !plan {
                     properties["writable"] = json!({"type":"boolean","default":false,"description":"Use a separate writable worktree per task. Requires a clean Git root."});
                 }
                 definitions.push(definition("delegate", "Run independent tasks in parallel, read-only by default. Supply all context. No recursive delegation.", properties));
             }
         }
         let mut registry = None;
-        if self.local.is_some() && !detached && !self.plan && permits(levels.mcp, ask) {
-            let mcp = crate::mcp::Registry::discover().await;
-            for failure in mcp.failures() {
-                if self.status.is_some() {
-                    self.notice(&format!("✗ {failure}"));
-                } else {
-                    eprintln!("Lyon: {failure}");
+        if self.local.is_some() && !detached && !plan && permits(levels.mcp, ask) {
+            let mcp = self.inner.mcp.get().await;
+            {
+                let locked = mcp.lock().await;
+                for failure in locked.failures() {
+                    if self.status.is_some() {
+                        self.notice(&format!("✗ {failure}"));
+                    } else {
+                        eprintln!("Lyon: {failure}");
+                    }
                 }
+                definitions.extend(locked.definitions());
             }
-            definitions.extend(mcp.definitions());
             registry = Some(mcp);
         }
         let mut call_ids = HashSet::new();
@@ -1176,7 +1268,7 @@ impl Engine {
                 model.effort = agent.effort.unwrap_or(self.effort);
             }
         }
-        model.plan = self.plan && !detached;
+        model.plan = plan && !detached;
         model.progress = parent.is_none().then_some(self.thinking);
         let key = self.inner.model.key.as_deref();
         let mut attachments = Vec::<Value>::new();
@@ -1286,7 +1378,7 @@ impl Engine {
                         || (READ_TOOLS.contains(&name.as_str()) && levels.read == Level::Allow)
                 });
             let execute = async |(id, name, args): (String, String, String),
-                                 registry: Option<&mut crate::mcp::Registry>,
+                                 registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
                                  slot: &mut Value|
                    -> Result<Vec<Value>> {
@@ -1337,17 +1429,22 @@ impl Engine {
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
-                    registry.ok_or("MCP unavailable")?.call_with_images(&name,&args).await.map(|result| {
-                        for image in result.images {
-                            if !key.is_some_and(|k| !k.is_empty() && image.data.contains(k)) {
-                                images.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image.mime,image.data)}}));
-                            }
-                        }
-                        result.text
-                    })
-                } else if name == "delegate" {
-                    self.delegate(&args, progress, track, write && !self.plan)
+                    registry
+                        .ok_or("MCP unavailable")?
+                        .lock()
                         .await
+                        .call_with_images(&name, &args)
+                        .await
+                        .map(|result| {
+                            for image in result.images {
+                                if !key.is_some_and(|k| !k.is_empty() && image.data.contains(k)) {
+                                    images.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image.mime,image.data)}}));
+                                }
+                            }
+                            result.text
+                        })
+                } else if name == "delegate" {
+                    self.delegate(&args, progress, track, write && !plan).await
                 } else if name == "read_tasks" {
                     if call.0 != json!({}) {
                         Err("read_tasks takes no arguments".into())
@@ -1470,7 +1567,7 @@ impl Engine {
                 for call in pending {
                     messages.push(Value::Null);
                     let (slot, history) = messages.split_last_mut().unwrap();
-                    attachments.extend(execute(call, registry.as_mut(), history, slot).await?);
+                    attachments.extend(execute(call, registry.as_deref(), history, slot).await?);
                 }
             }
             if let Some(window) = &mut window {
@@ -1645,6 +1742,8 @@ impl Engine {
         let mut delegated = self.clone();
         delegated.local = None;
         delegated.isolated_workspace = writable;
+        delegated.use_session_policy = false;
+        delegated.permissions = self.effective_permissions(track);
         delegated.permissions.write = if writable { Level::Allow } else { Level::Deny };
         let mut trees = Vec::new();
         if writable {
@@ -4268,5 +4367,122 @@ mod tests {
         task.await.unwrap().unwrap();
         assert_eq!(engine.touched(&id).await, ["a.txt", "b.txt", "c.txt"]);
         assert!(engine.touched(&other).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_policy_and_grants_do_not_leak_to_new_session() {
+        let fixture = Fixture::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session_a = fixture.store.create("A").await.unwrap();
+        let session_b = fixture.store.create("B").await.unwrap();
+
+        // Apply a session-scoped permission override (`write = Allow`) via Settings::session_policy.
+        let settings = crate::Settings {
+            local: true,
+            permissions: Permissions {
+                write: Level::Allow,
+                ..Permissions::default()
+            },
+            session_policy: true,
+            permission_cli: crate::permissions::Change::default(),
+            root: fixture.root.clone(),
+            tools: None,
+            jobs: 1,
+            compact_bytes: 0,
+            agents: 0,
+            files: Vec::new(),
+            effort: crate::Effort::None,
+            execution: crate::Execution::Auto,
+            thinking: true,
+            model: fixture.model.clone(),
+            agent: None,
+            hooks: crate::hooks::Hooks::default(),
+        };
+        let engine = fixture
+            .engine(1, true)
+            .with_approvals(tx)
+            .options(&settings);
+
+        // Session A gets the session override without prompting.
+        assert!(engine.authorize(&session_a, "write_file", "{}").await);
+        assert!(rx.try_recv().is_err());
+
+        // Switching away from session A (`clear_tasks`) clears the session policy so session B
+        // reverts to base permissions (`write = Ask`) and must ask for approval.
+        engine.clear_tasks(&session_a);
+        let auth_b = tokio::spawn({
+            let engine = engine.clone();
+            let session_b = session_b.clone();
+            async move {
+                engine
+                    .authorize(&session_b, "write_file", r#"{"path":"b.txt"}"#)
+                    .await
+            }
+        });
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approval.name, "write_file");
+        assert!(approval.reply.send(Decision::Deny).is_ok());
+        assert!(!auth_b.await.unwrap());
+
+        // Even without `clear_tasks`, a session override bound to A never leaks to B.
+        let engine2 = fixture.engine(1, true).options(&settings);
+        assert!(engine2.authorize(&session_a, "write_file", "{}").await);
+        assert!(!engine2.authorize(&session_b, "write_file", "{}").await);
+
+        // `Decision::Session` grant in A is isolated from B and cleared by `clear_tasks(A)`.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let engine3 = fixture.engine(1, true).with_approvals(tx2);
+        let grant_a = tokio::spawn({
+            let engine = engine3.clone();
+            let session_a = session_a.clone();
+            async move {
+                engine
+                    .authorize(&session_a, "write_file", r#"{"path":"a.txt"}"#)
+                    .await
+            }
+        });
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(approval.reply.send(Decision::Session).is_ok());
+        assert!(grant_a.await.unwrap());
+        assert!(engine3.authorize(&session_a, "write_file", "{}").await);
+        engine3.clear_tasks(&session_a);
+        let after_clear = tokio::spawn({
+            let engine = engine3.clone();
+            let session_a = session_a.clone();
+            async move {
+                engine
+                    .authorize(&session_a, "write_file", r#"{"path":"a2.txt"}"#)
+                    .await
+            }
+        });
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(approval.reply.send(Decision::Deny).is_ok());
+        assert!(!after_clear.await.unwrap());
+
+        // Detached runs (`session == ""`) must never persist a `Decision::Session` grant.
+        let detached = tokio::spawn({
+            let engine = engine3.clone();
+            async move {
+                engine
+                    .authorize("", "write_file", r#"{"path":"d.txt"}"#)
+                    .await
+            }
+        });
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(approval.reply.send(Decision::Session).is_ok());
+        assert!(detached.await.unwrap());
+        assert!(engine3.inner.grants.lock().unwrap().is_empty());
     }
 }
