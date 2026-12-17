@@ -251,7 +251,7 @@ def check(binary, port):
 
         fixture = entry('fixture')
         off = dict(entry('off'), disabled=True)
-        remote = dict(url='http://127.0.0.1:%d/remote-mcp' % port,
+        remote = dict(url='http://127.0.0.1:%d/remote-mcp' % port, disabled=True,
                       headers={'authorization': 'SECRET_URL'})
 
         write({'fixture': fixture, 'off': off, 'remote': remote})

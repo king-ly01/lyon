@@ -295,7 +295,7 @@ mod raw {
 
     /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so surviving processes (such as a GUI app
     /// launched by a shell command that exited normally) stay alive after the job handle closes.
-    pub(super) fn clear_kill_on_close(job: &OwnedHandle) {
+    pub(super) fn clear_kill_on_close(job: &OwnedHandle) -> bool {
         let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
                 PerProcessUserTimeLimit: 0,
@@ -323,14 +323,14 @@ mod raw {
         };
         // SAFETY: the handle is an open job and the buffer is one whole
         // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
-        let _ = unsafe {
+        unsafe {
             set_information_job_object(
                 job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&info).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
+            ) != 0
+        }
     }
 
     /// Ends every process in the job now.
@@ -1341,11 +1341,13 @@ impl Group {
     /// survive instead of being terminated on drop. Timeouts and cancellations leave the guard
     /// armed so runaway trees are still killed.
     pub fn disarm(&mut self) {
-        self.armed = false;
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            raw::clear_kill_on_close(job);
+        if let Some(job) = &self.job
+            && !raw::clear_kill_on_close(job)
+        {
+            return;
         }
+        self.armed = false;
     }
 
     /// Ends every process in the tree now.

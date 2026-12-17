@@ -549,6 +549,24 @@ fn attach(root: &Tools, path: &str) -> Result<Attached> {
     ))
 }
 
+/// Reads a local image file through the workspace `openat`/`NOFOLLOW` boundary when `path`
+/// has a supported image extension (`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`, up to 4 MiB).
+/// Returns `Ok(None)` for non-image paths so text `read_file` handles them as usual.
+pub(crate) fn read_image(root: &Tools, path: &str) -> Result<Option<(&'static str, String)>> {
+    let Some((mime, matches_magic)) = image_kind(path) else {
+        return Ok(None);
+    };
+    let file = root.open(path)?.ok_or("file does not exist")?;
+    let (bytes, over) = tools::read_up_to(&file, IMAGE_LIMIT)?;
+    if over {
+        return Err("image exceeds 4 MiB".into());
+    }
+    if !matches_magic(&bytes) {
+        return Err("unsupported image data".into());
+    }
+    Ok(Some((mime, base64(&bytes))))
+}
+
 /// The data URIs of the image parts in a composed user message, in attachment order.
 pub(crate) fn image_urls(message: &serde_json::Value) -> Vec<String> {
     message["content"]

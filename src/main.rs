@@ -80,6 +80,7 @@ struct Settings {
     permissions: permissions::Permissions,
     /// What the command line set, kept so the files can be folded again after a change.
     permission_cli: permissions::Change,
+    session_policy: bool,
     root: PathBuf,
     execution: Execution,
     effort: Effort,
@@ -512,6 +513,7 @@ fn run() -> Result<()> {
     let settings = Settings {
         local: args.batch.is_none(),
         permissions,
+        session_policy: false,
         permission_cli,
         root,
         execution,
@@ -664,9 +666,18 @@ impl Workspace {
                 return Err(crate::t!("Git 工作副本创建失败").into());
             }
         }
+        self.bind(base, &path)
+    }
+
+    fn bind(&self, base: &Chat, path: &std::path::Path) -> Result<Chat> {
         let mut chat = base.clone();
+        let path = path.canonicalize()?;
+        let permissions = permissions::load(&path, &base.settings.permission_cli)?;
+        chat.settings.root = path.clone();
+        chat.settings.set_permissions(permissions);
+        chat.engine.set_permissions(permissions);
         if self.read || self.write || self.shell || self.web {
-            chat.engine = base
+            chat.engine = chat
                 .engine
                 .with_tools(tools::Tools::new(&path, self.write, self.shell)?.with_web(self.web));
         }
@@ -945,12 +956,47 @@ mod tests {
     }
 
     #[test]
+    fn batch_binds_target_policy_before_cli_overrides() -> Result<()> {
+        use permissions::Level;
+        let root = std::env::temp_dir().join(format!("lyon-batch-policy-{}", std::process::id()));
+        let path = root.join("1");
+        std::fs::create_dir_all(path.join(".lyon"))?;
+        std::fs::write(
+            path.join(".lyon/permissions.json"),
+            r#"{"sandbox":"read-only","write":"deny","shell":"allow","web":"deny"}"#,
+        )?;
+        let (rt, mut base) =
+            commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        base.settings.permission_cli.write = Some(Level::Allow);
+        let work = Workspace {
+            root: root.clone(),
+            source: None,
+            read: true,
+            write: true,
+            shell: false,
+            web: false,
+        };
+        let task = work.bind(&base, &path)?;
+        let p = task.settings.permissions;
+        assert_eq!(p.sandbox, sandbox::SandboxPolicy::ReadOnly);
+        assert_eq!(
+            (p.write, p.shell, p.web),
+            (Level::Allow, Level::Ask, Level::Deny)
+        );
+        assert_eq!(base.settings.permissions.write, Level::Ask);
+        drop((rt, base, task));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn splash_lists_each_class_at_its_level() -> Result<()> {
         let root = std::env::temp_dir().join(format!("lyon-splash-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         let mut settings = Settings {
             local: true,
             permissions: permissions::Permissions::default(),
+            session_policy: false,
             permission_cli: permissions::Change::default(),
             root: root.clone(),
             execution: Execution::Auto,

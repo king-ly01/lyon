@@ -21,6 +21,50 @@ use crate::{
 
 const MAX_STEPS: usize = 64;
 const MAX_TOOL_CALLS: usize = 64;
+const TOOL_BYTES: usize = 32 * 1024;
+
+fn over_budget(history: &[Value], bytes: usize) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let mut units = 0usize;
+    for message in history {
+        for c in message.to_string().chars() {
+            units += if c.is_ascii() { 1 } else { 4 };
+            if units >= bytes {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let half = (limit - 5) / 2;
+    let head = &text[..text.floor_char_boundary(half)];
+    let tail = &text[text.ceil_char_boundary(text.len() - half)..];
+    format!("{head}\n…\n{tail}")
+}
+
+fn tool_content(name: &str, result: String) -> String {
+    if result.len() <= TOOL_BYTES || name == "delegate" {
+        return result;
+    }
+    if matches!(name, "shell" | "manage_task")
+        && let Ok(mut value) = serde_json::from_str::<Value>(&result)
+    {
+        for field in ["stdout", "stderr", "output"] {
+            if let Some(text) = value[field].as_str() {
+                value[field] = json!(clip(text, TOOL_BYTES / 2));
+            }
+        }
+        return value.to_string();
+    }
+    clip(&result, TOOL_BYTES)
+}
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const SAVING: u8 = 2;
@@ -946,10 +990,7 @@ impl Engine {
                 let (expected, history) = self.inner.store.snapshot(id).await?;
                 messages = history;
                 let mut start = messages.len();
-                if self.compact_bytes != 0
-                    && !messages.is_empty()
-                    && serde_json::to_vec(&messages)?.len() >= self.compact_bytes
-                {
+                if over_budget(&messages, self.compact_bytes) {
                     let mut summary = self.summary(std::mem::take(&mut messages), &tx).await?;
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
                     messages = vec![summary];
@@ -965,8 +1006,8 @@ impl Engine {
                 let (content, stored) = self.user_message(prompt, &files);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
-                turn = Some((guard, expected, start, user, stored, images));
-                self.run_messages(&mut messages, &tx, Some(id), None, Some(id))
+                let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images));
+                self.run_messages(&mut messages, &tx, Some((id, revision)), None, Some(id))
                     .await
             })
             .await;
@@ -1030,10 +1071,11 @@ impl Engine {
         &self,
         messages: &mut Vec<Value>,
         tx: &Events,
-        session: Option<&str>,
+        turn: Option<(&str, &crate::store::Revision)>,
         parent: Option<&Events>,
         track: Option<&str>,
     ) -> Result<()> {
+        let session = turn.map(|(id, _)| id);
         let detached = session.is_none();
         let progress = parent.unwrap_or(tx);
         // A live display that can prompt lets `Ask` through; nowhere else does.
@@ -1137,14 +1179,12 @@ impl Engine {
         let user = messages.len() - 1;
         let mut window: Option<Vec<Value>> = None;
         let mut latest = user + 1;
+        let mut summary_failed = false;
         for step in 0..MAX_STEPS {
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
             let history = window.as_deref().unwrap_or(messages);
-            if step >= 2
-                && self.compact_bytes != 0
-                && serde_json::to_vec(history)?.len() >= self.compact_bytes
-            {
+            if step >= 2 && over_budget(history, self.compact_bytes) {
                 let tail = messages.len() - latest;
                 let older = match window.take() {
                     Some(mut previous) => {
@@ -1153,14 +1193,29 @@ impl Engine {
                     }
                     None => messages[..latest].to_vec(),
                 };
-                let summary = self.summary(older, tx).await?;
-                let mut shortened: Vec<_> = messages[..user]
-                    .iter()
-                    .filter(|m| m["role"] == "system")
-                    .cloned()
-                    .collect();
-                shortened.push(summary);
-                shortened.push(messages[user].clone());
+                let mut shortened =
+                    if !summary_failed && let Ok(summary) = self.summary(older.clone(), tx).await {
+                        let mut shortened: Vec<_> = messages[..user]
+                            .iter()
+                            .filter(|m| m["role"] == "system")
+                            .cloned()
+                            .collect();
+                        shortened.push(summary);
+                        shortened.push(messages[user].clone());
+                        shortened
+                    } else {
+                        summary_failed = true;
+                        let mut shortened = older;
+                        for message in &mut shortened {
+                            if message["role"] == "tool"
+                                && let Some(text) = message["content"].as_str()
+                                && text.len() > 256
+                            {
+                                message["content"] = json!(clip(text, 256));
+                            }
+                        }
+                        shortened
+                    };
                 shortened.extend_from_slice(&messages[latest..]);
                 window = Some(shortened);
             }
@@ -1248,6 +1303,30 @@ impl Engine {
                         .authorize(session.unwrap_or_default(), &name, &args)
                         .await;
                 let started = Instant::now();
+                let wal = if allowed
+                    && let Some((session, revision)) = turn
+                    && (WRITE_TOOLS.contains(&name.as_str())
+                        || matches!(
+                            name.as_str(),
+                            "shell"
+                                | "remember"
+                                | "background_run"
+                                | "manage_task"
+                                | "update_tasks"
+                        )
+                        || name.starts_with("mcp__")
+                        || (name == "delegate" && call.0["writable"] == true))
+                {
+                    Some((
+                        revision,
+                        self.inner
+                            .store
+                            .start_tool(revision, session, &id, &name, args.len())
+                            .await?,
+                    ))
+                } else {
+                    None
+                };
                 let mut images = Vec::new();
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
@@ -1276,6 +1355,32 @@ impl Engine {
                             .load(session.unwrap_or_default())
                             .await
                             .map(|saved| latest_tasks(&saved).unwrap_or(json!([])).to_string())
+                    }
+                } else if name == "read_file"
+                    && call.0.get("start_line").is_none()
+                    && call.0.get("end_line").is_none()
+                    && let Some(path) = call.text("path")
+                    && let Some(workspace) = tools.as_ref()
+                {
+                    match crate::context::read_image(workspace, path) {
+                        Ok(Some((mime, data))) => {
+                            if !key.is_some_and(|k| !k.is_empty() && data.contains(k)) {
+                                images.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}));
+                            }
+                            Ok(format!(
+                                "Image {path} ({mime}) attached for visual inspection."
+                            ))
+                        }
+                        Ok(None) => {
+                            self.call_tool(
+                                &name,
+                                &args,
+                                tools.as_ref(),
+                                session.unwrap_or_default(),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
                     }
                 } else {
                     self.call_tool(&name, &args, tools.as_ref(), session.unwrap_or_default())
@@ -1316,7 +1421,14 @@ impl Engine {
                     }),
                 };
                 // Record before any await: a hook or blocked display can be cancelled.
-                *slot = json!({"role": "tool", "tool_call_id": id, "content": result});
+                let bytes = result.len();
+                *slot = json!({"role": "tool", "tool_call_id": id, "content": tool_content(&name,result)});
+                if let Some((revision, row)) = wal {
+                    self.inner
+                        .store
+                        .finish_tool(revision, row, ok, bytes)
+                        .await?;
+                }
                 if allowed {
                     self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
                     if succeeded
@@ -1632,7 +1744,7 @@ impl Engine {
             remaining = remaining
                 .checked_sub(text.len())
                 .ok_or("combined subagent output exceeds 4 MiB")?;
-            results[index] = text;
+            results[index] = clip(&text, (64 * 1024 / tasks.len()).max(32));
         }
         drop(pending);
         for tree in trees {
@@ -2490,16 +2602,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_mid_turn_summary_saves_pairs_not_error() {
+    async fn interrupted_write_is_visible_to_the_next_model_request() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("interrupted").await.unwrap();
+        let engine = fixture
+            .engine(1, true)
+            .with_tools(Tools::new(&fixture.root, true, false).unwrap())
+            .with_permissions(Permissions {
+                write: Level::Allow,
+                ..Permissions::default()
+            });
+        let task = start(&engine, &id, "write");
+        fixture.request().await.answer(call_as(
+            "write-1",
+            "write_file",
+            json!({"path":"note","content":"private payload"}),
+        ));
+        let waiting = fixture.request().await;
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("note")).unwrap(),
+            "private payload"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(waiting);
+        let retry = start(&engine, &id, "continue");
+        let request = fixture.request().await;
+        let note = request.body["messages"][0]["content"].as_str().unwrap();
+        assert!(note.contains("write_file: ok") && !note.contains("private payload"));
+        request.answer(answer("done"));
+        retry.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn budget_counts_ascii_quarters_and_multibyte_characters() {
+        assert!(!over_budget(&[json!("abcdef")], 9));
+        assert!(over_budget(&[json!("中文")], 9));
+        assert!(!over_budget(&[json!("中文")], 0));
+    }
+
+    #[tokio::test]
+    async fn failed_mid_turn_summary_clips_old_tools_and_continues() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("failed summary").await.unwrap();
         let engine = fixture.engine(1, true).configured(1, 0);
         let task = start(&engine, &id, "inspect");
+        std::fs::write(
+            fixture.root.join("long"),
+            format!("start{}end", "文".repeat(18000)),
+        )
+        .unwrap();
         for name in ["a", "b"] {
             fixture
                 .request()
                 .await
-                .answer(call_as(name, "read_tasks", json!({})));
+                .answer(call_as(name, "read_file", json!({"path":"long"})));
         }
         fixture
             .request()
@@ -2507,11 +2664,19 @@ mod tests {
             .reply
             .send((400, json!({"error":{"message":"private failure"}})))
             .unwrap();
-        assert!(task.await.unwrap().is_err());
+        let next = fixture.request().await;
+        let history = &next.body["messages"];
+        let old = history[2]["content"].as_str().unwrap();
+        assert!(old.len() <= 256 && old.starts_with("start") && old.ends_with("end"));
+        assert!(history[4]["content"].as_str().unwrap().len() > 256);
+        next.answer(answer("continued"));
+        task.await.unwrap().unwrap();
         let saved = fixture.store.load(&id).await.unwrap();
         assert_eq!(saved.len(), 6);
         assert_eq!(saved[4]["tool_call_id"], "b");
-        assert_eq!(saved[5]["content"], ABORT_NOTE);
+        assert_eq!(saved[5]["content"], "continued");
+        let full = saved[2]["content"].as_str().unwrap();
+        assert!(full.len() <= TOOL_BYTES && full.starts_with("start") && full.ends_with("end"));
         assert!(!json!(saved).to_string().contains("private failure"));
     }
 
@@ -2578,7 +2743,7 @@ mod tests {
             event,
             Event::Retry {
                 attempt: 1,
-                max: 2,
+                max: 6,
                 reason: "model HTTP 503: busy".into(),
             }
         );
@@ -3231,6 +3396,7 @@ mod tests {
                 write: Level::Deny,
                 ..Permissions::default()
             },
+            session_policy: false,
             permission_cli: crate::permissions::Change::default(),
             root: fixture.root.clone(),
             tools: None,
@@ -3949,6 +4115,7 @@ mod tests {
         let settings = crate::Settings {
             local: true,
             permissions: crate::permissions::Permissions::default(),
+            session_policy: false,
             permission_cli: crate::permissions::Change::default(),
             root: fixture.root.clone(),
             tools: None,

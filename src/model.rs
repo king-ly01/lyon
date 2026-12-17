@@ -24,8 +24,25 @@ const LIST_ID_LIMIT: usize = 256;
 const ERROR_LIMIT: usize = 8 * 1024; // bytes of an error body we read
 const ERROR_TEXT: usize = 200; // chars of message kept
 const ERROR_CODE: usize = 64;
-const RETRY_LIMIT: usize = 2; // retries after the first attempt
-const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1000)];
+const RETRY_LIMIT: usize = 6; // retries after the first attempt
+#[cfg(not(test))]
+const RETRY_BACKOFF: [Duration; RETRY_LIMIT] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(12),
+    Duration::from_secs(15),
+];
+#[cfg(test)]
+const RETRY_BACKOFF: [Duration; RETRY_LIMIT] = [
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+];
 
 /// Token counts a provider reports for one completion; missing fields read as zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -436,6 +453,12 @@ impl Model {
             if status.is_success() {
                 break response;
             }
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs.clamp(1, 20)));
             let error = HttpError::parse(status.as_u16(), &error_body(response).await);
             let text = error.text(key);
             if error.transient() && attempt < RETRY_LIMIT {
@@ -446,7 +469,10 @@ impl Model {
                 })
                 .await
                 .map_err(|_| "model output receiver closed")?;
-                tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                let wait = retry_after
+                    .map(|hint| hint.max(RETRY_BACKOFF[attempt]))
+                    .unwrap_or(RETRY_BACKOFF[attempt]);
+                tokio::time::sleep(wait).await;
                 attempt += 1;
                 continue;
             }
@@ -1488,7 +1514,10 @@ mod tests {
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
                 .unwrap();
-            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            assert_eq!(
+                socket.read_exact(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         });
         let start = std::time::Instant::now();
         let error = Model::list_models(&base, None, true).await.unwrap_err();
@@ -1993,7 +2022,7 @@ mod tests {
         let started = std::time::Instant::now();
         let message = model.complete(&[], &[], &tx).await.unwrap();
         assert_eq!(message, json!({"role":"assistant","content":"recovered"}));
-        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(started.elapsed() >= Duration::from_millis(45));
         assert_eq!(count.load(Ordering::SeqCst), 2);
         for _ in 0..2 {
             assert!(
@@ -2012,7 +2041,7 @@ mod tests {
             [
                 Event::Retry {
                     attempt: 1,
-                    max: 2,
+                    max: RETRY_LIMIT,
                     reason: "model HTTP 503: overloaded".into(),
                 },
                 Event::Delta("recovered".into()),
@@ -2063,21 +2092,22 @@ mod tests {
 
     #[tokio::test]
     async fn retries_are_bounded() {
+        let total = RETRY_LIMIT + 1;
         let (base, requests, count, handle) = server_sequence(vec![
             (
                 "503 Service Unavailable",
                 br#"{"error":{"message":"overloaded"}}"#.to_vec(),
             );
-            3
+            total
         ]);
         let model = Model::new(&base, None, "test").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let started = std::time::Instant::now();
         let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
         assert_eq!(error, "model HTTP 503: overloaded");
-        assert!(started.elapsed() >= Duration::from_millis(1500));
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-        for _ in 0..3 {
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert_eq!(count.load(Ordering::SeqCst), total);
+        for _ in 0..total {
             assert!(
                 requests
                     .recv()
@@ -2089,21 +2119,14 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
-        assert_eq!(
-            events,
-            [
-                Event::Retry {
-                    attempt: 1,
-                    max: 2,
-                    reason: "model HTTP 503: overloaded".into(),
-                },
-                Event::Retry {
-                    attempt: 2,
-                    max: 2,
-                    reason: "model HTTP 503: overloaded".into(),
-                },
-            ]
-        );
+        let expected: Vec<Event> = (1..=RETRY_LIMIT)
+            .map(|attempt| Event::Retry {
+                attempt,
+                max: RETRY_LIMIT,
+                reason: "model HTTP 503: overloaded".into(),
+            })
+            .collect();
+        assert_eq!(events, expected);
         handle.join().unwrap();
     }
 

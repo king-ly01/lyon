@@ -274,6 +274,10 @@ pub(super) const ES: &[Row] = &[
         "【Objetivo】{task}\nTrata lo anterior como el objetivo actual: primero confirma tu comprensión y divídelo en pasos, luego ejecuta paso a paso y, por último, informa los resultados y lo pendiente.",
     ),
     ("上下文", "contexto"),
+    (
+        "上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。{}",
+        "Turno interrumpido. Comprueba los resultados antes de repetir acciones. running indica un resultado desconocido. {}",
+    ),
     ("下次启动再提醒", "Recordármelo al iniciar de nuevo"),
     ("下载地址无效", "dirección de descarga no válida"),
     (
@@ -318,6 +322,10 @@ pub(super) const ES: &[Row] = &[
     (
         "使用 /permissions 打开权限配置编辑器",
         "usa /permissions para abrir el editor de permisos",
+    ),
+    (
+        "保存即信任此工作区 · {}",
+        "Al guardar se confiará en este espacio de trabajo · {}",
     ),
     ("保存失败：{error}", "error al guardar: {error}"),
     ("修改失败：{error}", "error al modificar: {error}"),
@@ -408,6 +416,10 @@ pub(super) const ES: &[Row] = &[
         "hay {} comandos más sin mostrar; escribe /help PALABRA para filtrar, /help / para verlos todos.",
     ),
     ("可用命令：", "Comandos disponibles:"),
+    (
+        "后台任务已达上限（{}），请先停止部分任务。",
+        "Límite de tareas en segundo plano alcanzado ({}). Detén algunas primero.",
+    ),
     ("后续轮次生效", "se aplica en el siguiente turno"),
     ("含 {} 张图片", "con {} imagen(es)"),
     ("启用", "activar"),
@@ -485,6 +497,10 @@ pub(super) const ES: &[Row] = &[
     ),
     ("工作区变更", "cambios del espacio de trabajo"),
     (
+        "工作区路径必须是绝对路径",
+        "La ruta del espacio de trabajo debe ser absoluta",
+    ),
+    (
         "工作树路径必须位于当前目录或工作树目录内",
         "la ruta del árbol de trabajo debe estar dentro del directorio actual o del directorio de árboles de trabajo",
     ),
@@ -504,6 +520,7 @@ pub(super) const ES: &[Row] = &[
         "已保存权限配置（{scope}）并应用",
         "permisos guardados ({scope}) y aplicados",
     ),
+    ("已信任工作区：{}", "Espacio de trabajo de confianza: {}"),
     ("已允许一次：{name}", "permitido una vez: {name}"),
     ("已关闭终端标题。", "título de la terminal desactivado."),
     ("已关闭自定义 Agent", "agente personalizado desactivado"),
@@ -798,6 +815,10 @@ pub(super) const ES: &[Row] = &[
         "更新请求超时（{} 秒）",
         "tiempo de espera agotado en la solicitud de actualización ({} s)",
     ),
+    (
+        "未信任工作区：{}（项目权限只能收紧）",
+        "Espacio de trabajo no confiable: {} (el proyecto solo puede restringir permisos)",
+    ),
     ("未创建", "no creado"),
     ("未发现模型", "no se encontraron modelos"),
     ("未找到 SKILL.md", "no se encontró SKILL.md"),
@@ -898,6 +919,10 @@ pub(super) const ES: &[Row] = &[
         "查看当前会话的消息记录",
         "ver los mensajes de la sesión actual",
     ),
+    (
+        "查看或修改工作区信任状态",
+        "ver o cambiar la confianza en el espacio de trabajo",
+    ),
     ("查看或修改权限", "ver o modificar permisos"),
     ("查看或修改设置", "ver o modificar ajustes"),
     (
@@ -976,6 +1001,10 @@ pub(super) const ES: &[Row] = &[
         "este comando requiere una sesión en vivo. primero usa /connect NAME para elegir un modelo.",
     ),
     (
+        "沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。",
+        "Ejecución rechazada. El entorno aislado no está disponible. Solo sandbox: off permite ejecutar sin aislamiento.",
+    ),
+    (
         "沙箱目录已更换",
         "Se reemplazó el directorio del entorno aislado",
     ),
@@ -1043,6 +1072,10 @@ pub(super) const ES: &[Row] = &[
     ),
     ("用法：/swarm 任务", "uso: /swarm TAREA"),
     ("用法：/title on|off", "uso: /title on|off"),
+    (
+        "用法：/trust [status|allow|on|revoke|off]",
+        "uso: /trust [status|allow|on|revoke|off]",
+    ),
     (
         "用法：/update 或 /update check",
         "uso: /update o /update check",

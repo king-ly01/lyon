@@ -91,6 +91,7 @@ pub fn through_linked_directory(path: &Path) -> bool {
 }
 
 impl Hooks {
+    /// Rebind every hook, including hooks previously bound to another session root.
     pub(crate) fn in_workspace(mut self, root: &Path) -> Self {
         for hook in &mut self.hooks {
             hook.cwd = Some(root.to_owned());
@@ -336,6 +337,21 @@ mod tests {
     impl Drop for Dir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn workspace_rebind_replaces_both_hook_directories() {
+        let hooks = Hooks::parse(br#"{"pre_tool":[{"tool":"shell","command":"true"}],"post_tool":[{"tool":"shell","command":"true"}]}"#).unwrap();
+        let first = hooks.in_workspace(Path::new("first"));
+        let second = first.clone().in_workspace(Path::new("second"));
+        for (set, dir) in [(first, "first"), (second, "second")] {
+            assert_eq!(set.hooks.len(), 2);
+            assert!(
+                set.hooks
+                    .iter()
+                    .all(|h| h.cwd.as_deref() == Some(Path::new(dir)))
+            );
         }
     }
 

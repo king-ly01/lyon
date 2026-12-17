@@ -11,6 +11,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const OUTPUT: usize = 32 * 1024;
+const MAX_RUNNING: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Tasks {
@@ -59,9 +60,21 @@ impl Tasks {
         let mut sessions = self.sessions.lock().unwrap();
         if name == "background_run" && args.len() == 1 {
             let command = text("command").ok_or("missing command")?;
+            let tasks = sessions.entry(session.into()).or_default();
+            if tasks
+                .iter()
+                .rev()
+                .filter(|task| task.state.lock().unwrap().tree.is_some())
+                .nth(MAX_RUNNING - 1)
+                .is_some()
+            {
+                return Err(
+                    crate::t!("后台任务已达上限（{}），请先停止部分任务。", MAX_RUNNING).into(),
+                );
+            }
             let id = format!("task-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
             let task = Task::start(id.clone(), tools, command)?;
-            sessions.entry(session.into()).or_default().push(task);
+            tasks.push(task);
             return Ok(json!({"task_id":id,"status":"running"}).to_string());
         }
         if name != "manage_task"
@@ -235,6 +248,31 @@ mod tests {
 
     async fn run(tasks: &Tasks, command: &str) -> Value {
         run_with(tasks, &tools(), command).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_limit_is_per_session_and_kill_releases_capacity() {
+        let tasks = Tasks::default();
+        let mut last = Value::Null;
+        for _ in 0..MAX_RUNNING {
+            last = run(&tasks, "exec sleep 30").await;
+        }
+        let args = r#"{"command":"true"}"#;
+        assert!(
+            tasks
+                .call("a", &tools(), "background_run", args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("16")
+        );
+        tasks
+            .call("b", &tools(), "background_run", args)
+            .await
+            .unwrap();
+        manage(&tasks, "a", "kill", &last).await.unwrap();
+        run(&tasks, "true").await;
     }
 
     async fn run_with(tasks: &Tasks, tools: &Tools, command: &str) -> Value {

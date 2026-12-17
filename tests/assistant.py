@@ -125,7 +125,7 @@ def check(binary, server, mode):
         config.mkdir(parents=True)
         profiles = {name: dict(base_url=base, model=name) for name in ['alpha', 'beta']}
         (config / 'profiles.json').write_text(json.dumps(dict(profiles=profiles)))
-        (config / 'mcp.json').write_text(json.dumps({'mcpServers': {'fixture': {'url': 'SECRET_URL'}}}))
+        (config / 'mcp.json').write_text(json.dumps({'mcpServers': {'fixture': {'url': 'https://example.invalid/SECRET_URL', 'disabled': True}}}))
         skill = root / '.lyon/skills/check'
         skill.mkdir(parents=True)
         (skill / 'SKILL.md').write_text('ok')

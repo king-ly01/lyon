@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -13,7 +14,7 @@ use std::{
 const LIMIT: usize = 64 * 1024;
 
 /// What one class of tools may do: run, run once the user approved it, or never run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Allow,
     Ask,
@@ -110,6 +111,15 @@ impl Default for Permissions {
 }
 
 impl Permissions {
+    pub fn restrict(&mut self, base: Self) {
+        self.read = self.read.max(base.read);
+        self.write = self.write.max(base.write);
+        self.shell = self.shell.max(base.shell);
+        self.web = self.web.max(base.web);
+        self.mcp = self.mcp.max(base.mcp);
+        self.sandbox = self.sandbox.max(base.sandbox);
+    }
+
     pub fn effective_sandbox(self) -> SandboxPolicy {
         if self.mode == Mode::Plan {
             SandboxPolicy::ReadOnly
@@ -296,20 +306,89 @@ pub fn write(path: &Path, permissions: &Permissions) -> Result<()> {
 /// directory there is no global layer; a file that exists but is invalid is an error, so
 /// a broken configuration never grants anything.
 pub fn load(workspace: &Path, cli: &Change) -> Result<Permissions> {
-    fold(global_path().ok(), project_path(workspace), cli)
+    effective(
+        global_path().ok(),
+        project_path(workspace),
+        cli,
+        trusted(workspace)?,
+    )
 }
 
 fn global_change(path: Option<PathBuf>) -> Result<Change> {
     path.as_deref().map_or_else(|| Ok(Change::default()), read)
 }
 
-fn fold(global: Option<PathBuf>, project: PathBuf, cli: &Change) -> Result<Permissions> {
+fn effective(
+    global: Option<PathBuf>,
+    project: PathBuf,
+    cli: &Change,
+    trusted: bool,
+) -> Result<Permissions> {
     let global = global_change(global)?;
-    Ok(Permissions::default()
-        .apply(&global)
-        .apply(&read(&project)?)
-        .under_global(&global)
-        .apply(cli))
+    let base = Permissions::default().apply(&global);
+    let mut levels = base.apply(&read(&project)?);
+    if trusted {
+        levels = levels.under_global(&global);
+    } else {
+        // The enum order runs from allow to deny. A checkout cannot relax even defaults.
+        levels.restrict(base);
+    }
+    if base.mode == Mode::Plan {
+        levels.mode = Mode::Plan;
+    }
+    Ok(levels.apply(cli))
+}
+
+fn trust_set(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    let Some(file) = platform::open_config(path)? else {
+        return Ok(BTreeSet::new());
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(invalid(path, crate::t!("超过 64 KiB")));
+    }
+    let roots: BTreeSet<PathBuf> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid(path, crate::t!("不是合法 JSON")))?;
+    if roots.iter().any(|root| !root.is_absolute()) {
+        return Err(invalid(path, crate::t!("工作区路径必须是绝对路径")));
+    }
+    Ok(roots)
+}
+
+pub fn trusted(workspace: &Path) -> Result<bool> {
+    let Ok(config) = platform::config_root() else {
+        return Ok(false);
+    };
+    let roots = match trust_set(&config.join("trusted.json")) {
+        Err(error) if platform::refusal(error.as_ref()) == Some(Refusal::Link) => return Ok(false),
+        result => result?,
+    };
+    Ok(!roots.is_empty() && roots.contains(&workspace.canonicalize()?))
+}
+
+/// Validate grants first. A broken policy must never block revocation.
+pub fn set_trust(workspace: &Path, allow: bool, cli: &Change) -> Result<Permissions> {
+    let root = workspace.canonicalize()?;
+    let path = platform::config_root()?.join("trusted.json");
+    let _guard = platform::config_lock(&path)?;
+    let mut roots = trust_set(&path)?;
+    let policy = || effective(Some(global_path()?), project_path(&root), cli, allow);
+    let grant = allow.then(policy).transpose()?;
+    let changed = if allow {
+        roots.insert(root.clone())
+    } else {
+        roots.remove(&root)
+    };
+    if changed {
+        let mut bytes = serde_json::to_vec_pretty(&roots)?;
+        bytes.push(b'\n');
+        if bytes.len() > LIMIT {
+            return Err(invalid(&path, crate::t!("超过 64 KiB")));
+        }
+        platform::atomic_config(&path, &bytes)?;
+    }
+    grant.map_or_else(policy, Ok)
 }
 
 fn invalid(path: &Path, reason: &str) -> Box<dyn std::error::Error + Send + Sync> {
@@ -321,6 +400,10 @@ fn invalid(path: &Path, reason: &str) -> Box<dyn std::error::Error + Send + Sync
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fold(global: Option<PathBuf>, project: PathBuf, cli: &Change) -> Result<Permissions> {
+        effective(global, project, cli, true)
+    }
 
     struct Dir(PathBuf);
 
@@ -449,6 +532,69 @@ mod tests {
             }
         );
         assert_eq!(read(&dir.0.join("absent.json")).unwrap(), Change::default());
+    }
+
+    #[test]
+    fn untrusted_projects_only_tighten_each_field() -> Result<()> {
+        let dir = Dir::new("untrusted");
+        let global = file(
+            &dir.0.join(FILE),
+            r#"{"mode":"plan","read":"ask","mcp":"deny","web":"allow"}"#,
+        );
+        let project = file(
+            &project_path(&dir.0),
+            r#"{"mode":"auto","sandbox":"off","read":"allow","write":"allow","shell":"deny","web":"ask","mcp":"allow"}"#,
+        );
+        let levels = effective(
+            Some(global.clone()),
+            project.clone(),
+            &Change::default(),
+            false,
+        )?;
+        assert_eq!(
+            levels,
+            Permissions {
+                mode: Mode::Plan,
+                read: Level::Ask,
+                shell: Level::Deny,
+                mcp: Level::Deny,
+                ..Permissions::default()
+            }
+        );
+        let trusted = effective(Some(global), project, &Change::default(), true)?;
+        assert_eq!(
+            trusted,
+            Permissions {
+                mode: Mode::Plan,
+                sandbox: SandboxPolicy::Off,
+                write: Level::Allow,
+                shell: Level::Deny,
+                mcp: Level::Deny,
+                ..Permissions::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_file_refuses_links_invalid_and_oversize_data() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = Dir::new("trust-links");
+        let path = file(&dir.0.join("trusted.json"), "[]");
+        let link = dir.0.join("link");
+        symlink(&path, &link)?;
+        assert!(trust_set(&link).is_err());
+        std::fs::hard_link(&path, dir.0.join("hard"))?;
+        assert!(trust_set(&path).is_err());
+        for data in [
+            "{".to_owned(),
+            r#"["relative"]"#.to_owned(),
+            " ".repeat(LIMIT) + "[]",
+        ] {
+            assert!(trust_set(&file(&dir.0.join("invalid"), data)).is_err());
+        }
+        Ok(())
     }
 
     #[test]

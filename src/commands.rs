@@ -893,7 +893,8 @@ fn checklist(messages: &[Value]) -> Result<String> {
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
     let name = if name == "/variants" { "/effort" } else { name };
     if busy
-        && (matches!(name, "/undo" | "/redo" | "/fork")
+        && ((name == "/trust" && !matches!(arg, "" | "status"))
+            || matches!(name, "/undo" | "/redo" | "/fork")
             || (!arg.is_empty()
                 && matches!(
                     name,
@@ -994,6 +995,50 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 name = name
             ))
         }
+        "/trust" => {
+            let trusted = match arg {
+                "" | "status" => crate::permissions::trusted(&settings.root)?,
+                "allow" | "on" | "revoke" | "off" => {
+                    let allow = matches!(arg, "allow" | "on");
+                    let policy = crate::permissions::set_trust(
+                        &settings.root,
+                        allow,
+                        &settings.permission_cli,
+                    );
+                    use crate::permissions::{Level::Deny, Mode, Permissions};
+                    let mut levels = match policy {
+                        Ok(levels) => levels,
+                        Err(error) if allow => return Err(error),
+                        Err(_) => Permissions {
+                            mode: Mode::Plan,
+                            sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
+                            read: Deny,
+                            write: Deny,
+                            shell: Deny,
+                            web: Deny,
+                            mcp: Deny,
+                        },
+                    };
+                    if settings.session_policy {
+                        levels.restrict(settings.permissions);
+                    }
+                    if settings.execution == Execution::Plan {
+                        levels.mode = Mode::Plan;
+                    }
+                    chat.settings.set_permissions(levels);
+                    chat.engine = chat.engine.clone().options(&chat.settings);
+                    policy?;
+                    allow
+                }
+                _ => return Err(crate::t!("用法：/trust [status|allow|on|revoke|off]").into()),
+            };
+            let root = crate::platform::display_path(&chat.settings.root);
+            Ok(if trusted {
+                crate::t!("已信任工作区：{}", root)
+            } else {
+                crate::t!("未信任工作区：{}（项目权限只能收紧）", root)
+            })
+        }
         "/pwd" | "/cd" if arg.is_empty() => Ok(crate::platform::display_path(&settings.root)),
         "/cd" | "/open" | "/project" | "/projects" if !arg.is_empty() => {
             let path = match arg
@@ -1011,6 +1056,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 return Err(crate::t!("不是目录").into());
             }
             let mut next = settings.clone();
+            next.session_policy = false;
             next.set_permissions(crate::permissions::load(&root, &settings.permission_cli)?);
             let store = store.in_directory(&root)?;
             // The directories added with --add-dir or /add-dir follow the switch; the one
@@ -1020,6 +1066,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 .as_ref()
                 .map(|t| moved_tools(t, &root))
                 .transpose()?;
+            next.hooks = next.hooks.in_workspace(&root);
             next.root = root;
             // `-f` paths were given against the previous directory; they are dropped with a
             // notice rather than resolved against the new one.
@@ -1303,6 +1350,7 @@ pub(crate) fn reload(
         None => crate::hooks::Hooks::default(),
     };
     let list = agent_list(chat, global)?;
+    let hooks = hooks.in_workspace(&chat.settings.root);
     chat.settings.hooks = hooks.clone();
     chat.engine = chat.engine.clone().with_hooks(hooks);
     if let Some(active) = &chat.settings.agent
@@ -1591,6 +1639,7 @@ pub(crate) fn fixture_chat(
     let settings = crate::Settings {
         local: true,
         permissions: crate::permissions::Permissions::default(),
+        session_policy: false,
         permission_cli: crate::permissions::Change::default(),
         root: root.to_path_buf(),
         tools: Some(Tools::new(root, false, false)?),
@@ -1821,6 +1870,7 @@ mod tests {
         let settings = crate::Settings {
             local: true,
             permissions: crate::permissions::Permissions::default(),
+            session_policy: false,
             permission_cli: crate::permissions::Change::default(),
             root: root.clone(),
             tools: Some(Tools::new(&root, false, false)?),
@@ -1901,6 +1951,60 @@ mod tests {
     }
 
     #[test]
+    fn trust_command_persists_exact_roots_and_reloads_immediately() -> Result<()> {
+        use crate::permissions::{Level, load, project_path, trusted};
+        if std::env::var_os("LYON_TEST_TRUST").is_none() {
+            let config = scratch("trust-config")?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("trust_command_persists_exact_roots_and_reloads_immediately")
+                .env("LYON_TEST_TRUST", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let root = scratch("trust")?;
+        let child = root.join("child");
+        std::fs::create_dir(&child)?;
+        std::fs::create_dir(root.join(".lyon"))?;
+        std::fs::write(project_path(&root), r#"{"shell":"allow","read":"deny"}"#)?;
+        let (_rt, mut chat) = chat(&root)?;
+        assert!(execute(&mut chat, "/trust", "", false)?.contains("未信任"));
+        assert!(execute(&mut chat, "/trust", "allow", true).is_err());
+        assert!(execute(&mut chat, "/trust", "unknown", false).is_err());
+        assert!(!trusted(&root)?);
+        for (on, off) in [("allow", "revoke"), ("on", "off")] {
+            execute(&mut chat, "/trust", on, false)?;
+            assert!(execute(&mut chat, "/trust", "status", true)?.contains("已信任"));
+            assert!(trusted(&child.join(".."))?);
+            assert!(!trusted(&child)?);
+            assert_eq!(chat.settings.permissions.shell, Level::Allow);
+            assert_eq!(load(&root, &Default::default())?, chat.settings.permissions);
+            execute(&mut chat, "/trust", off, false)?;
+            assert!(!trusted(&root)?);
+            assert_eq!(chat.settings.permissions.shell, Level::Ask);
+            assert_eq!(chat.settings.permissions.read, Level::Deny);
+        }
+        chat.settings.session_policy = true;
+        chat.settings.permissions.web = Level::Deny;
+        execute(&mut chat, "/mode", "plan", false)?;
+        execute(&mut chat, "/trust", "on", false)?;
+        execute(&mut chat, "/trust", "off", false)?;
+        assert!(chat.settings.execution == Execution::Plan);
+        assert_eq!(chat.settings.permissions.web, Level::Deny);
+        execute(&mut chat, "/trust", "on", false)?;
+        std::fs::write(project_path(&root), "{")?;
+        assert!(execute(&mut chat, "/trust", "off", false).is_err());
+        assert!(!trusted(&root)?);
+        assert_eq!(chat.settings.permissions.shell, Level::Deny);
+        drop(chat);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn cd_and_open_reload_permissions_before_switching_and_keep_cli() -> Result<()> {
         use crate::permissions::{Level, Mode, project_path};
         let root = scratch("switch-permissions")?;
@@ -1917,12 +2021,30 @@ mod tests {
             r#"{"mode":"auto","shell":"deny","web":"deny"}"#,
         )?;
         let (rt, mut chat) = chat(&root)?;
+        chat.settings.hooks = crate::hooks::Hooks::parse(
+            br#"{"pre_tool":[{"tool":"shell","command":"pwd > hook-cwd"}]}"#,
+        )?
+        .in_workspace(&root);
+        let check_cwd = |chat: &Chat, expected: &Path| -> Result<()> {
+            let hooks = chat.engine.hooks();
+            assert_eq!(
+                rt.block_on(hooks.run(crate::hooks::HookEvent::PreTool, "shell", "{}", None)),
+                None
+            );
+            assert_eq!(
+                std::fs::read_to_string(expected.join("hook-cwd"))?.trim(),
+                expected.to_str().unwrap()
+            );
+            Ok(())
+        };
         chat.settings.permission_cli.web = Some(Level::Allow);
         execute(&mut chat, "/cd", "other", false)?;
+        check_cwd(&chat, &other)?;
         assert_eq!(chat.settings.permissions.write, Level::Deny);
         assert_eq!(chat.settings.permissions.web, Level::Allow);
         assert!(chat.settings.execution == Execution::Plan);
         execute(&mut chat, "/open", "..", false)?;
+        check_cwd(&chat, &root)?;
         let levels = chat.settings.permissions;
         assert_eq!(levels.shell, Level::Deny);
         assert_eq!(levels.web, Level::Allow);

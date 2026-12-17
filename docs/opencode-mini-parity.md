@@ -1,6 +1,16 @@
 # OpenCode Mini → Lyon slash command parity
 
-The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.12.0 recognizes 61 of those names. A shared name does not imply identical behavior.
+The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.14.0 recognizes 61 of those names. A shared name does not imply identical behavior.
+
+## Lyon 0.14.0 workspace and recovery behavior
+
+`/trust` shows the current workspace status. `allow` or `on` trusts its canonical path. `revoke` or `off` removes it. Saving Project settings in `/permissions` grants trust. An untrusted checkout can only restrict permissions. A trusted checkout still cannot override a global denial or weaken an explicit global sandbox. `/cd` and `/open` rebind hooks. Each batch workspace loads its own policy before CLI overrides.
+
+Shell commands fail if the requested sandbox cannot start. macOS read-only mode also denies network access. Windows requires explicit `sandbox: off` for shell commands. Each session can run 16 background tasks at once.
+
+Lyon journals side-effecting tool calls before execution. After a crash, the next load records one recovery note. A `running` entry has an unknown outcome. Long tool results retain their head and tail. If a mid-turn summary fails, Lyon shortens older tool results and continues.
+
+`/mcps` lists both stdio and Streamable HTTP services. Set `url`, optional `bearer_env` and optional `headers` in `mcp.json`. HTTPS is required except for literal loopback addresses `127.0.0.1` and `[::1]`. Both transports support text and image results.
 
 ## 0.12.0 tools and delegation
 

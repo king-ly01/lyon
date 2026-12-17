@@ -256,6 +256,10 @@ pub(super) const EN: &[Row] = &[
         "[Goal] {task}\nTreat the above as the current goal: first confirm your understanding and break it into steps, then execute step by step, and finally report the results and anything left undone.",
     ),
     ("上下文", "context"),
+    (
+        "上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。{}",
+        "The last turn was interrupted. Check results before repeating actions. running means the outcome is unknown. {}",
+    ),
     ("下次启动再提醒", "Remind me on next launch"),
     ("下载地址无效", "invalid download address"),
     (
@@ -297,6 +301,10 @@ pub(super) const EN: &[Row] = &[
     (
         "使用 /permissions 打开权限配置编辑器",
         "use /permissions to open the permission editor",
+    ),
+    (
+        "保存即信任此工作区 · {}",
+        "Saving trusts this workspace · {}",
     ),
     ("保存失败：{error}", "save failed: {error}"),
     ("修改失败：{error}", "change failed: {error}"),
@@ -384,6 +392,10 @@ pub(super) const EN: &[Row] = &[
         "{} more commands not shown; type /help KEYWORD to filter, /help / to list all.",
     ),
     ("可用命令：", "Available commands:"),
+    (
+        "后台任务已达上限（{}），请先停止部分任务。",
+        "Background task limit reached ({}). Stop some tasks first.",
+    ),
     ("后续轮次生效", "takes effect next turn"),
     ("含 {} 张图片", "with {} image(s)"),
     ("启用", "enable"),
@@ -455,6 +467,10 @@ pub(super) const EN: &[Row] = &[
     ),
     ("工作区变更", "workspace changes"),
     (
+        "工作区路径必须是绝对路径",
+        "Workspace path must be absolute",
+    ),
+    (
         "工作树路径必须位于当前目录或工作树目录内",
         "the worktree path must be inside the current or worktree directory",
     ),
@@ -474,6 +490,7 @@ pub(super) const EN: &[Row] = &[
         "已保存权限配置（{scope}）并应用",
         "saved the {scope} permissions and applied them",
     ),
+    ("已信任工作区：{}", "Trusted workspace: {}"),
     ("已允许一次：{name}", "allowed once: {name}"),
     ("已关闭终端标题。", "terminal title off."),
     ("已关闭自定义 Agent", "custom Agent off"),
@@ -729,6 +746,10 @@ pub(super) const EN: &[Row] = &[
     ("更新服务器返回 HTTP {}", "update server returned HTTP {}"),
     ("更新请求失败", "update request failed"),
     ("更新请求超时（{} 秒）", "update request timed out ({} s)"),
+    (
+        "未信任工作区：{}（项目权限只能收紧）",
+        "Untrusted workspace: {} (project permissions can only be more restrictive)",
+    ),
     ("未创建", "not created"),
     ("未发现模型", "no models found"),
     ("未找到 SKILL.md", "no SKILL.md found"),
@@ -826,6 +847,7 @@ pub(super) const EN: &[Row] = &[
         "查看当前会话的消息记录",
         "view the current session's messages",
     ),
+    ("查看或修改工作区信任状态", "view or change workspace trust"),
     ("查看或修改权限", "view or change permissions"),
     ("查看或修改设置", "view or change settings"),
     ("查看或切换工作目录", "view or switch the working directory"),
@@ -897,6 +919,10 @@ pub(super) const EN: &[Row] = &[
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "this command needs a live session. run /connect NAME first.",
     ),
+    (
+        "沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。",
+        "Sandbox unavailable. Execution refused. Only sandbox: off permits unsandboxed execution.",
+    ),
     ("沙箱目录已更换", "Sandbox directory replaced"),
     ("沙箱路径必须是 UTF-8", "Sandbox paths must be UTF-8"),
     ("没有匹配“{query}”的命令。", "no command matches “{query}”."),
@@ -959,6 +985,10 @@ pub(super) const EN: &[Row] = &[
     ),
     ("用法：/swarm 任务", "usage: /swarm TASK"),
     ("用法：/title on|off", "usage: /title on|off"),
+    (
+        "用法：/trust [status|allow|on|revoke|off]",
+        "usage: /trust [status|allow|on|revoke|off]",
+    ),
     (
         "用法：/update 或 /update check",
         "usage: /update or /update check",

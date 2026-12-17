@@ -195,6 +195,11 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
         "/update",
         "检查并更新 Lyon；/update check 只检查",
     ),
+    (
+        Command::Local("/trust"),
+        "/trust",
+        "查看或修改工作区信任状态",
+    ),
     (Command::Local("/pwd"), "/pwd", "显示当前工作目录"),
     (Command::Local("/pin"), "/pin", "置顶当前或指定会话"),
     (Command::Local("/unpin"), "/unpin", "取消置顶"),
@@ -1338,7 +1343,7 @@ impl PermissionPanel {
         [
             (
                 crate::i18n::text(Scope::Project.name()).to_owned(),
-                presence(&project),
+                crate::t!("保存即信任此工作区 · {}", presence(&project)),
             ),
             (crate::i18n::text(Scope::Global.name()).to_owned(), global),
             (
@@ -1536,7 +1541,11 @@ impl PermissionPanel {
             self.values
         };
         crate::permissions::write(path, &values)?;
-        let permissions = crate::permissions::load(&self.workspace, &self.cli)?;
+        let permissions = if scope == Scope::Project {
+            crate::permissions::set_trust(&self.workspace, true, &self.cli)?
+        } else {
+            crate::permissions::load(&self.workspace, &self.cli)?
+        };
         let name = crate::i18n::text(scope.name());
         let mut notice = crate::t!("已保存权限配置（{scope}）并应用", scope = name);
         if !self.cli.is_empty() {
@@ -1648,7 +1657,7 @@ enum Action {
     Scroll(i32),
     CycleMode,
     /// The permissions now in force and the line the transcript shows for them.
-    Permissions(crate::permissions::Permissions, String),
+    Permissions(crate::permissions::Permissions, String, bool),
     CheatSheet,
 }
 
@@ -2401,7 +2410,7 @@ impl State {
                     let panel = self.permissions.take().unwrap();
                     self.selected = 0;
                     panel.saved.map_or(Action::None, |(permissions, notice)| {
-                        Action::Permissions(permissions, notice)
+                        Action::Permissions(permissions, notice, panel.edit == Some(Scope::Session))
                     })
                 }
             };
@@ -4262,7 +4271,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )?;
                     return Ok(());
                 }
-                Action::Permissions(permissions, notice) => {
+                Action::Permissions(permissions, notice, session) => {
+                    chat.settings.session_policy = session;
                     chat.settings.set_permissions(permissions);
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
@@ -7359,6 +7369,7 @@ mod tests {
                 "/settings",
                 "/permissions",
                 "/update",
+                "/trust",
                 "/pwd",
                 "/pin",
                 "/unpin",
@@ -8777,7 +8788,10 @@ mod tests {
         assert_eq!(entries[0].0, "Project");
         assert_eq!(
             entries[0].1,
-            format!("{} · 未创建", crate::platform::display_path(&project))
+            format!(
+                "保存即信任此工作区 · {} · 未创建",
+                crate::platform::display_path(&project)
+            )
         );
         assert_eq!(entries[1].0, "Global");
         assert!(
@@ -8958,6 +8972,18 @@ mod tests {
     #[test]
     fn permissions_panel_applies_the_session_and_writes_the_project_file() -> Result<()> {
         use crate::permissions::{Change, Level, Mode, Permissions};
+        if std::env::var_os("LYON_TEST_PANEL_APPLY").is_none() {
+            let config = permissions_root("apply-config");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("permissions_panel_applies_the_session_and_writes_the_project_file")
+                .env("LYON_TEST_PANEL_APPLY", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
         let root = permissions_root("apply");
         let cli = Change {
             shell: Some(Level::Deny),
@@ -8977,7 +9003,7 @@ mod tests {
         key(&mut s, KeyCode::Enter);
         assert_eq!(s.selected, 0);
         key(&mut s, KeyCode::Char(' '));
-        let Action::Permissions(applied, notice) = key(&mut s, KeyCode::Enter) else {
+        let Action::Permissions(applied, notice, true) = key(&mut s, KeyCode::Enter) else {
             panic!("Session applies the edited values")
         };
         assert_eq!(
@@ -8995,9 +9021,11 @@ mod tests {
 
         let mut s = permissions_state(&root, cli, values);
         key(&mut s, KeyCode::Enter);
-        let Action::Permissions(loaded, notice) = key(&mut s, KeyCode::Enter) else {
+        let Action::Permissions(loaded, notice, false) = key(&mut s, KeyCode::Enter) else {
             panic!("Project saves")
         };
+        assert!(crate::permissions::trusted(&root)?);
+        assert_eq!(loaded.write, Level::Allow);
         assert_eq!(
             notice,
             "已保存权限配置（Project）并应用；命令行 --allow-* 参数优先于文件"

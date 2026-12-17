@@ -1,4 +1,4 @@
-# Lyon 0.13.0
+# Lyon 0.14.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -125,9 +125,15 @@ cargo test --locked
 | `web_search` | 需 `web`。`query` 必填，`max_results` 默认 5，范围 1 至 10。依次尝试已配置的 `SEARXNG_URL`、`TAVILY_API_KEY`、`BRAVE_API_KEY`，无可用结果时回退到 Bing 和 DuckDuckGo 的 HTML。每源限时 10 秒，沿用抓取工具的公网 HTTPS、DNS 固定和 512 KiB 上限。返回编号、标题、网址与摘要。 |
 | `load_skill` | 需 `read`。按 `name` 读取项目或全局技能完整的 `SKILL.md`，上限 1 MiB，优先项目。找不到时列出候选名称。 |
 | `read_tasks` | 无参数。返回当前会话最近一次成功 `update_tasks` 的清单，未设置时返回 `[]`。 |
-| `background_run`、`manage_task` | 需 `shell`。用 `command` 启动后台命令并取得 `task_id`。`action: "list"` 列出任务，`"status"` 或 `"kill"` 还需 `task_id`。可读取退出码和最近 32 KiB 合并输出。切换会话或退出时清理进程树。 |
+| `background_run`、`manage_task` | 需 `shell`。每个会话最多同时运行 16 个后台任务。达到上限后先停止不再需要的任务。用 `command` 启动后台命令并取得 `task_id`。`action: "list"` 列出任务，`"status"` 或 `"kill"` 还需 `task_id`。可读取退出码和最近 32 KiB 合并输出。切换会话或退出时清理进程树。 |
 
-项目权限文件不能将全局明确设置的 `deny` 放宽为 `ask` 或 `allow`。`/cd`、`/open 目录` 切换前重新读取目标项目权限，显式命令行开关仍优先。
+新项目默认未信任。`.lyon/permissions.json` 只能收紧默认或全局权限。例如，项目可以把 `read` 降为 `ask`，不能把 `shell` 提升为 `allow` 或把 `workspace-write` 改成 `off`。
+
+用 `/trust` 查看当前目录状态。`/trust allow` 或 `/trust on` 信任当前目录，`/trust revoke` 或 `/trust off` 撤销信任。保存 `/permissions` 的 Project 设置也会信任当前目录。`<配置目录>/trusted.json` 记录规范绝对路径，不包含其子目录。信任后项目可以覆盖默认的 `ask`，仍不能覆盖全局显式 `deny` 或更严的全局沙箱。
+
+切换信任时保留当前的计划模式和 Session 权限限制。即使项目权限文件已经损坏，`/trust revoke` 仍会移除信任记录。此时 Lyon 会报告配置错误并禁用当前会话的工具，修复文件后可再次执行 `/trust revoke` 重载配置。
+
+`/cd`、`/open 目录` 同时切换项目权限和 `pre_tool`、`post_tool` 的工作目录。`--batch --workspaces` 在每个任务目录建好后分别读取权限。显式命令行开关仍优先。
 
 实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问，弹出三行列表：`[1. 允许一次] 本次放行该工具调用`、`2. 本会话允许同类 本会话内自动放行同类工具`、`3. 拒绝 拒绝本次调用`，默认高亮第一行。`↑`/`↓` 移动高亮（首尾循环），Enter 确认高亮行；`1`/`y` 允许一次，`2`/`a` 本会话允许同类，`3`/`n`/Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
 
@@ -151,7 +157,7 @@ cargo test --locked
 | `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
 | `off` | 显式关闭 Shell 文件系统限制。 |
 
-Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 起可限制截断文件。内核不支持 Landlock 时，状态会提示降级。macOS 使用 Seatbelt。Windows Job Object 只负责结束进程树，不限制写入路径。沙箱不隔离网络，也不阻止读取当前用户有权读取的文件。
+Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 起可限制截断文件。macOS 使用 Seatbelt，`read-only` 还禁止网络访问。Linux 和 macOS 的 `workspace-write` 不限制网络。沙箱初始化失败时，Lyon 拒绝启动命令。Windows Job Object 只能管理进程树，因此 Windows 上使用 Shell 需显式设置 `"sandbox": "off"`。
 
 `-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
 
@@ -174,7 +180,7 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 
 思考、计时和工具预览只用于实时显示。思考文本每行最多 `终端宽度 - 4` 列，超出部分换行，续行保留暗灰色 `  │ ` 前缀。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
 
-## 本地 MCP 服务
+## 本地和远程 MCP 服务
 
 在 `profiles.json` 同目录创建 `mcp.json`。例如：
 
@@ -182,11 +188,19 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 {"mcpServers":{"docs":{"command":"/opt/tools/docs-server","args":["--stdio"],"env":{}}}}
 ```
 
+远程服务用 `url` 代替 `command` 和 `args`。`bearer_env` 填环境变量名。设置该变量后启动 Lyon，配置文件无需包含令牌。`headers` 可传自定义请求头，不能包含控制字符。
+
+```json
+{"mcpServers":{"docs":{"url":"https://example.org/mcp","bearer_env":"DOCS_MCP_TOKEN","headers":{"X-Client":"Lyon"}}}}
+```
+
+Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0.1` 或 `http://[::1]`。客户端不跟随重定向，支持 JSON 和 SSE 响应，并在后续请求中带上服务端分配的 `Mcp-Session-Id`。两种传输共用工具审批和图像处理。
+
 只配置可信的本地程序。`command` 使用绝对路径或可执行文件名。子进程只继承默认 `PATH=/usr/bin:/bin` 和配置的 `env`。服务默认启用，用 `"disabled": true` 或 `"enabled": false` 关闭。最多启用 16 个服务。发现工具时 Lyon 会启动服务进程，完成 JSON-RPC 初始化并请求 `tools/list`。审批控制的是 `tools/call`。模型看到的名称为 `mcp__docs__工具名`。每次调用默认限时 15 秒，文本输出上限 64 KiB。工具结果里的 `image` 内容（`image/png`、`image/jpeg`、`image/webp`、`image/gif`，每张解码后不超过 4 MiB，每次最多 2 张）作为图片随下一次请求发给模型，文本部分用 `[image: image/png]` 占位；图片数据不会写入会话库、历史、导出或终端，回放显示 `含 N 张图片`。无法解码或类型不支持的内容以 `[invalid image content omitted]`、`[image content omitted]` 占位，调用照常进行。服务使用独立进程组，任务结束时清理。`/mcps` 列出配置，不显示参数或环境变量。
 
 服务应支持 `2025-06-18` 协议。客户端会回应请求期间的 `ping`。服务端若需凭据，使用专用 `env` 字段，避免在进程参数里传递令牌。
 
-实时会话中，`/mcp`（或 `/mcps`）打开 MCP 面板：↑/↓ 选服务，Enter 查看工具或启停 stdio 服务，Esc 返回。发现进度和错误只显示在面板内；`NO_COLOR` 仍输出文本摘要。输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务，`/mcps remove docs` 移除配置。参数按空白拆分，包含空格的参数请写入 `mcp.json`。`plan` 模式只列配置，不启动服务或修改文件。
+实时会话中，`/mcp`（或 `/mcps`）打开 MCP 面板：↑/↓ 选服务，Enter 查看工具或启停服务，Esc 返回。发现进度和错误只显示在面板内；`NO_COLOR` 仍输出文本摘要。输入 `/mcps add docs /usr/bin/python3 /opt/docs/server.py` 添加服务，`/mcps remove docs` 移除配置。参数按空白拆分，包含空格的参数请写入 `mcp.json`。`plan` 模式只列配置，不启动服务或修改文件。
 
 ## 自定义 Agent 和工具钩子
 
@@ -247,7 +261,11 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 
 `/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Lyon 不会发送 `stream_options`。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
 
-配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮开始前及同一轮内多次调用工具后，Lyon 按上下文的 JSON 字节数判断是否自动压缩。`--compact-bytes` 默认 196608，0 关闭。回合内压缩保留系统提示、原始请求、摘要和最近一组工具调用与结果。完整工具记录仍可回放。`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
+配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。Lyon 按约 4 个 ASCII 字符或 1 个非 ASCII 字符折算 1 个 token。`--compact-bytes` 默认 196608，约为 49152 个 token，0 关闭自动压缩。单条长文本超过 32 KiB 时只保存头尾。Shell 分别裁剪标准输出和错误输出。委派结果按子任务分配约 64 KiB 总文本预算，保留数组顺序。回合内摘要失败时，Lyon 在模型请求中缩短旧工具输出，保留最近一组调用和结果并继续回答。
+
+写文件、Shell、后台任务、可写委派和 MCP 等工具执行前，Lyon 向会话库 `tool_wal` 写入 `running`，完成后记录 `ok` 或 `error`。日志只保留调用标识、工具名和参数、结果的大小。会话提交时同步清除日志。进程意外退出后，重新加载会话会写入一条恢复说明。`running` 表示结果未知，重试前需核对实际状态。
+
+`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
 
 在含 `.git` 目录的仓库根目录运行 `/diff` 和 `/review`。为避免 Git 调用外部程序或访问重定向的工作区，Lyon 会拒绝配置了过滤器、外部配置引用或工作树重定向的仓库。每条 Git 命令最多读取 64 KiB 输出。
 

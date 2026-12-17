@@ -271,6 +271,10 @@ pub(super) const FR: &[Row] = &[
         "【Objectif】{task}\nConsidérez ce qui précède comme l'objectif actuel : confirmez d'abord votre compréhension et décomposez-le en étapes, puis exécutez pas à pas et signalez enfin les résultats et ce qui reste.",
     ),
     ("上下文", "contexte"),
+    (
+        "上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。{}",
+        "Tour interrompu. Vérifiez les résultats avant de répéter une action. running indique un résultat inconnu. {}",
+    ),
     ("下次启动再提醒", "Me le rappeler au prochain démarrage"),
     ("下载地址无效", "adresse de téléchargement invalide"),
     (
@@ -315,6 +319,10 @@ pub(super) const FR: &[Row] = &[
     (
         "使用 /permissions 打开权限配置编辑器",
         "utilisez /permissions pour ouvrir l'éditeur de permissions",
+    ),
+    (
+        "保存即信任此工作区 · {}",
+        "Enregistrer approuve cet espace de travail · {}",
     ),
     ("保存失败：{error}", "échec de l'enregistrement : {error}"),
     ("修改失败：{error}", "échec de la modification : {error}"),
@@ -405,6 +413,10 @@ pub(super) const FR: &[Row] = &[
         "{} autres commandes non affichées ; tapez /help MOT-CLÉ pour filtrer, /help / pour tout lister.",
     ),
     ("可用命令：", "Commandes disponibles :"),
+    (
+        "后台任务已达上限（{}），请先停止部分任务。",
+        "Limite de tâches en arrière-plan atteinte ({}). Arrêtez-en quelques-unes.",
+    ),
     ("后续轮次生效", "prend effet au tour suivant"),
     ("含 {} 张图片", "avec {} image(s)"),
     ("启用", "Activé"),
@@ -482,6 +494,10 @@ pub(super) const FR: &[Row] = &[
     ),
     ("工作区变更", "modifications de l'espace de travail"),
     (
+        "工作区路径必须是绝对路径",
+        "Le chemin de l’espace de travail doit être absolu",
+    ),
+    (
         "工作树路径必须位于当前目录或工作树目录内",
         "le chemin du worktree doit être dans le répertoire courant ou dans le répertoire du worktree",
     ),
@@ -501,6 +517,7 @@ pub(super) const FR: &[Row] = &[
         "已保存权限配置（{scope}）并应用",
         "permissions {scope} enregistrées et appliquées",
     ),
+    ("已信任工作区：{}", "Espace de travail approuvé : {}"),
     ("已允许一次：{name}", "autorisé une fois : {name}"),
     ("已关闭终端标题。", "titre du terminal désactivé."),
     ("已关闭自定义 Agent", "Agent personnalisé désactivé"),
@@ -795,6 +812,10 @@ pub(super) const FR: &[Row] = &[
         "更新请求超时（{} 秒）",
         "délai d'attente de la requête de mise à jour dépassé ({} s)",
     ),
+    (
+        "未信任工作区：{}（项目权限只能收紧）",
+        "Espace de travail non approuvé : {} (le projet peut seulement restreindre les autorisations)",
+    ),
     ("未创建", "non créé"),
     ("未发现模型", "aucun modèle trouvé"),
     ("未找到 SKILL.md", "SKILL.md introuvable"),
@@ -895,6 +916,10 @@ pub(super) const FR: &[Row] = &[
         "查看当前会话的消息记录",
         "voir les messages de la session en cours",
     ),
+    (
+        "查看或修改工作区信任状态",
+        "afficher ou modifier la confiance accordée à l’espace de travail",
+    ),
     ("查看或修改权限", "voir ou modifier les permissions"),
     ("查看或修改设置", "voir ou modifier les réglages"),
     (
@@ -973,6 +998,10 @@ pub(super) const FR: &[Row] = &[
         "cette commande nécessite une session en direct. lancez d'abord /connect NAME pour choisir un modèle.",
     ),
     (
+        "沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。",
+        "Exécution refusée : bac à sable indisponible. Seul sandbox: off permet une exécution sans isolation.",
+    ),
+    (
         "沙箱目录已更换",
         "Le répertoire du bac à sable a été remplacé",
     ),
@@ -1043,6 +1072,10 @@ pub(super) const FR: &[Row] = &[
     ),
     ("用法：/swarm 任务", "utilisation : /swarm TÂCHE"),
     ("用法：/title on|off", "usage : /title on|off"),
+    (
+        "用法：/trust [status|allow|on|revoke|off]",
+        "utilisation : /trust [status|allow|on|revoke|off]",
+    ),
     (
         "用法：/update 或 /update check",
         "utilisation : /update ou /update check",

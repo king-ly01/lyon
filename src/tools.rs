@@ -190,7 +190,7 @@ impl Tools {
         let mut specs = vec![
             (
                 "read_file",
-                "Read a UTF-8 file within the opted-in root (64 KiB maximum). Optional start_line and end_line (1-based, inclusive) return only those lines, each prefixed with its line number.",
+                "Read a UTF-8 text file within the opted-in root (64 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly.",
                 json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ),
@@ -2580,7 +2580,7 @@ mod tests {
         let off = tools.clone().with_sandbox(SandboxPolicy::Off);
         assert!(succeeds(&off, "echo control > ../outside").await);
         if !SandboxPolicy::landlock_available() {
-            assert!(succeeds(&tools, "echo fallback > ../outside").await);
+            assert!(tools.shell_command("echo fallback > ../outside").is_err());
             return;
         }
         assert!(succeeds(&tools, "echo ok > local && echo ok > ../extra/file").await);

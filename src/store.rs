@@ -16,10 +16,67 @@ const APPLICATION_ID: i64 = 0x4c594f4e;
 const PINNED: &str = "pinned.json";
 const PINNED_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Copy)]
 pub struct Revision {
     pub count: usize,
     updated: i64,
+    journal: Arc<std::sync::OnceLock<std::fs::File>>,
+}
+
+const WAL: &str = "CREATE TABLE IF NOT EXISTS tool_wal (session_id TEXT NOT NULL REFERENCES sessions(id), call_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_summary TEXT NOT NULL, status TEXT NOT NULL, result_summary TEXT NOT NULL, PRIMARY KEY(session_id, call_id))";
+
+fn lock_name(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(".lyon-tool-{:x}.lock", Sha256::digest(id))
+}
+
+fn pending(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tool_wal WHERE session_id=?1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+fn recover(db: &mut Connection, dir: &Dir, id: &str, cwd: &str) -> Result<()> {
+    if !pending(db, id)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_session(&tx, id, cwd)?;
+    if !pending(&tx, id)? {
+        return Ok(());
+    }
+    let name = lock_name(id);
+    let lock = dir.open_file(&name)?;
+    if let Some((file, _)) = &lock {
+        match file.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let calls = tx.prepare("SELECT tool_name || ': ' || status || ' (' || trim(args_summary || ' ' || result_summary) || ')' FROM tool_wal WHERE session_id=?1 ORDER BY rowid")?
+        .query_map([id], |r| r.get::<_,String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?.join("; ");
+    let content = crate::t!(
+        "上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。{}",
+        calls
+    );
+    let note = serde_json::json!({"role":"assistant","content":content});
+    tx.execute(
+        "INSERT INTO messages SELECT ?1,count(*),?2 FROM messages WHERE session_id=?1",
+        params![id, note.to_string()],
+    )?;
+    tx.execute(
+        "UPDATE sessions SET updated=(SELECT max(updated)+1 FROM sessions) WHERE id=?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM tool_wal WHERE session_id=?1", [id])?;
+    if lock.is_some() {
+        dir.remove(name)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) struct ImportedSession {
@@ -50,7 +107,10 @@ fn checked(db: &Connection) -> Result<()> {
     let objects = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let expected = schema();
+    let mut expected = schema();
+    if objects.len() == 2 {
+        expected.pop();
+    }
     let normalize = |sql: &str| {
         sql.chars()
             .filter(|c| !c.is_whitespace())
@@ -132,6 +192,7 @@ impl Store {
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "trusted_schema", false)?;
+        db.execute_batch(WAL)?;
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
         memory_name.push(".lyon-memory.json");
@@ -215,6 +276,9 @@ impl Store {
         self.blocking(move |db, cwd| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             require_session(&tx, &id, cwd)?;
+            if pending(&tx, &id)? {
+                return Err("session changed; reload before writing".into());
+            }
             tx.execute(
                 "DELETE FROM redo WHERE id=?1 AND revision!=(SELECT updated FROM sessions WHERE id=?1)",
                 [&id],
@@ -367,7 +431,9 @@ impl Store {
 
     async fn read(&self, id: &str, context: bool) -> Result<(Revision, Vec<Value>)> {
         let id = id.to_owned();
+        let dir = self.dirfd.clone();
         self.blocking(move |db, cwd| {
+            recover(db, &dir, &id, cwd)?;
             let tx = db.transaction()?;
             let updated=tx.query_row("SELECT updated FROM sessions WHERE id=?1 AND cwd=?2",params![id,cwd],|r|r.get(0))?;
             let start:usize = if context {
@@ -376,7 +442,79 @@ impl Store {
             let mut stmt = tx.prepare("SELECT data FROM messages WHERE session_id = ?1 AND seq>=?2 ORDER BY seq")?;
             let data = stmt.query_map(params![id,start], |r| r.get::<_, String>(0))?;
             let messages:Vec<Value> = data.map(|row| Ok(serde_json::from_str(&row?)?)).collect::<Result<_>>()?;
-            Ok((Revision{count:start+messages.len(),updated},messages))
+            Ok((Revision{count:start+messages.len(),updated,journal:Arc::default()},messages))
+        })
+        .await
+    }
+
+    pub async fn start_tool(
+        &self,
+        revision: &Revision,
+        id: &str,
+        call: &str,
+        tool: &str,
+        bytes: usize,
+    ) -> Result<i64> {
+        let (id, call, tool) = (id.to_owned(), call.to_owned(), tool.to_owned());
+        let (journal, updated, dir) = (
+            revision.journal.clone(),
+            revision.updated,
+            self.dirfd.clone(),
+        );
+        self.blocking(move |db, cwd| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.query_row(
+                "SELECT 1 FROM sessions WHERE id=?1 AND cwd=?2 AND updated=?3",
+                params![id, cwd, updated],
+                |_| Ok(()),
+            )?;
+            if journal.get().is_none() {
+                if pending(&tx, &id)? {
+                    return Err("session changed; reload before writing".into());
+                }
+                let name = lock_name(&id);
+                let file = match dir.open_file(&name)? {
+                    Some((file, _)) => file,
+                    None => dir.create_exclusive(name)?,
+                };
+                file.try_lock()?;
+                journal
+                    .set(file)
+                    .map_err(|_| "session changed; reload before writing")?;
+            }
+            tx.execute(
+                "INSERT INTO tool_wal VALUES (?1,?2,?3,?4,'running','')",
+                params![id, call, tool, format!("args={bytes}B")],
+            )?;
+            let row = tx.last_insert_rowid();
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn finish_tool(
+        &self,
+        revision: &Revision,
+        row: i64,
+        ok: bool,
+        bytes: usize,
+    ) -> Result<()> {
+        let journal = revision.journal.clone();
+        self.blocking(move |db, _| {
+            let _guard = journal;
+            let changed = db.execute(
+                "UPDATE tool_wal SET status=?1,result_summary=?2 WHERE rowid=?3",
+                params![
+                    if ok { "ok" } else { "error" },
+                    format!("result={bytes}B"),
+                    row
+                ],
+            )?;
+            if changed != 1 {
+                return Err("session changed; reload before writing".into());
+            }
+            Ok(())
         })
         .await
     }
@@ -395,6 +533,7 @@ impl Store {
             .map(serde_json::to_string)
             .collect::<serde_json::Result<Vec<_>>>()?;
         let expected = i64::try_from(revision.count)?;
+        let dir = self.dirfd.clone();
         self.blocking(move |db, cwd| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let updated:i64=tx.query_row("SELECT updated FROM sessions WHERE id=?1 AND cwd=?2",params![id,cwd],|r|r.get(0))?;
@@ -403,6 +542,12 @@ impl Store {
                 return Err("session changed; reload before writing".into());
             }
             let start = actual;
+            if revision.journal.get().is_some() {
+                tx.execute("DELETE FROM tool_wal WHERE session_id=?1 AND status!='running'",[&id])?;
+                if !pending(&tx,&id)? { dir.remove(lock_name(&id))?; }
+            } else if pending(&tx, &id)? {
+                return Err("session changed; reload before writing".into());
+            }
             tx.execute("DELETE FROM redo WHERE id=?1",[&id])?;
             for (offset, data) in messages.iter().enumerate() {
                 let seq = start.checked_add(i64::try_from(offset)?).ok_or("too many messages")?;
@@ -606,6 +751,7 @@ fn schema() -> Vec<(String, String)> {
     vec![
         ("messages".into(), "CREATE TABLE messages (session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq))".into()),
         ("sessions".into(), "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL)".into()),
+        ("tool_wal".into(), WAL.replace("IF NOT EXISTS ", "")),
     ]
 }
 
@@ -845,6 +991,51 @@ mod tests {
         assert!(b.load(&id).await.is_err());
         assert!(b.append(&id, 0, &[json!({"role":"user"})]).await.is_err());
         assert!(a.load(&id).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_wal_recovers_once_after_restart_and_never_steals_live_work() -> Result<()> {
+        let temp = Temp::new();
+        drop(Store::open(&temp.db())?);
+        Connection::open(temp.db())?.execute_batch("DROP TABLE tool_wal")?;
+        let store = Store::open(&temp.db())?;
+        let id = store.create("crash").await?;
+        store
+            .append(&id, 0, &[json!({"role":"user","content":"earlier"})])
+            .await?;
+        let (revision, _) = store.snapshot(&id).await?;
+        for (call, name, ok) in [("1", "write_file", true), ("2", "shell", false)] {
+            let row = store.start_tool(&revision, &id, call, name, 32).await?;
+            store.finish_tool(&revision, row, ok, 12).await?;
+        }
+        store
+            .start_tool(&revision, &id, "3", "edit_file", 20)
+            .await?;
+        let other = Store::open(&temp.db())?;
+        assert_eq!(other.load(&id).await?.len(), 1);
+        assert!(other.append(&id, 1, &[]).await.is_err());
+        assert!(other.undo(&id).await.is_err());
+        drop((other, revision, store));
+        let reopened = Store::open(&temp.db())?;
+        let (revision, history) = reopened.snapshot(&id).await?;
+        assert_eq!(history.len(), 2);
+        let note = history[1]["content"].as_str().unwrap();
+        for part in ["write_file: ok", "shell: error", "edit_file: running"] {
+            assert!(note.contains(part));
+        }
+        assert_eq!(reopened.load(&id).await?, history);
+        assert!(!pending(&reopened.db.lock().unwrap(), &id)?);
+        let row = reopened.start_tool(&revision, &id, "1", "shell", 9).await?;
+        reopened.finish_tool(&revision, row, true, 20).await?;
+        reopened
+            .save(
+                &id,
+                revision,
+                &[json!({"role":"assistant","content":"done"})],
+            )
+            .await?;
+        assert_eq!(Store::open(&temp.db())?.load(&id).await?.len(), 3);
         Ok(())
     }
 

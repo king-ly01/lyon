@@ -1,4 +1,29 @@
-# Lyon 0.13.0 验收记录
+# Lyon 0.14.0 验收记录
+
+## 0.14.0 架构加固（Linux 6.8，2026-12-17）
+
+### 验收结果
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo check --target x86_64-pc-windows-gnu`、`cargo check --target x86_64-apple-darwin --all-targets` | 交叉检查通过。macOS 的 C 依赖用 Zig 编译。两个目标均未在原生系统运行。 |
+| `cargo test --locked` | 355 个单元测试和 10 个集成测试通过，0 失败，0 忽略。包含 12 种语言的键与占位符检查。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.14.0`。 |
+| 发布版 Python 验收 | `bench`、`assistant`、`context`、`mcp`、`hooks`、`connect`、`progress`、`terminal`、`live`、`slash`、`delegation`、`workspaces`、`users` 共 13 套全部通过。最后三套各运行 2000 项。 |
+
+`bench.py` 在隔离的 HOME 中预置有效更新缓存，从进程创建返回测到真实 PTY 首次显示「就绪」。每项取 5 个样本。Alternate 冷启动中位数为 **2.6 ms**（2.5 至 11.8 ms），Inline 为 **2.4 ms**（2.3 至 2.4 ms）。恢复 1000 条历史的中位数为 6.3 ms，峰值 RSS 中位数为 11.9 MiB。回环模型首个流式 token 中位数为 16.5 ms。
+
+### 验收方法
+
+- 在隔离的 HOME 和配置目录里，用发布版 PTY 打开含 `shell: allow`、`sandbox: off` 的项目。依次执行 `/trust`、`/trust on`、`/trust off`，检查提示依次为未信任、已信任、未信任。后两步核对 `trusted.json` 的实际内容为当前规范路径数组和空数组。权限单测另检查符号链接、硬链接、全局拒绝和项目保存。
+- 本机 Landlock ABI 查询返回 4。`sandbox_shell_grants_only_pinned_roots` 检查工作区内外写入，后台任务测试检查只读、16 个并发任务、跨会话隔离和终止后释放名额。
+- `tool_wal_recovers_once_after_restart_and_never_steals_live_work` 从旧表结构开始，用第二个连接读取活跃会话，再模拟未保存就重启。验证 `ok`、`error`、`running` 只恢复一次。`interrupted_write_is_visible_to_the_next_model_request` 检查实际落盘文件和下次模型请求。
+- 发布版在临时 HOME 里执行 `write_file`，回环模型收到工具结果后向 Lyon 发送 `SIGKILL`。核对退出信号和文件内容，再执行两次 `-c -p resume`。两次模型请求中都只有一条 `write_file: ok` 恢复说明。
+- 回归检查覆盖切换信任时保留 Plan 和 Session 限制、项目配置损坏时仍能撤销信任、活跃工具执行期间拒绝跨进程撤销，以及 HTTP 短版本号不误伤工具输出。
+- `/cd` 和 `/open` 测试让钩子写出 `pwd`。批量测试用目标目录的只读沙箱和工具规则检查命令行优先级。摘要失败测试让回环模型返回 400，检查新请求保留最近工具组，旧输出保留多字节文本头尾。
+- `loopback_auth_session_discovery_and_open_sse_call` 检查 HTTP MCP 的初始化、鉴权、会话头、工具发现、流式文本和图片。回环服务保持 SSE 连接打开，验证收到完整事件即可返回。另测敏感值、重定向和响应上限。
+
 
 ## 0.13.0 启动更新检查
 

@@ -1,0 +1,450 @@
+use super::{PROTOCOL_VERSION, Value, valid_env};
+use reqwest::{
+    Response, Url,
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+};
+
+const INVALID: &str = "invalid MCP configuration";
+const BROKEN: &str = "returned an invalid response";
+const SESSION: &str = "mcp-session-id";
+const VERSION: &str = "mcp-protocol-version";
+
+#[derive(Clone)]
+pub(super) struct Config {
+    url: Url,
+    headers: HeaderMap,
+    bearer_env: Option<String>,
+}
+
+fn sensitive(value: &str) -> Result<HeaderValue, &'static str> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+        || !value.is_ascii()
+    {
+        return Err(INVALID);
+    }
+    let mut header = HeaderValue::from_str(value).map_err(|_| INVALID)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+impl Config {
+    pub(super) fn parse(entry: &serde_json::Map<String, Value>) -> Result<Self, &'static str> {
+        let raw = entry["url"].as_str().ok_or(INVALID)?;
+        let url = Url::parse(raw).map_err(|_| INVALID)?;
+        // Check spelling before URL normalization turns e.g. 127.1 into 127.0.0.1.
+        let authority = raw
+            .split_once("://")
+            .ok_or(INVALID)?
+            .1
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if raw.len() > 8192
+            || raw
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+            || authority.is_empty()
+            || authority.contains('@')
+            || url.fragment().is_some()
+            || !(url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+                    && authority
+                        .strip_prefix(url.host_str().unwrap_or_default())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))))
+        {
+            return Err(INVALID);
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(values) = entry.get("headers") {
+            let values = values.as_object().ok_or(INVALID)?;
+            if values.len() > 128 {
+                return Err(INVALID);
+            }
+            for (key, value) in values {
+                let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| INVALID)?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "accept"
+                        | "content-type"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "proxy-authorization"
+                        | "upgrade"
+                        | "trailer"
+                        | "te"
+                        | SESSION
+                        | VERSION
+                ) || headers
+                    .insert(name, sensitive(value.as_str().ok_or(INVALID)?)?)
+                    .is_some()
+                {
+                    return Err(INVALID);
+                }
+            }
+        }
+        let bearer_env = entry
+            .get("bearer_env")
+            .map(|v| {
+                v.as_str()
+                    .filter(|key| valid_env(key) && !headers.contains_key(AUTHORIZATION))
+                    .map(str::to_owned)
+                    .ok_or(INVALID)
+            })
+            .transpose()?;
+        Ok(Self {
+            url,
+            headers,
+            bearer_env,
+        })
+    }
+}
+
+pub(super) struct Client {
+    inner: reqwest::Client,
+    url: Url,
+    headers: HeaderMap,
+    query_values: Vec<(String, bool)>,
+}
+
+impl Client {
+    pub(super) fn new(config: &Config) -> Result<Self, &'static str> {
+        let mut headers = config.headers.clone();
+        if let Some(key) = &config.bearer_env {
+            let token = std::env::var(key).map_err(|_| INVALID)?;
+            if token.is_empty() || token.contains(char::is_whitespace) {
+                return Err(INVALID);
+            }
+            headers.insert(AUTHORIZATION, sensitive(&format!("Bearer {token}"))?);
+        }
+        let inner = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| "could not be started")?;
+        let query_values = config
+            .url
+            .query_pairs()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(key, v)| {
+                (
+                    v.into_owned(),
+                    super::sensitive(&key) || key.eq_ignore_ascii_case("sig"),
+                )
+            })
+            .collect();
+        Ok(Self {
+            inner,
+            url: config.url.clone(),
+            headers,
+            query_values,
+        })
+    }
+
+    pub(super) fn secrets(&self) -> Vec<(&str, bool)> {
+        let mut secrets = vec![(self.url.as_str(), true)];
+        secrets.extend(
+            self.query_values
+                .iter()
+                .map(|(v, sensitive)| (v.as_str(), *sensitive)),
+        );
+        for (name, value) in &self.headers {
+            if let Ok(text) = value.to_str() {
+                secrets.push((text, name == SESSION || super::sensitive(name.as_str())));
+                if name == "cookie" {
+                    secrets.extend(text.split(';').filter_map(|cookie| {
+                        let (_, value) = cookie.split_once('=')?;
+                        let value = value.trim().trim_matches('"');
+                        (!value.is_empty()).then_some((value, true))
+                    }));
+                }
+                if name == AUTHORIZATION
+                    && let Some((_, token)) = text.split_once(' ')
+                    && !token.trim().is_empty()
+                {
+                    secrets.push((token.trim(), true));
+                }
+            }
+        }
+        secrets
+    }
+
+    pub(super) async fn post(&mut self, message: &Value) -> Result<Response, &'static str> {
+        let initialize = message["method"] == "initialize";
+        let mut request = self
+            .inner
+            .post(self.url.clone())
+            .headers(self.headers.clone())
+            .header("accept", "application/json, text/event-stream")
+            .json(message);
+        if !initialize {
+            request = request.header(VERSION, PROTOCOL_VERSION);
+        }
+        // Neither reqwest errors (which can carry the URL) nor error bodies leave here.
+        let response = request.send().await.map_err(|_| "could not be started")?;
+        if !response.status().is_success() {
+            return Err(BROKEN);
+        }
+        if initialize && let Some(session) = response.headers().get(SESSION) {
+            if !session.as_bytes().iter().all(u8::is_ascii_graphic) {
+                return Err(BROKEN);
+            }
+            self.headers.insert(
+                SESSION,
+                sensitive(session.to_str().map_err(|_| BROKEN)?).map_err(|_| BROKEN)?,
+            );
+        }
+        Ok(response)
+    }
+}
+
+pub(super) struct Messages {
+    response: Response,
+    sse: bool,
+    remaining: usize,
+    buffer: Vec<u8>,
+    offset: usize,
+}
+
+impl Messages {
+    pub(super) fn new(response: Response, limit: usize) -> Result<Self, &'static str> {
+        let mime = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .ok_or(BROKEN)?
+            .trim();
+        let sse = mime.eq_ignore_ascii_case("text/event-stream");
+        if !sse && !mime.eq_ignore_ascii_case("application/json") {
+            return Err(BROKEN);
+        }
+        Ok(Self {
+            response,
+            sse,
+            remaining: limit,
+            buffer: Vec::new(),
+            offset: 0,
+        })
+    }
+
+    pub(super) async fn next(&mut self) -> Result<Value, &'static str> {
+        let mut data = Vec::new();
+        let mut start = self.offset;
+        'read: loop {
+            if self.sse {
+                // Resume at the last scanned byte even when a long line spans many chunks.
+                while let Some(end) = self.buffer[self.offset..].iter().position(|b| *b == b'\n') {
+                    let end = self.offset + end;
+                    let line = &self.buffer[start..end];
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    self.offset = end + 1;
+                    start = self.offset;
+                    if line.is_empty() {
+                        if !data.iter().all(u8::is_ascii_whitespace) {
+                            break 'read;
+                        }
+                        data.clear();
+                    }
+                    if let Some(value) = line.strip_prefix(b"data:") {
+                        data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+                        data.push(b'\n');
+                    }
+                }
+                self.offset = self.buffer.len();
+            }
+            let Some(chunk) = self.response.chunk().await.map_err(|_| BROKEN)? else {
+                if self.sse {
+                    return Err(BROKEN);
+                }
+                data = std::mem::take(&mut self.buffer);
+                break;
+            };
+            self.remaining = self
+                .remaining
+                .checked_sub(chunk.len())
+                .ok_or("output exceeds limit")?;
+            self.buffer.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&data).map_err(|_| "sent an unreadable message")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::{Registry, parse};
+    use axum::{
+        Json, Router,
+        body::{Body, Bytes},
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn endpoints_and_headers_are_strict() {
+        let config = |entry: Value| {
+            parse(
+                json!({"mcpServers":{"remote":entry}})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        for url in [
+            "https://example.org/mcp",
+            "http://127.0.0.1:80/",
+            "http://[::1]:9999",
+        ] {
+            assert_eq!(config(json!({"url":url})).unwrap().len(), 1);
+        }
+        for url in [
+            "http://localhost",
+            "http://127.1",
+            "http://127.0.0.2",
+            "http://127.0.0.1%2e",
+            "http://2130706433",
+            "http://[::ffff:127.0.0.1]",
+            "http://127.0.0.1.example.org",
+            "https://user:secret@example.org",
+            "https://example.org/\n",
+            "file:///tmp/mcp",
+        ] {
+            assert!(config(json!({"url":url})).is_err(), "{url}");
+        }
+        for mut entry in [
+            json!({"headers":{"X-Key":"secret\r\n"}}),
+            json!({"headers":{"x\t":"secret"}}),
+            json!({"headers":{"Host":"secret"}}),
+            json!({"headers":{"authorization":"secret"},"bearer_env":"TOKEN"}),
+            json!({"bearer_env":"secret\n"}),
+        ] {
+            entry["url"] = json!("https://example.org");
+            assert!(!config(entry).err().unwrap().to_string().contains("secret"));
+        }
+    }
+
+    async fn mock(headers: HeaderMap, Json(msg): Json<Value>) -> Response {
+        assert_eq!(
+            headers[AUTHORIZATION],
+            concat!("Bearer ", env!("CARGO_PKG_NAME"))
+        );
+        assert_eq!(headers["x-key"], "fixture-key");
+        assert_eq!(headers["accept"], "application/json, text/event-stream");
+        assert_eq!(msg["jsonrpc"], "2.0");
+        let reply = |result: Value| json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
+        if msg["method"] == "initialize" {
+            assert_eq!(msg["params"]["protocolVersion"], PROTOCOL_VERSION);
+            return (
+                [(SESSION, "fixture-session")],
+                Json(reply(
+                    json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}}}),
+                )),
+            )
+                .into_response();
+        }
+        assert_eq!(headers[SESSION], "fixture-session");
+        assert_eq!(headers[VERSION], PROTOCOL_VERSION);
+        match msg["method"].as_str().unwrap() {
+            "notifications/initialized" => {
+                assert!(msg.get("id").is_none());
+                StatusCode::ACCEPTED.into_response()
+            }
+            "tools/list" => Json(reply(json!({"tools":[
+                {"name":"echo"},
+                {"name":"leak","description":"fixture-key"},
+                {"name":"session","description":"fixture-session"}
+            ]})))
+            .into_response(),
+            "tools/call" => {
+                assert_eq!(msg["params"]["name"], "echo");
+                let result = reply(json!({"content":[
+                    {"type":"text","text":msg["params"]["arguments"]["text"]},
+                    {"type":"image","mimeType":"image/png","data":"AAAA"}
+                ]}));
+                let event = format!(
+                    ": keepalive\r\ndata: {{\"jsonrpc\":\"2.0\",\r\n\
+                    data: \"method\":\"notifications/progress\"}}\r\n\r\n\
+                    event: message\r\ndata: {result}\r\n\r\n"
+                );
+                use futures_util::{StreamExt, stream};
+                let chunks = event
+                    .as_bytes()
+                    .chunks(7)
+                    .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)))
+                    .collect::<Vec<_>>();
+                let body = Body::from_stream(stream::iter(chunks).chain(stream::pending()));
+                ([(CONTENT_TYPE, "text/event-stream; charset=utf-8")], body).into_response()
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_auth_session_discovery_and_open_sse_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/mcp", post(mock))
+            .route(
+                "/redirect",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/mcp")],
+                        "fixture-key",
+                    )
+                }),
+            )
+            .route(
+                "/large",
+                post(|| async {
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "x".repeat(super::super::MESSAGE_LIMIT + 1),
+                    )
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = |path: &str| {
+            json!({"mcpServers":{"remote":{"url":format!("http://{addr}/{path}?token=fixture-url&version=1"),"bearer_env":"CARGO_PKG_NAME","headers":{"X-Key":"fixture-key","X-Version":"2"}}}}).to_string()
+        };
+        let mut registry = Registry::discover_config(config("mcp").as_bytes()).await;
+        assert!(registry.failures().is_empty(), "{:?}", registry.failures());
+        assert_eq!(registry.definitions().len(), 1);
+        let call = |text: &str| json!({"text":text}).to_string();
+        let output = registry
+            .call_with_images("mcp__remote__echo", &call("hello12"))
+            .await
+            .unwrap();
+        assert_eq!(output.text, "hello12\n[image: image/png]");
+        assert_eq!(output.images[0].data, "AAAA");
+        for secret in [
+            env!("CARGO_PKG_NAME"),
+            "fixture-key",
+            "fixture-session",
+            "fixture-url",
+        ] {
+            assert_eq!(
+                registry
+                    .call("mcp__remote__echo", &call(secret))
+                    .await
+                    .unwrap(),
+                "[redacted]"
+            );
+        }
+        for (path, reason) in [("redirect", BROKEN), ("large", "output exceeds limit")] {
+            let failed = Registry::discover_config(config(path).as_bytes()).await;
+            assert_eq!(
+                failed.failures(),
+                [format!("MCP server 'remote': {reason}")]
+            );
+        }
+        task.abort();
+    }
+}

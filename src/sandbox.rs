@@ -1,4 +1,4 @@
-//! Filesystem restrictions for shell and background_run, not network isolation.
+//! Kernel policies shared by shell and background_run.
 use crate::{
     Result,
     platform::{self, Dir},
@@ -31,7 +31,7 @@ impl SandboxPolicy {
         #[cfg(target_os = "linux")]
         return match linux::abi() {
             Ok(Some(_)) => format!("landlock ({})", self.label()),
-            Ok(None) => crate::t!("{} 不可用", "landlock (off)"),
+            Ok(None) => crate::t!("{} 不可用", "landlock"),
             Err(e) => format!("landlock: {e}"),
         };
         #[cfg(target_os = "macos")]
@@ -41,7 +41,7 @@ impl SandboxPolicy {
             crate::t!("{} 不可用", "seatbelt")
         };
         #[cfg(windows)]
-        return crate::t!("job-object（仅进程树）").into();
+        return crate::t!("{} 不可用", self.label());
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         "off".into()
     }
@@ -72,14 +72,17 @@ impl SandboxPolicy {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(abi) = linux::abi()? {
-                    return linux::shell(text, self, &roots, abi);
-                }
+                return linux::shell(text, self, &roots, linux::required_abi(linux::abi()?)?);
                 #[cfg(target_os = "macos")]
                 return mac_shell(text, self, &roots);
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = extra;
+            {
+                let _ = extra;
+                return Err(
+                    crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。").into(),
+                );
+            }
         }
         let mut command = platform::shell_command(text);
         command.current_dir(root.0);
@@ -89,6 +92,22 @@ impl SandboxPolicy {
 
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_read_only_seatbelt_denies_network() {
+    let path = std::env::current_dir().unwrap();
+    let dir = Dir::open_absolute(&path).unwrap();
+    for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
+        let command = mac_shell("true", policy, &[(&path, &dir)]).unwrap();
+        assert_eq!(
+            command
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains("(deny network*)")),
+            policy == SandboxPolicy::ReadOnly
+        );
+    }
+}
 
 #[cfg(target_os = "macos")]
 fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Command> {
@@ -106,6 +125,9 @@ fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Co
         }
     }
     profile.push(')');
+    if policy == SandboxPolicy::ReadOnly {
+        profile.push_str("(deny network*)");
+    }
     command
         .current_dir(roots[0].0)
         .args(["-p", &profile, "/bin/sh", "-c", text]);
@@ -125,6 +147,11 @@ mod linux {
     };
 
     const VERSION: u32 = 1;
+    pub(super) fn required_abi(abi: Option<u32>) -> Result<u32> {
+        abi.ok_or_else(|| {
+            crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。").into()
+        })
+    }
     const PATH_BENEATH: u32 = 1;
     const WRITE_FILE: u64 = 1 << 1;
     const READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
@@ -245,6 +272,13 @@ mod linux {
 
     #[test]
     fn filesystem_bits_by_abi() {
+        assert!(
+            required_abi(None)
+                .unwrap_err()
+                .to_string()
+                .contains("sandbox: off")
+        );
+        assert_eq!(required_abi(Some(4)).unwrap(), 4);
         assert_eq!(
             [1, 2, 3, 4, 5].map(handled),
             [0x1fff, 0x3fff, 0x7fff, 0x7fff, 0x7fff]

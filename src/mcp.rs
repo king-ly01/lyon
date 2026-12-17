@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+mod http;
+
 const CONFIG_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
 const DISCOVERY_LIMIT: usize = 512 * 1024;
@@ -77,6 +79,17 @@ const SUMMARY_TOOLS: usize = 8;
 #[derive(Clone)]
 struct ServerConfig {
     name: String,
+    transport: Transport,
+}
+
+#[derive(Clone)]
+enum Transport {
+    Stdio(StdioConfig),
+    Http(http::Config),
+}
+
+#[derive(Clone)]
+struct StdioConfig {
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -215,18 +228,29 @@ fn arg_secrets(args: &[String]) -> Vec<(&str, bool)> {
     secrets
 }
 
-impl ServerConfig {
-    /// Environment values and argv credentials the server might echo back.
-    fn secrets(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.env
-            .iter()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(key, value)| (value.as_str(), sensitive(key)))
-            .chain(arg_secrets(&self.args))
+struct Secrets<'a>(Vec<(&'a str, bool)>);
+
+impl<'a> Secrets<'a> {
+    fn new(config: &'a ServerConfig, session: Option<&'a Session>) -> Self {
+        if let Some(Connection::Http(client)) = session.map(|s| &s.connection) {
+            return Self(client.secrets());
+        }
+        let Transport::Stdio(local) = &config.transport else {
+            return Self(Vec::new());
+        };
+        Self(
+            local
+                .env
+                .iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(key, value)| (value.as_str(), sensitive(key)))
+                .chain(arg_secrets(&local.args))
+                .collect(),
+        )
     }
 
     fn contains_secret(&self, text: &str) -> bool {
-        self.secrets().any(|(value, any_length)| {
+        self.0.iter().copied().any(|(value, any_length)| {
             text == value || ((any_length || value.len() >= 4) && text.contains(value))
         })
     }
@@ -294,13 +318,17 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
         if remote && local {
             return Err("MCP server must set either command or url".into());
         }
-        if remote {
-            continue;
-        }
         if !valid_server_name(name) {
             return Err(NAME_RULE.into());
         }
-        let entry = fields(server, &["command", "args", "env", "enabled", "disabled"])?;
+        if remote {
+            fields(
+                server,
+                &["url", "headers", "bearer_env", "enabled", "disabled"],
+            )?;
+        } else {
+            fields(server, &["command", "args", "env", "enabled", "disabled"])?;
+        }
         let enabled = match (entry.get("enabled"), entry.get("disabled")) {
             (None, None) => true,
             (Some(Value::Bool(enabled)), None) => *enabled,
@@ -311,6 +339,16 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
             _ => return Err("MCP server enabled and disabled must be booleans".into()),
         };
         if !enabled {
+            continue;
+        }
+        if configs.len() >= 16 {
+            return Err("too many MCP servers".into());
+        }
+        if remote {
+            configs.push(ServerConfig {
+                name: name.clone(),
+                transport: Transport::Http(http::Config::parse(entry)?),
+            });
             continue;
         }
         let command = string(entry.get("command"), "MCP command must be a string")?;
@@ -348,14 +386,13 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
             }
             Some(_) => return Err("MCP env must be an object".into()),
         }
-        if configs.len() >= 16 {
-            return Err("too many MCP servers".into());
-        }
         configs.push(ServerConfig {
             name: name.clone(),
-            command: command.to_owned(),
-            args,
-            env,
+            transport: Transport::Stdio(StdioConfig {
+                command: command.to_owned(),
+                args,
+                env,
+            }),
         });
     }
     Ok(configs)
@@ -366,7 +403,7 @@ pub(crate) struct McpRow {
     pub name: String,
     pub status: String,
     pub tools: Vec<String>,
-    pub enabled: Option<bool>, // HTTP entries are display-only.
+    pub enabled: Option<bool>,
 }
 
 fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> {
@@ -377,19 +414,9 @@ fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> 
     if let Some(servers) = value["mcpServers"].as_object() {
         for (name, server) in servers {
             let remote = server.get("url").is_some();
-            if remote
-                && (name.len() > 80
-                    || !name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "_- .".contains(c)))
-            {
-                continue;
-            }
             let active = enabled.iter().any(|config| config.name == *name);
             let listed = tools.as_ref().and_then(|tools| tools.get(name.as_str()));
-            let status = if remote {
-                crate::t!("HTTP · 仅展示").to_owned()
-            } else if !active {
+            let status = if !active {
                 crate::t!("stdio · 已禁用").to_owned()
             } else if let Some(reason) = registry.and_then(|registry| registry.failed(name)) {
                 crate::t!("stdio · 启动失败：{reason}", reason = reason)
@@ -417,11 +444,15 @@ fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> 
             };
             rows.push(McpRow {
                 name: name.clone(),
-                status,
+                status: if remote {
+                    status.replacen("stdio", "HTTP", 1)
+                } else {
+                    status
+                },
                 tools: listed.map_or_else(Vec::new, |names| {
                     names.iter().copied().map(str::to_owned).collect()
                 }),
-                enabled: (!remote).then_some(active),
+                enabled: Some(active),
             });
         }
     }
@@ -576,9 +607,6 @@ pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Resu
         let entry = server
             .as_object_mut()
             .ok_or("MCP server must be an object")?;
-        if entry.contains_key("url") {
-            return Err(format!("MCP server '{name}' is not a local stdio server").into());
-        }
         if let Some(Value::Bool(flag)) = entry.get_mut("enabled") {
             *flag = enabled;
         } else if let Some(Value::Bool(flag)) = entry.get_mut("disabled") {
@@ -590,23 +618,22 @@ pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Resu
     })
 }
 
-struct Session {
+struct StdioSession {
     child: Child,
     group: crate::platform::Group,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    next_id: u64,
 }
 
-impl Drop for Session {
+impl Drop for StdioSession {
     fn drop(&mut self) {
         self.group.kill();
         let _ = self.child.start_kill();
     }
 }
 
-impl Session {
-    fn spawn(config: &ServerConfig) -> crate::Result<Self> {
+impl StdioSession {
+    fn spawn(config: &StdioConfig) -> crate::Result<Self> {
         let mut command = Command::new(&config.command);
         command.args(&config.args).env_clear();
         #[cfg(windows)]
@@ -630,7 +657,6 @@ impl Session {
             group,
             stdin,
             stdout: BufReader::new(stdout),
-            next_id: 0,
         })
     }
 
@@ -643,11 +669,35 @@ impl Session {
             .map_err(|_| "closed its input")?;
         self.stdin.flush().await.map_err(|_| "closed its input")
     }
+}
 
-    async fn notify(&mut self, method: &str) -> crate::Result<()> {
-        self.send(&json!({"jsonrpc":"2.0", "method": method}).to_string())
-            .await?;
-        Ok(())
+enum Connection {
+    Stdio(StdioSession),
+    Http(http::Client),
+}
+
+struct Session {
+    connection: Connection,
+    next_id: u64,
+}
+
+impl Session {
+    fn spawn(config: &ServerConfig) -> crate::Result<Self> {
+        let connection = match &config.transport {
+            Transport::Stdio(local) => Connection::Stdio(StdioSession::spawn(local)?),
+            Transport::Http(remote) => Connection::Http(http::Client::new(remote)?),
+        };
+        Ok(Self {
+            connection,
+            next_id: 0,
+        })
+    }
+
+    async fn send(&mut self, message: &Value) -> Result<(), &'static str> {
+        match &mut self.connection {
+            Connection::Stdio(local) => local.send(&message.to_string()).await,
+            Connection::Http(remote) => remote.post(message).await.map(|_| ()),
+        }
     }
 
     /// Answers a request the server sends while Lyon waits for its own response.
@@ -658,7 +708,7 @@ impl Session {
         } else {
             reply["error"] = json!({"code": -32601, "message": "method not found"});
         }
-        self.send(&reply.to_string()).await
+        self.send(&reply).await
     }
 
     async fn request(
@@ -679,23 +729,38 @@ impl Session {
         if let Some(params) = params {
             message["params"] = params;
         }
-        self.send(&message.to_string()).await?;
         let limit = match method {
             "tools/list" => DISCOVERY_LIMIT,
             "tools/call" => RESULT_LIMIT,
             _ => MESSAGE_LIMIT,
         };
+        let mut response = match &mut self.connection {
+            Connection::Stdio(local) => {
+                local.send(&message.to_string()).await?;
+                None
+            }
+            Connection::Http(remote) => {
+                Some(http::Messages::new(remote.post(&message).await?, limit)?)
+            }
+        };
         let mut remaining = limit;
         for _ in 0..SKIP_LIMIT {
-            let line = read_line(&mut self.stdout, limit).await?;
-            remaining = remaining
-                .checked_sub(line.len())
-                .ok_or("output exceeds limit")?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let message: Value = serde_json::from_str(&line)
-                .map_err(|_| Failure::Broken("sent an unreadable message"))?;
+            let message = if let Some(response) = &mut response {
+                response.next().await?
+            } else {
+                let Connection::Stdio(local) = &mut self.connection else {
+                    unreachable!()
+                };
+                let line = read_line(&mut local.stdout, limit).await?;
+                remaining = remaining
+                    .checked_sub(line.len())
+                    .ok_or("output exceeds limit")?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                serde_json::from_str(&line)
+                    .map_err(|_| Failure::Broken("sent an unreadable message"))?
+            };
             if message["jsonrpc"] != "2.0" {
                 return Err(Failure::Broken("returned an invalid JSON-RPC version"));
             }
@@ -716,7 +781,13 @@ impl Session {
                 return Err(Failure::Broken("returned an invalid response"));
             }
             if let Some(error) = message.get("error") {
-                return Err(Failure::Remote(error.get("code").and_then(Value::as_i64)));
+                let code = error.get("code").and_then(Value::as_i64).filter(|code| {
+                    let Connection::Http(client) = &self.connection else {
+                        return true;
+                    };
+                    !Secrets(client.secrets()).contains_secret(&code.to_string())
+                });
+                return Err(Failure::Remote(code));
             }
             return message
                 .get("result")
@@ -839,7 +910,12 @@ async fn start_server(
     if version != Some(PROTOCOL_VERSION) {
         return Err("returned an unsupported protocol version".into());
     }
-    session.notify("notifications/initialized").await?;
+    tokio::time::timeout(
+        timeout,
+        session.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"})),
+    )
+    .await
+    .map_err(|_| "timed out")??;
     let mut listed = Vec::new();
     if tools
         && initialized
@@ -1169,8 +1245,9 @@ impl Registry {
             )
             .await
             .map_err(|error| failure(&self.servers[index].config.name, &error.to_string()))?;
-        let config = &self.servers[index].config;
-        if config.leaks(&result) {
+        let server = &self.servers[index];
+        let secrets = Secrets::new(&server.config, server.session.as_ref());
+        if secrets.leaks(&result) {
             return Ok(ToolResult {
                 text: "[redacted]".into(),
                 images: Vec::new(),
@@ -1184,11 +1261,11 @@ impl Registry {
             self.servers[index].session = None;
             return Err(failure(&name, "output exceeds limit").into());
         }
-        if config.contains_secret(&output.text)
+        if secrets.contains_secret(&output.text)
             || output
                 .images
                 .iter()
-                .any(|image| config.contains_secret(&image.data))
+                .any(|image| secrets.contains_secret(&image.data))
         {
             return Ok(ToolResult {
                 text: "[redacted]".into(),
@@ -1264,11 +1341,12 @@ impl Registry {
                 ));
                 continue;
             }
+            let secrets = Secrets::new(&config, Some(&session));
             for (tool, name) in tools.into_iter().zip(names) {
-                if config.contains_secret(&name)
-                    || config.contains_secret(&tool.name)
-                    || config.contains_secret(&tool.description)
-                    || config.leaks(&tool.schema)
+                if secrets.contains_secret(&name)
+                    || secrets.contains_secret(&tool.name)
+                    || secrets.contains_secret(&tool.description)
+                    || secrets.leaks(&tool.schema)
                 {
                     continue;
                 }
@@ -1409,13 +1487,22 @@ for line in sys.stdin:
     fn config(name: &str, mode: &str) -> ServerConfig {
         ServerConfig {
             name: name.into(),
-            command: python(),
-            args: vec!["-I".into(), "-c".into(), FAKE.into()],
-            env: [("FAKE", mode), ("TOKEN", "secret-fixture")]
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
+            transport: Transport::Stdio(StdioConfig {
+                command: python(),
+                args: vec!["-I".into(), "-c".into(), FAKE.into()],
+                env: [("FAKE", mode), ("TOKEN", "secret-fixture")]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            }),
         }
+    }
+
+    fn local(config: &ServerConfig) -> &StdioConfig {
+        let Transport::Stdio(local) = &config.transport else {
+            panic!()
+        };
+        local
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1465,13 +1552,12 @@ for line in sys.stdin:
                 .collect::<Vec<_>>(),
             ["one", "three", "two"]
         );
-        assert_eq!(configs[0].args, ["-I", "server.py"]);
-        assert_eq!(configs[0].env["TOKEN"], "secret-fixture");
+        assert_eq!(local(&configs[0]).args, ["-I", "server.py"]);
+        assert_eq!(local(&configs[0]).env["TOKEN"], "secret-fixture");
         for quiet in [
             json!({}),
             json!({"mcpServers": {}}),
-            json!({"mcpServers": {"fixture": {"url": "https://secret-fixture"}}}),
-            json!({"mcpServers": {"Chrome DevTools": {"url": "https://secret-fixture", "enabled": "no"}}}),
+            json!({"mcpServers": {"fixture": {"url": "https://secret-fixture", "disabled": true}}}),
             json!({"mcpServers": {"fixture": {"command": "./secret-fixture", "disabled": true}}}),
             json!({"mcpServers": {"fixture": {"command": "python3", "enabled": false}}}),
             json!({"mcpServers": {"fixture": {"disabled": true}}}),
@@ -1841,13 +1927,16 @@ for line in sys.stdin:
         );
         let config = ServerConfig {
             name: "fixture".into(),
-            command: python(),
-            args: vec!["--token=fixture-secret".into(), "--port=8080".into()],
-            env: [("FAKE", "normal")]
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
+            transport: Transport::Stdio(StdioConfig {
+                command: python(),
+                args: vec!["--token=fixture-secret".into(), "--port=8080".into()],
+                env: [("FAKE", "normal")]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            }),
         };
+        let config = Secrets::new(&config, None);
         assert!(config.contains_secret("ECHO:fixture-secret"));
         assert!(
             config.contains_secret("FAKE=normal"),
@@ -1862,16 +1951,18 @@ for line in sys.stdin:
         let timeout = Duration::from_secs(20);
         let plain = |args: &[&str]| ServerConfig {
             name: "fixture".into(),
-            command: python(),
-            args: ["-I", "-c", FAKE]
-                .iter()
-                .chain(args)
-                .map(|arg| (*arg).to_owned())
-                .collect(),
-            env: [("FAKE", "ok")]
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
+            transport: Transport::Stdio(StdioConfig {
+                command: python(),
+                args: ["-I", "-c", FAKE]
+                    .iter()
+                    .chain(args)
+                    .map(|arg| (*arg).to_owned())
+                    .collect(),
+                env: [("FAKE", "ok")]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            }),
         };
         let listed = |registry: &Registry| {
             registry
@@ -1965,7 +2056,7 @@ for line in sys.stdin:
         let original = json!({"mcpServers": {
             "fixture": {"command": python(), "args": ["-I", "-c", FAKE, "--name=fixture"], "env": {"FAKE": "normal"}},
             "off": {"command": "/nonexistent/secret-fixture", "disabled": true},
-            "remote": {"url": "https://secret-fixture"}}})
+            "remote": {"url": "https://secret-fixture", "disabled":true}}})
         .to_string();
         std::fs::write(&path, &original).unwrap();
         let mut registry = Registry::open(Ok(path.clone()), Duration::from_secs(20)).await;
@@ -2137,7 +2228,10 @@ for line in sys.stdin:
         let root = scratch("failures");
         let pidfile = root.join("grandchild");
         let mut hanging = config("fixture", "hang");
-        hanging.env.insert(
+        let Transport::Stdio(local) = &mut hanging.transport else {
+            panic!()
+        };
+        local.env.insert(
             "FAKE_PIDFILE".into(),
             pidfile.to_string_lossy().into_owned(),
         );
@@ -2172,7 +2266,11 @@ for line in sys.stdin:
 
         let marker = root.join("once");
         let mut once = config("fixture", "once");
-        once.env
+        let Transport::Stdio(local) = &mut once.transport else {
+            panic!()
+        };
+        local
+            .env
             .insert("FAKE_MARKER".into(), marker.to_string_lossy().into_owned());
         let mut registry = launch(vec![once], timeout).await;
         assert_eq!(
@@ -2258,8 +2356,11 @@ for line in sys.stdin:
             "a rejected server exposes no tools"
         );
         let mut missing = config("fixture", "ok");
-        missing.command = "/nonexistent/secret-fixture".into();
-        missing.args = vec!["secret-fixture".into()];
+        let Transport::Stdio(local) = &mut missing.transport else {
+            panic!()
+        };
+        local.command = "/nonexistent/secret-fixture".into();
+        local.args = vec!["secret-fixture".into()];
         let missing = launch(vec![missing], timeout).await;
         assert_eq!(
             missing.failures(),
@@ -2297,7 +2398,7 @@ for line in sys.stdin:
         );
         std::fs::write(&path, body).unwrap();
         let configs = load(Ok(path.clone())).unwrap();
-        assert_eq!(configs[0].env["TOKEN"], "secret-fixture");
+        assert_eq!(local(&configs[0]).env["TOKEN"], "secret-fixture");
         std::fs::hard_link(&path, dir.join("copy.json")).unwrap();
         assert_eq!(
             load(Ok(path.clone())).err().unwrap().to_string(),
@@ -2419,8 +2520,8 @@ for line in sys.stdin:
         }
         assert_eq!(
             load(Ok(path.clone())).unwrap().len(),
-            2,
-            "docs and keep are the enabled stdio servers"
+            3,
+            "docs, keep and remote are enabled"
         );
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -2552,7 +2653,7 @@ for line in sys.stdin:
             "bare": {"command": python(), "args": ["-I", "-c", FAKE], "env": {"FAKE": "bare"}},
             "broken": {"command": "/nonexistent/secret-fixture"},
             "off": {"command": "/bin/secret-fixture", "disabled": true},
-            "remote": {"url": "https://secret-fixture"}}})
+            "remote": {"url": "https://secret-fixture", "disabled":true}}})
         .to_string())
         .unwrap();
         let registry = Registry::open(Ok(path.clone()), Duration::from_secs(20)).await;
@@ -2565,7 +2666,7 @@ for line in sys.stdin:
         assert_eq!(
             text,
             format!(
-                "MCP 5\nbare · stdio · 未提供工具\nbroken · stdio · 启动失败：could not be started (NotFound)\nfixture · stdio · 8 工具：{}, mcp__fixture__argv, mcp__fixture__echo, mcp__fixture__env, mcp__fixture__fail, mcp__fixture__image, mcp__fixture__leaky, mcp__fixture__structured\noff · stdio · 已禁用\nremote · HTTP · 仅展示",
+                "MCP 5\nbare · stdio · 未提供工具\nbroken · stdio · 启动失败：could not be started (NotFound)\nfixture · stdio · 8 工具：{}, mcp__fixture__argv, mcp__fixture__echo, mcp__fixture__env, mcp__fixture__fail, mcp__fixture__image, mcp__fixture__leaky, mcp__fixture__structured\noff · stdio · 已禁用\nremote · HTTP · 已禁用",
                 tool_name("fixture", "a.b")
             )
         );
@@ -2627,7 +2728,7 @@ for line in sys.stdin:
             "off": {"command": "/bin/secret-fixture", "disabled": true},
             "plain": {"command": "/bin/true"},
             "bare": {"disabled": true},
-            "remote": {"url": "https://secret-fixture", "headers": {"authorization": "Bearer secret-fixture"}}}})
+            "remote": {"url": "https://secret-fixture", "disabled":true, "headers": {"authorization": "Bearer secret-fixture"}}}})
         .to_string();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &original).unwrap();
@@ -2642,9 +2743,6 @@ for line in sys.stdin:
         };
         assert!(refused(&|| set_enabled(&path, "missing", false)).contains("not configured"));
         assert!(refused(&|| set_enabled(&path, "bad name", true)).contains("server name"));
-        assert!(
-            refused(&|| set_enabled(&path, "remote", false)).contains("not a local stdio server")
-        );
         assert!(refused(&|| set_enabled(&path, "bare", true)).contains("command"));
         std::fs::hard_link(&path, xdg.join("copy.json")).unwrap();
         assert_eq!(
@@ -2658,6 +2756,9 @@ for line in sys.stdin:
             "refused changes do not touch permissions"
         );
 
+        set_enabled(&path, "remote", true).unwrap();
+        assert_eq!(servers(&path)["remote"]["disabled"], false);
+        set_enabled(&path, "remote", false).unwrap();
         set_enabled(&path, "keep", false).unwrap();
         assert_eq!(servers(&path)["keep"]["enabled"], json!(false));
         assert_eq!(servers(&path)["keep"]["args"], json!(["-x"]));
@@ -2740,7 +2841,7 @@ for line in sys.stdin:
             "bare": {"command": python(), "args": ["-I", "-c", FAKE], "env": {"FAKE": "bare"}},
             "broken": {"command": "/nonexistent/secret-fixture"},
             "off": {"command": "/bin/secret-fixture", "disabled": true},
-            "remote": {"url": "https://secret-fixture"}}})
+            "remote": {"url": "https://secret-fixture", "disabled":true}}})
         .to_string();
         std::fs::write(&path, &original).unwrap();
         let data = std::fs::read(&path).unwrap();
@@ -2758,7 +2859,7 @@ for line in sys.stdin:
                 row("broken", "stdio · 按需连接", &[], Some(true)),
                 row("fixture", "stdio · 按需连接", &[], Some(true)),
                 row("off", "stdio · 已禁用", &[], Some(false)),
-                row("remote", "HTTP · 仅展示", &[], None),
+                row("remote", "HTTP · 已禁用", &[], Some(false)),
             ]
         );
         let registry = Registry::open(Ok(path.clone()), Duration::from_secs(20)).await;
