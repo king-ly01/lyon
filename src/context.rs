@@ -312,7 +312,7 @@ Lyon workspace guide:
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
 - Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
-- Finish on evidence: once the requested changes are made and the build or tests you ran confirm them, stop. No extra review rounds, refactors or summaries nobody asked for.
+- Finish on evidence: once the requested changes are made and the build or tests you ran confirm them, stop. No extra review rounds, refactors or summaries nobody asked for. Keep new test suites focused and concise, and never pipe test commands through `tail` or `head` (pipes mask exit codes).
 
 ";
 
@@ -376,6 +376,17 @@ fn system_with_dirs(
         out.push('\n');
     }
     out.push_str(&workspace_guide());
+    let extras = root.extra_dirs();
+    if !extras.is_empty() {
+        let list = extras
+            .iter()
+            .map(|(alias, _)| format!("@{alias}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "Additional attached workspace directories: {list} (keep the leading `@alias/` prefix in file tool paths).\n\n"
+        ));
+    }
     if let Some(global) = primary_global {
         out.push_str(&format!(
             "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",

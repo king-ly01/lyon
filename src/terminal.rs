@@ -3245,18 +3245,17 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                     reply.update(out, Update::Thinking(thinking.to_owned()), &mut status)?;
                     reply.finish(out)?;
                 }
-                if let Some(calls) = message["tool_calls"].as_array() {
-                    for call in calls {
-                        let name = call["function"]["name"].as_str().unwrap_or("tool");
-                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
-                        let brief = compact_tool_args(raw_args);
-                        let header = if brief.is_empty() {
-                            format!("● {name}")
-                        } else {
-                            format!("● {name} {brief}")
-                        };
-                        progress(out, &header)?;
-                    }
+                if let Some(ms) = message["lyon_thinking_ms"].as_u64()
+                    && ms > 0
+                {
+                    let mut reply = Reply::default();
+                    let mut status = String::new();
+                    reply.update(
+                        out,
+                        Update::Thought(std::time::Duration::from_millis(ms)),
+                        &mut status,
+                    )?;
+                    reply.finish(out)?;
                 }
                 if let Some(text) = message["content"].as_str()
                     && !text.is_empty()
@@ -3264,6 +3263,37 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                     let mut reply = Reply::default();
                     reply.write(out, text)?;
                     reply.finish(out)?;
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let verb = match name {
+                            "read_file" => "Read",
+                            "write_file" => "Write",
+                            "edit_file" => "Edit",
+                            "apply_patch" => "Patch",
+                            "list_dir" => "List",
+                            "find_files" => "Find",
+                            "grep_search" => "Grep",
+                            "shell" => "Shell",
+                            "web_fetch" => "Fetch",
+                            "web_search" => "Search",
+                            "background_run" => "Background",
+                            "manage_task" => "Task",
+                            "delegate" => "Delegate",
+                            "remember" => "Remember",
+                            "recall_memory" => "Recall",
+                            other => other,
+                        };
+                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                        let brief = compact_tool_args(raw_args);
+                        let header = if brief.is_empty() {
+                            format!("● {verb}")
+                        } else {
+                            format!("● {verb} {brief}")
+                        };
+                        progress(out, &header)?;
+                    }
                 }
             }
             Some("tool") => {

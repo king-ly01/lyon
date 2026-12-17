@@ -40,7 +40,10 @@ fn over_budget(history: &[Value], bytes: usize) -> bool {
         };
         if let Some(obj) = message.as_object() {
             for (k, v) in obj {
-                if matches!(k.as_str(), "lyon_thinking" | "lyon_elapsed_ms") {
+                if matches!(
+                    k.as_str(),
+                    "lyon_thinking" | "lyon_thinking_ms" | "lyon_elapsed_ms"
+                ) {
                     continue;
                 }
                 if count_str(k, &mut units) || count_str(&v.to_string(), &mut units) {
@@ -319,6 +322,20 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
             Some(query) => labeled("Recall memory", &shield(query, key)),
             None => "Recall memory".to_owned(),
         },
+        "background_run" => labeled(
+            "Background",
+            &shield(&one_line(call.text("command").unwrap_or("")), key),
+        ),
+        "manage_task" => {
+            let action = call.text("action").unwrap_or("");
+            let id = call.text("task_id").unwrap_or("");
+            let detail = if id.is_empty() {
+                action.to_owned()
+            } else {
+                format!("{action} {id}")
+            };
+            labeled("Task", &shield(&one_line(&detail), key))
+        }
         "ask_question" => labeled(
             "Ask",
             &shield(&one_line(call.text("question").unwrap_or("")), key),
@@ -1354,35 +1371,44 @@ impl Engine {
                 let forward_tx = tx.clone();
                 let thinking_task = tokio::spawn(async move {
                     let mut thought = String::new();
+                    let mut thought_ms: u64 = 0;
                     const THINKING_LIMIT: usize = 16 * 1024;
                     while let Some(ev) = tee_rx.recv().await {
-                        if let Event::Thinking(ref text) = ev
-                            && thought.len() < THINKING_LIMIT
-                        {
-                            let room = THINKING_LIMIT - thought.len();
-                            let slice = if text.len() <= room {
-                                text.as_str()
-                            } else {
-                                &text[..text.floor_char_boundary(room)]
-                            };
-                            thought.push_str(slice);
+                        match &ev {
+                            Event::Thinking(text) if thought.len() < THINKING_LIMIT => {
+                                let room = THINKING_LIMIT - thought.len();
+                                let slice = if text.len() <= room {
+                                    text.as_str()
+                                } else {
+                                    &text[..text.floor_char_boundary(room)]
+                                };
+                                thought.push_str(slice);
+                            }
+                            Event::Thought(dur) => {
+                                thought_ms = thought_ms.saturating_add(dur.as_millis() as u64);
+                            }
+                            _ => {}
                         }
                         if forward_tx.send(ev).await.is_err() {
                             break;
                         }
                     }
-                    thought
+                    (thought, thought_ms)
                 });
                 let result = model
                     .complete_with_usage(history, &definitions, &tee_tx)
                     .await;
                 drop(tee_tx);
-                let captured_thinking = thinking_task.await.unwrap_or_default();
+                let (captured_thinking, captured_thinking_ms) =
+                    thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = result?;
-                if !captured_thinking.trim().is_empty()
-                    && let Some(obj) = assistant.as_object_mut()
-                {
-                    obj.insert("lyon_thinking".into(), json!(captured_thinking));
+                if let Some(obj) = assistant.as_object_mut() {
+                    if !captured_thinking.trim().is_empty() {
+                        obj.insert("lyon_thinking".into(), json!(captured_thinking));
+                    }
+                    if captured_thinking_ms > 0 {
+                        obj.insert("lyon_thinking_ms".into(), json!(captured_thinking_ms));
+                    }
                 }
                 if has_images {
                     let images = crate::context::image_urls(history.last().unwrap());
