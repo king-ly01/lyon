@@ -338,6 +338,7 @@ struct State {
     approval: Option<crate::engine::Approval>,
     approval_page: usize,
     approval_selected: usize,
+    approval_opened_at: Option<std::time::Instant>,
     /// The question the model asked, with the highlighted row over its options, the
     /// custom answers added in multi mode and the custom-input row (last); the
     /// boxes of its options, the header page and the text being typed once the
@@ -1560,6 +1561,7 @@ enum StartupUpdate {
     #[default]
     Done,
     Checking(tokio::task::JoinHandle<Option<crate::update::UpdateNotice>>),
+    ManualChecking(tokio::task::JoinHandle<Result<String>>),
     Pending(crate::update::UpdateNotice),
     Prompt {
         notice: crate::update::UpdateNotice,
@@ -1580,7 +1582,7 @@ impl StartupUpdate {
                     .map_or(Self::Done, Self::Pending);
                 None
             }
-            Self::Installing(task) if task.is_finished() => {
+            Self::ManualChecking(task) | Self::Installing(task) if task.is_finished() => {
                 let result = runtime
                     .block_on(task)
                     .unwrap_or_else(|error| Err(error.into()));
@@ -1734,13 +1736,48 @@ enum Entry {
 }
 
 /// Where each candidate ranks: its name matches the query exactly, starts with it,
-/// contains it, or only its description mentions it.
+/// contains it, matches it as a subsequence, or only its description mentions it.
 #[derive(Default)]
 struct Ranks {
     exact: Vec<Entry>,
     prefix: Vec<Entry>,
     contains: Vec<Entry>,
+    fuzzy: Vec<(i32, Entry)>,
     description: Vec<Entry>,
+}
+
+fn subsequence_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut score = 0i32;
+    let mut prev_pos: Option<usize> = None;
+    let mut prev_char: Option<char> = None;
+    let mut cand_iter = candidate.chars().enumerate();
+    for qc in query.chars() {
+        let mut matched = None;
+        for (pos, cc) in cand_iter.by_ref() {
+            if cc == qc {
+                matched = Some((pos, cc));
+                break;
+            }
+            prev_char = Some(cc);
+        }
+        let (pos, cc) = matched?;
+        score += 10;
+        if pos == 0 || matches!(prev_char, Some('-' | '_' | '/')) {
+            score += 8;
+        }
+        if prev_pos.is_some_and(|p| pos == p + 1) {
+            score += 6;
+        } else if let Some(p) = prev_pos {
+            score -= (pos - p - 1) as i32;
+        }
+        prev_pos = Some(pos);
+        prev_char = Some(cc);
+    }
+    score -= candidate.chars().count() as i32;
+    Some(score)
 }
 
 impl Ranks {
@@ -1751,13 +1788,18 @@ impl Ranks {
             self.prefix.push(entry);
         } else if short.contains(query) {
             self.contains.push(entry);
+        } else if let Some(score) = subsequence_score(query, short) {
+            self.fuzzy.push((score, entry));
         } else if description.to_lowercase().contains(query) {
             self.description.push(entry);
         }
     }
 
     fn is_named(&self) -> bool {
-        self.exact.is_empty() && self.prefix.is_empty() && self.contains.is_empty()
+        self.exact.is_empty()
+            && self.prefix.is_empty()
+            && self.contains.is_empty()
+            && self.fuzzy.is_empty()
     }
 }
 
@@ -1872,6 +1914,10 @@ impl State {
         let mut found = ranks.exact;
         found.extend(ranks.prefix);
         found.extend(ranks.contains);
+        if !ranks.fuzzy.is_empty() {
+            ranks.fuzzy.sort_by_key(|b| std::cmp::Reverse(b.0));
+            found.extend(ranks.fuzzy.into_iter().map(|(_, entry)| entry));
+        }
         if include_desc {
             found.extend(ranks.description);
         }
@@ -1991,15 +2037,174 @@ impl State {
         self.selected = 0;
         self.history_at = None;
     }
+}
+
+/// Strips ANSI escape sequences, normalizes `\r\n` and standalone `\r` to `\n`,
+/// and filters control characters. In `multiline` mode, `\n` and `\t` are preserved.
+pub(super) fn sanitize_paste(text: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                // CSI sequence: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST)
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // 2-byte escape sequence
+                0x20..=0x7e => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            if multiline {
+                out.push('\n');
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\n' || ch == '\t' {
+            if multiline {
+                out.push(ch);
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn command_takes_arg(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Help
+            | Command::Connect
+            | Command::New
+            | Command::Resume
+            | Command::History
+            | Command::Copy
+            | Command::Models
+            | Command::Plan
+            | Command::Goal
+            | Command::Swarm
+            | Command::Btw
+            | Command::Queue
+            | Command::Themes
+            | Command::Title
+            | Command::Worktrees
+            | Command::Handoff
+            | Command::Boost
+            | Command::Schedule
+            | Command::Local(
+                "/agents"
+                    | "/rename"
+                    | "/fork"
+                    | "/export"
+                    | "/effort"
+                    | "/thinking"
+                    | "/mode"
+                    | "/cd"
+                    | "/read"
+                    | "/memory"
+                    | "/remember"
+                    | "/forget"
+                    | "/mcps"
+                    | "/mcp"
+                    | "/settings"
+                    | "/update"
+                    | "/trust"
+                    | "/pin"
+                    | "/unpin"
+                    | "/add-dir"
+                    | "/open"
+                    | "/project"
+                    | "/projects"
+                    | "/variants"
+                    | "/language"
+                    | "/lang"
+            )
+    )
+}
+
+const APPROVAL_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+
+impl State {
+    fn clear_question(&mut self) -> Option<crate::engine::Question> {
+        self.question_selected = 0;
+        self.question_checked.clear();
+        self.question_page = 0;
+        self.question_input = None;
+        self.question_extras.clear();
+        self.question.take()
+    }
+
+    fn clear_approval(&mut self) -> Option<crate::engine::Approval> {
+        self.approval_page = 0;
+        self.approval_selected = 0;
+        self.approval_opened_at = None;
+        self.approval.take()
+    }
+
+    fn open_approval(&mut self, approval: crate::engine::Approval) {
+        self.approval_page = 0;
+        let interrupted = !self.draft.is_empty()
+            || self.picker.is_some()
+            || self.permissions.is_some()
+            || self.mcp.is_some()
+            || self.connect.is_some()
+            || self.search.is_some();
+        self.approval_selected = if interrupted { 2 } else { 0 };
+        self.approval_opened_at = Some(std::time::Instant::now());
+        self.approval = Some(approval);
+    }
+
+    fn approval_in_grace(&self) -> bool {
+        self.approval_opened_at
+            .is_some_and(|at| at.elapsed() < APPROVAL_GRACE)
+    }
 
     fn insert(&mut self, text: &str) {
-        if let Some(input) = &mut self.question_input {
+        if self.question.is_some()
+            && let Some(input) = &mut self.question_input
+        {
             // A paste lands in the custom answer being typed.
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if input.chars().count() < QUESTION_INPUT_CHARS {
-                    input.push(c);
-                }
-            }
+            let clean = sanitize_paste(text, false);
+            let room = QUESTION_INPUT_CHARS.saturating_sub(input.chars().count());
+            input.extend(clean.chars().take(room));
             return;
         }
         if self.approval.is_some() || self.question.is_some() || self.update.prompting() {
@@ -2012,7 +2217,8 @@ impl State {
             return;
         }
         if let Some(panel) = &mut self.mcp {
-            panel.insert(text);
+            let clean = sanitize_paste(text, false);
+            panel.insert(&clean);
             self.selected = 0;
             return;
         }
@@ -2020,9 +2226,10 @@ impl State {
             return;
         }
         if let Some(search) = &mut self.search {
+            let clean = sanitize_paste(text, false);
             search.query.extend(
-                text.chars()
-                    .filter(|c| !c.is_control())
+                clean
+                    .chars()
                     .take(256usize.saturating_sub(search.query.chars().count())),
             );
             search.index = 0;
@@ -2030,18 +2237,25 @@ impl State {
         }
         if let Some(picker) = &mut self.picker {
             if picker.filters_typing() {
-                picker.insert(text);
+                let clean = sanitize_paste(text, false);
+                picker.insert(&clean);
                 self.selected = 0;
             }
             return;
         }
         self.history_at = None;
-        for c in text.chars().filter(|c| !c.is_control() || *c == '\n') {
-            if self.draft.len() + c.len_utf8() > 65_536 {
+        let clean = sanitize_paste(text, true);
+        let budget = 65_536usize.saturating_sub(self.draft.len());
+        let mut take = 0;
+        for c in clean.chars() {
+            if take + c.len_utf8() > budget {
                 break;
             }
-            self.draft.insert(self.cursor, c);
-            self.cursor += c.len_utf8();
+            take += c.len_utf8();
+        }
+        if take > 0 {
+            self.draft.insert_str(self.cursor, &clean[..take]);
+            self.cursor += take;
         }
         self.selected = 0;
     }
@@ -2089,10 +2303,21 @@ impl State {
     }
 
     fn complete(&mut self, position: usize) {
+        self.complete_slash(position, true);
+    }
+
+    fn complete_slash(&mut self, position: usize, append_space: bool) {
         match self.menu() {
             Some(Menu::Slash) => {
                 if let Some(&entry) = self.candidates().get(position) {
-                    self.draft = self.name(entry);
+                    let mut draft = self.name(entry);
+                    if append_space
+                        && let Entry::Builtin(index) = entry
+                        && command_takes_arg(self.commands()[index].0)
+                    {
+                        draft.push(' ');
+                    }
+                    self.draft = draft;
                     self.completed = true;
                     self.cursor = self.draft.len();
                     self.selected = 0;
@@ -2136,6 +2361,7 @@ impl State {
         {
             return Action::None;
         }
+        let guarded = self.approval_in_grace() || !self.draft.is_empty();
         match key.code {
             KeyCode::PageDown => {
                 self.approval_page = self.approval_page.saturating_add(1);
@@ -2146,6 +2372,7 @@ impl State {
                 Action::None
             }
             KeyCode::Up | KeyCode::Down => {
+                self.approval_opened_at = None;
                 self.approval_selected = (self.approval_selected
                     + if key.code == KeyCode::Down {
                         1
@@ -2155,11 +2382,49 @@ impl State {
                     % APPROVAL_CHOICES.len();
                 Action::None
             }
-            KeyCode::Enter => Action::Approve(approval_decision(self.approval_selected)),
-            KeyCode::Char('1' | 'y' | 'Y') => Action::Approve(crate::engine::Decision::Once),
-            KeyCode::Char('2' | 'a' | 'A') => Action::Approve(crate::engine::Decision::Session),
-            KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => {
-                Action::Approve(crate::engine::Decision::Deny)
+            KeyCode::Enter => {
+                if self.approval_in_grace() {
+                    Action::None
+                } else {
+                    Action::Approve(approval_decision(self.approval_selected))
+                }
+            }
+            KeyCode::Char('1') => {
+                if self.approval_in_grace() {
+                    Action::None
+                } else {
+                    Action::Approve(crate::engine::Decision::Once)
+                }
+            }
+            KeyCode::Char('2') => {
+                if guarded {
+                    self.approval_opened_at = None;
+                    self.approval_selected = 1;
+                    Action::None
+                } else {
+                    Action::Approve(crate::engine::Decision::Session)
+                }
+            }
+            KeyCode::Char('3') | KeyCode::Esc => Action::Approve(crate::engine::Decision::Deny),
+            KeyCode::Char('y' | 'Y') => {
+                if guarded {
+                    Action::None
+                } else {
+                    Action::Approve(crate::engine::Decision::Once)
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                if !guarded {
+                    self.approval_selected = 1;
+                }
+                Action::None
+            }
+            KeyCode::Char('n' | 'N') => {
+                if guarded {
+                    Action::None
+                } else {
+                    Action::Approve(crate::engine::Decision::Deny)
+                }
             }
             _ => Action::None,
         }
@@ -2586,15 +2851,13 @@ impl State {
         ) {
             self.history_at = None;
         }
-        let menu = self.menu();
-        let count = self.count(&menu);
-        self.completed = false;
+        let visible_count = self.count(&visible);
         match key.code {
             KeyCode::F(6) if self.live => return Action::Run(Command::Copy),
-            KeyCode::BackTab if self.live && menu.is_none() => return Action::CycleMode,
-            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
+            KeyCode::BackTab if self.live && visible.is_none() => return Action::CycleMode,
+            KeyCode::PageUp | KeyCode::PageDown if visible_count > 0 => {
                 let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
-                let pages = count.div_ceil(size);
+                let pages = visible_count.div_ceil(size);
                 let step = if key.code == KeyCode::PageUp {
                     pages - 1
                 } else {
@@ -2610,7 +2873,7 @@ impl State {
                     page
                 });
             }
-            KeyCode::Esc if count > 0 && matches!(menu, Some(Menu::Mention { .. })) => {
+            KeyCode::Esc if visible_count > 0 && matches!(visible, Some(Menu::Mention { .. })) => {
                 self.dismissed = true;
                 self.selected = 0;
             }
@@ -2622,6 +2885,7 @@ impl State {
                 self.draft.clear();
                 self.cursor = 0;
                 self.selected = 0;
+                self.completed = false;
                 self.dismissed = false;
             }
             KeyCode::Backspace => {
@@ -2630,10 +2894,12 @@ impl State {
                     self.cursor = previous;
                 }
                 self.selected = 0;
+                self.completed = false;
                 self.dismissed = false;
             }
             KeyCode::Delete => {
                 self.selected = 0;
+                self.completed = false;
                 self.dismissed = false;
                 if let Some(c) = self.draft[self.cursor..].chars().next() {
                     self.draft.drain(self.cursor..self.cursor + c.len_utf8());
@@ -2657,26 +2923,27 @@ impl State {
                     _ => self.draft.len(),
                 };
                 self.dismissed = false;
-                if previous != self.cursor && matches!(menu, Some(Menu::Mention { .. })) {
+                if previous != self.cursor && matches!(visible, Some(Menu::Mention { .. })) {
                     self.selected = 0;
                 }
             }
-            KeyCode::Up | KeyCode::Down if count > 0 => {
+            KeyCode::Up | KeyCode::Down if visible_count > 0 => {
                 self.selected = (self.selected
                     + if key.code == KeyCode::Up {
-                        count - 1
+                        visible_count - 1
                     } else {
                         1
                     })
-                    % count;
+                    % visible_count;
             }
             KeyCode::Tab if visible.is_none() && !self.candidates().is_empty() => {
                 self.dismissed = false;
+                self.completed = false;
                 self.selected = 0;
             }
-            KeyCode::Tab | KeyCode::Enter if count > 0 => {
+            KeyCode::Tab | KeyCode::Enter if visible_count > 0 => {
                 let confirmed =
-                    match &menu {
+                    match &visible {
                         Some(Menu::Slash) if key.code == KeyCode::Enter => self
                             .candidates()
                             .get(self.selected)
@@ -2700,9 +2967,10 @@ impl State {
                     self.remember();
                     self.draft.clear();
                     self.selected = 0;
+                    self.completed = false;
                     return action;
                 }
-                self.complete(self.selected);
+                self.complete_slash(self.selected, key.code == KeyCode::Tab);
             }
             KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
                 if key.code == KeyCode::Up {
@@ -2723,10 +2991,21 @@ impl State {
                     .history_at
                     .map_or_else(|| self.saved_draft.clone(), |i| self.history[i].clone());
                 self.cursor = self.draft.len();
+                self.completed = false;
             }
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.insert("\n"),
             KeyCode::Enter => {
+                let was_completed = self.completed;
                 self.selected = 0;
+                self.completed = false;
+                if was_completed
+                    && let Some((command, argument)) = self.parse(&self.draft)
+                    && argument.is_empty()
+                {
+                    self.remember();
+                    self.draft.clear();
+                    return Action::Run(command);
+                }
                 self.remember();
                 return Action::Preview(std::mem::take(&mut self.draft));
             }
@@ -2745,6 +3024,7 @@ impl State {
                     self.cursor += c.len_utf8();
                 }
                 self.selected = 0;
+                self.completed = false;
                 self.dismissed = false;
             }
             _ => (),
@@ -3803,6 +4083,184 @@ fn profile_argument(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduleScope {
+    session_id: Option<String>,
+    workspace_root: std::path::PathBuf,
+}
+
+impl ScheduleScope {
+    fn of(chat: &crate::Chat) -> Self {
+        Self {
+            session_id: chat.id.clone(),
+            workspace_root: chat.settings.root.clone(),
+        }
+    }
+}
+
+struct BoundSchedule {
+    inner: crate::commands::Schedule,
+    scopes: std::collections::HashMap<u64, ScheduleScope>,
+    pending: Vec<(u64, String, ScheduleScope)>,
+}
+
+impl BoundSchedule {
+    fn new() -> Self {
+        Self {
+            inner: crate::commands::Schedule::new(),
+            scopes: std::collections::HashMap::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn run(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        argument: &str,
+        scope: ScheduleScope,
+    ) -> String {
+        let trimmed = argument.trim();
+        let text = crate::commands::schedule(&mut self.inner, runtime, trimmed);
+        if let Some(id) = trimmed
+            .strip_prefix("cancel ")
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+        {
+            self.scopes.remove(&id);
+            self.pending.retain(|(pending_id, _, _)| *pending_id != id);
+        } else if trimmed != "list"
+            && let Some(id) = extract_scheduled_id(&text)
+        {
+            self.scopes.insert(id, scope);
+        }
+        text
+    }
+
+    fn harvest_fired(&mut self, current: &ScheduleScope) {
+        while let Ok(id) = self.inner.fired.try_recv() {
+            let scope = self.scopes.remove(&id);
+            if let Some(prompt) = self.inner.take(id)
+                && scope.as_ref().is_some_and(|bound| bound == current)
+            {
+                self.pending.push((id, prompt, scope.unwrap()));
+            }
+        }
+    }
+
+    fn pop_matching(&mut self, current: &ScheduleScope) -> Option<(u64, String)> {
+        while !self.pending.is_empty() {
+            let (id, prompt, scope) = self.pending.remove(0);
+            if &scope == current {
+                return Some((id, prompt));
+            }
+        }
+        None
+    }
+
+    fn cancel_outside(&mut self, current: &ScheduleScope) -> usize {
+        let stale: Vec<u64> = self
+            .scopes
+            .iter()
+            .filter(|(_, scope)| *scope != current)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut cancelled = 0;
+        for id in stale {
+            self.scopes.remove(&id);
+            if self.inner.cancel(id).is_some() {
+                cancelled += 1;
+            }
+        }
+        let before = self.pending.len();
+        self.pending.retain(|(_, _, scope)| scope == current);
+        cancelled += before - self.pending.len();
+        cancelled
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.inner.next_deadline()
+    }
+}
+
+fn extract_scheduled_id(text: &str) -> Option<u64> {
+    let hash = text.find('#')?;
+    let digits: String = text[hash + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+const LOADING_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const LOADING_POLL_MS: u64 = 80;
+
+#[derive(Default)]
+struct LoadingThrottle {
+    last: Option<std::time::Instant>,
+}
+
+impl LoadingThrottle {
+    fn should_redraw(&mut self, loading: bool, now: std::time::Instant) -> bool {
+        if !loading {
+            self.last = None;
+            return false;
+        }
+        self.last
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= LOADING_REDRAW_INTERVAL)
+    }
+
+    fn mark_drawn(&mut self, loading: bool, now: std::time::Instant) {
+        if loading {
+            self.last = Some(now);
+        } else {
+            self.last = None;
+        }
+    }
+}
+
+async fn manual_update_check() -> Result<String> {
+    match crate::update::check().await? {
+        crate::update::Status::Latest => Ok(crate::t!(
+            "当前已是最新版本 Lyon {}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        crate::update::Status::Available(tag) => Ok(crate::i18n::render(
+            "发现新版本 Lyon {tag}（当前 {}），使用 /update 更新",
+            &[&env!("CARGO_PKG_VERSION")],
+            &[("tag", &tag)],
+        )),
+    }
+}
+
+fn connect_and_remember(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    model: crate::model::Model,
+) -> Result<()> {
+    let remembered = model
+        .profile
+        .as_deref()
+        .map(|profile| (profile.to_owned(), model.name.clone()));
+    let message = crate::connect(chat, model)?;
+    if let Some((profile, name)) = remembered
+        && let Err(error) = crate::profiles::remember_last(&profile, &name)
+    {
+        failure(
+            out,
+            &crate::t!("未能保存默认模型记录：{error}", error = error),
+        )?;
+    }
+    line(out, &message)?;
+    Ok(())
+}
+
 fn finish_connect(state: &mut State) -> Result<crate::model::Model> {
     state
         .connect
@@ -3877,17 +4335,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let mut model_refresh: Option<ModelRefreshTask> = None;
     let mut reply = Reply::default();
     let mut input_changed = true;
-    // The `/schedule` timers, and the prompts that fired while the screen was busy or
-    // the queue full; they go out as soon as neither holds.
-    let mut schedule = crate::commands::Schedule::new();
-    let mut pending: Vec<(u64, String)> = Vec::new();
+    let mut loading_throttle = LoadingThrottle::default();
+    // The `/schedule` timers, bound to the session and workspace that created them,
+    // and the prompts that fired while the screen was busy or the queue full.
+    let mut schedule = BoundSchedule::new();
+    let mut last_scope = ScheduleScope::of(chat);
     loop {
         if shutdown.is_finished() {
             return Err(crate::t!("已终止").into());
         }
-        let mut redraw = input_changed
-            || state.connect.as_ref().is_some_and(Connect::discovering)
+        let now = std::time::Instant::now();
+        let loading = state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading);
+        let mut redraw = input_changed || loading_throttle.should_redraw(loading, now);
         if let Some(result) = state.update.poll(&chat.runtime) {
             close_menu(&mut out, &mut state)?;
             out.restore()?;
@@ -4007,9 +4467,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(approval) = active.approvals.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
-                state.approval_page = 0;
-                state.approval_selected = 0;
-                state.approval = Some(approval);
+                state.open_approval(approval);
                 if !color {
                     out.restore()?;
                     reply.interrupt(&mut out)?;
@@ -4029,11 +4487,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(question) = active.questions.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
-                state.question_page = 0;
-                state.question_selected = 0;
+                state.clear_question();
                 state.question_checked = vec![false; question.options.len()];
-                state.question_extras.clear();
-                state.question_input = None;
                 if !color {
                     out.restore()?;
                     reply.interrupt(&mut out)?;
@@ -4063,8 +4518,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     Err(error) => failure(&mut out, &error.to_string())?,
                 }
                 state.status.clear();
-                state.approval = None;
-                state.question = None;
+                state.clear_approval();
+                state.clear_question();
                 if !queue.is_empty() {
                     input_changed = true;
                     continue;
@@ -4074,12 +4529,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         // A timer that fired leaves the schedule at once; its prompt waits in `pending`
         // while a picker, an approval, a question, the provider list or the MCP panel
         // is open, or the queue is full, so the draft is never touched for it.
-        while let Ok(id) = schedule.fired.try_recv() {
-            if let Some(prompt) = schedule.take(id) {
-                pending.push((id, prompt));
-            }
-        }
-        if !pending.is_empty()
+        let current_scope = ScheduleScope::of(chat);
+        schedule.harvest_fired(&current_scope);
+        if schedule.has_pending()
             && queue.len() < 8
             && !state.update.prompting()
             && state.picker.is_none()
@@ -4092,8 +4544,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             close_menu(&mut out, &mut state)?;
             out.restore()?;
             reply.interrupt(&mut out)?;
-            while queue.len() < 8 && !pending.is_empty() {
-                let (id, prompt) = pending.remove(0);
+            while queue.len() < 8
+                && let Some((id, prompt)) = schedule.pop_matching(&current_scope)
+            {
                 line(&mut out, &crate::t!("定时任务 #{id} 触发", id = id))?;
                 enqueue(&mut out, &mut state, chat, &mut queue, prompt)?;
             }
@@ -4108,7 +4561,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             redraw |= harvest_mcp(&mut state);
         }
         redraw |= state.show_update(
-            running.is_some() || !queue.is_empty() || discovery.is_some() || !pending.is_empty(),
+            running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending(),
         );
         if redraw {
             if running.is_none() {
@@ -4121,13 +4574,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 draw_scroll(&mut out, top, rows)?;
             }
             draw_input_row(&mut out, &mut state)?;
+            let loading_now = state.connect.as_ref().is_some_and(Connect::discovering)
+                || state.mcp.as_ref().is_some_and(McpPanel::loading);
+            loading_throttle.mark_drawn(loading_now, std::time::Instant::now());
         }
         input_changed = false;
-        let wait = if running.is_some()
-            || state.connect.as_ref().is_some_and(Connect::discovering)
+        let wait = if running.is_some() {
+            8
+        } else if state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading)
         {
-            8
+            LOADING_POLL_MS
         } else {
             200
         };
@@ -4186,8 +4643,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         _ => line(&mut out, crate::t!("已取消当前任务。"))?,
                     }
                     state.status.clear();
-                    state.approval = None;
-                    state.question = None;
+                    state.clear_approval();
+                    state.clear_question();
                     continue;
                 }
                 if state.mcp.take().is_some() || state.permissions.take().is_some() {
@@ -4314,7 +4771,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         name,
                         summary: _,
                         reply,
-                    }) = state.approval.take()
+                    }) = state.clear_approval()
                     else {
                         return Ok(());
                     };
@@ -4324,7 +4781,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::Answer(answer) => {
-                    let Some(crate::engine::Question { reply, .. }) = state.question.take() else {
+                    let Some(crate::engine::Question { reply, .. }) = state.clear_question() else {
                         return Ok(());
                     };
                     let note = match &answer {
@@ -4371,12 +4828,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 _ => (),
             }
             if let Action::Connect = action {
-                let switched: Result<()> = match finish_connect(&mut state) {
-                    Ok(model) => crate::connect(chat, model)
-                        .and_then(|message| Ok(line(&mut out, &message)?)),
-                    Err(error) => Err(error),
-                };
-                return switched;
+                let model = finish_connect(&mut state)?;
+                return connect_and_remember(&mut out, chat, model);
             }
             let (command, argument) = match action {
                 Action::Run(command) => (Some(command), String::new()),
@@ -4443,9 +4896,26 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     if matches!(state.update, StartupUpdate::Installing(_)) {
                         line(&mut out, crate::t!("正在下载并校验更新…"))?;
                     } else {
-                        state.update = StartupUpdate::Done;
-                        extra(&mut out, chat, "/update", "", busy)?;
+                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
+                        state.update = StartupUpdate::Installing(
+                            chat.runtime.spawn(crate::update::install_latest()),
+                        );
                     }
+                }
+                Command::Local("/update") if argument == "check" => {
+                    if matches!(state.update, StartupUpdate::ManualChecking(_)) {
+                        line(&mut out, crate::t!("正在检查更新…"))?;
+                    } else if matches!(state.update, StartupUpdate::Installing(_)) {
+                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
+                    } else {
+                        line(&mut out, crate::t!("正在检查更新…"))?;
+                        state.update = StartupUpdate::ManualChecking(
+                            chat.runtime.spawn(manual_update_check()),
+                        );
+                    }
+                }
+                Command::Local("/update") => {
+                    return Err(crate::t!("用法：/update 或 /update check").into());
                 }
                 Command::Local("/language") => {
                     language_command(&mut out, &mut state, &argument, color)?;
@@ -4629,11 +5099,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument)? {
-                        if let Some(profile) = model.profile.as_deref() {
-                            let _ = crate::profiles::remember_last(profile, &model.name);
-                        }
-                        let message = crate::connect(chat, model)?;
-                        line(&mut out, &message)?;
+                        connect_and_remember(&mut out, chat, model)?;
                     }
                 }
                 Command::Help if color && argument.is_empty() => {
@@ -4851,7 +5317,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Boost => boost(&mut out, chat, &mut queue, &argument)?,
                 Command::Schedule => {
-                    let text = crate::commands::schedule(&mut schedule, &chat.runtime, &argument);
+                    let scope = ScheduleScope::of(chat);
+                    let text = schedule.run(&chat.runtime, &argument, scope);
                     for text in text.split('\n') {
                         line(&mut out, text)?;
                     }
@@ -4884,6 +5351,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         }
         state.tools.clone_from(&chat.settings.tools);
         state.mentions = None;
+        // `/cd`, `/project`, `/new`, `/resume`, `/continue`, `/fork` moved the
+        // session or workspace: drop scheduled prompts bound to the old context.
+        let next_scope = ScheduleScope::of(chat);
+        if next_scope != last_scope {
+            let cancelled = schedule.cancel_outside(&next_scope);
+            if cancelled > 0 {
+                line(
+                    &mut out,
+                    &crate::t!("已取消 {count} 个原会话定时任务。", count = cancelled),
+                )?;
+            }
+            last_scope = next_scope;
+        }
         // `/cd` and `/project` moved the session: the project's commands and skills
         // are the new directory's from the next keystroke on.
         if state.catalog.root != chat.settings.root {
@@ -4923,7 +5403,21 @@ const WHEEL_ROWS: i32 = 3;
 struct Terminal {
     mode: Mode,
     color: bool,
-    paste_enabled: bool,
+    paste_wanted: bool,
+    paste_active: std::cell::Cell<bool>,
+}
+
+fn is_unsupported_terminal_op(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || err.to_string().to_ascii_lowercase().contains("unsupported")
+}
+
+fn try_enable_bracketed_paste(out: &mut impl Write) -> io::Result<bool> {
+    match execute!(out, EnableBracketedPaste) {
+        Ok(()) => Ok(true),
+        Err(err) if is_unsupported_terminal_op(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 impl Terminal {
@@ -4932,18 +5426,31 @@ impl Terminal {
         let guard = Self {
             mode,
             color,
-            paste_enabled: live,
+            paste_wanted: color || live,
+            paste_active: std::cell::Cell::new(false),
         };
         guard.setup()?;
         Ok(guard)
+    }
+
+    fn enable_paste(&self) -> io::Result<()> {
+        if !self.paste_active.get() {
+            let mut stdout = io::stdout();
+            if try_enable_bracketed_paste(&mut stdout)? {
+                self.paste_active.set(true);
+            }
+        }
+        Ok(())
     }
 
     /// The sequences that put the terminal in Lyon's hands: `enter` and the return
     /// from `suspend` both go through here.
     fn setup(&self) -> io::Result<()> {
         if !self.color {
-            if self.paste_enabled {
-                execute!(io::stdout(), EnableBracketedPaste)?;
+            if self.paste_wanted {
+                let mut stdout = io::stdout();
+                self.paste_active
+                    .set(try_enable_bracketed_paste(&mut stdout)?);
             }
             return Ok(());
         }
@@ -4954,13 +5461,14 @@ impl Terminal {
                 EnterAlternateScreen,
                 Clear(ClearType::All),
                 cursor::MoveTo(0, 0),
-                EnableBracketedPaste,
                 cursor::Hide
             )?;
+            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
             reserve_prompt(&mut out)?;
             execute!(out, cursor::SavePosition)?;
         } else {
-            execute!(out, EnableBracketedPaste, cursor::Hide)?;
+            execute!(out, cursor::Hide)?;
+            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
         }
         Ok(())
     }
@@ -4996,17 +5504,15 @@ impl Terminal {
             if self.mode == Mode::Alternate {
                 write!(stdout, "\x1b[r")?;
             }
-            execute!(
-                stdout,
-                DisableBracketedPaste,
-                DisableMouseCapture,
-                cursor::Show
-            )?;
+            if self.paste_active.replace(false) {
+                let _ = execute!(stdout, DisableBracketedPaste);
+            }
+            execute!(stdout, DisableMouseCapture, cursor::Show)?;
             if self.mode == Mode::Alternate {
                 execute!(stdout, LeaveAlternateScreen)?;
             }
-        } else if self.paste_enabled {
-            execute!(io::stdout(), DisableBracketedPaste)?;
+        } else if self.paste_active.replace(false) {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
         }
         terminal::disable_raw_mode()?;
         let result = run();
@@ -5036,7 +5542,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if !self.color {
-            if self.paste_enabled {
+            if self.paste_active.replace(false) {
                 let _ = execute!(io::stdout(), DisableBracketedPaste);
             }
             let _ = terminal::disable_raw_mode();
@@ -5046,12 +5552,10 @@ impl Drop for Terminal {
         if self.mode == Mode::Alternate {
             let _ = write!(out, "\x1b[r");
         }
-        let _ = execute!(
-            out,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            cursor::Show
-        );
+        if self.paste_active.replace(false) {
+            let _ = execute!(out, DisableBracketedPaste);
+        }
+        let _ = execute!(out, DisableMouseCapture, cursor::Show);
         if self.mode == Mode::Alternate {
             let _ = execute!(out, LeaveAlternateScreen);
         }
@@ -5906,14 +6410,17 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     let mut available = width.saturating_sub(2);
     let mut start = cursor;
     for (i, c) in text[..cursor].char_indices().rev() {
-        let Some(left) = available.checked_sub(if c == '\n' { 1 } else { c.width().unwrap_or(0) })
-        else {
+        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        }) else {
             break;
         };
         available = left;
         start = i;
     }
-    let visible = text[start..].replace('\n', "↵");
+    let visible = text[start..].replace('\n', "↵").replace('\t', " ");
 
     if let Some(code) = state.display_theme().prompt(color) {
         write!(out, "{code}")?;
@@ -5925,7 +6432,13 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     write!(out, "{}", clip(&visible, width.saturating_sub(2)))?;
     let cursor_column = 2 + text[start..cursor]
         .chars()
-        .map(|c| if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                1
+            } else {
+                c.width().unwrap_or(0)
+            }
+        })
         .sum::<usize>();
     execute!(
         out,
@@ -5961,14 +6474,22 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     }
     let width = columns.saturating_sub(1) as usize;
     if let Some(view) = &approval_view(state, width) {
-        let height = APPROVAL_CHOICES.len() as u16 + 1;
+        let height = list_height(APPROVAL_CHOICES.len(), rows);
         out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
-        return approval_inline(out, view, color, state.display_theme(), width);
+        return approval_inline(out, view, color, state.display_theme(), rows, width);
     }
     if let Some((view, items)) = choice_view(state, width) {
-        let height = items.len() as u16 + 1;
+        let height = list_height(items.len(), rows);
         out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
-        return list_inline(out, &view, &items, color, state.display_theme(), width);
+        return list_inline(
+            out,
+            &view,
+            &items,
+            color,
+            state.display_theme(),
+            rows,
+            width,
+        );
     }
     if height > 0 {
         let selected_idx = state.selected - start;
@@ -6056,14 +6577,17 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     let mut available = width.saturating_sub(2);
     let mut start_idx = cursor;
     for (i, c) in text[..cursor].char_indices().rev() {
-        let Some(left) = available.checked_sub(if c == '\n' { 1 } else { c.width().unwrap_or(0) })
-        else {
+        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        }) else {
             break;
         };
         available = left;
         start_idx = i;
     }
-    let visible = text[start_idx..].replace('\n', "↵");
+    let visible = text[start_idx..].replace('\n', "↵").replace('\t', " ");
     queue!(out, Clear(ClearType::CurrentLine))?;
     if let Some(code) = state.display_theme().prompt(color) {
         write!(out, "{code}")?;
@@ -6080,7 +6604,13 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     write!(out, "{}", styled(hint, "2", color))?;
     let cursor_column = 2 + text[start_idx..cursor]
         .chars()
-        .map(|c| if c == '\n' { 1 } else { c.width().unwrap_or(0) })
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                1
+            } else {
+                c.width().unwrap_or(0)
+            }
+        })
         .sum::<usize>();
     execute!(
         out,
@@ -6112,6 +6642,37 @@ fn list_height(len: usize, rows: u16) -> u16 {
     (len as u16 + 1).min(rows.saturating_sub(FOOTER + 2))
 }
 
+/// Shared visible window `(height, start, shown)` for both Alternate and Inline list prompts.
+fn list_window(len: usize, selected: usize, rows: u16) -> (u16, usize, usize) {
+    let height = list_height(len, rows);
+    if height == 0 {
+        return (0, 0, 0);
+    }
+    let shown = usize::from(height - 1).min(len);
+    let start = selected
+        .saturating_add(1)
+        .saturating_sub(shown)
+        .min(len.saturating_sub(shown));
+    (height, start, shown)
+}
+
+fn clip_tail(text: &str, width: usize) -> &str {
+    if text.width() <= width {
+        return text;
+    }
+    let mut used = 0;
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        used += w;
+        start = i;
+    }
+    &text[start..]
+}
+
 /// A list prompt (the approval or the question) in Alternate mode: the header page
 /// and a window of the rows in the menu area above the footer, cut to what fits on
 /// a small screen and scrolled so the highlighted row stays visible, then the
@@ -6126,14 +6687,8 @@ fn list_rows(
     rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    let height = list_height(items.len(), rows);
+    let (height, start, shown) = list_window(items.len(), view.selected, rows);
     if height > 0 {
-        let shown = usize::from(height - 1).min(items.len());
-        let start = view
-            .selected
-            .saturating_add(1)
-            .saturating_sub(shown)
-            .min(items.len() - shown);
         let top = rows.saturating_sub(FOOTER + height);
         queue!(out, cursor::MoveTo(0, top))?;
         write!(out, "{}", styled(clip(&view.page, width), "1;33", color))?;
@@ -6147,7 +6702,8 @@ fn list_rows(
             width,
         )?;
     }
-    let mut keys = approval_cells(&view.hint, width, 2).into_iter();
+    let max_hint_lines = if view.pinned_status { 1 } else { 2 };
+    let mut keys = approval_cells(&view.hint, width, max_hint_lines).into_iter();
     if rows >= FOOTER {
         queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
         write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
@@ -6162,7 +6718,11 @@ fn list_rows(
     }
     if rows >= 1 {
         queue!(out, cursor::MoveTo(0, rows - 1))?;
-        let rest = keys.next().unwrap_or_else(|| view.status.clone());
+        let rest = if view.pinned_status {
+            clip_tail(&view.status, width).to_owned()
+        } else {
+            keys.next().unwrap_or_else(|| view.status.clone())
+        };
         write!(out, "{}", styled(clip(&rest, width), "2", color))?;
     }
     execute!(out, cursor::Hide)
@@ -6201,40 +6761,49 @@ fn list_inline(
     items: &[(impl AsRef<str>, impl AsRef<str>)],
     color: bool,
     theme: Theme,
+    rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    let header = clip(&view.page, width);
-    out.inline_menu_widths.push(header.width());
-    write!(out, "{}\r\n", styled(header, "1;33", color))?;
-    for (offset, (label, note)) in items.iter().enumerate() {
-        let selected_row = offset == view.selected;
-        let label = if selected_row {
-            format!("[{}]", label.as_ref())
-        } else {
-            format!(" {}", label.as_ref())
-        };
-        if selected_row && let Some(code) = theme.highlight(color) {
-            write!(out, "{code}")?;
+    let (height, start, shown) = list_window(items.len(), view.selected, rows);
+    if height > 0 {
+        let header = clip(&view.page, width);
+        out.inline_menu_widths.push(header.width());
+        write!(out, "{}\r\n", styled(header, "1;33", color))?;
+        for (offset, (label, note)) in items[start..start + shown].iter().enumerate() {
+            let selected_row = start + offset == view.selected;
+            let label = if selected_row {
+                format!("[{}]", label.as_ref())
+            } else {
+                format!(" {}", label.as_ref())
+            };
+            if selected_row && let Some(code) = theme.highlight(color) {
+                write!(out, "{code}")?;
+            }
+            let row = safe(&row_text(&label, note.as_ref())).replace(['\n', '\t'], " ");
+            let row = clip(&row, width);
+            out.inline_menu_widths.push(row.width());
+            write!(out, "{row}")?;
+            if selected_row && color {
+                write!(out, "\x1b[0m")?;
+            }
+            write!(out, "\r\n")?;
         }
-        let row = safe(&row_text(&label, note.as_ref())).replace(['\n', '\t'], " ");
-        let row = clip(&row, width);
-        out.inline_menu_widths.push(row.width());
-        write!(out, "{row}")?;
-        if selected_row && color {
-            write!(out, "\x1b[0m")?;
-        }
-        write!(out, "\r\n")?;
     }
     write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
-    let mut keys = approval_cells(&view.hint, width, 2).into_iter();
+    let max_hint_lines = if view.pinned_status { 1 } else { 2 };
+    let mut keys = approval_cells(&view.hint, width, max_hint_lines).into_iter();
     let first = keys.next().unwrap_or_default();
-    let status = keys.next().unwrap_or_else(|| view.status.clone());
+    let status = if view.pinned_status {
+        clip_tail(&view.status, width).to_owned()
+    } else {
+        keys.next().unwrap_or_else(|| view.status.clone())
+    };
     let rest = clip(&status, width);
     out.inline_menu_widths.push(first.width());
     out.inline_menu_widths.push(rest.width());
     write!(out, "{}\r\n", styled(&first, "1", color))?;
     write!(out, "{}", styled(rest, "2", color))?;
-    out.inline_up = items.len() as u16 + 3;
+    out.inline_up = if height > 0 { shown as u16 + 3 } else { 2 };
     out.inline_drawn = true;
     out.flush()
 }
@@ -6244,9 +6813,10 @@ fn approval_inline(
     view: &ListView,
     color: bool,
     theme: Theme,
+    rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    list_inline(out, view, &approval_choices(), color, theme, width)
+    list_inline(out, view, &approval_choices(), color, theme, rows, width)
 }
 
 fn status_line(label: &str, right: &str, width: usize) -> String {
@@ -6330,6 +6900,7 @@ struct ListView {
     page: String,
     hint: String,
     status: String,
+    pinned_status: bool,
 }
 
 /// Lays out a list prompt: `page` is clamped to the header's last page. With
@@ -6360,6 +6931,7 @@ fn list_view(
         } else {
             status
         },
+        pinned_status: !paging,
     }
 }
 
@@ -6746,7 +7318,7 @@ fn draw_rows(
 }
 
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
-    let mut guard = Terminal::enter(mode, color, false)?;
+    let guard = Terminal::enter(mode, color, false)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
@@ -6803,6 +7375,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         if let Action::Connect = action {
             match finish_connect(&mut state) {
                 Ok(model) => {
+                    if let Some(profile) = model.profile.as_deref() {
+                        let _ = crate::profiles::remember_last(profile, &model.name);
+                    }
                     line(
                         &mut out,
                         &crate::t!(
@@ -6909,9 +7484,8 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                         handle
                     }
                 };
-                if !color && !guard.paste_enabled {
-                    guard.paste_enabled = true;
-                    execute!(io::stdout(), EnableBracketedPaste)?;
+                if !color {
+                    guard.enable_paste()?;
                 }
                 state.connect = Some(Connect::start(handle));
             }
@@ -7058,7 +7632,7 @@ mod tests {
             let mut out = Screen::new(Vec::new(), mode != 2);
             match mode {
                 0 => list_rows(&mut out, &view, &items, true, Theme::default(), 24, 100),
-                1 => list_inline(&mut out, &view, &items, true, Theme::default(), 100),
+                1 => list_inline(&mut out, &view, &items, true, Theme::default(), 24, 100),
                 _ => plain_input(&mut out, &mut state),
             }
             .unwrap();
@@ -7245,7 +7819,7 @@ mod tests {
         s.insert("/MODE");
         assert_eq!(s.entries()[s.selected].0, "/mode");
         key(&mut s, KeyCode::Tab);
-        assert_eq!(s.draft, "/mode");
+        assert_eq!(s.draft, "/mode ");
         assert!(matches!(
             key(&mut s, KeyCode::Enter),
             Action::Run(Command::Local("/mode"))
@@ -7371,7 +7945,9 @@ mod tests {
     fn unicode_editing_paste_and_cancel() {
         let mut s = State::default();
         s.insert("中文\x1b\n\r\t\x03");
-        assert_eq!(s.draft, "中文\n");
+        assert_eq!(s.draft, "中文\n\n\t");
+        key(&mut s, KeyCode::Backspace);
+        key(&mut s, KeyCode::Backspace);
         key(&mut s, KeyCode::Backspace);
         assert_eq!(s.draft, "中文");
         key(&mut s, KeyCode::Backspace);
@@ -7413,9 +7989,9 @@ mod tests {
         let mut s = State::default();
         s.insert("/conn");
         s.complete(0);
-        assert_eq!(s.draft, "/connect");
+        assert_eq!(s.draft, "/connect ");
         assert_eq!(s.cursor, s.draft.len());
-        s.insert(" local");
+        s.insert("local");
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/connect local"));
     }
 
@@ -10628,21 +11204,46 @@ mod tests {
             "↑ from the first row wraps to the last"
         );
 
-        // The number of a row and the letter of a decision answer at once.
+        // While the draft is non-empty, bare letter shortcuts do not trigger approval
+        // so normal typing cannot accidentally authorize tools (P0-02).
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('Y'),
+            KeyCode::Char('a'),
+            KeyCode::Char('A'),
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+        ] {
+            assert!(
+                matches!(key(&mut s, code), Action::None),
+                "{code:?} must be ignored while draft is non-empty"
+            );
+        }
+        assert!(matches!(key(&mut s, KeyCode::Char('2')), Action::None));
+        assert_eq!(
+            s.approval_selected, 1,
+            "digit 2 highlights session-allow instead of authorizing while draft is non-empty"
+        );
+
+        // With an empty draft, number shortcuts and y/n/Esc answer immediately, while
+        // bare 'a'/'A' only highlights session-allow and requires Enter to confirm.
+        s.draft.clear();
         for (code, expected) in [
             (KeyCode::Char('1'), Decision::Once),
             (KeyCode::Char('2'), Decision::Session),
             (KeyCode::Char('3'), Decision::Deny),
             (KeyCode::Char('y'), Decision::Once),
             (KeyCode::Char('Y'), Decision::Once),
-            (KeyCode::Char('a'), Decision::Session),
-            (KeyCode::Char('A'), Decision::Session),
             (KeyCode::Char('n'), Decision::Deny),
             (KeyCode::Char('N'), Decision::Deny),
             (KeyCode::Esc, Decision::Deny),
         ] {
             assert!(answers(&mut s, code, &expected), "{code:?}");
         }
+        s.approval_selected = 0;
+        assert!(matches!(key(&mut s, KeyCode::Char('a')), Action::None));
+        assert_eq!(s.approval_selected, 1);
+        assert!(answers(&mut s, KeyCode::Enter, &Decision::Session));
 
         // A long summary pages the header, never the answer: on page 0 every key
         // answers at once, and so it does on any later page.
@@ -10997,7 +11598,7 @@ mod tests {
         let view = approval_view(&mut state, 100).unwrap();
         let mut inline = Screen::new(Vec::new(), true);
         inline.inline = true;
-        approval_inline(&mut inline, &view, true, Theme::Default, 100).unwrap();
+        approval_inline(&mut inline, &view, true, Theme::Default, 24, 100).unwrap();
         assert_eq!(
             view.status, "",
             "no running status leaves the status row empty"
@@ -11038,7 +11639,7 @@ mod tests {
         let view = approval_view(&mut state, 100).unwrap();
         let mut running = Screen::new(Vec::new(), true);
         running.inline = true;
-        approval_inline(&mut running, &view, true, Theme::Default, 100).unwrap();
+        approval_inline(&mut running, &view, true, Theme::Default, 24, 100).unwrap();
         let text = String::from_utf8(running.writer.clone()).unwrap();
         assert!(
             text.ends_with(&format!(
@@ -11578,7 +12179,7 @@ mod tests {
         let items = state.question_rows();
         let mut inline = Screen::new(Vec::new(), true);
         inline.inline = true;
-        list_inline(&mut inline, &view, &items, true, Theme::Default, 100).unwrap();
+        list_inline(&mut inline, &view, &items, true, Theme::Default, 24, 100).unwrap();
         assert_eq!(
             view.status, "",
             "no running status leaves the status row empty"
@@ -12181,5 +12782,236 @@ mod tests {
         let entries = picker.entries();
         let hint = picker.hint(&entries, 1, 12, 10, 0);
         assert!(hint.starts_with("Language · select the interface language"));
+    }
+
+    #[test]
+    fn approval_anti_hijack_blocks_bare_letters_and_grace_enter() {
+        let mut s = State::default();
+        s.insert("pl");
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        s.open_approval(crate::engine::Approval {
+            name: "write_file".into(),
+            summary: "Write plan.md".into(),
+            reply,
+        });
+        assert_eq!(
+            s.approval_selected, 2,
+            "interrupted draft defaults highlight to Deny"
+        );
+        // During the grace period, typing 'a', 'n', 'y', or Enter must not approve.
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('n'),
+            KeyCode::Char('y'),
+            KeyCode::Char('1'),
+            KeyCode::Enter,
+        ] {
+            assert!(
+                matches!(key(&mut s, code), Action::None),
+                "{code:?} ignored during grace period"
+            );
+        }
+        // Even after grace expires, non-empty draft still blocks bare letters.
+        s.approval_opened_at = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
+        assert!(matches!(key(&mut s, KeyCode::Char('a')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('y')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('n')), Action::None));
+        // Arrow + Enter works explicitly.
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.approval_selected, 0);
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Approve(crate::engine::Decision::Once)
+        ));
+    }
+
+    #[test]
+    fn bound_schedule_cancels_tasks_when_session_or_workspace_changes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sched = BoundSchedule::new();
+        let scope_a = ScheduleScope {
+            session_id: Some("session-a".into()),
+            workspace_root: std::path::PathBuf::from("/tmp/ws-a"),
+        };
+        let scope_b = ScheduleScope {
+            session_id: Some("session-b".into()),
+            workspace_root: std::path::PathBuf::from("/tmp/ws-a"),
+        };
+        let scope_cd = ScheduleScope {
+            session_id: Some("session-a".into()),
+            workspace_root: std::path::PathBuf::from("/tmp/ws-b"),
+        };
+
+        let out = sched.run(rt.handle(), "60 from-A", scope_a.clone());
+        assert!(out.contains("#1"), "{out}");
+        assert_eq!(sched.cancel_outside(&scope_b), 1);
+        assert_eq!(sched.cancel_outside(&scope_b), 0);
+
+        // Also test an already-fired pending prompt is dropped on /cd.
+        sched.pending.push((99, "stale".into(), scope_a));
+        assert_eq!(sched.cancel_outside(&scope_cd), 1);
+        assert!(sched.pop_matching(&scope_cd).is_none());
+    }
+
+    #[test]
+    fn clear_question_resets_hidden_custom_input_so_paste_reaches_draft() {
+        let (mut s, _rx) = question(false, &OPTIONS);
+        // Select custom row and open custom input.
+        s.question_selected = OPTIONS.len();
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.question_input.as_deref(), Some(""));
+        s.insert("abc");
+        assert_eq!(s.question_input.as_deref(), Some("abc"));
+
+        // Simulate Ctrl+C cancelling the running job and closing the question.
+        s.clear_question();
+        assert!(s.question.is_none());
+        assert!(s.question_input.is_none());
+
+        s.insert("new");
+        s.insert("PASTE");
+        assert_eq!(s.draft, "newPASTE");
+    }
+
+    #[test]
+    fn manual_update_check_polls_asynchronously_without_blocking() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let mut update = StartupUpdate::ManualChecking(
+            rt.spawn(async move { Ok(rx.await.unwrap_or_default()) }),
+        );
+        assert!(update.poll(rt.handle()).is_none());
+        tx.send("当前已是最新版本".into()).unwrap();
+        rt.block_on(tokio::task::yield_now());
+        let result = update.poll(rt.handle()).unwrap().unwrap();
+        assert_eq!(result, "当前已是最新版本");
+        assert!(matches!(update, StartupUpdate::Done));
+    }
+
+    #[test]
+    fn slash_fuzzy_matching_tab_space_and_hidden_menu_arrows() {
+        let mut s = State::default();
+        s.insert("/mdl");
+        let names: Vec<String> = s.entries().into_iter().map(|(name, _)| name).collect();
+        assert!(
+            names.iter().any(|name| name == "/models"),
+            "subsequence /mdl must match /models: {names:?}"
+        );
+
+        let mut s = State::default();
+        s.insert("/ren");
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(s.draft, "/rename ");
+        s.insert("ABC");
+        assert_eq!(s.draft, "/rename ABC");
+
+        // No-arg command: Tab hides the menu, and Down does not reopen it.
+        let mut s = State::default();
+        s.insert("/exi");
+        key(&mut s, KeyCode::Tab);
+        assert_eq!(s.draft, "/exit");
+        assert_eq!(s.shown(), None);
+        key(&mut s, KeyCode::Down);
+        assert_eq!(
+            s.shown(),
+            None,
+            "arrow key must not reopen a hidden slash menu"
+        );
+    }
+
+    #[test]
+    fn loading_throttle_limits_redraw_frequency() {
+        let mut throttle = LoadingThrottle::default();
+        let t0 = std::time::Instant::now();
+        assert!(throttle.should_redraw(true, t0));
+        throttle.mark_drawn(true, t0);
+        assert!(!throttle.should_redraw(true, t0 + std::time::Duration::from_millis(8)));
+        assert!(!throttle.should_redraw(true, t0 + std::time::Duration::from_millis(50)));
+        assert!(throttle.should_redraw(true, t0 + std::time::Duration::from_millis(100)));
+        assert!(!throttle.should_redraw(false, t0 + std::time::Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn sanitize_paste_preserves_tab_normalizes_cr_and_strips_ansi() {
+        let raw = "a\tb\rc\r\nd\x1b[31mred\x1b[0m\x1b]0;title\x07";
+        assert_eq!(sanitize_paste(raw, true), "a\tb\nc\ndred");
+        assert_eq!(sanitize_paste(raw, false), "abcdred");
+
+        struct UnsupportedWriter;
+        impl Write for UnsupportedWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(!try_enable_bracketed_paste(&mut UnsupportedWriter).unwrap());
+    }
+
+    #[test]
+    fn question_custom_input_stays_visible_in_narrow_window_and_inline_bounds_height() {
+        let (mut state, _rx) = question(false, &OPTIONS);
+        state.question_input = Some("abc".into());
+        let view = question_view(&mut state, 22).unwrap();
+        assert!(view.pinned_status);
+        let items = state.question_rows();
+
+        let mut alt = Screen::new(Vec::new(), true);
+        list_rows(&mut alt, &view, &items, true, Theme::Default, 12, 22).unwrap();
+        let alt_text = String::from_utf8(alt.writer).unwrap();
+        assert!(
+            alt_text.contains("> abc"),
+            "custom answer must stay visible in narrow Alternate window: {alt_text:?}"
+        );
+
+        let mut inline = Screen::new(Vec::new(), true);
+        inline.inline = true;
+        list_inline(&mut inline, &view, &items, true, Theme::Default, 12, 22).unwrap();
+        let inline_text = String::from_utf8(inline.writer).unwrap();
+        assert!(
+            inline_text.contains("> abc"),
+            "custom answer must stay visible in narrow Inline window: {inline_text:?}"
+        );
+
+        // Inline mode bounds list height on short terminals.
+        let many: Vec<&str> = vec!["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        let (mut short_state, _rx2) = question(false, &many);
+        short_state.question_selected = 7;
+        let short_view = question_view(&mut short_state, 60).unwrap();
+        let short_items = short_state.question_rows();
+        let mut short_inline = Screen::new(Vec::new(), true);
+        short_inline.inline = true;
+        list_inline(
+            &mut short_inline,
+            &short_view,
+            &short_items,
+            true,
+            Theme::Default,
+            8,
+            60,
+        )
+        .unwrap();
+        // On an 8-row terminal, list_height(10, 8) = 3 => header + 2 visible items => inline_up = 2 + 3 = 5.
+        assert_eq!(short_inline.inline_up, 5);
+        let rendered = String::from_utf8(short_inline.writer).unwrap();
+        assert!(
+            rendered.contains("[8. 8]"),
+            "highlighted row stays visible in bounded Inline window: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("1. 1"),
+            "off-window rows are not rendered in bounded Inline mode: {rendered:?}"
+        );
     }
 }

@@ -33,11 +33,11 @@ impl Field {
     }
 
     fn insert(&mut self, text: &str) {
+        let clean = super::sanitize_paste(text, false);
         let room = FIELD_LIMIT.saturating_sub(self.text.chars().count());
-        for c in text.chars().filter(|c| !c.is_control()).take(room) {
-            self.text.insert(self.cursor, c);
-            self.cursor += c.len_utf8();
-        }
+        let added: String = clean.chars().take(room).collect();
+        self.text.insert_str(self.cursor, &added);
+        self.cursor += added.len();
     }
 
     fn backspace(&mut self) {
@@ -257,14 +257,15 @@ impl Connect {
     }
 
     fn typed(&mut self, text: &str, selected: &mut usize) {
+        let clean = super::sanitize_paste(text, false);
         let limit = if self.step == Step::Model {
             MODEL_ID_LIMIT + 1
         } else {
             64
         };
         self.picker.query.extend(
-            text.chars()
-                .filter(|c| !c.is_control())
+            clean
+                .chars()
                 .take(limit.saturating_sub(self.picker.query.chars().count())),
         );
         *selected = 0;
@@ -375,13 +376,8 @@ impl Connect {
                     self.notice = Some(crate::t!("模型 ID 不能超过 {} 字节", MODEL_ID_LIMIT));
                     return Outcome::Keep;
                 }
-                let exact = self.picker.items.iter().any(|item| item.key == typed);
-                let Some(model) = (if exact {
-                    Some(typed.to_owned())
-                } else {
-                    chosen
-                })
-                .or_else(|| (!typed.is_empty()).then(|| typed.to_owned())) else {
+                let Some(model) = chosen.or_else(|| (!typed.is_empty()).then(|| typed.to_owned()))
+                else {
                     return Outcome::Keep;
                 };
                 if model.len() > MODEL_ID_LIMIT {
@@ -1033,14 +1029,20 @@ mod tests {
     }
 
     #[test]
-    fn model_id_can_override_a_highlighted_substring_match() {
+    fn highlighted_model_wins_on_enter_while_ctrl_s_uses_raw_input() {
         let runtime = runtime();
         let mut connect = Connect::start(runtime.handle().clone());
         connect.step = Step::Model;
         connect.picker = Picker::models(&["mini".into(), "mini-preview".into()]);
         insert(&mut connect, "mini");
-        assert!(matches!(connect.choose(1), Outcome::Save));
+        assert!(matches!(connect.choose(0), Outcome::Save));
         assert_eq!(connect.chosen.as_deref(), Some("mini"));
+        assert!(matches!(connect.choose(1), Outcome::Save));
+        assert_eq!(
+            connect.chosen.as_deref(),
+            Some("mini-preview"),
+            "Enter saves the highlighted model even when the query also matches another model exactly"
+        );
         insert(&mut connect, "-pre");
         assert!(matches!(
             ctrl(&mut connect, KeyCode::Char('s')),
