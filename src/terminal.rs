@@ -3693,16 +3693,33 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
 fn open_profile_picker(
     out: &mut Screen<impl Write>,
     state: &mut State,
-    current: Option<&str>,
+    current_profile: Option<&str>,
+    current_model: Option<&str>,
 ) -> io::Result<()> {
-    match crate::profiles::choices() {
+    match crate::profiles::picker_choices() {
         Ok(choices) if !choices.is_empty() => {
-            state.picker = Some(Picker::profiles(choices, current));
+            let current = current_profile_key(&choices, current_profile, current_model);
+            state.picker = Some(Picker::profiles(choices, current.as_deref()));
         }
         Ok(_) => line(out, crate::t!("暂无已配置模型，请输入 /connect 接入供应商"))?,
         Err(error) => failure(out, &error.to_string())?,
     }
     Ok(())
+}
+
+fn current_profile_key(
+    choices: &[(String, String)],
+    current_profile: Option<&str>,
+    current_model: Option<&str>,
+) -> Option<String> {
+    let profile = current_profile?;
+    if let Some(model) = current_model {
+        let compound = format!("{profile}/{model}");
+        if choices.iter().any(|(key, _)| key == &compound) {
+            return Some(compound);
+        }
+    }
+    Some(profile.to_owned())
 }
 
 /// `/title on|off`: OSC 0 titles follow the status bar once switched on.
@@ -3777,7 +3794,7 @@ fn profile_argument(
             }
             Ok(None)
         }
-        [name] => crate::profiles::resolve(name).map(Some),
+        [name] => crate::profiles::resolve_spec(name).map(Some),
         ["default", ..] => Err(crate::t!("用法：/connect default NAME").into()),
         ["remove", ..] => Err(crate::t!("用法：/connect remove NAME").into()),
         _ => Err(
@@ -3855,7 +3872,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     }
     let mut queue = std::collections::VecDeque::new();
     let mut running: Option<Running> = None;
+    type ModelRefreshTask = (tokio::task::JoinHandle<Result<(usize, usize)>>, bool);
     let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
+    let mut model_refresh: Option<ModelRefreshTask> = None;
     let mut reply = Reply::default();
     let mut input_changed = true;
     // The `/schedule` timers, and the prompts that fired while the screen was busy or
@@ -3875,6 +3894,57 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             reply.interrupt(&mut out)?;
             update_result(&mut out, result)?;
             redraw = true;
+        }
+        if model_refresh
+            .as_ref()
+            .is_some_and(|(task, _)| task.is_finished())
+        {
+            let (task, announce) = model_refresh.take().unwrap();
+            match chat.runtime.block_on(task)? {
+                Ok((refreshed, total)) => {
+                    if let Some(picker) = state.picker.as_mut()
+                        && picker.kind == Pick::Profile
+                        && let Ok(choices) = crate::profiles::picker_choices()
+                        && !choices.is_empty()
+                    {
+                        let active = chat.engine.model();
+                        let current = current_profile_key(
+                            &choices,
+                            active.profile.as_deref(),
+                            Some(active.name.as_str()),
+                        );
+                        let query = picker.query.clone();
+                        let mut updated = Picker::profiles(choices, current.as_deref());
+                        updated.query = query;
+                        let count = updated.matches().len();
+                        if count == 0 {
+                            state.selected = 0;
+                        } else if state.selected >= count {
+                            state.selected = count - 1;
+                        }
+                        *picker = updated;
+                        redraw = true;
+                    }
+                    if announce {
+                        close_menu(&mut out, &mut state)?;
+                        out.restore()?;
+                        reply.interrupt(&mut out)?;
+                        line(
+                            &mut out,
+                            &format!("已刷新 {refreshed} 个供应商，共缓存 {total} 个模型"),
+                        )?;
+                        redraw = true;
+                    }
+                }
+                Err(error) if announce => {
+                    close_menu(&mut out, &mut state)?;
+                    out.restore()?;
+                    reply.interrupt(&mut out)?;
+                    failure(&mut out, &error.to_string())?;
+                    redraw = true;
+                }
+                Err(_) => (),
+            }
         }
         if discovery.as_ref().is_some_and(|task| task.is_finished()) {
             close_menu(&mut out, &mut state)?;
@@ -4521,8 +4591,28 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
                 }
                 Command::Models if argument.is_empty() => {
-                    let current = chat.engine.model().profile;
-                    open_profile_picker(&mut out, &mut state, current.as_deref())?;
+                    let active = chat.engine.model();
+                    open_profile_picker(
+                        &mut out,
+                        &mut state,
+                        active.profile.as_deref(),
+                        Some(active.name.as_str()),
+                    )?;
+                    if model_refresh.is_none() && crate::profiles::cache_needs_refresh() {
+                        model_refresh = Some((
+                            chat.runtime.spawn(crate::profiles::refresh_cached_models()),
+                            false,
+                        ));
+                    }
+                }
+                Command::Models if argument == "refresh" => {
+                    if model_refresh.is_none() {
+                        model_refresh = Some((
+                            chat.runtime.spawn(crate::profiles::refresh_cached_models()),
+                            true,
+                        ));
+                    }
+                    line(&mut out, "正在刷新供应商模型列表…")?;
                 }
                 Command::Connect if argument.is_empty() => {
                     state.connect = Some(Connect::start(chat.runtime.clone()));
@@ -6791,7 +6881,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 )?;
             }
             Command::Models if argument.is_empty() => {
-                open_profile_picker(&mut out, &mut state, None)?;
+                open_profile_picker(&mut out, &mut state, None, None)?;
             }
             Command::Connect if argument.is_empty() => {
                 let handle = match &discovery_runtime {

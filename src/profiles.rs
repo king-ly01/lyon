@@ -16,6 +16,10 @@ use std::os::unix::fs::MetadataExt;
 
 const KEY_FILE_LIMIT: u64 = 4096;
 const KEY_DIR: &str = "keys";
+const MODEL_CACHE_FILE: &str = "model-cache.json";
+const MODEL_CACHE_LIMIT: u64 = 2 * 1024 * 1024;
+const MODEL_CACHE_TTL_SECS: u64 = 300;
+const MODEL_CACHE_MAX_MODELS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Provider {
@@ -91,6 +95,8 @@ pub struct Pending {
     /// The API the caller named; the wizard has no prompt for it, so a saved profile
     /// takes the Responses API from its model name when this is `None`.
     api: Option<Api>,
+    /// Models discovered during `/connect`; persisted to `model-cache.json` only on save.
+    discovered: Vec<String>,
 }
 
 struct Profile {
@@ -171,6 +177,283 @@ pub fn default_name() -> Result<Option<String>> {
 
 pub fn resolve(name: &str) -> Result<Model> {
     load()?.resolve(name, credential)
+}
+
+/// Resolves a profile name, `<profile>/<model_id>`, or a cached `<model_id>` belonging
+/// to a ready configured profile.
+pub fn resolve_spec(spec: &str) -> Result<Model> {
+    let config = load()?;
+    if config.profiles.contains_key(spec) {
+        return config.resolve(spec, credential);
+    }
+    if let Some((profile_name, model_id)) = spec.split_once('/')
+        && config.profiles.contains_key(profile_name)
+    {
+        return config.resolve_with_model(profile_name, model_id, credential);
+    }
+    let cache = load_model_cache();
+    let ordered: Vec<&String> = config
+        .default
+        .iter()
+        .chain(
+            config
+                .profiles
+                .keys()
+                .filter(|name| config.default.as_deref() != Some(name.as_str())),
+        )
+        .collect();
+    for profile_name in ordered {
+        let Some(profile) = config.profiles.get(profile_name) else {
+            continue;
+        };
+        if !ready(profile) {
+            continue;
+        }
+        let endpoint = normalize_endpoint_key(&profile.base_url);
+        if cache
+            .get(&endpoint)
+            .is_some_and(|entry| entry.models.iter().any(|id| id == spec))
+        {
+            return config.resolve_with_model(profile_name, spec, credential);
+        }
+    }
+    config.resolve(spec, credential)
+}
+
+/// Saved profiles followed by cached upstream models from each ready configured provider,
+/// deduplicated per `(endpoint, model_id)` so users can browse and switch any provider
+/// model from `/models` without creating duplicate profiles.
+pub fn picker_choices() -> Result<Vec<(String, String)>> {
+    let config = load()?;
+    let cache = load_model_cache();
+    Ok(build_picker_choices(&config, &cache))
+}
+
+fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_models = std::collections::HashSet::new();
+    let mut rep_by_endpoint: BTreeMap<String, (&str, &Profile)> = BTreeMap::new();
+    for (name, profile) in &config.profiles {
+        let mut detail = format!("{} · {}", profile.model, host(&profile.base_url));
+        if config.default.as_deref() == Some(name.as_str()) {
+            detail.push_str(" · [默认]");
+        }
+        let is_ready = ready(profile);
+        detail.push_str(if is_ready {
+            " · ✓ 可连接"
+        } else {
+            " · ✗ 不可用"
+        });
+        out.push((name.clone(), detail));
+        let endpoint = normalize_endpoint_key(&profile.base_url);
+        seen_models.insert((endpoint.clone(), profile.model.clone()));
+        if is_ready {
+            let prefer = config.default.as_deref() == Some(name.as_str());
+            if prefer || !rep_by_endpoint.contains_key(&endpoint) {
+                rep_by_endpoint.insert(endpoint, (name.as_str(), profile));
+            }
+        }
+    }
+    for (endpoint, (profile_name, profile)) in rep_by_endpoint {
+        let Some(entry) = cache.get(&endpoint) else {
+            continue;
+        };
+        let host_label = host(&profile.base_url);
+        for model_id in &entry.models {
+            if seen_models.contains(&(endpoint.clone(), model_id.clone())) {
+                continue;
+            }
+            out.push((
+                format!("{profile_name}/{model_id}"),
+                format!("{profile_name} · {host_label}"),
+            ));
+        }
+    }
+    out
+}
+
+/// True when any ready configured provider has no cached model list or a stale one.
+pub fn cache_needs_refresh() -> bool {
+    let Ok(config) = load() else {
+        return false;
+    };
+    let cache = load_model_cache();
+    let now = now_secs();
+    config
+        .profiles
+        .values()
+        .filter(|p| ready(p))
+        .any(|profile| {
+            let key = normalize_endpoint_key(&profile.base_url);
+            match cache.get(&key) {
+                None => true,
+                Some(entry) => {
+                    entry.models.is_empty()
+                        || now.saturating_sub(entry.updated_at) >= MODEL_CACHE_TTL_SECS
+                }
+            }
+        })
+}
+
+/// Refreshes upstream `/v1/models` for every distinct ready configured endpoint and merges
+/// non-empty results into `model-cache.json`. Individual endpoint errors never erase
+/// previously cached models. Returns `(refreshed_endpoints, total_cached_models)`.
+pub async fn refresh_cached_models() -> Result<(usize, usize)> {
+    let config = load()?;
+    let mut targets: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
+    for profile in config.profiles.values() {
+        if !ready(profile) {
+            continue;
+        }
+        let endpoint = normalize_endpoint_key(&profile.base_url);
+        if targets.contains_key(&endpoint) {
+            continue;
+        }
+        let key = profile
+            .credential
+            .as_ref()
+            .and_then(|source| source.read(credential).ok())
+            .filter(|k| valid_credential(k));
+        targets.insert(endpoint, (profile.base_url.clone(), key, profile.no_proxy));
+    }
+    let mut refreshed = 0usize;
+    for (endpoint, (base_url, key, no_proxy)) in &targets {
+        if let Ok((models, adopted)) =
+            Model::discover_models(base_url, key.as_deref(), *no_proxy).await
+            && !models.is_empty()
+        {
+            let _ = save_cached_models(endpoint, &models);
+            let adopted_key = normalize_endpoint_key(&adopted);
+            if adopted_key != *endpoint {
+                let _ = save_cached_models(&adopted_key, &models);
+            }
+            refreshed += 1;
+        }
+    }
+    let cache = load_model_cache();
+    let total: usize = targets
+        .keys()
+        .filter_map(|endpoint| cache.get(endpoint))
+        .map(|entry| entry.models.len())
+        .sum();
+    Ok((refreshed, total))
+}
+
+#[derive(Default)]
+struct EndpointCache {
+    updated_at: u64,
+    models: Vec<String>,
+}
+
+type ModelCache = BTreeMap<String, EndpointCache>;
+
+fn now_secs() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize_endpoint_key(base_url: &str) -> String {
+    base_url.trim().trim_end_matches('/').to_owned()
+}
+
+fn model_cache_path() -> Result<PathBuf> {
+    config_path().map(|path| path.with_file_name(MODEL_CACHE_FILE))
+}
+
+fn load_model_cache() -> ModelCache {
+    model_cache_path()
+        .map(|path| load_model_cache_at(&path))
+        .unwrap_or_default()
+}
+
+fn load_model_cache_at(path: &Path) -> ModelCache {
+    let Ok(Some(file)) = platform::open_config(path) else {
+        return ModelCache::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MODEL_CACHE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MODEL_CACHE_LIMIT
+    {
+        return ModelCache::new();
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return ModelCache::new();
+    };
+    let Some(endpoints) = value.get("endpoints").and_then(Value::as_object) else {
+        return ModelCache::new();
+    };
+    let mut out = ModelCache::new();
+    for (url, entry) in endpoints {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let updated_at = obj.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
+        let Some(arr) = obj.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut models: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+            .map(str::to_owned)
+            .collect();
+        models.sort();
+        models.dedup();
+        models.truncate(MODEL_CACHE_MAX_MODELS);
+        if !models.is_empty() {
+            out.insert(
+                normalize_endpoint_key(url),
+                EndpointCache { updated_at, models },
+            );
+        }
+    }
+    out
+}
+
+fn save_cached_models(base_url: &str, discovered: &[String]) -> Result<()> {
+    let path = model_cache_path()?;
+    save_cached_models_at(&path, base_url, discovered)
+}
+
+fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String]) -> Result<()> {
+    let clean: Vec<String> = discovered
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let key = normalize_endpoint_key(base_url);
+    if key.is_empty() {
+        return Ok(());
+    }
+    let _lock = platform::config_lock(path)?;
+    let mut cache = load_model_cache_at(path);
+    let entry = cache.entry(key).or_default();
+    entry.models.extend(clean);
+    entry.models.sort();
+    entry.models.dedup();
+    entry.models.truncate(MODEL_CACHE_MAX_MODELS);
+    entry.updated_at = now_secs();
+    let mut endpoints = Map::new();
+    for (url, item) in cache {
+        endpoints.insert(
+            url,
+            json!({
+                "updated_at": item.updated_at,
+                "models": item.models,
+            }),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&json!({ "endpoints": endpoints }))?;
+    platform::atomic_config(path, &bytes)
 }
 
 pub fn set_default(name: &str) -> Result<()> {
@@ -272,6 +555,7 @@ fn prepare_with(
         base_url,
         secret,
         api: None,
+        discovered: Vec::new(),
     })
 }
 
@@ -324,6 +608,7 @@ impl Pending {
         let (models, base) =
             Model::discover_models(&self.base_url, key, self.provider.no_proxy).await?;
         self.base_url = base;
+        self.discovered = models.clone();
         Ok(models)
     }
 
@@ -355,6 +640,8 @@ impl Pending {
                 Some(Credential::File(reference))
             }
         };
+        let base_url_for_cache = self.base_url.clone();
+        let discovered = self.discovered;
         config.profiles.insert(
             name.clone(),
             Profile {
@@ -377,6 +664,10 @@ impl Pending {
         }
         let resolved = config.resolve(&name, credential)?;
         write(&path, &bytes)?;
+        drop(_lock);
+        if !discovered.is_empty() {
+            let _ = save_cached_models(&base_url_for_cache, &discovered);
+        }
         Ok(resolved)
     }
 }
@@ -730,6 +1021,28 @@ impl Config {
         name: &str,
         credential: impl FnOnce(&str) -> Result<String>,
     ) -> Result<Model> {
+        self.resolve_inner(name, None, credential)
+    }
+
+    fn resolve_with_model(
+        &self,
+        name: &str,
+        model_id: &str,
+        credential: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<Model> {
+        let model_id = model_id.trim();
+        if model_id.is_empty() || model_id.chars().any(char::is_control) {
+            return Err("model must be nonempty printable text".into());
+        }
+        self.resolve_inner(name, Some(model_id), credential)
+    }
+
+    fn resolve_inner(
+        &self,
+        name: &str,
+        model_override: Option<&str>,
+        credential: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<Model> {
         if !valid_name(name) {
             return Err("invalid profile name".into());
         }
@@ -744,17 +1057,23 @@ impl Config {
         {
             return Err("profile credential must be nonempty and valid for an HTTP header".into());
         }
-        let mut model = Model::configure(
-            &profile.base_url,
-            key,
-            &profile.model,
-            profile.no_proxy,
-            profile.api.unwrap_or_default(),
-        )?;
+        let chosen_model = model_override.unwrap_or(&profile.model);
+        let api = match model_override {
+            Some(id) => {
+                if responses_model(id) {
+                    Api::Responses
+                } else {
+                    Api::Chat
+                }
+            }
+            None => profile.api.unwrap_or_default(),
+        };
+        let mut model =
+            Model::configure(&profile.base_url, key, chosen_model, profile.no_proxy, api)?;
         model.profile = Some(name.to_owned());
         // The profile's own effort, else the preference, else what the model asks for.
         model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
-            if reasoning_model(&profile.model) {
+            if reasoning_model(chosen_model) {
                 Effort::High
             } else {
                 Effort::None
@@ -2454,5 +2773,74 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_cache_merges_without_dropping_and_picker_resolves_provider_models() {
+        let dir = key_dir("model-cache");
+        let cache_file = dir.join(MODEL_CACHE_FILE);
+        let endpoint = "https://gateway.example/v1/";
+        save_cached_models_at(
+            &cache_file,
+            endpoint,
+            &[
+                "gpt-6.3-astra".into(),
+                "glm-5.4".into(),
+                "claude-sonnet".into(),
+            ],
+        )
+        .unwrap();
+        // A later partial upstream response must not erase previously cached models.
+        save_cached_models_at(
+            &cache_file,
+            "https://gateway.example/v1",
+            &["glm-5.4".into(), "deepseek-r1".into()],
+        )
+        .unwrap();
+        // An empty response must also leave the cache intact.
+        save_cached_models_at(&cache_file, endpoint, &[]).unwrap();
+
+        let cache = load_model_cache_at(&cache_file);
+        let stored = &cache["https://gateway.example/v1"].models;
+        assert_eq!(
+            stored,
+            &vec![
+                "claude-sonnet".to_owned(),
+                "deepseek-r1".to_owned(),
+                "glm-5.4".to_owned(),
+                "gpt-6.3-astra".to_owned(),
+            ]
+        );
+
+        let config = parse(json!({
+            "default": "custom",
+            "profiles": {
+                "custom": {
+                    "base_url": "https://gateway.example/v1",
+                    "model": "glm-5.4"
+                }
+            }
+        }))
+        .unwrap();
+        let choices = build_picker_choices(&config, &cache);
+        let keys: Vec<&str> = choices.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "custom",
+                "custom/claude-sonnet",
+                "custom/deepseek-r1",
+                "custom/gpt-6.3-astra",
+            ]
+        );
+
+        let overridden = config
+            .resolve_with_model("custom", "gpt-6.3-astra", |_| Ok(String::new()))
+            .unwrap();
+        assert_eq!(overridden.profile.as_deref(), Some("custom"));
+        assert_eq!(overridden.name, "gpt-6.3-astra");
+        assert_eq!(overridden.effort, Effort::High);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

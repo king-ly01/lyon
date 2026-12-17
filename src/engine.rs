@@ -19,8 +19,8 @@ use crate::{
     tools::Tools,
 };
 
-const MAX_STEPS: usize = 64;
-const MAX_TOOL_CALLS: usize = 64;
+const MAX_STEPS: usize = 128;
+const MAX_TOOL_CALLS: usize = 256;
 const TOOL_BYTES: usize = 32 * 1024;
 
 fn over_budget(history: &[Value], bytes: usize) -> bool {

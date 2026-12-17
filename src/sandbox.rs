@@ -41,7 +41,11 @@ impl SandboxPolicy {
             crate::t!("{} 不可用", "seatbelt")
         };
         #[cfg(windows)]
-        return crate::t!("{} 不可用", self.label());
+        return match self {
+            Self::WorkspaceWrite => "job-object (workspace-write)".into(),
+            Self::ReadOnly => crate::t!("{} 不可用", self.label()),
+            Self::Off => "off".into(),
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         "off".into()
     }
@@ -76,7 +80,17 @@ impl SandboxPolicy {
                 #[cfg(target_os = "macos")]
                 return mac_shell(text, self, &roots);
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(windows)]
+            {
+                let _ = extra;
+                if self == Self::ReadOnly {
+                    return Err(crate::t!(
+                        "沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
+                    )
+                    .into());
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             {
                 let _ = extra;
                 return Err(

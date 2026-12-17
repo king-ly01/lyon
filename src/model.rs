@@ -19,6 +19,9 @@ pub(crate) enum Api {
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const LIST_LIMIT: usize = 2 * 1024 * 1024;
+#[cfg(not(test))]
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_ID_LIMIT: usize = 256;
 const ERROR_LIMIT: usize = 8 * 1024; // bytes of an error body we read
@@ -356,9 +359,9 @@ impl Model {
         }
         let response = request.send().await.map_err(|error| {
             if error.is_timeout() {
-                "model list timeout (10s)"
+                format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
             } else {
-                "model list request failed"
+                "model list request failed".to_owned()
             }
         })?;
         if !response.status().is_success() {
@@ -369,9 +372,9 @@ impl Model {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
                 if error.is_timeout() {
-                    "model list timeout (10s)"
+                    format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
                 } else {
-                    "model list interrupted"
+                    "model list interrupted".to_owned()
                 }
             })?;
             if chunk.len() > LIST_LIMIT.saturating_sub(body.len()) {
@@ -2245,18 +2248,54 @@ mod tests {
             "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
         })
         .to_string();
-        let (base, requests, handle) = discovery_server(vec![
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (req_tx, requests) = mpsc::channel();
+        let replies = vec![
             (
                 "404 Not Found",
                 "{\"error\":\"no responses route\"}".to_owned(),
             ),
             ("200 OK", chat_body),
-        ]);
+        ];
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                let head_text = String::from_utf8(head).unwrap();
+                let content_len = head_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut req_body = vec![0u8; content_len];
+                if content_len > 0 {
+                    socket.read_exact(&mut req_body).unwrap();
+                }
+                let _ = req_tx.send(head_text);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
         let model = Model::configure(
             &format!("{base}/v1"),
             None,
             "test-model",
-            false,
+            true,
             Api::Responses,
         )
         .unwrap();
