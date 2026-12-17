@@ -21,6 +21,7 @@ const ATTACHMENT_LIMIT: usize = 16 * 1024;
 const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const NO_DESCRIPTION: &str = "(no description)";
 const SKILL_DIR: &str = ".lyon/skills";
+const PROJECT_SKILL_DIRS: [&str; 2] = [SKILL_DIR, ".agents/skills"];
 
 /// What `attach` read: UTF-8 text, or an image of a known kind as base64.
 enum Attached {
@@ -215,15 +216,20 @@ fn image_kind(path: &str) -> Option<(&'static str, ImageCheck)> {
 }
 
 pub fn system(root: &Tools) -> String {
-    system_with(root, global_skills().as_deref())
+    let primary = global_skills();
+    let globals = global_skill_dirs();
+    system_with_dirs(root, primary.as_deref(), &globals)
 }
 
 pub fn skills(root: &Tools) -> String {
-    skills_with(root, global_skills().as_deref())
+    skills_with_dirs(root, &global_skill_dirs())
 }
 
 pub fn skill_list(root: &Tools) -> Vec<Skill> {
-    catalog_with_budget(root, global_skills().as_deref(), usize::MAX)
+    catalog_with_budget_dirs(root, &global_skill_dirs(), usize::MAX)
+        .into_iter()
+        .map(|found| found.skill)
+        .collect()
 }
 
 fn global_skills() -> Option<PathBuf> {
@@ -232,12 +238,46 @@ fn global_skills() -> Option<PathBuf> {
         .map(|path| path.with_file_name("skills"))
 }
 
+/// Global skill directories in priority order: Lyon's own global directory first, then
+/// `~/.agents/skills`, `~/.codex/skills`, and `~/.claude/skills`.
+pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(lyon) = global_skills() {
+        dirs.push(lyon);
+    }
+    if let Some(home) = platform::home() {
+        for (parent, child) in [
+            (".agents", "skills"),
+            (".codex", "skills"),
+            (".claude", "skills"),
+        ] {
+            let path = home.join(parent).join(child);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs
+}
+
 pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
-    let mut skills = skill_list(root);
-    let Some(skill) = skills.iter().find(|s| s.dir == name || s.name == name) else {
+    load_skill_with_dirs(root, &global_skill_dirs(), name)
+}
+
+fn load_skill_with_dirs(
+    root: &Tools,
+    global_dirs: &[PathBuf],
+    name: &str,
+) -> crate::Result<String> {
+    let mut skills = catalog_with_budget_dirs(root, global_dirs, usize::MAX);
+    let Some(found) = skills
+        .iter()
+        .find(|s| s.skill.dir == name || s.skill.name == name)
+    else {
         skills.sort_by_key(|s| {
             std::cmp::Reverse(
-                s.name
+                s.skill
+                    .name
                     .chars()
                     .zip(name.chars())
                     .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -247,17 +287,16 @@ pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
         let suggestions = skills
             .iter()
             .take(5)
-            .map(|s| s.name.as_str())
+            .map(|s| s.skill.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!("skill not found; available skills: {suggestions}").into());
     };
-    let dir = if skill.global {
-        platform::open_absolute_dir(&global_skills().ok_or("missing skill directory")?)?
-    } else {
-        root.open_dir(SKILL_DIR)?
+    let dir = match &found.source {
+        SkillSource::Project(rel) => root.open_dir(rel)?,
+        SkillSource::Global(path) => platform::open_absolute_dir(path)?,
     };
-    let file = platform::skill_file(&dir, &skill.dir)?;
+    let file = platform::skill_file(&dir, &found.skill.dir)?;
     let (bytes, over) = tools::read_up_to(&file, 1024 * 1024)?;
     if over {
         return Err("skill exceeds 1 MiB".into());
@@ -273,14 +312,24 @@ Lyon workspace guide:
 
 ";
 
+#[cfg(test)]
 fn system_with(root: &Tools, global: Option<&Path>) -> String {
+    let globals: Vec<PathBuf> = global.into_iter().map(Path::to_path_buf).collect();
+    system_with_dirs(root, global, &globals)
+}
+
+fn system_with_dirs(
+    root: &Tools,
+    primary_global: Option<&Path>,
+    global_dirs: &[PathBuf],
+) -> String {
     let mut out = String::new();
     for name in INSTRUCTION_FILES {
         if let Some(content) = instruction(root, name) {
             out.push_str(&format!("Project instructions from {name}:\n{content}\n\n"));
         }
     }
-    let catalog = catalog(root, global);
+    let catalog = catalog_dirs(root, global_dirs);
     if !catalog.is_empty() {
         out.push_str("Available skills:\n");
         for skill in &catalog {
@@ -294,7 +343,7 @@ fn system_with(root: &Tools, global: Option<&Path>) -> String {
         out.push('\n');
     }
     out.push_str(WORKSPACE_GUIDE);
-    if let Some(global) = global {
+    if let Some(global) = primary_global {
         out.push_str(&format!(
             "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
             platform::display_path(global)
@@ -312,8 +361,14 @@ fn system_with(root: &Tools, global: Option<&Path>) -> String {
     out
 }
 
+#[cfg(test)]
 fn skills_with(root: &Tools, global: Option<&Path>) -> String {
-    let catalog = catalog(root, global);
+    let globals: Vec<PathBuf> = global.into_iter().map(Path::to_path_buf).collect();
+    skills_with_dirs(root, &globals)
+}
+
+fn skills_with_dirs(root: &Tools, global_dirs: &[PathBuf]) -> String {
+    let catalog = catalog_dirs(root, global_dirs);
     if catalog.is_empty() {
         return "未找到 SKILL.md".into();
     }
@@ -354,36 +409,71 @@ pub struct Skill {
     pub dir: String,
 }
 
-fn catalog(root: &Tools, global: Option<&Path>) -> Vec<Skill> {
-    catalog_with_budget(root, global, SKILL_LIMIT - "Available skills:\n".len())
+#[derive(Clone, PartialEq, Debug)]
+enum SkillSource {
+    Project(&'static str),
+    Global(PathBuf),
 }
 
-fn catalog_with_budget(root: &Tools, global: Option<&Path>, mut budget: usize) -> Vec<Skill> {
+#[derive(Clone, PartialEq, Debug)]
+struct FoundSkill {
+    skill: Skill,
+    source: SkillSource,
+}
+
+fn catalog_dirs(root: &Tools, global_dirs: &[PathBuf]) -> Vec<Skill> {
+    catalog_with_budget_dirs(root, global_dirs, SKILL_LIMIT - "Available skills:\n".len())
+        .into_iter()
+        .map(|found| found.skill)
+        .collect()
+}
+
+fn catalog_with_budget_dirs(
+    root: &Tools,
+    global_dirs: &[PathBuf],
+    mut budget: usize,
+) -> Vec<FoundSkill> {
     let mut skills = Vec::new();
-    if let Ok(dir) = root.open_dir(SKILL_DIR) {
-        collect(
-            &dir,
-            &format!("{SKILL_DIR}/"),
-            false,
-            &mut budget,
-            &mut skills,
-        );
+    let mut seen_names = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    for rel in PROJECT_SKILL_DIRS {
+        if let Ok(dir) = root.open_dir(rel) {
+            collect(
+                &dir,
+                &format!("{rel}/"),
+                SkillSource::Project(rel),
+                &mut budget,
+                &mut seen_names,
+                &mut seen_dirs,
+                &mut skills,
+            );
+        }
     }
-    if let Some(global) = global
-        && let Ok(dir) = platform::open_absolute_dir(global)
-    {
-        collect(
-            &dir,
-            &format!("{}/", global.display()),
-            true,
-            &mut budget,
-            &mut skills,
-        );
+    for global in global_dirs {
+        if let Ok(dir) = platform::open_absolute_dir(global) {
+            collect(
+                &dir,
+                &format!("{}/", platform::display_path(global)),
+                SkillSource::Global(global.clone()),
+                &mut budget,
+                &mut seen_names,
+                &mut seen_dirs,
+                &mut skills,
+            );
+        }
     }
     skills
 }
 
-fn collect(dir: &Dir, prefix: &str, global: bool, budget: &mut usize, skills: &mut Vec<Skill>) {
+fn collect(
+    dir: &Dir,
+    prefix: &str,
+    source: SkillSource,
+    budget: &mut usize,
+    seen_names: &mut HashSet<String>,
+    seen_dirs: &mut HashSet<String>,
+    skills: &mut Vec<FoundSkill>,
+) {
     let Ok(entries) = dir.entry_names() else {
         return;
     };
@@ -391,9 +481,10 @@ fn collect(dir: &Dir, prefix: &str, global: bool, budget: &mut usize, skills: &m
         .into_iter()
         .take(SKILL_FILES)
         .filter_map(|name| name.into_string().ok())
-        .filter(|name| !name.chars().any(char::is_control))
+        .filter(|name| !name.starts_with('.') && !name.chars().any(char::is_control))
         .collect();
     names.sort();
+    let global = matches!(source, SkillSource::Global(_));
     for folder in names {
         let Ok(file) = platform::skill_file(dir, &folder) else {
             continue;
@@ -402,6 +493,9 @@ fn collect(dir: &Dir, prefix: &str, global: bool, budget: &mut usize, skills: &m
         let Some((name, description)) = read_skill(&file, &folder) else {
             continue;
         };
+        if seen_names.contains(&name) || seen_dirs.contains(&folder) {
+            continue;
+        }
         let location = format!("{prefix}{path}");
         let description = if description.is_empty() {
             NO_DESCRIPTION.to_owned()
@@ -413,12 +507,17 @@ fn collect(dir: &Dir, prefix: &str, global: bool, budget: &mut usize, skills: &m
             break;
         }
         *budget -= cost;
-        skills.push(Skill {
-            name,
-            description,
-            location,
-            global,
-            dir: folder,
+        seen_names.insert(name.clone());
+        seen_dirs.insert(folder.clone());
+        skills.push(FoundSkill {
+            skill: Skill {
+                name,
+                description,
+                location,
+                global,
+                dir: folder,
+            },
+            source: source.clone(),
         });
     }
 }
@@ -1581,5 +1680,177 @@ mod tests {
         );
         assert_eq!(out.matches("Lyon workspace guide:").count(), 1);
         assert_eq!(out.matches("read_file on the file").count(), 1);
+    }
+
+    #[test]
+    fn multi_dir_skills_discover_deduplicate_skip_hidden_and_load_from_every_source() {
+        let root = Root::new();
+        let g_lyon = Root::new();
+        let g_agents = Root::new();
+        let g_codex = Root::new();
+        let g_claude = Root::new();
+
+        // Project .lyon/skills (priority 1)
+        root.write(
+            ".lyon/skills/shared/SKILL.md",
+            "---\nname: shared\ndescription: from lyon project\n---\nbody from lyon project",
+        );
+        root.write(
+            ".lyon/skills/proj-lyon/SKILL.md",
+            "---\nname: proj-lyon\ndescription: lyon only\n---\nbody proj-lyon",
+        );
+        root.write(
+            ".lyon/skills/.system/SKILL.md",
+            "---\nname: hidden-proj\ndescription: should be skipped\n---\nhidden",
+        );
+
+        // Project .agents/skills (priority 2)
+        root.write(
+            ".agents/skills/shared/SKILL.md",
+            "---\nname: shared\ndescription: shadowed by lyon project\n---\nshadowed",
+        );
+        root.write(
+            ".agents/skills/proj-agents/SKILL.md",
+            "---\nname: proj-agents\ndescription: project agents skill\n---\nbody proj-agents",
+        );
+        root.write(
+            ".agents/skills/agents-over-global/SKILL.md",
+            "---\nname: agents-over-global\ndescription: from project agents\n---\nbody project agents override",
+        );
+
+        // Global 1: Lyon global (priority 3)
+        g_lyon.write(
+            "skills/agents-over-global/SKILL.md",
+            "---\nname: agents-over-global\ndescription: shadowed by project agents\n---\nshadowed global",
+        );
+        g_lyon.write(
+            "skills/global-shared/SKILL.md",
+            "---\nname: global-shared\ndescription: from lyon global\n---\nbody lyon global",
+        );
+        g_lyon.write(
+            "skills/g-lyon/SKILL.md",
+            "---\nname: g-lyon\ndescription: global lyon skill\n---\nbody g-lyon",
+        );
+        g_lyon.write(
+            "skills/.system/SKILL.md",
+            "---\nname: hidden-lyon\ndescription: skipped\n---\nhidden",
+        );
+
+        // Global 2: ~/.agents/skills (priority 4)
+        g_agents.write(
+            "skills/global-shared/SKILL.md",
+            "---\nname: global-shared\ndescription: shadowed by lyon global\n---\nshadowed agents",
+        );
+        g_agents.write(
+            "skills/g-agents/SKILL.md",
+            "---\nname: g-agents\ndescription: global agents skill\n---\nbody g-agents",
+        );
+
+        // Global 3: ~/.codex/skills (priority 5)
+        g_codex.write(
+            "skills/global-shared/SKILL.md",
+            "---\nname: global-shared\ndescription: shadowed by higher global\n---\nshadowed codex",
+        );
+        g_codex.write(
+            "skills/g-codex/SKILL.md",
+            "---\nname: g-codex\ndescription: global codex skill\n---\nbody g-codex",
+        );
+        g_codex.write(
+            "skills/.system/SKILL.md",
+            "---\nname: hidden-codex\ndescription: skipped\n---\nhidden",
+        );
+
+        // Global 4: ~/.claude/skills (priority 6)
+        g_claude.write(
+            "skills/g-claude/SKILL.md",
+            "---\nname: g-claude\ndescription: global claude skill\n---\nbody g-claude",
+        );
+
+        let global_dirs = vec![
+            g_lyon.join("skills"),
+            g_agents.join("skills"),
+            g_codex.join("skills"),
+            g_claude.join("skills"),
+        ];
+        let tools = root.tools();
+
+        let found: Vec<Skill> = catalog_with_budget_dirs(&tools, &global_dirs, usize::MAX)
+            .into_iter()
+            .map(|f| f.skill)
+            .collect();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "proj-lyon",
+                "shared",
+                "agents-over-global",
+                "proj-agents",
+                "g-lyon",
+                "global-shared",
+                "g-agents",
+                "g-codex",
+                "g-claude",
+            ]
+        );
+        assert!(
+            found
+                .iter()
+                .all(|s| !s.dir.starts_with('.') && !s.name.contains("hidden"))
+        );
+
+        let listing = skills_with_dirs(&tools, &global_dirs);
+        assert!(listing.starts_with("技能 9 项\n"), "{listing}");
+        assert!(listing.contains(
+            "proj-agents · project agents skill · 项目 .agents/skills/proj-agents/SKILL.md"
+        ));
+        assert!(listing.contains("g-codex · global codex skill · 全局 "));
+        assert!(!listing.contains("shadowed"));
+        assert!(!listing.contains(".system"));
+
+        let prompt = system_with_dirs(&tools, Some(&global_dirs[0]), &global_dirs);
+        assert!(prompt.contains(
+            "- proj-agents: project agents skill (.agents/skills/proj-agents/SKILL.md)\n"
+        ));
+        assert!(prompt.contains("- g-codex: global codex skill ("));
+        assert!(prompt.contains("- g-claude: global claude skill ("));
+        assert!(!prompt.contains("shadowed"));
+
+        // load_skill_with_dirs reads from every single source directory and respects priority
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "shared")
+                .unwrap()
+                .contains("body from lyon project")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "proj-agents")
+                .unwrap()
+                .contains("body proj-agents")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "agents-over-global")
+                .unwrap()
+                .contains("body project agents override")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "global-shared")
+                .unwrap()
+                .contains("body lyon global")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "g-agents")
+                .unwrap()
+                .contains("body g-agents")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "g-codex")
+                .unwrap()
+                .contains("body g-codex")
+        );
+        assert!(
+            load_skill_with_dirs(&tools, &global_dirs, "g-claude")
+                .unwrap()
+                .contains("body g-claude")
+        );
     }
 }

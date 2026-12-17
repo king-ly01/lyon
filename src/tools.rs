@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
@@ -66,7 +67,7 @@ pub struct Tools {
     root: Arc<Dir>,
     root_path: PathBuf,
     extra: Vec<ExtraDir>,
-    skills_root: Option<(PathBuf, Arc<Dir>)>,
+    skills_roots: Vec<(PathBuf, Arc<Dir>)>,
     linked_agent: bool,
     write: bool,
     shell: bool,
@@ -93,29 +94,24 @@ impl Tools {
     pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
         let root_path = root.canonicalize()?;
         let dir = Dir::open_absolute(&root_path)?;
-        let skills_root = crate::profiles::config_path()
-            .ok()
-            .map(|p| p.with_file_name("skills"))
-            .and_then(|p| {
-                let meta = std::fs::symlink_metadata(&p).ok()?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return None;
-                }
-                let canonical = p.canonicalize().ok()?;
-                let dir = platform::open_absolute_dir(&canonical).ok()?;
-                Some((canonical, Arc::new(dir)))
-            });
+        let skills_roots = open_skills_roots(crate::context::global_skill_dirs());
         Ok(Self {
             root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
-            skills_root,
+            skills_roots,
             linked_agent: false,
             write,
             shell,
             sandbox: SandboxPolicy::default(),
             web: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_skills_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.skills_roots = open_skills_roots(roots);
+        self
     }
 
     /// Adds a directory the file tools may reach as `@alias/...` or by absolute path. The
@@ -357,16 +353,17 @@ impl Tools {
                     ));
                 }
             }
-            if allow_readonly
-                && let Some((skills_path, skills_dir)) = &self.skills_root
-                && let Ok(rest) = Path::new(path).strip_prefix(skills_path)
-            {
-                let dir = skills_dir.reopen()?;
-                return Ok((
-                    dir,
-                    Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
-                    format!("{}/", skills_path.display()),
-                ));
+            if allow_readonly {
+                for (skills_path, skills_dir) in &self.skills_roots {
+                    if let Some(rest) = strip_skills_prefix(Path::new(path), skills_path) {
+                        let dir = skills_dir.reopen()?;
+                        return Ok((
+                            dir,
+                            Self::parts(rest.to_str().ok_or("path must be UTF-8")?)?,
+                            format!("{}/", platform::display_path(skills_path)),
+                        ));
+                    }
+                }
             }
             return Err("path must be relative and cannot traverse parents".into());
         }
@@ -694,9 +691,17 @@ impl Tools {
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         let output = tokio::time::timeout(timeout, async {
-            let (stdout, stderr, status) = tokio::try_join!(bounded_read(stdout), bounded_read(stderr), async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(child.wait().await?) })?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(json!({"status":status.code(),"stdout":String::from_utf8_lossy(&stdout),"stderr":String::from_utf8_lossy(&stderr)}).to_string())
-        }).await.map_err(|_| "shell timed out")??;
+            let (stdout, stderr, status) = tokio::try_join!(
+                drain_bounded_read(stdout),
+                drain_bounded_read(stderr),
+                async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(child.wait().await?) }
+            )?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                json!({"status": status.code(), "stdout": stdout, "stderr": stderr}).to_string(),
+            )
+        })
+        .await
+        .map_err(|_| "shell timed out")??;
         group.disarm();
         Ok(output)
     }
@@ -1164,6 +1169,102 @@ pub(crate) async fn bounded_read(
         return Err("shell output exceeds limit".into());
     }
     Ok(bytes)
+}
+
+/// Reads all bytes from `reader` until EOF so the child process never hits SIGPIPE or blocks
+/// on a full pipe buffer. Up to `OUTPUT_LIMIT` bytes are returned verbatim; beyond that, the
+/// first and last `OUTPUT_LIMIT / 2` bytes are kept with a truncation notice in between.
+async fn drain_bounded_read(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> crate::Result<String> {
+    const HEAD_KEEP: usize = OUTPUT_LIMIT / 2;
+    const TAIL_KEEP: usize = OUTPUT_LIMIT - HEAD_KEEP;
+
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut truncated = false;
+    let mut total: usize = 0;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        let chunk = &buf[..n];
+        if !truncated {
+            if head.len() + n <= OUTPUT_LIMIT {
+                head.extend_from_slice(chunk);
+                continue;
+            }
+            truncated = true;
+            if head.len() > HEAD_KEEP {
+                let overflow = head.split_off(HEAD_KEEP);
+                append_tail(&mut tail, &overflow, TAIL_KEEP);
+            }
+            let head_need = HEAD_KEEP.saturating_sub(head.len());
+            let (to_head, to_tail) = chunk.split_at(head_need.min(n));
+            head.extend_from_slice(to_head);
+            append_tail(&mut tail, to_tail, TAIL_KEEP);
+        } else {
+            append_tail(&mut tail, chunk, TAIL_KEEP);
+        }
+    }
+
+    if !truncated {
+        return Ok(String::from_utf8_lossy(&head).into_owned());
+    }
+    let omitted = total.saturating_sub(head.len() + tail.len());
+    let mut out = String::from_utf8_lossy(&head).into_owned();
+    out.push_str(&format!(
+        "\n... [output truncated: {omitted} bytes omitted; total {total} bytes] ...\n"
+    ));
+    out.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
+    Ok(out)
+}
+
+fn append_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
+    if chunk.len() >= limit {
+        tail.clear();
+        tail.extend(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let excess = (tail.len() + chunk.len()).saturating_sub(limit);
+    if excess > 0 {
+        tail.drain(..excess);
+    }
+    tail.extend(chunk);
+}
+
+fn open_skills_roots(paths: Vec<PathBuf>) -> Vec<(PathBuf, Arc<Dir>)> {
+    let mut roots = Vec::new();
+    for p in paths {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canonical) = p.canonicalize() else {
+            continue;
+        };
+        if roots.iter().any(|(existing, _)| *existing == canonical) {
+            continue;
+        }
+        if let Ok(dir) = platform::open_absolute_dir(&canonical) {
+            roots.push((canonical, Arc::new(dir)));
+        }
+    }
+    roots
+}
+
+fn strip_skills_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(rest);
+    }
+    let plain_root = platform::display_path(root);
+    path.strip_prefix(Path::new(&plain_root)).ok()
 }
 
 impl Tools {
@@ -1930,7 +2031,7 @@ mod tests {
         );
         assert!(!root.0.join("new").exists());
         assert!(
-            call(&tools, "shell", json!({"command":"yes x"}))
+            call(&tools, "shell", json!({"command":"yes x","timeout_secs":1}))
                 .await
                 .is_err()
         );
@@ -3851,5 +3952,97 @@ mod tests {
         let two = tools.with_dir(&root.0.join("y")).unwrap();
         assert_eq!(two.extra_dirs().len(), 2);
         assert_eq!(two.root_path(), root.0.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shell_drains_output_past_limit_without_killing_child() {
+        let root = Root::new();
+        let tools = root.tools(true, true);
+        let cmd = "printf 'HEAD_MARKER\\n'; i=0; while [ $i -lt 2500 ]; do printf '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890123456789\\n'; i=$((i+1)); done; printf 'TAIL_MARKER\\n'; touch completed.txt";
+        let raw = call(&tools, "shell", json!({"command": cmd, "timeout_secs": 15}))
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["status"], 0, "{raw}");
+        let stdout = parsed["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("HEAD_MARKER\n"), "{stdout}");
+        assert!(stdout.contains("output truncated:"), "{stdout}");
+        assert!(stdout.ends_with("TAIL_MARKER\n"), "{stdout}");
+        assert!(
+            root.0.join("completed.txt").exists(),
+            "child must run to completion without SIGPIPE"
+        );
+
+        let err_cmd = "printf 'ERR_HEAD\\n' >&2; i=0; while [ $i -lt 2000 ]; do printf 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\n' >&2; i=$((i+1)); done; printf 'ERR_TAIL\\n' >&2; exit 7";
+        let raw_err = call(
+            &tools,
+            "shell",
+            json!({"command": err_cmd, "timeout_secs": 15}),
+        )
+        .await
+        .unwrap();
+        let parsed_err: Value = serde_json::from_str(&raw_err).unwrap();
+        assert_eq!(parsed_err["status"], 7, "{raw_err}");
+        let stderr = parsed_err["stderr"].as_str().unwrap();
+        assert!(stderr.starts_with("ERR_HEAD\n"));
+        assert!(stderr.contains("output truncated:"));
+        assert!(stderr.ends_with("ERR_TAIL\n"));
+    }
+
+    #[tokio::test]
+    async fn read_file_allows_multiple_global_skills_roots_readonly() {
+        let root = Root::new();
+        let codex = Root::new();
+        let agents = Root::new();
+        std::fs::create_dir_all(codex.0.join("alpha")).unwrap();
+        std::fs::write(codex.0.join("alpha/SKILL.md"), "codex skill content").unwrap();
+        std::fs::create_dir_all(agents.0.join("beta")).unwrap();
+        std::fs::write(agents.0.join("beta/SKILL.md"), "agents skill content").unwrap();
+
+        let tools = root
+            .tools(true, false)
+            .with_skills_roots(vec![codex.0.clone(), agents.0.clone()]);
+
+        let codex_file = codex.0.canonicalize().unwrap().join("alpha/SKILL.md");
+        let agents_file = agents.0.canonicalize().unwrap().join("beta/SKILL.md");
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path": codex_file.to_str().unwrap()})
+            )
+            .await
+            .unwrap(),
+            "codex skill content"
+        );
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path": agents_file.to_str().unwrap()})
+            )
+            .await
+            .unwrap(),
+            "agents skill content"
+        );
+        // Global skills roots must remain read-only.
+        assert!(
+            call(
+                &tools,
+                "write_file",
+                json!({"path": codex_file.to_str().unwrap(), "content": "nope"})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path": agents_file.to_str().unwrap(), "target": "agents", "replacement": "hacked"})
+            )
+            .await
+            .is_err()
+        );
     }
 }

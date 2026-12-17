@@ -69,10 +69,14 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const ERROR_DIRECTORY: i32 = 267;
+/// Starts the child suspended on Windows so [`Group::of`] can assign it to a job object
+/// before it can spawn any descendant processes.
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// Keeps a console Ctrl+C from reaching the child on Windows, where the tree it leads is
 /// a job object, not a group.
 #[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// `JobObjectExtendedLimitInformation`: the class of information a job's limits go in as.
 #[cfg(windows)]
 #[allow(non_upper_case_globals)]
@@ -232,10 +236,16 @@ mod raw {
         fn terminate_job_object(job: *mut c_void, exit_code: u32) -> i32;
     }
 
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        #[link_name = "NtResumeProcess"]
+        fn nt_resume_process(process: *mut c_void) -> i32;
+    }
+
     /// A job object that ends every process in it once its last handle closes, with
-    /// `child` as its first process. `None` when the system refuses a step (a job inside
-    /// a job that forbids nesting, on an older Windows): nothing is left open and the
-    /// child keeps `kill_on_drop` alone.
+    /// the suspended `child` assigned as its first process and resumed only after
+    /// assignment succeeds. Returns `None` if any step fails so callers fail closed
+    /// (dropping the child with `kill_on_drop(true)`).
     pub(super) fn job(child: &tokio::process::Child) -> Option<OwnedHandle> {
         // SAFETY: no attributes and no name make a job nobody else holds a handle to; a
         // null handle is the only failure.
@@ -288,6 +298,11 @@ mod raw {
         // SAFETY: the process handle is open for as long as the child runs and is only
         // lent to the job, never closed here.
         if unsafe { assign_process_to_job_object(job.as_raw_handle(), process) } == 0 {
+            return None;
+        }
+        // SAFETY: the child was spawned with CREATE_SUSPENDED and is now assigned to `job`.
+        if unsafe { nt_resume_process(process) } < 0 {
+            terminate(&job);
             return None;
         }
         Some(job)
@@ -1139,6 +1154,22 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The user's home directory.
+#[cfg(windows)]
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|home| !home.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+            let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+            let mut full = OsString::from(drive);
+            full.push(path);
+            Some(PathBuf::from(full))
+        })
+}
+
 /// The directory the configuration lives in: `lyon-rust` below `XDG_CONFIG_HOME`, or
 /// below `.config` in the home directory; `%APPDATA%` on Windows.
 pub fn config_root() -> Result<PathBuf> {
@@ -1248,10 +1279,9 @@ pub fn interactive_shell() -> PathBuf {
 }
 
 /// Starts `command` in a process group of its own on Unix, so the whole tree below it can
-/// be ended at once. Windows has no groups: the child gets the flag that keeps a console
-/// Ctrl+C from reaching it (`CREATE_NEW_PROCESS_GROUP`), and [`Group::of`] later puts it
-/// at the head of a job object that ends the tree the same way; when the system refuses
-/// the job, `kill_on_drop(true)` on the child is the cleanup there.
+/// be ended at once. On Windows, starts the child suspended in a new process group
+/// (`CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP`) so [`Group::of`] can assign it to a job
+/// object before it can spawn any descendants, then resume it.
 pub fn own_group(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     command.process_group(0);
@@ -1260,7 +1290,7 @@ pub fn own_group(command: &mut tokio::process::Command) {
         use std::os::windows::process::CommandExt;
         command
             .as_std_mut()
-            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
     }
 }
 
@@ -1308,20 +1338,20 @@ pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
 
 /// The tree a child started through [`own_group`] leads, ended with everything in it
 /// when dropped. On Unix it is the child's process group. On Windows it is the job
-/// object the child was made the first process of, closed here so that
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends the tree; `None` inside means the system
-/// refused the job and the child's `kill_on_drop` is all there is.
+/// object the suspended child was assigned to before being resumed, closed here so that
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends the tree.
 #[derive(Debug)]
 pub struct Group {
     #[cfg(unix)]
     pid: Pid,
     #[cfg(windows)]
-    job: Option<OwnedHandle>,
+    job: OwnedHandle,
     armed: bool,
 }
 
 impl Group {
-    /// The tree `child` leads; `None` when the child has no id, meaning it never started.
+    /// The tree `child` leads; `None` when the child has no id or (on Windows) when
+    /// creating/assigning the job object or resuming the child fails.
     pub fn of(child: &tokio::process::Child) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -1330,10 +1360,8 @@ impl Group {
         #[cfg(windows)]
         {
             child.id()?;
-            Some(Self {
-                job: raw::job(child),
-                armed: true,
-            })
+            let job = raw::job(child)?;
+            Some(Self { job, armed: true })
         }
     }
 
@@ -1342,9 +1370,7 @@ impl Group {
     /// armed so runaway trees are still killed.
     pub fn disarm(&mut self) {
         #[cfg(windows)]
-        if let Some(job) = &self.job
-            && !raw::clear_kill_on_close(job)
-        {
+        if !raw::clear_kill_on_close(&self.job) {
             return;
         }
         self.armed = false;
@@ -1355,9 +1381,7 @@ impl Group {
         #[cfg(unix)]
         let _ = kill_process_group(self.pid, Signal::KILL);
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            raw::terminate(job);
-        }
+        raw::terminate(&self.job);
     }
 }
 
