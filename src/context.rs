@@ -265,7 +265,13 @@ pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-const WORKSPACE_GUIDE: &str = "Lyon workspace guide:\n- To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.\n\n";
+const WORKSPACE_GUIDE: &str = "\
+Lyon workspace guide:
+- You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
+- Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
+- To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
+
+";
 
 fn system_with(root: &Tools, global: Option<&Path>) -> String {
     let mut out = String::new();
@@ -288,6 +294,12 @@ fn system_with(root: &Tools, global: Option<&Path>) -> String {
         out.push('\n');
     }
     out.push_str(WORKSPACE_GUIDE);
+    if let Some(global) = global {
+        out.push_str(&format!(
+            "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+            platform::display_path(global)
+        ));
+    }
     let lang = crate::i18n::current();
     if lang != crate::i18n::Lang::ZhCn {
         out.push_str(&format!(
@@ -765,7 +777,10 @@ mod tests {
         assert_eq!(system_with(&root.tools(), None), WORKSPACE_GUIDE);
         assert_eq!(
             system_with(&root.tools(), Some(&global.join("skills"))),
-            WORKSPACE_GUIDE
+            format!(
+                "{WORKSPACE_GUIDE}Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+                platform::display_path(&global.join("skills"))
+            )
         );
         assert_eq!(skills_with(&root.tools(), None), "未找到 SKILL.md");
 
@@ -845,7 +860,14 @@ mod tests {
             .concat()
                 + "\n"
         );
-        assert!(out.ends_with(WORKSPACE_GUIDE), "{out}");
+        assert!(out.contains(WORKSPACE_GUIDE), "{out}");
+        assert!(
+            out.contains(&format!(
+                "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+                platform::display_path(&global_dir)
+            )),
+            "{out}"
+        );
         for hidden in [
             "evil",
             "linked skill",
@@ -887,14 +909,10 @@ mod tests {
 
         let linked = Root::new();
         symlink(&global_dir, linked.join("skills")).unwrap();
-        assert_eq!(
-            system_with(&root.tools(), Some(&linked.join("skills"))),
-            system_with(&root.tools(), None)
-        );
-        assert!(
-            system_with(&root.tools(), Some(&linked.join("skills")))
-                .contains("- review: Review changes carefully")
-        );
+        let linked_out = system_with(&root.tools(), Some(&linked.join("skills")));
+        assert!(linked_out.starts_with(&system_with(&root.tools(), None)));
+        assert!(!linked_out.contains("deploy"));
+        assert!(linked_out.contains("- review: Review changes carefully"));
         assert!(skills_with(&root.tools(), Some(&linked.join("skills"))).starts_with("技能 4 项"));
         std::fs::remove_file(root.join("AGENTS.md")).unwrap();
         symlink(root.join("LYON.md"), root.join("AGENTS.md")).unwrap();
@@ -1549,7 +1567,18 @@ mod tests {
             out.contains("- review: Review changes carefully (.lyon/skills/review/SKILL.md)\n"),
             "{out}"
         );
-        assert!(out.ends_with(WORKSPACE_GUIDE), "{out}");
+        assert!(out.contains(WORKSPACE_GUIDE), "{out}");
+        assert!(
+            out.contains("You are Lyon, an independent local AI coding CLI"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+                platform::display_path(&global.join("skills"))
+            )),
+            "{out}"
+        );
         assert_eq!(out.matches("Lyon workspace guide:").count(), 1);
         assert_eq!(out.matches("read_file on the file").count(), 1);
     }

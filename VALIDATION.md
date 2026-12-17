@@ -1,4 +1,20 @@
-# Lyon 0.14.0 验收记录
+# Lyon 0.14.2 验收记录
+
+## 0.14.2 身份与技能目录声明 + Responses 回退解码修复（Linux 6.8，2026-12-17）
+
+### 验收结果
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test` | 362 个单元测试和 10 个集成测试通过，0 失败，0 忽略。含系统提示词 Lyon 身份/全局技能目录单测与 Responses 404 非流式回退解码回归测试。 |
+| `cargo build --release`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.14.2`。 |
+| `python3 tests/bench.py target/release/lyon-rust` | Alternate 冷启动中位数 **2.5 ms**，Inline **2.4 ms**，1000 条历史恢复 **6.5 ms**，峰值 RSS **11.9 MiB**，回环首 token **15.4 ms**（每项 5 样本）。 |
+
+### 本次改动要点
+
+- **系统提示词身份与技能路径声明**（`src/context.rs`）：明确告知模型自身是独立的 Lyon CLI（非 Codex / Claude Code / OpenCode），禁止提示重启 Codex 或将技能安装到 `.codex/skills` / `.claude/skills`，并直接注入当前平台真实的全局技能目录路径（Windows `%APPDATA%\lyon-rust\skills`，Linux/macOS `~/.config/lyon-rust/skills`）与项目 `.lyon/skills` 路径。
+- **Responses 404/405 回退非流式 JSON 解码缺陷修复**（`src/model.rs:553`）：非流式响应分支改为判断回退后的局部变量 `api`（而非 `self.api`），修复回退到 `/chat/completions` 返回普通 Chat JSON 时被误按 Responses 格式解码的问题。
 
 ## 0.14.0 架构加固（Linux 6.8，2026-12-17）
 

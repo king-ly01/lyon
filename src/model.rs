@@ -550,7 +550,7 @@ impl Model {
         if is_json {
             let value: Value =
                 serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
-            if self.api == Api::Responses {
+            if api == Api::Responses {
                 decoder.completed(&value, tx).await?;
                 let usage = decoder.usage.unwrap_or_default();
                 return decoder.finish().map(|message| (message, usage));
@@ -2233,5 +2233,51 @@ mod tests {
                 total: 38
             }
         );
+    }
+
+    #[tokio::test]
+    async fn responses_404_fallback_decodes_non_streaming_chat_json() {
+        let chat_body = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "fallback ok"}
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        })
+        .to_string();
+        let (base, requests, handle) = discovery_server(vec![
+            (
+                "404 Not Found",
+                "{\"error\":\"no responses route\"}".to_owned(),
+            ),
+            ("200 OK", chat_body),
+        ]);
+        let model = Model::configure(
+            &format!("{base}/v1"),
+            None,
+            "test-model",
+            false,
+            Api::Responses,
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (message, usage) = model
+            .complete_with_usage(&[json!({"role":"user","content":"hi"})], &[], &tx)
+            .await
+            .unwrap();
+        assert_eq!(message["content"], "fallback ok");
+        assert_eq!(usage.total(), 8);
+        let mut streamed = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Delta(t) = ev {
+                streamed.push_str(&t);
+            }
+        }
+        assert_eq!(streamed, "fallback ok");
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(first.starts_with("POST /v1/responses "), "{first}");
+        assert!(second.starts_with("POST /v1/chat/completions "), "{second}");
+        handle.join().unwrap();
     }
 }
