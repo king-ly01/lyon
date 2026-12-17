@@ -384,7 +384,7 @@ impl Model {
         }
         let value: Value =
             serde_json::from_slice(&body).map_err(|_| "invalid model list response")?;
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|v| !v.is_null()) {
             return Err("model returned an error".into());
         }
         let data = value["data"]
@@ -511,6 +511,7 @@ impl Model {
             });
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
+        let mut pending_cr = false;
         let mut total = 0usize;
         let mut decoder = Decoder {
             api,
@@ -532,17 +533,38 @@ impl Model {
                 buffer.extend_from_slice(&chunk);
                 continue;
             }
-            for piece in chunk.split_inclusive(|&byte| byte == b'\n') {
-                if let Some(line) = piece.strip_suffix(b"\n") {
-                    if buffer.is_empty() {
-                        decoder.line(line, tx).await?;
-                    } else {
-                        buffer.extend_from_slice(line);
-                        decoder.line(&buffer, tx).await?;
-                        buffer.clear();
+            let mut rest = chunk.as_ref();
+            if pending_cr {
+                pending_cr = false;
+                if let Some(after_lf) = rest.strip_prefix(b"\n") {
+                    rest = after_lf;
+                }
+            }
+            while !rest.is_empty() {
+                match rest.iter().position(|&byte| byte == b'\n' || byte == b'\r') {
+                    Some(pos) => {
+                        let sep = rest[pos];
+                        let piece = &rest[..pos];
+                        if buffer.is_empty() {
+                            decoder.line(piece, tx).await?;
+                        } else {
+                            buffer.extend_from_slice(piece);
+                            decoder.line(&buffer, tx).await?;
+                            buffer.clear();
+                        }
+                        rest = &rest[pos + 1..];
+                        if sep == b'\r' {
+                            if let Some(after_lf) = rest.strip_prefix(b"\n") {
+                                rest = after_lf;
+                            } else if rest.is_empty() {
+                                pending_cr = true;
+                            }
+                        }
                     }
-                } else {
-                    buffer.extend_from_slice(piece);
+                    None => {
+                        buffer.extend_from_slice(rest);
+                        break;
+                    }
                 }
             }
             if decoder.done {
@@ -558,7 +580,7 @@ impl Model {
                 let usage = decoder.usage.unwrap_or_default();
                 return decoder.finish().map(|message| (message, usage));
             }
-            if value.get("error").is_some() {
+            if value.get("error").is_some_and(|v| !v.is_null()) {
                 return Err("model returned an error".into());
             }
             let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
@@ -795,6 +817,7 @@ struct Decoder<'a> {
     usage: Option<Usage>,
     finished: bool,
     done: bool,
+    started: bool,
 }
 
 impl Decoder<'_> {
@@ -811,6 +834,12 @@ impl Decoder<'_> {
     }
 
     async fn line(&mut self, bytes: &[u8], tx: &Sender<Event>) -> Result<()> {
+        let bytes = if !self.started {
+            self.started = true;
+            bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+        } else {
+            bytes
+        };
         let line = std::str::from_utf8(bytes)
             .map_err(|_| "invalid UTF-8 in model stream")?
             .trim_end_matches('\r');
@@ -857,7 +886,7 @@ impl Decoder<'_> {
         if let Some(usage) = Usage::from_value(&value["usage"]) {
             self.usage = Some(usage); // the final numbers arrive in the last chunk
         }
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|v| !v.is_null()) {
             return Err("model returned an error".into());
         }
         let choices = value["choices"].as_array().ok_or("missing model choices")?;
@@ -961,9 +990,11 @@ impl Decoder<'_> {
 fn append(target: &mut Value, fragment: Option<&Value>) -> Result<()> {
     if let Some(fragment) = fragment {
         let fragment = fragment.as_str().ok_or("invalid tool fragment")?;
-        let mut text = target.as_str().unwrap_or("").to_owned();
-        text.push_str(fragment);
-        *target = Value::String(text);
+        if let Value::String(text) = target {
+            text.push_str(fragment);
+        } else {
+            *target = Value::String(fragment.to_owned());
+        }
     }
     Ok(())
 }
@@ -2318,5 +2349,129 @@ mod tests {
         assert!(first.starts_with("POST /v1/responses "), "{first}");
         assert!(second.starts_with("POST /v1/chat/completions "), "{second}");
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_supports_cr_line_endings_and_leading_utf8_bom() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (label, chunks) in [
+            (
+                "cr-only",
+                vec![
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"CR\"},\"finish_reason\":null}]}\r\r"
+                        .to_vec(),
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"_OK\"},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r"
+                        .to_vec(),
+                ],
+            ),
+            (
+                "bom-split-and-crlf-split",
+                vec![
+                    vec![0xEF],
+                    b"\xBB\xBFdata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"BOM\"},\"finish_reason\":null}]}\r"
+                        .to_vec(),
+                    b"\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"_OK\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n"
+                        .to_vec(),
+                ],
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut req = [0u8; 4096];
+                let _ = socket.read(&mut req);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                socket.write_all(header.as_bytes()).unwrap();
+                for chunk in chunks {
+                    write!(socket, "{:x}\r\n", chunk.len()).unwrap();
+                    socket.write_all(&chunk).unwrap();
+                    socket.write_all(b"\r\n").unwrap();
+                    socket.flush().unwrap();
+                }
+                socket.write_all(b"0\r\n\r\n").unwrap();
+            });
+            let model = Model::without_proxy(&format!("{base}/v1"), None, "test").unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let msg = model
+                .complete(&[json!({"role":"user","content":"hi"})], &[], &tx)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let expected = if label == "cr-only" { "CR_OK" } else { "BOM_OK" };
+            assert_eq!(msg["content"], expected, "{label}");
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn null_error_field_is_not_treated_as_failure() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "application/json",
+                    r#"{"error":null,"data":[{"id":"gpt-ok"}]}"#.to_owned(),
+                ),
+                (
+                    "application/json",
+                    r#"{"error":null,"choices":[{"index":0,"message":{"role":"assistant","content":"json ok"},"finish_reason":"stop"}]}"#
+                        .to_owned(),
+                ),
+                (
+                    "text/event-stream",
+                    "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"sse ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_owned(),
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut req = [0u8; 4096];
+                let _ = socket.read(&mut req);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let (listed, _) = Model::discover_models(&format!("{base}/v1"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(listed, vec!["gpt-ok"]);
+
+        let model = Model::without_proxy(&format!("{base}/v1"), None, "gpt-ok").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let json_msg = model
+            .complete(&[json!({"role":"user","content":"hi"})], &[], &tx)
+            .await
+            .unwrap();
+        assert_eq!(json_msg["content"], "json ok");
+
+        let sse_msg = model
+            .complete(&[json!({"role":"user","content":"hi"})], &[], &tx)
+            .await
+            .unwrap();
+        assert_eq!(sse_msg["content"], "sse ok");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn append_concatenates_tool_argument_fragments_in_place() {
+        let mut target = Value::String(String::new());
+        for i in 0..2000 {
+            let frag = Value::String(format!("{i},"));
+            append(&mut target, Some(&frag)).unwrap();
+        }
+        let result = target.as_str().unwrap();
+        assert!(result.starts_with("0,1,2,"));
+        assert!(result.ends_with(",1998,1999,"));
     }
 }

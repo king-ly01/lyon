@@ -2,7 +2,7 @@ use crate::{
     Result,
     platform::{Dir, Refusal, refusal},
 };
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -379,6 +379,22 @@ impl Store {
                 .partition(|(id, _)| pinned.contains(id));
             head.extend(tail);
             Ok(head)
+        })
+        .await
+    }
+
+    /// The most recently updated session in the working directory, independent of pin order.
+    /// Used by `-c` / `/continue` so pinned sessions do not shadow the latest conversation.
+    #[allow(dead_code)]
+    pub async fn latest(&self) -> Result<Option<String>> {
+        self.blocking(move |db, cwd| {
+            Ok(db
+                .query_row(
+                    "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated DESC, id DESC LIMIT 1",
+                    [cwd],
+                    |r| r.get(0),
+                )
+                .optional()?)
         })
         .await
     }
@@ -1276,6 +1292,37 @@ mod tests {
         std::fs::remove_dir(&file)?;
         store.set_pinned("missing", false)?;
         assert!(!file.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn latest_ignores_pin_order_and_returns_most_recently_updated() -> Result<()> {
+        let dir = Temp::new();
+        let store = Store::open_in(&dir.db(), "work")?;
+        assert_eq!(store.latest().await?, None);
+
+        let a = store.create("old pinned").await?;
+        store.set_pinned(&a, true)?;
+        let b = store.create("recent unpinned").await?;
+
+        // `list()` keeps pinned sessions at the top for display.
+        let listed = store.list().await?;
+        assert_eq!(listed[0].0, a);
+        assert_eq!(listed[1].0, b);
+
+        // `latest()` always returns the most recently updated session regardless of pins.
+        assert_eq!(store.latest().await?, Some(b.clone()));
+
+        // Updating session A makes A the latest again.
+        let (rev, _) = store.snapshot(&a).await?;
+        store
+            .append(
+                &a,
+                rev.count,
+                &[serde_json::json!({"role":"user","content":"ping"})],
+            )
+            .await?;
+        assert_eq!(store.latest().await?, Some(a));
         Ok(())
     }
 }

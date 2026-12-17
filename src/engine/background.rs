@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const OUTPUT: usize = 32 * 1024;
 const MAX_RUNNING: usize = 16;
+const MAX_FINISHED: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Tasks {
@@ -61,10 +62,11 @@ impl Tasks {
         if name == "background_run" && args.len() == 1 {
             let command = text("command").ok_or("missing command")?;
             let tasks = sessions.entry(session.into()).or_default();
+            prune_finished(tasks);
             if tasks
                 .iter()
                 .rev()
-                .filter(|task| task.state.lock().unwrap().tree.is_some())
+                .filter(|task| task.is_running())
                 .nth(MAX_RUNNING - 1)
                 .is_some()
             {
@@ -84,26 +86,60 @@ impl Tasks {
         {
             return Err("invalid background tool arguments".into());
         }
-        let tasks = sessions.get(session).map(Vec::as_slice).unwrap_or_default();
         match text("action") {
             Some("list") => {
-                let items: Vec<_> = tasks
-                    .iter()
-                    .map(|task| task.snapshot(false, false))
-                    .collect();
+                let items: Vec<_> = match sessions.get_mut(session) {
+                    Some(tasks) => {
+                        prune_finished(tasks);
+                        tasks
+                            .iter()
+                            .map(|task| task.snapshot(false, false))
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
                 Ok(json!({"tasks":items}).to_string())
             }
             Some(action @ ("status" | "kill")) => {
                 let id = text("task_id").ok_or("missing task_id")?;
-                let task = tasks.iter().find(|t| t.id == id).ok_or("unknown task_id")?;
-                Ok(task.snapshot(true, action == "kill").to_string())
+                let tasks = sessions.get_mut(session).ok_or("unknown task_id")?;
+                let out = tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .ok_or("unknown task_id")?
+                    .snapshot(true, action == "kill")
+                    .to_string();
+                if action == "kill" {
+                    prune_finished(tasks);
+                }
+                Ok(out)
             }
             _ => Err("action must be list, status or kill".into()),
         }
     }
 }
 
+fn prune_finished(tasks: &mut Vec<Task>) {
+    let finished = tasks.iter().filter(|task| !task.is_running()).count();
+    let mut excess = finished.saturating_sub(MAX_FINISHED);
+    if excess == 0 {
+        return;
+    }
+    tasks.retain(|task| {
+        if !task.is_running() && excess > 0 {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl Task {
+    fn is_running(&self) -> bool {
+        self.state.lock().unwrap().tree.is_some()
+    }
+
     fn snapshot(&self, output: bool, kill: bool) -> Value {
         let mut state = self.state.lock().unwrap();
         if kill && state.tree.take().is_some() {
@@ -414,5 +450,38 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn finished_task_history_is_capped_while_keeping_running_tasks() {
+        let tasks = Tasks::default();
+        let long = run(&tasks, "sleep 30").await;
+
+        let total_short = MAX_FINISHED + 6;
+        let mut short_ids = Vec::with_capacity(total_short);
+        for i in 0..total_short {
+            let id = run(&tasks, &format!("echo {i}")).await;
+            until(&tasks, &id, |status| status["status"] != "running").await;
+            short_ids.push(id);
+        }
+
+        let listed = manage(&tasks, "a", "list", &Value::Null).await.unwrap();
+        let items = listed["tasks"].as_array().unwrap();
+        assert_eq!(items.len(), 1 + MAX_FINISHED);
+        assert!(
+            items
+                .iter()
+                .any(|item| item["task_id"] == long && item["status"] == "running"),
+            "running task must never be evicted"
+        );
+        // Oldest finished tasks were evicted; newest MAX_FINISHED remain.
+        assert!(!items.iter().any(|item| item["task_id"] == short_ids[0]));
+        assert!(
+            items
+                .iter()
+                .any(|item| item["task_id"] == *short_ids.last().unwrap())
+        );
+
+        tasks.clear("a");
     }
 }
