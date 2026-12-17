@@ -42,7 +42,7 @@ impl SandboxPolicy {
         };
         #[cfg(windows)]
         return match self {
-            Self::WorkspaceWrite => "job-object (workspace-write)".into(),
+            Self::WorkspaceWrite => "job-object (process-only; no fs sandbox)".into(),
             Self::ReadOnly => crate::t!("{} 不可用", self.label()),
             Self::Off => "off".into(),
         };

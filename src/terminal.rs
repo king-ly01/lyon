@@ -3913,14 +3913,24 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             active.profile.as_deref(),
                             Some(active.name.as_str()),
                         );
+                        let selected_key = picker
+                            .matches()
+                            .get(state.selected)
+                            .map(|&idx| picker.items[idx].key.clone());
                         let query = picker.query.clone();
                         let mut updated = Picker::profiles(choices, current.as_deref());
                         updated.query = query;
-                        let count = updated.matches().len();
-                        if count == 0 {
+                        let matches = updated.matches();
+                        if let Some(key) = selected_key
+                            && let Some(pos) = matches
+                                .iter()
+                                .position(|&idx| updated.items[idx].key == key)
+                        {
+                            state.selected = pos;
+                        } else if matches.is_empty() {
                             state.selected = 0;
-                        } else if state.selected >= count {
-                            state.selected = count - 1;
+                        } else if state.selected >= matches.len() {
+                            state.selected = matches.len() - 1;
                         }
                         *picker = updated;
                         redraw = true;
@@ -4619,6 +4629,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument)? {
+                        if let Some(profile) = model.profile.as_deref() {
+                            let _ = crate::profiles::remember_last(profile, &model.name);
+                        }
                         let message = crate::connect(chat, model)?;
                         line(&mut out, &message)?;
                     }
@@ -6904,6 +6917,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             }
             Command::Connect | Command::Models => match profile_argument(&mut out, &argument) {
                 Ok(Some(model)) => {
+                    if let Some(profile) = model.profile.as_deref() {
+                        let _ = crate::profiles::remember_last(profile, &model.name);
+                    }
                     out.flush()?;
                     return Ok(Some(model));
                 }

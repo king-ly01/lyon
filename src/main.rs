@@ -269,9 +269,7 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
             model.effort = profiles::preference().unwrap_or(Effort::None);
             Ok(Some(model))
         }
-        (None, None) => profiles::default_name()?
-            .map(|name| profiles::resolve(&name))
-            .transpose(),
+        (None, None) => profiles::resolve_startup(),
         _ => Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
     }
 }

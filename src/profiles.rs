@@ -112,6 +112,9 @@ struct Profile {
 #[derive(Default)]
 struct Config {
     default: Option<String>,
+    /// Last model switched to via `/models` or `/connect`; restored on next startup.
+    last_profile: Option<String>,
+    last_model: Option<String>,
     /// The effort behind every profile without its own, and of a model connected
     /// without a profile.
     effort: Option<Effort>,
@@ -173,6 +176,44 @@ fn host(base: &str) -> String {
 
 pub fn default_name() -> Result<Option<String>> {
     Ok(load()?.default)
+}
+
+/// Resolves the startup model: prefers the last model the user switched to (if its
+/// profile still exists), falling back to the explicit `default` profile.
+pub fn resolve_startup() -> Result<Option<Model>> {
+    let config = load()?;
+    if let Some(profile) = &config.last_profile
+        && config.profiles.contains_key(profile)
+    {
+        return match &config.last_model {
+            Some(model_id) => config
+                .resolve_with_model(profile, model_id, credential)
+                .map(Some),
+            None => config.resolve(profile, credential).map(Some),
+        };
+    }
+    config
+        .default
+        .as_deref()
+        .map(|name| config.resolve(name, credential))
+        .transpose()
+}
+
+/// Persists the last model switched to so the next launch restores it automatically.
+pub fn remember_last(profile_name: &str, model_name: &str) -> Result<()> {
+    let path = config_path()?;
+    let _lock = platform::config_lock(&path)?;
+    let mut config = read(&path)?;
+    let Some(profile) = config.profiles.get(profile_name) else {
+        return Ok(());
+    };
+    let override_model = (model_name != profile.model).then(|| model_name.to_owned());
+    if config.last_profile.as_deref() == Some(profile_name) && config.last_model == override_model {
+        return Ok(());
+    }
+    config.last_profile = Some(profile_name.to_owned());
+    config.last_model = override_model;
+    write(&path, &config.bytes()?)
 }
 
 pub fn resolve(name: &str) -> Result<Model> {
@@ -832,7 +873,28 @@ impl Config {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
-        let root = object(&value, &["default", "effort", "profiles"])?;
+        let root = object(
+            &value,
+            &[
+                "default",
+                "last_profile",
+                "last_model",
+                "effort",
+                "profiles",
+            ],
+        )?;
+        let last_profile = match root.get("last_profile") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if valid_name(name) => Some(name.clone()),
+            Some(_) => return Err("last_profile must be a valid profile name".into()),
+        };
+        let last_model = match root.get("last_model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() && !id.chars().any(char::is_control) => {
+                Some(id.clone())
+            }
+            Some(_) => return Err("last_model must be nonempty printable text".into()),
+        };
         let effort = match root.get("effort") {
             None => None,
             Some(value) => Some(parse_effort(value, "effort")?),
@@ -932,6 +994,8 @@ impl Config {
         };
         Ok(Self {
             default,
+            last_profile,
+            last_model,
             effort,
             profiles,
         })
@@ -941,6 +1005,12 @@ impl Config {
         let mut root = Map::new();
         if let Some(default) = &self.default {
             root.insert("default".into(), json!(default));
+        }
+        if let Some(last_profile) = &self.last_profile {
+            root.insert("last_profile".into(), json!(last_profile));
+        }
+        if let Some(last_model) = &self.last_model {
+            root.insert("last_model".into(), json!(last_model));
         }
         if let Some(effort) = self.effort {
             root.insert("effort".into(), json!(crate::label(effort)));
@@ -995,6 +1065,8 @@ impl Config {
             return Err("profile not found".into());
         }
         self.default = Some(name.to_owned());
+        self.last_profile = None;
+        self.last_model = None;
         Ok(())
     }
 
@@ -1004,6 +1076,10 @@ impl Config {
         }
         if self.default.as_deref() == Some(name) {
             self.default = None;
+        }
+        if self.last_profile.as_deref() == Some(name) {
+            self.last_profile = None;
+            self.last_model = None;
         }
         Ok(())
     }
@@ -2840,6 +2916,26 @@ mod tests {
         assert_eq!(overridden.profile.as_deref(), Some("custom"));
         assert_eq!(overridden.name, "gpt-6.3-astra");
         assert_eq!(overridden.effort, Effort::High);
+
+        // Persisting last_profile + last_model survives serialization and resets on set_default/remove.
+        let mut remembered = parse(json!({
+            "default": "custom",
+            "last_profile": "custom",
+            "last_model": "gpt-6.3-astra",
+            "profiles": {
+                "custom": {
+                    "base_url": "https://gateway.example/v1",
+                    "model": "glm-5.4"
+                }
+            }
+        }))
+        .unwrap();
+        let roundtrip = Config::parse(&remembered.bytes().unwrap()).unwrap();
+        assert_eq!(roundtrip.last_profile.as_deref(), Some("custom"));
+        assert_eq!(roundtrip.last_model.as_deref(), Some("gpt-6.3-astra"));
+        remembered.set_default("custom").unwrap();
+        assert_eq!(remembered.last_profile, None);
+        assert_eq!(remembered.last_model, None);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

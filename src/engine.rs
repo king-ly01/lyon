@@ -762,7 +762,9 @@ impl Engine {
     async fn authorize(&self, session: &str, name: &str, args: &str) -> bool {
         let (level, class) = match name {
             _ if READ_TOOLS.contains(&name) => (self.permissions.read, "read"),
+            "recall_memory" => (self.permissions.read, "read"),
             _ if WRITE_TOOLS.contains(&name) => (self.permissions.write, "write"),
+            "remember" => (self.permissions.write, "write"),
             "delegate" if Call::parse(args).0["writable"] == true => {
                 (self.permissions.write, "write")
             }
@@ -1121,7 +1123,9 @@ impl Engine {
                 definitions.push(json!({"type":"function","function":{"name":"manage_task","description":"List background tasks, get status and recent output, or kill a task. Supply task_id for status and kill.","parameters":{"type":"object","properties":{"action":{"enum":["list","status","kill"]},"task_id":{"type":"string"}},"required":["action"],"additionalProperties":false}}}));
             }
             if self.tools.is_some() && !self.isolated_workspace {
-                definitions.push(json!({"type":"function","function":{"name":"recall_memory","description":"Read project notes. Optional substring query.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}));
+                if permits(levels.read, ask) {
+                    definitions.push(json!({"type":"function","function":{"name":"recall_memory","description":"Read project notes. Optional substring query.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}));
+                }
                 if !self.plan && write {
                     definitions.push(json!({"type":"function","function":{"name":"remember","description":"Save a project note for future sessions.","parameters":{"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}}}));
                 }
@@ -1454,13 +1458,14 @@ impl Engine {
                 let start = messages.len();
                 messages.resize(start + pending.len(), Value::Null);
                 let (history, slots) = messages.split_at_mut(start);
-                futures_util::future::try_join_all(
+                let batches = futures_util::future::try_join_all(
                     pending
                         .into_iter()
                         .zip(slots)
                         .map(|(call, slot)| execute(call, None, history, slot)),
                 )
                 .await?;
+                attachments.extend(batches.into_iter().flatten());
             } else {
                 for call in pending {
                     messages.push(Value::Null);
