@@ -29,11 +29,26 @@ fn over_budget(history: &[Value], bytes: usize) -> bool {
     }
     let mut units = 0usize;
     for message in history {
-        for c in message.to_string().chars() {
-            units += if c.is_ascii() { 1 } else { 4 };
-            if units >= bytes {
-                return true;
+        let count_str = |text: &str, units: &mut usize| -> bool {
+            for c in text.chars() {
+                *units += if c.is_ascii() { 1 } else { 4 };
+                if *units >= bytes {
+                    return true;
+                }
             }
+            false
+        };
+        if let Some(obj) = message.as_object() {
+            for (k, v) in obj {
+                if matches!(k.as_str(), "lyon_thinking" | "lyon_elapsed_ms") {
+                    continue;
+                }
+                if count_str(k, &mut units) || count_str(&v.to_string(), &mut units) {
+                    return true;
+                }
+            }
+        } else if count_str(&message.to_string(), &mut units) {
+            return true;
         }
     }
     false
@@ -1416,7 +1431,7 @@ impl Engine {
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
                                  slot: &mut Value|
-                   -> Result<Vec<Value>> {
+                   -> Result<(bool, Vec<Value>)> {
                 let call = Call::parse(&args);
                 let title = tool_title(&name, &call, key);
                 progress
@@ -1584,13 +1599,13 @@ impl Engine {
                         preview,
                     })
                     .await?;
-                Ok(images)
+                Ok((ok, images))
             };
             let batch_signatures: Vec<(String, String)> = pending
                 .iter()
                 .map(|(_, name, args)| (name.clone(), args.clone()))
                 .collect();
-            let batch_start = messages.len();
+            let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             if parallel {
                 let start = messages.len();
                 messages.resize(start + pending.len(), Value::Null);
@@ -1602,32 +1617,28 @@ impl Engine {
                         .map(|(call, slot)| execute(call, None, history, slot)),
                 )
                 .await?;
-                attachments.extend(batches.into_iter().flatten());
+                for (ok, imgs) in batches {
+                    batch_ok.push(ok);
+                    attachments.extend(imgs);
+                }
             } else {
                 for call in pending {
                     messages.push(Value::Null);
                     let (slot, history) = messages.split_last_mut().unwrap();
-                    attachments.extend(execute(call, registry.as_deref(), history, slot).await?);
+                    let (ok, imgs) = execute(call, registry.as_deref(), history, slot).await?;
+                    batch_ok.push(ok);
+                    attachments.extend(imgs);
                 }
             }
-            let batch_results = &messages[batch_start..];
             let mut max_failed_repeat = 0usize;
-            for (sig, res) in batch_signatures.into_iter().zip(batch_results.iter()) {
-                let failed = res["content"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("error:"));
-                if failed {
+            for (sig, ok) in batch_signatures.into_iter().zip(batch_ok.iter().copied()) {
+                if !ok {
                     let count = call_repeats.entry(sig).or_insert(0);
                     *count += 1;
                     max_failed_repeat = max_failed_repeat.max(*count);
                 }
             }
-            let all_errors = !batch_results.is_empty()
-                && batch_results.iter().all(|m| {
-                    m["content"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("error:"))
-                });
+            let all_errors = !batch_ok.is_empty() && batch_ok.iter().all(|&ok| !ok);
             if all_errors {
                 consecutive_errors += 1;
             } else {
@@ -2827,6 +2838,16 @@ mod tests {
         assert!(!over_budget(&[json!("abcdef")], 9));
         assert!(over_budget(&[json!("中文")], 9));
         assert!(!over_budget(&[json!("中文")], 0));
+        // Local display metadata (`lyon_thinking`, `lyon_elapsed_ms`) must not inflate budget.
+        assert!(!over_budget(
+            &[json!({
+                "role": "assistant",
+                "content": "ok",
+                "lyon_thinking": "思".repeat(5000),
+                "lyon_elapsed_ms": 12345
+            })],
+            100
+        ));
     }
 
     #[tokio::test]

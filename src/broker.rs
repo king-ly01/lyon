@@ -196,20 +196,22 @@ struct HostSnapshot {
     queued: usize,
     busy: bool,
     pending_approval: Option<(u64, String, String)>,
-    turn_events: VecDeque<WireEvent>,
+    turn_events: VecDeque<(u64, WireEvent)>,
 }
 
 struct BrokerState {
     session_id: String,
     token: String,
-    tx: broadcast::Sender<WireEvent>,
+    tx: broadcast::Sender<(u64, WireEvent)>,
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
     snapshot: Mutex<HostSnapshot>,
+    next_seq: AtomicU64,
 }
 
 pub struct SessionHost {
     session_id: String,
     descriptor: PathBuf,
+    _lock_file: std::fs::File,
     token: String,
     state: Arc<BrokerState>,
     cmd_rx: mpsc::UnboundedReceiver<RemoteCommand>,
@@ -242,6 +244,7 @@ impl SessionHost {
         if !valid_session_id(session_id) {
             return None;
         }
+        let lock_file = try_lock_host(&descriptor)?;
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .ok()?;
@@ -255,6 +258,7 @@ impl SessionHost {
             tx,
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
+            next_seq: AtomicU64::new(1),
         });
         let router = Router::new()
             .route("/health", get(health_handler))
@@ -283,6 +287,7 @@ impl SessionHost {
         Some(Self {
             session_id: session_id.to_owned(),
             descriptor,
+            _lock_file: lock_file,
             token,
             state,
             cmd_rx,
@@ -300,6 +305,7 @@ impl SessionHost {
     }
 
     pub fn publish(&self, event: WireEvent) {
+        let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut snap) = self.state.snapshot.lock() {
             match &event {
                 WireEvent::State {
@@ -313,7 +319,7 @@ impl SessionHost {
                 }
                 WireEvent::Prompt { .. } => {
                     snap.turn_events.clear();
-                    snap.turn_events.push_back(event.clone());
+                    snap.turn_events.push_back((seq, event.clone()));
                 }
                 WireEvent::TurnDone => {
                     snap.busy = false;
@@ -336,7 +342,7 @@ impl SessionHost {
                     if snap.turn_events.len() >= RING_LIMIT {
                         snap.turn_events.pop_front();
                     }
-                    snap.turn_events.push_back(event.clone());
+                    snap.turn_events.push_back((seq, event.clone()));
                 }
                 WireEvent::HostClosing => {
                     snap.busy = false;
@@ -344,7 +350,7 @@ impl SessionHost {
                 }
             }
         }
-        let _ = self.state.tx.send(event);
+        let _ = self.state.tx.send((seq, event));
     }
 
     pub fn try_recv(&mut self) -> Option<RemoteCommand> {
@@ -354,7 +360,8 @@ impl SessionHost {
 
 impl Drop for SessionHost {
     fn drop(&mut self) {
-        let _ = self.state.tx.send(WireEvent::HostClosing);
+        let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.state.tx.send((seq, WireEvent::HostClosing));
         self.server.abort();
         // Only remove the descriptor if it still belongs to us.
         if let Some((_, existing_token)) = read_descriptor(&self.descriptor, &self.session_id)
@@ -492,6 +499,7 @@ async fn stream_events(
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     let mut data_lines = Vec::new();
+    let mut last_seq: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.ok()?;
         buf.extend_from_slice(&chunk);
@@ -505,12 +513,20 @@ async fn stream_events(
                 if !data_lines.is_empty() {
                     let joined = data_lines.join("\n");
                     data_lines.clear();
-                    if let Ok(val) = serde_json::from_str::<Value>(&joined)
-                        && let Some(ev) = WireEvent::from_json(&val)
-                    {
-                        let closing = matches!(ev, WireEvent::HostClosing);
-                        if tx.send(ev).is_err() || closing {
-                            return Some(());
+                    if let Ok(val) = serde_json::from_str::<Value>(&joined) {
+                        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                        if seq > 0 && seq <= last_seq {
+                            continue;
+                        }
+                        if seq > 0 {
+                            last_seq = seq;
+                        }
+                        let payload = val.get("event").unwrap_or(&val);
+                        if let Some(ev) = WireEvent::from_json(payload) {
+                            let closing = matches!(ev, WireEvent::HostClosing);
+                            if tx.send(ev).is_err() || closing {
+                                return Some(());
+                            }
                         }
                     }
                 }
@@ -559,20 +575,26 @@ async fn events_handler(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let mut rx = state.tx.subscribe();
-    let replay: Vec<WireEvent> = if let Ok(snap) = state.snapshot.lock() {
+    let replay: Vec<(u64, WireEvent)> = if let Ok(snap) = state.snapshot.lock() {
         let mut list = Vec::with_capacity(snap.turn_events.len() + 2);
-        list.push(WireEvent::State {
-            status: snap.status.clone(),
-            queued: snap.queued,
-            busy: snap.busy,
-        });
+        list.push((
+            0,
+            WireEvent::State {
+                status: snap.status.clone(),
+                queued: snap.queued,
+                busy: snap.busy,
+            },
+        ));
         list.extend(snap.turn_events.iter().cloned());
         if let Some((id, name, summary)) = &snap.pending_approval {
-            list.push(WireEvent::ApprovalRequested {
-                id: *id,
-                name: name.clone(),
-                summary: summary.clone(),
-            });
+            list.push((
+                0,
+                WireEvent::ApprovalRequested {
+                    id: *id,
+                    name: name.clone(),
+                    summary: summary.clone(),
+                },
+            ));
         }
         list
     } else {
@@ -584,23 +606,30 @@ async fn events_handler(
 }
 
 fn async_stream_events(
-    replay: Vec<WireEvent>,
-    rx: &mut broadcast::Receiver<WireEvent>,
+    replay: Vec<(u64, WireEvent)>,
+    rx: &mut broadcast::Receiver<(u64, WireEvent)>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
     let mut rx = rx.resubscribe();
     let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     tokio::spawn(async move {
-        for ev in replay {
-            let item = SseEvent::default().data(ev.to_json().to_string());
+        let mut last_replayed = 0u64;
+        for (seq, ev) in replay {
+            last_replayed = last_replayed.max(seq);
+            let frame = json!({ "seq": seq, "event": ev.to_json() });
+            let item = SseEvent::default().data(frame.to_string());
             if tx.send(Ok(item)).is_err() {
                 return;
             }
         }
         loop {
             match rx.recv().await {
-                Ok(ev) => {
+                Ok((seq, ev)) => {
+                    if seq > 0 && seq <= last_replayed {
+                        continue;
+                    }
                     let closing = matches!(ev, WireEvent::HostClosing);
-                    let item = SseEvent::default().data(ev.to_json().to_string());
+                    let frame = json!({ "seq": seq, "event": ev.to_json() });
+                    let item = SseEvent::default().data(frame.to_string());
                     if tx.send(Ok(item)).is_err() || closing {
                         return;
                     }
@@ -628,6 +657,9 @@ async fn prompt_handler(
     };
     if text.trim().is_empty() {
         return StatusCode::BAD_REQUEST;
+    }
+    if state.snapshot.lock().is_ok_and(|snap| snap.queued >= 8) {
+        return StatusCode::TOO_MANY_REQUESTS;
     }
     let _ = state.cmd_tx.send(RemoteCommand::Submit {
         prompt: text.to_owned(),
@@ -709,6 +741,22 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn try_lock_host(descriptor: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = descriptor.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_path = descriptor.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 fn random_token() -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -720,12 +768,9 @@ fn random_token() -> String {
     hasher.update(nanos.to_le_bytes());
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-    #[cfg(unix)]
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-            hasher.update(buf);
-        }
+    let mut os_bytes = [0u8; 32];
+    if fill_os_random(&mut os_bytes) {
+        hasher.update(os_bytes);
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -733,6 +778,36 @@ fn random_token() -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, buf))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    status == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
 }
 
 #[cfg(test)]

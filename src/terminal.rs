@@ -2390,7 +2390,7 @@ impl State {
                 }
             }
             KeyCode::Char('1') => {
-                if self.approval_in_grace() {
+                if guarded {
                     Action::None
                 } else {
                     Action::Approve(crate::engine::Decision::Once)
@@ -5017,9 +5017,38 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     out.restore()?;
                     reply.finish(&mut out)?;
                     match chat.runtime.block_on(&mut active.task) {
-                        Ok(Err(error)) if error != "已取消" => failure(&mut out, &error)?,
-                        Err(e) if !e.is_cancelled() => failure(&mut out, &e.to_string())?,
-                        _ => line(&mut out, crate::t!("已取消当前任务。"))?,
+                        Ok(Err(error)) if error != "已取消" => {
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker.publish(crate::broker::WireEvent::Error {
+                                    text: error.clone(),
+                                });
+                            }
+                            failure(&mut out, &error)?;
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            let msg = e.to_string();
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker
+                                    .publish(crate::broker::WireEvent::Error { text: msg.clone() });
+                            }
+                            failure(&mut out, &msg)?;
+                        }
+                        _ => {
+                            let msg = crate::t!("已取消当前任务。").to_owned();
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker
+                                    .publish(crate::broker::WireEvent::Line { text: msg.clone() });
+                            }
+                            line(&mut out, &msg)?;
+                        }
+                    }
+                    if let SessionPeer::Host {
+                        broker,
+                        pending_approval_id,
+                    } = &mut peer
+                    {
+                        *pending_approval_id = None;
+                        broker.publish(crate::broker::WireEvent::TurnDone);
                     }
                     state.status.clear();
                     state.clear_approval();
