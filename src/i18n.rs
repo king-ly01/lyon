@@ -387,7 +387,22 @@ mod tests {
     #[test]
     fn every_table_is_sorted_has_the_shared_key_list_and_matching_placeholders() {
         let reference: Vec<&str> = zh_tw::ZH_TW.iter().map(|row| row.0).collect();
-        assert!(!reference.is_empty());
+        for key in [
+            "发现新版本 Lyon v{}（当前 v{}）",
+            "包含重要修复",
+            "立即更新",
+            "本次跳过",
+            "忽略此版本",
+            "正在下载并校验更新…",
+            "下载并校验 SHA-256，原子替换当前程序",
+            "下次启动再提醒",
+            "直到有更新版本发布",
+        ] {
+            assert!(
+                reference.contains(&key),
+                "missing update translation: {key}"
+            );
+        }
         for (lang, rows) in [
             ("zh_tw", zh_tw::ZH_TW),
             ("en", en::EN),

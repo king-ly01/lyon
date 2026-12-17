@@ -79,7 +79,7 @@ def tty():
 
 def plain_approval(binary, server):
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
                    NO_COLOR='1', LYON_RUST_MODEL='fixture',
                    LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1')
         master, slave = pty.openpty()
@@ -119,7 +119,7 @@ def check(binary, server, mode):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         base = f'http://127.0.0.1:{server.server_port}/v1'
-        env = dict(HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
                    LYON_RUST_MODEL='initial', LYON_RUST_BASE_URL=base)
         config = root / '.config/lyon-rust'
         config.mkdir(parents=True)

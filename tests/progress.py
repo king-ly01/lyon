@@ -102,7 +102,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 def run(root, server):
     binary = str(Path(sys.argv[1]).resolve())
-    env = dict(HOME=str(root), PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8',
+    env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=str(root), PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8',
                LYON_RUST_MODEL='fixture', LYON_RUST_API_KEY='fixture-credential',
                LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1',
                LYON_RUST_STORE=str(root / 'store.db'))

@@ -4,18 +4,18 @@
 //! unpacked in memory before anything on disk changes, and the executable itself is
 //! swapped in one rename.
 
-use crate::Result;
+use crate::{Result, platform};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use reqwest::{Client, Response, Url, redirect::Policy};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -36,6 +36,129 @@ const BINARY_LIMIT: usize = 256 * 1024 * 1024;
 const SUMS: &str = "SHA256SUMS";
 
 type Version = (u64, u64, u64);
+
+pub(crate) struct UpdateNotice {
+    pub latest_version: String,
+    pub recommended: bool,
+}
+
+fn cache_path() -> Result<PathBuf> {
+    Ok(platform::config_root()?.join("update-check.json"))
+}
+
+fn read_cache(path: &Path) -> Result<Value> {
+    let Some(file) = platform::open_config(path)? else {
+        return Ok(json!({}));
+    };
+    let mut bytes = Vec::new();
+    file.take(RELEASES_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|value| bytes.len() <= RELEASES_LIMIT && value.is_object())
+        .unwrap_or_else(|| json!({})))
+}
+
+fn version_text(tag: &str) -> Option<&str> {
+    parse_version(tag)?;
+    Some(tag.strip_prefix('v').unwrap_or(tag))
+}
+
+pub(crate) fn save_skipped_version(version: &str) -> Result<()> {
+    save_skip(&cache_path()?, version)
+}
+
+fn save_skip(path: &Path, version: &str) -> Result<()> {
+    let _lock = platform::config_lock(path)?;
+    let mut cache = read_cache(path)?;
+    cache["skipped_version"] =
+        json!(version_text(version).ok_or_else(|| crate::t!("无法解析版本信息"))?);
+    platform::atomic_config(path, &serde_json::to_vec(&cache)?)
+}
+
+fn disabled(ci: Option<OsString>, opt_out: Option<OsString>) -> bool {
+    ci.is_some_and(|value| !value.is_empty()) || opt_out.is_some_and(|value| value == "1")
+}
+
+pub(crate) async fn startup_check() -> Option<UpdateNotice> {
+    if disabled(
+        std::env::var_os("CI"),
+        std::env::var_os("LYON_RUST_NO_UPDATE_CHECK"),
+    ) {
+        return None;
+    }
+    let now = UNIX_EPOCH.elapsed().ok()?.as_secs();
+    startup_at(&cache_path().ok()?, now, async {
+        let client = Client::builder()
+            .user_agent(format!("lyon-rust/{CURRENT}"))
+            .https_only(true)
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()
+            .ok()?;
+        let bytes = fetch(&client, &address(RELEASES).ok()?, RELEASES_LIMIT)
+            .await
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })
+    .await
+}
+
+async fn startup_at(
+    path: &Path,
+    now: u64,
+    fetch_latest: impl Future<Output = Option<Value>>,
+) -> Option<UpdateNotice> {
+    let mut cache = read_cache(path).ok()?;
+    let fresh = cache["checked_at"]
+        .as_u64()
+        .and_then(|at| now.checked_sub(at))
+        .is_some_and(|age| age < 3600);
+    if !fresh
+        || cache["latest_version"]
+            .as_str()
+            .and_then(version_text)
+            .is_none()
+    {
+        let release = fetch_latest.await?;
+        let latest = version_text(release["tag_name"].as_str()?)?;
+        let body = release["body"].as_str().unwrap_or_default();
+        let min_version = body.lines().find_map(|line| {
+            let line = line
+                .trim()
+                .trim_start_matches("<!--")
+                .trim_end_matches("-->")
+                .trim();
+            let value = line
+                .strip_prefix("min_version")?
+                .trim_start()
+                .strip_prefix([':', '='])?;
+            version_text(value.trim())
+        });
+        let _lock = platform::config_lock(path).ok()?;
+        let current_cache = read_cache(path).ok()?;
+        cache = json!({
+            "checked_at": now,
+            "latest_version": latest,
+            "skipped_version": current_cache["skipped_version"].as_str().and_then(version_text),
+            "notice": body.lines().next().unwrap_or_default().trim(),
+            "min_version": min_version,
+        });
+        platform::atomic_config(path, &serde_json::to_vec(&cache).ok()?).ok()?;
+    }
+    let latest_version = version_text(cache["latest_version"].as_str()?)?;
+    let current = parse_version(CURRENT)?;
+    let latest = parse_version(latest_version)?;
+    let recommended = cache["min_version"]
+        .as_str()
+        .and_then(parse_version)
+        .is_some_and(|min| current < min);
+    let skipped = cache["skipped_version"].as_str().and_then(parse_version) == Some(latest);
+    (latest > current && (recommended || !skipped)).then(|| UpdateNotice {
+        latest_version: latest_version.to_owned(),
+        recommended,
+    })
+}
 
 /// The newest release, relative to this build.
 #[derive(Debug)]
@@ -63,7 +186,7 @@ pub async fn check() -> Result<Status> {
 }
 
 /// Installs the newest release over the running executable; the message for the user.
-pub async fn install() -> Result<String> {
+pub async fn install_latest() -> Result<String> {
     let exe = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
     run(client(true)?, true, RELEASES, &exe, true).await
 }
@@ -100,7 +223,8 @@ pub(crate) async fn run(
         ));
     }
     install_release(&client, releases.scheme(), &release, exe).await?;
-    Ok(crate::t!("已更新至 Lyon {}，重启 lyon 后生效", release.tag))
+    let tag = format!("v{}", release.tag.trim_start_matches('v'));
+    Ok(crate::t!("已更新至 Lyon {}，重启 lyon 后生效", tag))
 }
 
 /// Downloads the release's `SHA256SUMS` and the asset for this platform into temporary
@@ -505,7 +629,6 @@ impl Drop for Temporary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::{
         net::{TcpListener, TcpStream},
         sync::{Arc, Mutex},
@@ -629,6 +752,101 @@ mod tests {
 
     fn sums(asset: &str, archive: &[u8]) -> Vec<u8> {
         format!("{:x}  {asset}\n", Sha256::digest(archive)).into_bytes()
+    }
+
+    #[test]
+    fn startup_opt_out_requires_nonempty_ci_or_exact_one() {
+        assert!(!disabled(None, None));
+        assert!(!disabled(Some("".into()), Some("true".into())));
+        assert!(disabled(Some("false".into()), None));
+        assert!(disabled(None, Some("1".into())));
+    }
+
+    #[tokio::test]
+    async fn startup_cache_expires_after_an_hour_and_honors_skip_unless_below_minimum() {
+        let dir = scratch();
+        let path = dir.join("update-check.json");
+        let no_request = || async { panic!("unexpected release request") };
+        let notice = startup_at(&path, 5000, async {
+            Some(json!({"tag_name":"v9.0.0", "body":"Changes\r\nmin_version: 0.0.1"}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(notice.latest_version, "9.0.0");
+        assert!(!notice.recommended);
+        assert_eq!(
+            startup_at(&path, 8599, no_request())
+                .await
+                .unwrap()
+                .latest_version,
+            "9.0.0"
+        );
+        save_skip(&path, "9.0.0").unwrap();
+        assert!(startup_at(&path, 8599, no_request()).await.is_none());
+        let cache = read_cache(&path).unwrap();
+        assert_eq!(cache["checked_at"], 5000);
+        assert_eq!(cache["notice"], "Changes");
+        assert_eq!(cache["skipped_version"], "9.0.0");
+        assert!(startup_at(&path, 8600, async { None }).await.is_none());
+        assert_eq!(read_cache(&path).unwrap(), cache);
+        let notice = startup_at(&path, 8600, async {
+            Some(json!({"tag_name":"9.0.0", "body":"Fixes\nmin_version: v8.0.0"}))
+        })
+        .await
+        .unwrap();
+        assert!(notice.recommended);
+        assert!(
+            startup_at(&path, 8601, no_request())
+                .await
+                .unwrap()
+                .recommended
+        );
+        assert_eq!(read_cache(&path).unwrap()["skipped_version"], "9.0.0");
+        assert!(
+            startup_at(&path, 12200, async { Some(json!({"tag_name":CURRENT})) })
+                .await
+                .is_none()
+        );
+        assert!(startup_at(&path, 12201, no_request()).await.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_a_skip_saved_during_the_request() {
+        let dir = scratch();
+        let path = dir.join("update-check.json");
+        let notice = startup_at(&path, 5000, async {
+            save_skip(&path, "9.0.0").unwrap();
+            Some(json!({"tag_name":"v9.0.0"}))
+        })
+        .await;
+        assert!(notice.is_none());
+        assert_eq!(read_cache(&path).unwrap()["skipped_version"], "9.0.0");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_and_skip_refuse_symbolic_and_hard_links() {
+        let dir = scratch();
+        let path = dir.join("update-check.json");
+        let target = dir.join("target");
+        fs::write(&target, b"untouched").unwrap();
+        for link in [
+            std::os::unix::fs::symlink::<&PathBuf, &PathBuf>,
+            fs::hard_link,
+        ] {
+            link(&target, &path).unwrap();
+            assert!(
+                startup_at(&path, 5000, async { panic!("unexpected release request") })
+                    .await
+                    .is_none()
+            );
+            assert!(save_skip(&path, "9.0.0").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"untouched");
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -834,7 +1052,7 @@ mod tests {
         let (requests, handle) = serve(
             listener,
             vec![
-                ("200 OK", String::new(), release(&base, "v9.9.9")),
+                ("200 OK", String::new(), release(&base, "9.9.9")),
                 ("200 OK", String::new(), sums(asset, &archive)),
                 ("200 OK", String::new(), archive.clone()),
             ],

@@ -302,6 +302,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
 
 #[derive(Default)]
 struct State {
+    update: StartupUpdate,
     draft: String,
     selected: usize,
     live: bool,
@@ -1545,7 +1546,98 @@ impl PermissionPanel {
     }
 }
 
+#[derive(Default)]
+enum StartupUpdate {
+    #[default]
+    Done,
+    Checking(tokio::task::JoinHandle<Option<crate::update::UpdateNotice>>),
+    Pending(crate::update::UpdateNotice),
+    Prompt {
+        notice: crate::update::UpdateNotice,
+        selected: usize,
+        page: usize,
+    },
+    Installing(tokio::task::JoinHandle<Result<String>>),
+}
+
+impl StartupUpdate {
+    fn poll(&mut self, runtime: &tokio::runtime::Handle) -> Option<Result<String>> {
+        match self {
+            Self::Checking(task) if task.is_finished() => {
+                *self = runtime
+                    .block_on(task)
+                    .ok()
+                    .flatten()
+                    .map_or(Self::Done, Self::Pending);
+                None
+            }
+            Self::Installing(task) if task.is_finished() => {
+                let result = runtime
+                    .block_on(task)
+                    .unwrap_or_else(|error| Err(error.into()));
+                *self = Self::Done;
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
+    fn prompting(&self) -> bool {
+        matches!(self, Self::Prompt { .. })
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Action {
+        let Self::Prompt {
+            notice,
+            selected,
+            page,
+        } = self
+        else {
+            return Action::None;
+        };
+        if key.kind != KeyEventKind::Press
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::None;
+        }
+        let choice = match key.code {
+            KeyCode::Up => {
+                *selected = (*selected + 2) % 3;
+                return Action::None;
+            }
+            KeyCode::Down => {
+                *selected = (*selected + 1) % 3;
+                return Action::None;
+            }
+            KeyCode::PageUp => {
+                *page = page.saturating_sub(1);
+                return Action::None;
+            }
+            KeyCode::PageDown => {
+                *page = page.saturating_add(1);
+                return Action::None;
+            }
+            KeyCode::Enter => *selected,
+            KeyCode::Char('1') => 0,
+            KeyCode::Char('2') | KeyCode::Esc => 1,
+            KeyCode::Char('3') => 2,
+            _ => return Action::None,
+        };
+        let action = match choice {
+            0 => Action::InstallUpdate,
+            2 => Action::IgnoreUpdate(notice.latest_version.clone()),
+            _ => Action::None,
+        };
+        *self = Self::Done;
+        action
+    }
+}
+
 enum Action {
+    InstallUpdate,
+    IgnoreUpdate(String),
     None,
     Preview(String),
     Run(Command),
@@ -1661,6 +1753,33 @@ impl Ranks {
 }
 
 impl State {
+    fn show_update(&mut self, busy: bool) -> bool {
+        if !matches!(self.update, StartupUpdate::Pending(_))
+            || busy
+            || !self.draft.is_empty()
+            || self.history_at.is_some()
+            || self.scroll.is_some()
+            || self.approval.is_some()
+            || self.question.is_some()
+            || self.search.is_some()
+            || self.picker.is_some()
+            || self.connect.is_some()
+            || self.mcp.is_some()
+            || self.permissions.is_some()
+        {
+            return false;
+        }
+        let StartupUpdate::Pending(notice) = std::mem::take(&mut self.update) else {
+            unreachable!()
+        };
+        self.update = StartupUpdate::Prompt {
+            notice,
+            selected: 0,
+            page: 0,
+        };
+        true
+    }
+
     fn parse<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> {
         parse(text, self.commands())
     }
@@ -1874,7 +1993,7 @@ impl State {
             }
             return;
         }
-        if self.approval.is_some() || self.question.is_some() {
+        if self.approval.is_some() || self.question.is_some() || self.update.prompting() {
             return;
         }
         self.completed = false;
@@ -2244,6 +2363,9 @@ impl State {
         }
         if self.question.is_some() {
             return self.answer(key);
+        }
+        if self.update.prompting() {
+            return self.update.key(key);
         }
         if let Some(wizard) = &mut self.connect {
             return match wizard.key(key, &mut self.selected) {
@@ -3710,6 +3832,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     transcript(&mut out, &String::from_utf8(banner)?)?;
     let mut state = State {
         live: true,
+        update: StartupUpdate::Checking(chat.runtime.spawn(crate::update::startup_check())),
         tools: chat.settings.tools.clone(),
         scrollable: color && mode == Mode::Alternate,
         catalog: Catalog::load(&chat.settings.root, chat.settings.tools.as_ref()),
@@ -3737,6 +3860,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let mut redraw = input_changed
             || state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading);
+        if let Some(result) = state.update.poll(&chat.runtime) {
+            close_menu(&mut out, &mut state)?;
+            out.restore()?;
+            reply.interrupt(&mut out)?;
+            update_result(&mut out, result)?;
+            redraw = true;
+        }
         if discovery.as_ref().is_some_and(|task| task.is_finished()) {
             close_menu(&mut out, &mut state)?;
             out.restore()?;
@@ -3862,6 +3992,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         }
         if !pending.is_empty()
             && queue.len() < 8
+            && !state.update.prompting()
             && state.picker.is_none()
             && state.approval.is_none()
             && state.question.is_none()
@@ -3887,6 +4018,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if state.mcp.is_some() {
             redraw |= harvest_mcp(&mut state);
         }
+        redraw |= state.show_update(
+            running.is_some() || !queue.is_empty() || discovery.is_some() || !pending.is_empty(),
+        );
         if redraw {
             if running.is_none() {
                 state.idle = crate::idle_label(Some(chat));
@@ -3938,6 +4072,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.kind != KeyEventKind::Release =>
             {
+                if state.update.prompting() {
+                    state.update = StartupUpdate::Done;
+                    continue;
+                }
                 if state.approval.is_none()
                     && (state.mcp.take().is_some() || state.permissions.take().is_some())
                 {
@@ -4020,7 +4158,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 action
             }
-            Event::Mouse(_) if state.approval.is_some() || state.question.is_some() => Action::None,
+            Event::Mouse(_)
+                if state.approval.is_some()
+                    || state.question.is_some()
+                    || state.update.prompting() =>
+            {
+                Action::None
+            }
             Event::Paste(text) => {
                 if scrolled {
                     state.scroll = None;
@@ -4066,6 +4210,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let busy = running.is_some() || !queue.is_empty();
         let result: Result<()> = (|| {
             match action {
+                Action::InstallUpdate => {
+                    line(&mut out, crate::t!("正在下载并校验更新…"))?;
+                    state.update = StartupUpdate::Installing(
+                        chat.runtime.spawn(crate::update::install_latest()),
+                    );
+                    return Ok(());
+                }
+                Action::IgnoreUpdate(version) => {
+                    return crate::update::save_skipped_version(&version);
+                }
                 Action::Approve(decision) => {
                     let Some(crate::engine::Approval {
                         name,
@@ -4194,6 +4348,14 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &crate::t!("会话：{} · {} · 排队 {}", session, state_text, queue.len()),
                     )?;
                     extra(&mut out, chat, "/settings", "", busy)?;
+                }
+                Command::Local("/update") if argument.is_empty() => {
+                    if matches!(state.update, StartupUpdate::Installing(_)) {
+                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
+                    } else {
+                        state.update = StartupUpdate::Done;
+                        extra(&mut out, chat, "/update", "", busy)?;
+                    }
                 }
                 Command::Local("/language") => {
                     language_command(&mut out, &mut state, &argument, color)?;
@@ -5061,6 +5223,13 @@ fn edited(
     }
 }
 
+fn update_result(out: &mut Screen<impl Write>, result: Result<String>) -> io::Result<()> {
+    match result {
+        Ok(message) => line(out, &message),
+        Err(error) => failure(out, &crate::t!("更新失败：{error}", error = error)),
+    }
+}
+
 fn line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     transcript(out, &styled(&format!("· {}", safe(text)), "2", out.color))
 }
@@ -5378,6 +5547,15 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
     if state.approval.is_some() || out.column != 0 {
         return out.flush();
     }
+    if let Some((view, items)) = update_view(state, usize::MAX) {
+        writeln!(out, "\r\n{}\r", view.page)?;
+        for (index, (name, note)) in items.iter().enumerate() {
+            let mark = if index == view.selected { '>' } else { ' ' };
+            writeln!(out, "{mark} {name}  {note}\r")?;
+        }
+        write!(out, "{}\r\n", view.hint)?;
+        return out.flush();
+    }
     if let Some(text) = &state.question_input {
         // The custom answer being typed, in place of the prompt.
         let text = clip(text, out.width.saturating_sub(2));
@@ -5451,14 +5629,8 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     let (columns, rows) = terminal::size()?;
     let width = columns.saturating_sub(1) as usize;
     let approval = approval_view(state, width);
-    // The question replaces the prompt like the approval does; never both at once.
-    let mut question: Option<(ListView, Vec<(String, String)>)> = None;
-    if approval.is_none()
-        && let Some(view) = question_view(state, width)
-    {
-        question = Some((view, state.question_rows()));
-    }
-    let list = approval.is_some() || question.is_some();
+    let prompt = choice_view(state, width);
+    let list = approval.is_some() || prompt.is_some();
     let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
         state.selected = state.selected.min(entries.len() - 1);
@@ -5467,7 +5639,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     let size = page_size(rows);
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
-    let height = match (&approval, &question) {
+    let height = match (&approval, &prompt) {
         (Some(_), _) => list_height(APPROVAL_CHOICES.len(), rows),
         (_, Some((_, items))) => list_height(items.len(), rows),
         _ => (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2)),
@@ -5499,7 +5671,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     if let Some(view) = &approval {
         return approval_rows(out, view, color, state.display_theme(), rows, width);
     }
-    if let Some((view, items)) = &question {
+    if let Some((view, items)) = &prompt {
         return list_rows(out, view, items, color, state.display_theme(), rows, width);
     }
     let (mut hint, mut right) = if let Some(search) = &state.search {
@@ -5647,7 +5819,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     out.restore()?;
     let color = out.color;
     let (columns, rows) = terminal::size()?;
-    let list = state.approval.is_some() || state.question.is_some();
+    let list = state.approval.is_some() || state.question.is_some() || state.update.prompting();
     let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
         state.selected = state.selected.min(entries.len() - 1);
@@ -5674,8 +5846,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
         return approval_inline(out, view, color, state.display_theme(), width);
     }
-    if let Some(view) = question_view(state, width) {
-        let items = state.question_rows();
+    if let Some((view, items)) = choice_view(state, width) {
         let height = items.len() as u16 + 1;
         out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
         return list_inline(out, &view, &items, color, state.display_theme(), width);
@@ -5982,6 +6153,53 @@ fn approval_decision(row: usize) -> crate::engine::Decision {
         1 => crate::engine::Decision::Session,
         _ => crate::engine::Decision::Deny,
     }
+}
+
+type ChoiceView = (ListView, Vec<(String, String)>);
+
+fn choice_view(state: &mut State, width: usize) -> Option<ChoiceView> {
+    question_view(state, width)
+        .map(|view| (view, state.question_rows()))
+        .or_else(|| update_view(state, width))
+}
+
+fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
+    let StartupUpdate::Prompt {
+        notice,
+        selected,
+        page,
+    } = &mut state.update
+    else {
+        return None;
+    };
+    let mut header = crate::t!(
+        "发现新版本 Lyon v{}（当前 v{}）",
+        notice.latest_version,
+        env!("CARGO_PKG_VERSION")
+    );
+    if notice.recommended {
+        header.push_str(" · ");
+        header.push_str(crate::t!("包含重要修复"));
+    }
+    let items = vec![
+        (
+            format!("1. {}", crate::t!("立即更新")),
+            crate::t!("下载并校验 SHA-256，原子替换当前程序").to_owned(),
+        ),
+        (
+            format!("2. {}", crate::t!("本次跳过")),
+            crate::t!("下次启动再提醒").to_owned(),
+        ),
+        (
+            format!("3. {}", crate::t!("忽略此版本")),
+            crate::t!("直到有更新版本发布").to_owned(),
+        ),
+    ];
+    let hint = question_hint(false, items.len(), false);
+    Some((
+        list_view(&header, page, *selected, &hint, String::new(), width, true),
+        items,
+    ))
 }
 
 /// A list prompt laid out for one width: the highlighted row, the header page on
@@ -6635,6 +6853,156 @@ mod tests {
     use super::*;
     fn key(state: &mut State, code: KeyCode) -> Action {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn pending_update(recommended: bool) -> State {
+        State {
+            update: StartupUpdate::Pending(crate::update::UpdateNotice {
+                latest_version: "1.2.3".into(),
+                recommended,
+            }),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn startup_update_waits_for_idle_without_changing_the_draft() {
+        let mut state = pending_update(false);
+        assert!(!state.show_update(true));
+        state.insert("/up");
+        assert!(!state.show_update(false));
+        assert_eq!(state.draft, "/up");
+        state.fill_draft(String::new());
+        state.search = Some(Search::default());
+        assert!(!state.show_update(false));
+        state.search = None;
+        state.scroll = Some(0);
+        assert!(!state.show_update(false));
+        state.scroll = None;
+        state.picker = Some(Picker::view("test", String::new()));
+        assert!(!state.show_update(false));
+        state.picker = None;
+        assert!(state.show_update(false));
+        state.insert("1");
+        assert!(state.draft.is_empty());
+        assert!(
+            !choice_view(&mut state, 100)
+                .unwrap()
+                .0
+                .page
+                .contains(crate::t!("包含重要修复"))
+        );
+    }
+
+    #[test]
+    fn startup_update_shortcuts_and_wrapping_confirm_once() {
+        use KeyCode::*;
+        for (keys, choice) in [
+            (vec![Char('1')], 1),
+            (vec![Char('2')], 2),
+            (vec![Char('3')], 3),
+            (vec![Esc], 2),
+            (vec![Up, Enter], 3),
+            (vec![Down, Enter], 2),
+            (vec![Up, Down, Enter], 1),
+        ] {
+            let mut state = pending_update(true);
+            assert!(state.show_update(false));
+            let (last, arrows) = keys.split_last().unwrap();
+            for &code in arrows {
+                assert!(matches!(key(&mut state, code), Action::None));
+            }
+            match key(&mut state, *last) {
+                Action::InstallUpdate => assert_eq!(choice, 1),
+                Action::None => assert_eq!(choice, 2),
+                Action::IgnoreUpdate(version) => {
+                    assert_eq!(choice, 3);
+                    assert_eq!(version, "1.2.3");
+                }
+                _ => panic!("unexpected update action"),
+            }
+            assert!(choice_view(&mut state, 100).is_none());
+            assert!(!state.show_update(false));
+        }
+    }
+
+    #[test]
+    fn startup_update_renders_in_both_layouts_and_plain_output() {
+        let mut state = pending_update(true);
+        assert!(state.show_update(false));
+        key(&mut state, KeyCode::Up);
+        let (view, items) = choice_view(&mut state, 100).unwrap();
+        for mode in 0..3 {
+            let mut out = Screen::new(Vec::new(), mode != 2);
+            match mode {
+                0 => list_rows(&mut out, &view, &items, true, Theme::default(), 24, 100),
+                1 => list_inline(&mut out, &view, &items, true, Theme::default(), 100),
+                _ => plain_input(&mut out, &mut state),
+            }
+            .unwrap();
+            let text = String::from_utf8(out.writer).unwrap();
+            for part in [
+                "v1.2.3",
+                env!("CARGO_PKG_VERSION"),
+                crate::t!("包含重要修复"),
+                "SHA-256",
+                "1. ",
+                "2. ",
+                "3. ",
+                "Esc",
+            ] {
+                assert!(text.contains(part), "{text:?}");
+            }
+            assert!(text.contains(if mode == 2 { "> 3." } else { "[3." }));
+        }
+    }
+
+    #[test]
+    fn startup_update_background_tasks_only_report_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut state = State::default();
+        for available in [false, true] {
+            state.update = StartupUpdate::Checking(rt.spawn(async move {
+                available.then(|| crate::update::UpdateNotice {
+                    latest_version: "1.2.3".into(),
+                    recommended: true,
+                })
+            }));
+            assert!(state.update.poll(rt.handle()).is_none());
+            assert!(!state.show_update(false));
+            rt.block_on(tokio::task::yield_now());
+            assert!(state.update.poll(rt.handle()).is_none());
+            assert_eq!(state.show_update(false), available);
+        }
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter),
+            Action::InstallUpdate
+        ));
+        state.update = StartupUpdate::Installing(rt.spawn(async { Ok("installed".into()) }));
+        assert!(state.update.poll(rt.handle()).is_none());
+        assert!(!state.show_update(false));
+        assert!(!matches!(
+            key(&mut state, KeyCode::Char('1')),
+            Action::InstallUpdate
+        ));
+        rt.block_on(tokio::task::yield_now());
+        assert_eq!(
+            state.update.poll(rt.handle()).unwrap().unwrap(),
+            "installed"
+        );
+        assert!(state.update.poll(rt.handle()).is_none());
+    }
+
+    #[test]
+    fn startup_update_displays_install_success_and_failure() {
+        let mut out = Screen::new(Vec::new(), false);
+        update_result(&mut out, Ok("installed".into())).unwrap();
+        update_result(&mut out, Err("checksum mismatch".into())).unwrap();
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(text.contains("· installed"));
+        assert!(text.contains('✗') && text.contains("checksum mismatch"));
     }
 
     #[test]

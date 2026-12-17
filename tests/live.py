@@ -568,17 +568,54 @@ def check_plain_narrow(binary, server, root, env):
         s.close()
 
 
+def check_update(binary, root, env):
+    config = root / '.config' / 'lyon-rust'
+    config.mkdir(parents=True, exist_ok=True)
+    cache = config / 'update-check.json'
+    release = dict(checked_at=int(time.time()), latest_version='99.0.0')
+    cache.write_text(json.dumps(release))
+    env = env.copy()
+    del env['LYON_RUST_NO_UPDATE_CHECK']
+    for mode, keys in [((), '\x1b[B\r'), (('inline',), '3')]:
+        s = Session(binary, root, env, mode)
+        try:
+            frame = ESC.sub('', s.send('', '忽略此版本'))
+            assert '发现新版本 Lyon v99.0.0' in frame, frame
+            assert '1. 立即更新' in frame and '2. 本次跳过' in frame, frame
+            s.send(keys)
+            s.send('/exit\r', '已退出')
+            assert s.proc.wait(timeout=4) == 0
+            skipped = json.loads(cache.read_text()).get('skipped_version')
+            assert skipped == ('99.0.0' if keys == '3' else None), skipped
+        finally:
+            s.close()
+    release = json.loads(cache.read_text())
+    release['min_version'] = '98.0.0'
+    cache.write_text(json.dumps(release))
+    s = Session(binary, root, env)
+    try:
+        s.send('', '包含重要修复')
+        s.send('\x1b')
+        s.send('/exit\r', '已退出')
+        assert s.proc.wait(timeout=4) == 0
+        assert json.loads(cache.read_text()) == release
+    finally:
+        s.close()
+    print('PASS startup update: Alternate ↓ Enter skips once, Inline 3 remembers, min_version overrides, Esc dismisses')
+
+
 def check(binary, server):
     with tempfile.TemporaryDirectory(prefix='lyon-live-') as tmp:
         root = Path(tmp)
         for path in ['src/alpha.rs', 'src/beta.rs', 'docs/readme.md', *(f'src/f{i:02d}' for i in range(1, 9))]:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text('x\n')
-        env = dict(HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
                    LYON_RUST_MODEL='live-test', LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1')
         check_alternate(binary, server, root, env)
         check_inline(binary, server, root, env)
         check_plain_narrow(binary, server, root, dict(env, NO_COLOR='1'))
+        check_update(binary, root, env)
 
 
 with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:

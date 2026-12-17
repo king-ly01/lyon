@@ -1,4 +1,36 @@
-# Lyon 0.12.0 验收记录
+# Lyon 0.13.0 验收记录
+
+## 0.13.0 启动更新检查
+
+### 验收结果（Linux 6.8，2026-12-17）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo check --target x86_64-pc-windows-gnu`、`cargo check --target x86_64-apple-darwin --all-targets` | 通过，零警告。macOS 的 C 依赖用 Zig 交叉编译。两个目标均未在原生系统运行。 |
+| `cargo test --locked` | 344 个单元测试、10 个集成测试通过，0 失败、0 忽略。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.13.0`。 |
+| 发布版离线 PTY | 用 `strace` 让 `connect` 返回 `ENETUNREACH`。无缓存时正常就绪，无错误提示，不写缓存。分别设置 `CI=1`、`LYON_RUST_NO_UPDATE_CHECK=1` 后未观察到 IP 连接尝试。 |
+| 发布版手动安装失败 | 对临时程序副本按 `1`，断网时先显示下载校验提示，再显示更新失败。原程序 SHA-256 不变，`/exit` 正常退出。 |
+| 发布版 Python 验收 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users`、`bench` 共 13 套通过。委派、工作区和用户测试各运行 2000 项。 |
+
+同机交替运行两个发布版各 5 轮，每轮每种模式取 5 个样本。下表给出各轮中位数的中位数和范围。0.13.0 两种模式的各轮中位数均保持在 2 至 3 ms。0.12.0 首轮较慢，不能据此推断提速。
+
+| 冷启动 | 0.12.0 | 0.13.0 |
+|---|---|---|
+| Alternate | 2.4 ms（2.1 至 5.9） | 2.3 ms（2.1 至 2.4） |
+| Inline | 2.3 ms（2.1 至 3.1） | 2.3 ms（2.0 至 2.4） |
+
+### 验收方法
+
+- `src/update.rs` 的测试使用临时配置目录和模拟 Release。首次检查后验证 `notice` 和版本字段。第 3599 秒读取缓存，第 3600 秒重新请求。请求失败时保留原文件。测试还覆盖 `CI`、`LYON_RUST_NO_UPDATE_CHECK=1`、符号链接和硬链接。
+- `src/terminal.rs` 的测试检查任务、草稿、回看和其他面板对弹窗的影响，覆盖 ↑/↓ 循环、Enter、1/2/3 和 Esc。安装测试通过回环服务提供压缩包与 `SHA256SUMS`，检查临时程序替换、校验失败和下载文件清理。
+- `tests/live.py` 在临时 HOME 写入有效缓存，用真实 PTY 操作发布程序。备用屏幕按 ↓ 和 Enter 后不记录忽略版本。Inline 按 3 后检查磁盘上的 `skipped_version`。再提高 `min_version`，确认重新显示「包含重要修复」，按 Esc 后缓存不变。
+- `tests/bench.py` 预置一小时内的当前版本缓存，保留后台任务和缓存读取。冷启动从 `Popen` 返回计到 PTY 首次显示「就绪」。不需要访问 GitHub。
+
+### 独立审查与修复
+
+一轮只读审查发现，并发启动时，较晚返回的检查可能覆盖另一实例刚保存的忽略版本。刷新和忽略操作现在都用 `config_lock` 保护读写。刷新在网络请求结束后加锁，重新读取忽略版本再写入。`startup_preserves_a_skip_saved_during_the_request` 复现该时序并通过。修复后重新运行上表全部检查。
 
 ## 0.12.0 验收结果（Linux 6.8，2026-12-17）
 

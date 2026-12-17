@@ -240,6 +240,8 @@ def environment(root, port):
                "profiles": {"bench": {"base_url": f"http://127.0.0.1:{port}/v1", "model": "bench"}}}
     with open(os.path.join(lyon_config, "profiles.json"), "w", encoding="utf-8") as file:
         json.dump(profile, file)
+    with open(os.path.join(lyon_config, "update-check.json"), "w", encoding="utf-8") as file:
+        json.dump({"checked_at": int(time.time()), "latest_version": "0.13.0"}, file)
     env = {"HOME": places["home"], "XDG_CONFIG_HOME": places["config"],
            "XDG_DATA_HOME": places["data"], "XDG_STATE_HOME": places["state"],
            "XDG_CACHE_HOME": places["cache"], "TMPDIR": places["tmp"],

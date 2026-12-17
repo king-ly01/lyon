@@ -1,6 +1,20 @@
-# Lyon 0.12.0
+# Lyon 0.13.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
+
+## 启动更新提醒
+
+进入交互式聊天后，Lyon 在后台通过 HTTPS 查询 [GitHub 最新发布](https://github.com/king-ly01/lyon/releases/latest)。成功检查后，Lyon 在配置目录的 `update-check.json` 中保存结果，1 小时内直接读取缓存。请求最多等待 4 秒。离线、超时或遇到限流时，Lyon 会静默跳过检查。
+
+发现新版本后，备用屏幕和 `inline` 都会等到界面空闲再显示选择卡片。按 ↑ 或 ↓ 循环选择，按 Enter 确认，也可以直接按数字键。
+
+| 按键 | 操作 |
+|---|---|
+| `1` | **立即更新**。后台下载并核对 SHA-256，原子替换程序。成功后重启 `lyon` 生效。 |
+| `2` 或 `Esc` | **本次跳过**。下次启动再提醒。 |
+| `3` | **忽略此版本**。发布更新版本后再提醒。如果当前版本低于发布说明中的 `min_version: X.Y.Z`，即使已忽略，也会再次提示「包含重要修复」。 |
+
+设置 `LYON_RUST_NO_UPDATE_CHECK=1` 可关闭启动检查。`CI` 非空时以及 `-p`、`--batch`、集群模式下都不会自动检查。仍可手动运行 `/update check` 或 `/update`。
 
 ## 编译与运行
 
@@ -293,7 +307,7 @@ python3 -I tests/mcp.py target/release/lyon-rust
 python3 -I tests/hooks.py target/release/lyon-rust
 python3 -I tests/live.py target/release/lyon-rust
 python3 -I tests/connect.py target/release/lyon-rust
-python3 -I tests/progress.py target/release/lyon-rust target/progress012.txt
+python3 -I tests/progress.py target/release/lyon-rust target/progress013.txt
 python3 -I tests/delegation.py target/release/lyon-rust 2000
 python3 -I tests/workspaces.py target/release/lyon-rust 2000
 python3 -I tests/users.py target/release/lyon-rust 2000

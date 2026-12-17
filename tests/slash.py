@@ -51,7 +51,7 @@ def check(binary, tmux, mode, live):
     label = f"{mode}/{'live' if live else 'preview'}"
     with tempfile.TemporaryDirectory(prefix="lyon-slash-") as directory:
         root = Path(directory)
-        env = dict(HOME=directory, PATH="/usr/bin:/bin", TERM="xterm-256color",
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=directory, PATH="/usr/bin:/bin", TERM="xterm-256color",
                    LANG="C.UTF-8", XDG_CONFIG_HOME=str(root / "config"),
                    XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"))
         # /editor runs this: it records where it ran, appends a line to the draft's file,
@@ -126,7 +126,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.12.0' in initial and permissions in initial, initial
+            assert 'Lyon 0.13.0' in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -257,7 +257,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.12.0" in scrollback, "inline mode must push history into native scrollback"
+                assert "Lyon 0.13.0" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.

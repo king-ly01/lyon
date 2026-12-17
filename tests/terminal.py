@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory() as directory:
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
     proc = subprocess.Popen([sys.argv[1]], stdin=slave, stdout=slave, stderr=slave,
                             cwd=directory, preexec_fn=controlling_tty,
-                            env={'HOME': directory, 'TERM': 'xterm-256color', 'NO_COLOR': '1'})
+                            env={'LYON_RUST_NO_UPDATE_CHECK': '1', 'HOME': directory, 'TERM': 'xterm-256color', 'NO_COLOR': '1'})
     try:
         plain = wait_prompt(master)
         os.write(master, '中文\x1b[Z\r/exit\r'.encode())
@@ -171,7 +171,7 @@ master, slave = pty.openpty()
 before = termios.tcgetattr(slave)
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 process = subprocess.Popen([sys.argv[1]], stdin=slave, stdout=slave, stderr=slave,
-                           env={'TERM': 'xterm-256color', 'HOME': directory}, preexec_fn=controlling_tty)
+                           env={'LYON_RUST_NO_UPDATE_CHECK': '1', 'TERM': 'xterm-256color', 'HOME': directory}, preexec_fn=controlling_tty)
 try:
     wait_prompt(master)
     os.write(master, b"\x03")

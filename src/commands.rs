@@ -978,7 +978,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             Err(error) => Err(crate::t!("更新失败：{error}", error = error).into()),
         },
         "/update" if arg.is_empty() => rt
-            .block_on(crate::update::install())
+            .block_on(crate::update::install_latest())
             .map_err(|error| crate::t!("更新失败：{error}", error = error).into()),
         "/update" => Err(crate::t!("用法：/update 或 /update check").into()),
         "/project" | "/projects" if arg.is_empty() => {

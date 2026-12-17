@@ -63,7 +63,7 @@ def plain(binary):
     with tempfile.TemporaryDirectory() as home:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
-        env = dict(HOME=home, PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8', NO_COLOR='1')
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=home, PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8', NO_COLOR='1')
         config = Path(home) / '.config/lyon-rust/profiles.json'
         config.parent.mkdir(parents=True)
         original = json.dumps({'default': 'missing', 'profiles': {'missing': {
@@ -103,7 +103,7 @@ def run(binary, root, server, mode):
     config = root / 'xdg/lyon-rust'
     path = config / 'profiles.json'
     key_file = config / 'keys/custom.key'
-    env = dict(HOME=str(root), XDG_CONFIG_HOME=str(config.parent), PATH='/usr/bin:/bin',
+    env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=str(root), XDG_CONFIG_HOME=str(config.parent), PATH='/usr/bin:/bin',
                LANG='C.UTF-8', TERM='xterm-256color', MOCK_TOKEN=ENV_KEY)
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 140, 0, 0))
@@ -157,7 +157,7 @@ def run(binary, root, server, mode):
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
-        send('z-last\r', 'Lyon 0.12.0', ready=True)
+        send('z-last\r', 'Lyon 0.13.0', ready=True)
         first = profiles()['default']
         entry = profiles()['profiles'][first]
         assert entry['model'] == 'z-last' and entry['base_url'] == base
