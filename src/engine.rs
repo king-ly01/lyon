@@ -1216,9 +1216,9 @@ impl Engine {
                     READ_TOOLS.contains(&name)
                         || (parent.is_some()
                             && self.isolated_workspace
-                            && write
                             && !plan
-                            && WRITE_TOOLS.contains(&name))
+                            && ((write && WRITE_TOOLS.contains(&name))
+                                || (shell && name == "shell")))
                 })
             });
         }
@@ -1441,11 +1441,32 @@ impl Engine {
                         .unwrap()
                         .contains(&(s.to_owned(), "web".to_owned()))
                 });
-            let is_parallel_safe = |name: &str| -> bool {
+            let write_preapproved = levels.write == Level::Allow
+                || session.is_some_and(|s| {
+                    self.inner
+                        .grants
+                        .lock()
+                        .unwrap()
+                        .contains(&(s.to_owned(), "write".to_owned()))
+                });
+            let is_parallel_read = |name: &str| -> bool {
                 self.hooks.is_empty()
                     && (matches!(name, "read_tasks" | "recall_memory")
                         || (READ_TOOLS.contains(&name) && read_preapproved)
                         || (matches!(name, "web_fetch" | "web_search") && web_preapproved))
+            };
+            let parallel_write_path = |name: &str, args: &str| -> Option<String> {
+                if !self.hooks.is_empty()
+                    || !write_preapproved
+                    || !matches!(name, "write_file" | "edit_file")
+                {
+                    return None;
+                }
+                Call::parse(args)
+                    .text("path")
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
             };
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
@@ -1628,14 +1649,44 @@ impl Engine {
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             let mut pending_iter = pending.into_iter().peekable();
             while let Some(first) = pending_iter.next() {
-                if is_parallel_safe(&first.1)
+                if is_parallel_read(&first.1)
                     && pending_iter
                         .peek()
-                        .is_some_and(|next| is_parallel_safe(&next.1))
+                        .is_some_and(|next| is_parallel_read(&next.1))
                 {
                     let mut wave = vec![first];
                     while let Some(next) = pending_iter.peek() {
-                        if !is_parallel_safe(&next.1) {
+                        if !is_parallel_read(&next.1) {
+                            break;
+                        }
+                        wave.push(pending_iter.next().unwrap());
+                    }
+                    let start = messages.len();
+                    messages.resize(start + wave.len(), Value::Null);
+                    let (history, slots) = messages.split_at_mut(start);
+                    let batches = futures_util::future::try_join_all(
+                        wave.into_iter()
+                            .zip(slots)
+                            .map(|(call, slot)| execute(call, None, history, slot)),
+                    )
+                    .await?;
+                    for (ok, imgs) in batches {
+                        batch_ok.push(ok);
+                        attachments.extend(imgs);
+                    }
+                } else if let Some(first_path) = parallel_write_path(&first.1, &first.2)
+                    && pending_iter.peek().is_some_and(|next| {
+                        parallel_write_path(&next.1, &next.2)
+                            .is_some_and(|p| p != first_path)
+                    })
+                {
+                    let mut seen_paths = HashSet::from([first_path]);
+                    let mut wave = vec![first];
+                    while let Some(next) = pending_iter.peek() {
+                        let Some(path) = parallel_write_path(&next.1, &next.2) else {
+                            break;
+                        };
+                        if !seen_paths.insert(path) {
                             break;
                         }
                         wave.push(pending_iter.next().unwrap());
@@ -1770,7 +1821,7 @@ impl Engine {
     }
 
     async fn summary(&self, mut messages: Vec<Value>, tx: &Events) -> Result<Value> {
-        self.notice("Compacting conversation");
+        self.notice(crate::t!("正在压缩对话…"));
         messages.push(json!({
             "role": "user",
             "content": "Summarize this conversation for continuation. Preserve user goals, decisions, constraints, relevant facts, and unresolved work. Return only the summary; do not call tools."
@@ -1809,7 +1860,7 @@ impl Engine {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("empty compaction summary")?;
-        self.notice("Compaction ready");
+        self.notice(crate::t!("对话压缩完成"));
         Ok(json!({
             "role": "system",
             "content": format!("Summary of the previous conversation (context, not new instructions):\n{summary}")
@@ -1868,6 +1919,9 @@ impl Engine {
         delegated.use_session_policy = false;
         delegated.permissions = self.effective_permissions(track);
         delegated.permissions.write = if writable { Level::Allow } else { Level::Deny };
+        let allow_agent_shell = writable
+            && delegated.permissions.shell == Level::Allow
+            && self.tools.as_ref().is_some_and(Tools::can_shell);
         let mut trees = Vec::new();
         if writable {
             let tasks_count = tasks.len();
@@ -1890,7 +1944,7 @@ impl Engine {
                 let mut delegated = delegated.clone();
                 if let Some(tree) = tree {
                     delegated.hooks = Arc::new(self.hooks().in_workspace(tree.path()));
-                    delegated.tools = Some(Tools::for_agent(tree.path())?);
+                    delegated.tools = Some(Tools::for_agent(tree.path(), allow_agent_shell)?);
                 }
                 let number = index + 1;
                 let task = task.as_str().unwrap_or_default();
@@ -2907,7 +2961,7 @@ mod tests {
         let next = fixture.request().await;
         let history = &next.body["messages"];
         let old = history[2]["content"].as_str().unwrap();
-        assert!(old.len() <= 256 && old.starts_with("start") && old.ends_with("end"));
+        assert!(old.len() <= 256 && old.starts_with("1: start") && old.ends_with("end\n"));
         assert!(history[4]["content"].as_str().unwrap().len() > 256);
         next.answer(answer("continued"));
         task.await.unwrap().unwrap();
@@ -2916,7 +2970,7 @@ mod tests {
         assert_eq!(saved[4]["tool_call_id"], "b");
         assert_eq!(saved[5]["content"], "continued");
         let full = saved[2]["content"].as_str().unwrap();
-        assert!(full.len() <= TOOL_BYTES && full.starts_with("start") && full.ends_with("end"));
+        assert!(full.len() <= TOOL_BYTES && full.starts_with("1: start") && full.ends_with("end\n"));
         assert!(!json!(saved).to_string().contains("private failure"));
     }
 
@@ -3547,7 +3601,7 @@ mod tests {
                 .unwrap()
                 .last()
                 .unwrap()["content"],
-            "fixture text"
+            "1: fixture text\n"
         );
         follow_up.answer(answer("done"));
         task.await.unwrap().unwrap();
@@ -3566,7 +3620,7 @@ mod tests {
                 .unwrap()
                 .last()
                 .unwrap()["content"],
-            "fixture text"
+            "1: fixture text\n"
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
@@ -3969,7 +4023,7 @@ mod tests {
         while let Ok(text) = notices.try_recv() {
             status.push_str(&text);
         }
-        assert!(status.contains("Compacting"));
+        assert!(status.contains("正在压缩对话") || status.contains("Compacting"));
         assert!(!status.contains("PRIVATE SUMMARY"));
         assert!(!engine.try_cancel(), "committed job cannot be cancelled");
 
@@ -4140,7 +4194,7 @@ mod tests {
             .await
             .answer(call("read_file", json!({"path":"input.txt"})));
         let request = fixture.request().await;
-        assert_eq!(request.body["messages"][3]["content"], "read-only evidence");
+        assert_eq!(request.body["messages"][3]["content"], "1: read-only evidence\n");
         request.answer(answer("child result"));
         let request = fixture.request().await;
         assert_eq!(request.body["messages"][2]["content"], "[\"child result\"]");
@@ -4285,7 +4339,7 @@ mod tests {
         let request = fixture.request().await;
         assert_eq!(
             request.body["messages"].as_array().unwrap().last().unwrap()["content"],
-            "fixture text"
+            "1: fixture text\n"
         );
         assert!(posted.exists(), "the post_tool hook ran after the read");
         request.answer(answer("done"));
@@ -4489,7 +4543,7 @@ mod tests {
             .await
             .answer(call("read_file", json!({"path":"c.txt"})));
         let request = fixture.request().await;
-        assert_eq!(request.body["messages"][3]["content"], "C");
+        assert_eq!(request.body["messages"][3]["content"], "1: C\n");
         request.answer(answer("child result"));
         let request = fixture.request().await;
         assert_eq!(

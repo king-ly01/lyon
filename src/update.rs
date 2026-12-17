@@ -368,17 +368,28 @@ async fn send(client: &Client, url: &Url, timeout: Duration) -> Result<Response>
         .timeout(timeout)
         .send()
         .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                crate::t!("更新请求超时（{} 秒）", timeout.as_secs())
-            } else {
-                crate::t!("更新请求失败").to_owned()
-            }
-        })?;
+        .map_err(|error| request_error(&error, timeout))?;
     if !response.status().is_success() {
         return Err(crate::t!("更新服务器返回 HTTP {}", response.status().as_u16()).into());
     }
     Ok(response)
+}
+
+/// What a failed request says. A connect timeout is reported with its own
+/// [`CONNECT_TIMEOUT`], since never reaching the server after 15 seconds is a different
+/// problem from a download that ran out of the request's `timeout`; the two timeouts
+/// are told apart by the error's connect flag, which only the TCP connect sets.
+fn request_error(error: &reqwest::Error, timeout: Duration) -> String {
+    if !error.is_timeout() {
+        crate::t!("更新请求失败").to_owned()
+    } else if error.is_connect() {
+        crate::t!(
+            "更新连接超时（{} 秒内未能连上更新服务器，请检查网络或代理）",
+            CONNECT_TIMEOUT.as_secs()
+        )
+    } else {
+        crate::t!("更新请求超时（{} 秒）", timeout.as_secs())
+    }
 }
 
 /// Reads `tag_name` and `assets[] { name, browser_download_url }` from a release
@@ -1421,6 +1432,91 @@ mod tests {
         assert!(error.is_redirect(), "{error}");
         assert_eq!(requests.lock().unwrap().len(), 1);
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_timeouts_and_request_timeouts_are_told_apart() {
+        // A listener nobody accepts from: once its queue is full the next handshake
+        // never completes, so the client gives up at its connect timeout, not the
+        // request one. The message must say 15 seconds, the connect limit, not 180.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) = TcpStream::connect_timeout(&endpoint, Duration::from_millis(200)) {
+            queued.push(stream);
+            assert!(queued.len() < 4096, "the accept queue never filled");
+        }
+        let stalled = Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(DOWNLOAD_TIMEOUT)
+            .build()
+            .unwrap();
+        let error = send(
+            &stalled,
+            &address(&format!("http://{endpoint}/lyon")).unwrap(),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with(&format!("更新连接超时（{} 秒", CONNECT_TIMEOUT.as_secs())),
+            "{error}"
+        );
+        assert!(
+            !error.contains(&format!("{} 秒", DOWNLOAD_TIMEOUT.as_secs())),
+            "{error}"
+        );
+        drop(queued);
+        drop(listener);
+
+        // A server that accepts and never answers is a request timeout: the connect
+        // succeeded, so the message names the request limit.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = read_request(&mut socket);
+            // Hold the connection open without answering, past the client's read timeout.
+            std::thread::sleep(Duration::from_millis(1200));
+        });
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let error = send(
+            &client,
+            &address(&format!("{base}/start")).unwrap(),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            format!("更新请求超时（{} 秒）", DOWNLOAD_TIMEOUT.as_secs())
+        );
+        handle.join().unwrap();
+
+        // Anything that is not a timeout stays a plain failure.
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = probe.local_addr().unwrap();
+        drop(probe);
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let error = send(
+            &client,
+            &address(&format!("http://{closed}/")).unwrap(),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "更新请求失败", "a closed port is not a timeout");
     }
 
     #[test]

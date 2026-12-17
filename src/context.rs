@@ -12,6 +12,8 @@ use std::{
 const INSTRUCTION_FILES: [&str; 2] = ["LYON.md", "AGENTS.md"];
 const INSTRUCTION_LIMIT: usize = 16 * 1024;
 const SKILL_LIMIT: usize = 8 * 1024;
+/// Budget for the bare name index of global skills in the system prompt.
+const GLOBAL_INDEX_LIMIT: usize = 2 * 1024;
 const SKILL_FILES: usize = 512;
 const FRONTMATTER_LIMIT: usize = 16 * 1024;
 const NAME_LIMIT: usize = 64;
@@ -309,8 +311,28 @@ Lyon workspace guide:
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
+- Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
+- Finish on evidence: once the requested changes are made and the build or tests you ran confirm them, stop. No extra review rounds, refactors or summaries nobody asked for.
 
 ";
+
+/// The platform line that follows the guide. The model picks interpreters and shell
+/// syntax from it: `python3` on Linux and macOS, `python` on Windows; every command
+/// runs through `/bin/sh -c` or `cmd.exe /C`.
+fn os_line() -> String {
+    let os = std::env::consts::OS;
+    let (python, shell) = if os == "windows" {
+        ("python", "cmd.exe")
+    } else {
+        ("python3", "/bin/sh")
+    };
+    format!("OS: {os} · Python is `{python}` · shell commands run through `{shell}`.\n")
+}
+
+/// The guide as the system prompt carries it: the constant text plus the platform line.
+fn workspace_guide() -> String {
+    format!("{WORKSPACE_GUIDE}{}", os_line())
+}
 
 #[cfg(test)]
 fn system_with(root: &Tools, global: Option<&Path>) -> String {
@@ -329,20 +351,31 @@ fn system_with_dirs(
             out.push_str(&format!("Project instructions from {name}:\n{content}\n\n"));
         }
     }
-    let catalog = catalog_dirs(root, global_dirs);
-    if !catalog.is_empty() {
+    let (project, globals) = prompt_catalog(root, global_dirs);
+    if !project.is_empty() || !globals.is_empty() {
         out.push_str("Available skills:\n");
-        for skill in &catalog {
+        for skill in &project {
             out.push_str(&format!(
                 "- {}: {} ({})\n",
                 skill.name, skill.description, skill.location
+            ));
+        }
+        if !globals.is_empty() {
+            let names = globals
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "Global skills ({}): {names}. Use load_skill(name) or /skills for full instructions.\n",
+                globals.len()
             ));
         }
     }
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
-    out.push_str(WORKSPACE_GUIDE);
+    out.push_str(&workspace_guide());
     if let Some(global) = primary_global {
         out.push_str(&format!(
             "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
@@ -446,6 +479,7 @@ fn catalog_with_budget_dirs(
                 &mut seen_names,
                 &mut seen_dirs,
                 &mut skills,
+                full_cost,
             );
         }
     }
@@ -459,12 +493,69 @@ fn catalog_with_budget_dirs(
                 &mut seen_names,
                 &mut seen_dirs,
                 &mut skills,
+                full_cost,
             );
         }
     }
     skills
 }
 
+/// The prompt budget of a skill rendered as `- name: description (location)`.
+fn full_cost(skill: &Skill) -> usize {
+    skill.name.len() + skill.description.len() + skill.location.len() + 8
+}
+
+/// The prompt budget of a skill reduced to its name in the global index.
+fn name_cost(skill: &Skill) -> usize {
+    skill.name.len() + 2
+}
+
+/// The skills the system prompt names: project-local skills with their descriptions
+/// within `SKILL_LIMIT`, then the global ones as a bare name index within
+/// `GLOBAL_INDEX_LIMIT`, since `load_skill` and `/skills` carry the full text. Shadows
+/// are dropped and the order is the one `/skills` and `load_skill` use.
+fn prompt_catalog(root: &Tools, global_dirs: &[PathBuf]) -> (Vec<Skill>, Vec<Skill>) {
+    let mut project = Vec::new();
+    let mut globals = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    let mut full_budget = SKILL_LIMIT - "Available skills:\n".len();
+    let mut index_budget = GLOBAL_INDEX_LIMIT;
+    for rel in PROJECT_SKILL_DIRS {
+        if let Ok(dir) = root.open_dir(rel) {
+            collect(
+                &dir,
+                &format!("{rel}/"),
+                SkillSource::Project(rel),
+                &mut full_budget,
+                &mut seen_names,
+                &mut seen_dirs,
+                &mut project,
+                full_cost,
+            );
+        }
+    }
+    for global in global_dirs {
+        if let Ok(dir) = platform::open_absolute_dir(global) {
+            collect(
+                &dir,
+                &format!("{}/", platform::display_path(global)),
+                SkillSource::Global(global.clone()),
+                &mut index_budget,
+                &mut seen_names,
+                &mut seen_dirs,
+                &mut globals,
+                name_cost,
+            );
+        }
+    }
+    (
+        project.into_iter().map(|found| found.skill).collect(),
+        globals.into_iter().map(|found| found.skill).collect(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect(
     dir: &Dir,
     prefix: &str,
@@ -473,6 +564,7 @@ fn collect(
     seen_names: &mut HashSet<String>,
     seen_dirs: &mut HashSet<String>,
     skills: &mut Vec<FoundSkill>,
+    cost: fn(&Skill) -> usize,
 ) {
     let Ok(entries) = dir.entry_names() else {
         return;
@@ -502,21 +594,22 @@ fn collect(
         } else {
             description
         };
-        let cost = name.len() + description.len() + location.len() + 8;
-        if cost > *budget {
+        let skill = Skill {
+            name,
+            description,
+            location,
+            global,
+            dir: folder,
+        };
+        let price = cost(&skill);
+        if price > *budget {
             break;
         }
-        *budget -= cost;
-        seen_names.insert(name.clone());
-        seen_dirs.insert(folder.clone());
+        *budget -= price;
+        seen_names.insert(skill.name.clone());
+        seen_dirs.insert(skill.dir.clone());
         skills.push(FoundSkill {
-            skill: Skill {
-                name,
-                description,
-                location,
-                global,
-                dir: folder,
-            },
+            skill,
             source: source.clone(),
         });
     }
@@ -873,11 +966,12 @@ mod tests {
         let root = Root::new();
         let global = Root::new();
         let outside = Root::new();
-        assert_eq!(system_with(&root.tools(), None), WORKSPACE_GUIDE);
+        assert_eq!(system_with(&root.tools(), None), workspace_guide());
         assert_eq!(
             system_with(&root.tools(), Some(&global.join("skills"))),
             format!(
-                "{WORKSPACE_GUIDE}Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+                "{}Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+                workspace_guide(),
                 platform::display_path(&global.join("skills"))
             )
         );
@@ -950,16 +1044,14 @@ mod tests {
                     "Review changes carefully",
                     ".lyon/skills/review/SKILL.md"
                 ),
-                entry(
-                    "deploy",
-                    "Ship it",
-                    &format!("{}/deploy/SKILL.md", global_dir.display())
-                ),
+                // Global skills are a bare name index; the full text is one load_skill away.
+                "Global skills (1): deploy. Use load_skill(name) or /skills for full instructions.\n".to_string(),
             ]
             .concat()
                 + "\n"
         );
         assert!(out.contains(WORKSPACE_GUIDE), "{out}");
+        assert!(out.contains(&format!("OS: {} · Python is", std::env::consts::OS)));
         assert!(
             out.contains(&format!(
                 "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
@@ -1049,9 +1141,9 @@ mod tests {
             "x".repeat(INSTRUCTION_LIMIT - 3),
             "y".repeat(INSTRUCTION_LIMIT - 2)
         );
-        expected.push_str(WORKSPACE_GUIDE);
+        expected.push_str(&workspace_guide());
         assert_eq!(out, expected);
-        assert!(out.len() <= 2 * (INSTRUCTION_LIMIT + 64) + WORKSPACE_GUIDE.len());
+        assert!(out.len() <= 2 * (INSTRUCTION_LIMIT + 64) + workspace_guide().len());
 
         let description = format!("{} 00", "d".repeat(DESCRIPTION_LIMIT - 8));
         root.skill(
@@ -1083,14 +1175,24 @@ mod tests {
         let entries = out.split(CATALOG).nth(1).unwrap();
         let entries = entries.split(WORKSPACE_GUIDE).next().unwrap();
         let entries = entries.trim_end_matches('\n');
-        assert_eq!(entries.lines().count(), fits, "{fits}");
-        assert!(entries.len() <= SKILL_LIMIT, "{}", entries.len());
-        assert!(SKILL_LIMIT - entries.len() < cost + 8);
+        // Project skills take the full budget; the 40 global ones only name themselves.
+        let (project, index) = entries.rsplit_once('\n').unwrap();
+        assert_eq!(project.lines().count(), fits, "{fits}");
+        assert!(project.len() <= SKILL_LIMIT, "{}", project.len());
+        assert!(SKILL_LIMIT - project.len() < cost + 8);
         assert!(
-            entries
+            project
                 .lines()
                 .all(|line| line.starts_with("- s") && !line.contains("g")),
-            "{entries}"
+            "{project}"
+        );
+        let all = (0..40)
+            .map(|index| format!("g{index:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            index,
+            format!("Global skills (40): {all}. Use load_skill(name) or /skills for full instructions.")
         );
         let listing = skills_with(&root.tools(), Some(&global.join("skills")));
         assert_eq!(listing.lines().count(), fits + 1);
@@ -1100,6 +1202,71 @@ mod tests {
             listing.len()
         );
         assert!(listing.starts_with(&format!("技能 {fits} 项\n")));
+    }
+
+    #[test]
+    fn global_skills_are_a_bounded_name_index_in_the_prompt() {
+        let root = Root::new();
+        let global = Root::new();
+        // 120 global skills with 60-byte names: the index needs 62 bytes per name, so
+        // 2 KiB stops part-way while `/skills` and load_skill still see every one.
+        let count = 120;
+        let name_of = |index: usize| format!("{index:03}-{}", "n".repeat(56));
+        for index in 0..count {
+            global.skill(
+                "skills",
+                &name_of(index),
+                &format!(
+                    "name: {}\ndescription: {}\n",
+                    name_of(index),
+                    "d".repeat(20)
+                ),
+            );
+        }
+        // A project skill of the same name shadows the first global one everywhere.
+        root.skill(
+            SKILL_DIR,
+            &name_of(0),
+            &format!("name: {}\ndescription: project copy\n", name_of(0)),
+        );
+        let global_dir = global.join("skills");
+        let out = system_with(&root.tools(), Some(&global_dir));
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("Global skills ("))
+            .unwrap();
+        let names = line
+            .strip_prefix("Global skills (")
+            .unwrap()
+            .split("): ")
+            .nth(1)
+            .unwrap()
+            .strip_suffix(". Use load_skill(name) or /skills for full instructions.")
+            .unwrap();
+        assert!(names.len() <= GLOBAL_INDEX_LIMIT, "{}", names.len());
+        let listed = names.split(", ").count();
+        assert_eq!(listed, GLOBAL_INDEX_LIMIT / 62, "{line}");
+        assert!(out.contains(&format!("- {}: project copy (.lyon/skills/", name_of(0))));
+        assert!(!names.contains(&name_of(0)), "{names}");
+        assert!(names.contains(&name_of(listed)));
+        assert!(!names.contains(&name_of(listed + 1)), "{names}");
+
+        // Discovery is untouched: `/skills` keeps its own listing budget and shows the
+        // first name the index dropped, the full catalog counts every skill and
+        // load_skill reaches the ones the index left out.
+        let listing = skills_with(&root.tools(), Some(&global_dir));
+        assert!(
+            listing.contains(&format!("{} · ", name_of(listed))),
+            "{listing}"
+        );
+        let found = catalog_with_budget_dirs(&root.tools(), std::slice::from_ref(&global_dir), usize::MAX);
+        assert_eq!(found.len(), count);
+        assert!(listing.lines().count() < count, "the listing keeps its own budget");
+        for index in [listed, count - 1] {
+            let body = load_skill_with_dirs(&root.tools(), std::slice::from_ref(&global_dir), &name_of(index))
+                .unwrap();
+            assert!(body.contains(&format!("body of {}", name_of(index))), "{body}");
+        }
     }
 
     #[test]
@@ -1629,13 +1796,14 @@ mod tests {
     #[test]
     fn non_default_language_adds_a_reply_language_hint_to_the_system_prompt() {
         let root = Root::new();
-        assert_eq!(system_with(&root.tools(), None), WORKSPACE_GUIDE);
+        assert_eq!(system_with(&root.tools(), None), workspace_guide());
         let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
         let out = system_with(&root.tools(), None);
         assert_eq!(
             out,
             format!(
-                "{WORKSPACE_GUIDE}Interface language: en · English (English). Reply in this language by default unless the user writes in another language.\n"
+                "{}Interface language: en · English (English). Reply in this language by default unless the user writes in another language.\n",
+                workspace_guide()
             )
         );
         let _guard = crate::i18n::scoped(crate::i18n::Lang::Ja);
@@ -1680,6 +1848,23 @@ mod tests {
         );
         assert_eq!(out.matches("Lyon workspace guide:").count(), 1);
         assert_eq!(out.matches("read_file on the file").count(), 1);
+        // The efficiency rules and the runtime platform line ride along exactly once.
+        for rule in [
+            "together in one turn instead of one per reply",
+            "do not run list_dir or find_files first",
+            "Prefer edit_file over write_file for an existing file",
+            "stop. No extra review rounds",
+        ] {
+            assert_eq!(out.matches(rule).count(), 1, "{rule}");
+        }
+        let platform_line = format!(
+            "OS: {} · Python is `{}` · shell commands run through `{}`.\n",
+            std::env::consts::OS,
+            if std::env::consts::OS == "windows" { "python" } else { "python3" },
+            if std::env::consts::OS == "windows" { "cmd.exe" } else { "/bin/sh" }
+        );
+        assert!(workspace_guide().ends_with(&platform_line), "{platform_line}");
+        assert!(out.contains(&format!("{WORKSPACE_GUIDE}{platform_line}")));
     }
 
     #[test]
@@ -1812,8 +1997,14 @@ mod tests {
         assert!(prompt.contains(
             "- proj-agents: project agents skill (.agents/skills/proj-agents/SKILL.md)\n"
         ));
-        assert!(prompt.contains("- g-codex: global codex skill ("));
-        assert!(prompt.contains("- g-claude: global claude skill ("));
+        // Every global skill is in the name index, in discovery order, shadows dropped.
+        assert!(
+            prompt.contains(
+                "Global skills (5): g-lyon, global-shared, g-agents, g-codex, g-claude. Use load_skill(name) or /skills for full instructions.\n"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("global codex skill"), "{prompt}");
         assert!(!prompt.contains("shadowed"));
 
         // load_skill_with_dirs reads from every single source directory and respects priority

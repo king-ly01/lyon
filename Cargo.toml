@@ -1,6 +1,6 @@
 [package]
 name = "lyon-rust"
-version = "0.17.3"
+version = "0.17.4"
 edition = "2024"
 publish = false
 
@@ -19,6 +19,7 @@ flate2 = "1"
 tar = "0.4"
 # zip 2 的 deflate 特性还会编译 zopfli，更新器用不到。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
+regex = "1"
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.

@@ -1527,17 +1527,33 @@ pub fn own_group(command: &mut tokio::process::Command) {
     }
 }
 
-/// Keeps the variables a Windows program needs to start at all after `env_clear`
-/// (`SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `PATH`, `TEMP`, `TMP`): call it after the clear
-/// and before `PATH` is set again. Unix callers set `PATH` themselves and need nothing
-/// else.
+/// Keeps the variables a Windows program needs to start and locate user/system tools
+/// after `env_clear`, while still excluding API keys and secrets. Also configures Python
+/// UTF-8 stdio so piped Chinese output is not mojibake under CP936/GBK.
 #[cfg(windows)]
 pub fn keep_basics(command: &mut tokio::process::Command) {
-    for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP"] {
+    for name in [
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
+    command.env("PYTHONUTF8", "1");
+    command.env("PYTHONIOENCODING", "utf-8");
 }
 
 /// Gives the file at `temporary` its final name `path` only when nothing of that name

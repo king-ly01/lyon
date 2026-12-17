@@ -803,6 +803,7 @@ pub(super) const PT: &[Row] = &[
         "更新请求超时（{} 秒）",
         "tempo esgotado na solicitação de atualização ({} s)",
     ),
+    ("更新连接超时（{} 秒内未能连上更新服务器，请检查网络或代理）", "tempo esgotado na conexão para atualização (o servidor de atualização não foi alcançado em {} s; verifique a rede ou o proxy)"),
     (
         "未信任工作区：{}（项目权限只能收紧）",
         "Espaço de trabalho não confiável: {} (o projeto só pode restringir permissões)",

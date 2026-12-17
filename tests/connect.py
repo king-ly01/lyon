@@ -157,7 +157,7 @@ def run(binary, root, server, mode):
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
-        send('z-last\r', 'Lyon 0.17.3', ready=True)
+        send('z-last\r', 'Lyon 0.17.4', ready=True)
         first = profiles()['default']
         entry = profiles()['profiles'][first]
         assert entry['model'] == 'z-last' and entry['base_url'] == base

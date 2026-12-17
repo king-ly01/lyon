@@ -833,6 +833,7 @@ pub(super) const DE: &[Row] = &[
         "更新请求超时（{} 秒）",
         "Zeitüberschreitung bei der Update-Anfrage ({} s)",
     ),
+    ("更新连接超时（{} 秒内未能连上更新服务器，请检查网络或代理）", "Zeitüberschreitung beim Verbinden für das Update (Update-Server in {} s nicht erreicht; Netzwerk oder Proxy prüfen)"),
     (
         "未信任工作区：{}（项目权限只能收紧）",
         "Nicht vertrauenswürdiger Arbeitsbereich: {} (das Projekt kann Rechte nur einschränken)",

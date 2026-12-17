@@ -892,6 +892,8 @@ fn checklist(messages: &[Value]) -> Result<String> {
 
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
     let name = if name == "/variants" { "/effort" } else { name };
+    // `/effort` and `/thinking` only shape the next turn, so they stay open while a
+    // queue runs; the rest switches the session itself and waits for it to drain.
     if busy
         && ((name == "/trust" && !matches!(arg, "" | "status"))
             || matches!(name, "/undo" | "/redo" | "/fork")
@@ -903,8 +905,6 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                         | "/project"
                         | "/projects"
                         | "/mode"
-                        | "/effort"
-                        | "/thinking"
                         | "/agents"
                 )))
     {
@@ -1927,6 +1927,21 @@ mod tests {
             crate::permissions::project_path(&root).display()
         )));
         assert!(result.contains("\n全局 "));
+        // `/effort` and `/thinking` only shape the next turn, so a running queue
+        // leaves them open; every other switch still waits for it to drain.
+        execute(&mut chat, "/effort", "high", true)?;
+        execute(&mut chat, "/thinking", "on", true)?;
+        execute(&mut chat, "/variants", "low", true)?;
+        let result = execute(&mut chat, "/settings", "", false)?;
+        assert!(result.contains("mode plan · effort low · thinking on"));
+        assert!(execute(&mut chat, "/effort", "bad", true).is_err());
+        assert!(execute(&mut chat, "/thinking", "maybe", true).is_err());
+        for (name, arg) in [("/mode", "auto"), ("/agents", "2"), ("/cd", "/")] {
+            assert!(
+                execute(&mut chat, name, arg, true).is_err(),
+                "{name} {arg} must wait while busy"
+            );
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

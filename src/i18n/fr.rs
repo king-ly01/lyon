@@ -812,6 +812,7 @@ pub(super) const FR: &[Row] = &[
         "更新请求超时（{} 秒）",
         "délai d'attente de la requête de mise à jour dépassé ({} s)",
     ),
+    ("更新连接超时（{} 秒内未能连上更新服务器，请检查网络或代理）", "délai de connexion dépassé pour la mise à jour (serveur de mise à jour injoignable en {} s ; vérifiez le réseau ou le proxy)"),
     (
         "未信任工作区：{}（项目权限只能收紧）",
         "Espace de travail non approuvé : {} (le projet peut seulement restreindre les autorisations)",

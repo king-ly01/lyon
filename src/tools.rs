@@ -75,11 +75,60 @@ pub struct Tools {
     web: bool,
 }
 
+/// How a `grep_search` query is matched against each line: as a regular expression when
+/// the model left regex on and the query compiles, otherwise as literal text.
+enum Matcher {
+    Regex(regex::Regex),
+    Literal {
+        needle: String,
+        case_insensitive: bool,
+    },
+}
+
+impl Matcher {
+    fn new(query: &str, regex_enabled: bool, case_insensitive: bool) -> Self {
+        if regex_enabled {
+            // A query that does not compile (or is too large to compile) falls back to
+            // a literal search instead of failing the whole tool call.
+            if let Ok(regex) = regex::RegexBuilder::new(query)
+                .case_insensitive(case_insensitive)
+                .build()
+            {
+                return Self::Regex(regex);
+            }
+        }
+        Self::Literal {
+            needle: if case_insensitive {
+                query.to_lowercase()
+            } else {
+                query.to_owned()
+            },
+            case_insensitive,
+        }
+    }
+
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::Regex(regex) => regex.is_match(line),
+            Self::Literal {
+                needle,
+                case_insensitive,
+            } => {
+                if *case_insensitive {
+                    line.to_lowercase().contains(needle)
+                } else {
+                    line.contains(needle.as_str())
+                }
+            }
+        }
+    }
+}
+
 impl Tools {
-    pub(crate) fn for_agent(root: &Path) -> crate::Result<Self> {
+    pub(crate) fn for_agent(root: &Path, shell: bool) -> crate::Result<Self> {
         Ok(Self {
             linked_agent: true,
-            ..Self::new(root, true, false)?
+            ..Self::new(root, true, shell)?
         })
     }
     pub(crate) fn authorized(&self) -> Self {
@@ -187,7 +236,7 @@ impl Tools {
         let mut specs = vec![
             (
                 "read_file",
-                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly.",
+                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers.",
                 json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ),
@@ -205,8 +254,8 @@ impl Tools {
             ),
             (
                 "grep_search",
-                "Search file contents within the root for query and return matching lines as path:line: content. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
-                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"}}),
+                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
+                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"}}),
                 json!(["query"]),
             ),
         ];
@@ -437,6 +486,7 @@ impl Tools {
                     text("query"),
                     args["path"].as_str(),
                     args["case_insensitive"].as_bool().unwrap_or(false),
+                    args["regex"].as_bool().unwrap_or(true),
                 );
             }
             "write_file" => {
@@ -478,14 +528,9 @@ impl Tools {
                 };
                 let start = args["start_line"].as_u64();
                 let end = args["end_line"].as_u64();
-                if start.is_some() || end.is_some() {
-                    return numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX));
-                }
-                let (bytes, over) = read_up_to(&file, FILE_LIMIT)?;
-                if over {
-                    return Err("file exceeds output limit".into());
-                }
-                Ok(String::from_utf8(bytes)?)
+                // Every text read is numbered `1: ...`, so an edit or a follow-up range
+                // can quote the same line numbers the model already saw.
+                numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))
             }
             _ => Err("unknown tool".into()),
         }
@@ -570,12 +615,9 @@ impl Tools {
         query: &str,
         path: Option<&str>,
         case_insensitive: bool,
+        regex_enabled: bool,
     ) -> crate::Result<String> {
-        let needle = if case_insensitive {
-            query.to_lowercase()
-        } else {
-            query.to_owned()
-        };
+        let matcher = Matcher::new(query, regex_enabled, case_insensitive);
         let mut results: Vec<(String, Vec<String>)> = Vec::new();
         let mut skipped = 0usize;
         let mut budget = Budget::default();
@@ -593,12 +635,7 @@ impl Tools {
             };
             let mut found = Vec::new();
             for (index, line) in text.lines().enumerate() {
-                let hit = if case_insensitive {
-                    line.to_lowercase().contains(&needle)
-                } else {
-                    line.contains(query)
-                };
-                if hit {
+                if matcher.is_match(line) {
                     let hit = format!("{path}:{}: {line}", index + 1);
                     budget.charge(hit.len() + 1)?;
                     found.push(hit);
@@ -672,7 +709,13 @@ impl Tools {
         );
         command.env_clear();
         #[cfg(windows)]
-        platform::keep_basics(&mut command);
+        {
+            platform::keep_basics(&mut command);
+            if std::env::var_os("PATH").is_none() {
+                command.env("PATH", SHELL_PATH);
+            }
+        }
+        #[cfg(not(windows))]
         command.env("PATH", SHELL_PATH);
         Ok(command)
     }
@@ -1064,7 +1107,11 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "find_files" => (&["pattern"], &[]),
         "grep_search" => (
             &["query"],
-            &[("path", Kind::Text), ("case_insensitive", Kind::Flag)],
+            &[
+                ("path", Kind::Text),
+                ("case_insensitive", Kind::Flag),
+                ("regex", Kind::Flag),
+            ],
         ),
         "write_file" => (&["path", "content"], &[]),
         "edit_file" => (
@@ -1213,15 +1260,61 @@ async fn drain_bounded_read(
     }
 
     if !truncated {
-        return Ok(String::from_utf8_lossy(&head).into_owned());
+        return Ok(decode_shell_bytes(&head));
     }
     let omitted = total.saturating_sub(head.len() + tail.len());
-    let mut out = String::from_utf8_lossy(&head).into_owned();
+    let mut out = decode_shell_bytes(&head);
     out.push_str(&format!(
         "\n... [output truncated: {omitted} bytes omitted; total {total} bytes] ...\n"
     ));
-    out.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
+    out.push_str(&decode_shell_bytes(tail.make_contiguous()));
     Ok(out)
+}
+
+fn decode_shell_bytes(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(text) = decode_windows_acp(bytes) {
+            return text;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    const CP_ACP: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
 }
 
 fn append_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
@@ -1983,7 +2076,7 @@ mod tests {
             call(&tools, "read_file", json!({"path":"sub/file"}))
                 .await
                 .unwrap(),
-            "hello λ"
+            "1: hello λ\n"
         );
         assert_eq!(
             call(&tools, "list_dir", json!({"path":"sub"}))
@@ -2045,17 +2138,18 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("limit"), "{error}");
         std::fs::write(root.0.join("lines"), "\n".repeat(FILE_LIMIT)).unwrap();
-        assert_eq!(
-            call(&tools, "read_file", json!({"path":"lines"}))
+        // Every line carries a `N: ` prefix, so FILE_LIMIT empty lines number well past
+        // the output limit; a read of all of them is refused like any oversized file
+        // while a bounded range still comes back.
+        for args in [
+            json!({"path":"lines"}),
+            json!({"path":"lines", "start_line":1}),
+        ] {
+            let error = call(&tools, "read_file", args.clone())
                 .await
-                .unwrap()
-                .len(),
-            FILE_LIMIT
-        );
-        let error = call(&tools, "read_file", json!({"path":"lines", "start_line":1}))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("limit"), "{error}");
+                .unwrap_err();
+            assert!(error.to_string().contains("limit"), "{args}: {error}");
+        }
         assert_eq!(
             call(
                 &tools,
@@ -2071,12 +2165,13 @@ mod tests {
     #[tokio::test]
     async fn read_file_ranges_are_numbered() {
         let root = Root::new();
+        let tools = root.tools(false, false);
+        // `1: ` + the long line + `\n` + `2: tail\n` numbers to exactly FILE_LIMIT bytes.
         std::fs::write(
             root.0.join("long"),
-            format!("{}\ntail", "a".repeat(FILE_LIMIT - 5)),
+            format!("{}\ntail", "a".repeat(FILE_LIMIT - 12)),
         )
         .unwrap();
-        let tools = root.tools(false, false);
         assert_eq!(
             call(&tools, "read_file", json!({"path":"long"}))
                 .await
@@ -2090,9 +2185,10 @@ mod tests {
                 .unwrap(),
             "2: tail\n"
         );
+        // One more byte than the limit is refused whole, yet its tail stays readable.
         std::fs::write(
             root.0.join("over"),
-            format!("{}\ntail", "a".repeat(FILE_LIMIT - 4)),
+            format!("{}\ntail", "a".repeat(FILE_LIMIT - 11)),
         )
         .unwrap();
         assert!(
@@ -2109,11 +2205,24 @@ mod tests {
         std::fs::write(root.0.join("lines.txt"), "one\ntwo\nthree\nfour\n").unwrap();
         std::fs::write(root.0.join("bare.txt"), "a\nb").unwrap();
         std::fs::write(root.0.join("empty.txt"), "").unwrap();
+        // A whole-file read is numbered just like a range.
         assert_eq!(
             call(&tools, "read_file", json!({"path":"lines.txt"}))
                 .await
                 .unwrap(),
-            "one\ntwo\nthree\nfour\n"
+            "1: one\n2: two\n3: three\n4: four\n"
+        );
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"bare.txt"}))
+                .await
+                .unwrap(),
+            "1: a\n2: b\n"
+        );
+        assert_eq!(
+            call(&tools, "read_file", json!({"path":"empty.txt"}))
+                .await
+                .unwrap(),
+            ""
         );
         assert_eq!(
             call(
@@ -2633,6 +2742,79 @@ mod tests {
             json!({"fn":"fn"}),
         ] {
             let error = call(&tools, "grep_search", args.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("grep_search"), "{args}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_search_matches_regex_and_falls_back_to_literal() {
+        let root = Root::new();
+        std::fs::write(
+            root.0.join("words.txt"),
+            "foo one\nbar two\nbaz three\nfoobar\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("code.rs"),
+            "fn alpha() {}\nfn beta() {}\nfn alpha_beta() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.0.join("meta.txt"),
+            "axb\na.b\nready(\nacb\n",
+        )
+        .unwrap();
+        let tools = root.tools(false, false);
+        // A query that compiles is a regular expression: alternation and the dot.
+        assert_eq!(
+            grep(&tools, json!({"query":"foo|bar"})).await,
+            "words.txt:1: foo one\nwords.txt:2: bar two\nwords.txt:4: foobar\n"
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"^fn (alpha|beta)\\(\\)", "path":"code.rs"})).await,
+            "code.rs:1: fn alpha() {}\ncode.rs:2: fn beta() {}\n"
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"a.b","path":"meta.txt"})).await,
+            "meta.txt:1: axb\nmeta.txt:2: a.b\nmeta.txt:4: acb\n"
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"FOO|BAR","case_insensitive":true})).await,
+            "words.txt:1: foo one\nwords.txt:2: bar two\nwords.txt:4: foobar\n"
+        );
+        // `regex: false` searches for the very same text literally.
+        assert_eq!(
+            grep(&tools, json!({"query":"foo|bar","regex":false})).await,
+            "No matches."
+        );
+        assert_eq!(
+            grep(&tools, json!({"query":"a.b","path":"meta.txt","regex":false})).await,
+            "meta.txt:2: a.b\n"
+        );
+        // A query that does not compile is searched for literally instead of failing,
+        // whether regex was left on by default or set explicitly.
+        for args in [
+            json!({"query":"ready("}),
+            json!({"query":"ready(","regex":true}),
+            json!({"query":"ready(","regex":false}),
+        ] {
+            assert_eq!(
+                grep(&tools, args.clone()).await,
+                "meta.txt:3: ready(\n",
+                "{args}"
+            );
+        }
+        assert_eq!(
+            grep(&tools, json!({"query":"[a-"})).await,
+            "No matches."
+        );
+        for args in [
+            json!({"query":"fn","regex":"true"}),
+            json!({"query":"fn","regexp":true}),
+        ] {
+            let error = call(&tools, "grep_search", args.clone())
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("grep_search"), "{args}: {error}");
         }
     }
@@ -3730,9 +3912,9 @@ mod tests {
             tools.extra_dirs(),
             vec![(alias.clone(), extra.0.canonicalize().unwrap())]
         );
-        assert_eq!(read(&tools, at("notes.txt")).await.unwrap(), "extra notes");
-        assert_eq!(read(&tools, at("sub/deep.txt")).await.unwrap(), "deep");
-        assert_eq!(read(&tools, at("./sub/deep.txt")).await.unwrap(), "deep");
+        assert_eq!(read(&tools, at("notes.txt")).await.unwrap(), "1: extra notes\n");
+        assert_eq!(read(&tools, at("sub/deep.txt")).await.unwrap(), "1: deep\n");
+        assert_eq!(read(&tools, at("./sub/deep.txt")).await.unwrap(), "1: deep\n");
         assert_eq!(
             read(
                 &tools,
@@ -3747,7 +3929,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "deep"
+            "1: deep\n"
         );
         for path in [
             at("../secret"),
@@ -3896,7 +4078,7 @@ mod tests {
         assert!(!extra.0.join("ro.txt").exists());
         assert_eq!(
             read(&ro, format!("@{alias}/notes.txt")).await.unwrap(),
-            "EDITED notes"
+            "1: EDITED notes\n"
         );
         assert!(
             call(&ro, "list_dir", json!({"path": format!("@{alias}/link")}))
@@ -4013,7 +4195,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "codex skill content"
+            "1: codex skill content\n"
         );
         assert_eq!(
             call(
@@ -4023,7 +4205,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "agents skill content"
+            "1: agents skill content\n"
         );
         // Global skills roots must remain read-only.
         assert!(

@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     assert auth == 'Bearer fixture-credential' and 'tools' not in body
     system, user = body['messages']
     assert system['role'] == 'system'
-    for text in ('project instructions', 'lyon instructions', 'index-global', 'index-project'):
+    for text in ('project instructions', 'lyon instructions', 'global', 'index-project'):
         assert text in system['content'], text
     assert 'BODY_PRIVATE' not in str(body) and 'fixture-credential' not in str(body)
     assert 'attached-utf8-中文' in user['content']

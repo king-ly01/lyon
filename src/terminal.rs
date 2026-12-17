@@ -2134,8 +2134,6 @@ fn command_takes_arg(command: Command) -> bool {
                     | "/rename"
                     | "/fork"
                     | "/export"
-                    | "/effort"
-                    | "/thinking"
                     | "/mode"
                     | "/cd"
                     | "/read"
@@ -3960,7 +3958,7 @@ fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
                 .as_ref()
                 .map_or_else(String::new, |agent| format!(" · Agent {}", agent.name));
             lines.push(crate::t!(
-                "模型 {}{agent} · 推理 {} · 思考 {}",
+                "模型 {}{} · 推理 {} · 思考 {}",
                 chat.engine.model().name,
                 agent,
                 crate::label(chat.settings.effort),
@@ -4211,7 +4209,17 @@ fn profile_argument(
     let words = argument.split_whitespace().collect::<Vec<_>>();
     match words.as_slice() {
         ["default", name] => {
-            crate::profiles::set_default(name)?;
+            if crate::profiles::set_default(name).is_ok() {
+                line(
+                    out,
+                    &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name),
+                )?;
+                return Ok(None);
+            }
+            let model = crate::profiles::resolve_spec(name)?;
+            if let Some(profile) = model.profile.as_deref() {
+                crate::profiles::remember_last(profile, &model.name)?;
+            }
             line(
                 out,
                 &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name),
@@ -4397,6 +4405,16 @@ async fn manual_update_check() -> Result<String> {
             &[("tag", &tag)],
         )),
     }
+}
+
+fn connect_for_window(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    model: crate::model::Model,
+) -> Result<()> {
+    let message = crate::connect(chat, model)?;
+    line(out, &message)?;
+    Ok(())
 }
 
 fn connect_and_remember(
@@ -5487,8 +5505,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     child(&guard, &mut out, &mut state, &chat.settings.root, command)?
                 }
                 // A level, typed or picked, also becomes what the profile (or the preference
-                // without one) starts with next time. The busy guard and a failed level
-                // return before this point; a failed save keeps the change for the session.
+                // without one) starts with next time; it applies to the next turn, so it
+                // is allowed while a queue runs. A failed save keeps the change for the
+                // session.
                 Command::Local(name @ ("/effort" | "/variants")) if !argument.is_empty() => {
                     extra(&mut out, chat, name, &argument, busy)?;
                     if let Err(error) = crate::profiles::set_effort(
@@ -5535,7 +5554,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument)? {
-                        connect_and_remember(&mut out, chat, model)?;
+                        connect_for_window(&mut out, chat, model)?;
                     }
                 }
                 Command::Help if color && argument.is_empty() => {
@@ -5557,9 +5576,14 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::List => {
                     let pinned = chat.store.pinned()?;
-                    for (id, title) in chat.runtime.block_on(chat.store.list())? {
-                        let pin = if pinned.contains(&id) { PIN } else { "" };
-                        line(&mut out, &format!("{pin}{}\t{}", safe(&id), safe(&title)))?;
+                    let sessions = chat.runtime.block_on(chat.store.list())?;
+                    if sessions.is_empty() {
+                        line(&mut out, crate::t!("当前目录没有会话。"))?;
+                    } else {
+                        for (id, title) in sessions {
+                            let pin = if pinned.contains(&id) { PIN } else { "" };
+                            line(&mut out, &format!("{pin}{} · {}", safe(&id), safe(&title)))?;
+                        }
                     }
                 }
                 Command::New | Command::Resume | Command::Continue if busy => {
@@ -8426,6 +8450,30 @@ mod tests {
         assert_eq!(s.cursor, s.draft.len());
         s.insert("local");
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/connect local"));
+    }
+
+    #[test]
+    fn effort_and_thinking_complete_bare_and_keep_typed_levels() {
+        let mut s = State::default();
+        // Tab completes the bare name: Enter then opens the picker or toggles, and a
+        // level typed after it is still passed through as the argument.
+        s.insert("/effo");
+        s.complete(0);
+        assert_eq!(s.draft, "/effort");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Local("/effort"))));
+        s.insert("/effort high");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/effort high"));
+        s.insert("/thin");
+        s.complete(0);
+        assert_eq!(s.draft, "/thinking");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Local("/thinking"))));
+        s.insert("/thinking off");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/thinking off"));
+        assert_eq!(s.parse("/effort high"), Some((Command::Local("/effort"), "high")));
+        assert_eq!(s.parse("/variants low"), Some((Command::Local("/variants"), "low")));
+        assert_eq!(s.parse("/thinking off"), Some((Command::Local("/thinking"), "off")));
+        assert_eq!(s.parse("/effort"), Some((Command::Local("/effort"), "")));
+        assert_eq!(s.parse("/thinking"), Some((Command::Local("/thinking"), "")));
     }
 
     #[test]

@@ -126,7 +126,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.17.3' in initial and permissions in initial, initial
+            assert 'Lyon 0.17.4' in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -257,7 +257,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.17.3" in scrollback, "inline mode must push history into native scrollback"
+                assert "Lyon 0.17.4" in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.

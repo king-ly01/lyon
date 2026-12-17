@@ -746,6 +746,7 @@ pub(super) const EN: &[Row] = &[
     ("更新服务器返回 HTTP {}", "update server returned HTTP {}"),
     ("更新请求失败", "update request failed"),
     ("更新请求超时（{} 秒）", "update request timed out ({} s)"),
+    ("更新连接超时（{} 秒内未能连上更新服务器，请检查网络或代理）", "update connection timed out (the update server was not reached within {} s; check the network or proxy)"),
     (
         "未信任工作区：{}（项目权限只能收紧）",
         "Untrusted workspace: {} (project permissions can only be more restrictive)",

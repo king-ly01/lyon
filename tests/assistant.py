@@ -320,7 +320,7 @@ def check(binary, server, mode):
             send('/cd other\r', '工作目录：')
             send('/read note\r', 'NEW_ROOT')
             out = send('read-probe\r', None)
-            assert all(x in out for x in ('● Read note', '✓ Read note', 'ANSWER_NEW_ROOT'))
+            assert all(x in out for x in ('● Read note', '✓ Read note', 'ANSWER_1: NEW_ROOT'))
             out = send('recall-probe\r', None)
             assert 'ANSWER_1: persistent-note' not in out and '✓ Recall memory' in out
             mock = root / 'mock.py'
