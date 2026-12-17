@@ -1,18 +1,14 @@
-use crate::{Result, platform};
+use crate::{Result, tools::Tools};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
     process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const OUTPUT: usize = 32 * 1024;
 
@@ -50,7 +46,7 @@ impl Tasks {
     pub(super) async fn call(
         &self,
         session: &str,
-        root: &Path,
+        tools: &Tools,
         name: &str,
         args: &str,
     ) -> Result<String> {
@@ -64,7 +60,7 @@ impl Tasks {
         if name == "background_run" && args.len() == 1 {
             let command = text("command").ok_or("missing command")?;
             let id = format!("task-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
-            let task = Task::start(id.clone(), root, command)?;
+            let task = Task::start(id.clone(), tools, command)?;
             sessions.entry(session.into()).or_default().push(task);
             return Ok(json!({"task_id":id,"status":"running"}).to_string());
         }
@@ -108,24 +104,17 @@ impl Task {
         value
     }
 
-    fn start(id: String, root: &Path, command: &str) -> Result<Self> {
-        let mut shell = Command::from(platform::shell_command(command));
+    fn start(id: String, tools: &Tools, command: &str) -> Result<Self> {
+        let mut shell = tools.shell_command(command)?;
         shell
-            .current_dir(root)
-            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
-        {
-            shell.env("PATH", "/usr/bin:/bin");
-            platform::own_group(&mut shell);
-        }
+        crate::platform::own_group(&mut shell);
         #[cfg(windows)]
         {
-            platform::keep_basics(&mut shell);
-            shell.env("PATH", r"C:\Windows\System32;C:\Windows");
             // CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP: no descendants before assignment.
             shell.creation_flags(0x4 | 0x200);
         }
@@ -180,7 +169,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
 }
 
 #[cfg(unix)]
-use platform::Group as Tree;
+use crate::platform::Group as Tree;
 #[cfg(windows)]
 use windows::Tree;
 
@@ -240,11 +229,19 @@ mod tests {
     use super::*;
     use tokio::time::{Duration, sleep, timeout};
 
+    fn tools() -> Tools {
+        Tools::new(std::path::Path::new("."), false, true).unwrap()
+    }
+
     async fn run(tasks: &Tasks, command: &str) -> Value {
+        run_with(tasks, &tools(), command).await
+    }
+
+    async fn run_with(tasks: &Tasks, tools: &Tools, command: &str) -> Value {
         let result = tasks
             .call(
                 "a",
-                Path::new("."),
+                tools,
                 "background_run",
                 &json!({"command":command}).to_string(),
             )
@@ -257,7 +254,7 @@ mod tests {
         let args = json!({"action":action,"task_id":id});
         Ok(serde_json::from_str(
             &tasks
-                .call(session, Path::new("."), "manage_task", &args.to_string())
+                .call(session, &tools(), "manage_task", &args.to_string())
                 .await?,
         )?)
     }
@@ -274,6 +271,31 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn background_respects_read_only_sandbox() {
+        use crate::sandbox::SandboxPolicy::ReadOnly;
+        if !crate::sandbox::SandboxPolicy::landlock_available() {
+            return;
+        }
+        let tasks = Tasks::default();
+        let name = format!(
+            ".lyon-background-{}-{}",
+            std::process::id(),
+            crate::platform::serial()
+        );
+        let tools = tools().with_sandbox(ReadOnly);
+        let id = run_with(&tasks, &tools, &format!("mkdir {name} && rmdir {name}")).await;
+        let result = until(&tasks, &id, |v| v["status"] == "exited").await;
+        assert_ne!(result["exit_code"], 0);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("Permission denied")
+        );
     }
 
     #[tokio::test]

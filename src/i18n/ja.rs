@@ -133,6 +133,7 @@ pub(super) const JA: &[Row] = &[
         "[{}-{}/{}] ↑↓ 選択  PgUp/PgDn ページ  Tab 補完  Enter 確定",
     ),
     ("[当前] {detail}", "[現在] {detail}"),
+    ("job-object（仅进程树）", "job-object（プロセスツリーのみ）"),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "mode {} · effort {} · thinking {} · サブタスク上限 {} · 共有同時実行上限 {}",
@@ -153,6 +154,11 @@ pub(super) const JA: &[Row] = &[
         "plan 模式禁止写文件",
         "plan モードではファイルに書き込めません",
     ),
+    (
+        "sandbox 必须是 workspace-write、read-only 或 off",
+        "sandbox は workspace-write、read-only、off のいずれかにしてください",
+    ),
+    ("sandbox: {}", "sandbox: {}"),
     (
         "stdio · {} 工具：{summary}",
         "stdio · {} 個のツール：{summary}",
@@ -230,6 +236,7 @@ pub(super) const JA: &[Row] = &[
         "{} {}s · {} · 排队 {} · Ctrl+C 取消",
         "{} {}s · {} · キュー {} · Ctrl+C キャンセル",
     ),
+    ("{} 不可用", "{} は利用できません"),
     ("{} 个工作树", "{} 個のワークツリー"),
     ("{} 分钟后发送", "{} 分後に送信"),
     ("{} 工具", "{} ツール"),
@@ -477,6 +484,10 @@ pub(super) const JA: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "作業ディレクトリ：{root}（未送信の -f 添付ファイルを {n} 個破棄）",
+    ),
+    (
+        "工具执行后回合中止。",
+        "ツール実行後にターンが中断されました。",
     ),
     ("已{} {name}", "{}済み {name}"),
     (
@@ -908,6 +919,14 @@ pub(super) const JA: &[Row] = &[
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "このコマンドにはライブセッションが必要です。まず /connect NAME でモデルを選択してください。",
+    ),
+    (
+        "沙箱目录已更换",
+        "サンドボックスのディレクトリが置き換えられました",
+    ),
+    (
+        "沙箱路径必须是 UTF-8",
+        "サンドボックスのパスには UTF-8 が必要です",
     ),
     (
         "没有匹配“{query}”的命令。",

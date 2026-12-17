@@ -134,6 +134,10 @@ pub(super) const KO: &[Row] = &[
     ),
     ("[当前] {detail}", "[현재] {detail}"),
     (
+        "job-object（仅进程树）",
+        "job-object (프로세스 트리만 해당)",
+    ),
+    (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "mode {} · effort {} · thinking {} · 하위 작업 제한 {} · 공유 동시성 {}",
     ),
@@ -153,6 +157,11 @@ pub(super) const KO: &[Row] = &[
         "plan 模式禁止写文件",
         "plan 모드에서는 파일을 쓸 수 없습니다",
     ),
+    (
+        "sandbox 必须是 workspace-write、read-only 或 off",
+        "sandbox는 workspace-write, read-only 또는 off여야 합니다",
+    ),
+    ("sandbox: {}", "sandbox: {}"),
     ("stdio · {} 工具：{summary}", "stdio · 도구 {}개: {summary}"),
     ("stdio · 启动失败：{reason}", "stdio · 시작 실패: {reason}"),
     ("stdio · 已禁用", "stdio · 비활성화됨"),
@@ -224,6 +233,7 @@ pub(super) const KO: &[Row] = &[
         "{} {}s · {} · 排队 {} · Ctrl+C 取消",
         "{} {}초 · {} · 대기 {} · Ctrl+C 취소",
     ),
+    ("{} 不可用", "{} 사용 불가"),
     ("{} 个工作树", "워크트리 {}개"),
     ("{} 分钟后发送", "{}분 후 전송"),
     ("{} 工具", "{}개 도구"),
@@ -454,6 +464,7 @@ pub(super) const KO: &[Row] = &[
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "작업 디렉터리: {root}(전송되지 않은 -f 첨부 {n}개 삭제됨)",
     ),
+    ("工具执行后回合中止。", "도구 실행 후 턴이 중단되었습니다."),
     ("已{} {name}", "{}됨 {name}"),
     (
         "已保存权限配置（{scope}）并应用",
@@ -849,6 +860,8 @@ pub(super) const KO: &[Row] = &[
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "이 명령은 라이브 세션이 필요합니다. 먼저 /connect NAME으로 모델을 선택하세요.",
     ),
+    ("沙箱目录已更换", "샌드박스 디렉터리가 교체되었습니다"),
+    ("沙箱路径必须是 UTF-8", "샌드박스 경로는 UTF-8이어야 합니다"),
     (
         "没有匹配“{query}”的命令。",
         "“{query}”에 일치하는 명령이 없습니다.",

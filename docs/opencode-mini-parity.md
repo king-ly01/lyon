@@ -1,18 +1,22 @@
 # OpenCode Mini → Lyon slash command parity
 
-The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.11.0 recognizes 61 of those names. A shared name does not imply identical behavior.
+The original OpenCode Mini 2.3.2 menu snapshot contained 69 entries, including four local commands. Lyon 0.12.0 recognizes 61 of those names. A shared name does not imply identical behavior.
 
-## 0.11.0 tools and delegation
+## 0.12.0 tools and delegation
 
 `/swarm <task>` queues one collaboration turn. It asks the model to split independent tasks, call `delegate`, verify the results and report them. The turn uses the configured agent limit or four when delegation is off. `delegate` defaults to read-only. With write approval and a clean Git root, `writable: true` gives each child a separate branch and working directory. Successful edits stay uncommitted in those directories. Failures and cancellation trigger cleanup.
 
-| Tool behavior | Lyon 0.11.0 |
+| Tool behavior | Lyon 0.12.0 |
 | --- | --- |
 | Patch and search | `apply_patch` validates the complete batch before writing. `web_search` uses configured JSON services or bounded HTTPS HTML fallback. |
 | Checklist and skills | `read_tasks` reads successful `update_tasks` calls. `load_skill` reads a project or global skill by name. |
 | Background commands | `background_run` and `manage_task` provide session-local start, list, status and kill operations. |
 | Execution | Read-only batches can overlap. Results keep their original order. A failed tool returns an error to the model. Approval time is excluded. |
 | Model transport | A profile can select `chat` or `responses`. MCP images travel in the next request only. Saved tool messages contain placeholders. |
+
+`/permissions` sets `sandbox` for the project, global configuration or session. `workspace-write` allows writes in the workspace, added directories and temporary storage. `read-only` blocks file writes. `off` disables the filesystem policy. Project and session overrides cannot weaken an explicit global policy. `/settings`, `/status` and `/debug` show the active backend. Linux uses Landlock when available. macOS uses Seatbelt. Windows Job Objects control process lifetime only.
+
+Long turns can compress earlier tool rounds while keeping the request and latest tool exchange in context. If a turn fails or is cancelled after a tool finishes, the transcript retains completed calls, their results and an interruption note.
 
 Project permission files cannot override explicit global denials. Workspace switches reload the destination policy.
 
@@ -21,7 +25,7 @@ Project permission files cannot override explicit global denials. Workspace swit
 | OpenCode entry | Lyon behavior | Remaining difference |
 | --- | --- | --- |
 | `/update` | `/update` asks `https://api.github.com/repos/king-ly01/lyon/releases/latest` (HTTPS only, 10 s, `User-Agent: lyon-rust/<version>`), compares `X.Y.Z` with the running build, downloads the platform asset (`lyon-linux-x86_64.tar.gz`, `lyon-macos-arm64.tar.gz`, `lyon-macos-x86_64.tar.gz`, `lyon-windows-x86_64.zip`) and `SHA256SUMS` into temporary files next to the executable, verifies the SHA-256 before anything on disk changes, extracts the one regular file (names with `..`, a root, a drive letter or a backslash are refused) and swaps the executable in one rename (`lyon.exe` → `lyon.exe.old` on Windows, removed at the next start). `/update check` only reports. | Updates the Lyon executable from Lyon's own GitHub release, not OpenCode; no channel selection or rollback. |
-| `/permissions` (not in the Mini menu) | Lyon's own editor, opened by the typed command in a color terminal: step 1 picks the scope (Project `<workspace>/.lyon/permissions.json`, Global `<config root>/permissions.json`, Session), step 2 edits `mode`, `read`, `write`, `shell`, `web`, `mcp` between `allow`, `ask` and `deny`; Enter applies to the session at once and writes the two file scopes atomically (all six fields, `0600`, never through a link). Command-line `--allow-*`, `--dangerously-skip-permissions` and `--mode plan` stay above the files; `NO_COLOR` prints the effective levels and file paths instead. | No Mini equivalent was captured in the 2.3.2 menu; Mini keeps its permission rules in configuration. |
+| `/permissions` (not in the Mini menu) | Lyon's own editor, opened by the typed command in a color terminal: step 1 picks the scope (Project `<workspace>/.lyon/permissions.json`, Global `<config root>/permissions.json`, Session), step 2 edits `mode`, `sandbox` and the five tool levels (`read`, `write`, `shell`, `web`, `mcp`); Enter applies to the session at once and writes the two file scopes atomically (all seven fields, `0600`, never through a link). Command-line `--allow-*`, `--dangerously-skip-permissions` and `--mode plan` stay above the files; `NO_COLOR` prints the effective levels and file paths instead. | No Mini equivalent was captured in the 2.3.2 menu; Mini keeps its permission rules in configuration. |
 | `/plugins` | Unchanged since 0.7.0: lists and manages OpenCode plugins through `LYON_RUST_OPENCODE`; `/plugin` is an alias. | Still acts on OpenCode's global configuration, not on Lyon. |
 | `/language`, `/lang` (not in the Mini menu) | Lyon's own 12-language interface switch: bare `/language` in a color terminal opens a picker over `zh-CN`, `zh-TW` and ten other languages with ↑/↓, Enter and fuzzy search by code, endonym or English name (`NO_COLOR` prints the usage line); `/language <code-or-native-name>` switches at once and persists to `<config root>/language`, and a failed save still switches the current session with a warning. An absent, unreadable or invalid file falls back to `zh-CN`. Core UI copy (including `/connect` and `/update`) follows the language at once and a non-default language appends a short reply-language hint to the system prompt. | No Mini equivalent was captured in the 2.3.2 menu; untranslated strings fall back to the Chinese source and the default stays Simplified Chinese. |
 

@@ -959,7 +959,11 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             std::process::id(),
             crate::platform::display_path(&settings.root),
             chat.id.as_deref().unwrap_or(crate::t!("未创建")),
-            label(settings.execution),
+            format!(
+                "{} · {}",
+                label(settings.execution),
+                settings.sandbox_status()
+            ),
         )),
         "/update" if arg == "check" => match rt.block_on(crate::update::check()) {
             Ok(crate::update::Status::Latest) => Ok(crate::t!(
@@ -1218,6 +1222,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                     settings.jobs,
                     settings.compact_bytes
                 ),
+                settings.sandbox_status(),
             ];
             if settings.execution == Execution::Plan {
                 lines.push(crate::t!("计划模式 · 只读").to_owned());
@@ -1856,6 +1861,8 @@ mod tests {
         assert!(execute(&mut chat, "/mode", "plan", true).is_err());
         let result = execute(&mut chat, "/settings", "", false)?;
         assert!(result.contains("mode accept-edits · effort max · thinking off"));
+        assert!(result.contains(&chat.settings.sandbox_status()));
+        assert!(execute(&mut chat, "/debug", "", false)?.contains(&chat.settings.sandbox_status()));
         assert!(
             result.contains("read allow · write ask · shell ask · web ask · mcp ask · agents 2048")
         );

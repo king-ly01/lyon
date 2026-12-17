@@ -1,6 +1,6 @@
 mod background;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ use crate::{
 
 const MAX_STEPS: usize = 64;
 const MAX_TOOL_CALLS: usize = 64;
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const SAVING: u8 = 2;
+const ABORT_NOTE: &str = "工具执行后回合中止。";
 const GREP_PREVIEW: usize = 3;
 const SHELL_PREVIEW: usize = 4;
 /// What `ask_question` reports when the user cancelled or no display could ask.
@@ -481,7 +485,7 @@ pub struct Engine {
     isolated_workspace: bool,
     inner: Arc<Inner>,
     tools: Option<Tools>,
-    commit: Option<Arc<AtomicBool>>,
+    commit: Option<Arc<AtomicU8>>,
     cancel: Arc<Notify>,
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
@@ -867,7 +871,7 @@ impl Engine {
 
     pub fn cancellable_job(&self) -> Self {
         Self {
-            commit: Some(Arc::new(AtomicBool::new(false))),
+            commit: Some(Arc::new(AtomicU8::new(RUNNING))),
             cancel: Arc::new(Notify::new()),
             ..self.clone()
         }
@@ -892,30 +896,28 @@ impl Engine {
     }
 
     pub fn try_cancel(&self) -> bool {
-        let cancelled = self
-            .commit
-            .as_ref()
-            .is_some_and(|gate| !gate.swap(true, Ordering::AcqRel));
+        let cancelled = self.commit.as_ref().is_some_and(|gate| {
+            gate.compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        });
         if cancelled {
             self.cancel.notify_one();
         }
         cancelled
     }
 
-    async fn save(
-        &self,
-        id: &str,
-        expected: crate::store::Revision,
-        messages: &[Value],
-    ) -> Result<()> {
-        if self
+    // Claim the single save, distinguishing a cancelled turn (tool record only)
+    // from a job that already has a writer.
+    fn begin_save(&self) -> Result<bool> {
+        match self
             .commit
             .as_ref()
-            .is_some_and(|gate| gate.swap(true, Ordering::AcqRel))
+            .map(|gate| gate.swap(SAVING, Ordering::AcqRel))
         {
-            return Err("已取消".into());
+            Some(SAVING) => Err("已取消".into()),
+            Some(CANCELLED) => Ok(false),
+            _ => Ok(true),
         }
-        self.inner.store.save(id, expected, messages).await
     }
 
     async fn session(&self, id: &str) -> Arc<Mutex<()>> {
@@ -934,7 +936,65 @@ impl Engine {
     }
 
     pub async fn answer(&self, id: &str, prompt: &str, tx: Events) -> Result<String> {
-        self.supervise(self.turn_inner(id, prompt, tx)).await
+        let started = Instant::now();
+        // Keep the session lock and transcript alive when supervision drops the work.
+        let mut messages = Vec::new();
+        let mut turn = None;
+        let mut result = self
+            .supervise(async {
+                let guard = self.session(id).await.lock_owned().await;
+                let (expected, history) = self.inner.store.snapshot(id).await?;
+                messages = history;
+                let mut start = messages.len();
+                if self.compact_bytes != 0
+                    && !messages.is_empty()
+                    && serde_json::to_vec(&messages)?.len() >= self.compact_bytes
+                {
+                    let mut summary = self.summary(std::mem::take(&mut messages), &tx).await?;
+                    crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
+                    messages = vec![summary];
+                    start = 0;
+                }
+                let user = messages.len();
+                // A review leaves pending -f files for the next ordinary prompt.
+                let files = if self.local.is_some() {
+                    self.take_files()
+                } else {
+                    Vec::new()
+                };
+                let (content, stored) = self.user_message(prompt, &files);
+                let images = crate::context::image_urls(&content);
+                messages.push(content);
+                turn = Some((guard, expected, start, user, stored, images));
+                self.run_messages(&mut messages, &tx, Some(id), None, Some(id))
+                    .await
+            })
+            .await;
+        let Some((_guard, expected, start, user, stored, images)) = turn else {
+            return result.map(|_| String::new());
+        };
+        // Cancellation may win right after the last model reply.
+        if !self.begin_save()? {
+            result = Err("已取消".into());
+        }
+        if result.is_err() {
+            finish_interrupted(&mut messages, user);
+            if messages.len() == user + 1 {
+                return result.map(|_| String::new());
+            }
+        }
+        messages[user]["content"] = json!(stored);
+        messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
+        crate::context::scrub_images(&mut messages[user + 1..], &images);
+        self.inner
+            .store
+            .save(id, expected, &messages[start..])
+            .await?;
+        result?;
+        Ok(messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
     }
 
     async fn supervise<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -943,7 +1003,7 @@ impl Engine {
         if self
             .commit
             .as_ref()
-            .is_some_and(|gate| gate.load(Ordering::Acquire))
+            .is_some_and(|gate| gate.load(Ordering::Acquire) != RUNNING)
         {
             return Err("已取消".into());
         }
@@ -953,53 +1013,14 @@ impl Engine {
         loop {
             tokio::select! {
                 biased;
+                _ = &mut cancelled, if self.commit.is_some() => return Err("已取消".into()),
                 result = &mut work => {
                     self.notice(&format!("Finished after {}s", started.elapsed().as_secs()));
                     return result;
                 }
-                _ = &mut cancelled, if self.commit.is_some() => return Err("已取消".into()),
                 _ = tick.tick() => self.notice(&format!("Working · {}s elapsed", started.elapsed().as_secs())),
             }
         }
-    }
-
-    async fn turn_inner(&self, id: &str, prompt: &str, tx: Events) -> Result<String> {
-        let started = Instant::now();
-        let session = self.session(id).await;
-        let _session = session.lock().await;
-        let (expected, mut messages) = self.inner.store.snapshot(id).await?;
-        let mut start = messages.len();
-        if self.compact_bytes != 0
-            && !messages.is_empty()
-            && serde_json::to_vec(&messages)?.len() >= self.compact_bytes
-        {
-            let mut summary = self.summary(messages, &tx).await?;
-            crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
-            messages = vec![summary];
-            start = 0;
-        }
-        let user = messages.len();
-        // Only a turn with local context can attach the pending `-f` files; a review runs
-        // without them and leaves them for the next ordinary prompt instead of dropping them.
-        let files = if self.local.is_some() {
-            self.take_files()
-        } else {
-            Vec::new()
-        };
-        let (content, stored) = self.user_message(prompt, &files);
-        let images = crate::context::image_urls(&content);
-        messages.push(content);
-        self.run_messages(&mut messages, &tx, Some(id), None, Some(id))
-            .await?;
-        messages[user]["content"] = json!(stored);
-        messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
-        // An echo of an attached image in assistant text or tool arguments is stored as a marker.
-        crate::context::scrub_images(&mut messages[user + 1..], &images);
-        self.save(id, expected, &messages[start..]).await?;
-        Ok(messages.last().unwrap()["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
     }
 
     /// `session` is the stored conversation this run belongs to (a subagent has none, so it
@@ -1020,11 +1041,12 @@ impl Engine {
         // Where a display can ask, every class is offered at its level; elsewhere the
         // command line alone says what a level may allow.
         let tools = self.tools.as_ref().map(|tools| {
-            if ask {
+            let tools = if ask {
                 tools.authorized()
             } else {
                 tools.clone()
-            }
+            };
+            tools.with_sandbox(self.permissions.effective_sandbox())
         });
         let levels = self.permissions;
         let (write, shell, web) = tools.as_ref().map_or((false, false, false), |tools| {
@@ -1053,7 +1075,7 @@ impl Engine {
         }
         if !detached {
             if shell && !self.plan {
-                definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id. Not sandboxed.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
+                definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
                 definitions.push(json!({"type":"function","function":{"name":"manage_task","description":"List background tasks, get status and recent output, or kill a task. Supply task_id for status and kill.","parameters":{"type":"object","properties":{"action":{"enum":["list","status","kill"]},"task_id":{"type":"string"}},"required":["action"],"additionalProperties":false}}}));
             }
             if self.tools.is_some() && !self.isolated_workspace {
@@ -1112,18 +1134,53 @@ impl Engine {
         model.progress = parent.is_none().then_some(self.thinking);
         let key = self.inner.model.key.as_deref();
         let mut attachments = Vec::<Value>::new();
-        for _ in 0..MAX_STEPS {
+        let user = messages.len() - 1;
+        let mut window: Option<Vec<Value>> = None;
+        let mut latest = user + 1;
+        for step in 0..MAX_STEPS {
+            // Only shrink the model window. The transcript and read_tasks still
+            // see every group. Never split a batch or summarize the newest one.
+            let history = window.as_deref().unwrap_or(messages);
+            if step >= 2
+                && self.compact_bytes != 0
+                && serde_json::to_vec(history)?.len() >= self.compact_bytes
+            {
+                let tail = messages.len() - latest;
+                let older = match window.take() {
+                    Some(mut previous) => {
+                        previous.truncate(previous.len() - tail);
+                        previous
+                    }
+                    None => messages[..latest].to_vec(),
+                };
+                let summary = self.summary(older, tx).await?;
+                let mut shortened: Vec<_> = messages[..user]
+                    .iter()
+                    .filter(|m| m["role"] == "system")
+                    .cloned()
+                    .collect();
+                shortened.push(summary);
+                shortened.push(messages[user].clone());
+                shortened.extend_from_slice(&messages[latest..]);
+                window = Some(shortened);
+            }
             let assistant = {
                 let _permit = self.inner.permits.acquire().await?;
-                let attached = !attachments.is_empty();
-                if attached {
-                    messages
+                let history = window.as_deref().unwrap_or(messages);
+                let mut attached;
+                let has_images = !attachments.is_empty();
+                let history = if !has_images {
+                    history
+                } else {
+                    attached = history.to_vec();
+                    attached
                         .push(json!({"role":"user","content":std::mem::take(&mut attachments)}));
-                }
-                let reply = model.complete_with_usage(messages, &definitions, tx).await;
-                let (mut assistant, used) = reply?;
-                if attached {
-                    let images = crate::context::image_urls(&messages.pop().unwrap());
+                    &attached
+                };
+                let (mut assistant, used) =
+                    model.complete_with_usage(history, &definitions, tx).await?;
+                if has_images {
+                    let images = crate::context::image_urls(history.last().unwrap());
                     crate::context::scrub_images(std::slice::from_mut(&mut assistant), &images);
                 }
                 let mut usage = self.inner.usage.lock().await;
@@ -1161,6 +1218,7 @@ impl Engine {
                 }
                 pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
             }
+            latest = messages.len();
             messages.push(assistant);
             let parallel = pending.len() > 1
                 && self.hooks.is_empty()
@@ -1170,8 +1228,9 @@ impl Engine {
                 });
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&mut crate::mcp::Registry>,
-                                 history: &[Value]|
-                   -> Result<(Value, Vec<Value>)> {
+                                 history: &[Value],
+                                 slot: &mut Value|
+                   -> Result<Vec<Value>> {
                 let call = Call::parse(&args);
                 let title = tool_title(&name, &call, key);
                 progress
@@ -1222,15 +1281,6 @@ impl Engine {
                     self.call_tool(&name, &args, tools.as_ref(), session.unwrap_or_default())
                         .await
                 };
-                if allowed {
-                    self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
-                    if let (Some(track), Ok(_)) = (track, &result)
-                        && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
-                        && let Some(path) = call.text("path")
-                    {
-                        self.touch(track, path).await;
-                    }
-                }
                 // Whatever a tool echoes of the model key is redacted before it reaches the
                 // next model request, the preview and the store.
                 let result = result.map(|output| crate::progress::redact(&output, key));
@@ -1255,15 +1305,7 @@ impl Engine {
                         Vec::new(),
                     ),
                 };
-                progress
-                    .send(Event::ToolEnd {
-                        name: name.clone(),
-                        summary,
-                        ok,
-                        elapsed: started.elapsed(),
-                        preview,
-                    })
-                    .await?;
+                let succeeded = result.is_ok();
                 let result = match blocked {
                     Some(reason) => format!("pre_tool hook blocked {name}: {reason}"),
                     None => result.unwrap_or_else(|error| {
@@ -1273,25 +1315,49 @@ impl Engine {
                         )
                     }),
                 };
-                Ok((
-                    json!({"role": "tool", "tool_call_id": id, "content": result}),
-                    images,
-                ))
+                // Record before any await: a hook or blocked display can be cancelled.
+                *slot = json!({"role": "tool", "tool_call_id": id, "content": result});
+                if allowed {
+                    self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
+                    if succeeded
+                        && let Some(track) = track
+                        && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
+                        && let Some(path) = call.text("path")
+                    {
+                        self.touch(track, path).await;
+                    }
+                }
+                progress
+                    .send(Event::ToolEnd {
+                        name,
+                        summary,
+                        ok,
+                        elapsed: started.elapsed(),
+                        preview,
+                    })
+                    .await?;
+                Ok(images)
             };
             if parallel {
-                let results = futures_util::future::try_join_all(
+                let start = messages.len();
+                messages.resize(start + pending.len(), Value::Null);
+                let (history, slots) = messages.split_at_mut(start);
+                futures_util::future::try_join_all(
                     pending
                         .into_iter()
-                        .map(|call| execute(call, None, messages)),
+                        .zip(slots)
+                        .map(|(call, slot)| execute(call, None, history, slot)),
                 )
                 .await?;
-                messages.extend(results.into_iter().map(|(message, _)| message));
             } else {
                 for call in pending {
-                    let (message, images) = execute(call, registry.as_mut(), messages).await?;
-                    messages.push(message);
-                    attachments.extend(images);
+                    messages.push(Value::Null);
+                    let (slot, history) = messages.split_last_mut().unwrap();
+                    attachments.extend(execute(call, registry.as_mut(), history, slot).await?);
                 }
+            }
+            if let Some(window) = &mut window {
+                window.extend_from_slice(&messages[latest..]);
             }
         }
         Err("model step limit exceeded".into())
@@ -1308,12 +1374,7 @@ impl Engine {
             "background_run" | "manage_task" => {
                 self.inner
                     .background
-                    .call(
-                        session,
-                        tools.ok_or("no workspace")?.root_path(),
-                        name,
-                        args,
-                    )
+                    .call(session, tools.ok_or("no workspace")?, name, args)
                     .await
             }
             "remember" | "recall_memory" => {
@@ -1365,7 +1426,10 @@ impl Engine {
         }
         let mut summary = self.summary(messages, &tx).await?;
         crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
-        self.save(id, expected, &[summary]).await
+        if !self.begin_save()? {
+            return Err("已取消".into());
+        }
+        self.inner.store.save(id, expected, &[summary]).await
     }
 
     async fn summary(&self, mut messages: Vec<Value>, tx: &Events) -> Result<Value> {
@@ -1575,6 +1639,28 @@ impl Engine {
             tree.keep();
         }
         Ok(serde_json::to_string(&results)?)
+    }
+}
+
+fn finish_interrupted(messages: &mut Vec<Value>, user: usize) {
+    let Some(last) = messages[user + 1..]
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+    else {
+        return;
+    };
+    let index = user + 1 + last;
+    let mut results = messages.split_off(index + 1);
+    results.retain(|m| m["role"] == "tool");
+    if results.is_empty() {
+        messages.pop();
+    } else {
+        let calls = messages[index]["tool_calls"].as_array_mut().unwrap();
+        calls.retain(|call| results.iter().any(|m| m["tool_call_id"] == call["id"]));
+        messages.extend(results);
+    }
+    if messages.len() > user + 1 {
+        messages.push(json!({"role":"assistant","content":crate::i18n::text(ABORT_NOTE)}));
     }
 }
 
@@ -2259,7 +2345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_tool_loop_fails_atomically() {
+    async fn bounded_tool_loop_saves_completed_pairs_and_abort_note() {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("loop").await.unwrap();
@@ -2273,8 +2359,160 @@ mod tests {
                 "tool_calls":[{"id":format!("call-{index}"), "type":"function", "function":{
                     "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
         }
+        assert_eq!(
+            task.await.unwrap().unwrap_err().to_string(),
+            "model step limit exceeded"
+        );
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
+        for pair in saved[1..saved.len() - 1].chunks_exact(2) {
+            assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
+        }
+        assert_eq!(saved.last().unwrap()["content"], ABORT_NOTE);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_compaction_only_shortens_model_window() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("window").await.unwrap();
+        fixture
+            .store
+            .append(&id, 0, &[json!({"role":"system","content":"retain me"})])
+            .await
+            .unwrap();
+        std::fs::write(fixture.root.join("large"), "z".repeat(4096)).unwrap();
+        let engine = fixture.engine(1, true).configured(1024, 0);
+        let task = start(&engine, &id, "inspect");
+        fixture
+            .request()
+            .await
+            .answer(call_as("first", "read_file", json!({"path":"large"})));
+        let mut batch = call_as("a", "read_tasks", json!({}));
+        batch["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(call_as("b", "read_tasks", json!({}))["tool_calls"][0].clone());
+        fixture.request().await.answer(batch.clone());
+        let summarizer = fixture.request().await;
+        assert!(summarizer.body.get("tools").is_none());
+        assert_eq!(summarizer.body["messages"][3]["tool_call_id"], "first");
+        assert_eq!(summarizer.body["messages"][4]["role"], "user");
+        summarizer.answer(answer("private mid-turn summary"));
+        let request = fixture.request().await;
+        let history = request.body["messages"].as_array().unwrap();
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[0]["content"], "retain me");
+        assert!(
+            history[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("private mid-turn summary")
+        );
+        assert_eq!(history[2]["content"], "inspect");
+        assert_eq!(history[3]["tool_calls"], batch["tool_calls"]);
+        assert_eq!(history[4]["tool_call_id"], "a");
+        assert_eq!(history[5]["tool_call_id"], "b");
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 8);
+        assert_eq!(saved[3]["tool_call_id"], "first");
+        assert_eq!(saved[6]["tool_call_id"], "b");
+        assert!(
+            !json!(saved)
+                .to_string()
+                .contains("private mid-turn summary")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_batch_keeps_only_completed_pairs_and_plain_prompt() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("partial").await.unwrap();
+        std::fs::write(fixture.root.join("note"), "request-only").unwrap();
+        let (tx, mut approvals) = mpsc::channel(1);
+        let engine = fixture
+            .engine(1, true)
+            .with_approvals(tx)
+            .local(Tools::new(&fixture.root, false, false).unwrap())
+            .with_permissions(Permissions {
+                mcp: Level::Deny,
+                ..Permissions::default()
+            })
+            .cancellable_job();
+        let task = start(&engine, &id, "inspect @note");
+        let mut batch = call_as("done", "read_tasks", json!({}));
+        batch["tool_calls"].as_array_mut().unwrap().push(
+            call_as(
+                "pending",
+                "write_file",
+                json!({"path":"output","content":"never"}),
+            )["tool_calls"][0]
+                .clone(),
+        );
+        fixture.request().await.answer(batch);
+        let approval = tokio::time::timeout(Duration::from_secs(3), approvals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.try_cancel());
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "已取消");
+        assert!(approval.reply.send(Decision::Once).is_err());
+        assert!(!engine.try_cancel());
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 4);
+        assert_eq!(saved[0]["content"], "inspect @note");
+        assert_eq!(saved[1]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(saved[1]["tool_calls"][0]["id"], "done");
+        assert_eq!(saved[2]["tool_call_id"], "done");
+        assert_eq!(saved[3]["content"], ABORT_NOTE);
+        assert!(!json!(saved).to_string().contains("request-only"));
+    }
+
+    #[test]
+    fn interrupted_parallel_batch_keeps_out_of_order_completion() {
+        let mut batch = call_as("pending", "read_tasks", json!({}));
+        batch["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(call_as("done", "read_tasks", json!({}))["tool_calls"][0].clone());
+        let mut messages = vec![
+            json!({"role":"user","content":"inspect"}),
+            batch,
+            Value::Null,
+            json!({"role":"tool","tool_call_id":"done","content":"[]"}),
+        ];
+        finish_interrupted(&mut messages, 0);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1], call_as("done", "read_tasks", json!({})));
+        assert_eq!(messages[2]["tool_call_id"], "done");
+        assert_eq!(messages[3]["content"], ABORT_NOTE);
+    }
+
+    #[tokio::test]
+    async fn failed_mid_turn_summary_saves_pairs_not_error() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("failed summary").await.unwrap();
+        let engine = fixture.engine(1, true).configured(1, 0);
+        let task = start(&engine, &id, "inspect");
+        for name in ["a", "b"] {
+            fixture
+                .request()
+                .await
+                .answer(call_as(name, "read_tasks", json!({})));
+        }
+        fixture
+            .request()
+            .await
+            .reply
+            .send((400, json!({"error":{"message":"private failure"}})))
+            .unwrap();
         assert!(task.await.unwrap().is_err());
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 6);
+        assert_eq!(saved[4]["tool_call_id"], "b");
+        assert_eq!(saved[5]["content"], ABORT_NOTE);
+        assert!(!json!(saved).to_string().contains("private failure"));
     }
 
     #[tokio::test]

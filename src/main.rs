@@ -14,6 +14,7 @@ mod platform;
 mod profiles;
 mod progress;
 mod render;
+mod sandbox;
 mod store;
 mod terminal;
 mod tools;
@@ -94,6 +95,14 @@ struct Settings {
 }
 
 impl Settings {
+    fn sandbox_status(&self) -> String {
+        let policy = match self.execution {
+            Execution::Plan => sandbox::SandboxPolicy::ReadOnly,
+            _ => self.permissions.sandbox,
+        };
+        crate::t!("sandbox: {}", policy.status())
+    }
+
     fn set_permissions(&mut self, permissions: permissions::Permissions) {
         self.permissions = permissions;
         if permissions.mode == permissions::Mode::Plan {
@@ -220,13 +229,13 @@ struct Args {
     /// 允许读取及写入当前目录文件
     #[arg(long)]
     allow_write: bool,
-    /// 允许模型以当前用户身份执行任意 Shell 命令（无沙箱）
+    /// 允许模型以当前用户身份执行任意 Shell 命令
     #[arg(long)]
     allow_shell: bool,
     /// 允许 web_fetch 访问公网 HTTPS 页面；非交互模式必须显式开启
     #[arg(long)]
     allow_web: bool,
-    /// 授权读取、写入、无沙箱 Shell、web_fetch 和本地 MCP 工具
+    /// 授权读取、写入、Shell、web_fetch 和本地 MCP 工具
     #[arg(long)]
     dangerously_skip_permissions: bool,
     /// 推理强度，none 不发送 reasoning_effort
@@ -276,6 +285,7 @@ fn permission_cli(args: &Args) -> permissions::Change {
         shell: (args.allow_shell || skip).then_some(permissions::Level::Allow),
         web: (args.allow_web || skip).then_some(permissions::Level::Allow),
         mcp: skip.then_some(permissions::Level::Allow),
+        sandbox: None,
     }
 }
 
@@ -542,12 +552,17 @@ fn run() -> Result<()> {
         };
         return runtime.block_on(async {
             let terminate = crate::platform::terminate()?;
-            let turn=ask(&chat,prompt,Some(args.output_format));
+            let turn = ask(&chat, prompt, Some(args.output_format));
             tokio::pin!(turn);
-            tokio::select! {
-                result = &mut turn => result.map(|_|()),
-                _ = terminate => if chat.engine.try_cancel(){Err(crate::t!("已终止").into())}else{turn.await.map(|_|())},
-                _ = tokio::signal::ctrl_c() => if chat.engine.try_cancel(){Err(crate::t!("已取消").into())}else{turn.await.map(|_|())},
+            let reason = tokio::select! {
+                result = &mut turn => return result.map(drop),
+                _ = terminate => crate::t!("已终止"),
+                _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
+            };
+            let cancelled = chat.engine.try_cancel();
+            match turn.await {
+                Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
+                result => result.map(drop),
             }
         });
     }
@@ -574,21 +589,27 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let answer = chat.engine.answer(&id, &prompt, tx);
-    let (answer, ()) = tokio::try_join!(async { Ok::<_, io::Error>(answer.await) }, async {
+    let (answer, output) = tokio::join!(answer, async {
         while let Some(event) = rx.recv().await {
-            if format == Some(Output::Text)
+            let written = if format == Some(Output::Text)
                 && let progress::Event::Delta(chunk) = &event
             {
                 let mut out = io::stdout().lock();
-                write!(out, "{}", clean(chunk))?;
-                out.flush()?;
+                write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
             } else if format == Some(Output::StreamJson) {
-                writeln!(io::stdout(), "{}", event.json(&id))?;
+                writeln!(io::stdout(), "{}", event.json(&id))
+            } else {
+                continue;
+            };
+            if let Err(error) = written {
+                chat.engine.try_cancel();
+                return Err(error);
             }
         }
-        Ok::<_, io::Error>(())
-    })?;
+        Ok(())
+    });
     chat.engine.clear_tasks(&id);
+    output?;
     let text = clean(&answer?);
     if format == Some(Output::Text) {
         writeln!(io::stdout())?;
@@ -918,6 +939,7 @@ mod tests {
                 shell: Some(permissions::Level::Allow),
                 web: Some(permissions::Level::Allow),
                 mcp: Some(permissions::Level::Allow),
+                sandbox: None,
             }
         );
     }

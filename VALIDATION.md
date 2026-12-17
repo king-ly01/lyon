@@ -1,4 +1,29 @@
-# Lyon 0.11.0 验收记录
+# Lyon 0.12.0 验收记录
+
+## 0.12.0 验收结果（Linux 6.8，2026-12-17）
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` | 通过，零警告。 |
+| `cargo test --locked` | 335 个单元测试、10 个集成测试通过，0 失败、0 忽略。 |
+| `cargo check --target x86_64-pc-windows-gnu`、`cargo check --target x86_64-apple-darwin --all-targets` | 零错误、零警告。macOS 目标用 Zig 交叉编译 C 依赖。两个目标均未在原生系统运行。 |
+| `cargo build --release --locked`、`target/release/lyon-rust --version` | 构建通过，输出 `Lyon 0.12.0`。 |
+| 发布版 Python 验收 | `slash`、`terminal`、`assistant`、`context`、`mcp`、`hooks`、`live`、`connect`、`progress`、`delegation`、`workspaces`、`users`、`bench` 全部通过。委派、工作区、用户三套各运行 2000 项，`bench` 使用默认 5 个样本。 |
+
+## 0.12.0 验收方法
+
+- 发布版 Inline 实跑中，`/settings` 显示 `sandbox: landlock (workspace-write)`。在 `/permissions` 的 Session 范围切到 `read-only` 后，`/status` 和 `/debug` 首屏均显示 `sandbox: landlock (read-only)`，项目目录没有新增权限文件。
+- 在 Inline 终端执行 `write_file`，等待文件写入后按 Ctrl+C。SQLite 按顺序保留用户请求、工具调用、工具结果和中止说明。下一次模型请求包含这条中止说明。
+- Linux 6.8 上运行真实 Shell。工作区和附加目录可写，工作区外的对照目录位于 `/tmp` 之外。先用 `off` 写入对照文件，再检查默认策略拒绝覆盖和创建文件。`read-only` 还必须阻止工作区内写入和后台建目录。
+- 用回环模型调用发布版 `--allow-shell --add-dir`。固定项目策略为 `off`，全局为 `workspace-write` 时工作区和附加目录能写，外部目录被拒绝。全局为 `read-only` 时工作区写入也被拒绝。全局为 `off` 后，同一外部路径写入成功。
+- 权限测试覆盖编辑器循环、三种作用域、配置往返、全局限制和 `plan`。对照 11 张翻译表检查键、排序与占位符。
+- 用回环模型触发回合内压缩，分别检查下一次模型请求和完整历史。模拟步数耗尽、摘要失败、批次中途取消，核对调用 ID 和结果一一对应。
+- `tests/progress.py` 等待真实 Shell 写入并收到下一次模型请求后，向 `-p` 进程发送 SIGINT。进程退出后核对文件、SQLite 工具记录和中止说明。
+- 解析 `.github/workflows/release.yml`，检查四个不同的构建目标、macOS arm64 的 `macos-15` runner 和两个作业的 25 分钟超时。
+
+## 0.12.0 独立审查与复验
+
+一次独立审查发现 `-p` 输出失败会提前丢弃正在运行的回合。`tests/progress.py` 在 Shell 完成后关闭 `stream-json` 读取端，再让模型发送增量文本。修复前，文件已写入，SQLite 中没有该轮记录。修复后，输出失败触发协作取消，命令等待引擎完成保存后才退出。回归测试检查完整的调用与结果、对应 ID 和中止说明。
 
 ## 0.11.0 最终结果（Linux，2026-12-17）
 

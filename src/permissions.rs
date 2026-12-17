@@ -1,3 +1,4 @@
+use crate::sandbox::SandboxPolicy;
 use crate::{
     Result,
     platform::{self, Refusal},
@@ -85,6 +86,7 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
     pub mode: Mode,
+    pub sandbox: SandboxPolicy,
     pub read: Level,
     pub write: Level,
     pub shell: Level,
@@ -97,6 +99,7 @@ impl Default for Permissions {
     fn default() -> Self {
         Self {
             mode: Mode::Auto,
+            sandbox: SandboxPolicy::WorkspaceWrite,
             read: Level::Allow,
             write: Level::Ask,
             shell: Level::Ask,
@@ -107,9 +110,20 @@ impl Default for Permissions {
 }
 
 impl Permissions {
+    pub fn effective_sandbox(self) -> SandboxPolicy {
+        if self.mode == Mode::Plan {
+            SandboxPolicy::ReadOnly
+        } else {
+            self.sandbox
+        }
+    }
+
     /// Project and in-memory edits cannot lift a global deny. Only the CLI may
     /// override it, after this step.
     fn under_global(mut self, global: &Change) -> Self {
+        if let Some(minimum) = global.sandbox {
+            self.sandbox = self.sandbox.max(minimum);
+        }
         for (level, policy) in [
             (&mut self.read, global.read),
             (&mut self.write, global.write),
@@ -132,6 +146,7 @@ impl Permissions {
     pub fn apply(self, change: &Change) -> Self {
         Self {
             mode: change.mode.unwrap_or(self.mode),
+            sandbox: change.sandbox.unwrap_or(self.sandbox),
             read: change.read.unwrap_or(self.read),
             write: change.write.unwrap_or(self.write),
             shell: change.shell.unwrap_or(self.shell),
@@ -143,6 +158,7 @@ impl Permissions {
     fn json(self) -> Value {
         json!({
             "mode": self.mode.label(),
+            "sandbox": self.sandbox.label(),
             "read": self.read.label(),
             "write": self.write.label(),
             "shell": self.shell.label(),
@@ -157,6 +173,7 @@ impl Permissions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     pub mode: Option<Mode>,
+    pub sandbox: Option<SandboxPolicy>,
     pub read: Option<Level>,
     pub write: Option<Level>,
     pub shell: Option<Level>,
@@ -180,7 +197,7 @@ impl Change {
         for (key, value) in object {
             if !matches!(
                 key.as_str(),
-                "mode" | "read" | "write" | "shell" | "web" | "mcp"
+                "mode" | "sandbox" | "read" | "write" | "shell" | "web" | "mcp"
             ) || value.is_null()
             {
                 continue;
@@ -189,6 +206,19 @@ impl Change {
                 .as_str()
                 .ok_or_else(|| crate::t!("{key} 必须是字符串", key = key))?;
             match key.as_str() {
+                "sandbox" => {
+                    change.sandbox = Some(match text {
+                        "workspace-write" => SandboxPolicy::WorkspaceWrite,
+                        "read-only" => SandboxPolicy::ReadOnly,
+                        "off" => SandboxPolicy::Off,
+                        _ => {
+                            return Err(crate::t!(
+                                "sandbox 必须是 workspace-write、read-only 或 off"
+                            )
+                            .into());
+                        }
+                    });
+                }
                 "mode" => {
                     change.mode = Some(
                         Mode::parse(text).ok_or_else(|| crate::t!("mode 必须是 auto 或 plan"))?,
@@ -325,6 +355,7 @@ mod tests {
             Permissions::default(),
             Permissions {
                 mode: Mode::Auto,
+                sandbox: SandboxPolicy::WorkspaceWrite,
                 read: Level::Allow,
                 write: Level::Ask,
                 shell: Level::Ask,
@@ -357,6 +388,7 @@ mod tests {
         let path = dir.0.join(FILE);
         let full = Permissions {
             mode: Mode::Plan,
+            sandbox: SandboxPolicy::WorkspaceWrite,
             read: Level::Deny,
             write: Level::Allow,
             shell: Level::Deny,
@@ -367,7 +399,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
-            "{\n  \"mcp\": \"deny\",\n  \"mode\": \"plan\",\n  \"read\": \"deny\",\n  \"shell\": \"deny\",\n  \"web\": \"allow\",\n  \"write\": \"allow\"\n}\n"
+            "{\n  \"mcp\": \"deny\",\n  \"mode\": \"plan\",\n  \"read\": \"deny\",\n  \"sandbox\": \"workspace-write\",\n  \"shell\": \"deny\",\n  \"web\": \"allow\",\n  \"write\": \"allow\"\n}\n"
         );
         #[cfg(unix)]
         {
@@ -385,6 +417,7 @@ mod tests {
         }
         let change = Change {
             mode: Some(Mode::Plan),
+            sandbox: Some(SandboxPolicy::WorkspaceWrite),
             read: Some(Level::Deny),
             write: Some(Level::Allow),
             shell: Some(Level::Deny),
@@ -416,6 +449,40 @@ mod tests {
             }
         );
         assert_eq!(read(&dir.0.join("absent.json")).unwrap(), Change::default());
+    }
+
+    #[test]
+    fn sandbox_layers_only_tighten_global_policy() {
+        use SandboxPolicy::*;
+        let dir = Dir::new("sandbox");
+        for (global, project, expected) in [
+            (ReadOnly, Off, ReadOnly),
+            (ReadOnly, WorkspaceWrite, ReadOnly),
+            (WorkspaceWrite, Off, WorkspaceWrite),
+            (WorkspaceWrite, ReadOnly, ReadOnly),
+            (Off, Off, Off),
+            (Off, WorkspaceWrite, WorkspaceWrite),
+        ] {
+            let layer = |path: &Path, policy: SandboxPolicy| {
+                file(path, json!({"sandbox":policy.label()}).to_string())
+            };
+            let policy = fold(
+                Some(layer(&dir.0.join(FILE), global)),
+                layer(&project_path(&dir.0), project),
+                &Change::default(),
+            )
+            .unwrap();
+            assert_eq!(policy.effective_sandbox(), expected);
+            assert_eq!(
+                Permissions {
+                    mode: Mode::Plan,
+                    ..policy
+                }
+                .effective_sandbox(),
+                ReadOnly
+            );
+        }
+        assert!(Change::parse(json!({"sandbox":"disabled"})).is_err());
     }
 
     #[test]
@@ -453,6 +520,7 @@ mod tests {
             fold(Some(global.clone()), project.clone(), &empty).unwrap(),
             Permissions {
                 mode: Mode::Plan,
+                sandbox: SandboxPolicy::WorkspaceWrite,
                 read: Level::Allow,
                 write: Level::Deny,
                 shell: Level::Ask,

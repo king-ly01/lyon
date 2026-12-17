@@ -1,6 +1,7 @@
 mod patch;
 mod search;
 use crate::platform::{self, Dir};
+use crate::sandbox::SandboxPolicy;
 use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Map, Value, json};
@@ -68,6 +69,7 @@ pub struct Tools {
     linked_agent: bool,
     write: bool,
     shell: bool,
+    sandbox: SandboxPolicy,
     web: bool,
 }
 
@@ -110,6 +112,7 @@ impl Tools {
             linked_agent: false,
             write,
             shell,
+            sandbox: SandboxPolicy::default(),
             web: false,
         })
     }
@@ -159,6 +162,11 @@ impl Tools {
 
     pub fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    pub fn with_sandbox(mut self, policy: SandboxPolicy) -> Self {
+        self.sandbox = policy;
+        self
     }
 
     pub fn with_web(mut self, web: bool) -> Self {
@@ -236,7 +244,7 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run an arbitrary shell command with root as working directory, NOT a sandbox. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{SHELL_NOTE}"
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{SHELL_NOTE}"
         );
         if self.shell {
             specs.push((
@@ -654,14 +662,27 @@ impl Tools {
         })
     }
 
-    async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
-        use std::process::Stdio;
-        let mut command = tokio::process::Command::from(platform::shell_command(command));
-        command.current_dir(&self.root_path).env_clear();
+    pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
+        let mut command = tokio::process::Command::from(
+            self.sandbox.shell(
+                command,
+                (&self.root_path, &self.root),
+                self.extra
+                    .iter()
+                    .map(|d| (d.path.as_path(), d.dir.as_ref())),
+            )?,
+        );
+        command.env_clear();
         #[cfg(windows)]
         platform::keep_basics(&mut command);
+        command.env("PATH", SHELL_PATH);
+        Ok(command)
+    }
+
+    async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        use std::process::Stdio;
+        let mut command = self.shell_command(command)?;
         command
-            .env("PATH", SHELL_PATH)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2522,6 +2543,72 @@ mod tests {
             let error = call(&tools, name, args).await.unwrap_err();
             assert!(error.to_string().contains("depth"), "{name}: {error}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandbox_shell_grants_only_pinned_roots() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        if base.starts_with("/tmp") {
+            eprintln!("workspace-write allows /tmp; run from a checkout outside /tmp");
+            return;
+        }
+        let path = base.join(format!(
+            ".lyon-sandbox-{}-{}",
+            std::process::id(),
+            platform::serial()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = Root(path);
+        let workspace = fixture.0.join("workspace");
+        let extra = fixture.0.join("extra");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let tools = Tools::new(&workspace, false, true)
+            .unwrap()
+            .with_dir(&extra)
+            .unwrap();
+        async fn succeeds(tools: &Tools, command: &str) -> bool {
+            let result = call(tools, "shell", json!({"command":command}))
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(&result).unwrap()["status"] == 0
+        }
+        let off = tools.clone().with_sandbox(SandboxPolicy::Off);
+        assert!(succeeds(&off, "echo control > ../outside").await);
+        if !SandboxPolicy::landlock_available() {
+            assert!(succeeds(&tools, "echo fallback > ../outside").await);
+            return;
+        }
+        assert!(succeeds(&tools, "echo ok > local && echo ok > ../extra/file").await);
+        assert!(!succeeds(&tools, "echo denied > ../outside").await);
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("outside")).unwrap(),
+            "control\n"
+        );
+        assert!(!succeeds(&tools, "touch ../forbidden").await);
+        assert!(!fixture.0.join("forbidden").exists());
+        assert!(succeeds(&tools, "echo ok > /dev/zero").await);
+        let ro = tools.clone().with_sandbox(SandboxPolicy::ReadOnly);
+        assert!(succeeds(&ro, "cat ../outside local ../extra/file > /dev/null").await);
+        assert!(!succeeds(&ro, "echo denied > local").await);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("local")).unwrap(),
+            "ok\n"
+        );
+        assert!(!succeeds(&ro, "touch blocked").await);
+        assert!(!workspace.join("blocked").exists());
+        assert!(!succeeds(&ro, "rm ../extra/file").await);
+        std::fs::rename(&extra, fixture.0.join("old-extra")).unwrap();
+        symlink(&fixture.0, &extra).unwrap();
+        assert!(tools.shell_command("true").is_err());
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::rename(fixture.0.join("old-extra"), &extra).unwrap();
+        std::fs::rename(&workspace, fixture.0.join("old-workspace")).unwrap();
+        symlink(&fixture.0, &workspace).unwrap();
+        assert!(tools.shell_command("true").is_err());
     }
 
     #[tokio::test]

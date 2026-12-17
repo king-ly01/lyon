@@ -1,4 +1,4 @@
-# Lyon 0.11.0
+# Lyon 0.12.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -99,7 +99,7 @@ cargo test --locked
 ./target/release/lyon-rust --batch tasks.txt --workspaces ./run-001 --source . --allow-write --allow-shell -j 8
 ```
 
-批量写入或执行命令必须指定 `--workspaces` 新目录，各行分别使用编号子目录。`--source` 从本地 Git 项目克隆当前分支的已提交内容，省略时目录为空。产物留在各目录，不自动合并。每进程最多同时进行 4 次克隆、64 个文件操作和 16 个 Shell。独立目录不提供操作系统级隔离。
+批量写入或执行命令必须指定 `--workspaces` 新目录，各行分别使用编号子目录。`--source` 从本地 Git 项目克隆当前分支的已提交内容，省略时目录为空。产物留在各目录，不自动合并。每进程最多同时进行 4 次克隆、64 个文件操作和 16 个 Shell。每个批量 Shell 使用该任务的目录作为沙箱工作区。系统临时目录仍然共享。
 
 ## 工具权限
 
@@ -119,13 +119,25 @@ cargo test --locked
 
 彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页（状态行显示 `PgUp/PgDn n/m`），翻页只影响查看，任何一页都能直接作答。Alternate、`inline` 与 `NO_COLOR` 下是同一组行，`NO_COLOR` 用纯文本换行并在移动高亮时打印 `> 2. 本会话允许同类`，实时会话仍开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
 
-权限由 `mode`（`auto`、`plan`）和五类工具 `read`、`write`、`shell`、`web`、`mcp` 组成，每类有 `allow`、`ask`、`deny` 三个级别：`allow` 直接执行，`ask` 执行前询问，`deny` 不向模型提供该类工具，模型仍请求时收到拒绝。默认 `read=allow`，其余为 `ask`。配置分三层，按字段叠加：全局 `<配置目录>/permissions.json`，项目 `<工作目录>/.lyon/permissions.json`，最后是命令行（`--allow-read`、`--allow-write`、`--allow-shell`、`--allow-web`、`--dangerously-skip-permissions` 把对应类别设为 `allow`，其中 `--allow-write`、`--allow-shell`、`--allow-web` 也包含读取；`--mode plan` 等同于 `mode: plan`）。文件示例：
+权限由 `sandbox`、`mode`（`auto`、`plan`）和五类工具 `read`、`write`、`shell`、`web`、`mcp` 组成，每类有 `allow`、`ask`、`deny` 三个级别：`allow` 直接执行，`ask` 执行前询问，`deny` 不向模型提供该类工具，模型仍请求时收到拒绝。默认 `read=allow`，其余为 `ask`。配置分三层，按字段叠加：全局 `<配置目录>/permissions.json`，项目 `<工作目录>/.lyon/permissions.json`，最后是命令行（`--allow-read`、`--allow-write`、`--allow-shell`、`--allow-web`、`--dangerously-skip-permissions` 把对应类别设为 `allow`，其中 `--allow-write`、`--allow-shell`、`--allow-web` 也包含读取；`--mode plan` 等同于 `mode: plan`）。文件示例：
 
 ```json
-{"mode": "auto", "read": "allow", "write": "ask", "shell": "deny", "web": "ask", "mcp": "allow"}
+{"mode": "auto", "read": "allow", "write": "ask", "shell": "deny", "web": "ask", "mcp": "allow", "sandbox": "workspace-write"}
 ```
 
-文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步六行 `mode`、`read`、`write`、`shell`、`web`、`mcp`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部六个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
+文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步七行 `mode`、`read`、`write`、`shell`、`web`、`mcp`、`sandbox`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部七个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
+
+### Shell 写入范围
+
+`/settings`、`/status` 和 `/debug` 显示当前后端和生效策略，例如 `sandbox: landlock (workspace-write)`。`shell` 和 `background_run` 共用策略。`--allow-shell` 和 `--dangerously-skip-permissions` 不关闭沙箱。项目和会话不能放宽全局显式设置的策略。
+
+| `sandbox` | Linux 和 macOS 上的写入范围 |
+|---|---|
+| `workspace-write`（默认） | 工作目录、`--add-dir` 和 `/add-dir` 注册的目录、`/tmp`（macOS 为 `/private/tmp`）及必要设备。 |
+| `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
+| `off` | 显式关闭 Shell 文件系统限制。 |
+
+Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 起可限制截断文件。内核不支持 Landlock 时，状态会提示降级。macOS 使用 Seatbelt。Windows Job Object 只负责结束进程树，不限制写入路径。沙箱不隔离网络，也不阻止读取当前用户有权读取的文件。
 
 `-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
 
@@ -133,7 +145,7 @@ cargo test --locked
 |---|---|
 | `--allow-read` | `read_file` 读取 UTF-8 文本，可用 `start_line`、`end_line` 指定从 1 开始的闭区间。`list_dir` 列目录。`find_files` 用 `pattern` 匹配 glob 或子串。`grep_search` 按 `query` 搜索，可传 `path` 和 `case_insensitive`。`recall_memory` 查询项目记忆。 |
 | `--allow-write` | 包含读取。`write_file` 逐级创建目录并原子写入。`edit_file` 接受一组 `target` 和 `replacement` 或最多 256 项的 `edits` 数组；依次匹配，每个目标必须唯一，任一失败则整批不写入。`remember` 保存项目记忆。 |
-| `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。Shell 不受项目目录限制。 |
+| `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。写入范围由 `sandbox` 单独控制。 |
 | `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
 
 文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 64 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
@@ -221,13 +233,13 @@ cargo test --locked
 
 `/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Lyon 不会发送 `stream_options`。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
 
-配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮前按已存上下文的 JSON 字节数判断是否自动压缩，`--compact-bytes` 默认 196608，0 关闭。`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
+配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。每轮开始前及同一轮内多次调用工具后，Lyon 按上下文的 JSON 字节数判断是否自动压缩。`--compact-bytes` 默认 196608，0 关闭。回合内压缩保留系统提示、原始请求、摘要和最近一组工具调用与结果。完整工具记录仍可回放。`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
 
 在含 `.git` 目录的仓库根目录运行 `/diff` 和 `/review`。为避免 Git 调用外部程序或访问重定向的工作区，Lyon 会拒绝配置了过滤器、外部配置引用或工作树重定向的仓库。每条 Git 命令最多读取 64 KiB 输出。
 
 项目记忆保存在会话库同目录的 `<数据库文件名>.lyon-memory.json`，按工作目录区分。每条最多 4096 字节，总容量 4 MiB。`/forget` 接受数字 ID 或关键词，关键词会删除所有包含它的条目。撤销立即写入 SQLite，重做栈保留至当前进程退出或该会话写入新对话。
 
-回复过程中可排队 8 项任务。Ctrl+C 在保存开始前取消当前任务，随后运行下一项；开始保存后等待写入结果。退出会丢弃排队项。
+回复过程中可排队 8 项任务。Ctrl+C 在保存开始前取消当前任务，随后运行下一项；开始保存后等待写入结果。工具执行后遇到断流、步数上限或 Ctrl+C，Lyon 会保存本轮已完成的调用、结果和中止说明，不记录没有结果的调用。退出会丢弃排队项。
 
 ### 让模型提问
 
@@ -281,7 +293,7 @@ python3 -I tests/mcp.py target/release/lyon-rust
 python3 -I tests/hooks.py target/release/lyon-rust
 python3 -I tests/live.py target/release/lyon-rust
 python3 -I tests/connect.py target/release/lyon-rust
-python3 -I tests/progress.py target/release/lyon-rust target/progress011.txt
+python3 -I tests/progress.py target/release/lyon-rust target/progress012.txt
 python3 -I tests/delegation.py target/release/lyon-rust 2000
 python3 -I tests/workspaces.py target/release/lyon-rust 2000
 python3 -I tests/users.py target/release/lyon-rust 2000

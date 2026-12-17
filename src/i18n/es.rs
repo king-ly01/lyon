@@ -128,6 +128,10 @@ pub(super) const ES: &[Row] = &[
     ),
     ("[当前] {detail}", "[actual] {detail}"),
     (
+        "job-object（仅进程树）",
+        "job-object (solo árbol de procesos)",
+    ),
+    (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "modo {} · esfuerzo {} · pensamiento {} · límite de subtareas {} · concurrencia compartida {}",
     ),
@@ -144,6 +148,11 @@ pub(super) const ES: &[Row] = &[
         "plan 模式禁止写文件",
         "el modo plan no permite escribir archivos",
     ),
+    (
+        "sandbox 必须是 workspace-write、read-only 或 off",
+        "sandbox debe ser workspace-write, read-only u off",
+    ),
+    ("sandbox: {}", "sandbox: {}"),
     (
         "stdio · {} 工具：{summary}",
         "stdio · {} herramientas: {summary}",
@@ -224,6 +233,7 @@ pub(super) const ES: &[Row] = &[
         "{} {}s · {} · 排队 {} · Ctrl+C 取消",
         "{} {}s · {} · {} en cola · Ctrl+C cancelar",
     ),
+    ("{} 不可用", "{} no disponible"),
     ("{} 个工作树", "{} worktrees"),
     ("{} 分钟后发送", "se enviará en {} min"),
     ("{} 工具", "{} herramientas"),
@@ -474,6 +484,10 @@ pub(super) const ES: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "directorio de trabajo: {root} (se descartaron {n} adjuntos -f sin enviar)",
+    ),
+    (
+        "工具执行后回合中止。",
+        "Turno interrumpido tras ejecutar herramientas.",
     ),
     ("已{} {name}", "{}: {name}"),
     (
@@ -944,6 +958,14 @@ pub(super) const ES: &[Row] = &[
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "este comando requiere una sesión en vivo. primero usa /connect NAME para elegir un modelo.",
+    ),
+    (
+        "沙箱目录已更换",
+        "Se reemplazó el directorio del entorno aislado",
+    ),
+    (
+        "沙箱路径必须是 UTF-8",
+        "Las rutas del entorno aislado deben usar UTF-8",
     ),
     (
         "没有匹配“{query}”的命令。",

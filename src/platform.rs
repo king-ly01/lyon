@@ -404,6 +404,11 @@ pub struct Dir {
 }
 
 impl Dir {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn handle(&self) -> &File {
+        &self.file
+    }
+
     /// Opens an absolute directory by its path: on Unix the kernel resolves the path, so
     /// a link on the way is followed (the system temp directory and a workspace root may
     /// be reached through one) while a link at the last component is refused; on Windows

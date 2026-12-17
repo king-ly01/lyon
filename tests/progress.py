@@ -6,6 +6,7 @@ import re
 import select
 import shutil
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -45,7 +46,21 @@ class Model(http.server.BaseHTTPRequestHandler):
             calls.append(dict(index=i, id=f'call{i}', type='function',
                               function=dict(name=name, arguments=json.dumps(args))))
 
-        if prompt in ('inspect', 'hidden'):
+        if prompt == 'pipe-after-write':
+            tool('shell', command='echo saved > piped; echo pipe-output')
+        elif last['role'] == 'tool' and 'pipe-output' in last['content']:
+            self.server.pipe_ready.set()
+            self.server.pipe_closed.wait(8)
+            emit(dict(content='partial response'))
+            self.server.pipe_done.wait(8)
+            return
+        elif prompt == 'interrupt-after-write':
+            tool('shell', command='echo saved > interrupted; echo persisted-output')
+        elif last['role'] == 'tool' and 'persisted-output' in last['content']:
+            self.server.waiting.set()
+            self.server.resume.wait(10)
+            return
+        elif prompt in ('inspect', 'hidden'):
             for field, part in zip(['reasoning_content', 'reasoning_content', 'thinking'], PARTS):
                 emit({field: part})
             if prompt == 'inspect':
@@ -209,7 +224,34 @@ def run(root, server):
     safe = ask('safety')
     assert all(s not in str(safe) for s in ['fixture-', 'FAKE_PASS', '\\x1b'])
     assert any(e['type'] == 'thinking' and 'safe' in e['text'] for e in safe)
+    server.resume.clear()
+    with subprocess.Popen([*args, '-p', 'interrupt-after-write'], env=env, cwd=root,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert server.waiting.wait(8), 'missing follow-up after shell'
+            proc.send_signal(signal.SIGINT)
+            _, err = proc.communicate(timeout=5)
+            assert proc.returncode > 0 and '已取消' in err.decode(), err
+        finally:
+            server.resume.set()
+    assert (root / 'interrupted').read_text() == 'saved\n'
+    with subprocess.Popen([*args, '-p', 'pipe-after-write', '--output-format', 'stream-json'],
+                          env=env, cwd=root, stdout=subprocess.PIPE) as proc:
+        try:
+            assert server.pipe_ready.wait(8), 'missing follow-up after shell'
+            proc.stdout.close()
+            server.pipe_closed.set()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            server.pipe_done.set()
+    assert (root / 'piped').read_text() == 'saved\n'
     with sqlite3.connect(root / 'store.db') as db:
+        for prompt, output in [('interrupt-after-write', 'persisted-output'), ('pipe-after-write', 'pipe-output')]:
+            tail = [json.loads(row[0]) for row in db.execute(
+                'select data from messages where session_id in (select id from sessions where title=?) order by seq', (prompt,))]
+            assert [m['role'] for m in tail] == ['user', 'assistant', 'tool', 'assistant'], tail
+            assert tail[0]['content'] == prompt and tail[-1]['content'] == '工具执行后回合中止。', tail
+            assert tail[1]['tool_calls'][0]['id'] == tail[2]['tool_call_id'] and output in tail[2]['content']
         history = ''.join(row[0] for row in db.execute('select data from messages'))
         assert 'FINAL_OK' in history and all(s not in history for s in ['先检查文件内容', '最后让子任务', '准备运行检查', '○ Thought for', '● Read', '✓ exit'])
 
@@ -217,6 +259,10 @@ def run(root, server):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory, http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
         server.resume = threading.Event()
+        server.waiting = threading.Event()
+        server.pipe_ready = threading.Event()
+        server.pipe_closed = threading.Event()
+        server.pipe_done = threading.Event()
         server.finish = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:

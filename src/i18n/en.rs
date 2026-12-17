@@ -127,6 +127,7 @@ pub(super) const EN: &[Row] = &[
         "[{}-{}/{}] ↑↓ select  PgUp/PgDn page  Tab complete  Enter confirm",
     ),
     ("[当前] {detail}", "[current] {detail}"),
+    ("job-object（仅进程树）", "job-object (process tree only)"),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "mode {} · effort {} · thinking {} · subtask limit {} · shared concurrency {}",
@@ -138,6 +139,11 @@ pub(super) const EN: &[Row] = &[
         "plan mode cannot modify configuration",
     ),
     ("plan 模式禁止写文件", "plan mode cannot write files"),
+    (
+        "sandbox 必须是 workspace-write、read-only 或 off",
+        "sandbox must be workspace-write, read-only or off",
+    ),
+    ("sandbox: {}", "sandbox: {}"),
     ("stdio · {} 工具：{summary}", "stdio · {} tools: {summary}"),
     (
         "stdio · 启动失败：{reason}",
@@ -212,6 +218,7 @@ pub(super) const EN: &[Row] = &[
         "{} {}s · {} · 排队 {} · Ctrl+C 取消",
         "{} {}s · {} · {} queued · Ctrl+C cancel",
     ),
+    ("{} 不可用", "{} unavailable"),
     ("{} 个工作树", "{} worktrees"),
     ("{} 分钟后发送", "sends in {}min"),
     ("{} 工具", "{} tools"),
@@ -447,6 +454,10 @@ pub(super) const EN: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "working directory: {root} ({n} unsent -f attachments dropped)",
+    ),
+    (
+        "工具执行后回合中止。",
+        "Turn interrupted after tool execution.",
     ),
     ("已{} {name}", "{}d {name}"),
     (
@@ -873,6 +884,8 @@ pub(super) const EN: &[Row] = &[
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "this command needs a live session. run /connect NAME first.",
     ),
+    ("沙箱目录已更换", "Sandbox directory replaced"),
+    ("沙箱路径必须是 UTF-8", "Sandbox paths must be UTF-8"),
     ("没有匹配“{query}”的命令。", "no command matches “{query}”."),
     ("没有可复制的回复", "no reply to copy"),
     ("没有可恢复的会话", "no session to resume"),

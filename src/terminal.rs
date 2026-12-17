@@ -1284,7 +1284,7 @@ fn mode_label(mode: crate::permissions::Mode) -> &'static str {
 }
 
 /// `/permissions`: the editor in the menu area. Step 1 lists the scopes; step 2 edits
-/// the six fields of a working copy that starts from the permissions in force, so the
+/// the fields of a working copy that starts from the permissions in force, so the
 /// rows show what is active. Enter writes the file (`Project`, `Global`) and folds the
 /// permissions in force over it again, or keeps the values in memory (`Session`); the
 /// result leaves as `Action::Permissions`. Nothing is written before Enter.
@@ -1348,7 +1348,7 @@ impl PermissionPanel {
         .into()
     }
 
-    /// Step 2: the six fields with the working value in brackets.
+    /// Step 2: the fields with the working value in brackets.
     fn fields(&self) -> Vec<(String, String)> {
         [
             ("mode", mode_label(self.values.mode)),
@@ -1357,6 +1357,7 @@ impl PermissionPanel {
             ("shell", self.values.shell.label()),
             ("web", self.values.web.label()),
             ("mcp", self.values.mcp.label()),
+            ("sandbox", self.values.sandbox.label()),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), format!("[{value}]")))
@@ -1379,7 +1380,15 @@ impl PermissionPanel {
             2 => self.values.write = step(self.values.write),
             3 => self.values.shell = step(self.values.shell),
             4 => self.values.web = step(self.values.web),
-            _ => self.values.mcp = step(self.values.mcp),
+            5 => self.values.mcp = step(self.values.mcp),
+            _ => {
+                use crate::sandbox::SandboxPolicy::*;
+                self.values.sandbox = match (self.values.sandbox, forward) {
+                    (WorkspaceWrite, true) | (Off, false) => ReadOnly,
+                    (ReadOnly, true) | (WorkspaceWrite, false) => Off,
+                    (Off, true) | (ReadOnly, false) => WorkspaceWrite,
+                };
+            }
         }
     }
 
@@ -3398,6 +3407,7 @@ fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
                     .unwrap_or_else(|| crate::t!("未创建").into())
             ));
             lines.push(crate::t!("权限 {}", crate::permissions(&chat.settings)));
+            lines.push(chat.settings.sandbox_status());
         }
         None => {
             lines.push(crate::t!("模型 未连接 · /connect 选择").into());
@@ -3939,12 +3949,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         running = Some(active);
                         continue;
                     }
-                    active.task.abort();
                     to_bottom(&mut out, &mut state)?;
                     close_menu(&mut out, &mut state)?;
                     out.restore()?;
                     reply.finish(&mut out)?;
                     match chat.runtime.block_on(&mut active.task) {
+                        Ok(Err(error)) if error != "已取消" => failure(&mut out, &error)?,
                         Err(e) if !e.is_cancelled() => failure(&mut out, &e.to_string())?,
                         _ => line(&mut out, crate::t!("已取消当前任务。"))?,
                     }
@@ -8376,7 +8386,7 @@ mod tests {
     }
 
     #[test]
-    fn permissions_panel_lists_scopes_then_edits_the_six_fields() -> Result<()> {
+    fn permissions_panel_lists_scopes_then_edits_the_seven_fields() -> Result<()> {
         use crate::permissions::{Level, Mode, Permissions};
         let root = permissions_root("scopes");
         let (_rt, mut chat) =
@@ -8437,6 +8447,7 @@ mod tests {
                 ("shell".to_owned(), "[deny]".to_owned()),
                 ("web".to_owned(), "[ask]".to_owned()),
                 ("mcp".to_owned(), "[ask]".to_owned()),
+                ("sandbox".to_owned(), "[workspace-write]".to_owned()),
             ],
             "the rows start from what is in force"
         );
@@ -8471,6 +8482,13 @@ mod tests {
         assert_eq!(s.selected, 5);
         key(&mut s, KeyCode::Right);
         assert_eq!(s.entries()[5].1, "[deny]");
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Right);
+        assert_eq!(s.entries()[6].1, "[read-only]");
+        key(&mut s, KeyCode::Char(' '));
+        assert_eq!(s.entries()[6].1, "[off]");
+        key(&mut s, KeyCode::Left);
+        assert_eq!(s.entries()[6].1, "[read-only]");
 
         key(&mut s, KeyCode::Esc);
         assert_eq!(s.entries().len(), 3, "Esc goes back to the scopes");
@@ -8538,12 +8556,14 @@ mod tests {
         std::fs::create_dir(config.join("lyon-rust"))?;
         let root = permissions_root("deny-project");
         let values = Permissions {
+            sandbox: crate::sandbox::SandboxPolicy::Off,
             shell: Level::Allow,
             ..Permissions::default()
         };
         crate::permissions::write(
             &global,
             &Permissions {
+                sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
                 shell: Level::Deny,
                 ..values
             },
@@ -8552,7 +8572,9 @@ mod tests {
             let mut state = permissions_state(&root, Change::default(), values);
             let panel = state.permissions.as_mut().unwrap();
             panel.save(scope);
-            assert_eq!(panel.saved.take().unwrap().0.shell, Level::Deny);
+            let saved = panel.saved.take().unwrap().0;
+            assert_eq!(saved.shell, Level::Deny);
+            assert_eq!(saved.sandbox, crate::sandbox::SandboxPolicy::ReadOnly);
             panel.cli.shell = Some(Level::Allow);
             panel.save(scope);
             assert_eq!(panel.saved.take().unwrap().0.shell, Level::Allow);
@@ -8615,7 +8637,7 @@ mod tests {
         assert_eq!(
             Permissions::default().apply(&crate::permissions::read(&project)?),
             values,
-            "all six fields are written"
+            "all permission fields are written"
         );
         assert_eq!(
             loaded,

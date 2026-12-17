@@ -139,6 +139,7 @@ pub(super) const DE: &[Row] = &[
         "[{}-{}/{}] ↑↓ wählen  PgUp/PgDn blättern  Tab vervollständigen  Enter bestätigen",
     ),
     ("[当前] {detail}", "[aktuell] {detail}"),
+    ("job-object（仅进程树）", "job-object (nur Prozessbaum)"),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "Modus {} · Effort {} · Thinking {} · Unteraufgaben-Limit {} · gemeinsames Parallelitätslimit {}",
@@ -156,6 +157,11 @@ pub(super) const DE: &[Row] = &[
         "plan 模式禁止写文件",
         "Im Plan-Modus dürfen keine Dateien geschrieben werden",
     ),
+    (
+        "sandbox 必须是 workspace-write、read-only 或 off",
+        "sandbox muss workspace-write, read-only oder off sein",
+    ),
+    ("sandbox: {}", "sandbox: {}"),
     ("stdio · {} 工具：{summary}", "stdio · {} Tools: {summary}"),
     (
         "stdio · 启动失败：{reason}",
@@ -230,6 +236,7 @@ pub(super) const DE: &[Row] = &[
         "{} {}s · {} · 排队 {} · Ctrl+C 取消",
         "{} {}s · {} · {} in Warteschlange · Ctrl+C abbrechen",
     ),
+    ("{} 不可用", "{} nicht verfügbar"),
     ("{} 个工作树", "{} Worktrees"),
     ("{} 分钟后发送", "Wird in {} Min. gesendet"),
     ("{} 工具", "{} Werkzeuge"),
@@ -480,6 +487,10 @@ pub(super) const DE: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "Arbeitsverzeichnis: {root} ({n} nicht gesendete -f-Anhänge verworfen)",
+    ),
+    (
+        "工具执行后回合中止。",
+        "Runde nach Werkzeugausführung abgebrochen.",
     ),
     ("已{} {name}", "{} {name}"),
     (
@@ -962,6 +973,11 @@ pub(super) const DE: &[Row] = &[
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "Dieser Befehl benötigt eine Live-Sitzung. Bitte zuerst /connect NAME ausführen.",
+    ),
+    ("沙箱目录已更换", "Sandbox-Verzeichnis wurde ersetzt"),
+    (
+        "沙箱路径必须是 UTF-8",
+        "Sandbox-Pfade müssen UTF-8 verwenden",
     ),
     (
         "没有匹配“{query}”的命令。",
