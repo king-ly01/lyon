@@ -63,6 +63,15 @@ pub enum WireEvent {
         id: u64,
         decision: String,
     },
+    QuestionRequested {
+        id: u64,
+        question: String,
+        options: Vec<String>,
+        multi: bool,
+    },
+    QuestionResolved {
+        id: u64,
+    },
     TurnDone,
     HostClosing,
 }
@@ -71,6 +80,7 @@ pub enum WireEvent {
 pub enum RemoteCommand {
     Submit { prompt: String },
     Approve { id: u64, decision: Decision },
+    AnswerQuestion { id: u64, answer: Option<String> },
     Cancel,
 }
 
@@ -118,6 +128,19 @@ impl WireEvent {
             Self::ApprovalResolved { id, decision } => {
                 json!({"type": "approval_resolved", "id": id, "decision": decision})
             }
+            Self::QuestionRequested {
+                id,
+                question,
+                options,
+                multi,
+            } => json!({
+                "type": "question_requested",
+                "id": id,
+                "question": question,
+                "options": options,
+                "multi": multi,
+            }),
+            Self::QuestionResolved { id } => json!({"type": "question_resolved", "id": id}),
             Self::TurnDone => json!({"type": "turn_done"}),
             Self::HostClosing => json!({"type": "host_closing"}),
         }
@@ -183,6 +206,20 @@ impl WireEvent {
                 id: value.get("id")?.as_u64()?,
                 decision: value.get("decision")?.as_str()?.to_owned(),
             }),
+            "question_requested" => Some(Self::QuestionRequested {
+                id: value.get("id")?.as_u64()?,
+                question: value.get("question")?.as_str()?.to_owned(),
+                options: value
+                    .get("options")?
+                    .as_array()?
+                    .iter()
+                    .map(|option| option.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?,
+                multi: value.get("multi")?.as_bool()?,
+            }),
+            "question_resolved" => Some(Self::QuestionResolved {
+                id: value.get("id")?.as_u64()?,
+            }),
             "turn_done" => Some(Self::TurnDone),
             "host_closing" => Some(Self::HostClosing),
             _ => None,
@@ -196,6 +233,8 @@ struct HostSnapshot {
     queued: usize,
     busy: bool,
     pending_approval: Option<(u64, String, String)>,
+    /// `(id, question, options, multi)` of a question still waiting for an answer.
+    pending_question: Option<(u64, String, Vec<String>, bool)>,
     turn_events: VecDeque<(u64, WireEvent)>,
 }
 
@@ -265,6 +304,8 @@ impl SessionHost {
             .route("/events", get(events_handler))
             .route("/prompt", post(prompt_handler))
             .route("/approve", post(approve_handler))
+            .route("/question", post(question_handler))
+            .route("/v1/question", post(question_handler))
             .route("/cancel", post(cancel_handler))
             .with_state(state.clone());
 
@@ -324,6 +365,7 @@ impl SessionHost {
                 WireEvent::TurnDone => {
                     snap.busy = false;
                     snap.pending_approval = None;
+                    snap.pending_question = None;
                     snap.turn_events.clear();
                 }
                 WireEvent::ApprovalRequested { id, name, summary } => {
@@ -338,6 +380,23 @@ impl SessionHost {
                         snap.pending_approval = None;
                     }
                 }
+                WireEvent::QuestionRequested {
+                    id,
+                    question,
+                    options,
+                    multi,
+                } => {
+                    snap.pending_question = Some((*id, question.clone(), options.clone(), *multi));
+                }
+                WireEvent::QuestionResolved { id } => {
+                    if snap
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|(cur, _, _, _)| cur == id)
+                    {
+                        snap.pending_question = None;
+                    }
+                }
                 WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
                     if snap.turn_events.len() >= RING_LIMIT {
                         snap.turn_events.pop_front();
@@ -347,6 +406,7 @@ impl SessionHost {
                 WireEvent::HostClosing => {
                     snap.busy = false;
                     snap.pending_approval = None;
+                    snap.pending_question = None;
                 }
             }
         }
@@ -454,6 +514,11 @@ impl SessionClient {
             Decision::Deny => "deny",
         };
         self.post_json("/approve", json!({ "id": id, "decision": label }));
+    }
+
+    /// Answers a question the host is waiting on; `None` cancels it.
+    pub fn answer_question(&self, id: u64, answer: Option<String>) {
+        self.post_json("/question", json!({ "id": id, "answer": answer }));
     }
 
     pub fn cancel(&self) {
@@ -596,6 +661,17 @@ async fn events_handler(
                 },
             ));
         }
+        if let Some((id, question, options, multi)) = &snap.pending_question {
+            list.push((
+                0,
+                WireEvent::QuestionRequested {
+                    id: *id,
+                    question: question.clone(),
+                    options: options.clone(),
+                    multi: *multi,
+                },
+            ));
+        }
         list
     } else {
         Vec::new()
@@ -685,6 +761,28 @@ async fn approve_handler(
         _ => return StatusCode::BAD_REQUEST,
     };
     let _ = state.cmd_tx.send(RemoteCommand::Approve { id, decision });
+    StatusCode::ACCEPTED
+}
+
+/// Receives an attached terminal's answer: the chosen option or free text, or `null`
+/// for a cancelled question.
+async fn question_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(id) = body.get("id").and_then(Value::as_u64) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let answer = match body.get("answer") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return StatusCode::BAD_REQUEST,
+    };
+    let _ = state.cmd_tx.send(RemoteCommand::AnswerQuestion { id, answer });
     StatusCode::ACCEPTED
 }
 
@@ -927,6 +1025,156 @@ mod tests {
         }
         assert!(client_a.is_closed());
         assert!(!desc.exists());
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    /// Posts `body` to the host's `path` as a terminal holding `token` (or without
+    /// one) and returns the status.
+    fn post(
+        rt: &tokio::runtime::Handle,
+        addr: &str,
+        token: Option<&str>,
+        path: &str,
+        body: Value,
+    ) -> StatusCode {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CMD_TIMEOUT)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut request = client.post(format!("http://{addr}{path}")).json(&body);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            request.send().await.unwrap().status()
+        })
+    }
+
+    /// Reads `client` until `done` accepts what was read, or two seconds pass.
+    fn collect_until(
+        client: &mut SessionClient,
+        done: impl Fn(&[WireEvent]) -> bool,
+    ) -> Vec<WireEvent> {
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            while let Some(event) = client.try_recv() {
+                got.push(event);
+            }
+            if done(&got) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        got
+    }
+
+    fn commands_until(host: &mut SessionHost, done: impl Fn(&[RemoteCommand]) -> bool) -> Vec<RemoteCommand> {
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            while let Some(command) = host.try_recv() {
+                got.push(command);
+            }
+            if done(&got) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        got
+    }
+
+    #[test]
+    fn a_question_reaches_attached_terminals_and_its_remote_answers_return_to_the_host() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("question");
+        let mut host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let (addr, token) = read_descriptor(&desc, "sess1").unwrap();
+        let mut client_a = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+
+        let question = |events: &[WireEvent]| {
+            events.iter().any(|event| matches!(
+                event,
+                WireEvent::QuestionRequested { id, question, options, multi }
+                    if *id == 7 && question == "用哪个方案？" && options.as_slice() == ["甲", "乙"] && *multi
+            ))
+        };
+        host.publish(WireEvent::QuestionRequested {
+            id: 7,
+            question: "用哪个方案？".into(),
+            options: vec!["甲".into(), "乙".into()],
+            multi: true,
+        });
+        // A terminal attaching after the question was asked sees it at once.
+        let mut client_b = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let a_events = collect_until(&mut client_a, question);
+        let b_events = collect_until(&mut client_b, question);
+        assert!(question(&a_events), "{a_events:?}");
+        assert!(question(&b_events), "{b_events:?}");
+
+        // Only the holder of the token may answer, and only with text or a cancel.
+        assert_eq!(
+            post(rt.handle(), &addr, None, "/v1/question", json!({"id": 7, "answer": "甲"})),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(rt.handle(), &addr, Some(&token), "/v1/question", json!({"id": 7, "answer": 3})),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(rt.handle(), &addr, Some(&token), "/v1/question", json!({"answer": "甲"})),
+            StatusCode::BAD_REQUEST
+        );
+
+        // The answer posted to the endpoint reaches the host as a command, and so does
+        // the attached terminal's cancel.
+        assert_eq!(
+            post(
+                rt.handle(),
+                &addr,
+                Some(&token),
+                "/v1/question",
+                json!({"id": 7, "answer": "甲 乙"})
+            ),
+            StatusCode::ACCEPTED
+        );
+        client_a.answer_question(7, None);
+        let commands = commands_until(&mut host, |commands| commands.len() >= 2);
+        assert!(commands.contains(&RemoteCommand::AnswerQuestion {
+            id: 7,
+            answer: Some("甲 乙".into())
+        }), "{commands:?}");
+        assert!(
+            commands.contains(&RemoteCommand::AnswerQuestion { id: 7, answer: None }),
+            "{commands:?}"
+        );
+
+        // The host resolves the question: every terminal hears it, and one attaching
+        // afterwards is not asked again.
+        host.publish(WireEvent::QuestionResolved { id: 7 });
+        let resolved = |events: &[WireEvent]| {
+            events
+                .iter()
+                .any(|event| matches!(event, WireEvent::QuestionResolved { id } if *id == 7))
+        };
+        assert!(resolved(&collect_until(&mut client_a, resolved)));
+        assert!(resolved(&collect_until(&mut client_b, resolved)));
+        let mut client_c = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let mut c_events = collect_until(&mut client_c, |events| {
+            events.iter().any(|event| matches!(event, WireEvent::State { .. }))
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        while let Some(event) = client_c.try_recv() {
+            c_events.push(event);
+        }
+        assert!(!question(&c_events), "{c_events:?}");
+
+        drop(host);
         let _ = std::fs::remove_dir_all(desc.parent().unwrap());
     }
 }

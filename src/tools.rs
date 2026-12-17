@@ -210,6 +210,19 @@ impl Tools {
         &self.root_path
     }
 
+    /// The entries of the workspace root by name, each with whether it is a directory
+    /// itself (a link to one is not), read through the root's descriptor in directory
+    /// order.
+    pub(crate) fn root_entries(&self) -> std::io::Result<Vec<(String, bool)>> {
+        let mut entries = Vec::new();
+        for name in self.root.entry_names()? {
+            let name = name.to_string_lossy().into_owned();
+            let is_dir = self.root.child(&name).is_ok();
+            entries.push((name, is_dir));
+        }
+        Ok(entries)
+    }
+
     pub fn with_sandbox(mut self, policy: SandboxPolicy) -> Self {
         self.sandbox = policy;
         self

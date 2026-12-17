@@ -141,6 +141,52 @@ fn hot_journal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool 
     )
 }
 
+/// Busy_timeout and trusted_schema of every connection: a lock waits instead of
+/// failing at once, and no schema object may run code when read.
+fn configure(db: &Connection) -> rusqlite::Result<()> {
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    Ok(())
+}
+
+/// Puts the store in write-ahead logging, so a window reading never waits for a window
+/// writing: the writer appends to `<store>-wal` and readers keep seeing the last commit
+/// in the store file. With it comes `synchronous=NORMAL`: a power loss can lose the last
+/// commits but never corrupt the store, a trade only WAL makes safe (the rollback journal
+/// keeps `FULL`). A filesystem without the shared memory WAL needs keeps the rollback
+/// journal; the store then works exactly as before.
+fn write_ahead_log(db: &Connection) -> rusqlite::Result<()> {
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    Ok(())
+}
+
+/// The write-ahead log and its index SQLite opens by name next to the store: when one
+/// exists it must be the regular single-link file SQLite leaves behind, never a link to
+/// or another name of a file that is not the store's own.
+fn unlinked_side_files(path: &Path) -> Result<()> {
+    for side in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(side);
+        let Ok(metadata) = std::fs::symlink_metadata(&name) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            return Err("store side files must be regular non-symlink files".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err("store side files must not have hard links".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let cwd = std::env::current_dir()?.canonicalize()?;
@@ -162,12 +208,12 @@ impl Store {
                 return Err("store must not have hard links".into());
             }
         }
+        unlinked_side_files(path)?;
         let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "trusted_schema", false)?;
+        configure(&db)?;
         if let Err(error) = checked(&db) {
             if !hot_journal(error.as_ref()) {
                 return Err(error);
@@ -181,8 +227,7 @@ impl Store {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            db.busy_timeout(Duration::from_secs(5))?;
-            db.pragma_update(None, "trusted_schema", false)?;
+            configure(&db)?;
             checked(&db)?;
         }
         drop(db);
@@ -190,8 +235,8 @@ impl Store {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "trusted_schema", false)?;
+        configure(&db)?;
+        let _ = write_ahead_log(&db);
         db.execute_batch(WAL)?;
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
@@ -857,19 +902,24 @@ mod tests {
         }
     }
 
-    /// A writer that dies mid-transaction leaves a hot journal behind; the next Lyon to
-    /// open the store rolls it back instead of refusing to start. The child is this test
-    /// binary run again with `LYON_TEST_CRASHING_WRITER`: it writes enough to spill the
-    /// journal and aborts.
-    #[test]
-    fn a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open() -> Result<()> {
+    /// A writer that dies mid-transaction. The child is this test binary (`test`) run
+    /// again with `LYON_TEST_CRASHING_WRITER`: in journal `mode` it writes enough to
+    /// spill its `side` file and aborts. The next Lyon to open the store must come up
+    /// without the crashed transaction; it is handed back for the mode's own checks.
+    fn crashed_writer_leaves_no_transaction(
+        mode: &str,
+        side: &str,
+        test: &str,
+    ) -> Result<(Temp, Store)> {
         const ENV: &str = "LYON_TEST_CRASHING_WRITER";
         if let Some(path) = std::env::var_os(ENV) {
             let db = Connection::open_with_flags(
                 Path::new(&path),
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            db.execute_batch("PRAGMA cache_size=10; BEGIN IMMEDIATE; CREATE TABLE crashed(x)")?;
+            db.execute_batch(&format!(
+                "PRAGMA journal_mode={mode}; PRAGMA cache_size=10; BEGIN IMMEDIATE; CREATE TABLE crashed(x)"
+            ))?;
             for _ in 0..200 {
                 db.execute("INSERT INTO crashed VALUES(randomblob(10000))", [])?;
             }
@@ -879,25 +929,116 @@ mod tests {
         let path = temp.db();
         drop(Store::open(&path)?);
         let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "store::tests::a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open",
-                "--quiet",
-            ])
+            .args(["--exact", test, "--quiet"])
             .env(ENV, &path)
             .output()?;
         assert!(!output.status.success(), "the writer crashed");
-        let mut journal = path.as_os_str().to_owned();
-        journal.push("-journal");
-        assert!(Path::new(&journal).exists(), "the journal is left behind");
+        let mut left = path.as_os_str().to_owned();
+        left.push(side);
+        assert!(Path::new(&left).exists(), "the {side} file is left behind");
         let store = Store::open(&path)?;
         let crashed: i64 = store.db.lock().unwrap().query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name = 'crashed'",
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(crashed, 0, "the crashed transaction is rolled back");
+        assert_eq!(crashed, 0, "the crashed transaction is not part of the store");
+        Ok((temp, store))
+    }
+
+    /// A rollback-journal writer that dies mid-transaction leaves a hot journal behind;
+    /// the next Lyon to open the store rolls it back instead of refusing to start.
+    #[test]
+    fn a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open() -> Result<()> {
+        let (temp, _store) = crashed_writer_leaves_no_transaction(
+            "DELETE",
+            "-journal",
+            "store::tests::a_hot_journal_left_by_a_crashed_writer_is_rolled_back_on_open",
+        )?;
+        let mut journal = temp.db().as_os_str().to_owned();
+        journal.push("-journal");
         assert!(!Path::new(&journal).exists(), "and the journal is gone");
+        Ok(())
+    }
+
+    /// A write-ahead log writer that dies mid-transaction leaves frames without a
+    /// commit; the next Lyon to open the store reads the last commit and never sees them.
+    #[test]
+    fn a_crashed_wal_writer_leaves_no_trace_of_its_last_transaction() -> Result<()> {
+        let (temp, store) = crashed_writer_leaves_no_transaction(
+            "WAL",
+            "-wal",
+            "store::tests::a_crashed_wal_writer_leaves_no_trace_of_its_last_transaction",
+        )?;
+        let mut journal = temp.db().as_os_str().to_owned();
+        journal.push("-journal");
+        assert!(!Path::new(&journal).exists(), "a WAL writer leaves no journal");
+        let sessions = count(&store, "sessions")?;
+        assert_eq!(sessions, 0, "and nothing of its writes survives");
+        Ok(())
+    }
+
+    fn count(store: &Store, table: &str) -> Result<i64> {
+        Ok(store.db.lock().unwrap().query_row(
+            &format!("SELECT count(*) FROM {table}"),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The store opens in write-ahead logging, and a window reading while another holds
+    /// a write open (its own connection, no timeout) reads the last commit at once; under
+    /// the rollback journal the same read would be `SQLITE_BUSY`.
+    #[test]
+    fn wal_lets_a_reader_past_an_open_write() -> Result<()> {
+        let temp = Temp::new();
+        let path = temp.db();
+        let store = Store::open(&path)?;
+        {
+            let mut writer = store.db.lock().unwrap();
+            let mode: String = writer.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let sync: i64 = writer.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            assert_eq!((mode.as_str(), sync), ("wal", 1));
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+            tx.execute("INSERT INTO sessions VALUES ('open', '', '', 1)", [])?;
+            let reader = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            reader.busy_timeout(Duration::ZERO)?;
+            let rows: i64 =
+                reader.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?;
+            assert_eq!(rows, 0, "the open write is invisible, the read not blocked");
+            tx.rollback()?;
+        }
+        let other = Store::open(&path)?;
+        assert_eq!(count(&other, "sessions")?, 0);
+        Ok(())
+    }
+
+    /// A `-wal` or `-shm` that is a link to another file is refused like a linked store.
+    #[cfg(unix)]
+    #[test]
+    fn linked_side_files_are_refused() -> Result<()> {
+        let temp = Temp::new();
+        let path = temp.db();
+        drop(Store::open(&path)?);
+        let outside = temp.0.join("outside");
+        std::fs::write(&outside, "not the store")?;
+        for side in ["-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(side);
+            let linked = PathBuf::from(&name);
+            std::fs::hard_link(&outside, &linked).unwrap();
+            let error = Store::open(&path).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("hard links"), "{side}: {error}");
+            std::fs::remove_file(&linked).unwrap();
+            std::os::unix::fs::symlink(&outside, &linked).unwrap();
+            let error = Store::open(&path).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("non-symlink"), "{side}: {error}");
+            std::fs::remove_file(&linked).unwrap();
+        }
+        drop(Store::open(&path)?);
         Ok(())
     }
 
@@ -1231,10 +1372,14 @@ mod tests {
             store.in_directory(&temp.0)?.pinned()?,
             BTreeSet::from([second.clone()])
         );
+        let mut entries = std::fs::read_dir(&temp.0)?
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        entries.sort();
         assert_eq!(
-            std::fs::read_dir(&temp.0)?.count(),
-            2,
-            "no temporary file is left behind"
+            entries,
+            ["pinned.json", "store.db", "store.db-shm", "store.db-wal"],
+            "no temporary file is left behind: the store's log and index are the only extras"
         );
 
         // A link planted under the name is not followed, and the next write replaces it.

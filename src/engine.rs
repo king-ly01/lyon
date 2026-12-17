@@ -267,6 +267,26 @@ fn retain_tools(definitions: &mut Vec<Value>, permitted: bool, names: &[&str]) {
     }
 }
 
+/// The key two spellings of one file share when parallel writes are told apart: `.`,
+/// repeated separators and a trailing slash collapse, and an `@alias/` prefix is kept.
+/// `None` for a path the file tools refuse (empty, absolute, traversing parents), so the
+/// call runs in order through the tools' own validation instead of a parallel wave.
+fn write_path_key(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let (prefix, rest) = match path.strip_prefix('@') {
+        Some(rest) => {
+            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
+            (format!("@{alias}/"), rest)
+        }
+        None => (String::new(), path),
+    };
+    let key = Tools::parts(rest).ok()?.join("/");
+    (!key.is_empty()).then(|| format!("{prefix}{key}"))
+}
+
 /// One-line label shown when a tool starts.
 fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
     let path = || shield(&one_line(call.text("path").unwrap_or(".")), key);
@@ -1481,6 +1501,7 @@ impl Engine {
                         || (READ_TOOLS.contains(&name) && read_preapproved)
                         || (matches!(name, "web_fetch" | "web_search") && web_preapproved))
             };
+            // The key is normalized, so `./a.rs` and `a.rs` never land in the same wave.
             let parallel_write_path = |name: &str, args: &str| -> Option<String> {
                 if !self.hooks.is_empty()
                     || !write_preapproved
@@ -1490,9 +1511,7 @@ impl Engine {
                 }
                 Call::parse(args)
                     .text("path")
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_owned)
+                    .and_then(write_path_key)
             };
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
@@ -2909,6 +2928,95 @@ mod tests {
         assert_eq!(messages[1], call_as("done", "read_tasks", json!({})));
         assert_eq!(messages[2]["tool_call_id"], "done");
         assert_eq!(messages[3]["content"], ABORT_NOTE);
+    }
+
+    #[test]
+    fn write_path_key_collapses_spellings_of_one_file() {
+        assert_eq!(write_path_key("./same.txt").as_deref(), Some("same.txt"));
+        assert_eq!(write_path_key("same.txt").as_deref(), Some("same.txt"));
+        assert_eq!(write_path_key("dir//./x.rs"), write_path_key("dir/x.rs"));
+        assert_eq!(write_path_key("dir/"), write_path_key("dir"));
+        assert_eq!(
+            write_path_key("@lib/./src//main.rs").as_deref(),
+            Some("@lib/src/main.rs")
+        );
+        assert_ne!(write_path_key("@lib/x.rs"), write_path_key("lib/x.rs"));
+        assert_ne!(write_path_key("a.txt"), write_path_key("b.txt"));
+        for refused in ["", "  ", ".", "./", "../up", "/abs/x", "a/../b"] {
+            assert_eq!(write_path_key(refused), None, "{refused:?}");
+        }
+    }
+
+    /// A turn whose model replies with one `write_file` per `(call id, path)`, each
+    /// writing its call id, then "done"; returns the JSON events it emitted.
+    async fn write_turn(
+        fixture: &mut Fixture,
+        engine: &Engine,
+        id: &str,
+        calls: &[(&str, &str)],
+    ) -> Arc<std::sync::Mutex<Vec<Value>>> {
+        let (task, events) = start_events(engine, id, "write");
+        let mut batch = answer("");
+        batch["tool_calls"] = json!(calls
+            .iter()
+            .map(|(call_id, path)| call_as(
+                call_id,
+                "write_file",
+                json!({"path":path,"content":call_id})
+            )["tool_calls"][0]
+                .clone())
+            .collect::<Vec<_>>());
+        fixture.request().await.answer(batch);
+        fixture.request().await.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        events
+    }
+
+    fn tool_kinds(events: &[Value]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event["type"].as_str().is_some_and(|t| t.starts_with("tool_")))
+            .map(|event| event["type"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn one_file_under_two_spellings_writes_in_order_but_two_files_overlap() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("waves").await.unwrap();
+        let engine = fixture
+            .engine(2, true)
+            .with_tools(Tools::new(&fixture.root, true, false).unwrap())
+            .with_permissions(Permissions {
+                write: Level::Allow,
+                ..Permissions::default()
+            });
+        // `./same.txt` and `same.txt` are one file: never the same wave, so the second
+        // write is the one that lasts.
+        let events =
+            write_turn(&mut fixture, &engine, &id, &[("a", "./same.txt"), ("b", "same.txt")]).await;
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("same.txt")).unwrap(),
+            "b"
+        );
+        let kinds = tool_kinds(&events.lock().unwrap());
+        assert_eq!(
+            kinds,
+            ["tool_start", "tool_end", "tool_start", "tool_end"],
+            "{kinds:?}"
+        );
+        // `a.txt` and `b.txt` are different files: they start together.
+        let events = write_turn(&mut fixture, &engine, &id, &[("a", "a.txt"), ("b", "b.txt")]).await;
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("b.txt")).unwrap(),
+            "b"
+        );
+        let kinds = tool_kinds(&events.lock().unwrap());
+        assert_eq!(kinds[..2], ["tool_start", "tool_start"], "{kinds:?}");
     }
 
     #[tokio::test]

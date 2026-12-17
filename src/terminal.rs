@@ -3658,10 +3658,12 @@ enum SessionPeer {
     Host {
         broker: crate::broker::SessionHost,
         pending_approval_id: Option<u64>,
+        pending_question_id: Option<u64>,
     },
     Attached {
         client: crate::broker::SessionClient,
         pending_approval_id: Option<u64>,
+        pending_question_id: Option<u64>,
         remote_busy: bool,
         remote_status: String,
     },
@@ -3708,6 +3710,7 @@ fn sync_session_peer(
         *peer = SessionPeer::Attached {
             client,
             pending_approval_id: None,
+            pending_question_id: None,
             remote_busy: false,
             remote_status: String::new(),
         };
@@ -3716,6 +3719,7 @@ fn sync_session_peer(
         *peer = SessionPeer::Host {
             broker,
             pending_approval_id: None,
+            pending_question_id: None,
         };
     }
     Ok(())
@@ -4562,6 +4566,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if let SessionPeer::Host {
             broker,
             pending_approval_id,
+            pending_question_id,
         } = &mut peer
         {
             while let Some(cmd) = broker.try_recv() {
@@ -4600,6 +4605,21 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             redraw = true;
                         }
                     }
+                    crate::broker::RemoteCommand::AnswerQuestion { id, answer } => {
+                        if *pending_question_id == Some(id)
+                            && let Some(crate::engine::Question { reply: tx, .. }) =
+                                state.clear_question()
+                        {
+                            *pending_question_id = None;
+                            let note = answer_note(&answer);
+                            let _ = tx.send(answer);
+                            out.restore()?;
+                            reply.interrupt(&mut out)?;
+                            line(&mut out, &note)?;
+                            broker.publish(crate::broker::WireEvent::QuestionResolved { id });
+                            redraw = true;
+                        }
+                    }
                     crate::broker::RemoteCommand::Cancel => {
                         if let Some(mut active) = running.take() {
                             if active.task.is_finished() || !active.job.try_cancel() {
@@ -4633,6 +4653,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                                 state.clear_approval();
                                 state.clear_question();
                                 *pending_approval_id = None;
+                                *pending_question_id = None;
                                 broker.publish(crate::broker::WireEvent::TurnDone);
                                 redraw = true;
                             }
@@ -4645,6 +4666,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if let SessionPeer::Attached {
             client,
             pending_approval_id,
+            pending_question_id,
             remote_busy,
             remote_status,
         } = &mut peer
@@ -4695,12 +4717,34 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         reply.interrupt(&mut out)?;
                         line(&mut out, &decision)?;
                     }
+                    crate::broker::WireEvent::QuestionRequested { id, question, options, multi } => {
+                        *pending_question_id = Some(id);
+                        to_bottom(&mut out, &mut state)?;
+                        state.clear_question();
+                        state.question_checked = vec![false; options.len()];
+                        let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
+                        state.question = Some(crate::engine::Question {
+                            question,
+                            options,
+                            multi,
+                            reply: dummy_tx,
+                        });
+                    }
+                    crate::broker::WireEvent::QuestionResolved { id } => {
+                        if *pending_question_id == Some(id) {
+                            *pending_question_id = None;
+                            state.clear_question();
+                        }
+                        reply.interrupt(&mut out)?;
+                    }
                     crate::broker::WireEvent::TurnDone => {
                         reply.finish(&mut out)?;
                         *remote_busy = false;
                         state.status.clear();
                         *pending_approval_id = None;
+                        *pending_question_id = None;
                         state.clear_approval();
+                        state.clear_question();
                     }
                     crate::broker::WireEvent::HostClosing => {
                         promote_host = true;
@@ -4716,6 +4760,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             reply.finish(&mut out)?;
             state.status.clear();
             state.clear_approval();
+            state.clear_question();
             out.restore()?;
             line(&mut out, "原宿主终端已退出，已切换为本地模式")?;
             sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
@@ -4846,6 +4891,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 if let SessionPeer::Host {
                     broker,
                     pending_approval_id,
+                    ..
                 } = &mut peer
                 {
                     let id = broker.next_approval_id();
@@ -4876,6 +4922,23 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(question) = active.questions.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
+                if let SessionPeer::Host {
+                    broker,
+                    pending_question_id,
+                    ..
+                } = &mut peer
+                {
+                    // Questions share the approval counter: one id space for everything
+                    // a remote terminal may be asked to settle.
+                    let id = broker.next_approval_id();
+                    *pending_question_id = Some(id);
+                    broker.publish(crate::broker::WireEvent::QuestionRequested {
+                        id,
+                        question: question.question.clone(),
+                        options: question.options.clone(),
+                        multi: question.multi,
+                    });
+                }
                 state.clear_question();
                 state.question_checked = vec![false; question.options.len()];
                 if !color {
@@ -4931,9 +4994,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 if let SessionPeer::Host {
                     broker,
                     pending_approval_id,
+                    pending_question_id,
                 } = &mut peer
                 {
                     *pending_approval_id = None;
+                    *pending_question_id = None;
                     broker.publish(crate::broker::WireEvent::TurnDone);
                 }
                 state.status.clear();
@@ -5098,9 +5163,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     if let SessionPeer::Host {
                         broker,
                         pending_approval_id,
+                        pending_question_id,
                     } = &mut peer
                     {
                         *pending_approval_id = None;
+                        *pending_question_id = None;
                         broker.publish(crate::broker::WireEvent::TurnDone);
                     }
                     state.status.clear();
@@ -5253,6 +5320,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     if let SessionPeer::Host {
                         broker,
                         pending_approval_id,
+                        ..
                     } = &mut peer
                         && let Some(id) = pending_approval_id.take()
                     {
@@ -5265,16 +5333,32 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::Answer(answer) => {
+                    if let SessionPeer::Attached {
+                        client,
+                        pending_question_id,
+                        ..
+                    } = &mut peer
+                    {
+                        if let Some(id) = pending_question_id.take() {
+                            state.clear_question();
+                            client.answer_question(id, answer);
+                        }
+                        return Ok(());
+                    }
                     let Some(crate::engine::Question { reply, .. }) = state.clear_question() else {
                         return Ok(());
                     };
-                    let note = match &answer {
-                        Some(text) => {
-                            crate::t!("已回答：{text}", text = text)
-                        }
-                        None => crate::t!("已取消提问").to_owned(),
-                    };
+                    let note = answer_note(&answer);
                     let _ = reply.send(answer);
+                    if let SessionPeer::Host {
+                        broker,
+                        pending_question_id,
+                        ..
+                    } = &mut peer
+                        && let Some(id) = pending_question_id.take()
+                    {
+                        broker.publish(crate::broker::WireEvent::QuestionResolved { id });
+                    }
                     line(&mut out, &note)?;
                     return Ok(());
                 }
@@ -7589,6 +7673,14 @@ fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
             crate::t!("本会话允许同类：{name}", name = name)
         }
         crate::engine::Decision::Deny => crate::t!("已拒绝：{name}", name = name),
+    }
+}
+
+/// The line shown once a question is answered, wherever the answer came from.
+fn answer_note(answer: &Option<String>) -> String {
+    match answer {
+        Some(text) => crate::t!("已回答：{text}", text = text),
+        None => crate::t!("已取消提问").to_owned(),
     }
 }
 
