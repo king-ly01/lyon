@@ -24,8 +24,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 /// The GitHub release document the updater reads; the assets are downloaded from the
 /// addresses it names.
 pub const RELEASES: &str = "https://api.github.com/repos/king-ly01/lyon/releases/latest";
-/// The whole of one request, from connecting to the last byte of the body.
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Metadata request timeout (release check API).
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Whole-request timeout for downloading release archives and checksums.
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REDIRECTS: usize = 5;
@@ -93,7 +97,8 @@ pub(crate) async fn startup_check() -> Option<UpdateNotice> {
             .user_agent(format!("lyon-rust/{CURRENT}"))
             .https_only(true)
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
             .build()
             .ok()?;
         let bytes = fetch(&client, &address(RELEASES).ok()?, RELEASES_LIMIT)
@@ -270,7 +275,8 @@ async fn install_release(
 pub(crate) fn client(https_only: bool) -> Result<Client> {
     Client::builder()
         .user_agent(format!("lyon-rust/{CURRENT}"))
-        .timeout(TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .redirect(Policy::custom(move |attempt| {
             if attempt.previous().len() > REDIRECTS {
                 attempt.error("too many redirects")
@@ -314,7 +320,7 @@ async fn fetch_release(client: &Client, releases: &Url) -> Result<Option<Release
 /// `GET url`, keeping at most `limit` bytes of the body. A status that is not 2xx is
 /// reported as `HTTP <status>`; nothing of a body is ever shown.
 async fn fetch(client: &Client, url: &Url, limit: usize) -> Result<Vec<u8>> {
-    let mut stream = send(client, url).await?.bytes_stream();
+    let mut stream = send(client, url, TIMEOUT).await?.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| crate::t!("更新数据传输中断"))?;
@@ -329,7 +335,7 @@ async fn fetch(client: &Client, url: &Url, limit: usize) -> Result<Vec<u8>> {
 /// `GET url` into a new temporary file below `dir`, at most `limit` bytes; the file goes
 /// away with the returned guard unless it is renamed into place.
 async fn download(client: &Client, dir: &Path, url: &Url, limit: usize) -> Result<Temporary> {
-    let response = send(client, url).await?;
+    let response = send(client, url, DOWNLOAD_TIMEOUT).await?;
     let (temporary, mut file) = Temporary::create(dir)?;
     let mut stream = response.bytes_stream();
     let mut total = 0usize;
@@ -345,14 +351,19 @@ async fn download(client: &Client, dir: &Path, url: &Url, limit: usize) -> Resul
     Ok(temporary)
 }
 
-async fn send(client: &Client, url: &Url) -> Result<Response> {
-    let response = client.get(url.clone()).send().await.map_err(|error| {
-        if error.is_timeout() {
-            crate::t!("更新请求超时（{} 秒）", TIMEOUT.as_secs())
-        } else {
-            crate::t!("更新请求失败").to_owned()
-        }
-    })?;
+async fn send(client: &Client, url: &Url, timeout: Duration) -> Result<Response> {
+    let response = client
+        .get(url.clone())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                crate::t!("更新请求超时（{} 秒）", timeout.as_secs())
+            } else {
+                crate::t!("更新请求失败").to_owned()
+            }
+        })?;
     if !response.status().is_success() {
         return Err(crate::t!("更新服务器返回 HTTP {}", response.status().as_u16()).into());
     }
