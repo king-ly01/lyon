@@ -661,6 +661,9 @@ struct Inner {
     touched: Mutex<HashMap<String, BTreeSet<String>>>,
     /// Per-session file checkpoints for `/undo` and `/redo`.
     checkpoints: std::sync::Mutex<HashMap<String, SessionCheckpoints>>,
+    /// Per-session frozen system prompt so multi-turn sessions keep a byte-identical
+    /// KV cache prefix across turns even when files are created or edited.
+    system_prompts: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl Engine {
@@ -699,6 +702,7 @@ impl Engine {
                 sessions: Mutex::new(HashMap::new()),
                 touched: Mutex::default(),
                 checkpoints: std::sync::Mutex::default(),
+                system_prompts: std::sync::Mutex::default(),
             }),
         })
     }
@@ -1460,17 +1464,49 @@ impl Engine {
         model.effort = self.effort;
         model.cache_key = self.prompt_cache_key(session);
         if let Some(local) = &self.local {
-            let root = local.root.clone();
-            model.project = tokio::task::spawn_blocking(move || crate::context::system(&root))
-                .await
-                .unwrap_or_default();
-            // A delegated subagent has no `local` and keeps its own instructions and effort.
-            if let Some(agent) = &self.agent {
-                model.project.push_str(&format!(
-                    "\n\nYou are acting as the custom agent \"{}\".\n{}\n\n{}\n",
-                    agent.name, agent.description, agent.prompt
-                ));
-                model.effort = agent.effort.unwrap_or(self.effort);
+            let cache_key = session.map(|sid| {
+                let extras: Vec<String> = local
+                    .root
+                    .extra_dirs()
+                    .into_iter()
+                    .map(|(alias, _)| alias)
+                    .collect();
+                let agent_name = self.agent.as_ref().map_or("", |a| a.name.as_str());
+                format!("{sid}|{}|{agent_name}", extras.join(","))
+            });
+            let cached_proj = cache_key.as_ref().and_then(|k| {
+                self.inner
+                    .system_prompts
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(k).cloned())
+            });
+            if let Some(proj) = cached_proj {
+                model.project = proj;
+                if let Some(agent) = &self.agent {
+                    model.effort = agent.effort.unwrap_or(self.effort);
+                }
+            } else {
+                let root = local.root.clone();
+                model.project = tokio::task::spawn_blocking(move || crate::context::system(&root))
+                    .await
+                    .unwrap_or_default();
+                // A delegated subagent has no `local` and keeps its own instructions and effort.
+                if let Some(agent) = &self.agent {
+                    model.project.push_str(&format!(
+                        "\n\nYou are acting as the custom agent \"{}\".\n{}\n\n{}\n",
+                        agent.name, agent.description, agent.prompt
+                    ));
+                    model.effort = agent.effort.unwrap_or(self.effort);
+                }
+                if let Some(k) = cache_key {
+                    if let Ok(mut map) = self.inner.system_prompts.lock() {
+                        if map.len() >= 32 {
+                            map.clear();
+                        }
+                        map.insert(k, model.project.clone());
+                    }
+                }
             }
         }
         model.plan = plan && !detached;
