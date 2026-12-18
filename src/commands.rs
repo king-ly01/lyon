@@ -891,7 +891,11 @@ fn checklist(messages: &[Value]) -> Result<String> {
 }
 
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
-    let name = if name == "/variants" { "/effort" } else { name };
+    let name = match name {
+        "/variants" => "/effort",
+        "/mcp" => "/mcps",
+        other => other,
+    };
     // `/effort` and `/thinking` only shape the next turn, so they stay open while a
     // queue runs; the rest switches the session itself and waits for it to drain.
     if busy

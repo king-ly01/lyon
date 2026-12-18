@@ -1542,6 +1542,19 @@ fn snapshot_config_with_workspace(
     (combined_key, Ok(merged))
 }
 
+/// Reads global + trusted project MCP config files WITHOUT spawning any subprocesses.
+/// Returns enabled server names so the engine can advertise `load_mcp_tools` at 0ms / 0MB overhead.
+pub(crate) fn configured_server_names(workspace: Option<&Path>) -> Vec<String> {
+    let (_, res) = snapshot_config_with_workspace(path(), workspace);
+    match res {
+        Ok(servers) => servers
+            .into_iter()
+            .map(|s| s.name)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 impl RegistryCache {
     #[allow(dead_code)]
     pub(crate) async fn get(&self) -> Arc<AsyncMutex<Registry>> {

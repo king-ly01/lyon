@@ -1393,32 +1393,48 @@ impl Engine {
             }
         }
         let mut registry = None;
+        let mcp_workspace = self.tools.as_ref().map(|t| t.root_path().to_path_buf());
+        let mut mcp_lazy_available = false;
         if self.local.is_some() && !detached && !plan && permits(levels.mcp, ask) {
-            let mcp = self.inner.mcp.get_for_workspace(self.tools.as_ref().map(|t| t.root_path())).await;
-            {
-                let locked = mcp.lock().await;
-                for failure in locked.failures() {
-                    if self.status.is_some() {
-                        self.notice(&format!("✗ {failure}"));
+            let configured = crate::mcp::configured_server_names(mcp_workspace.as_deref());
+            if configured.len() > 1 {
+                // Zero-spawn lazy MCP: do not launch stdio MCP subprocesses until load_mcp_tools is called!
+                mcp_lazy_available = true;
+                let summary = configured.join(", ");
+                definitions.push(definition(
+                    "load_mcp_tools",
+                    &format!(
+                        "Load MCP tools from a server on demand (saves startup time, RAM, and context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
+                    ),
+                    json!({"server": {"type": "string", "description": "MCP server name"}}),
+                ));
+            } else if !configured.is_empty() {
+                let mcp = self.inner.mcp.get_for_workspace(mcp_workspace.as_deref()).await;
+                {
+                    let locked = mcp.lock().await;
+                    for failure in locked.failures() {
+                        if self.status.is_some() {
+                            self.notice(&format!("✗ {failure}"));
+                        } else {
+                            eprintln!("Lyon: {failure}");
+                        }
+                    }
+                    const MCP_EAGER_LIMIT: usize = 12;
+                    if locked.tool_count() <= MCP_EAGER_LIMIT {
+                        definitions.extend(locked.definitions());
                     } else {
-                        eprintln!("Lyon: {failure}");
+                        let summary = locked.server_summary();
+                        definitions.push(definition(
+                            "load_mcp_tools",
+                            &format!(
+                                "Load MCP tools from a server on demand (saves context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
+                            ),
+                            json!({"server": {"type": "string", "description": "MCP server name"}}),
+                        ));
                     }
                 }
-                const MCP_EAGER_LIMIT: usize = 12;
-                if locked.tool_count() <= MCP_EAGER_LIMIT {
-                    definitions.extend(locked.definitions());
-                } else {
-                    let summary = locked.server_summary();
-                    definitions.push(definition(
-                        "load_mcp_tools",
-                        &format!(
-                            "Load MCP tools from a server on demand (saves context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
-                        ),
-                        json!({"server": {"type": "string", "description": "MCP server name"}}),
-                    ));
-                }
+                registry = Some(mcp);
             }
-            registry = Some(mcp);
         }
         let mut call_ids = HashSet::new();
         let mut model = self.model();
@@ -1457,6 +1473,9 @@ impl Engine {
             {
                 let drained: Vec<Value> = pending_mcp_defs.lock().unwrap().drain(..).collect();
                 if !drained.is_empty() {
+                    if registry.is_none() && mcp_lazy_available {
+                        registry = Some(self.inner.mcp.get_for_workspace(mcp_workspace.as_deref()).await);
+                    }
                     let existing: HashSet<String> = definitions
                         .iter()
                         .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
@@ -1549,8 +1568,14 @@ impl Engine {
                     }
                     (thought, thought_ms)
                 });
+                let pruned_history = if step >= 2 {
+                    prune_stale_tool_outputs(history)
+                } else {
+                    None
+                };
+                let effective_history = pruned_history.as_deref().unwrap_or(history);
                 let result = model
-                    .complete_with_usage(history, &definitions, &tee_tx)
+                    .complete_with_usage(effective_history, &definitions, &tee_tx)
                     .await;
                 drop(tee_tx);
                 let (captured_thinking, captured_thinking_ms) =
@@ -1790,9 +1815,15 @@ impl Engine {
                         .ok()
                         .and_then(|v| v["server"].as_str().map(str::trim).map(str::to_owned))
                         .unwrap_or_default();
+                    let lazy_arc = if registry.is_none() && mcp_lazy_available {
+                        Some(self.inner.mcp.get_for_workspace(mcp_workspace.as_deref()).await)
+                    } else {
+                        None
+                    };
+                    let mcp_ref = registry.or(lazy_arc.as_deref());
                     if srv.is_empty() {
                         Err("load_mcp_tools requires a non-empty `server` name".into())
-                    } else if let Some(mcp) = registry.as_ref() {
+                    } else if let Some(mcp) = mcp_ref {
                         let locked = mcp.lock().await;
                         let new_defs = locked.definitions_for_server(&srv);
                         if new_defs.is_empty() {
@@ -5396,4 +5427,63 @@ mod tests {
             "keep"
         );
     }
+}
+
+
+/// Non-destructive token-saving pruner for multi-step loops: keeps the most recent 2
+/// assistant/tool exchanges verbatim and compacts older oversized tool outputs (>2048B)
+/// into head+tail previews so long coding sessions don't snowball prompt tokens.
+fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
+    const KEEP_RECENT_ASSISTANT: usize = 2;
+    const PRUNE_THRESHOLD: usize = 2048;
+    const HEAD_BYTES: usize = 700;
+    const TAIL_BYTES: usize = 300;
+    let mut assistant_seen = 0usize;
+    let mut cutoff = 0usize;
+    for (i, m) in history.iter().enumerate().rev() {
+        if m["role"] == "assistant" {
+            assistant_seen += 1;
+            if assistant_seen == KEEP_RECENT_ASSISTANT {
+                cutoff = i;
+                break;
+            }
+        }
+    }
+    if cutoff == 0 {
+        return None;
+    }
+    let needs_prune = history[..cutoff].iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.len() > PRUNE_THRESHOLD)
+    });
+    if !needs_prune {
+        return None;
+    }
+    let mut out = history.to_vec();
+    for m in &mut out[..cutoff] {
+        if m["role"] == "tool"
+            && let Some(s) = m["content"].as_str()
+            && s.len() > PRUNE_THRESHOLD
+        {
+            let mut h = HEAD_BYTES.min(s.len());
+            while h > 0 && !s.is_char_boundary(h) {
+                h -= 1;
+            }
+            let mut t = s.len().saturating_sub(TAIL_BYTES);
+            while t < s.len() && !s.is_char_boundary(t) {
+                t += 1;
+            }
+            if t > h {
+                let omitted = t - h;
+                m["content"] = json!(format!(
+                    "{}\n...[pruned {omitted} bytes of older tool output; re-read if needed]...\n{}",
+                    &s[..h],
+                    &s[t..]
+                ));
+            }
+        }
+    }
+    Some(out)
 }
