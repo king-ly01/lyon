@@ -48,6 +48,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 def check(binary, tmux, mode, live):
+    version = subprocess.check_output([binary, "--version"], text=True).strip()
     label = f"{mode}/{'live' if live else 'preview'}"
     with tempfile.TemporaryDirectory(prefix="lyon-slash-") as directory:
         root = Path(directory)
@@ -116,7 +117,7 @@ def check(binary, tmux, mode, live):
             return wait(description, lambda s: draft('')(s) and '就绪' in last_nonempty(s))
 
         try:
-            launch = shlex.join(["env", "-i", *(f"{k}={v}" for k, v in env.items()),
+            launch = 'env -i TMUX="$TMUX" ' + shlex.join([*(f"{k}={v}" for k, v in env.items()),
                                  str(binary), *(["inline"] if mode == "inline" else [])])
             exit_file = root / 'exit-status'
             launch += '; rc=$?; echo "$rc" > exit-status; exit "$rc"'
@@ -126,7 +127,7 @@ def check(binary, tmux, mode, live):
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
             permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert 'Lyon 0.18.0' in initial and permissions in initial, initial
+            assert version in initial and permissions in initial, initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
             assert nonempty(initial)[-3] == '─' * 64, initial
@@ -257,7 +258,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert "Lyon 0.18.0" in scrollback, "inline mode must push history into native scrollback"
+                assert version in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.

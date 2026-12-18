@@ -99,6 +99,7 @@ def plain(binary):
 
 
 def run(binary, root, server, mode):
+    version = subprocess.check_output([binary, "--version"], text=True).strip()
     base = f'http://127.0.0.1:{server.server_port}/v1'
     config = root / 'xdg/lyon-rust'
     path = config / 'profiles.json'
@@ -157,7 +158,7 @@ def run(binary, root, server, mode):
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
-        send('z-last\r', 'Lyon 0.18.0', ready=True)
+        send('z-last\r', version, ready=True)
         first = profiles()['default']
         entry = profiles()['profiles'][first]
         assert entry['model'] == 'z-last' and entry['base_url'] == base

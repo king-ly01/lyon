@@ -35,6 +35,8 @@ pub enum HookEvent {
     UserPromptSubmit,
     PreTool,
     PostTool,
+    PreApproval,
+    ToolError,
     PreCompact,
     Stop,
 }
@@ -46,13 +48,15 @@ impl HookEvent {
             Self::UserPromptSubmit => "user_prompt_submit",
             Self::PreTool => "pre_tool",
             Self::PostTool => "post_tool",
+            Self::PreApproval => "pre_approval",
+            Self::ToolError => "tool_error",
             Self::PreCompact => "pre_compact",
             Self::Stop => "stop",
         }
     }
 
     fn requires_tool(self) -> bool {
-        matches!(self, Self::PreTool | Self::PostTool)
+        matches!(self, Self::PreTool | Self::PostTool | Self::PreApproval | Self::ToolError)
     }
 }
 
@@ -139,7 +143,7 @@ impl Hooks {
         Self::parse(&bytes)
     }
 
-    /// Strict `{"pre_tool": [...], "post_tool": [...]}`; both keys are optional.
+    /// Reject unknown event names instead of silently skipping policy hooks.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let value: Value =
             serde_json::from_slice(bytes).map_err(|_| format!("{INVALID}：不是合法 JSON"))?;
@@ -153,6 +157,8 @@ impl Hooks {
                     | "user_prompt_submit"
                     | "pre_tool"
                     | "post_tool"
+                    | "pre_approval"
+                    | "tool_error"
                     | "pre_compact"
                     | "stop"
             )
@@ -165,6 +171,8 @@ impl Hooks {
             ("user_prompt_submit", HookEvent::UserPromptSubmit),
             ("pre_tool", HookEvent::PreTool),
             ("post_tool", HookEvent::PostTool),
+            ("pre_approval", HookEvent::PreApproval),
+            ("tool_error", HookEvent::ToolError),
             ("pre_compact", HookEvent::PreCompact),
             ("stop", HookEvent::Stop),
         ] {
@@ -217,6 +225,9 @@ impl Hooks {
         args_json: &str,
         key: Option<&str>,
     ) -> Option<String> {
+        if self.hooks.is_empty() {
+            return None;
+        }
         let input = crate::progress::redact(args_json, key);
         for hook in self
             .hooks

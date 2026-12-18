@@ -78,15 +78,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     p = run('-p', 'read the notes', '--add-dir', 'extra')
     assert 'done' in p.stdout
     first, second, third = take(3)
-    assert outputs(third) == ['extra notes', 'tool error (read_file): path must be relative and cannot traverse parents']
+    assert outputs(third) == ['1: extra notes\n', 'tool error (read_file): path must be relative and cannot traverse parents']
     assert 'tools' in first, 'an added directory brings read access along'
     assert first['messages'][-1] == dict(role='user', content='read the notes') and first['messages'][0]['role'] == 'system'
-    assert outputs(second) == ['extra notes'], second
+    assert outputs(second) == ['1: extra notes\n'], second
     assert not server.requests
     server.script = [tool('read_file', dict(path='@extra/notes.txt'), 'a'),
                      tool('read_file', dict(path=str(extra.resolve() / 'notes.txt')), 'b')]
     assert 'done' in run('-p', 'read twice', '--add-dir', str(extra)).stdout
-    assert [outputs(body) for body in take(3)[1:]] == [['extra notes'], ['extra notes', 'extra notes']]
+    assert [outputs(body) for body in take(3)[1:]] == [['1: extra notes\n'], ['1: extra notes\n', '1: extra notes\n']]
     server.script = [tool('read_file', dict(path='@extra/../secret'), 'a')]
     p = run('-p', 'traverse', '--add-dir', 'extra')
     assert 'done' in p.stdout and not (extra / 'notes.txt').is_symlink()
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     assert 'done' in run('-p', 'run it', '--allow-read', '--allow-shell').stdout
     second, third = take(3)[1:]
     assert outputs(second) == ['pre_tool hook blocked shell: shell blocked by policy'], second
-    assert outputs(third) == ['pre_tool hook blocked shell: shell blocked by policy', 'extra notes'], third
+    assert outputs(third) == ['pre_tool hook blocked shell: shell blocked by policy', '1: extra notes\n'], third
     assert not marker.exists() and posted.exists(), 'blocked shell never ran, post_tool hook did'
     lines = sorted(line for line in seen.read_text().splitlines() if not line.startswith('PWD='))
     assert lines == ['LYON_HOOK_EVENT=pre_tool', 'LYON_HOOK_TOOL=shell', 'PATH=/usr/bin:/bin'], lines

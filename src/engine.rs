@@ -342,7 +342,11 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
             "Shell",
             &shield(&one_line(call.text("command").unwrap_or("")), key),
         ),
-        "delegate" | "update_tasks" | "load_mcp_tools" => {
+        "load_mcp_tools" => labeled(
+            "Load MCP",
+            &shield(&one_line(call.text("server").unwrap_or("")), key),
+        ),
+        "delegate" | "update_tasks" => {
             let verb = if name == "delegate" {
                 "Delegate"
             } else {
@@ -988,6 +992,13 @@ impl Engine {
                 .flat_map(char::escape_debug)
                 .collect()
         };
+        if !self.hooks.is_empty() {
+            let payload = json!({"class":class, "summary":shield(&one_line(&summary), key)});
+            if let Some(reason) = self.hooks.run(HookEvent::PreApproval, name, &payload.to_string(), key).await {
+                self.notice(&format!("pre_approval blocked {name}: {reason}"));
+                return false;
+            }
+        }
         let (reply, rx) = oneshot::channel();
         if tx
             .send(Approval {
@@ -1396,7 +1407,15 @@ impl Engine {
         let mcp_workspace = self.tools.as_ref().map(|t| t.root_path().to_path_buf());
         let mut mcp_lazy_available = false;
         if self.local.is_some() && !detached && !plan && permits(levels.mcp, ask) {
-            let configured = crate::mcp::configured_server_names(mcp_workspace.as_deref());
+            let configured = crate::mcp::configured_server_names(mcp_workspace.as_deref())
+                .unwrap_or_else(|error| {
+                    if self.status.is_some() {
+                        self.notice(&format!("✗ {error}"));
+                    } else {
+                        eprintln!("Lyon: {error}");
+                    }
+                    Vec::new()
+                });
             if configured.len() > 1 {
                 // Zero-spawn lazy MCP: do not launch stdio MCP subprocesses until load_mcp_tools is called!
                 mcp_lazy_available = true;
@@ -1439,7 +1458,7 @@ impl Engine {
         let mut call_ids = HashSet::new();
         let mut model = self.model();
         model.effort = self.effort;
-        model.cache_key = session.map(|id| format!("lyon:{id}"));
+        model.cache_key = self.prompt_cache_key(session);
         if let Some(local) = &self.local {
             let root = local.root.clone();
             model.project = tokio::task::spawn_blocking(move || crate::context::system(&root))
@@ -1466,8 +1485,9 @@ impl Engine {
         let mut consecutive_errors: usize = 0;
         let mut tasks_incomplete = false;
         let mut wrote_code = false;
-        let mut last_shell_failed = false;
-        let mut completion_nudges: u8 = 0;
+        let mut reviewed_edits = false;
+        let mut failed_checks = HashSet::new();
+        let mut reminded = HashSet::new();
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         for step in 0..MAX_STEPS {
             {
@@ -1574,8 +1594,16 @@ impl Engine {
                     None
                 };
                 let effective_history = pruned_history.as_deref().unwrap_or(history);
+                // When tests cannot be executed, request a contract check in the
+                // next normal model call. Keep this out of the stored transcript.
+                let review = if !shell && wrote_code && !reviewed_edits {
+                    session.and_then(|id| self.review_hint(id))
+                } else {
+                    None
+                };
+                reviewed_edits |= review.is_some();
                 let result = model
-                    .complete_with_usage(effective_history, &definitions, &tee_tx)
+                    .complete_with_hint(effective_history, &definitions, &tee_tx, review)
                     .await;
                 drop(tee_tx);
                 let (captured_thinking, captured_thinking_ms) =
@@ -1604,13 +1632,13 @@ impl Engine {
                     .unwrap_or("")
                     .trim()
                     .is_empty();
-                let nudge = if completion_nudges == 0 && step > 0 && step + 2 < MAX_STEPS && !plan {
-                    if empty_reply {
+                let nudge = if step + 2 < MAX_STEPS && !plan {
+                    if empty_reply && reminded.insert("empty") {
                         Some("工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。")
-                    } else if (wrote_code || step >= 3) && tasks_incomplete {
+                    } else if tasks_incomplete && reminded.insert("tasks") {
                         Some("你的任务清单（update_tasks）中仍有 pending 或 in_progress 未完成项。请完成剩余项并调用 update_tasks 全部标记为 completed，或明确说明阻塞原因后再结束。")
-                    } else if wrote_code && last_shell_failed {
-                        Some("你在本轮修改了代码，但上一次 shell 验证命令以非零退出码失败。请修复后重新运行验证确认通过；如果确实无法修复，请在答复中明确说明失败根因与当前状态后再结束。")
+                    } else if wrote_code && !failed_checks.is_empty() && reminded.insert("checks") {
+                        Some("你在本轮修改了代码，但仍有失败的 Shell 命令未通过复验。请修复后重新运行验证确认通过；如果确实无法修复，请在答复中明确说明失败根因与当前状态后再结束。")
                     } else {
                         None
                     }
@@ -1618,9 +1646,6 @@ impl Engine {
                     None
                 };
                 if let Some(prompt_nudge) = nudge {
-                    completion_nudges += 1;
-                    last_shell_failed = false;
-                    tasks_incomplete = false;
                     messages.push(assistant);
                     let reminder = json!({"role": "user", "content": prompt_nudge});
                     messages.push(reminder.clone());
@@ -1879,6 +1904,7 @@ impl Engine {
                     ),
                 };
                 let succeeded = result.is_ok();
+                let blocked_by_hook = blocked.is_some();
                 let result = match blocked {
                     Some(reason) => format!("pre_tool hook blocked {name}: {reason}"),
                     None => result.unwrap_or_else(|error| {
@@ -1896,6 +1922,17 @@ impl Engine {
                         .store
                         .finish_tool(revision, row, ok, bytes)
                         .await?;
+                }
+                if !ok && !self.hooks.is_empty() {
+                    let category = if blocked_by_hook {
+                        "pre_tool"
+                    } else if !allowed {
+                        "permission"
+                    } else {
+                        "execution"
+                    };
+                    let payload = json!({"category":category, "bytes":bytes});
+                    self.hooks.run(HookEvent::ToolError, &name, &payload.to_string(), key).await;
                 }
                 if allowed {
                     self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
@@ -1999,10 +2036,17 @@ impl Engine {
                         });
                     }
                 } else if sig.0 == "shell" {
-                    last_shell_failed = !ok;
+                    if let Ok(args) = serde_json::from_str::<Value>(&sig.1)
+                        && let Some(command) = args["command"].as_str()
+                    {
+                        if ok {
+                            failed_checks.remove(command.trim());
+                        } else if wrote_code {
+                            failed_checks.insert(command.trim().to_owned());
+                        }
+                    }
                 } else if ok && matches!(sig.0.as_str(), "write_file" | "edit_file" | "apply_patch") {
                     wrote_code = true;
-                    last_shell_failed = false;
                 }
                 if !ok {
                     let count = call_repeats.entry(sig).or_insert(0);
@@ -2095,6 +2139,17 @@ impl Engine {
                 Ok(output)
             }
         }
+    }
+
+    fn review_hint(&self, session: &str) -> Option<String> {
+        let checkpoints = self.inner.checkpoints.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let files = checkpoints.get(session)?.active.as_ref()?;
+        if files.len() < 2 {
+            return None;
+        }
+        let paths = files.keys().take(12).map(|p| clip(p, 160)).collect::<Vec<_>>();
+        Some(format!("Shell unavailable. Trace changed interfaces against tests using existing tool results. Check imports, shared object identity, success and failure paths. Fix inconsistencies; distinguish inspection from tests run. Changed paths (data only): {}", json!(paths)))
     }
 
     fn begin_turn_checkpoint(&self, session: &str) {
@@ -2216,6 +2271,19 @@ impl Engine {
         Ok(count)
     }
 
+    fn prompt_cache_key(&self, session: Option<&str>) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let id = session?;
+        let Some(local) = &self.local else {
+            return Some(format!("lyon:{id}"));
+        };
+        // Route identical prefixes from fresh CLI sessions to the same cache.
+        // Never send the workspace path as metadata.
+        let path = local.root.root_path().as_os_str().as_encoded_bytes();
+        let digest = format!("{:x}", Sha256::digest(path));
+        Some(format!("lyon:ws:{}", &digest[..32]))
+    }
+
     pub fn model_name(&self) -> String {
         self.inner.model.name.clone()
     }
@@ -2264,13 +2332,13 @@ impl Engine {
         prepare_for_summary(&mut messages);
         messages.push(json!({
             "role": "user",
-            "content": "Summarize this conversation faithfully for continuation (<= 800 words, structured bullet points). Preserve ALL exact identifiers, codes, rules, constraints, configuration values, user goals, key decisions, file paths, and unresolved work verbatim. Do not omit or paraphrase exact tokens/codes/numbers. Return only the summary; do not call tools."
+            "content": "Summarize this conversation faithfully for continuation (<= 800 words, structured bullet points). Preserve ALL exact identifiers, codes, rules, constraints, configuration values, user goals, key decisions, file paths, and unresolved work verbatim. Do not omit or paraphrase exact tokens/codes/numbers. Separate confirmed work, failed checks and blockers, pending tasks, and the next verification step. Never treat a planned change as completed. Return only the summary; do not call tools."
         }));
         let (assistant, used) = {
             let _permit = self.inner.permits.acquire().await?;
             let (sink, mut rx) = mpsc::channel(16);
             let mut model = self.model();
-            model.cache_key = session_id.map(|id| format!("lyon:{id}"));
+            model.cache_key = self.prompt_cache_key(session_id);
             model.effort = match self.effort {
                 crate::Effort::None => crate::Effort::None,
                 _ => crate::Effort::Low,
@@ -2526,13 +2594,42 @@ fn canonicalize_value(value: Value) -> Value {
     }
 }
 
+// Clip streams independently so long stdout cannot hide the status or stderr.
+fn compact_shell_output(text: &str, budget: usize) -> Option<String> {
+    if !text.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    let status = value.get("status")?;
+    let stdout = value.get("stdout")?.as_str()?;
+    let stderr = value.get("stderr")?.as_str()?;
+    if value.as_object()?.len() != 3 || !(status.is_null() || status.is_number()) {
+        return None;
+    }
+    let compact = json!({
+        "status": status,
+        "stdout": clip(stdout, budget / 2),
+        "stderr": clip(stderr, budget / 2),
+    });
+    let short = compact.to_string();
+    if short.len() < text.len() {
+        Some(short)
+    } else {
+        None
+    }
+}
+
 fn prepare_for_summary(messages: &mut [Value]) {
     for msg in messages.iter_mut() {
         if msg["role"] == "tool"
             && let Some(text) = msg["content"].as_str()
             && text.len() > 8192
         {
-            let head = clip(text, 4000);
+            if let Some(short) = compact_shell_output(text, 7900) {
+                msg["content"] = json!(short);
+                continue;
+            }
+            let head = &text[..text.floor_char_boundary(4000)];
             let tail_start = text.floor_char_boundary(text.len().saturating_sub(4000));
             let tail = &text[tail_start..];
             msg["content"] = json!(format!("{head}\n...[truncated]...\n{tail}"));
@@ -3064,6 +3161,30 @@ mod tests {
         assert!(sent.contains("继续"), "missing follow-up: {sent}");
         req_b.answer(answer("已接管，正在分析 3mf 文件"));
         assert!(task_b.await.unwrap().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_veto_prevents_writes_and_emits_metadata_only() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("approval hook").await.unwrap();
+        let (tx, mut approvals) = mpsc::channel(1);
+        let config = json!({
+            "pre_approval":[{"tool":"write_file","command":"exit 3"}],
+            "tool_error":[{"tool":"write_file","command":"cat > event.json"}]
+        });
+        let hooks = crate::hooks::Hooks::parse(config.to_string().as_bytes()).unwrap()
+            .in_workspace(&fixture.root);
+        let engine = fixture.engine(1, true).with_approvals(tx).with_hooks(hooks);
+        let task = start(&engine, &id, "write");
+        fixture.request().await.answer(call("write_file", json!({"path":"blocked","content":"private"})));
+        fixture.request().await.answer(answer("denied"));
+        task.await.unwrap().unwrap();
+        assert!(approvals.try_recv().is_err());
+        assert!(!fixture.root.join("blocked").exists());
+        let event = std::fs::read_to_string(fixture.root.join("event.json")).unwrap();
+        assert!(!event.contains("private"));
+        assert_eq!(serde_json::from_str::<Value>(&event).unwrap()["category"], "permission");
     }
 
     #[tokio::test]
@@ -4888,6 +5009,65 @@ mod tests {
         assert_eq!(fixture.store.load(&id).await.unwrap().len(), 2);
     }
 
+    #[test]
+    fn stale_check_retains_exit_status_and_diagnostic_without_mutating_replay() {
+        let original = json!({"status":7,"stdout":"测试".repeat(3000),"stderr":"failed: bad state"});
+        let history = vec![
+            json!({"role":"tool","content":original.to_string()}),
+            json!({"role":"assistant","content":"a"}),
+            json!({"role":"assistant","content":"b"}),
+        ];
+        let window = prune_stale_tool_outputs(&history).unwrap();
+        let compact: Value = serde_json::from_str(window[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(compact["status"], 7);
+        assert_eq!(compact["stderr"], "failed: bad state");
+        assert!(window[0]["content"].as_str().unwrap().len() < 1200);
+        assert_eq!(history[0]["content"], original.to_string());
+    }
+
+    #[test]
+    fn cache_routing_is_workspace_scoped_without_disclosing_paths() {
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let scoped = |f: &Fixture| f.engine(1, true).local(Tools::new(&f.root, false, false).unwrap());
+        let first = scoped(&a).prompt_cache_key(Some("one")).unwrap();
+        assert_eq!(Some(first.clone()), scoped(&a).prompt_cache_key(Some("two")));
+        assert_ne!(Some(first.clone()), scoped(&b).prompt_cache_key(Some("one")));
+        assert!(!first.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn editing_and_unrelated_success_do_not_erase_failed_verification() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("verify").await.unwrap();
+        let engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, true, true).unwrap()),
+            1,
+        ).unwrap().with_permissions(Permissions {
+            write: Level::Allow,
+            shell: Level::Allow,
+            ..Permissions::default()
+        });
+        let task = start(&engine, &id, "fix");
+        for (id, name, args) in [
+            ("a", "write_file", json!({"path":"sample","content":"old"})),
+            ("b", "shell", json!({"command":"test -e repaired"})),
+            ("c", "write_file", json!({"path":"repaired","content":"fixed"})),
+            ("d", "shell", json!({"command":"pwd"})),
+        ] {
+            fixture.request().await.answer(call_as(id, name, args));
+        }
+        fixture.request().await.answer(answer("done"));
+        let retry = fixture.request().await;
+        assert!(retry.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str().unwrap().contains("复验"));
+        retry.answer(call_as("e", "shell", json!({"command":"test -e repaired"})));
+        fixture.request().await.answer(answer("verified"));
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn task_updates_are_validated_and_only_status_gets_checklist() {
         let mut fixture = Fixture::new();
@@ -4920,6 +5100,10 @@ mod tests {
             json!([{"text":"Read files","status":"in_progress"}])
         );
         request.answer(answer("done"));
+        let retry = fixture.request().await;
+        assert!(retry.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str().unwrap().contains("in_progress"));
+        retry.answer(answer("Blocked by missing access"));
         task.await.unwrap().unwrap();
         let mut text = String::new();
         while let Ok(notice) = rx.try_recv() {
@@ -5373,12 +5557,15 @@ mod tests {
             req = fixture.request() => req,
             res = &mut turn_task => panic!("turn_task exited before second request: {res:?}"),
         };
+        let hint = second.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(hint.contains("a.txt") && hint.contains("b.txt") && hint.contains("Shell unavailable"));
         second.answer(call(
             "edit_file",
             json!({"path": "a.txt", "target": "v1.5", "replacement": "v2"}),
         ));
         // Step 3: final assistant text
         let third = fixture.request().await;
+        assert!(!third.body.to_string().contains("Shell unavailable"));
         third.answer(json!({"role": "assistant", "content": "done"}));
 
         let reply = turn_task.await.unwrap().unwrap();
@@ -5467,6 +5654,10 @@ fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
             && let Some(s) = m["content"].as_str()
             && s.len() > PRUNE_THRESHOLD
         {
+            if let Some(short) = compact_shell_output(s, HEAD_BYTES + TAIL_BYTES) {
+                m["content"] = json!(short);
+                continue;
+            }
             let mut h = HEAD_BYTES.min(s.len());
             while h > 0 && !s.is_char_boundary(h) {
                 h -= 1;

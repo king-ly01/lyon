@@ -227,7 +227,7 @@ def check(binary, server, mode):
             send('/new ORIGINAL\r', '新会话：')
             send('/rename UNIQUE_TITLE\r', '已重命名')
             send('/sessions\r', 'UNIQUE_TITLE')
-            send('/continue\r', '已恢复')
+            send('/continue\r', '当前已在会话')
             send('/effort high\r', 'effort high ·')
             send('/mode plan\r', 'mode plan ·')
             send('/remember forbidden\r', 'plan 模式禁止修改记忆')

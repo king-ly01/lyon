@@ -676,12 +676,13 @@ fn collect(
             dir: folder,
         };
         let price = cost(&skill);
-        if price > *budget {
-            break;
-        }
-        *budget -= price;
+        // Reserve the override even when only a smaller later entry will fit.
         seen_names.insert(skill.name.clone());
         seen_dirs.insert(skill.dir.clone());
+        if price > *budget {
+            continue;
+        }
+        *budget -= price;
         skills.push(FoundSkill {
             skill,
             source: source.clone(),
@@ -1303,6 +1304,16 @@ mod tests {
         let out = system_with(&root.tools(), None);
         assert_eq!(out.matches("Project instructions").count(), 1);
         assert!(!out.contains("valid prefix"));
+    }
+
+    #[test]
+    fn index_uses_remaining_space_for_shorter_skills() {
+        let root = Root::new();
+        root.skill(SKILL_DIR, "alpha", &format!("description: {}\n", "x".repeat(140)));
+        root.skill(SKILL_DIR, "beta", "description: short\n");
+        let skills = catalog_with_budget_dirs(&root.tools(), &[], 80);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].skill.dir, "beta");
     }
 
     #[test]

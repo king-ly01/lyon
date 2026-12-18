@@ -1493,8 +1493,13 @@ fn snapshot_config_with_workspace(
     let candidates = [ws.join(".mcp.json"), ws.join(".lyon").join("mcp.json")];
     let mut extra_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for cand in candidates {
-        if let Ok(Some(bytes)) = read(&cand) {
-            extra_bytes.push((cand, bytes));
+        match read(&cand) {
+            Ok(Some(bytes)) => extra_bytes.push((cand, bytes)),
+            Ok(None) => {}
+            Err(error) => {
+                let reason = format!("Project MCP configuration: {error}");
+                return (ConfigKey::Error { path: Some(cand), reason: reason.clone() }, Err(reason));
+            }
         }
     }
     if extra_bytes.is_empty() {
@@ -1543,16 +1548,9 @@ fn snapshot_config_with_workspace(
 }
 
 /// Reads global + trusted project MCP config files WITHOUT spawning any subprocesses.
-/// Returns enabled server names so the engine can advertise `load_mcp_tools` at 0ms / 0MB overhead.
-pub(crate) fn configured_server_names(workspace: Option<&Path>) -> Vec<String> {
-    let (_, res) = snapshot_config_with_workspace(path(), workspace);
-    match res {
-        Ok(servers) => servers
-            .into_iter()
-            .map(|s| s.name)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+pub(crate) fn configured_server_names(workspace: Option<&Path>) -> Result<Vec<String>, String> {
+    let (_, servers) = snapshot_config_with_workspace(path(), workspace);
+    servers.map(|list| list.into_iter().map(|s| s.name).collect())
 }
 
 impl RegistryCache {

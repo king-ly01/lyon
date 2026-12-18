@@ -65,6 +65,8 @@ impl Usage {
             .as_u64()
             .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64())
             .or_else(|| value["cache_read_input_tokens"].as_u64())
+            .or_else(|| value["cached_input_tokens"].as_u64())
+            .or_else(|| value["prompt_cache_hit_tokens"].as_u64())
             .unwrap_or(0);
         let reasoning = value["completion_tokens_details"]["reasoning_tokens"]
             .as_u64()
@@ -457,6 +459,16 @@ impl Model {
         tools: &[Value],
         tx: &Sender<Event>,
     ) -> Result<(Value, Usage)> {
+        self.complete_with_hint(messages, tools, tx, None).await
+    }
+
+    pub(crate) async fn complete_with_hint(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tx: &Sender<Event>,
+        hint: Option<String>,
+    ) -> Result<(Value, Usage)> {
         let mut base_body = json!({"model": self.name, "messages": messages, "stream": true});
         let history = base_body["messages"].as_array_mut().unwrap();
         for msg in history.iter_mut() {
@@ -465,6 +477,9 @@ impl Model {
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
             }
+        }
+        if let Some(content) = hint {
+            history.push(json!({"role":"user", "content":content}));
         }
         if !self.project.is_empty() {
             history.insert(0, json!({"role":"system", "content":self.project}));
@@ -2264,6 +2279,17 @@ mod tests {
             .collect();
         assert_eq!(events, expected);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn cache_counters_use_one_provider_shape_without_double_counting() {
+        for field in ["cached_input_tokens", "prompt_cache_hit_tokens"] {
+            let mut data = json!({ "prompt_tokens": 256 });
+            data[field] = json!(128);
+            assert_eq!(Usage::from_value(&data).unwrap().cached, 128);
+            data["prompt_tokens_details"] = json!({"cached_tokens":64});
+            assert_eq!(Usage::from_value(&data).unwrap().cached, 64);
+        }
     }
 
     #[tokio::test]

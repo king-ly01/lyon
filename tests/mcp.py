@@ -166,8 +166,12 @@ class Model(http.server.BaseHTTPRequestHandler):
                  for name, args in STEPS.get(prompt, [])]
         steps = [step for step in steps if step[0] in names]
         done = sum(m['role'] == 'tool' for m in body['messages'])
+        if prompt in STEPS and 'load_mcp_tools' in names and not dotted:
+            steps = [('load_mcp_tools', dict(server='fixture'))]
+        elif dotted and 'load_mcp_tools' in names:
+            done -= 1
         if steps and done < len(steps):
-            calls = [dict(index=i, id='c%d' % (done + i), type='function',
+            calls = [dict(index=i, id='c%d' % (len(body['messages']) * 3 + i), type='function',
                           function=dict(name=name, arguments=json.dumps(args)))
                      for i, (name, args) in enumerate(steps[done:done + 3])]
             message, reason = dict(content=None, tool_calls=calls), 'tool_calls'
@@ -272,6 +276,7 @@ def check(binary, port):
         assert echo['function']['description'] == 'Echo text'
         assert echo['function']['parameters']['properties']['text']['type'] == 'string'
         replies = [m['content'] for m in requests[-1]['messages'] if m['role'] == 'tool']
+        assert replies.pop(0).startswith("Loaded 15 tools from MCP server"), replies
         assert replies[:6] == ['ECHO:hello', 'FAKE_PIDFILE,MCP_TOKEN,PATH', '<unset>', '<unset>',
                                '[redacted]', 'MCP tool error: File not found'], replies
         assert replies[6] == '[image: image/png]\ncaption' and replies[8] == 'pong', replies
@@ -292,8 +297,9 @@ def check(binary, port):
         assert result.returncode == 0, result.stderr
         events = [json.loads(line) for line in result.stdout.splitlines()]
         starts = [event['title'] for event in events if event['type'] == 'tool_start']
-        assert starts == ['MCP fixture/echo', 'MCP fixture/fail'], starts
-        echo, failed = [event for event in events if event['type'] == 'tool_end']
+        assert starts == ['Load MCP fixture', 'MCP fixture/echo', 'MCP fixture/fail'], starts
+        load, echo, failed = [event for event in events if event['type'] == 'tool_end']
+        assert load['ok'] and load['name'] == 'load_mcp_tools'
         assert echo['ok'] and echo['preview'] == ['ECHO:hello'], echo
         assert not failed['ok'] and 'File not found' in str(failed), failed
 

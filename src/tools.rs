@@ -277,8 +277,8 @@ impl Tools {
             ),
             (
                 "grep_search",
-                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
-                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"}}),
+                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. symbol: true treats query as a single identifier and lists likely declarations before references (40 each, lexical). Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
+                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"symbol":{"type":"boolean"}}),
                 json!(["query"]),
             ),
         ];
@@ -577,6 +577,7 @@ impl Tools {
                         args["path"].as_str(),
                         args["case_insensitive"].as_bool().unwrap_or(false),
                         args["regex"].as_bool().unwrap_or(true),
+                        args["symbol"].as_bool().unwrap_or(false),
                     )?,
                     Vec::new(),
                 ));
@@ -776,8 +777,25 @@ impl Tools {
         path: Option<&str>,
         case_insensitive: bool,
         regex_enabled: bool,
+        symbol: bool,
     ) -> crate::Result<String> {
-        let matcher = Matcher::new(query, regex_enabled, case_insensitive);
+        let mut declarations = Vec::new();
+        let mut references = Vec::new();
+        let mut omitted = 0usize;
+        let (matcher, declaration) = if symbol {
+            if query.len() > 256 || !query.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+                return Err("grep_search: symbol requires one identifier (up to 256 bytes)".into());
+            }
+            let name = regex::escape(query);
+            let pattern = format!(r"\b{name}\b");
+            let decl = format!(
+                r"^\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe|export|default|static|abstract)\s+)*(?:fn|def|func(?:\s+\([^)]*\))?|class|struct|trait|interface|enum|type|function|const|let|var|mod)\s+{pattern}"
+            );
+            let re = regex::RegexBuilder::new(&decl).case_insensitive(case_insensitive).build()?;
+            (Matcher::new(&pattern, true, case_insensitive), Some(re))
+        } else {
+            (Matcher::new(query, regex_enabled, case_insensitive), None)
+        };
         let mut results: Vec<(String, Vec<String>)> = Vec::new();
         let mut skipped = 0usize;
         let mut budget = Budget::default();
@@ -796,6 +814,20 @@ impl Tools {
             let mut found = Vec::new();
             for (index, line) in text.lines().enumerate() {
                 if matcher.is_match(line) {
+                    if let Some(re) = &declaration {
+                        let hits = if re.is_match(line) { &mut declarations } else { &mut references };
+                        if hits.len() == 40 {
+                            omitted += 1;
+                            continue;
+                        }
+                        let end = line.floor_char_boundary(line.len().min(320));
+                        let excerpt = &line[..end];
+                        let suffix = if end < line.len() { "…" } else { "" };
+                        let hit = format!("{path}:{}: {excerpt}{suffix}", index + 1);
+                        budget.charge(hit.len() + 1)?;
+                        hits.push(hit);
+                        continue;
+                    }
                     let hit = format!("{path}:{}: {line}", index + 1);
                     budget.charge(hit.len() + 1)?;
                     found.push(hit);
@@ -839,6 +871,17 @@ impl Tools {
             for line in lines {
                 output.push_str(line);
                 output.push('\n');
+            }
+        }
+        if symbol {
+            for (label, mut hits) in [("Likely declarations", declarations), ("References", references)] {
+                if !hits.is_empty() {
+                    hits.sort();
+                    output.push_str(&format!("{label}:\n{}\n", hits.join("\n")));
+                }
+            }
+            if omitted > 0 {
+                output.push_str(&format!("[{omitted} more matches; narrow path]\n"));
             }
         }
         if skipped > 0 {
@@ -1271,6 +1314,7 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("path", Kind::Text),
                 ("case_insensitive", Kind::Flag),
                 ("regex", Kind::Flag),
+                ("symbol", Kind::Flag),
             ],
         ),
         "write_file" => (&["path", "content"], &[]),
@@ -2901,6 +2945,19 @@ mod tests {
             let error = call(&tools, "find_files", args.clone()).await.unwrap_err();
             assert!(error.to_string().contains("find_files"), "{args}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn symbol_search_keeps_definitions_ahead_of_many_callers() {
+        let root = Root::new();
+        std::fs::write(root.0.join("a.py"), "scan_all()\nscan()\n".repeat(60)).unwrap();
+        std::fs::write(root.0.join("z.rs"), "pub(crate) async fn scan() {}\n").unwrap();
+        let tools = root.tools(false, false);
+        let hits = grep(&tools, json!({"query":"scan","symbol":true})).await;
+        assert!(hits.starts_with("Likely declarations:\nz.rs:1: pub(crate) async fn scan()"));
+        assert!(hits.contains("References:\n") && hits.contains("20 more matches"));
+        assert!(!hits.contains("scan_all"));
+        assert!(call(&tools, "grep_search", json!({"query":"s.*","symbol":true})).await.is_err());
     }
 
     #[tokio::test]

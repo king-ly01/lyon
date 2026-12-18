@@ -6841,6 +6841,35 @@ impl<W: Write> Screen<W> {
     fn restore(&mut self) -> io::Result<()> {
         if self.color && self.inline {
             if self.inline_drawn {
+                // A redraw may race the queued Resize event. Account for reflow
+                // before clearing the old frame on every path, not just repaint.
+                let mut anchor = None;
+                if let Ok((cols, rows)) = terminal::size() {
+                    let width = usize::from(cols.max(1));
+                    if width < self.width
+                        && (!self.inline_menu_widths.is_empty() || self.inline_row <= rows.saturating_sub(FOOTER))
+                    {
+                        let wrapped = self
+                            .inline_menu_widths
+                            .iter()
+                            .copied()
+                            .chain([self.width - 1])
+                            .map(|cells| cells.saturating_sub(1) / width)
+                            .sum::<usize>();
+                        let extra = wrapped.min(rows as usize) as u16;
+                        self.inline_up = self.inline_up.saturating_add(extra);
+                        let hint_wraps = self.inline_hint_width.saturating_sub(1) / width;
+                        self.inline_row = self
+                            .inline_row
+                            .saturating_sub(extra)
+                            .saturating_sub(hint_wraps as u16);
+                    }
+                    if width > self.width && !self.inline_midline && !self.inline_menu_widths.is_empty() {
+                        let menu_rows = self.inline_menu_widths.len() as u16;
+                        anchor = Some(rows.saturating_sub(FOOTER + menu_rows));
+                    }
+                    self.width = width;
+                }
                 queue!(self.writer, cursor::Hide)?;
                 if self.inline_up > 0 {
                     queue!(self.writer, cursor::MoveUp(self.inline_up))?;
@@ -6850,6 +6879,12 @@ impl<W: Write> Screen<W> {
                     cursor::MoveToColumn(0),
                     Clear(ClearType::FromCursorDown)
                 )?;
+                // On growth the terminal can merge arbitrary transcript rows.
+                // Re-anchor the cleared menu so hit testing uses physical rows.
+                if let Some(top) = anchor {
+                    queue!(self.writer, cursor::MoveTo(0, top))?;
+                    self.inline_row = top;
+                }
                 if self.inline_midline {
                     queue!(
                         self.writer,
@@ -6925,25 +6960,6 @@ fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     let (columns, rows) = terminal::size().unwrap_or((80, 24));
     if out.inline {
         let width = usize::from(columns.max(1));
-        if out.inline_drawn
-            && width < out.width
-            && (state.menu_rows > 0 || out.inline_row <= rows.saturating_sub(FOOTER))
-        {
-            let wrapped = out
-                .inline_menu_widths
-                .iter()
-                .copied()
-                .chain([out.width - 1])
-                .map(|cells| cells.saturating_sub(1) / width)
-                .sum::<usize>();
-            let extra = wrapped.min(rows as usize) as u16;
-            out.inline_up = out.inline_up.saturating_add(extra);
-            let hint_wraps = out.inline_hint_width.saturating_sub(1) / width;
-            out.inline_row = out
-                .inline_row
-                .saturating_sub(extra)
-                .saturating_sub(hint_wraps as u16);
-        }
         close_menu(out, state)?;
         out.restore()?;
         out.width = width;
@@ -7397,7 +7413,13 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             }
             let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
             let row = clip(&row, width);
-            out.inline_menu_widths.push(row.width());
+            // tmux reflows the padding cell after wide characters as well.
+            let padding = if std::env::var_os("TMUX").is_some() {
+                row.chars().filter(|ch| ch.width() == Some(2)).count()
+            } else {
+                0
+            };
+            out.inline_menu_widths.push(row.width() + padding);
             write!(out, "{row}")?;
             if selected && color {
                 write!(out, "\x1b[0m")?;

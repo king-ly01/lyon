@@ -217,6 +217,19 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 
 `pre_tool` 在工具执行前、审批询问之前运行：非零退出阻止该工具，模型收到 `pre_tool hook blocked <tool>: <stderr 摘要>`，本轮继续；钩子无法启动（例如 `/bin/sh` 缺失）同样视为阻止。`post_tool` 在工具实际执行后运行，结果只作提示。钩子以 `/bin/sh -c` 运行，环境只有 `PATH`、`LYON_HOOK_EVENT` 和 `LYON_HOOK_TOOL`，stdin 收到脱敏后的工具参数 JSON，5 秒超时后结束整个进程组，API 密钥不会进入钩子。`hooks.json` 必须是单链接的常规文件（符号链接、硬链接、超过 64 KiB、每类超过 32 条或未知字段都会使启动失败），`/hooks` 列出已加载的钩子。
 
+另有两个可选工具事件，同样需要指定 tool 和 command：
+
+- pre_approval：仅在即将询问用户时触发。stdin 为权限类别 class 和审批摘要 summary；非零退出会拒绝操作，不能授予权限。
+- tool_error：工具报错、权限被拒或前置钩子拦截时触发。stdin 只含 category（execution、permission 或 pre_tool）及结果字节数 bytes；退出状态不改变执行结果。
+
+## 检索与验证
+
+- grep_search 的 symbol 选项接受单个标识符，例如 {"query":"load_config","symbol":true}。先列可能的声明，再列引用，每组最多 40 行。按词法匹配，不能区分重载和同名符号；用 path 缩小范围。
+- 修改文件后，失败的 Shell 命令需要同一命令成功复验。其他命令成功不会清除失败记录。未完成清单、空答复和未复验失败各最多提醒一次，不代替外部验收。
+- Responses 的缓存路由按工作区路径摘要分组；服务是否复用前缀以供应商 usage 为准。MCP 配置无法解析时显示错误，避免静默隐藏服务。
+- web_search 顺序尝试服务商，每个最多 4 秒，总预算 8 秒。仅对 Bing 的指定区域入口重新构造 HTTPS 查询；不转发用户凭据。需要权威版本号时用 web_fetch 核对官方来源。
+- browser 默认使用 Chromium 的系统沙箱。若系统缺少可用沙箱，使用具备沙箱支持的 Chromium 安装并通过 LYON_CHROME_BIN 指定路径。不会降级到无沙箱运行。
+
 ## 只读快照
 
 ```sh

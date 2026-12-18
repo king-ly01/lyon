@@ -42,7 +42,7 @@ impl Tools {
     }
 }
 
-async fn request(source: Source<'_>, query: &str, limit: usize) -> Option<Vec<u8>> {
+async fn request(source: Source<'_>, query: &str, limit: usize) -> Result<Vec<u8>, String> {
     let mut url = web_url(match source {
         Source::Searx(base) => base,
         Source::Tavily(_) => "https://api.tavily.com/search",
@@ -50,8 +50,8 @@ async fn request(source: Source<'_>, query: &str, limit: usize) -> Option<Vec<u8
         Source::Bing => "https://www.bing.com/search",
         Source::Duck => "https://html.duckduckgo.com/html/",
     })
-    .ok()?;
-    let client = Tools::pinned_client(&url).await.ok()?;
+    .map_err(|_| "invalid endpoint".to_owned())?;
+    let client = Tools::pinned_client(&url).await.map_err(|_| "DNS or address policy".to_owned())?;
     let req = match source {
         Source::Searx(_) => {
             let path = url.path().trim_end_matches('/');
@@ -74,27 +74,64 @@ async fn request(source: Source<'_>, query: &str, limit: usize) -> Option<Vec<u8
         ),
     };
     // Never propagate request diagnostics, response error bodies or provider URLs.
-    let response = req.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let mut response = req.send().await.map_err(|e| if e.is_timeout() { "timeout" } else { "connection failed" }.to_owned())?;
+    // Bing routes some regions to cn.bing.com. Rebuild the public request
+    // on a fresh pinned client. Never forward credentials or follow arbitrary URLs.
+    if matches!(source, Source::Bing)
+        && response.status().is_redirection()
+        && response.headers().get("location")
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|s| s.starts_with("https://cn.bing.com/search?"))
+    {
+        let url = web_url("https://cn.bing.com/search").map_err(|_| "invalid endpoint".to_owned())?;
+        response = Tools::pinned_client(&url).await.map_err(|_| "regional DNS or address policy".to_owned())?
+            .get(url)
+            .query(&[("q", query)])
+            .header("User-Agent", "Mozilla/5.0 (compatible; Lyon; web search)")
+            .send().await.map_err(|_| "regional connection failed".to_owned())?;
     }
-    web_body(response).await.ok()
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    web_body(response).await.map_err(|_| "unreadable response".to_owned())
 }
 
-async fn search<'a, F: Future<Output = Option<Vec<u8>>>>(
+async fn search<'a, F: Future<Output = Result<Vec<u8>, String>>>(
     sources: impl IntoIterator<Item = Source<'a>>,
     limit: usize,
     mut fetch: impl FnMut(Source<'a>) -> F,
 ) -> crate::Result<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut failures = Vec::new();
     for source in sources {
         let key = match source {
             Source::Searx("") | Source::Tavily("") | Source::Brave("") => continue,
             Source::Tavily(key) | Source::Brave(key) => Some(key),
             _ => None,
         };
-        let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(10), fetch(source)).await
-        else {
-            continue;
+        let provider = match source {
+            Source::Searx(_) => "Searx",
+            Source::Tavily(_) => "Tavily",
+            Source::Brave(_) => "Brave",
+            Source::Bing => "Bing",
+            Source::Duck => "DuckDuckGo",
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            failures.push("search budget exhausted".into());
+            break;
+        }
+        let until = deadline.min(now + Duration::from_secs(4));
+        let body = match tokio::time::timeout_at(until, fetch(source)).await {
+            Ok(Ok(body)) => body,
+            failure => {
+                let reason = match failure {
+                    Ok(Err(reason)) => reason,
+                    _ => "timeout".to_owned(),
+                };
+                failures.push(format!("{provider}: {reason}"));
+                continue;
+            }
         };
         let mut results = Vec::new();
         let mut add = |title: &str, link: &str, snippet: &str| {
@@ -124,6 +161,7 @@ async fn search<'a, F: Future<Output = Option<Vec<u8>>>>(
             Source::Bing | Source::Duck => html_results(&String::from_utf8_lossy(&body), &mut add),
             _ => {
                 let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+                    failures.push(format!("{provider}: invalid JSON"));
                     continue;
                 };
                 let (rows, field) = if matches!(source, Source::Brave(_)) {
@@ -147,8 +185,9 @@ async fn search<'a, F: Future<Output = Option<Vec<u8>>>>(
         if !results.is_empty() {
             return Ok(results.join("\n\n"));
         }
+        failures.push(format!("{provider}: no usable matches"));
     }
-    Err("web_search: no usable results from search providers".into())
+    Err(format!("web_search: no usable results from search providers ({})", failures.join("; ")).into())
 }
 
 // Bing wraps destinations as u=a1<base64url>; DuckDuckGo uses a percent-encoded uddg.
@@ -169,7 +208,7 @@ fn destination(link: &str) -> Option<Url> {
         {
             url = Url::parse(&param("uddg")?).ok()?;
         }
-        "bing.com" | "www.bing.com" if url.path().starts_with("/ck/") => {
+        "bing.com" | "www.bing.com" | "cn.bing.com" if url.path().starts_with("/ck/") => {
             let u = param("u")?;
             let mut bytes = Vec::new();
             let (mut buf, mut bits) = (0u16, 0);
@@ -271,6 +310,18 @@ mod tests {
     use std::future::ready;
 
     #[tokio::test]
+    async fn reports_provider_failures_without_keys_or_response_bodies() {
+        let err = search([Source::Brave("test-key"), Source::Duck], 2, |source| {
+            ready(match source {
+                Source::Brave(_) => Err("HTTP 429".to_owned()),
+                _ => Ok(b"private-body".to_vec()),
+            })
+        }).await.unwrap_err().to_string();
+        assert!(err.contains("Brave: HTTP 429") && err.contains("DuckDuckGo: no usable matches"));
+        assert!(!err.contains("test-key") && !err.contains("private-body"));
+    }
+
+    #[tokio::test]
     async fn fallback_on_failure_empty_and_challenge() {
         let sources = [
             Source::Searx("https://example.org"),
@@ -283,11 +334,11 @@ mod tests {
         let result = search(sources, 5, |source| {
             calls += 1;
             ready(match source {
-                Source::Searx(_) => None,
-                Source::Tavily(_) => Some(br#"{"results":[]}"#.to_vec()),
+                Source::Searx(_) => Err("timeout".into()),
+                Source::Tavily(_) => Ok(br#"{"results":[]}"#.to_vec()),
                 Source::Brave(_) => panic!("missing key"),
-                Source::Bing => Some(b"<p>challenge</p>".to_vec()),
-                Source::Duck => Some(br#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc&amp;rut=xx">A &amp; B</a><a class="result__snippet">Read <b>this</b></a>"#.to_vec()),
+                Source::Bing => Ok(b"<p>challenge</p>".to_vec()),
+                Source::Duck => Ok(br#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc&amp;rut=xx">A &amp; B</a><a class="result__snippet">Read <b>this</b></a>"#.to_vec()),
             })
         }).await.unwrap();
         assert_eq!(calls, 4);
@@ -310,7 +361,7 @@ mod tests {
                         {"title":"Extra", "url":"https://example.org/2"}]}),
                     _ => panic!("must stop on success"),
                 };
-                ready(Some(data.to_string().into_bytes()))
+                ready(Ok(data.to_string().into_bytes()))
             }).await.unwrap();
             assert!(result.starts_with("1. Page\n   https://example.org/\n   "));
             assert!(result.ends_with("info"));
@@ -321,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn bing_links_and_blocked_endpoints() {
         let html = br#"<li class="b_algo"><h2><a href='https://www.bing.com/ck/a?x=1&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbQ'>Site</a></h2><p>Summary</p></li>"#;
-        let result = search([Source::Bing], 5, |_| ready(Some(html.to_vec())))
+        let result = search([Source::Bing], 5, |_| ready(Ok(html.to_vec())))
             .await
             .unwrap();
         assert_eq!(result, "1. Site\n   https://example.com/\n   Summary");
@@ -331,7 +382,7 @@ mod tests {
             "https://[::1]",
             "https://user:pass@example.org",
         ] {
-            assert!(request(Source::Searx(url), "query", 5).await.is_none());
+            assert!(request(Source::Searx(url), "query", 5).await.is_err());
         }
     }
 }

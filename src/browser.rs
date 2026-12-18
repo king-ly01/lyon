@@ -180,7 +180,6 @@ impl BrowserSession {
 
         let mut cmd = Command::new(&bin);
         cmd.arg("--headless")
-            .arg("--no-sandbox")
             .arg("--disable-gpu")
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
@@ -485,7 +484,7 @@ async fn read_devtools_endpoint(
             .await
             .map_err(|_| "browser: timed out waiting for DevTools endpoint")??;
         if read == 0 {
-            return Err("browser: Chromium exited before exposing DevTools endpoint".into());
+            return Err("browser: Chromium exited before exposing DevTools endpoint; check the browser installation and OS sandbox support".into());
         }
         if let Some(ep) = parse_devtools_listening_line(&line) {
             break ep;
