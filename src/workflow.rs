@@ -111,6 +111,17 @@ fn truncate_output(s: &str) -> String {
     }
     format!("{}...[truncated]", &s[..end])
 }
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 
 pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
     let val: Value = serde_json::from_str(raw)?;
@@ -424,12 +435,14 @@ pub fn execute_or_resume(
         }
 
         let wave_failed = Mutex::new(false);
+        let save_err: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|s| {
             let handles: Vec<_> = to_run
                 .iter()
                 .map(|node| {
                     let shared_ref = &shared;
                     let failed_ref = &wave_failed;
+                    let save_err_ref = &save_err;
                     let pinned_ref = &pinned_dir;
                     let dep_ref = &dep_outputs;
                     s.spawn(move || {
@@ -454,7 +467,7 @@ pub fn execute_or_resume(
                                                 })
                                                 .collect::<String>()
                                         );
-                                        cmd.env(key, &val[..val.len().min(4096)]);
+                                        cmd.env(key, utf8_prefix(val, 4096));
                                     }
                                 }
                                 let res = cmd.output();
@@ -502,7 +515,12 @@ pub fn execute_or_resume(
                         let mut guard = shared_ref.lock().unwrap();
                         guard.nodes.insert(node.id.clone(), node_state);
                         guard.updated_ms = now_ms();
-                        let _ = save_run(dir, &guard);
+                        if let Err(e) = save_run(dir, &guard) {
+                            let mut slot = save_err_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(format!("failed to persist workflow state: {e}"));
+                            }
+                        }
                     })
                 })
                 .collect();
@@ -511,6 +529,9 @@ pub fn execute_or_resume(
             }
         });
 
+        if let Some(msg) = save_err.into_inner().unwrap() {
+            return Err(msg.into());
+        }
         if *wave_failed.lock().unwrap() {
             return Ok(shared.into_inner().unwrap());
         }
@@ -642,6 +663,56 @@ mod tests {
             "workflow must not write files under read-only sandbox"
         );
         assert!(!work.join("blocked.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_utf8_dep_truncation_and_save_error_reporting() -> Result<()> {
+        // 2000 Chinese chars = 6000 UTF-8 bytes; 4096 is mid-character!
+        let chinese = "中".repeat(2000);
+        let pref = utf8_prefix(&chinese, 4096);
+        assert!(pref.len() <= 4096);
+        assert!(std::str::from_utf8(pref.as_bytes()).is_ok());
+
+        let base = std::env::temp_dir().join(format!("lyon-wf-edge-{}", now_ms()));
+        let dir = base.join("runs");
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let spec = WorkflowSpec {
+            name: "utf8-dep".into(),
+            nodes: vec![
+                WorkflowNode {
+                    id: "up".into(),
+                    depends_on: vec![],
+                    command: r#"python3 -c 'print("中"*2000)'"#.into(),
+                    description: String::new(),
+                },
+                WorkflowNode {
+                    id: "down".into(),
+                    depends_on: vec!["up".into()],
+                    command: r#"test -n "$LYON_WF_DEP_UP""#.into(),
+                    description: String::new(),
+                },
+            ],
+        };
+        let r = execute_or_resume(&dir, "utf8-1", spec, &work, SandboxPolicy::Off)?;
+        assert_eq!(r.nodes["up"].status, NodeStatus::Completed);
+        assert_eq!(r.nodes["down"].status, NodeStatus::Completed);
+
+        // Save error must propagate when state path is not a writable directory (e.g. a regular file).
+        let bad_dir = base.join("not-a-dir");
+        fs::write(&bad_dir, "file")?;
+        let spec2 = WorkflowSpec {
+            name: "save-err".into(),
+            nodes: vec![WorkflowNode {
+                id: "n1".into(),
+                depends_on: vec![],
+                command: "echo ok".into(),
+                description: String::new(),
+            }],
+        };
+        assert!(execute_or_resume(&bad_dir, "err-1", spec2, &work, SandboxPolicy::Off).is_err());
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
