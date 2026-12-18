@@ -260,6 +260,11 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
         "查看或重载 Lyon 原生扩展（/plugins 别名）",
     ),
     (
+        Command::Local("/workflow"),
+        "/workflow",
+        "运行或恢复持久化 DAG 工作流：list · run <json> · resume <id>",
+    ),
+    (
         Command::Worktrees,
         "/worktrees",
         "管理工作树：list · add <分支> [路径]",
@@ -9094,6 +9099,7 @@ mod tests {
                 "/variants",
                 "/plugins",
                 "/plugin",
+                "/workflow",
                 "/reload",
                 "/language",
             ]
@@ -9134,7 +9140,7 @@ mod tests {
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
         assert_eq!(
-            names[COMMANDS.len() - 25..],
+            names[COMMANDS.len() - 26..],
             [
                 "/density",
                 "/themes",
@@ -9148,6 +9154,7 @@ mod tests {
                 "/variants",
                 "/plugins",
                 "/plugin",
+                "/workflow",
                 "/worktrees",
                 "/reload",
                 "/init",

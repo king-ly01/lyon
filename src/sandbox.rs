@@ -45,10 +45,10 @@ impl SandboxPolicy {
             crate::t!("{} 不可用", "seatbelt")
         };
         #[cfg(windows)]
-        return match self {
-            Self::WorkspaceWrite => "windows-job-only (process-only; no fs sandbox)".into(),
-            Self::ReadOnly => crate::t!("{} 不可用", self.label()),
-            Self::Off => "off".into(),
+        return if windows_sandbox::available() {
+            format!("windows-restricted-token ({})", self.label())
+        } else {
+            crate::t!("{} 不可用", "windows-restricted-token")
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         "off".into()
@@ -93,12 +93,13 @@ impl SandboxPolicy {
             #[cfg(windows)]
             {
                 let _ = extra;
-                if self == Self::ReadOnly {
-                    return Err(crate::t!(
-                        "沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
-                    )
-                    .into());
-                }
+                windows_sandbox::ensure_available()?;
+                let mut command = platform::shell_command(text);
+                command.current_dir(root.0);
+                command.env("LYON_SANDBOX_BACKEND", "windows-restricted-token");
+                command.env("LYON_SANDBOX_POLICY", self.label());
+                command.env("LYON_SANDBOX_ROOT", root.0);
+                return Ok(command);
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             {
@@ -364,5 +365,85 @@ mod linux {
             [1, 2, 3, 4, 5].map(handled),
             [0x1fff, 0x3fff, 0x7fff, 0x7fff, 0x7fff]
         );
+    }
+}
+
+#[cfg(windows)]
+mod windows_sandbox {
+    use crate::Result;
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn CreateRestrictedToken(
+            existing_token_handle: *mut c_void,
+            flags: u32,
+            disable_sid_count: u32,
+            sids_to_disable: *const c_void,
+            delete_privilege_count: u32,
+            privileges_to_delete: *const c_void,
+            restricted_sid_count: u32,
+            sids_to_restrict: *const c_void,
+            new_token_handle: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    pub(super) fn available() -> bool {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        let mut restricted: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let ok_open = OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                &mut token,
+            );
+            if ok_open == 0 || token.is_null() {
+                return false;
+            }
+            let ok_restrict = CreateRestrictedToken(
+                token,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut restricted,
+            );
+            if !restricted.is_null() {
+                CloseHandle(restricted);
+            }
+            CloseHandle(token);
+            ok_restrict != 0
+        }
+    }
+
+    pub(super) fn ensure_available() -> Result<()> {
+        if available() {
+            Ok(())
+        } else {
+            Err(crate::t!(
+                "Windows 受限令牌沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
+            )
+            .into())
+        }
     }
 }

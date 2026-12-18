@@ -1,0 +1,527 @@
+//! Persistent DAG workflow engine with cycle detection, parallel topological waves, and resumable state.
+use crate::Result;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct WorkflowSpec {
+    pub name: String,
+    pub nodes: Vec<WorkflowNode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowNode {
+    pub id: String,
+    pub depends_on: Vec<String>,
+    pub command: String,
+    pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeStatus {
+    Pending,
+    Completed,
+    Failed,
+}
+
+impl NodeStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeRunState {
+    pub status: NodeStatus,
+    pub output: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowRunState {
+    pub run_id: String,
+    pub name: String,
+    pub spec: WorkflowSpec,
+    pub nodes: BTreeMap<String, NodeRunState>,
+    pub updated_ms: u64,
+}
+
+pub fn workflows_root() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("lyon-rust").join("workflows");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("lyon-rust")
+                .join("workflows");
+        }
+    }
+    PathBuf::from(".lyon").join("workflows")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
+    let val: Value = serde_json::from_str(raw)?;
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unnamed-workflow")
+        .to_string();
+    let arr = val
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or("workflow JSON must contain a 'nodes' array")?;
+    let mut nodes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("workflow node missing 'id'")?
+            .to_string();
+        let command = item
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or("workflow node missing 'command'")?
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let depends_on = item
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|deps| {
+                deps.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        nodes.push(WorkflowNode {
+            id,
+            depends_on,
+            command,
+            description,
+        });
+    }
+    Ok(WorkflowSpec { name, nodes })
+}
+
+fn spec_to_value(spec: &WorkflowSpec) -> Value {
+    let nodes: Vec<Value> = spec
+        .nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "depends_on": n.depends_on,
+                "command": n.command,
+                "description": n.description,
+            })
+        })
+        .collect();
+    json!({ "name": spec.name, "nodes": nodes })
+}
+
+/// Validates DAG structure and returns topological execution waves.
+pub fn topological_waves(spec: &WorkflowSpec) -> Result<Vec<Vec<String>>> {
+    if spec.nodes.is_empty() {
+        return Err("workflow has no nodes".into());
+    }
+    let mut ids = BTreeSet::new();
+    let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in &spec.nodes {
+        if n.id.trim().is_empty() {
+            return Err("workflow node id cannot be empty".into());
+        }
+        if !ids.insert(n.id.clone()) {
+            return Err(format!("duplicate workflow node id: {}", n.id).into());
+        }
+        indegree.insert(n.id.clone(), 0);
+        dependents.entry(n.id.clone()).or_default();
+    }
+    for n in &spec.nodes {
+        for dep in &n.depends_on {
+            if !ids.contains(dep) {
+                return Err(format!("node '{}' depends on unknown node '{dep}'", n.id).into());
+            }
+            *indegree.get_mut(&n.id).unwrap() += 1;
+            dependents.entry(dep.clone()).or_default().push(n.id.clone());
+        }
+    }
+
+    let mut queue: VecDeque<String> = indegree
+        .iter()
+        .filter(|(_, d)| **d == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut waves = Vec::new();
+    let mut visited = 0usize;
+
+    while !queue.is_empty() {
+        let mut wave = Vec::with_capacity(queue.len());
+        while let Some(id) = queue.pop_front() {
+            wave.push(id);
+        }
+        wave.sort();
+        visited += wave.len();
+        let mut next = Vec::new();
+        for id in &wave {
+            if let Some(children) = dependents.get(id) {
+                for child in children {
+                    let deg = indegree.get_mut(child).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        next.push(child.clone());
+                    }
+                }
+            }
+        }
+        next.sort();
+        for id in next {
+            queue.push_back(id);
+        }
+        waves.push(wave);
+    }
+
+    if visited != spec.nodes.len() {
+        return Err("workflow cycle detected".into());
+    }
+    Ok(waves)
+}
+
+pub fn save_run(dir: &Path, state: &WorkflowRunState) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut nodes_map = Map::new();
+    for (id, st) in &state.nodes {
+        nodes_map.insert(
+            id.clone(),
+            json!({
+                "status": st.status.as_str(),
+                "output": st.output,
+                "elapsed_ms": st.elapsed_ms,
+            }),
+        );
+    }
+    let payload = json!({
+        "run_id": state.run_id,
+        "name": state.name,
+        "spec": spec_to_value(&state.spec),
+        "nodes": nodes_map,
+        "updated_ms": state.updated_ms,
+    });
+    let path = dir.join(format!("{}.json", state.run_id));
+    let tmp = dir.join(format!("{}.json.tmp", state.run_id));
+    fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn load_run(dir: &Path, run_id: &str) -> Result<WorkflowRunState> {
+    let path = dir.join(format!("{run_id}.json"));
+    let raw = fs::read_to_string(&path)?;
+    let val: Value = serde_json::from_str(&raw)?;
+    let spec_val = val.get("spec").ok_or("missing spec in workflow run")?;
+    let spec = parse_spec_json(&spec_val.to_string())?;
+    let mut nodes = BTreeMap::new();
+    if let Some(obj) = val.get("nodes").and_then(Value::as_object) {
+        for (id, st) in obj {
+            nodes.insert(
+                id.clone(),
+                NodeRunState {
+                    status: NodeStatus::parse(
+                        st.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                    ),
+                    output: st
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    elapsed_ms: st.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+                },
+            );
+        }
+    }
+    Ok(WorkflowRunState {
+        run_id: val
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or(run_id)
+            .to_string(),
+        name: val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&spec.name)
+            .to_string(),
+        spec,
+        nodes,
+        updated_ms: val.get("updated_ms").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+pub fn list_runs(dir: &Path) -> Vec<WorkflowRunState> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if let Ok(run) = load_run(dir, stem) {
+                runs.push(run);
+            }
+        }
+    }
+    runs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+    runs
+}
+
+/// Executes a workflow DAG in parallel topological waves, persisting state after each wave.
+/// Nodes already marked `Completed` in an existing run state are skipped on resume.
+pub fn execute_or_resume(
+    dir: &Path,
+    run_id: &str,
+    spec: WorkflowSpec,
+    cwd: &Path,
+) -> Result<WorkflowRunState> {
+    let waves = topological_waves(&spec)?;
+    let node_map: BTreeMap<String, WorkflowNode> = spec
+        .nodes
+        .iter()
+        .cloned()
+        .map(|n| (n.id.clone(), n))
+        .collect();
+
+    let mut state = load_run(dir, run_id).unwrap_or_else(|_| {
+        let mut nodes = BTreeMap::new();
+        for n in &spec.nodes {
+            nodes.insert(
+                n.id.clone(),
+                NodeRunState {
+                    status: NodeStatus::Pending,
+                    output: String::new(),
+                    elapsed_ms: 0,
+                },
+            );
+        }
+        WorkflowRunState {
+            run_id: run_id.to_string(),
+            name: spec.name.clone(),
+            spec: spec.clone(),
+            nodes,
+            updated_ms: now_ms(),
+        }
+    });
+
+    for wave in waves {
+        let to_run: Vec<WorkflowNode> = wave
+            .iter()
+            .filter(|id| {
+                state
+                    .nodes
+                    .get(*id)
+                    .map(|s| s.status != NodeStatus::Completed)
+                    .unwrap_or(true)
+            })
+            .filter_map(|id| node_map.get(id).cloned())
+            .collect();
+
+        if to_run.is_empty() {
+            continue;
+        }
+
+        let results: Vec<(String, NodeRunState)> = std::thread::scope(|s| {
+            let handles: Vec<_> = to_run
+                .iter()
+                .map(|node| {
+                    s.spawn(move || {
+                        let start = Instant::now();
+                        let mut cmd = crate::platform::shell_command(&node.command);
+                        cmd.current_dir(cwd);
+                        let res = cmd.output();
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+                        match res {
+                            Ok(out) => {
+                                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                                let err = String::from_utf8_lossy(&out.stderr);
+                                if !err.trim().is_empty() {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(&err);
+                                }
+                                let status = if out.status.success() {
+                                    NodeStatus::Completed
+                                } else {
+                                    NodeStatus::Failed
+                                };
+                                (
+                                    node.id.clone(),
+                                    NodeRunState {
+                                        status,
+                                        output: text.trim().to_string(),
+                                        elapsed_ms,
+                                    },
+                                )
+                            }
+                            Err(e) => (
+                                node.id.clone(),
+                                NodeRunState {
+                                    status: NodeStatus::Failed,
+                                    output: e.to_string(),
+                                    elapsed_ms,
+                                },
+                            ),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("workflow node thread panicked"))
+                .collect()
+        });
+
+        let mut wave_failed = false;
+        for (id, node_state) in results {
+            if node_state.status == NodeStatus::Failed {
+                wave_failed = true;
+            }
+            state.nodes.insert(id, node_state);
+        }
+        state.updated_ms = now_ms();
+        save_run(dir, &state)?;
+        if wave_failed {
+            return Ok(state);
+        }
+    }
+    Ok(state)
+}
+
+pub fn format_run(state: &WorkflowRunState) -> String {
+    let done = state
+        .nodes
+        .values()
+        .filter(|n| n.status == NodeStatus::Completed)
+        .count();
+    let failed = state
+        .nodes
+        .values()
+        .filter(|n| n.status == NodeStatus::Failed)
+        .count();
+    let mut out = format!(
+        "Workflow {} [run_id: {}] · {}/{} 完成{}\n",
+        state.name,
+        state.run_id,
+        done,
+        state.nodes.len(),
+        if failed > 0 {
+            format!(" · {failed} 失败（可用 /workflow resume {} 恢复）", state.run_id)
+        } else {
+            String::new()
+        }
+    );
+    for (id, st) in &state.nodes {
+        let icon = match st.status {
+            NodeStatus::Completed => "✓",
+            NodeStatus::Failed => "✗",
+            NodeStatus::Pending => "○",
+        };
+        out.push_str(&format!("  {icon} {id} ({}ms)\n", st.elapsed_ms));
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dag_rejects_cycles_and_resumes_skipping_completed_nodes() -> Result<()> {
+        let cyclic = WorkflowSpec {
+            name: "cycle".into(),
+            nodes: vec![
+                WorkflowNode {
+                    id: "a".into(),
+                    depends_on: vec!["b".into()],
+                    command: "echo a".into(),
+                    description: String::new(),
+                },
+                WorkflowNode {
+                    id: "b".into(),
+                    depends_on: vec!["a".into()],
+                    command: "echo b".into(),
+                    description: String::new(),
+                },
+            ],
+        };
+        assert!(topological_waves(&cyclic).is_err());
+
+        let base = std::env::temp_dir().join(format!("lyon-wf-test-{}", now_ms()));
+        let dir = base.join("runs");
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let marker = work.join("step1.count");
+        let spec = WorkflowSpec {
+            name: "build-and-test".into(),
+            nodes: vec![
+                WorkflowNode {
+                    id: "step1".into(),
+                    depends_on: vec![],
+                    command: format!("printf x >> {}", marker.display()),
+                    description: "first".into(),
+                },
+                WorkflowNode {
+                    id: "step2".into(),
+                    depends_on: vec!["step1".into()],
+                    command: "test -f ready.flag".into(),
+                    description: "fails until ready.flag exists".into(),
+                },
+            ],
+        };
+        let r1 = execute_or_resume(&dir, "run-1", spec.clone(), &work)?;
+        assert_eq!(r1.nodes["step1"].status, NodeStatus::Completed);
+        assert_eq!(r1.nodes["step2"].status, NodeStatus::Failed);
+        assert_eq!(fs::read_to_string(&marker)?, "x");
+
+        // Fix condition and resume: step1 must NOT re-run!
+        fs::write(work.join("ready.flag"), "ok")?;
+        let r2 = execute_or_resume(&dir, "run-1", spec, &work)?;
+        assert_eq!(r2.nodes["step1"].status, NodeStatus::Completed);
+        assert_eq!(r2.nodes["step2"].status, NodeStatus::Completed);
+        assert_eq!(fs::read_to_string(&marker)?, "x");
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+}

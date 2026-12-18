@@ -14,6 +14,7 @@ mod mcp;
 mod model;
 mod permissions;
 mod platform;
+mod plugins;
 mod profiles;
 mod progress;
 mod render;
@@ -22,6 +23,7 @@ mod store;
 mod terminal;
 mod tools;
 mod update;
+mod workflow;
 
 use clap::{Parser, ValueEnum};
 use std::io::{self, IsTerminal, Write};

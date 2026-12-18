@@ -285,6 +285,11 @@ pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    for path in crate::plugins::installed_skill_dirs(&crate::plugins::plugins_root()) {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
     dirs
 }
 

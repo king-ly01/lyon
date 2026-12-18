@@ -624,11 +624,76 @@ fn tools(chat: &Chat) -> Result<&Tools> {
         .map_err(Into::into)
 }
 
+fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
+    let dir = crate::workflow::workflows_root();
+    let trimmed = arg.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("");
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    match sub {
+        "" | "list" => {
+            let runs = crate::workflow::list_runs(&dir);
+            if runs.is_empty() {
+                return Ok("暂无持久化工作流记录。用法：/workflow run <spec.json> | resume <run_id>".into());
+            }
+            let mut out = format!("持久化工作流（{} 条）：\n", runs.len());
+            for run in runs.iter().take(15) {
+                let done = run
+                    .nodes
+                    .values()
+                    .filter(|n| n.status == crate::workflow::NodeStatus::Completed)
+                    .count();
+                out.push_str(&format!(
+                    "- {} ({}) · {}/{} 完成\n",
+                    run.run_id,
+                    run.name,
+                    done,
+                    run.nodes.len()
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        "run" if !rest.is_empty() => {
+            let path = std::path::PathBuf::from(rest);
+            let full = if path.is_absolute() {
+                path
+            } else {
+                chat.settings.root.join(path)
+            };
+            let raw = std::fs::read_to_string(&full)?;
+            let spec = crate::workflow::parse_spec_json(&raw)?;
+            let run_id = format!(
+                "wf-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let state = crate::workflow::execute_or_resume(&dir, &run_id, spec, &chat.settings.root)?;
+            Ok(crate::workflow::format_run(&state))
+        }
+        "resume" if !rest.is_empty() => {
+            let existing = crate::workflow::load_run(&dir, rest)?;
+            let state = crate::workflow::execute_or_resume(
+                &dir,
+                rest,
+                existing.spec,
+                &chat.settings.root,
+            )?;
+            Ok(crate::workflow::format_run(&state))
+        }
+        _ => Err("用法：/workflow [list | run <spec.json> | resume <run_id>]".into()),
+    }
+}
+
 fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
     let action = arg.trim();
-    let reloaded = match action {
-        "" | "list" => false,
-        "reload" => {
+    let mut parts = action.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("");
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    let reloaded = match sub {
+        "" | "list" if rest.is_empty() => false,
+        "reload" if rest.is_empty() => {
             if busy {
                 return Err(crate::t!("请等当前回复完成后再重载扩展").into());
             }
@@ -637,7 +702,56 @@ fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
             reload(chat, hooks_path.as_deref(), global_agents.as_deref())?;
             true
         }
-        _ => return Err(crate::t!("用法：/plugins [list | reload]").into()),
+        "install" if !rest.is_empty() => {
+            let root = crate::plugins::plugins_root();
+            let e = crate::plugins::install_from_source(&root, rest)?;
+            return Ok(format!(
+                "已安装插件 {} v{} [sha256:{}] · skills:{} mcp:{} hooks:{} agents:{}",
+                e.name,
+                e.version,
+                &e.sha256[..12.min(e.sha256.len())],
+                e.skills,
+                if e.mcp { "yes" } else { "no" },
+                if e.hooks { "yes" } else { "no" },
+                e.agents
+            ));
+        }
+        "update" if !rest.is_empty() => {
+            let root = crate::plugins::plugins_root();
+            let e = crate::plugins::update_plugin(&root, rest)?;
+            return Ok(format!(
+                "已更新插件 {} v{} [sha256:{}]",
+                e.name,
+                e.version,
+                &e.sha256[..12.min(e.sha256.len())]
+            ));
+        }
+        "remove" | "uninstall" if !rest.is_empty() => {
+            let root = crate::plugins::plugins_root();
+            let removed = crate::plugins::remove_plugin(&root, rest)?;
+            if removed {
+                return Ok(format!("已移除插件 {rest} 并更新 plugins.lock.json"));
+            }
+            return Err(format!("未找到已安装插件：{rest}").into());
+        }
+        "verify" if rest.is_empty() => {
+            let root = crate::plugins::plugins_root();
+            let checks = crate::plugins::verify_lockfile(&root)?;
+            if checks.is_empty() {
+                return Ok("plugins.lock.json 中暂无已锁定插件。".to_string());
+            }
+            let mut out = String::from("插件完整性校验（SHA-256）：\n");
+            for (name, ok, msg) in checks {
+                out.push_str(&format!("  {} {name}: {msg}\n", if ok { "✓" } else { "✗" }));
+            }
+            return Ok(out.trim_end().to_string());
+        }
+        _ => {
+            return Err(crate::t!(
+                "用法：/plugins [list | reload | install <路径|git> | update <名称> | remove <名称> | verify]"
+            )
+            .into());
+        }
     };
     let catalog =
         crate::commands_catalog::Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
@@ -671,7 +785,7 @@ fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
     } else {
         crate::i18n::text("Lyon 扩展")
     };
-    Ok(crate::i18n::render(
+    let mut out = crate::i18n::render(
         "{header}\n- Skills：{} 项 · 用 /skills 选择\n- MCP：{} 个已启用 / 共 {} 个 · 用 /mcps 管理\n- Agents：{} 个{active_agent} · 用 /agents 切换\n- Commands：{} 个自定义命令 · 直接 /<名称> 调用\n- Hooks：{hooks_status} · 用 /hooks 查看\n提示：/plugins reload 重新加载 Hooks 与 Agents。",
         &[
             &catalog.skills.len(),
@@ -685,7 +799,13 @@ fn native_plugins(chat: &mut Chat, arg: &str, busy: bool) -> Result<String> {
             ("active_agent", &active_agent),
             ("hooks_status", &hooks_status),
         ],
-    ))
+    );
+    let locked = crate::plugins::format_list(&crate::plugins::plugins_root());
+    if !locked.is_empty() {
+        out.push('\n');
+        out.push_str(&locked);
+    }
+    Ok(out)
 }
 
 /// The tools of a session moved to `root`: the same permissions, and every added directory
@@ -973,6 +1093,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/skills" => Ok(crate::context::skills(tools(chat)?)),
         "/mcps" => mcps(chat, &crate::mcp::path()?, arg),
         "/plugin" | "/plugins" => native_plugins(chat, arg, busy),
+        "/workflow" => workflow_command(chat, arg),
         "/debug" if !arg.is_empty() => Err(crate::t!("用法：/debug").into()),
         "/debug" => Ok(crate::t!(
             "Lyon {} · {} {}\n进程 PID {}\n工作目录：{}\n会话：{}\n模式：{}\n不显示凭据、环境变量或原始配置。",
