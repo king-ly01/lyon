@@ -683,8 +683,18 @@ impl Tools {
         let before = bytes.clone();
         let mut content = String::from_utf8(bytes)?;
         for (index, &(target, replacement)) in edits.iter().enumerate() {
+            let mut matched_span: Option<(usize, usize, String)> = None;
             let first = content.find(target);
-            if first.is_none() || first != content.rfind(target) {
+            if let Some(offset) = first
+                && first == content.rfind(target)
+            {
+                matched_span = Some((offset, offset + target.len(), replacement.to_owned()));
+            } else if first.is_none()
+                && let Some((s, e, adjusted)) = fuzzy_indent_match(&content, target, replacement)
+            {
+                matched_span = Some((s, e, adjusted));
+            }
+            if matched_span.is_none() {
                 let found = if first.is_none() { "0" } else { "at least 2" };
                 let first_line = target.lines().next().unwrap_or("");
                 let snippet: String = first_line.chars().take(60).collect();
@@ -727,8 +737,8 @@ impl Tools {
                 }
                 return Err(msg.into());
             }
-            let offset = first.unwrap();
-            content.replace_range(offset..offset + target.len(), replacement);
+            let (start_off, end_off, final_rep) = matched_span.unwrap();
+            content.replace_range(start_off..end_off, &final_rep);
             if content.len() > WRITE_LIMIT {
                 return Err("file exceeds write limit".into());
             }
@@ -4469,4 +4479,81 @@ mod tests {
             .is_err()
         );
     }
+}
+
+
+/// Safe indentation-normalized fallback for `edit_file`: matches ONLY when there is a
+/// single unambiguous contiguous line block whose trimmed lines equal target's trimmed
+/// lines 1-to-1, and adjusts replacement's leading indentation to match the file.
+fn fuzzy_indent_match(content: &str, target: &str, replacement: &str) -> Option<(usize, usize, String)> {
+    let target_lines: Vec<&str> = target.lines().collect();
+    if target_lines.is_empty() || target_lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    let mut file_lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for chunk in content.split_inclusive('\n') {
+        let end = pos + chunk.len();
+        let line_no_nl = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line_clean = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+        file_lines.push((pos, pos + line_no_nl.len(), line_clean));
+        pos = end;
+    }
+    if file_lines.len() < target_lines.len() {
+        return None;
+    }
+    let mut matches: Vec<usize> = Vec::new();
+    for i in 0..=file_lines.len() - target_lines.len() {
+        if target_lines
+            .iter()
+            .enumerate()
+            .all(|(j, tl)| file_lines[i + j].2.trim() == tl.trim())
+        {
+            matches.push(i);
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    let idx = *matches.first()?;
+    let start_off = file_lines[idx].0;
+    let end_off = if target.ends_with('\n') {
+        let last_end = file_lines[idx + target_lines.len() - 1].1;
+        if content.as_bytes().get(last_end) == Some(&b'\n') {
+            last_end + 1
+        } else {
+            last_end
+        }
+    } else {
+        file_lines[idx + target_lines.len() - 1].1
+    };
+    let file_indent: &str = file_lines[idx]
+        .2
+        .get(..file_lines[idx].2.len() - file_lines[idx].2.trim_start().len())
+        .unwrap_or("");
+    let target_indent: &str = target_lines[0]
+        .get(..target_lines[0].len() - target_lines[0].trim_start().len())
+        .unwrap_or("");
+    let adjusted = if file_indent == target_indent {
+        replacement.to_owned()
+    } else {
+        let mut out = String::with_capacity(replacement.len() + 32);
+        for chunk in replacement.split_inclusive('\n') {
+            let (line, nl) = match chunk.strip_suffix('\n') {
+                Some(l) => (l, "\n"),
+                None => (chunk, ""),
+            };
+            if line.trim().is_empty() {
+                out.push_str(line);
+            } else if let Some(rest) = line.strip_prefix(target_indent) {
+                out.push_str(file_indent);
+                out.push_str(rest);
+            } else {
+                out.push_str(line);
+            }
+            out.push_str(nl);
+        }
+        out
+    };
+    Some((start_off, end_off, adjusted))
 }
