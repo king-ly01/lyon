@@ -1664,7 +1664,8 @@ impl Engine {
                     thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = result?;
                 if parent.is_none() && (used.prompt > 0 || used.completion > 0 || used.total > 0) {
-                    let _ = tx.send(Event::Usage(used)).await;
+                    let prefix_hash = short_prefix_hash(&model.project);
+                    let _ = tx.send(Event::Usage { usage: used, prefix_hash }).await;
                 }
                 if let Some(obj) = assistant.as_object_mut() {
                     if !captured_thinking.trim().is_empty() {
@@ -5768,4 +5769,15 @@ fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
         }
     }
     Some(out)
+}
+
+fn short_prefix_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }

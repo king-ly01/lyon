@@ -101,9 +101,17 @@ impl Usage {
     }
 
     pub fn to_json(self) -> Value {
+        let uncached = self.prompt.saturating_sub(self.cached);
+        let hit_pct = if self.prompt > 0 {
+            ((self.cached as f64) * 1000.0 / (self.prompt as f64)).round() / 10.0
+        } else {
+            0.0
+        };
         json!({
             "prompt_tokens": self.prompt,
             "cached_tokens": self.cached,
+            "uncached_prompt_tokens": uncached,
+            "cache_hit_pct": hit_pct,
             "completion_tokens": self.completion,
             "reasoning_tokens": self.reasoning,
             "total_tokens": self.total(),
@@ -355,7 +363,7 @@ impl Model {
             Api::Responses => "responses",
         };
         url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
-        let client = build_streaming_client(&url, key.is_some(), no_proxy, Duration::from_secs(120))?;
+        let client = build_streaming_client(&url, key.is_some(), no_proxy, Duration::from_secs(45))?;
         Ok(Self {
             api,
             api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -775,7 +783,7 @@ fn build_streaming_client(
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8)
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(12))
         .read_timeout(idle_read_timeout);
     if no_proxy || (authenticated && url.scheme() == "http") {
         builder = builder.no_proxy();

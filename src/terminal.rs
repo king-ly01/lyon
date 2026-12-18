@@ -3483,7 +3483,7 @@ impl Reply {
                 }
                 Ok(())
             }
-            crate::progress::Event::Usage(_) => Ok(()),
+            crate::progress::Event::Usage { .. } => Ok(()),
         }
     }
 }

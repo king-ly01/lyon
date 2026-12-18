@@ -25,7 +25,10 @@ pub enum Event {
         elapsed: Duration,
         preview: Vec<String>,
     },
-    Usage(crate::model::Usage),
+    Usage {
+        usage: crate::model::Usage,
+        prefix_hash: String,
+    },
 }
 
 impl Event {
@@ -54,7 +57,7 @@ impl Event {
                 "type":"tool_end", "name":name, "summary":summary, "ok":ok,
                 "elapsed_ms":elapsed.as_millis(), "preview":preview
             }),
-            Self::Usage(u) => json!({"type":"usage","usage":u.to_json()}),
+            Self::Usage { usage, prefix_hash } => json!({"type":"usage","usage":usage.to_json(),"prefix_hash":prefix_hash}),
         };
         value["session"] = json!(session);
         value["ts_ms"] = json!(crate::log::now_ms());
