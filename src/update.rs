@@ -694,7 +694,7 @@ fn rename_temp_with_retry(temporary: Temporary, target: &Path) -> std::io::Resul
         if i > 0 {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        match fs::rename(&temporary.path, target) {
+        match fs::rename(&temporary.0, target) {
             Ok(()) => {
                 std::mem::forget(temporary);
                 return Ok(());
