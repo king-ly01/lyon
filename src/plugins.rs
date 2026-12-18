@@ -1,4 +1,5 @@
-//! Plugin lifecycle manager with SHA-256 lockfile (`plugins.lock.json`) and component discovery.
+//! Trusted plugin lifecycle manager with SHA-256 lockfile (`plugins.lock.json`),
+//! Git commit pinning, pre-load integrity enforcement, and safe uninstall.
 use crate::Result;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -12,6 +13,7 @@ pub struct PluginLockEntry {
     pub name: String,
     pub version: String,
     pub source: String,
+    pub commit: String,
     pub sha256: String,
     pub installed_ms: u64,
     pub enabled: bool,
@@ -44,20 +46,18 @@ pub fn plugins_root() -> PathBuf {
     PathBuf::from(".lyon").join("plugins")
 }
 
-pub fn load_lockfile(root: &Path) -> PluginLockfile {
+/// Strictly loads `plugins.lock.json`, returning an error if the file exists but is corrupt.
+pub fn load_lockfile_strict(root: &Path) -> Result<PluginLockfile> {
     let path = root.join("plugins.lock.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return PluginLockfile {
+    if !path.exists() {
+        return Ok(PluginLockfile {
             schema_version: 1,
             plugins: BTreeMap::new(),
-        };
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return PluginLockfile {
-            schema_version: 1,
-            plugins: BTreeMap::new(),
-        };
-    };
+        });
+    }
+    let raw = fs::read_to_string(&path)?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("corrupt plugins.lock.json (refusing to overwrite): {e}"))?;
     let schema_version = val
         .get("schema_version")
         .and_then(Value::as_u64)
@@ -81,6 +81,11 @@ pub fn load_lockfile(root: &Path) -> PluginLockfile {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                commit: v
+                    .get("commit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 sha256: v
                     .get("sha256")
                     .and_then(Value::as_str)
@@ -99,10 +104,17 @@ pub fn load_lockfile(root: &Path) -> PluginLockfile {
             plugins.insert(k.clone(), entry);
         }
     }
-    PluginLockfile {
+    Ok(PluginLockfile {
         schema_version,
         plugins,
-    }
+    })
+}
+
+pub fn load_lockfile(root: &Path) -> PluginLockfile {
+    load_lockfile_strict(root).unwrap_or_else(|_| PluginLockfile {
+        schema_version: 1,
+        plugins: BTreeMap::new(),
+    })
 }
 
 pub fn save_lockfile(root: &Path, lf: &PluginLockfile) -> Result<()> {
@@ -115,6 +127,7 @@ pub fn save_lockfile(root: &Path, lf: &PluginLockfile) -> Result<()> {
                 "name": e.name,
                 "version": e.version,
                 "source": e.source,
+                "commit": e.commit,
                 "sha256": e.sha256,
                 "installed_ms": e.installed_ms,
                 "enabled": e.enabled,
@@ -144,17 +157,14 @@ fn is_git_source(source: &str) -> bool {
         || source.ends_with(".git")
 }
 
-fn sanitize_name(raw: &str) -> Result<String> {
-    let name = raw
-        .trim()
-        .trim_end_matches(".git")
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+fn validate_plugin_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
     if name.is_empty()
         || name == "."
         || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
@@ -162,6 +172,17 @@ fn sanitize_name(raw: &str) -> Result<String> {
         return Err(format!("invalid plugin name: {raw}").into());
     }
     Ok(name.to_string())
+}
+
+fn derive_plugin_name(raw: &str) -> Result<String> {
+    let seg = raw
+        .trim()
+        .trim_end_matches(".git")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    validate_plugin_name(seg)
 }
 
 fn read_manifest(dir: &Path) -> (Option<String>, Option<String>) {
@@ -282,14 +303,27 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn git_head_commit(dir: &Path) -> String {
+    Command::new("git")
+        .args(["-C"])
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry> {
     let source = source.trim();
     if source.is_empty() {
         return Err("plugin source cannot be empty".into());
     }
+    let mut lf = load_lockfile_strict(root)?;
     fs::create_dir_all(root)?;
     let staging = root.join(format!(".staging-{}", now_ms()));
-    let (src_dir, cleanup_staging) = if is_git_source(source) {
+    let (src_dir, cleanup_staging, commit) = if is_git_source(source) {
         let out = Command::new("git")
             .args(["clone", "--depth", "1", source])
             .arg(&staging)
@@ -302,34 +336,53 @@ pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry>
             )
             .into());
         }
-        (staging.clone(), true)
+        let commit = git_head_commit(&staging);
+        (staging.clone(), true, commit)
     } else {
         let path = PathBuf::from(source);
         if !path.is_dir() {
             return Err(format!("plugin source directory not found: {source}").into());
         }
-        (path, false)
+        let commit = git_head_commit(&path);
+        (path, false, commit)
     };
 
     let (manifest_name, manifest_version) = read_manifest(&src_dir);
-    let name = sanitize_name(manifest_name.as_deref().unwrap_or(source))?;
+    let name = match manifest_name.as_deref() { Some(n) => validate_plugin_name(n)?, None => derive_plugin_name(source)? };
     let version = manifest_version.unwrap_or_else(|| "0.1.0".to_string());
-    let dest = root.join(&name);
-    if dest.exists() {
-        fs::remove_dir_all(&dest)?;
-    }
-    let copy_res = copy_dir_recursive(&src_dir, &dest);
+
+    // Atomic stage-and-swap so failed updates never corrupt the existing installation.
+    let next_dir = root.join(format!(".next-{name}-{}", now_ms()));
+    let copy_res = copy_dir_recursive(&src_dir, &next_dir);
     if cleanup_staging {
         let _ = fs::remove_dir_all(&staging);
     }
-    copy_res?;
+    if let Err(e) = copy_res {
+        let _ = fs::remove_dir_all(&next_dir);
+        return Err(e);
+    }
 
-    let sha256 = hash_dir(&dest)?;
-    let (skills, mcp, hooks, agents) = count_components(&dest);
+    let sha256 = hash_dir(&next_dir)?;
+    let (skills, mcp, hooks, agents) = count_components(&next_dir);
+    let dest = root.join(&name);
+    let backup = root.join(format!(".backup-{name}-{}", now_ms()));
+    let had_dest = dest.exists();
+    if had_dest {
+        fs::rename(&dest, &backup)?;
+    }
+    if let Err(e) = fs::rename(&next_dir, &dest) {
+        if had_dest {
+            let _ = fs::rename(&backup, &dest);
+        }
+        let _ = fs::remove_dir_all(&next_dir);
+        return Err(e.into());
+    }
+
     let entry = PluginLockEntry {
         name: name.clone(),
         version,
         source: source.to_string(),
+        commit,
         sha256,
         installed_ms: now_ms(),
         enabled: true,
@@ -338,37 +391,48 @@ pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry>
         hooks,
         agents,
     };
-    let mut lf = load_lockfile(root);
     lf.plugins.insert(name, entry.clone());
-    save_lockfile(root, &lf)?;
+    if let Err(e) = save_lockfile(root, &lf) {
+        let _ = fs::remove_dir_all(&dest);
+        if had_dest {
+            let _ = fs::rename(&backup, &dest);
+        }
+        return Err(e);
+    }
+    if had_dest {
+        let _ = fs::remove_dir_all(&backup);
+    }
     Ok(entry)
 }
 
 pub fn update_plugin(root: &Path, name: &str) -> Result<PluginLockEntry> {
-    let lf = load_lockfile(root);
-    let Some(existing) = lf.plugins.get(name.trim()) else {
+    let safe = validate_plugin_name(name)?;
+    let lf = load_lockfile_strict(root)?;
+    let Some(existing) = lf.plugins.get(&safe) else {
         return Err(format!("plugin not installed: {name}").into());
     };
     let source = existing.source.clone();
     install_from_source(root, &source)
 }
 
+/// Strictly validates `name` and lockfile membership BEFORE removing any directory.
 pub fn remove_plugin(root: &Path, name: &str) -> Result<bool> {
-    let name = name.trim();
-    let mut lf = load_lockfile(root);
-    let existed = lf.plugins.remove(name).is_some();
-    let dest = root.join(name);
+    let safe = validate_plugin_name(name)?;
+    let mut lf = load_lockfile_strict(root)?;
+    if !lf.plugins.contains_key(&safe) {
+        return Ok(false);
+    }
+    lf.plugins.remove(&safe);
+    let dest = root.join(&safe);
     if dest.exists() {
         fs::remove_dir_all(&dest)?;
     }
-    if existed {
-        save_lockfile(root, &lf)?;
-    }
-    Ok(existed)
+    save_lockfile(root, &lf)?;
+    Ok(true)
 }
 
 pub fn verify_lockfile(root: &Path) -> Result<Vec<(String, bool, String)>> {
-    let lf = load_lockfile(root);
+    let lf = load_lockfile_strict(root)?;
     let mut results = Vec::new();
     for (name, entry) in &lf.plugins {
         let dir = root.join(name);
@@ -398,19 +462,48 @@ pub fn verify_lockfile(root: &Path) -> Result<Vec<(String, bool, String)>> {
     Ok(results)
 }
 
-pub fn installed_skill_dirs(root: &Path) -> Vec<PathBuf> {
-    let lf = load_lockfile(root);
+/// Returns only enabled plugin directories whose on-disk SHA-256 matches `plugins.lock.json`.
+/// Tampered or missing plugins are refused at load time.
+pub fn verified_plugin_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(lf) = load_lockfile_strict(root) else {
+        return Vec::new();
+    };
     let mut dirs = Vec::new();
     for (name, entry) in lf.plugins {
-        if !entry.enabled {
+        if !entry.enabled || entry.sha256.is_empty() {
             continue;
         }
-        let skills = root.join(&name).join("skills");
-        if skills.is_dir() {
-            dirs.push(skills);
+        if validate_plugin_name(&name).is_err() {
+            continue;
+        }
+        let dir = root.join(&name);
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(actual) = hash_dir(&dir) {
+            if actual == entry.sha256 {
+                dirs.push(dir);
+            }
         }
     }
     dirs
+}
+
+pub fn installed_skill_dirs(root: &Path) -> Vec<PathBuf> {
+    verified_plugin_dirs(root)
+        .into_iter()
+        .map(|d| d.join("skills"))
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn installed_agent_dirs(root: &Path) -> Vec<PathBuf> {
+    verified_plugin_dirs(root)
+        .into_iter()
+        .map(|d| d.join("agents"))
+        .filter(|d| d.is_dir())
+        .collect()
 }
 
 pub fn format_list(root: &Path) -> String {
@@ -421,8 +514,13 @@ pub fn format_list(root: &Path) -> String {
     let mut out = format!("已安装插件（{} 个 · SHA-256 锁定）：\n", lf.plugins.len());
     for e in lf.plugins.values() {
         let short_hash = &e.sha256[..12.min(e.sha256.len())];
+        let commit_part = if e.commit.is_empty() {
+            String::new()
+        } else {
+            format!(" @{}", &e.commit[..8.min(e.commit.len())])
+        };
         out.push_str(&format!(
-            "- {} v{} [sha256:{}] · skills:{} mcp:{} hooks:{} agents:{}\n",
+            "- {} v{}{commit_part} [sha256:{}] · skills:{} mcp:{} hooks:{} agents:{}\n",
             e.name,
             e.version,
             short_hash,
@@ -466,15 +564,25 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert!(checks[0].1);
 
-        // Tamper detection
+        // Tamper detection AND pre-load refusal!
         fs::write(root.join("demo-pack").join("mcp.json"), r#"{"tampered":true}"#)?;
         let tampered = verify_lockfile(&root)?;
         assert!(!tampered[0].1);
+        assert!(
+            installed_skill_dirs(&root).is_empty(),
+            "tampered plugin must be refused at load time"
+        );
 
-        // Update restores clean hash
+        // Reject unsafe uninstall names and non-locked directories
+        assert!(remove_plugin(&root, "../escape").is_err());
+        fs::create_dir_all(root.join("untracked"))?;
+        assert!(!remove_plugin(&root, "untracked")?);
+        assert!(root.join("untracked").is_dir());
+
+        // Update restores clean hash and re-enables skill discovery
         let updated = update_plugin(&root, "demo-pack")?;
         assert_eq!(updated.sha256, entry.sha256);
-        assert!(verify_lockfile(&root)?[0].1);
+        assert_eq!(installed_skill_dirs(&root).len(), 1);
 
         // Remove cleans directory and lockfile
         assert!(remove_plugin(&root, "demo-pack")?);

@@ -669,7 +669,7 @@ fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             );
-            let state = crate::workflow::execute_or_resume(&dir, &run_id, spec, &chat.settings.root)?;
+            let state = crate::workflow::execute_or_resume(&dir, &run_id, spec, &chat.settings.root, chat.settings.permissions.sandbox)?;
             Ok(crate::workflow::format_run(&state))
         }
         "resume" if !rest.is_empty() => {
@@ -679,6 +679,7 @@ fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
                 rest,
                 existing.spec,
                 &chat.settings.root,
+                chat.settings.permissions.sandbox,
             )?;
             Ok(crate::workflow::format_run(&state))
         }

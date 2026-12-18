@@ -46,7 +46,7 @@ impl SandboxPolicy {
         };
         #[cfg(windows)]
         return if windows_sandbox::available() {
-            format!("windows-restricted-token ({})", self.label())
+            format!("windows-job-probe ({}; no fs acl)", self.label())
         } else {
             crate::t!("{} 不可用", "windows-restricted-token")
         };
@@ -93,12 +93,15 @@ impl SandboxPolicy {
             #[cfg(windows)]
             {
                 let _ = extra;
+                if self == Self::ReadOnly {
+                    return Err(crate::t!(
+                        "Windows 只读文件系统沙箱暂不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
+                    )
+                    .into());
+                }
                 windows_sandbox::ensure_available()?;
                 let mut command = platform::shell_command(text);
                 command.current_dir(root.0);
-                command.env("LYON_SANDBOX_BACKEND", "windows-restricted-token");
-                command.env("LYON_SANDBOX_POLICY", self.label());
-                command.env("LYON_SANDBOX_ROOT", root.0);
                 return Ok(command);
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

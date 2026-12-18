@@ -1,10 +1,16 @@
-//! Persistent DAG workflow engine with cycle detection, parallel topological waves, and resumable state.
+//! Persistent DAG workflow engine with unified sandbox enforcement, cycle detection,
+//! parallel topological waves, per-node atomic state persistence, and resumable execution.
 use crate::Result;
+use crate::platform::Dir;
+use crate::sandbox::SandboxPolicy;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
+
+const MAX_NODE_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct WorkflowSpec {
@@ -56,6 +62,8 @@ pub struct NodeRunState {
 pub struct WorkflowRunState {
     pub run_id: String,
     pub name: String,
+    pub workspace: String,
+    pub sandbox_policy: SandboxPolicy,
     pub spec: WorkflowSpec,
     pub nodes: BTreeMap<String, NodeRunState>,
     pub updated_ms: u64,
@@ -83,6 +91,25 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn parse_policy(raw: &str) -> SandboxPolicy {
+    match raw {
+        "off" => SandboxPolicy::Off,
+        "read-only" => SandboxPolicy::ReadOnly,
+        _ => SandboxPolicy::WorkspaceWrite,
+    }
+}
+
+fn truncate_output(s: &str) -> String {
+    if s.len() <= MAX_NODE_OUTPUT_BYTES {
+        return s.to_string();
+    }
+    let mut end = MAX_NODE_OUTPUT_BYTES;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &s[..end])
 }
 
 pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
@@ -233,6 +260,8 @@ pub fn save_run(dir: &Path, state: &WorkflowRunState) -> Result<()> {
     let payload = json!({
         "run_id": state.run_id,
         "name": state.name,
+        "workspace": state.workspace,
+        "sandbox_policy": state.sandbox_policy.label(),
         "spec": spec_to_value(&state.spec),
         "nodes": nodes_map,
         "updated_ms": state.updated_ms,
@@ -280,6 +309,16 @@ pub fn load_run(dir: &Path, run_id: &str) -> Result<WorkflowRunState> {
             .and_then(Value::as_str)
             .unwrap_or(&spec.name)
             .to_string(),
+        workspace: val
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        sandbox_policy: parse_policy(
+            val.get("sandbox_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace-write"),
+        ),
         spec,
         nodes,
         updated_ms: val.get("updated_ms").and_then(Value::as_u64).unwrap_or(0),
@@ -306,15 +345,18 @@ pub fn list_runs(dir: &Path) -> Vec<WorkflowRunState> {
     runs
 }
 
-/// Executes a workflow DAG in parallel topological waves, persisting state after each wave.
-/// Nodes already marked `Completed` in an existing run state are skipped on resume.
+/// Executes a workflow DAG under `policy` (never bypassing the active sandbox!),
+/// persisting each node's state atomically upon completion so mid-wave crashes
+/// do not lose completed sibling nodes.
 pub fn execute_or_resume(
     dir: &Path,
     run_id: &str,
     spec: WorkflowSpec,
     cwd: &Path,
+    policy: SandboxPolicy,
 ) -> Result<WorkflowRunState> {
     let waves = topological_waves(&spec)?;
+    let pinned_dir = Dir::open_absolute(cwd)?;
     let node_map: BTreeMap<String, WorkflowNode> = spec
         .nodes
         .iter()
@@ -322,7 +364,7 @@ pub fn execute_or_resume(
         .map(|n| (n.id.clone(), n))
         .collect();
 
-    let mut state = load_run(dir, run_id).unwrap_or_else(|_| {
+    let mut initial = load_run(dir, run_id).unwrap_or_else(|_| {
         let mut nodes = BTreeMap::new();
         for n in &spec.nodes {
             nodes.insert(
@@ -337,95 +379,143 @@ pub fn execute_or_resume(
         WorkflowRunState {
             run_id: run_id.to_string(),
             name: spec.name.clone(),
+            workspace: cwd.display().to_string(),
+            sandbox_policy: policy,
             spec: spec.clone(),
             nodes,
             updated_ms: now_ms(),
         }
     });
 
+    // Never escalate permissions on resume: always enforce the stricter of current vs saved policy.
+    let effective_policy = std::cmp::max(policy, initial.sandbox_policy);
+    initial.sandbox_policy = effective_policy;
+    if initial.workspace.is_empty() {
+        initial.workspace = cwd.display().to_string();
+    }
+
+    let shared = Mutex::new(initial);
+
     for wave in waves {
-        let to_run: Vec<WorkflowNode> = wave
-            .iter()
-            .filter(|id| {
-                state
-                    .nodes
-                    .get(*id)
-                    .map(|s| s.status != NodeStatus::Completed)
-                    .unwrap_or(true)
-            })
-            .filter_map(|id| node_map.get(id).cloned())
-            .collect();
+        let (to_run, dep_outputs): (Vec<WorkflowNode>, BTreeMap<String, String>) = {
+            let guard = shared.lock().unwrap();
+            let pending = wave
+                .iter()
+                .filter(|id| {
+                    guard
+                        .nodes
+                        .get(*id)
+                        .map(|s| s.status != NodeStatus::Completed)
+                        .unwrap_or(true)
+                })
+                .filter_map(|id| node_map.get(id).cloned())
+                .collect();
+            let outputs = guard
+                .nodes
+                .iter()
+                .filter(|(_, s)| s.status == NodeStatus::Completed)
+                .map(|(k, s)| (k.clone(), s.output.clone()))
+                .collect();
+            (pending, outputs)
+        };
 
         if to_run.is_empty() {
             continue;
         }
 
-        let results: Vec<(String, NodeRunState)> = std::thread::scope(|s| {
+        let wave_failed = Mutex::new(false);
+        std::thread::scope(|s| {
             let handles: Vec<_> = to_run
                 .iter()
                 .map(|node| {
+                    let shared_ref = &shared;
+                    let failed_ref = &wave_failed;
+                    let pinned_ref = &pinned_dir;
+                    let dep_ref = &dep_outputs;
                     s.spawn(move || {
                         let start = Instant::now();
-                        let mut cmd = crate::platform::shell_command(&node.command);
-                        cmd.current_dir(cwd);
-                        let res = cmd.output();
-                        let elapsed_ms = start.elapsed().as_millis() as u64;
-                        match res {
-                            Ok(out) => {
-                                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-                                let err = String::from_utf8_lossy(&out.stderr);
-                                if !err.trim().is_empty() {
-                                    if !text.is_empty() {
-                                        text.push('\n');
+                        let cmd_res = effective_policy.shell(
+                            &node.command,
+                            (cwd, pinned_ref),
+                            std::iter::empty(),
+                        );
+                        let node_state = match cmd_res {
+                            Ok(mut cmd) => {
+                                // Pass upstream dependency outputs via bounded env vars.
+                                for dep in &node.depends_on {
+                                    if let Some(val) = dep_ref.get(dep) {
+                                        let key = format!(
+                                            "LYON_WF_DEP_{}",
+                                            dep.chars()
+                                                .map(|c| if c.is_ascii_alphanumeric() {
+                                                    c.to_ascii_uppercase()
+                                                } else {
+                                                    '_'
+                                                })
+                                                .collect::<String>()
+                                        );
+                                        cmd.env(key, &val[..val.len().min(4096)]);
                                     }
-                                    text.push_str(&err);
                                 }
-                                let status = if out.status.success() {
-                                    NodeStatus::Completed
-                                } else {
-                                    NodeStatus::Failed
-                                };
-                                (
-                                    node.id.clone(),
-                                    NodeRunState {
-                                        status,
-                                        output: text.trim().to_string(),
+                                let res = cmd.output();
+                                let elapsed_ms = start.elapsed().as_millis() as u64;
+                                match res {
+                                    Ok(out) => {
+                                        let mut text =
+                                            String::from_utf8_lossy(&out.stdout).to_string();
+                                        let err = String::from_utf8_lossy(&out.stderr);
+                                        if !err.trim().is_empty() {
+                                            if !text.is_empty() {
+                                                text.push('\n');
+                                            }
+                                            text.push_str(&err);
+                                        }
+                                        let status = if out.status.success() {
+                                            NodeStatus::Completed
+                                        } else {
+                                            NodeStatus::Failed
+                                        };
+                                        NodeRunState {
+                                            status,
+                                            output: truncate_output(text.trim()),
+                                            elapsed_ms,
+                                        }
+                                    }
+                                    Err(e) => NodeRunState {
+                                        status: NodeStatus::Failed,
+                                        output: e.to_string(),
                                         elapsed_ms,
                                     },
-                                )
+                                }
                             }
-                            Err(e) => (
-                                node.id.clone(),
-                                NodeRunState {
-                                    status: NodeStatus::Failed,
-                                    output: e.to_string(),
-                                    elapsed_ms,
-                                },
-                            ),
+                            Err(e) => NodeRunState {
+                                status: NodeStatus::Failed,
+                                output: e.to_string(),
+                                elapsed_ms: start.elapsed().as_millis() as u64,
+                            },
+                        };
+
+                        if node_state.status == NodeStatus::Failed {
+                            *failed_ref.lock().unwrap() = true;
                         }
+                        // Node-level atomic persistence immediately upon completion.
+                        let mut guard = shared_ref.lock().unwrap();
+                        guard.nodes.insert(node.id.clone(), node_state);
+                        guard.updated_ms = now_ms();
+                        let _ = save_run(dir, &guard);
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("workflow node thread panicked"))
-                .collect()
+            for h in handles {
+                let _ = h.join();
+            }
         });
 
-        let mut wave_failed = false;
-        for (id, node_state) in results {
-            if node_state.status == NodeStatus::Failed {
-                wave_failed = true;
-            }
-            state.nodes.insert(id, node_state);
-        }
-        state.updated_ms = now_ms();
-        save_run(dir, &state)?;
-        if wave_failed {
-            return Ok(state);
+        if *wave_failed.lock().unwrap() {
+            return Ok(shared.into_inner().unwrap());
         }
     }
-    Ok(state)
+    Ok(shared.into_inner().unwrap())
 }
 
 pub fn format_run(state: &WorkflowRunState) -> String {
@@ -440,9 +530,10 @@ pub fn format_run(state: &WorkflowRunState) -> String {
         .filter(|n| n.status == NodeStatus::Failed)
         .count();
     let mut out = format!(
-        "Workflow {} [run_id: {}] · {}/{} 完成{}\n",
+        "Workflow {} [run_id: {} · sandbox: {}] · {}/{} 完成{}\n",
         state.name,
         state.run_id,
+        state.sandbox_policy.label(),
         done,
         state.nodes.len(),
         if failed > 0 {
@@ -509,18 +600,48 @@ mod tests {
                 },
             ],
         };
-        let r1 = execute_or_resume(&dir, "run-1", spec.clone(), &work)?;
+        let r1 = execute_or_resume(&dir, "run-1", spec.clone(), &work, SandboxPolicy::Off)?;
         assert_eq!(r1.nodes["step1"].status, NodeStatus::Completed);
         assert_eq!(r1.nodes["step2"].status, NodeStatus::Failed);
         assert_eq!(fs::read_to_string(&marker)?, "x");
 
         // Fix condition and resume: step1 must NOT re-run!
         fs::write(work.join("ready.flag"), "ok")?;
-        let r2 = execute_or_resume(&dir, "run-1", spec, &work)?;
+        let r2 = execute_or_resume(&dir, "run-1", spec, &work, SandboxPolicy::Off)?;
         assert_eq!(r2.nodes["step1"].status, NodeStatus::Completed);
         assert_eq!(r2.nodes["step2"].status, NodeStatus::Completed);
         assert_eq!(fs::read_to_string(&marker)?, "x");
 
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workflow_respects_read_only_sandbox() -> Result<()> {
+        if !SandboxPolicy::landlock_available() {
+            return Ok(());
+        }
+        let base = std::env::temp_dir().join(format!("lyon-wf-ro-{}", now_ms()));
+        let dir = base.join("runs");
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+        let spec = WorkflowSpec {
+            name: "ro-check".into(),
+            nodes: vec![WorkflowNode {
+                id: "write_attempt".into(),
+                depends_on: vec![],
+                command: "touch blocked.txt".into(),
+                description: "must fail under read-only".into(),
+            }],
+        };
+        let r = execute_or_resume(&dir, "ro-1", spec, &work, SandboxPolicy::ReadOnly)?;
+        assert_eq!(
+            r.nodes["write_attempt"].status,
+            NodeStatus::Failed,
+            "workflow must not write files under read-only sandbox"
+        );
+        assert!(!work.join("blocked.txt").exists());
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
