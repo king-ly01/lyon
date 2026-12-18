@@ -406,20 +406,19 @@ fn system_with_dirs(
     global_dirs: &[PathBuf],
 ) -> String {
     let mut out = String::new();
-    for name in INSTRUCTION_FILES {
-        if let Some(content) = instruction(root, name) {
-            out.push_str(&format!("Project instructions from {name}:\n{content}\n\n"));
-        }
+    // Cache-friendly ordering: place 100% static instructions and global skills FIRST
+    // so prefix KV caches stay warm across turns and workspaces; place per-project and
+    // per-workspace dynamic metadata LAST.
+    out.push_str(&workspace_guide());
+    if let Some(global) = primary_global {
+        out.push_str(&format!(
+            "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+            platform::display_path(global)
+        ));
     }
     let (project, globals) = prompt_catalog(root, global_dirs);
-    if !project.is_empty() || !globals.is_empty() {
+    if !globals.is_empty() || !project.is_empty() {
         out.push_str("Available skills:\n");
-        for skill in &project {
-            out.push_str(&format!(
-                "- {}: {} ({})\n",
-                skill.name, skill.description, skill.location
-            ));
-        }
         if !globals.is_empty() {
             let names = globals
                 .iter()
@@ -431,11 +430,19 @@ fn system_with_dirs(
                 globals.len()
             ));
         }
-    }
-    if !out.is_empty() && !out.ends_with("\n\n") {
+        for skill in &project {
+            out.push_str(&format!(
+                "- {}: {} ({})\n",
+                skill.name, skill.description, skill.location
+            ));
+        }
         out.push('\n');
     }
-    out.push_str(&workspace_guide());
+    for name in INSTRUCTION_FILES {
+        if let Some(content) = instruction(root, name) {
+            out.push_str(&format!("Project instructions from {name}:\n{content}\n\n"));
+        }
+    }
     if let Ok(entries) = root.root_entries() {
         out.push_str(&root_entries_line(&entries));
     }
@@ -448,12 +455,6 @@ fn system_with_dirs(
             .join(", ");
         out.push_str(&format!(
             "Additional attached workspace directories: {list} (keep the leading `@alias/` prefix in file tool paths).\n\n"
-        ));
-    }
-    if let Some(global) = primary_global {
-        out.push_str(&format!(
-            "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
-            platform::display_path(global)
         ));
     }
     let lang = crate::i18n::current();
@@ -1142,14 +1143,13 @@ mod tests {
         let global = Root::new();
         let outside = Root::new();
         assert_eq!(system_with(&root.tools(), None), guide(&root.tools()));
-        assert_eq!(
-            system_with(&root.tools(), Some(&global.join("skills"))),
-            format!(
-                "{}Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
-                guide(&root.tools()),
-                platform::display_path(&global.join("skills"))
-            )
-        );
+        let empty_with_global = system_with(&root.tools(), Some(&global.join("skills")));
+        assert!(empty_with_global.starts_with(&workspace_guide()));
+        assert!(empty_with_global.contains(&format!(
+            "Global Lyon skills directory: {} (install global skills here as <name>/SKILL.md, not in .codex/skills or .claude/skills).\n\n",
+            platform::display_path(&global.join("skills"))
+        )));
+        assert!(empty_with_global.ends_with("Workspace root entries: (empty directory)\n"));
         assert_eq!(skills_with(&root.tools(), None), "未找到 SKILL.md");
 
         root.write("LYON.md", "# Rules\nUse cargo.\n");
@@ -1193,16 +1193,19 @@ mod tests {
 
         let global_dir = global.join("skills");
         let out = system_with(&root.tools(), Some(&global_dir));
+        assert!(out.starts_with(&workspace_guide()), "{out}");
         assert!(
-            out.starts_with("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n\nProject instructions from AGENTS.md:\nBe terse.\n\n"),
+            out.contains("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n\nProject instructions from AGENTS.md:\nBe terse.\n\n"),
             "{out}"
         );
         let out = system_with(&root.tools(), Some(&global_dir));
         let entries = out.split(CATALOG).nth(1).unwrap();
-        let entries = entries.split(WORKSPACE_GUIDE).next().unwrap();
+        let entries = entries.split("Project instructions from").next().unwrap();
         assert_eq!(
             entries,
             [
+                // Global skills are a bare name index placed first for KV cache sharing.
+                "Global skills (1): deploy. Use load_skill(name) or /skills for full instructions.\n".to_string(),
                 entry(
                     "block",
                     "First line second line",
@@ -1219,8 +1222,6 @@ mod tests {
                     "Review changes carefully",
                     ".lyon/skills/review/SKILL.md"
                 ),
-                // Global skills are a bare name index; the full text is one load_skill away.
-                "Global skills (1): deploy. Use load_skill(name) or /skills for full instructions.\n".to_string(),
             ]
             .concat()
                 + "\n"
@@ -1256,7 +1257,7 @@ mod tests {
         }
         let live = system(&root.tools());
         assert!(
-            live.starts_with("Project instructions from LYON.md:"),
+            live.starts_with(&workspace_guide()) && live.contains("Project instructions from LYON.md:"),
             "{live}"
         );
         assert!(live.contains("- review: Review changes carefully (.lyon/skills/review/SKILL.md)"));
@@ -1284,7 +1285,7 @@ mod tests {
         let linked = Root::new();
         symlink(&global_dir, linked.join("skills")).unwrap();
         let linked_out = system_with(&root.tools(), Some(&linked.join("skills")));
-        assert!(linked_out.starts_with(&system_with(&root.tools(), None)));
+        assert!(linked_out.starts_with(&workspace_guide()));
         assert!(!linked_out.contains("deploy"));
         assert!(linked_out.contains("- review: Review changes carefully"));
         assert!(skills_with(&root.tools(), Some(&linked.join("skills"))).starts_with("技能 4 项"));
@@ -1297,7 +1298,7 @@ mod tests {
         std::fs::hard_link(root.join("LYON.md"), root.join("AGENTS.md")).unwrap();
         let out = system_with(&root.tools(), None);
         assert_eq!(out.matches("Project instructions").count(), 0, "{out}");
-        assert!(out.starts_with(CATALOG));
+        assert!(out.starts_with(&workspace_guide()) && out.contains(CATALOG));
         std::fs::remove_file(root.join("AGENTS.md")).unwrap();
 
         root.write("AGENTS.md", b"valid prefix \xff broken");
@@ -1329,12 +1330,13 @@ mod tests {
             format!("{}\u{4e2d} tail", "y".repeat(INSTRUCTION_LIMIT - 2)),
         );
         let out = system_with(&root.tools(), None);
-        let mut expected = format!(
+        let mut expected = workspace_guide();
+        expected.push_str(&format!(
             "Project instructions from LYON.md:\n{}\u{4e2d}\n[truncated at 16 KiB]\n\nProject instructions from AGENTS.md:\n{}\n[truncated at 16 KiB]\n\n",
             "x".repeat(INSTRUCTION_LIMIT - 3),
             "y".repeat(INSTRUCTION_LIMIT - 2)
-        );
-        expected.push_str(&guide(&root.tools()));
+        ));
+        expected.push_str(&root_entries_line(&root.tools().root_entries().unwrap()));
         assert_eq!(out, expected);
         assert!(out.len() <= 2 * (INSTRUCTION_LIMIT + 64) + guide(&root.tools()).len());
 
@@ -1366,10 +1368,10 @@ mod tests {
         let fits = SKILL_LIMIT / cost;
         let out = system_with(&root.tools(), Some(&global.join("skills")));
         let entries = out.split(CATALOG).nth(1).unwrap();
-        let entries = entries.split(WORKSPACE_GUIDE).next().unwrap();
+        let entries = entries.split("Project instructions from").next().unwrap();
         let entries = entries.trim_end_matches('\n');
-        // Project skills take the full budget; the 40 global ones only name themselves.
-        let (project, index) = entries.rsplit_once('\n').unwrap();
+        // Global index comes first (cache-friendly), followed by project skills taking the full budget.
+        let (index, project) = entries.split_once('\n').unwrap();
         assert_eq!(project.lines().count(), fits, "{fits}");
         assert!(project.len() <= SKILL_LIMIT, "{}", project.len());
         assert!(SKILL_LIMIT - project.len() < cost + 8);
@@ -2040,8 +2042,9 @@ mod tests {
         );
         global.skill("skills", "deploy", "name: deploy\ndescription: Ship it\n");
         let out = system_with(&root.tools(), Some(&global.join("skills")));
+        assert!(out.starts_with(&workspace_guide()), "{out}");
         assert!(
-            out.starts_with("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n"),
+            out.contains("Project instructions from LYON.md:\n# Rules\nUse cargo.\n\n"),
             "{out}"
         );
         assert!(

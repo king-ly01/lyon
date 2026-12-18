@@ -1589,7 +1589,7 @@ impl Engine {
                     (thought, thought_ms)
                 });
                 let pruned_history = if step >= 2 {
-                    prune_stale_tool_outputs(history)
+                    prune_stale_tool_outputs_if_large(history, 96 * 1024)
                 } else {
                     None
                 };
@@ -5643,6 +5643,17 @@ mod tests {
 /// Non-destructive token-saving pruner for multi-step loops: keeps the most recent 2
 /// assistant/tool exchanges verbatim and compacts older oversized tool outputs (>2048B)
 /// into head+tail previews so long coding sessions don't snowball prompt tokens.
+fn prune_stale_tool_outputs_if_large(history: &[Value], min_bytes: usize) -> Option<Vec<Value>> {
+    let total_bytes: usize = history
+        .iter()
+        .map(|m| m["content"].as_str().map_or(0, str::len))
+        .sum();
+    if total_bytes < min_bytes {
+        return None;
+    }
+    prune_stale_tool_outputs(history)
+}
+
 fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
     const KEEP_RECENT_ASSISTANT: usize = 2;
     const PRUNE_THRESHOLD: usize = 2048;
