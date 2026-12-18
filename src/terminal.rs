@@ -586,10 +586,20 @@ impl Picker {
 
     /// The sessions in the store's order: a pinned one carries a pin before its title,
     /// the current one says so after it.
+    #[cfg(test)]
     fn sessions(
         list: Vec<(String, String)>,
         current: Option<&str>,
         pinned: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self::sessions_with_running(list, current, pinned, &std::collections::HashSet::new())
+    }
+
+    fn sessions_with_running(
+        list: Vec<(String, String)>,
+        current: Option<&str>,
+        pinned: &std::collections::BTreeSet<String>,
+        running_ids: &std::collections::HashSet<String>,
     ) -> Self {
         let items = list
             .into_iter()
@@ -600,6 +610,9 @@ impl Picker {
                     label.push_str(PIN);
                 }
                 label.push_str(&title);
+                if running_ids.contains(&id) {
+                    label.push_str(" · ● 运行中");
+                }
                 if Some(id.as_str()) == current {
                     label.push_str(crate::t!(" · 当前"));
                 }
@@ -3149,6 +3162,14 @@ struct Running {
     status: String,
 }
 
+struct BackgroundRun {
+    running: Running,
+    queue: std::collections::VecDeque<Job>,
+    pending_approval: Option<crate::engine::Approval>,
+    pending_question: Option<crate::engine::Question>,
+    notified_wait: bool,
+}
+
 impl Running {
     fn status_label(&self, queued: usize) -> String {
         let elapsed = self.started.elapsed();
@@ -3517,6 +3538,232 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
         started: std::time::Instant::now(),
         status,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_for_session_switch<W: Write>(
+    out: &mut Screen<W>,
+    chat: &crate::Chat,
+    running: &mut Option<Running>,
+    queue: &mut std::collections::VecDeque<Job>,
+    reply: &mut Reply,
+    state: &mut State,
+    peer: &mut SessionPeer,
+) -> Result<()> {
+    queue.clear();
+    state.status.clear();
+    state.clear_approval();
+    state.clear_question();
+    if let SessionPeer::Attached {
+        client,
+        remote_busy,
+        remote_status,
+        ..
+    } = peer
+    {
+        if *remote_busy {
+            client.cancel();
+            *remote_busy = false;
+        }
+        remote_status.clear();
+    }
+    if let Some(mut active) = running.take() {
+        let _ = active.job.try_cancel();
+        reply.finish(out)?;
+        let _ = chat.runtime.block_on(&mut active.task);
+        // Dropping `active` closes and discards its `events`, `notices`, `approvals`,
+        // and `questions` channels so stale old-turn events never leak into the new session.
+    }
+    if let SessionPeer::Host {
+        broker,
+        pending_approval_id,
+        pending_question_id,
+    } = peer
+    {
+        *pending_approval_id = None;
+        *pending_question_id = None;
+        broker.publish(crate::broker::WireEvent::TurnDone);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn park_for_session_switch<W: Write>(
+    out: &mut Screen<W>,
+    chat: &crate::Chat,
+    running: &mut Option<Running>,
+    queue: &mut std::collections::VecDeque<Job>,
+    background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
+    reply: &mut Reply,
+    state: &mut State,
+    peer: &mut SessionPeer,
+) -> Result<()> {
+    if peer.remote_busy() {
+        return cancel_for_session_switch(out, chat, running, queue, reply, state, peer);
+    }
+    if let (Some(old_id), Some(active)) = (chat.id.clone(), running.take()) {
+        reply.finish(out)?;
+        state.status.clear();
+        let pending_approval = state.clear_approval();
+        let pending_question = state.clear_question();
+        let old_queue = std::mem::take(queue);
+        if let SessionPeer::Host {
+            broker,
+            pending_approval_id,
+            pending_question_id,
+        } = peer
+        {
+            *pending_approval_id = None;
+            *pending_question_id = None;
+            broker.publish(crate::broker::WireEvent::TurnDone);
+        }
+        let short: String = old_id.chars().take(8).collect();
+        background_runs.insert(
+            old_id,
+            BackgroundRun {
+                running: active,
+                queue: old_queue,
+                pending_approval,
+                pending_question,
+                notified_wait: false,
+            },
+        );
+        line(
+            out,
+            &format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）"),
+        )?;
+        return Ok(());
+    }
+    if running.is_some() || !queue.is_empty() {
+        cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
+    }
+    Ok(())
+}
+
+fn poll_background_runs<W: Write>(
+    out: &mut Screen<W>,
+    chat: &crate::Chat,
+    background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
+) -> Result<bool> {
+    let mut finished_ids = Vec::new();
+    let mut changed = false;
+    for (id, bg) in background_runs.iter_mut() {
+        let short: String = id.chars().take(8).collect();
+        for _ in 0..256 {
+            if bg.running.events.try_recv().is_err() {
+                break;
+            }
+        }
+        while bg.running.notices.try_recv().is_ok() {}
+        if bg.pending_approval.is_none()
+            && let Ok(approval) = bg.running.approvals.try_recv()
+        {
+            bg.pending_approval = Some(approval);
+            if !bg.notified_wait {
+                bg.notified_wait = true;
+                line(
+                    out,
+                    &format!("后台会话 {short} 等待审批，输入 /resume {short} 切回处理"),
+                )?;
+                changed = true;
+            }
+        }
+        if bg.pending_question.is_none()
+            && let Ok(question) = bg.running.questions.try_recv()
+        {
+            bg.pending_question = Some(question);
+            if !bg.notified_wait {
+                bg.notified_wait = true;
+                line(
+                    out,
+                    &format!("后台会话 {short} 等待回答，输入 /resume {short} 切回处理"),
+                )?;
+                changed = true;
+            }
+        }
+        if bg.running.task.is_finished() && bg.running.events.is_empty() {
+            finished_ids.push(id.clone());
+        }
+    }
+    for id in finished_ids {
+        if let Some(mut bg) = background_runs.remove(&id) {
+            let short: String = id.chars().take(8).collect();
+            match chat.runtime.block_on(&mut bg.running.task) {
+                Ok(Ok(())) => {
+                    line(out, &format!("后台会话 {short} 已完成（/resume {short} 查看）"))?;
+                }
+                Ok(Err(error)) => {
+                    failure(out, &format!("后台会话 {short} 失败：{error}"))?;
+                }
+                Err(error) => {
+                    failure(out, &format!("后台会话 {short} 异常：{error}"))?;
+                }
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_session<W: Write>(
+    out: &mut Screen<W>,
+    chat: &mut crate::Chat,
+    argument: String,
+    running: &mut Option<Running>,
+    queue: &mut std::collections::VecDeque<Job>,
+    background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
+    reply: &mut Reply,
+    state: &mut State,
+    peer: &mut SessionPeer,
+) -> Result<()> {
+    let id = if argument.is_empty() || argument == "latest" {
+        chat.runtime
+            .block_on(chat.store.latest())?
+            .ok_or_else(|| crate::t!("没有可恢复的会话"))?
+    } else {
+        // Allow short prefix matching against existing sessions (e.g. first 8 chars shown in notices)
+        let sessions = chat.runtime.block_on(chat.store.list())?;
+        if sessions.iter().any(|(sid, _)| sid == &argument) {
+            argument
+        } else {
+            let matches: Vec<&str> = sessions
+                .iter()
+                .filter(|(sid, _)| sid.starts_with(&argument))
+                .map(|(sid, _)| sid.as_str())
+                .collect();
+            if matches.len() == 1 {
+                matches[0].to_owned()
+            } else {
+                argument
+            }
+        }
+    };
+    if chat.id.as_deref() == Some(id.as_str()) {
+        line(out, &format!("当前已在会话：{}", safe(&id)))?;
+        return Ok(());
+    }
+    let messages = chat.runtime.block_on(chat.store.load(&id))?;
+    if running.is_some() || !queue.is_empty() || peer.remote_busy() {
+        park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?;
+    }
+    show_messages(out, &messages)?;
+    if let Some(bg) = background_runs.remove(&id) {
+        *running = Some(bg.running);
+        *queue = bg.queue;
+        if let Some(approval) = bg.pending_approval {
+            state.open_approval(approval);
+        }
+        if let Some(question) = bg.pending_question {
+            state.question_checked = vec![false; question.options.len()];
+            state.question = Some(question);
+        }
+        line(out, &format!("已切回运行中会话：{}（后台任务仍在继续）", safe(&id)))?;
+    } else {
+        line(out, &crate::t!("已恢复：{}", safe(&id)))?;
+    }
+    chat.switch_session(Some(id));
+    Ok(())
 }
 
 fn get_or_create_session(chat: &mut crate::Chat, text: &str) -> Result<String> {
@@ -4549,6 +4796,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     }
     let mut queue = std::collections::VecDeque::new();
     let mut running: Option<Running> = None;
+    let mut background_runs: std::collections::HashMap<String, BackgroundRun> =
+        std::collections::HashMap::new();
     let mut peer = SessionPeer::None;
     sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
     type ModelRefreshTask = (tokio::task::JoinHandle<Result<(usize, usize)>>, bool);
@@ -5016,6 +5265,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     continue;
                 }
             }
+        }
+        if !background_runs.is_empty()
+            && poll_background_runs(&mut out, chat, &mut background_runs)?
+        {
+            redraw = true;
         }
         // A timer that fired leaves the schedule at once; its prompt waits in `pending`
         // while a picker, an approval, a question, the provider list or the MCP panel
@@ -5707,13 +5961,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         }
                     }
                 }
-                Command::New | Command::Resume | Command::Continue if busy => {
-                    line(
-                        &mut out,
-                        crate::t!("请等待队列完成或取消当前任务后切换会话。"),
-                    )?;
-                }
                 Command::New => {
+                    if running.is_some() || !queue.is_empty() || peer.remote_busy() {
+                        park_for_session_switch(
+                            &mut out,
+                            chat,
+                            &mut running,
+                            &mut queue,
+                            &mut background_runs,
+                            &mut reply,
+                            &mut state,
+                            &mut peer,
+                        )?;
+                    }
                     let id = chat
                         .runtime
                         .block_on(chat.store.create(&session_title(&argument)))?;
@@ -5726,20 +5986,32 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         return Err(crate::t!("没有可恢复的会话").into());
                     }
                     let pinned = chat.store.pinned()?;
-                    state.picker = Some(Picker::sessions(sessions, chat.id.as_deref(), &pinned));
+                    let mut running_ids: std::collections::HashSet<String> =
+                        background_runs.keys().cloned().collect();
+                    if running.is_some()
+                        && let Some(cur) = chat.id.as_ref()
+                    {
+                        running_ids.insert(cur.clone());
+                    }
+                    state.picker = Some(Picker::sessions_with_running(
+                        sessions,
+                        chat.id.as_deref(),
+                        &pinned,
+                        &running_ids,
+                    ));
                 }
                 Command::Resume | Command::Continue => {
-                    let id = if argument.is_empty() || argument == "latest" {
-                        chat.runtime
-                            .block_on(chat.store.latest())?
-                            .ok_or_else(|| crate::t!("没有可恢复的会话"))?
-                    } else {
-                        argument
-                    };
-                    let messages = chat.runtime.block_on(chat.store.load(&id))?;
-                    show_messages(&mut out, &messages)?;
-                    line(&mut out, &crate::t!("已恢复：{}", safe(&id)))?;
-                    chat.switch_session(Some(id));
+                    resume_session(
+                        &mut out,
+                        chat,
+                        argument,
+                        &mut running,
+                        &mut queue,
+                        &mut background_runs,
+                        &mut reply,
+                        &mut state,
+                        &mut peer,
+                    )?;
                 }
                 Command::History => {
                     let id = chat
@@ -5960,6 +6232,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             state.catalog = Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
         }
         if exiting {
+            for (_, bg) in background_runs.drain() {
+                let _ = bg.running.job.try_cancel();
+                drop(bg);
+            }
             drop(running);
             line(&mut out, crate::t!("已退出。"))?;
             out.flush()?;
@@ -6622,7 +6898,7 @@ fn measure(
 }
 
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
-    let (columns, rows) = terminal::size()?;
+    let (columns, rows) = terminal::size().unwrap_or((80, 24));
     if out.inline {
         let width = usize::from(columns.max(1));
         if out.inline_drawn
@@ -6839,7 +7115,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
         return draw_input_row_inline(out, state);
     }
     let color = out.color;
-    let (columns, rows) = terminal::size()?;
+    let (columns, rows) = terminal::size().unwrap_or((80, 24));
     let width = columns.saturating_sub(1) as usize;
     let approval = approval_view(state, width);
     let prompt = choice_view(state, width);
@@ -7040,7 +7316,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
 fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     out.restore()?;
     let color = out.color;
-    let (columns, rows) = terminal::size()?;
+    let (columns, rows) = terminal::size().unwrap_or((80, 24));
     let list = state.approval.is_some() || state.question.is_some() || state.update.prompting();
     let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
@@ -7459,6 +7735,10 @@ fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
     if notice.recommended {
         header.push_str(" · ");
         header.push_str(crate::t!("包含重要修复"));
+    }
+    if !notice.notes.is_empty() {
+        header.push_str("\n\n");
+        header.push_str(&notice.notes);
     }
     let items = vec![
         (
@@ -8153,8 +8433,7 @@ mod tests {
         State {
             update: StartupUpdate::Pending(crate::update::UpdateNotice {
                 latest_version: "1.2.3".into(),
-                recommended,
-            }),
+                recommended, notes: String::new() }),
             ..State::default()
         }
     }
@@ -8261,8 +8540,7 @@ mod tests {
             state.update = StartupUpdate::Checking(rt.spawn(async move {
                 available.then(|| crate::update::UpdateNotice {
                     latest_version: "1.2.3".into(),
-                    recommended: true,
-                })
+                    recommended: true, notes: String::new() })
             }));
             assert!(state.update.poll(rt.handle()).is_none());
             assert!(!state.show_update(false));
@@ -13641,5 +13919,207 @@ mod tests {
             !rendered.contains("1. 1"),
             "off-window rows are not rendered in bounded Inline mode: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn resume_while_busy_cancels_old_turn_clears_queue_and_does_not_leak_events() -> Result<()> {
+        let rt = crate::runtime()?;
+        let root = std::env::temp_dir().join(format!(
+            "lyon-resume-busy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let store = crate::store::Store::open(&root.join("sessions.db"))?;
+        let session_a = rt.block_on(store.create("Session A"))?;
+        let session_b = rt.block_on(store.create("Session B"))?;
+        let (expected_b, _) = rt.block_on(store.snapshot(&session_b))?;
+        rt.block_on(store.save(
+            &session_b,
+            expected_b,
+            &[
+                serde_json::json!({"role": "user", "content": "hello from B"}),
+                serde_json::json!({"role": "assistant", "content": "reply from B"}),
+            ],
+        ))?;
+
+        // Bind a local listener that accepts a connection and holds it open so the
+        // old turn genuinely stays in-flight until `resume_session` cancels it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                let _ = stop_rx.recv();
+            }
+        });
+
+        let settings = crate::Settings {
+            local: true,
+            permissions: crate::permissions::Permissions::default(),
+            session_policy: false,
+            permission_cli: crate::permissions::Change::default(),
+            root: root.clone(),
+            tools: Some(crate::tools::Tools::new(&root, false, false)?),
+            jobs: 2,
+            compact_bytes: 1024,
+            agents: 0,
+            files: Vec::new(),
+            effort: crate::Effort::None,
+            execution: crate::Execution::Auto,
+            thinking: true,
+            model: crate::model::Model::new(&format!("http://{addr}/v1"), None, "fixture")?,
+            agent: None,
+            hooks: crate::hooks::Hooks::default(),
+        };
+        let mut chat = crate::Chat {
+            engine: settings.engine(&store)?,
+            settings,
+            store,
+            id: Some(session_a.clone()),
+            runtime: rt.handle().clone(),
+        };
+
+        let control = chat.engine.clone().cancellable_job();
+        let (event_tx, events) = tokio::sync::mpsc::channel(16);
+        event_tx
+            .try_send(Update::Delta("STALE_OLD_TURN_EVENT".to_owned()))
+            .unwrap();
+        let (_notice_tx, notices) = tokio::sync::mpsc::channel(8);
+        let (_approval_tx, approvals) = tokio::sync::mpsc::channel(8);
+        let (_question_tx, questions) = tokio::sync::mpsc::channel(8);
+        let cancelled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_task = std::sync::Arc::clone(&cancelled_flag);
+        let task = rt.spawn({
+            let engine = control.clone();
+            let sid = session_a.clone();
+            async move {
+                let res = engine.turn(&sid, "slow task", event_tx).await;
+                flag_task.store(true, std::sync::atomic::Ordering::SeqCst);
+                res.map_err(|e| e.to_string())
+            }
+        });
+        accepted_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("old turn should connect and stay in-flight");
+        assert!(!task.is_finished(), "old turn must still be running before /resume");
+
+        let mut running = Some(Running {
+            task,
+            events,
+            job: control,
+            notices,
+            approvals,
+            questions,
+            started: std::time::Instant::now(),
+            status: "思考中".to_owned(),
+        });
+        let mut queue = std::collections::VecDeque::from([Job::Turn {
+            id: session_a.clone(),
+            prompt: "queued for A".to_owned(),
+        }]);
+        let mut reply = Reply::default();
+        let mut state = State {
+            status: "思考中".to_owned(),
+            ..State::default()
+        };
+        let mut peer = SessionPeer::None;
+        let mut out = Screen::new(Vec::new(), false);
+
+        let mut background_runs = std::collections::HashMap::new();
+        // Invalid session ID while busy must fail WITHOUT cancelling or parking the running task.
+        let err = resume_session(
+            &mut out,
+            &mut chat,
+            "nonexistent-session-id".to_owned(),
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        );
+        assert!(err.is_err());
+        assert!(running.is_some());
+        assert_eq!(queue.len(), 1);
+        assert!(background_runs.is_empty());
+        assert_eq!(chat.id.as_deref(), Some(session_a.as_str()));
+
+        // Valid `/resume <session_b>` while busy parks session_a into background_runs WITHOUT
+        // cancelling it, clears foreground running/queue, replays B, and leaks zero stale events.
+        resume_session(
+            &mut out,
+            &mut chat,
+            session_b.clone(),
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+
+        assert_eq!(chat.id.as_deref(), Some(session_b.as_str()));
+        assert!(running.is_none());
+        assert!(queue.is_empty());
+        assert!(state.status.is_empty());
+        assert!(!cancelled_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(background_runs.contains_key(&session_a));
+
+        // Switching back via `/resume <session_a>` re-attaches the still-running task & queue.
+        resume_session(
+            &mut out,
+            &mut chat,
+            session_a.clone(),
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        assert_eq!(chat.id.as_deref(), Some(session_a.as_str()));
+        assert!(running.is_some());
+        assert_eq!(queue.len(), 1);
+        assert!(background_runs.is_empty());
+        // Switch back to B for the remaining assertions on rendered output, then cancel bg cleanly.
+        resume_session(
+            &mut out,
+            &mut chat,
+            session_b.clone(),
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        for (_, bg) in background_runs.drain() {
+            let _ = bg.running.job.try_cancel();
+        }
+
+        let rendered = String::from_utf8(out.writer)?;
+        assert!(
+            rendered.contains("reply from B"),
+            "resumed session history should be replayed: {rendered:?}"
+        );
+        assert!(
+            rendered.contains(&session_b),
+            "resumed confirmation should include target session id: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("STALE_OLD_TURN_EVENT"),
+            "stale events from cancelled turn must not leak into resumed session: {rendered:?}"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

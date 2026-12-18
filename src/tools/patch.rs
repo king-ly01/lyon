@@ -179,7 +179,12 @@ impl Tools {
         Ok(changes)
     }
 
+    #[cfg(test)]
     pub(super) fn apply_patch(&self, patch: &str) -> Result<String> {
+        self.apply_patch_recording(patch).map(|(msg, _)| msg)
+    }
+
+    pub(super) fn apply_patch_recording(&self, patch: &str) -> Result<(String, Vec<super::FileChange>)> {
         let changes = self.plan_patch(patch)?;
         let mut created = Vec::new();
         let result = self.install(&changes, &mut created);
@@ -192,7 +197,16 @@ impl Tools {
             }
             return Err(message.into());
         }
-        Ok(format!("Patch applied to {} file(s).", changes.len()))
+        let mut recorded = Vec::with_capacity(changes.len());
+        for change in changes {
+            let path = self.normalize_path(change.path)?;
+            recorded.push(super::FileChange {
+                path,
+                before: change.before.map(|(bytes, _)| bytes),
+                after: change.after.map(String::into_bytes),
+            });
+        }
+        Ok((format!("Patch applied to {} file(s).", recorded.len()), recorded))
     }
 
     fn install<'a>(&self, changes: &[Change<'a>], created: &mut Vec<(Dir, &'a str)>) -> Result<()> {

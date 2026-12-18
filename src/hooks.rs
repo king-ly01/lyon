@@ -31,16 +31,28 @@ const REFUSED: &str = "hooks 配置必须是单链接的常规文件";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HookEvent {
+    SessionStart,
+    UserPromptSubmit,
     PreTool,
     PostTool,
+    PreCompact,
+    Stop,
 }
 
 impl HookEvent {
     fn name(self) -> &'static str {
         match self {
+            Self::SessionStart => "session_start",
+            Self::UserPromptSubmit => "user_prompt_submit",
             Self::PreTool => "pre_tool",
             Self::PostTool => "post_tool",
+            Self::PreCompact => "pre_compact",
+            Self::Stop => "stop",
         }
+    }
+
+    fn requires_tool(self) -> bool {
+        matches!(self, Self::PreTool | Self::PostTool)
     }
 }
 
@@ -61,10 +73,15 @@ impl Hook {
         {
             return Err(format!("未知字段 {key}"));
         }
+        let tool = match object.get("tool") {
+            Some(v) => text(Some(v), "tool", TOOL_LIMIT)?,
+            None if !event.requires_tool() => "*".into(),
+            None => return Err("tool 必须是字符串".into()),
+        };
         Ok(Self {
             cwd: None,
             event,
-            tool: text(object.get("tool"), "tool", TOOL_LIMIT)?,
+            tool,
             command: text(object.get("command"), "command", COMMAND_LIMIT)?,
         })
     }
@@ -129,16 +146,27 @@ impl Hooks {
         let object = value
             .as_object()
             .ok_or_else(|| format!("{INVALID}：顶层必须是对象"))?;
-        if let Some(key) = object
-            .keys()
-            .find(|key| !matches!(key.as_str(), "pre_tool" | "post_tool"))
-        {
+        if let Some(key) = object.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "session_start"
+                    | "user_prompt_submit"
+                    | "pre_tool"
+                    | "post_tool"
+                    | "pre_compact"
+                    | "stop"
+            )
+        }) {
             return Err(format!("{INVALID}：未知键 {key}").into());
         }
         let mut hooks = Vec::new();
         for (key, event) in [
+            ("session_start", HookEvent::SessionStart),
+            ("user_prompt_submit", HookEvent::UserPromptSubmit),
             ("pre_tool", HookEvent::PreTool),
             ("post_tool", HookEvent::PostTool),
+            ("pre_compact", HookEvent::PreCompact),
+            ("stop", HookEvent::Stop),
         ] {
             let Some(list) = object.get(key) else {
                 continue;
@@ -193,7 +221,7 @@ impl Hooks {
         for hook in self
             .hooks
             .iter()
-            .filter(|hook| hook.event == event && hook.tool == tool)
+            .filter(|hook| hook.event == event && (hook.tool == "*" || hook.tool == tool))
         {
             if let Some(reason) = execute(SHELL, hook, tool, input.clone()).await {
                 return Some(crate::progress::redact(&reason, key));

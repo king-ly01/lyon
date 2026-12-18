@@ -935,12 +935,30 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             Ok(crate::t!("已分叉：{new}", new = new))
         }
         "/undo" => {
-            rt.block_on(store.undo(id()?))?;
-            Ok(crate::t!("已撤销最后一轮对话").into())
+            let sid = id()?.to_owned();
+            rt.block_on(store.undo(&sid))?;
+            let files = chat.engine.undo_files(&sid)?;
+            if files > 0 {
+                Ok(format!(
+                    "{} ({files} files)",
+                    crate::t!("已撤销最后一轮对话")
+                ))
+            } else {
+                Ok(crate::t!("已撤销最后一轮对话").into())
+            }
         }
         "/redo" => {
-            rt.block_on(store.redo(id()?))?;
-            Ok(crate::t!("已重做一轮对话").into())
+            let sid = id()?.to_owned();
+            rt.block_on(store.redo(&sid))?;
+            let files = chat.engine.redo_files(&sid)?;
+            if files > 0 {
+                Ok(format!(
+                    "{} ({files} files)",
+                    crate::t!("已重做一轮对话")
+                ))
+            } else {
+                Ok(crate::t!("已重做一轮对话").into())
+            }
         }
         "/memory" => rt.block_on(store.recall(arg)),
         "/remember" | "/forget" if settings.execution == Execution::Plan => {
@@ -1150,14 +1168,28 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         }
         "/diff" => {
             tools(chat)?;
-            Ok(format!(
-                "{}{}",
-                git(&settings.root, &["status", "-sb"])?,
-                git(
-                    &settings.root,
-                    &["diff", "--stat", "--no-ext-diff", "--no-textconv"]
-                )?
-            ))
+            let status = git(&settings.root, &["status", "-sb"])?;
+            let stat = git(
+                &settings.root,
+                &["diff", "--stat", "--no-ext-diff", "--no-textconv"],
+            )?;
+            let patch = git(&settings.root, &["diff", "--no-ext-diff", "--no-textconv"])?;
+            let mut out = format!("{status}{stat}");
+            if !patch.trim().is_empty() {
+                const MAX_DIFF_LINES: usize = 160;
+                let lines: Vec<&str> = patch.lines().collect();
+                out.push('\n');
+                if lines.len() > MAX_DIFF_LINES {
+                    out.push_str(&lines[..MAX_DIFF_LINES].join("\n"));
+                    out.push_str(&format!(
+                        "\n… ({} more diff lines omitted)\n",
+                        lines.len() - MAX_DIFF_LINES
+                    ));
+                } else {
+                    out.push_str(&patch);
+                }
+            }
+            Ok(out)
         }
         "/pin" | "/unpin" => pin(chat, name == "/pin", arg),
         "/worktrees" => worktrees(&settings.root, Some(store.directory()), arg),
@@ -1688,8 +1720,7 @@ mod tests {
                 &crate::model::Usage {
                     prompt: 30,
                     completion: 15,
-                    total: 45,
-                },
+                    total: 45, ..Default::default() },
                 12
             ),
             "3 轮 · 90 字符 · 输入 30 tokens · 输出 15 tokens · 合计 45 tokens（本次运行累计）· 已记录耗时 12 ms · 无计费单价"
@@ -1701,8 +1732,7 @@ mod tests {
                 &crate::model::Usage {
                     prompt: 30,
                     completion: 15,
-                    total: 0,
-                },
+                    total: 0, ..Default::default() },
                 12
             )
             .contains("合计 45 tokens")
@@ -2719,10 +2749,12 @@ mod tests {
         );
         // The session store stays outside the repository, or git would list it.
         let (rt, mut session) = chat_at(&root, &temp.join("sessions.db"))?;
-        assert_eq!(
-            execute(&mut session, "/diff", "", false)?,
-            "## master\n M file\n file | 1 +\n 1 file changed, 1 insertion(+)\n"
+        let diff_out = execute(&mut session, "/diff", "", false)?;
+        assert!(
+            diff_out.starts_with("## master\n M file\n file | 1 +\n 1 file changed, 1 insertion(+)\n"),
+            "unexpected /diff header: {diff_out}"
         );
+        assert!(diff_out.contains("+two"), "expected unified hunk in /diff: {diff_out}");
         drop(session);
         drop(rt);
 

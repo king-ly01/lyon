@@ -55,6 +55,7 @@ impl Event {
             }),
         };
         value["session"] = json!(session);
+        value["ts_ms"] = json!(crate::log::now_ms());
         value
     }
 }
@@ -279,13 +280,15 @@ mod tests {
 
     #[test]
     fn retry_event_serialises_without_extra_fields() {
+        let mut val = Event::Retry {
+            attempt: 1,
+            max: 2,
+            reason: "r".into(),
+        }
+        .json("s");
+        assert!(val.as_object_mut().unwrap().remove("ts_ms").and_then(|v| v.as_u64()).is_some());
         assert_eq!(
-            Event::Retry {
-                attempt: 1,
-                max: 2,
-                reason: "r".into(),
-            }
-            .json("s"),
+            val,
             json!({"type":"retry","attempt":1,"max":2,"reason":"r","session":"s"})
         );
     }

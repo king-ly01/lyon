@@ -44,6 +44,33 @@ type Version = (u64, u64, u64);
 pub(crate) struct UpdateNotice {
     pub latest_version: String,
     pub recommended: bool,
+    pub notes: String,
+}
+
+fn summarize_release_notes(body: &str) -> String {
+    let mut lines = Vec::new();
+    let mut chars = 0usize;
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || (trimmed.starts_with("<!--") && trimmed.ends_with("-->")) || trimmed.starts_with("min_version") {
+            continue;
+        }
+        let clean: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .take(120)
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if chars + clean.chars().count() > 480 || lines.len() >= 6 {
+            lines.push("…".to_owned());
+            break;
+        }
+        chars += clean.chars().count();
+        lines.push(clean);
+    }
+    lines.join("\n")
 }
 
 fn cache_path() -> Result<PathBuf> {
@@ -149,7 +176,7 @@ async fn startup_at(
             "checked_at": now,
             "latest_version": latest,
             "skipped_version": current_cache["skipped_version"].as_str().and_then(version_text),
-            "notice": body.lines().next().unwrap_or_default().trim(),
+            "notice": summarize_release_notes(body),
             "min_version": min_version,
         });
         platform::atomic_config(path, &serde_json::to_vec(&cache).ok()?).ok()?;
@@ -162,9 +189,14 @@ async fn startup_at(
         .and_then(parse_version)
         .is_some_and(|min| current < min);
     let skipped = cache["skipped_version"].as_str().and_then(parse_version) == Some(latest);
+    let notes = cache["notice"]
+        .as_str()
+        .map(summarize_release_notes)
+        .unwrap_or_default();
     (latest > current && (recommended || !skipped)).then(|| UpdateNotice {
         latest_version: latest_version.to_owned(),
         recommended,
+        notes,
     })
 }
 

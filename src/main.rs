@@ -1,5 +1,6 @@
 mod agents;
 mod broker;
+mod browser;
 mod cluster;
 mod commands;
 mod commands_catalog;
@@ -8,6 +9,7 @@ mod engine;
 mod history;
 mod hooks;
 mod i18n;
+mod log;
 mod mcp;
 mod model;
 mod permissions;
@@ -254,6 +256,12 @@ struct Args {
     /// 执行模式，plan 只提供只读能力
     #[arg(long = "mode", value_enum, default_value = "auto")]
     execution: Execution,
+    /// 沙箱隔离策略：workspace-write、read-only 或 off
+    #[arg(long, value_enum)]
+    sandbox: Option<sandbox::SandboxPolicy>,
+    /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
+    #[arg(short = 'C', long = "cd")]
+    workdir: Option<PathBuf>,
     /// 单轮回答的输出格式
     #[arg(long, value_enum, default_value = "text", requires = "prompt")]
     output_format: Output,
@@ -261,7 +269,13 @@ struct Args {
 
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
     if let Some(profile) = &args.profile {
-        return profiles::resolve(profile).map(Some);
+        let mut model = profiles::resolve(profile)?;
+        if let Some(base) = &args.base_url {
+            model = model::Model::new(base, model.key.clone(), args.model.as_deref().unwrap_or(&model.name))?;
+        } else if let Some(name) = &args.model {
+            model.name = name.clone();
+        }
+        return Ok(Some(model));
     }
     match (&args.base_url, &args.model) {
         (Some(base), Some(name)) => {
@@ -295,13 +309,21 @@ fn permission_cli(args: &Args) -> permissions::Change {
         shell: (args.allow_shell || skip).then_some(permissions::Level::Allow),
         web: (args.allow_web || skip).then_some(permissions::Level::Allow),
         mcp: skip.then_some(permissions::Level::Allow),
-        sandbox: None,
+        sandbox: args.sandbox,
     }
 }
 
 fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
+    if let Some(dir) = &args.workdir {
+        std::env::set_current_dir(dir)
+            .map_err(|e| format!("无法切换工作目录 {}: {e}", dir.display()))?;
+    }
+    log::info(
+        "startup",
+        serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "cwd": std::env::current_dir().ok().map(|p| p.display().to_string())}),
+    );
     if args.dangerously_skip_permissions {
         args.allow_read = true;
         args.allow_write = true;
@@ -586,6 +608,7 @@ fn clean(text: &str) -> String {
 }
 
 async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(String, String)> {
+    let started = std::time::Instant::now();
     if prompt.trim().is_empty() {
         return Err(crate::t!("输入不能为空").into());
     }
@@ -620,7 +643,40 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
     });
     chat.engine.clear_tasks(&id);
     output?;
-    let text = clean(&answer?);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let usage = chat.engine.usage().await;
+    let model_name = chat.engine.model_name();
+    let text = match answer {
+        Ok(t) => clean(&t),
+        Err(err) => {
+            let msg = err.to_string();
+            log::error(
+                "turn_failed",
+                serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "error": msg}),
+            );
+            if matches!(format, Some(Output::Json | Output::StreamJson)) {
+                let _ = writeln!(
+                    io::stdout(),
+                    "{}",
+                    serde_json::json!({
+                        "type": "error",
+                        "session": id,
+                        "ok": false,
+                        "model": model_name,
+                        "elapsed_ms": elapsed_ms,
+                        "usage": usage.to_json(),
+                        "message": msg,
+                        "ts_ms": log::now_ms(),
+                    })
+                );
+            }
+            return Err(err);
+        }
+    };
+    log::info(
+        "turn_completed",
+        serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "usage": usage.to_json()}),
+    );
     if format == Some(Output::Text) {
         writeln!(io::stdout())?;
     }
@@ -628,7 +684,16 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
         writeln!(
             io::stdout(),
             "{}",
-            serde_json::json!({"type":"result","session":id,"text":text})
+            serde_json::json!({
+                "type": "result",
+                "session": id,
+                "ok": true,
+                "model": model_name,
+                "elapsed_ms": elapsed_ms,
+                "usage": usage.to_json(),
+                "text": text,
+                "ts_ms": log::now_ms(),
+            })
         )?;
     }
     Ok((id, text))

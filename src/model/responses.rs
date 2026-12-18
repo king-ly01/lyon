@@ -73,7 +73,7 @@ pub(super) fn convert(
         body["prompt_cache_key"] = json!(key);
     }
     if effort != crate::Effort::None {
-        body["reasoning"] = json!({"effort":crate::label(effort)});
+        body["reasoning"] = json!({"effort":crate::label(effort),"summary":"auto"});
     }
     if !tools.is_empty() {
         let mut flat = Vec::new();

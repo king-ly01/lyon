@@ -53,12 +53,23 @@ pub struct Usage {
     pub prompt: u64,
     pub completion: u64,
     pub total: u64,
+    pub cached: u64,
+    pub reasoning: u64,
 }
 
 impl Usage {
     /// Reads an OpenAI-style `usage` object; anything else is not a usage report.
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
         value.as_object()?;
+        let cached = value["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| value["input_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| value["cache_read_input_tokens"].as_u64())
+            .unwrap_or(0);
+        let reasoning = value["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .or_else(|| value["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .unwrap_or(0);
         Some(Self {
             prompt: value["prompt_tokens"]
                 .as_u64()
@@ -69,6 +80,8 @@ impl Usage {
                 .or_else(|| value["output_tokens"].as_u64())
                 .unwrap_or(0),
             total: value["total_tokens"].as_u64().unwrap_or(0),
+            cached,
+            reasoning,
         })
     }
 
@@ -85,12 +98,24 @@ impl Usage {
         self.prompt == 0 && self.completion == 0 && self.total == 0
     }
 
+    pub fn to_json(self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt,
+            "cached_tokens": self.cached,
+            "completion_tokens": self.completion,
+            "reasoning_tokens": self.reasoning,
+            "total_tokens": self.total(),
+        })
+    }
+
     /// Sums two reports; a total either side omitted is taken from its parts.
     pub(crate) fn saturating_add(&self, other: &Self) -> Self {
         Self {
             prompt: self.prompt.saturating_add(other.prompt),
             completion: self.completion.saturating_add(other.completion),
             total: self.total().saturating_add(other.total()),
+            cached: self.cached.saturating_add(other.cached),
+            reasoning: self.reasoning.saturating_add(other.reasoning),
         }
     }
 }
@@ -223,8 +248,17 @@ impl HttpError {
     }
 
     fn transient(&self) -> bool {
+        let rate_limited = matches!(
+            self.code.as_deref(),
+            Some(
+                "upstream_rate_limit_exceeded"
+                    | "rate_limit_exceeded"
+                    | "too_many_requests"
+                    | "overloaded"
+            )
+        );
         matches!(self.status, 429 | 502 | 503 | 504)
-            && self.retryable != Some(false)
+            && (self.retryable != Some(false) || rate_limited)
             && !self.quota_restricted()
     }
 }
@@ -302,7 +336,7 @@ impl Model {
             Api::Responses => "responses",
         };
         url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
-        let client = build_client(&url, key.is_some(), no_proxy, Duration::from_secs(300))?;
+        let client = build_streaming_client(&url, key.is_some(), no_proxy, Duration::from_secs(120))?;
         Ok(Self {
             api,
             api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -695,6 +729,28 @@ fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
         return Err("authenticated remote model endpoints require HTTPS".into());
     }
     Ok(())
+}
+
+fn build_streaming_client(
+    url: &Url,
+    authenticated: bool,
+    no_proxy: bool,
+    idle_read_timeout: Duration,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(idle_read_timeout);
+    if no_proxy || (authenticated && url.scheme() == "http") {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| "could not initialize model client".into())
 }
 
 fn build_client(
@@ -1139,8 +1195,7 @@ mod tests {
                 Usage {
                     prompt: 3,
                     completion: 2,
-                    total: 6
-                }
+                    total: 6, ..Default::default() }
             );
             assert_eq!(
                 message,
@@ -2217,8 +2272,7 @@ mod tests {
         let expected = Usage {
             prompt: 12,
             completion: 7,
-            total: 19,
-        };
+            total: 19, ..Default::default() };
         let plain = event(json!({"content":"ok"}), json!("stop"));
         let streams = [
             format!("{plain}data: [DONE]\n\n"),
@@ -2282,8 +2336,7 @@ mod tests {
             Usage {
                 prompt: 3,
                 completion: 4,
-                total: 0
-            }
+                total: 0, ..Default::default() }
             .total(),
             7
         );
@@ -2294,8 +2347,7 @@ mod tests {
             Usage {
                 prompt: 24,
                 completion: 14,
-                total: 38
-            }
+                total: 38, ..Default::default() }
         );
     }
 

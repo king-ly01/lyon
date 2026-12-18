@@ -62,6 +62,14 @@ struct ExtraDir {
     dir: Arc<Dir>,
 }
 
+/// A single file mutation recorded during a turn for `/undo` and `/redo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tools {
     root: Arc<Dir>,
@@ -73,6 +81,7 @@ pub struct Tools {
     shell: bool,
     sandbox: SandboxPolicy,
     web: bool,
+    browser: Arc<crate::browser::Browser>,
 }
 
 /// How a `grep_search` query is matched against each line: as a regular expression when
@@ -154,6 +163,7 @@ impl Tools {
             shell,
             sandbox: SandboxPolicy::default(),
             web: false,
+            browser: Arc::new(crate::browser::Browser::new()),
         })
     }
 
@@ -286,6 +296,19 @@ impl Tools {
                 json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768}}),
                 json!(["url"]),
             ));
+            specs.push((
+                "browser",
+                "Control a stateful headless Chromium browser via CDP. Actions: navigate (url), text (optional selector), click (selector), type (selector, text), eval (js), screenshot (optional path, default screenshot.png).",
+                json!({
+                    "action": {"type": "string", "enum": ["navigate", "text", "click", "type", "eval", "screenshot"]},
+                    "url": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "text": {"type": "string"},
+                    "js": {"type": "string"},
+                    "path": {"type": "string"}
+                }),
+                json!(["action"]),
+            ));
         }
         if self.write {
             specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
@@ -319,11 +342,19 @@ impl Tools {
     }
 
     pub async fn call(&self, name: &str, args: &str) -> crate::Result<String> {
+        self.call_recording(name, args).await.map(|(out, _)| out)
+    }
+
+    pub async fn call_recording(
+        &self,
+        name: &str,
+        args: &str,
+    ) -> crate::Result<(String, Vec<FileChange>)> {
         let allowed = match name {
             "read_file" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
             "write_file" | "edit_file" | "apply_patch" => self.write,
             "shell" => self.shell,
-            "web_fetch" | "web_search" => self.web,
+            "web_fetch" | "web_search" | "browser" => self.web,
             _ => return Err("unknown tool".into()),
         };
         if !allowed {
@@ -333,10 +364,13 @@ impl Tools {
         let object = args.as_object().ok_or("arguments must be an object")?;
         validate(name, object)?;
         if name == "web_search" {
-            return self.web_search(&args).await;
+            return Ok((self.web_search(&args).await?, Vec::new()));
         }
         if name == "web_fetch" {
-            return self.web_fetch(&args).await;
+            return Ok((self.web_fetch(&args).await?, Vec::new()));
+        }
+        if name == "browser" {
+            return Ok((self.browser_call(&args).await?, Vec::new()));
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
@@ -345,24 +379,62 @@ impl Tools {
                     .as_u64()
                     .unwrap_or(SHELL_TIMEOUT.as_secs()),
             );
-            return self
-                .run_shell(args["command"].as_str().unwrap(), timeout)
-                .await;
+            return Ok((
+                self.run_shell(args["command"].as_str().unwrap(), timeout)
+                    .await?,
+                Vec::new(),
+            ));
         }
         let permit = FILE_SLOTS.acquire().await?;
         if matches!(name, "write_file" | "edit_file" | "apply_patch")
             && tokio::runtime::Handle::current().runtime_flavor()
                 == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            return tokio::task::block_in_place(|| self.file_call(name, &args));
+            return tokio::task::block_in_place(|| self.file_call_recording(name, &args));
         }
         let this = self.clone();
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            this.file_call(&name, &args)
+            this.file_call_recording(&name, &args)
         })
         .await?
+    }
+
+    pub(super) fn normalize_path(&self, path: &str) -> crate::Result<String> {
+        let (_, parts, prefix) = self.locate(path, false)?;
+        let joined = parts.join("/");
+        Ok(format!("{prefix}{joined}"))
+    }
+
+    /// Restores a file to `content` (`Some(bytes)` writes it atomically; `None` removes it).
+    pub fn apply_file_state(&self, path: &str, content: Option<&[u8]>) -> crate::Result<()> {
+        match content {
+            Some(bytes) => {
+                let (dir, name) = self.parent(path, true, false)?;
+                let _lock = dir.lock()?;
+                let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
+                dir.write(&name, bytes, mode)?;
+            }
+            None => {
+                let (dir, name) = match self.parent(path, false, false) {
+                    Ok(pair) => pair,
+                    Err(e)
+                        if platform::refusal(e.as_ref()) == Some(platform::Refusal::Missing) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                let _lock = dir.lock()?;
+                if let Err(e) = dir.remove(&name)
+                    && platform::refusal(e.as_ref()) != Some(platform::Refusal::Missing)
+                {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn parts(path: &str) -> crate::Result<Vec<&str>> {
@@ -488,38 +560,71 @@ impl Tools {
         matches.into_iter().map(|(_, path)| path).collect()
     }
 
-    fn file_call(&self, tool: &str, args: &Value) -> crate::Result<String> {
+    fn file_call_recording(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> crate::Result<(String, Vec<FileChange>)> {
         let text = |key: &str| args[key].as_str().unwrap();
         match tool {
-            "apply_patch" => return self.apply_patch(text("patch")),
-            "load_skill" => return crate::context::load_skill(self, text("name")),
-            "find_files" => return self.find_files(text("pattern")),
+            "apply_patch" => return self.apply_patch_recording(text("patch")),
+            "load_skill" => return Ok((crate::context::load_skill(self, text("name"))?, Vec::new())),
+            "find_files" => return Ok((self.find_files(text("pattern"))?, Vec::new())),
             "grep_search" => {
-                return self.grep_search(
-                    text("query"),
-                    args["path"].as_str(),
-                    args["case_insensitive"].as_bool().unwrap_or(false),
-                    args["regex"].as_bool().unwrap_or(true),
-                );
+                return Ok((
+                    self.grep_search(
+                        text("query"),
+                        args["path"].as_str(),
+                        args["case_insensitive"].as_bool().unwrap_or(false),
+                        args["regex"].as_bool().unwrap_or(true),
+                    )?,
+                    Vec::new(),
+                ));
             }
             "write_file" => {
                 let content = text("content");
                 if content.len() > WRITE_LIMIT {
                     return Err("file exceeds write limit".into());
                 }
-                let (dir, name) = self.parent(text("path"), true, false)?;
+                let raw_path = text("path");
+                let norm = self.normalize_path(raw_path)?;
+                let (dir, name) = self.parent(raw_path, true, false)?;
                 let _lock = dir.lock()?;
-                let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
+                let (before, mode) = match dir.open_file(&name)? {
+                    Some((file, mode)) => {
+                        let (bytes, over) = read_up_to(&file, WRITE_LIMIT)?;
+                        let before = if over { None } else { Some(bytes) };
+                        (before, Some(mode))
+                    }
+                    None => (None, None),
+                };
                 dir.write(&name, content.as_bytes(), mode)?;
-                return Ok("File written.".into());
+                return Ok((
+                    "File written.".into(),
+                    vec![FileChange {
+                        path: norm,
+                        before,
+                        after: Some(content.as_bytes().to_vec()),
+                    }],
+                ));
             }
             _ => (),
         }
-        let (dir, name) = self.parent(text("path"), false, tool != "edit_file")?;
+        let raw_path = text("path");
+        let (dir, name) = self.parent(raw_path, false, tool != "edit_file")?;
         match tool {
             "edit_file" => {
+                let norm = self.normalize_path(raw_path)?;
                 let _lock = dir.lock()?;
-                self.edit(&dir, &name, args)
+                let (msg, before, after) = self.edit(&dir, &name, args)?;
+                Ok((
+                    msg,
+                    vec![FileChange {
+                        path: norm,
+                        before: Some(before),
+                        after: Some(after),
+                    }],
+                ))
             }
             "list_dir" => {
                 let dir = dir.child(&name)?;
@@ -533,7 +638,7 @@ impl Tools {
                     }
                     names.push(name);
                 }
-                json_list(&mut names)
+                Ok((json_list(&mut names)?, Vec::new()))
             }
             "read_file" => {
                 let Some((file, _)) = dir.open_file(&name)? else {
@@ -543,13 +648,16 @@ impl Tools {
                 let end = args["end_line"].as_u64();
                 // Every text read is numbered `1: ...`, so an edit or a follow-up range
                 // can quote the same line numbers the model already saw.
-                numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))
+                Ok((
+                    numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))?,
+                    Vec::new(),
+                ))
             }
             _ => Err("unknown tool".into()),
         }
     }
 
-    fn edit(&self, dir: &Dir, name: &str, args: &Value) -> crate::Result<String> {
+    fn edit(&self, dir: &Dir, name: &str, args: &Value) -> crate::Result<(String, Vec<u8>, Vec<u8>)> {
         let edits: Vec<(&str, &str)> = match args.get("edits") {
             Some(Value::Array(edits)) => edits
                 .iter()
@@ -572,23 +680,52 @@ impl Tools {
         if over {
             return Err("file exceeds edit limit".into());
         }
+        let before = bytes.clone();
         let mut content = String::from_utf8(bytes)?;
         for (index, &(target, replacement)) in edits.iter().enumerate() {
             let first = content.find(target);
             if first.is_none() || first != content.rfind(target) {
                 let found = if first.is_none() { "0" } else { "at least 2" };
-                let snippet: String = target
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(60)
-                    .collect();
-                return Err(format!(
+                let first_line = target.lines().next().unwrap_or("");
+                let snippet: String = first_line.chars().take(60).collect();
+                let mut msg = format!(
                     "edit {}: target {snippet:?} found {found} times, expected exactly 1",
                     index + 1
-                )
-                .into());
+                );
+                if first.is_none() {
+                    let needle = first_line.trim();
+                    if !needle.is_empty() {
+                        let best = content
+                            .lines()
+                            .enumerate()
+                            .filter_map(|(i, line)| {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    return None;
+                                }
+                                let score = if trimmed == needle {
+                                    1000usize
+                                } else if trimmed.contains(needle) || needle.contains(trimmed) {
+                                    500usize
+                                } else {
+                                    needle
+                                        .split_whitespace()
+                                        .filter(|tok| tok.len() >= 3 && trimmed.contains(tok))
+                                        .count()
+                                        * 10
+                                };
+                                (score > 0).then_some((score, i + 1, line))
+                            })
+                            .max_by_key(|(score, _, _)| *score);
+                        if let Some((_, lineno, line)) = best {
+                            let preview: String = line.chars().take(100).collect();
+                            msg.push_str(&format!(
+                                "; nearest line L{lineno}: {preview:?} (check exact indentation/whitespace or call read_file around line {lineno})"
+                            ));
+                        }
+                    }
+                }
+                return Err(msg.into());
             }
             let offset = first.unwrap();
             content.replace_range(offset..offset + target.len(), replacement);
@@ -597,7 +734,7 @@ impl Tools {
             }
         }
         dir.write(name, content.as_bytes(), Some(mode))?;
-        Ok("File edited.".into())
+        Ok(("File edited.".into(), before, content.into_bytes()))
     }
 
     fn find_files(&self, pattern: &str) -> crate::Result<String> {
@@ -1140,6 +1277,16 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "load_skill" => (&["name"], &[]),
         "web_search" => (&["query"], &[("max_results", Kind::Line)]),
         "web_fetch" => (&["url"], &[("max_chars", Kind::Chars)]),
+        "browser" => (
+            &["action"],
+            &[
+                ("url", Kind::Text),
+                ("selector", Kind::Text),
+                ("text", Kind::Text),
+                ("js", Kind::Text),
+                ("path", Kind::Text),
+            ],
+        ),
         _ => return Err("unknown tool".into()),
     };
     for key in args.keys() {
@@ -1212,6 +1359,51 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "web_fetch" if text("url").is_empty() => {
             return Err("web_fetch: url must not be empty".into());
         }
+        "browser" => match text("action") {
+            "navigate" => {
+                if args.get("url").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    return Err("browser: navigate requires a non-empty url".into());
+                }
+            }
+            "text" => {}
+            "click" => {
+                if args
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err("browser: click requires a non-empty selector".into());
+                }
+            }
+            "type" => {
+                if args
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err("browser: type requires a non-empty selector".into());
+                }
+                if args.get("text").and_then(Value::as_str).is_none() {
+                    return Err("browser: type requires text".into());
+                }
+            }
+            "eval" => {
+                if args.get("js").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    return Err("browser: eval requires non-empty js".into());
+                }
+            }
+            "screenshot" => {
+                if args.get("path").and_then(Value::as_str).is_some_and(str::is_empty) {
+                    return Err("browser: screenshot path must not be empty".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "browser: unknown action {other:?} (expected navigate, text, click, type, eval, or screenshot)"
+                )
+                .into());
+            }
+        },
         _ => (),
     }
     Ok(())
@@ -1374,6 +1566,42 @@ fn strip_skills_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 impl Tools {
+    async fn browser_call(&self, args: &Value) -> crate::Result<String> {
+        let action = args["action"].as_str().unwrap_or("");
+        match action {
+            "navigate" => self.browser.navigate(args["url"].as_str().unwrap()).await,
+            "text" => {
+                self.browser
+                    .text(args.get("selector").and_then(Value::as_str))
+                    .await
+            }
+            "click" => self.browser.click(args["selector"].as_str().unwrap()).await,
+            "type" => {
+                self.browser
+                    .type_text(
+                        args["selector"].as_str().unwrap(),
+                        args["text"].as_str().unwrap(),
+                    )
+                    .await
+            }
+            "eval" => self.browser.eval(args["js"].as_str().unwrap()).await,
+            "screenshot" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("screenshot.png");
+                let png = self.browser.screenshot_png().await?;
+                let bytes = png.len();
+                let (dir, name) = self.parent(path, true, false)?;
+                let _lock = dir.lock()?;
+                let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
+                dir.write(&name, &png, mode)?;
+                Ok(format!("Screenshot saved to {path} ({bytes} bytes)"))
+            }
+            _ => Err("browser: unknown action".into()),
+        }
+    }
+
     /// Fetches a public HTTPS page: the host is resolved here, filtered, and pinned so the
     /// connection cannot be re-resolved to a private address.
     async fn web_fetch(&self, args: &Value) -> crate::Result<String> {
@@ -3689,6 +3917,7 @@ mod tests {
                 "load_skill",
                 "web_search",
                 "web_fetch",
+                "browser",
                 "apply_patch",
                 "write_file",
                 "edit_file",

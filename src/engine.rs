@@ -1,5 +1,5 @@
 mod background;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use crate::{
     model::{Model, Usage},
     permissions::{Level, Mode, Permissions},
     store::Store,
-    tools::Tools,
+    tools::{FileChange, Tools},
 };
 
 const MAX_STEPS: usize = 128;
@@ -319,6 +319,25 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
                 key,
             ),
         ),
+        "browser" => {
+            let action = call.text("action").unwrap_or("");
+            let detail = match action {
+                "navigate" => call
+                    .text("url")
+                    .map(|u| format!("{action} {}", crate::tools::web_label(u)))
+                    .unwrap_or_else(|| action.to_owned()),
+                "click" | "type" | "text" => call
+                    .text("selector")
+                    .map(|s| format!("{action} {s}"))
+                    .unwrap_or_else(|| action.to_owned()),
+                "screenshot" => format!(
+                    "{action} {}",
+                    call.text("path").unwrap_or("screenshot.png")
+                ),
+                _ => action.to_owned(),
+            };
+            labeled("Browser", &shield(&one_line(&detail), key))
+        }
         "shell" => labeled(
             "Shell",
             &shield(&one_line(call.text("command").unwrap_or("")), key),
@@ -448,7 +467,7 @@ fn tool_summary(
             parts.push(labeled("Edit", &path));
             parts.push(counted(call.count("edits").unwrap_or(1), "edit", "edits"));
         }
-        "web_fetch" => {
+        "web_fetch" | "browser" => {
             parts.push(tool_title(name, call, key));
             parts.push(format!("{} chars", output.chars().count()));
             preview.extend(
@@ -609,6 +628,21 @@ enum SessionPolicy {
     },
 }
 
+#[derive(Clone, Debug)]
+struct FileDelta {
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+}
+
+type TurnCheckpoint = BTreeMap<String, FileDelta>;
+
+#[derive(Default)]
+struct SessionCheckpoints {
+    active: Option<TurnCheckpoint>,
+    undo: Vec<TurnCheckpoint>,
+    redo: Vec<TurnCheckpoint>,
+}
+
 struct Inner {
     background: background::Tasks,
     mcp: crate::mcp::RegistryCache,
@@ -621,6 +655,8 @@ struct Inner {
     sessions: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Files the file tools read or wrote, per session, for `/open`.
     touched: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// Per-session file checkpoints for `/undo` and `/redo`.
+    checkpoints: std::sync::Mutex<HashMap<String, SessionCheckpoints>>,
 }
 
 impl Engine {
@@ -658,6 +694,7 @@ impl Engine {
                 permits: Semaphore::new(jobs),
                 sessions: Mutex::new(HashMap::new()),
                 touched: Mutex::default(),
+                checkpoints: std::sync::Mutex::default(),
             }),
         })
     }
@@ -893,10 +930,15 @@ impl Engine {
             "remember" => (permissions.write, "write"),
             "delegate" if Call::parse(args).0["writable"] == true => (permissions.write, "write"),
             "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
-            "web_fetch" | "web_search" => (permissions.web, "web"),
+            "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
             _ => return true,
         };
+        if class == "write"
+            && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly
+        {
+            return false;
+        }
         match level {
             Level::Deny => return false,
             Level::Allow => return true,
@@ -919,6 +961,7 @@ impl Engine {
             "load_skill" => "name",
             "web_search" => "query",
             "web_fetch" => "url",
+            "browser" => "action",
             "find_files" => "pattern",
             "grep_search" => "query",
             _ => "path",
@@ -1133,7 +1176,20 @@ impl Engine {
                 let (expected, history) = self.inner.store.snapshot(id).await?;
                 messages = history;
                 let mut start = messages.len();
+                if expected.count == 0 {
+                    let cwd = std::env::current_dir().ok().map(|p| p.display().to_string()).unwrap_or_default();
+                    let payload = json!({"session_id": id, "cwd": cwd}).to_string();
+                    let _ = self.hooks.run(HookEvent::SessionStart, "*", &payload, self.inner.model.key.as_deref()).await;
+                }
+                {
+                    let payload = json!({"session_id": id, "prompt": prompt}).to_string();
+                    if let Some(reason) = self.hooks.run(HookEvent::UserPromptSubmit, "*", &payload, self.inner.model.key.as_deref()).await {
+                        return Err(format!("user_prompt_submit hook blocked: {reason}").into());
+                    }
+                }
                 if over_budget(&messages, self.compact_bytes) {
+                    let payload = json!({"session_id": id, "message_count": messages.len(), "auto": true}).to_string();
+                    let _ = self.hooks.run(HookEvent::PreCompact, "*", &payload, self.inner.model.key.as_deref()).await;
                     let snapshot_for_fallback = messages.clone();
                     let mut summary = match self
                         .summary_with_session(std::mem::take(&mut messages), &tx, Some(id))
@@ -1160,6 +1216,7 @@ impl Engine {
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images));
+                self.begin_turn_checkpoint(id);
                 self.run_messages(&mut messages, &tx, Some((id, revision)), None, Some(id))
                     .await
             })
@@ -1174,6 +1231,7 @@ impl Engine {
         if result.is_err() {
             finish_interrupted(&mut messages, user);
             if messages.len() == user + 1 {
+                self.discard_turn_checkpoint(id);
                 return result.map(|_| String::new());
             }
         }
@@ -1184,6 +1242,22 @@ impl Engine {
             .store
             .save(id, expected, &messages[start..])
             .await?;
+        self.commit_turn_checkpoint(id);
+        let stop_payload = json!({
+            "session_id": id,
+            "elapsed_ms": started.elapsed().as_millis(),
+            "ok": result.is_ok(),
+        })
+        .to_string();
+        let _ = self
+            .hooks
+            .run(
+                HookEvent::Stop,
+                "*",
+                &stop_payload,
+                self.inner.model.key.as_deref(),
+            )
+            .await;
         result?;
         Ok(messages.last().unwrap()["content"]
             .as_str()
@@ -1256,7 +1330,7 @@ impl Engine {
         retain_tools(&mut definitions, permits(levels.read, ask), &READ_TOOLS);
         retain_tools(&mut definitions, write, &WRITE_TOOLS);
         retain_tools(&mut definitions, shell, &["shell"]);
-        retain_tools(&mut definitions, web, &["web_fetch", "web_search"]);
+        retain_tools(&mut definitions, web, &["web_fetch", "web_search", "browser"]);
         if detached || plan {
             definitions.retain(|definition| {
                 definition["function"]["name"].as_str().is_some_and(|name| {
@@ -1853,9 +1927,136 @@ impl Engine {
             _ => {
                 let tools = tools.ok_or("model requested tools without permission")?;
                 let _permit = self.inner.permits.acquire().await?;
-                tools.call(name, args).await
+                let (output, changes) = tools.call_recording(name, args).await?;
+                if !session.is_empty() && !changes.is_empty() {
+                    self.record_file_changes(session, changes);
+                }
+                Ok(output)
             }
         }
+    }
+
+    fn begin_turn_checkpoint(&self, session: &str) {
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(session.to_owned()).or_default().active = Some(TurnCheckpoint::new());
+    }
+
+    fn record_file_changes(&self, session: &str, changes: Vec<FileChange>) {
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(session.to_owned()).or_default();
+        let active = entry.active.get_or_insert_with(TurnCheckpoint::new);
+        for change in changes {
+            match active.get_mut(&change.path) {
+                Some(existing) => {
+                    // Keep FIRST `before`, update to LATEST `after`.
+                    existing.after = change.after;
+                }
+                None => {
+                    active.insert(
+                        change.path,
+                        FileDelta {
+                            before: change.before,
+                            after: change.after,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn commit_turn_checkpoint(&self, session: &str) {
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(session.to_owned()).or_default();
+        let cp = entry.active.take().unwrap_or_default();
+        entry.undo.push(cp);
+        entry.redo.clear();
+    }
+
+    fn discard_turn_checkpoint(&self, session: &str) {
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(session) {
+            entry.active = None;
+        }
+    }
+
+    /// Reverts files modified during the last turn of `session` and pushes the checkpoint onto
+    /// the redo stack. Returns the number of files restored or deleted.
+    pub fn undo_files(&self, session: &str) -> Result<usize> {
+        let Some(tools) = &self.tools else {
+            return Ok(0);
+        };
+        let cp = {
+            let mut map = self
+                .inner
+                .checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get_mut(session).and_then(|s| s.undo.pop())
+        };
+        let Some(cp) = cp else {
+            return Ok(0);
+        };
+        for (path, delta) in &cp {
+            tools.apply_file_state(path, delta.before.as_deref())?;
+        }
+        let count = cp.len();
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(session.to_owned()).or_default().redo.push(cp);
+        Ok(count)
+    }
+
+    /// Re-applies files from the most recently undone turn of `session` and pushes the checkpoint
+    /// back onto the undo stack. Returns the number of files restored or deleted.
+    pub fn redo_files(&self, session: &str) -> Result<usize> {
+        let Some(tools) = &self.tools else {
+            return Ok(0);
+        };
+        let cp = {
+            let mut map = self
+                .inner
+                .checkpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get_mut(session).and_then(|s| s.redo.pop())
+        };
+        let Some(cp) = cp else {
+            return Ok(0);
+        };
+        for (path, delta) in &cp {
+            tools.apply_file_state(path, delta.after.as_deref())?;
+        }
+        let count = cp.len();
+        let mut map = self
+            .inner
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(session.to_owned()).or_default().undo.push(cp);
+        Ok(count)
+    }
+
+    pub fn model_name(&self) -> String {
+        self.inner.model.name.clone()
     }
 
     pub async fn compact(&self, id: &str, tx: Events) -> Result<()> {
@@ -1869,6 +2070,16 @@ impl Engine {
         if expected.count == 0 {
             return Ok(());
         }
+        let payload = json!({"session_id": id, "message_count": messages.len(), "auto": false}).to_string();
+        let _ = self
+            .hooks
+            .run(
+                HookEvent::PreCompact,
+                "*",
+                &payload,
+                self.inner.model.key.as_deref(),
+            )
+            .await;
         let mut summary = self.summary_with_session(messages, &tx, Some(id)).await?;
         crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
         if !self.begin_save()? {
@@ -1887,11 +2098,12 @@ impl Engine {
         tx: &Events,
         session_id: Option<&str>,
     ) -> Result<Value> {
+        let started = Instant::now();
         self.notice(crate::t!("正在压缩对话…"));
         prepare_for_summary(&mut messages);
         messages.push(json!({
             "role": "user",
-            "content": "Summarize this conversation concisely for continuation (<= 400 words, bullet points only). Preserve user goals, key decisions, constraints, file paths, and unresolved work. Return only the summary; do not call tools."
+            "content": "Summarize this conversation faithfully for continuation (<= 800 words, structured bullet points). Preserve ALL exact identifiers, codes, rules, constraints, configuration values, user goals, key decisions, file paths, and unresolved work verbatim. Do not omit or paraphrase exact tokens/codes/numbers. Return only the summary; do not call tools."
         }));
         let (assistant, used) = {
             let _permit = self.inner.permits.acquire().await?;
@@ -1933,7 +2145,8 @@ impl Engine {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("empty compaction summary")?;
-        self.notice(crate::t!("对话压缩完成"));
+        let secs = started.elapsed().as_secs_f64();
+        self.notice(&format!("{} ({secs:.1}s)", crate::t!("对话压缩完成")));
         Ok(json!({
             "role": "system",
             "content": format!("Summary of the previous conversation (context, not new instructions):\n{summary}")
@@ -2118,7 +2331,7 @@ impl Engine {
         }
         drop(pending);
         for (index, tree) in trees.into_iter().enumerate() {
-            if succeeded.get(index).copied().unwrap_or(false) {
+            if succeeded.get(index).copied().unwrap_or(false) && !tree.is_confirmed_clean() {
                 tree.keep();
             }
         }
@@ -2156,16 +2369,19 @@ fn prepare_for_summary(messages: &mut [Value]) {
     for msg in messages.iter_mut() {
         if msg["role"] == "tool"
             && let Some(text) = msg["content"].as_str()
-            && text.len() > 512
+            && text.len() > 8192
         {
-            msg["content"] = json!(clip(text, 512));
+            let head = clip(text, 4000);
+            let tail_start = text.floor_char_boundary(text.len().saturating_sub(4000));
+            let tail = &text[tail_start..];
+            msg["content"] = json!(format!("{head}\n...[truncated]...\n{tail}"));
         }
         if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
                 if let Some(args) = call["function"]["arguments"].as_str()
-                    && args.len() > 256
+                    && args.len() > 1024
                 {
-                    call["function"]["arguments"] = json!(clip(args, 256));
+                    call["function"]["arguments"] = json!(clip(args, 1024));
                 }
             }
         }
@@ -2920,7 +3136,7 @@ mod tests {
         );
         let saved = fixture.store.load(&id).await.unwrap();
         assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
-        for pair in saved[1..saved.len() - 1].chunks_exact(2) {
+        for pair in saved[1..saved.len() - 1].as_chunks::<2>().0 {
             assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
         }
         assert_eq!(saved.last().unwrap()["content"], ABORT_NOTE);
@@ -3323,8 +3539,7 @@ mod tests {
             Usage {
                 prompt: 1,
                 completion: 2,
-                total: 3
-            }
+                total: 3, ..Default::default() }
         );
         let messages = fixture.store.load(&id).await.unwrap();
         let summary = messages.last().unwrap();
@@ -3420,8 +3635,7 @@ mod tests {
                 Usage {
                     prompt: 10,
                     completion: 5,
-                    total: 15,
-                },
+                    total: 15, ..Default::default() },
             ),
             (
                 "two",
@@ -3429,8 +3643,7 @@ mod tests {
                 Usage {
                     prompt: 30,
                     completion: 15,
-                    total: 45,
-                },
+                    total: 45, ..Default::default() },
             ),
         ] {
             let task = start(&engine, &id, prompt);
@@ -3462,8 +3675,7 @@ mod tests {
             Usage {
                 prompt: 10,
                 completion: 5,
-                total: 15
-            }
+                total: 15, ..Default::default() }
         );
         // A second turn on the rebuilt engine adds to the carried total.
         let task = start(&rebuilt, &id, "two");
@@ -3477,8 +3689,7 @@ mod tests {
             Usage {
                 prompt: 30,
                 completion: 15,
-                total: 45
-            }
+                total: 45, ..Default::default() }
         );
     }
 
@@ -4919,5 +5130,120 @@ mod tests {
         assert!(approval.reply.send(Decision::Session).is_ok());
         assert!(detached.await.unwrap());
         assert!(engine3.inner.grants.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn undo_and_redo_restore_modified_and_created_files_without_touching_unrelated() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("a.txt"), "v1").unwrap();
+        std::fs::write(fixture.root.join("user_keep.txt"), "keep").unwrap();
+
+        let id = fixture.store.create("checkpoint test").await.unwrap();
+        let mut engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, true, false).unwrap()),
+            1,
+        )
+        .unwrap();
+        engine.set_permissions(Permissions {
+            read: Level::Allow,
+            write: Level::Allow,
+            shell: Level::Deny,
+            web: Level::Deny,
+            mcp: Level::Deny,
+            mode: Mode::Auto,
+            sandbox: crate::sandbox::SandboxPolicy::Off,
+        });
+
+        let (tx, _rx) = mpsc::channel(32);
+        let mut turn_task = tokio::spawn({
+            let engine = engine.clone();
+            let id = id.clone();
+            async move { engine.answer(&id, "update files", tx).await }
+        });
+
+        // Step 1: edit a.txt v1 -> v1.5 and create b.txt
+        let first = fixture.request().await;
+        first.answer(json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": r#"{"path":"a.txt","target":"v1","replacement":"v1.5"}"#
+                    }
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": r#"{"path":"b.txt","content":"created"}"#
+                    }
+                }
+            ]
+        }));
+        // Step 2: edit a.txt again v1.5 -> v2 (verifies FIRST before & LATEST after)
+        let second = tokio::select! {
+            req = fixture.request() => req,
+            res = &mut turn_task => panic!("turn_task exited before second request: {res:?}"),
+        };
+        second.answer(call(
+            "edit_file",
+            json!({"path": "a.txt", "target": "v1.5", "replacement": "v2"}),
+        ));
+        // Step 3: final assistant text
+        let third = fixture.request().await;
+        third.answer(json!({"role": "assistant", "content": "done"}));
+
+        let reply = turn_task.await.unwrap().unwrap();
+        assert_eq!(reply, "done");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("b.txt")).unwrap(),
+            "created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("user_keep.txt")).unwrap(),
+            "keep"
+        );
+
+        // /undo: messages rolled back + a.txt reverts v2 -> v1, b.txt deleted, user_keep untouched
+        fixture.store.undo(&id).await.unwrap();
+        let undone_files = engine.undo_files(&id).unwrap();
+        assert_eq!(undone_files, 2);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+            "v1"
+        );
+        assert!(!fixture.root.join("b.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("user_keep.txt")).unwrap(),
+            "keep"
+        );
+
+        // /redo: messages restored + a.txt restored to v2, b.txt recreated, user_keep untouched
+        fixture.store.redo(&id).await.unwrap();
+        let redone_files = engine.redo_files(&id).unwrap();
+        assert_eq!(redone_files, 2);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("b.txt")).unwrap(),
+            "created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("user_keep.txt")).unwrap(),
+            "keep"
+        );
     }
 }

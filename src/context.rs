@@ -317,6 +317,7 @@ Lyon workspace guide:
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
 - Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
+- Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not retry rejected file tools; use `shell` when permitted or ask the user to attach the directory with `/add-dir <path>`.
 - Finish on evidence: once the requested changes are made and the build or tests you ran confirm them, stop. No extra review rounds, refactors or summaries nobody asked for. Keep new test suites focused and concise, and never pipe test commands through `tail` or `head` (pipes mask exit codes).
 
 ";
@@ -1746,7 +1747,7 @@ mod tests {
         assert_eq!(content.as_array().unwrap().len(), 2);
         assert_eq!(
             message(&tools, "hi", &["missing.png".into()]),
-            format!("hi\n\n[not attached: @missing.png: file does not exist]\n")
+            "hi\n\n[not attached: @missing.png: file does not exist]\n"
         );
         // A `-f` file that could not be read is reported to the model but not recorded as
         // attached; an `@mention` is recorded as the user typed it.

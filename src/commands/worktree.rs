@@ -107,7 +107,7 @@ impl Tree {
             self.location()
         ))
     }
-    fn is_confirmed_clean(&self) -> bool {
+    pub(crate) fn is_confirmed_clean(&self) -> bool {
         let Ok(status) = git(&self.path, &["status", "--porcelain", "--untracked-files=all"])
         else {
             return false;

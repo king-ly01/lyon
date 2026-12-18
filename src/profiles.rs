@@ -2304,7 +2304,7 @@ mod tests {
         );
         assert_eq!(first["model"], "test-model");
         assert_eq!(first["stream"], true);
-        assert_eq!(first["reasoning"], json!({"effort":"high"}));
+        assert_eq!(first["reasoning"], json!({"effort":"high","summary":"auto"}));
         assert!(first.get("messages").is_none() && first.get("reasoning_effort").is_none());
         assert_eq!(
             first["tools"],
