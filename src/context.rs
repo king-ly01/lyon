@@ -104,6 +104,11 @@ type ImageCheck = fn(&[u8]) -> bool;
 
 /// Explicit files first, then the `@mentions` of the prompt, each read once; the
 /// attachment limit counts across both and everything past it is reported as skipped.
+/// Max bare (un-`@`-prefixed) existing UTF-8 files silently inlined per turn to eliminate
+/// an extra `read_file` round-trip when the prompt names a workspace file directly.
+const BARE_ATTACHMENTS: usize = 2;
+const BARE_ATTACHMENT_LIMIT: usize = 16 * 1024;
+
 fn gather(root: &Tools, prompt: &str, files: &[String]) -> Gathered {
     let mut attached = Vec::new();
     let mut skipped = Vec::new();
@@ -121,6 +126,21 @@ fn gather(root: &Tools, prompt: &str, files: &[String]) -> Gathered {
             match attach(root, &path) {
                 Ok(content) => attached.push((path, content, explicit)),
                 Err(reason) => skipped.push((path, reason.to_string(), explicit)),
+            }
+        }
+    }
+    let mut bare_count = 0usize;
+    for path in bare_references_in(prompt, root) {
+        if attached.len() >= ATTACHMENTS || bare_count >= BARE_ATTACHMENTS {
+            break;
+        }
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(Attached::Text(text)) = attach(root, &path) {
+            if text.len() <= BARE_ATTACHMENT_LIMIT {
+                attached.push((path, Attached::Text(text), false));
+                bare_count += 1;
             }
         }
     }
@@ -316,11 +336,11 @@ Lyon workspace guide:
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
-- Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
+- Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it, and do not call read_file on files already attached in the user message. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
 - Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not retry rejected file tools; use `shell` when permitted or ask the user to attach the directory with `/add-dir <path>`.
 - Termination discipline: never stop with failing tests, unverified edits, or `pending`/`in_progress` items left in `update_tasks`. Conversely, if an external blocker (unreachable port, missing credential, upstream 403/503) is confirmed after 1-2 direct checks, stop immediately and report the exact blocker instead of looping.
-- Concise, high-signal output: keep new unit test suites compact and focused (~60-150 lines covering core paths and edge cases; never write 500-line test monoliths). For read-only code reviews or audits, reply directly with a crisp numbered list (line number, root cause, 1-3 line minimal fix) without multi-page essays or full-file rewrites unless explicitly requested.
-- Finish on evidence: once the requested changes are made and the build or tests you ran confirm them, stop. No extra review rounds, refactors or summaries nobody asked for. Never pipe test commands through `tail` or `head` (pipes mask exit codes).
+- Speed & minimal tokens: write clean, compact, idiomatic code with zero filler comments or verbose docstrings; keep new unit tests concise (~45-90 lines covering core paths and edge cases). For read-only reviews/audits, reply with a crisp numbered list (line, root cause, 1-3 line fix) and no essays.
+- Finish immediately on green: the instant all requirements are met and tests exit 0, stop. No extra review rounds, polish edits, or redundant re-runs—reply in at most 2 short lines (<= 40 words: files changed + test pass count). Never pipe test commands through `tail` or `head`.
 
 ";
 
@@ -925,6 +945,41 @@ fn references_in(prompt: &str, root: &Tools) -> Vec<String> {
         .collect()
 }
 
+fn bare_references_in(prompt: &str, root: &Tools) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in prompt.split_whitespace().take(128) {
+        if word.contains('@') || word.contains("://") {
+            continue;
+        }
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '!' | '?'
+                    | '，' | '。' | '！' | '？' | '；' | '（' | '）' | '【' | '】'
+            )
+        });
+        let trimmed = trimmed.trim_end_matches('.');
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('-')
+            || (!trimmed.contains('.') && !trimmed.contains('/'))
+        {
+            continue;
+        }
+        let Ok(parts) = Tools::parts(trimmed) else {
+            continue;
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        let norm = parts.join("/");
+        if matches!(root.open(&norm), Ok(Some(_))) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 fn reference(root: &Tools, mut path: &str) -> Option<String> {
     if path.starts_with('@') {
         return None;
@@ -1463,6 +1518,27 @@ mod tests {
         assert_eq!(reference(&tools, "..."), None);
         assert_eq!(reference(&tools, ")"), None);
         assert_eq!(reference(&tools, "@x"), None);
+    }
+
+    #[test]
+    fn bare_existing_files_are_silently_inlined_up_to_two_small_utf8_files() {
+        let root = Root::new();
+        let tools = root.tools();
+        root.write("SPEC.md", "spec body\n");
+        root.write("src/app.py", "print(1)\n");
+        root.write("third.txt", "third\n");
+        root.write("huge.txt", "x".repeat(BARE_ATTACHMENT_LIMIT + 1));
+        root.write("bin.dat", b"bad \xff bytes");
+
+        let out = inline(
+            &tools,
+            "Read `SPEC.md`, src/app.py, third.txt, huge.txt, bin.dat, and missing.py.",
+        );
+        assert!(out.contains("=== @SPEC.md ===\nspec body\n"));
+        assert!(out.contains("=== @src/app.py ===\nprint(1)\n"));
+        assert!(!out.contains("third.txt ==="));
+        assert!(!out.contains("not attached"));
+        assert_eq!(inline(&tools, "missing.py only"), "missing.py only");
     }
 
     #[test]
