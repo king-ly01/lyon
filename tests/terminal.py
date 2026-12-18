@@ -63,7 +63,7 @@ def check(mode):
 
         try:
             output = wait_prompt(master)
-            assert "███".encode() in output
+            assert "EDGE".encode() in output
             assert b"\x1b[94m" in output
             send("中文\x7f")
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))

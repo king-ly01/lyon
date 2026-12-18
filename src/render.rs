@@ -1,223 +1,241 @@
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
+use unicode_segmentation::UnicodeSegmentation;
+use std::sync::LazyLock;
+use regex::Regex;
 
-pub fn clip(text: &str, width: usize) -> &str {
-    let mut left = width;
-    for (i, c) in text.char_indices() {
-        let Some(n) = left.checked_sub(c.width().unwrap_or(0)) else {
-            return &text[..i];
-        };
-        left = n;
-    }
-    text
+pub fn clip(text:&str,width:usize)->&str {
+ let mut left=width;
+ for (i,c) in text.grapheme_indices(true){
+ let Some(n)=left.checked_sub(c.width()) else{return &text[..i]}; left=n;
+ } text
+}
+pub fn styled(text:&str,style:&str,color:bool)->String{
+ if color && !style.is_empty() && !text.is_empty(){format!("\x1b[{style}m{text}\x1b[0m")}else{text.to_owned()}
+}
+#[derive(Default,Clone,Copy,PartialEq)]
+pub enum Density {#[default] Rich,Compact,Plain}
+impl Density{
+ pub fn effective(self,w:usize)->Self{if w<24{Self::Plain}else if w<40 && self==Self::Rich{Self::Compact}else{self}}
+}
+const PALETTE:[[u8;5];13]=[[70,83,107,60,90],[149,163,188,146,90],[243,246,255,255,97],[101,242,208,86,96],[130,168,255,111,94],[167,139,250,141,95],[244,114,182,212,95],[112,227,168,79,92],[255,208,128,222,93],[255,133,147,210,91],[181,154,255,141,95],[98,221,251,81,96],[210,219,235,189,37]];
+pub fn paint(s:&str,i:usize,color:bool)->String{tint(s,PALETTE[i],color)}
+fn tint(s:&str,[r,g,b,n,a]:[u8;5],color:bool)->String{
+ if !color{return s.into()}
+ let ct=std::env::var("COLORTERM").unwrap_or_default();
+ let term=std::env::var("TERM").unwrap_or_default();
+ let code=if matches!(ct.as_str(),"truecolor"|"24bit")||term.contains("direct"){format!("38;2;{r};{g};{b}")}else if term.contains("256"){format!("38;5;{n}")}else{a.to_string()};
+ styled(s,&code,true)
+}
+fn middle(s:&str,n:usize)->String{
+ if s.width()<=n{return s.into()}
+ let a=clip(s,n/3);
+ let mut left=n-1-a.width();
+ let mut start=s.len();
+ for (i,g) in s.grapheme_indices(true).rev(){if g.width()>left{break} left-=g.width();start=i}
+ format!("{a}…{}",&s[start..])
+}
+pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&str,mode:&str)->String{
+ let clean=|s:&str|crate::clean(s).replace(['\t','\n']," ");
+ let (path,model,mode)=(clean(path),clean(model),clean(mode));
+ if width<24{return format!("{}\n",clip("LYON",width))}
+ if width<40{return format!("LYON  {}\n",middle(&path,width-6))}
+ let mini=width<76||compact;
+ let n=if mini{40}else{76};
+ let title=if mini{if sigil{"◥ ◤  L Y O N".into()}else{"╱╱ LYON".into()}}else{format!("Lyon {} / {}",env!("CARGO_PKG_VERSION"),if sigil{"SIGIL"}else{"EDGE"})};
+ let rail=|s:&str|paint(s,0,color);
+ let mut out=format!("{}{}{}\n",rail("╭─ "),paint(&title,3,color),rail(&format!(" {}╮","─".repeat(n-5-title.width()))));
+ let mut row=|art:&str,body:&str,ready:bool|{
+ let room=n-2-art.width()-if ready{8}else{0};
+ let body=clip(body,room);
+ out+=&rail("│");
+ for (x,c) in art.chars().enumerate(){
+ if c==' '{out.push(c);continue}
+ let mut p=PALETTE[if sigil{if matches!(c,'◥'|'◤'){3}else{4}}else{3+(x*3+20)/41}];
+ if !sigil{
+ let i=(x*3/41).min(2);
+ let t=x*3-i*41;
+ for j in 0..3{p[j]=((PALETTE[3+i][j] as usize*(41-t)+PALETTE[4+i][j] as usize*t+20)/41) as u8}
+ }
+ out+=&tint(&c.to_string(),p,color);
+ }
+ out+=body;out+=&" ".repeat(room-body.width());
+ if ready{out+=&paint("● ready ",7,color)}
+ out+=&rail("│\n");
+ };
+ if mini{
+ let info=if width>=56{format!("{} · {}",middle(&path,19),middle(&model,14))}else{middle(&path,36)};
+ row("",&format!(" {info}"),false);row(""," /model    /resume",true)
+ }else{
+ row("","",false);
+ let edge=["    ╱╱       ╲╲    ╱╱   ╱─────╲   ╷╲     ╷","   ╱╱         ╲╲  ╱╱   ╱╱     ╱╱  │ ╲╲   │","  ╱╱           ╲╲╱╱   ╱╱     ╱╱   │  ╲╲  │"," ╱╱             ╱╱   ╱╱     ╱╱    │   ╲╲ │"," ╰───────╱     ╱╱    ╲─────╱      ╵     ╲╵"];
+ let lion=["     ╱╲    ╱╲","    ╱  ╲──╱  ╲","    ╲  ◥  ◤  ╱","     ╲  ┬┬  ╱","      ╲─┴┴─╱"];
+ if sigil{
+ for (a,b) in lion.iter().zip(["L Y O N      /   AI Coding Agent".into(),model,middle(&path,53),"/model           /resume".into(),String::new()]).enumerate(){
+ row(&format!("{:18}",b.0),&b.1,a==4)
+ }
+ }else{
+ for (a,b) in edge.iter().zip(["AI Coding Agent".into(),model,middle(&path,26),mode,String::new()]){row(a,&format!("     {b}"),false)}
+ }
+ row("","",false);if !sigil{row("","   /model  选择模型     /resume  恢复会话",true)}
+ }
+ out+&rail(&format!("╰{}╯\n","─".repeat(n-2)))
 }
 
-pub fn styled(text: &str, style: &str, color: bool) -> String {
-    if color && !style.is_empty() && !text.is_empty() {
-        format!("\x1b[{style}m{text}\x1b[0m")
-    } else {
-        text.to_owned()
-    }
+fn highlight(s:&str,lang:&str,color:bool)->String{
+ if !color{return s.into()}
+ if lang=="diff"{return paint(s,match s.chars().next(){Some('+')=>7,Some('-')=>9,Some('@')=>4,_=>12},color)}
+ static TOKENS:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"//.*|#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*"#).unwrap());
+ let hash=matches!(lang,"py"|"python"|"bash"|"sh"|"toml"|"shell");
+ let mut out=String::new();let mut pos=0;
+ for m in TOKENS.find_iter(s){
+ out+=&s[pos..m.start()];pos=m.end();
+ let v=m.as_str();
+ let i=if (hash&&v.starts_with('#'))||(!hash&&v.starts_with("//")){1}
+ else if v.starts_with(['"','\'']){7}
+ else if v.as_bytes()[0].is_ascii_digit(){8}
+ else if "fn let mut use pub impl struct enum match if else while for in loop break continue return as mod const static async await move true false null nil func var type package import go defer range switch case default interface chan map select err def class from and or not is with try except pass lambda None True False self yield elif export function new this extends throw catch of echo then fi do done esac local set source printf exit readonly declare".split_whitespace().any(|k|k==v){10}
+ else if s[pos..].starts_with('('){11}
+ else if v.as_bytes()[0].is_ascii_uppercase()||matches!(v,"usize"|"i32"|"u64"|"int"|"string"|"bool"|"number"){4}
+ else{12};
+ out+=&paint(v,i,color)
+ }
+ out+&s[pos..]
 }
-
+pub fn cols(w:usize)->usize{match w{120.. =>104,96.. =>92,_=>w.saturating_sub(1)}}
 #[derive(Default)]
-pub struct Markdown {
-    pending: String,
-    fenced: bool,
-    body: Option<&'static str>,
-    bold: bool,
-    code: bool,
+pub struct Markdown{
+ pending:String,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
 }
-
-impl Markdown {
-    pub fn push(&mut self, text: &str, color: bool, width: usize) -> String {
-        let text = crate::clean(text);
-        if !color {
-            return text;
-        }
-        let mut out = String::new();
-        for part in text.split_inclusive('\n') {
-            let end = part.ends_with('\n');
-            self.pending
-                .push_str(&part.trim_end_matches('\n').replace('\t', "    "));
-            self.emit(&mut out, end, width);
-            if end {
-                out.push('\n');
-                self.body = None;
-                self.code = false;
-                self.bold = false;
-            }
-        }
-        out
-    }
-
-    pub fn finish(&mut self, width: usize) -> String {
-        let mut out = String::new();
-        if !self.pending.is_empty() {
-            self.emit(&mut out, true, width);
-        }
-        *self = Self::default();
-        out
-    }
-
-    fn emit(&mut self, out: &mut String, end: bool, width: usize) {
-        let mut text = self.pending.as_str();
-        if self.body.is_none() {
-            if !end
-                && ("```".starts_with(text)
-                    || text.starts_with("```")
-                    || (!self.fenced && ambiguous(text)))
-            {
-                return;
-            }
-            if let Some(lang) = text.strip_prefix("```") {
-                let tag = if self.fenced || lang.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("─ {} ", lang.trim())
-                };
-                out.push_str(&rule(&tag, width));
-                self.fenced = !self.fenced;
-                self.pending.clear();
-                return;
-            }
-            let style = if self.fenced {
-                out.push_str("  ");
-                "38;5;153"
-            } else if text == "---" {
-                out.push_str(&rule("", width));
-                self.pending.clear();
-                return;
-            } else if let Some(rest) = ["# ", "## ", "### "]
-                .iter()
-                .find_map(|p| text.strip_prefix(p))
-            {
-                text = rest;
-                "1;96"
-            } else if let Some(rest) = text.strip_prefix("> ") {
-                out.push_str(&styled("│ ", "2", true));
-                text = rest;
-                ""
-            } else if let Some(rest) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
-                out.push_str("  • ");
-                text = rest;
-                ""
-            } else {
-                if numbered(text) {
-                    out.push_str("  ");
-                }
-                ""
-            };
-            self.body = Some(style);
-        }
-        let base = self.body.unwrap();
-        if self.fenced {
-            out.push_str(&styled(text, base, true));
-            self.pending.clear();
-            return;
-        }
-        while !text.is_empty() {
-            if let Some(rest) = text.strip_prefix('`') {
-                self.code = !self.code;
-                text = rest;
-            } else if !self.code && text.starts_with("**") {
-                self.bold = !self.bold;
-                text = &text[2..];
-            } else if !end && !self.code && text == "*" {
-                break;
-            } else {
-                let n = text
-                    .char_indices()
-                    .skip(1)
-                    .find(|(_, c)| *c == '`' || (!self.code && *c == '*'))
-                    .map_or(text.len(), |(i, _)| i);
-                let style = if self.code {
-                    "36"
-                } else if self.bold && base.is_empty() {
-                    "1"
-                } else {
-                    base
-                };
-                out.push_str(&styled(&text[..n], style, true));
-                text = &text[n..];
-            }
-        }
-        self.pending.drain(..self.pending.len() - text.len());
-    }
-}
-
-fn ambiguous(s: &str) -> bool {
-    ["# ", "## ", "### ", "- ", "* ", "> ", "---"]
-        .iter()
-        .any(|p| p.starts_with(s) && (p.len() > s.len() || s == "---"))
-        || (s.len() <= 10
-            && s.strip_suffix('.')
-                .unwrap_or(s)
-                .bytes()
-                .all(|b| b.is_ascii_digit()))
-}
-
-fn numbered(s: &str) -> bool {
-    s.split_once(". ")
-        .is_some_and(|(n, _)| (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn rule(tag: &str, width: usize) -> String {
-    let width = width.saturating_sub(1);
-    let tag = clip(tag, width);
-    styled(
-        &format!("{tag}{}", "─".repeat(width.saturating_sub(tag.width()))),
-        "2",
-        true,
-    )
+impl Markdown{
+ pub fn push(&mut self,text:&str,color:bool,width:usize)->String{
+ let text=crate::clean(text);
+ if self.density.effective(width)==Density::Plain{return text}
+ self.color=color;
+ let mut out=String::new();
+ for part in text.split_inclusive('\n'){
+ self.pending.push_str(part.trim_end_matches('\n'));
+ if part.ends_with('\n'){let line=std::mem::take(&mut self.pending);self.emit(&mut out,&line.replace('\t',"    "),width)}
+ }
+ out
+ }
+ pub fn finish(&mut self,width:usize)->String{
+ let mut out=String::new();
+ if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);self.emit(&mut out,&s.replace('\t',"    "),width)}
+ self.flush(&mut out,width);
+ if self.lang.is_some(){self.emit(&mut out,"```",width)}
+ *self=Self::default();out
+ }
+ fn flush(&mut self,out:&mut String,width:usize){
+ let rows=std::mem::take(&mut self.table);
+ if rows.is_empty(){return}
+ if rows.len()<2||!rows[1].iter().all(|s|{let v=s.trim_matches(':');!v.is_empty()&&v.chars().all(|c|c=='-')}){
+ for row in rows{*out+=&format!("|{}|\n",row.join(" | "))}return
+ }
+ let count=rows.iter().map(Vec::len).max().unwrap();
+ let mut sizes=vec![0;count];let mut right=vec![false;count];
+ for (i,row) in rows.iter().enumerate(){for (j,v) in row.iter().enumerate(){
+ if i==1{right[j]=v.ends_with(':')}else{sizes[j]=sizes[j].max(v.width())}
+ }}
+ let compact=self.density.effective(width)!=Density::Rich;
+ let wide=sizes.iter().sum::<usize>()+count*3+1>cols(width);
+ let border=|a:&str,b:&str,c:&str|paint(&format!("{a}{}{c}\n",sizes.iter().map(|n|"─".repeat(n+2)).collect::<Vec<_>>().join(b)),0,self.color);
+ if !wide&&!compact{*out+=&border("╭","┬","╮")}
+ for (i,row) in rows.iter().enumerate(){
+ if i==1{if !wide&&!compact{*out+=&border("├","┼","┤")}continue}
+ if wide{if i>1{for(j,v)in row.iter().enumerate(){*out+=&format!("{}: {v}\n",rows[0].get(j).map_or("?",String::as_str))}}continue}
+ if compact{*out+=&row.join(" | ");out.push('\n');continue}
+ let bar=paint("│",0,self.color);*out+=&bar;
+ for(j,n)in sizes.iter().enumerate(){
+ let v=row.get(j).map_or("",String::as_str);
+ let pad=" ".repeat(n-v.width());
+ let cell=if right[j]||v.parse::<f64>().is_ok(){format!("{pad}{v}")}else{format!("{v}{pad}")};
+ *out+=&format!(" {cell} {bar}")
+ }out.push('\n')
+ }
+ if !wide&&!compact{*out+=&border("╰","┴","╯")}
+ }
+ fn emit(&mut self,out:&mut String,s:&str,width:usize){
+ let w=cols(width).max(8);let rich=self.density.effective(width)==Density::Rich;let color=self.color;
+ let line=s.trim();
+ if self.lang.is_none()&&line.starts_with('|')&&line.ends_with('|')&&line.len()>1{
+ self.table.push(line[1..line.len()-1].split('|').map(|v|v.trim().to_string()).collect());return
+ }
+ self.flush(out,width);
+ if let Some(tag)=line.strip_prefix("```"){
+ let end=self.lang.take().is_some();
+ if !end{self.lang=Some(tag.split_whitespace().next().unwrap_or("").to_lowercase())}
+ if !rich{*out+=s}else if end{*out+=&paint(&format!("╰{}╯","─".repeat(w-2)),0,color)}
+ else{let tag=clip(tag.trim(),w-6);*out+=&paint(&format!("╭─ {tag} {}╮","─".repeat(w-5-tag.width())),4,color)}
+ }else if let Some(lang)=&self.lang{
+ if rich{let mut rest=s;loop{let v=clip(rest,w-4);let pad=" ".repeat(w-4-v.width());let bar=paint("│",0,color);
+ *out+=&format!("{bar} {}{pad} {bar}",highlight(v,lang,color));rest=&rest[v.len()..];if rest.is_empty(){break}out.push('\n')}}
+ else{*out+=s}
+ }else if let Some(q)=s.strip_prefix('>'){
+ let q=q.trim_start();
+ let mut body=q;
+ if let Some((tag,v))=q.strip_prefix("[!").and_then(|x|x.split_once(']')){
+ if let Some(i)=match tag{"NOTE"=>Some(4),"TIP"=>Some(7),"IMPORTANT"=>Some(10),"WARNING"=>Some(8),"CAUTION"=>Some(9),_=>None}{
+ self.callout=Some((tag.into(),i));body=v.trim_start();if body.is_empty(){return}
+ }}
+ if let Some((tag,i))=&mut self.callout{
+ let label=if rich{format!("│  {tag:10}")}else if tag.is_empty(){String::new()}else{format!("{tag}: ")};
+ *out+=&paint(&label,*i,color);*out+=body;tag.clear()
+ }else{*out+=&paint(&format!("│ {q}"),1,color)}
+ }else{
+ self.callout=None;
+ let h=s.bytes().take_while(|b|*b==b'#').count();
+ if (1..=6).contains(&h)&&s[h..].starts_with(' '){
+ let title=&s[h+1..];let mut prefix=String::new();
+ if rich{match h{1=>prefix="◆  ".into(),2=>{self.heading+=1;if !title.starts_with(|c:char|c.is_ascii_digit()){prefix=format!("{:02}   ",self.heading)}},3=>prefix="── ".into(),_=>()}}
+ *out+=&styled(&paint(&format!("{prefix}{title}"),match h{1=>2,2=>4,3=>3,_=>12},color),"1",color);
+ if rich&&h==1{*out+=&paint(&format!("\n{}","─".repeat(w)),0,color)}
+ }else if line=="---"{*out+=&paint(&"─".repeat(w),0,color)}
+ else if !rich&&line.is_empty(){return}
+ else{
+ let indent=s.len()-s.trim_start().len();
+ let mut body=s;
+ if let Some(v)=line.strip_prefix("- ").or_else(||line.strip_prefix("* ")){
+ *out+=&" ".repeat(indent);*out+=if indent>0{"├─ "}else{"• "};body=v
+ }
+ for(i,part)in body.split('`').enumerate(){
+ if i%2==1{*out+=&styled(&paint(&format!(" {part} "),11,color),"48;5;236",color)}
+ else{for(j,t)in part.split("**").enumerate(){*out+=&styled(t,if j%2==1{"1"}else{""},color)}}
+ }
+ }
+ }
+ out.push('\n')
+ }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn incremental_markdown() {
-        let mut md = Markdown::default();
-        assert_eq!(md.push("hello *", true, 40), "hello ");
-        assert_eq!(
-            md.push("*bold** `code`\n#", true, 40),
-            "\x1b[1mbold\x1b[0m \x1b[36mcode\x1b[0m\n"
-        );
-        let text = md.push("# Title\n- a\n* b\n1. c\n> quote\n---\n", true, 10);
-        assert!(text.contains("\x1b[1;96mTitle\x1b[0m\n  • a\n  • b\n  1. c\n\x1b[2m│ "));
-        assert!(text.contains("─────────"));
-    }
-
-    #[test]
-    fn fences_keep_literal_code() {
-        let mut md = Markdown::default();
-        assert_eq!(md.push("``", true, 9), "");
-        let text = md.push("`rs\n**x**\n```", true, 9);
-        assert!(text.contains("─ rs ───"));
-        assert!(text.contains("**x**"));
-        assert_eq!(md.finish(9), "\x1b[2m────────\x1b[0m");
-    }
-
-    #[test]
-    fn control_sequences_and_plain_text() {
-        for color in [true, false] {
-            let mut md = Markdown::default();
-            let text = md.push("**ok**\x1b[2J\u{9b}\r\x07", color, 20);
-            assert!(!text.contains("\x1b[2J"));
-            assert!(!text.contains(['\r', '\x07', '\u{9b}']));
-            if !color {
-                assert_eq!(text, "**ok**[2J");
-            }
-        }
-    }
-
-    #[test]
-    fn narrow_rules() {
-        assert_eq!(clip("中a", 1), "");
-        assert_eq!(clip("中a", 2), "中");
-        for width in 0..10 {
-            let line = rule("─ 中文 ", width);
-            assert!(line.replace("\x1b[2m", "").replace("\x1b[0m", "").width() <= width);
-        }
-    }
+mod tests{
+use super::*;
+#[test]fn incremental_markdown(){
+let s="# 中文列已对齐\n## 宽度计算\n```rust\nfn cells() { // 中文\n  let x = 42;\n}\n```\n## 回归测试\n| 样本 | 字节数 | 显示列 | 结果 |\n|---|---:|---:|---|\n| Lyon | 4 | 4 | ✓ 通过 |\n| 中文 | 6 | 4 | ✓ 通过 |\n### 验收步骤\n> [!TIP]\n> 使用 /density compact";
+let mut a=Markdown::default();let mut b=Markdown::default();
+let full=a.push(s,false,76)+&a.finish(76);
+let mut pieces=String::new();for c in s.chars(){pieces+=&b.push(&c.to_string(),false,76)}pieces+=&b.finish(76);
+assert_eq!(full,pieces);println!("{full}");
+for v in ["◆  中文","01   宽度","02   回归","── 验收","╭─ rust","│  TIP","┼"]{assert!(full.contains(v))}
+let rows:Vec<_>=full.lines().filter(|l|l.matches('│').count()==5).map(|l|l.match_indices('│').map(|(i,_)|l[..i].width()).collect::<Vec<_>>()).collect();
+assert_eq!(rows.len(),3);assert!(rows.windows(2).all(|x|x[0]==x[1]));
 }
+#[test]fn fences_keep_literal_code(){
+let mut md=Markdown::default();assert_eq!(md.push("``",true,40),"");
+let s=md.push("`rs\n**x**\n",false,40)+&md.finish(40);
+assert!(s.contains("**x**"));assert!(s.contains("╰─"));
+}
+#[test]fn control_sequences_and_plain_text(){
+let mut m=Markdown{density:Density::Plain,..Default::default()};
+assert_eq!(m.push("**ok**\x1b[2J\u{9b}\r\x07",true,76),"**ok**[2J");
+}
+#[test]fn narrow_rules(){
+assert_eq!(clip("中a",1),"");assert_eq!(clip("e\u{301}a",1),"e\u{301}");
+for w in [20,24,40,56,75,76,96,120]{for sigil in [false,true]{
+let b=banner(w,sigil,false,false,&"中文".repeat(50),"model","auto");if w==40||w==76{println!("{b}")}
+assert_eq!(b.lines().count(),if w<40{1}else if w<76{4}else if sigil{9}else{10});
+for l in b.lines(){if w>=40{assert_eq!(l.width(),if w<76{40}else{76},"{l}")}else{assert!(l.width()<=w)}}
+}}
+}
+}
+

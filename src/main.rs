@@ -420,7 +420,7 @@ fn run() -> Result<()> {
         && !interactive
     {
         if !tty {
-            return Ok(splash(&mut io::stdout().lock(), color, None)?);
+            return Ok(());
         }
         model = terminal::preview(mode, None, color)?;
         if model.is_none() {
@@ -937,62 +937,7 @@ fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<
         |c| permissions(&c.settings),
     );
     let path = platform::display_path(&directory(chat));
-    let effort_tag = chat.map_or_else(String::new, |c| format!(" · effort: {}", label(c.settings.effort)));
-    let title_line = format!("Lyon {}{}", env!("CARGO_PKG_VERSION"), effort_tag);
-    let model_line = format!("● {model}");
-    let path_line = format!("⌁ {path}");
-    let mode_line = format!("⚒ {mode}");
-    let hint_line = crate::t!("/ 命令 · @ 文件 · Ctrl+R 历史 · F6 复制 · Ctrl+C 中断");
-    let rows = [
-        ("███   ▄██▀", "255;121;95", title_line.as_str()),
-        ("███ ▄██▀  ", "255;174;66", model_line.as_str()),
-        ("██████    ", "255;220;101", path_line.as_str()),
-        ("███ ▀██▄  ", "83;227;173", mode_line.as_str()),
-        ("███   ▀██▄", "82;138;253", hint_line),
-    ];
-    let boxed = color && width >= 66 && width < usize::MAX;
-    let inner_w = if boxed { width.min(92).saturating_sub(6) } else { width.saturating_sub(14) };
-    if boxed {
-        let bar = "─".repeat(inner_w + 2);
-        writeln!(out, "  \x1b[38;2;75;85;99m╭{bar}╮\x1b[0m")?;
-    }
-    for (i, (pixel, rgb, raw_label)) in rows.into_iter().enumerate() {
-        let cleaned = clean(raw_label).replace(['\t', '\n'], " ");
-        if width < 14 {
-            writeln!(out, "{}", pixel.chars().take(width).collect::<String>())?;
-            continue;
-        }
-        if boxed {
-            let max_label = inner_w.saturating_sub(13);
-            let clipped = render::clip(&cleaned, max_label);
-            let used_cols = 13 + unicode_width::UnicodeWidthStr::width(&*clipped);
-            let pad = " ".repeat(inner_w.saturating_sub(used_cols));
-            let style = match i {
-                0 => "1;38;2;125;211;252",
-                1 => "38;2;229;231;235",
-                _ => "2",
-            };
-            writeln!(
-                out,
-                "  \x1b[38;2;75;85;99m│\x1b[0m \x1b[38;2;{rgb}m{pixel}\x1b[0m   \x1b[{style}m{clipped}\x1b[0m{pad} \x1b[38;2;75;85;99m│\x1b[0m"
-            )?;
-        } else if color {
-            let clipped = render::clip(&cleaned, width.saturating_sub(14));
-            let style = if i == 0 { "1;97" } else { "2" };
-            writeln!(
-                out,
-                "  \x1b[38;2;{rgb}m{pixel}\x1b[0m  \x1b[{style}m{clipped}\x1b[0m"
-            )?;
-        } else {
-            let clipped = render::clip(&cleaned, width.saturating_sub(14));
-            writeln!(out, "  {pixel}  {clipped}")?;
-        }
-    }
-    if boxed {
-        let bar = "─".repeat(inner_w + 2);
-        writeln!(out, "  \x1b[38;2;75;85;99m╰{bar}╯\x1b[0m")?;
-    }
-    Ok(())
+    out.write_all(render::banner(width, false, false, color, &path, &model, &mode).as_bytes())
 }
 
 fn main() {

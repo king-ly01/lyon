@@ -196,7 +196,7 @@ def check_alternate(binary, server, root, env):
     s = Session(binary, root, env)
     try:
         first = s.send('', '› ')
-        assert '\x1b[?1049h' in first and '███' in first, first[:400]
+        assert '\x1b[?1049h' in first and 'EDGE' in first, first[:400]
         assert b'\x1b[?1000h' in s.raw, 'the wheel needs the mouse outside menus'
         ask = lambda keys: s.send(keys, '需要授权：')  # noqa: E731
 

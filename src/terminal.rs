@@ -3,7 +3,7 @@ mod connect;
 use crate::commands_catalog::{Catalog, CustomCommand};
 use crate::progress::Event as Update;
 
-use crate::render::{Markdown, clip, styled};
+use crate::render::{Density, Markdown, clip, styled};
 use crate::{Result, clean as safe, history, splash};
 use connect::{Connect, Outcome, Polled};
 use crossterm::{
@@ -211,7 +211,8 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Review, "/review", "排队审查当前改动"),
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
     (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
-    (Command::Themes, "/themes", "主题 default|ocean|mono"),
+    (Command::Local("/density"), "/density", "rich | compact | plain"),
+    (Command::Themes, "/themes", "主题 edge|sigil|default|ocean|mono"),
     (
         Command::Local("/add-dir"),
         "/add-dir",
@@ -370,6 +371,8 @@ enum Theme {
     Default,
     Ocean,
     Mono,
+    Edge,
+    Sigil,
 }
 
 impl Theme {
@@ -378,6 +381,7 @@ impl Theme {
             "default" => Some(Self::Default),
             "ocean" => Some(Self::Ocean),
             "mono" => Some(Self::Mono),
+            "edge"=>Some(Self::Edge), "sigil"=>Some(Self::Sigil),
             _ => None,
         }
     }
@@ -386,7 +390,7 @@ impl Theme {
         match self {
             Self::Default => "default",
             Self::Ocean => "ocean",
-            Self::Mono => "mono",
+            Self::Mono => "mono", Self::Edge=>"edge",Self::Sigil=>"sigil",
         }
     }
 
@@ -395,7 +399,7 @@ impl Theme {
             return None;
         }
         match self {
-            Self::Default => Some("\x1b[94m"),
+            Self::Default | Self::Edge | Self::Sigil => Some("\x1b[94m"),
             Self::Ocean => Some("\x1b[38;5;39m"),
             Self::Mono => None,
         }
@@ -406,7 +410,7 @@ impl Theme {
             return None;
         }
         match self {
-            Self::Default => Some("\x1b[1;36m"),
+            Self::Default | Self::Edge | Self::Sigil => Some("\x1b[1;36m"),
             Self::Ocean => Some("\x1b[1;38;5;51m"),
             Self::Mono => None,
         }
@@ -2160,6 +2164,7 @@ fn command_takes_arg(command: Command) -> bool {
                     | "/trust"
                     | "/pin"
                     | "/unpin"
+                    | "/density"
                     | "/add-dir"
                     | "/open"
                     | "/project"
@@ -3195,6 +3200,20 @@ impl Drop for Running {
 }
 
 fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    match out.density.effective(out.width){
+ Density::Plain=>return transcript(out,&safe(text)),
+ Density::Rich=>{
+ let mut result=String::from("\n");
+ let mut label="你    ";
+ for line in safe(text).lines(){let mut rest=line;loop{
+ let head=clip(rest,out.width.saturating_sub(9));
+ result+=&crate::render::paint("▎ ",4,out.color);
+ result+=&styled(&format!("{label}{head}"),"1;97;40",out.color);
+ result.push('\n');label="      ";rest=&rest[head.len()..];if rest.is_empty(){break}
+ }}
+ return transcript(out,&result)
+ },_=>()
+ }
     let prompt = styled("› ", "94", out.color);
     let body = styled(&safe(text).replace('\n', "\n  "), "1;97", out.color);
     transcript(out, &format!("\n{prompt}{body}"))
@@ -3202,6 +3221,7 @@ fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
 
 #[derive(Default)]
 struct Reply {
+    usage:crate::model::Usage,
     md: Markdown,
     started: bool,
     newline: bool,
@@ -3224,6 +3244,7 @@ impl Reply {
             out.append("\n")?;
             self.started = true;
         }
+        self.md.density=out.density;
         let rendered = self.md.push(text, out.color, out.width);
         if !rendered.is_empty() {
             out.append(&rendered)?;
@@ -3239,7 +3260,7 @@ impl Reply {
         if self.started {
             let tail = self.md.finish(out.width);
             if !tail.is_empty() || !self.newline {
-                out.append(&format!("{tail}\n"))?;
+                out.append(&tail)?;if !tail.ends_with('\n'){out.append("\n")?;}
             }
             out.save()?;
             self.started = false;
@@ -3397,6 +3418,7 @@ impl Reply {
             }
             Update::Thinking(text) => {
                 *status = crate::t!("思考中").to_owned();
+                if !out.expanded || out.density!=Density::Rich{return Ok(())}
                 // Each row holds `width - 4` cells of text after the four-cell prefix.
                 let limit = out.width.saturating_sub(4).max(1);
                 for part in text.split_inclusive('\n') {
@@ -3436,7 +3458,9 @@ impl Reply {
             }
             Update::Thought(elapsed) => {
                 self.interrupt(out)?;
-                progress(out, &format!("○ Thought for {:.1}s", elapsed.as_secs_f64()))
+                if out.density.effective(out.width)==Density::Plain{return Ok(())}
+                let label=if out.expanded{"▾ Thinking"}else{"▸ Thinking"};
+                progress(out, &format!("{label} · {:.1}s", elapsed.as_secs_f64()))
             }
             Update::Retry {
                 attempt,
@@ -3461,7 +3485,8 @@ impl Reply {
                     "调用工具: {}",
                     title.split_whitespace().next().unwrap_or_default()
                 );
-                progress(out, &format!("● {title}"))
+                if out.density.effective(out.width)!=Density::Rich{return Ok(())}
+                progress(out,&format!("┌─ {}",clip(&title,out.width.saturating_sub(4))))
             }
             Update::ToolEnd {
                 summary,
@@ -3477,13 +3502,18 @@ impl Reply {
                 } else {
                     format!("{}ms", elapsed.as_millis())
                 };
-                progress(out, &format!("  {mark} {summary} · {time}"))?;
-                for line in preview {
-                    progress(out, &format!("  │ {line}"))?;
+                let d=out.density.effective(out.width);
+                if d==Density::Plain{eprintln!("{mark} {summary} · {time}");return Ok(())}
+                let label=if d==Density::Rich{"╰─ "}else{""};
+                let badge=format!("[ {mark} · {time} ]");
+                if !ok && d==Density::Rich && let Some(msg)=preview.iter().find(|s|!s.trim().is_empty()){
+                    progress(out,&format!("├─ {}",clip(msg,out.width.saturating_sub(4))))?;
                 }
+                let body=clip(&summary,out.width.saturating_sub(label.width()+badge.width()+2));
+                transcript(out,&format!("{label}{body} {}",crate::render::paint(&badge,if ok{7}else{9},out.color)))?;
                 Ok(())
             }
-            crate::progress::Event::Usage { .. } => Ok(()),
+            crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
         }
     }
 }
@@ -4380,6 +4410,22 @@ fn language_command_with(
     Ok(())
 }
 
+fn brand(out:&mut Screen<impl Write>,state:&State,chat:Option<&crate::Chat>)->io::Result<()>{
+ if out.density==Density::Plain{return Ok(())}
+ let path=crate::platform::display_path(&crate::directory(chat));
+ let model=chat.map_or_else(||"/connect".to_owned(),|c|c.engine.model().name);
+ let mode=chat.map_or_else(String::new,|c|crate::permissions(&c.settings));
+ let b=crate::render::banner(out.width,state.theme==Theme::Sigil,out.density==Density::Compact,out.color,&path,&model,&mode);
+ transcript(out,&b)
+}
+fn density_command(out:&mut Screen<impl Write>,state:&mut State,arg:&str)->Result<()>{
+ out.density=match arg.trim(){
+ "rich"=>Density::Rich,"compact"=>Density::Compact,"plain"=>Density::Plain,
+ "" if out.color=>{let current=match out.density{Density::Rich=>"rich",Density::Compact=>"compact",Density::Plain=>"plain"};
+ open_picker(state,Picker::setting("/density","输出密度",&["rich","compact","plain"],current));return Ok(())},
+ _=>return Ok(line(out,"/density rich | compact | plain")?)};
+ transcript(out,&format!("density: {arg}"))?;Ok(())
+}
 fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str) -> Result<()> {
     if argument.is_empty() && out.color && !state.snapshot {
         let current = state.theme.name();
@@ -4388,7 +4434,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
             Picker::setting(
                 "/themes",
                 crate::t!("终端主题"),
-                &["default", "ocean", "mono"],
+                &["default", "ocean", "mono","edge","sigil"],
                 current,
             ),
         );
@@ -4405,7 +4451,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
         None if argument.trim().is_empty() => line(
             out,
             &crate::t!(
-                "当前主题 {}。可选：default（蓝）· ocean（海蓝）· mono（单色）。用法：/themes 名称",
+                "当前主题 {}。可选：edge · sigil · default（蓝）· ocean（海蓝）· mono（单色）。用法：/themes 名称",
                 state.theme.name()
             ),
         )?,
@@ -4794,6 +4840,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let shutdown = chat.runtime.spawn(terminate);
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
+    out.expanded=false;
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
     splash(&mut banner, color, Some(chat))?;
@@ -5121,6 +5168,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if running.is_none()
             && let Some(job) = queue.pop_front()
         {
+            reply.usage=Default::default();
             let active = start_job(chat, job);
             state.status = active.status_label(queue.len());
             running = Some(active);
@@ -5250,23 +5298,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
                 match chat.runtime.block_on(&mut active.task) {
                     Ok(Ok(())) => {
-                        let used = chat.runtime.block_on(chat.engine.usage());
-                        if used.total() > 0 {
-                            let cache_note = if used.prompt > 0 && used.cached > 0 {
-                                format!(" ({}% cached)", (used.cached.saturating_mul(100) / used.prompt).min(100))
-                            } else {
-                                String::new()
-                            };
-                            let footer = format!(
-                                "─ {elapsed_secs:.1}s · ↑ {}{cache_note} ↓ {} ─",
-                                crate::format_tokens_short(used.prompt),
-                                crate::format_tokens_short(used.completion),
-                            );
-                            if color {
-                                line(&mut out, &format!("\x1b[2m{footer}\x1b[0m"))?;
-                            } else {
-                                line(&mut out, &footer)?;
-                            }
+                        let used = reply.usage;
+                        let d=out.density.effective(out.width);
+                        if d!=Density::Plain{
+                        let mut footer=format!("{elapsed_secs:.1}s");if used.total()>0{footer+=&format!(" · {} tokens",if d==Density::Compact{crate::format_tokens_short(used.total())}else{used.total().to_string()})}
+                        if d==Density::Rich{
+                        if used.prompt>0&&used.cached>0{footer+=&format!(" · 缓存 {}%",(used.cached.saturating_mul(100)/used.prompt).min(100))}
+                        if !background_runs.is_empty(){footer+=&format!(" · 后台 {}",background_runs.len())}
+                        footer=format!("{}\n{footer}","─".repeat(crate::render::cols(out.width)));
+                        }
+                        let footer=crate::render::paint(&footer,1,out.color);
+                        transcript(&mut out,&footer)?;
                         }
                     }
                     Ok(Err(error)) => {
@@ -5827,6 +5869,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Command::Local("/thinking") if color && argument.is_empty() => {
                     let next = if chat.settings.thinking { "off" } else { "on" };
                     extra(&mut out, chat, "/thinking", next, busy)?;
+                    out.expanded=chat.settings.thinking;
                 }
                 Command::Local("/agents") if color && argument.is_empty() => {
                     let agents = crate::commands::agent_list(
@@ -5929,7 +5972,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         failure(&mut out, &error.to_string())?;
                     }
                 }
-                Command::Local(name) => extra(&mut out, chat, name, &argument, busy)?,
+                Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,Some(chat))?;}},
+                Command::Local(name) => {extra(&mut out, chat, name, &argument, busy)?;if name=="/thinking"{out.expanded=chat.settings.thinking;}},
                 Command::Timeline => {
                     let id = chat
                         .id
@@ -6240,7 +6284,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         }
                     }
                 }
-                Command::Themes => theme_command(&mut out, &mut state, &argument)?,
+            Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,Some(chat))?;}},
                 Command::Title => title_command(&mut out, &mut state, &argument, color)?,
             }
             Ok(())
@@ -6765,6 +6809,8 @@ fn failure(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
 }
 
 struct Screen<W> {
+    density: Density,
+    expanded: bool,
     writer: W,
     color: bool,
     inline: bool,
@@ -6795,6 +6841,8 @@ impl<W: Write> Screen<W> {
     fn new(writer: W, color: bool) -> Self {
         Self {
             writer,
+            density: Density::Rich,
+            expanded: true,
             color,
             inline: false,
             inline_drawn: false,
@@ -8257,6 +8305,7 @@ fn draw_rows(
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
     let guard = Terminal::enter(mode, color, false)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
+    out.expanded=false;
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
     splash(&mut banner, color, None)?;
@@ -8456,7 +8505,8 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 language_command(&mut out, &mut state, &argument, color)?;
                 state.idle = crate::idle_label(None);
             }
-            Command::Themes => theme_command(&mut out, &mut state, &argument)?,
+            Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,None)?;}},
+            Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,None)?;}},
             Command::List => {
                 let mut listing = Vec::new();
                 let result = match db {
@@ -8692,7 +8742,7 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(text.starts_with("\r思考中\r      \r"));
-        assert!(text.contains("  │ 先看文件\r\n○ Thought for "));
+        assert!(text.contains("  │ 先看文件\r\n▾ Thinking · "));
         assert!(!text.contains('\x1b'));
     }
 
@@ -9034,6 +9084,7 @@ mod tests {
                 "/pwd",
                 "/pin",
                 "/unpin",
+                "/density",
                 "/add-dir",
                 "/hooks",
                 "/open",
@@ -9083,8 +9134,9 @@ mod tests {
         assert_eq!(parse("/models", COMMANDS), Some((Command::Models, "")));
         assert_eq!(parse("/continue", COMMANDS), Some((Command::Continue, "")));
         assert_eq!(
-            names[COMMANDS.len() - 24..],
+            names[COMMANDS.len() - 25..],
             [
+                "/density",
                 "/themes",
                 "/add-dir",
                 "/hooks",
@@ -11129,7 +11181,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(out.writer).unwrap(),
-            "  │ 让我看看\r\n  │ 第二行\r\n○ Thought for 0.3s\r\n"
+            "  │ 让我看看\r\n  │ 第二行\r\n▾ Thinking · 0.3s\r\n"
         );
         assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
         assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
@@ -11798,7 +11850,7 @@ mod tests {
         assert!(chat.id.is_none() && !chat.settings.files.is_empty() && out.writer.is_empty());
         queue.clear();
         swarm(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
-        assert_eq!(std::str::from_utf8(&out.writer)?, "\r\n› 协作：整理测试\r\n");
+        assert_eq!(std::str::from_utf8(&out.writer)?, "\r\n▎ 你    协作：整理测试\r\n");
         assert!(chat.settings.files.is_empty());
         assert_eq!(queue.len(), 1);
         let job = queue.pop_front().unwrap();
@@ -11849,7 +11901,7 @@ mod tests {
 
         boost(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
         assert!(
-            String::from_utf8(out.writer.clone())?.ends_with("› 推进：整理测试\r\n"),
+            String::from_utf8(out.writer.clone())?.ends_with("▎ 你    推进：整理测试\r\n"),
             "the task is shown, trimmed, as the line the user sees"
         );
         let job = queue.pop_front().unwrap();
@@ -11966,7 +12018,7 @@ mod tests {
                 matches!(queue.pop_front(), Some(Job::Boost { .. })),
                 "queued as a boost"
             );
-            assert_eq!(String::from_utf8(out.writer)?, "\r\n› 推进：整理测试\r\n");
+            assert_eq!(String::from_utf8(out.writer)?, "\r\n▎ 你    推进：整理测试\r\n");
         }
 
         // An agent with `effort: low`: still a boost, with the line after naming the
@@ -11979,7 +12031,7 @@ mod tests {
         boost(&mut out, &mut chat, &mut queue, "整理测试")?;
         assert_eq!(
             String::from_utf8(out.writer)?,
-            "\r\n› 推进：整理测试\r\n· 当前 Agent 固定 effort low，本次推进按 low 运行。\r\n"
+            "\r\n▎ 你    推进：整理测试\r\n· 当前 Agent 固定 effort low，本次推进按 low 运行。\r\n"
         );
         let job = queue.pop_front();
         let id = chat.id.clone().unwrap();
