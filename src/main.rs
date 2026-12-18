@@ -72,6 +72,12 @@ enum Output {
     StreamJson,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ApiMode {
+    Chat,
+    Responses,
+}
+
 pub(crate) fn label<T: ValueEnum>(v: T) -> String {
     v.to_possible_value().unwrap().get_name().to_owned()
 }
@@ -232,6 +238,9 @@ struct Args {
     base_url: Option<String>,
     #[arg(short, long, env = "LYON_RUST_MODEL")]
     model: Option<String>,
+    /// API 协议模式（chat 或 responses），覆盖默认或配置文件设置
+    #[arg(long, value_enum)]
+    api: Option<ApiMode>,
     /// 独立会话库路径，不能使用旧版数据库
     #[arg(long, env = "LYON_RUST_STORE", conflicts_with = "db")]
     store: Option<PathBuf>,
@@ -268,26 +277,34 @@ struct Args {
 }
 
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
-    if let Some(profile) = &args.profile {
+    let mut selected = if let Some(profile) = &args.profile {
         let mut model = profiles::resolve(profile)?;
         if let Some(base) = &args.base_url {
             model = model::Model::new(base, model.key.clone(), args.model.as_deref().unwrap_or(&model.name))?;
         } else if let Some(name) = &args.model {
             model.name = name.clone();
         }
-        return Ok(Some(model));
-    }
-    match (&args.base_url, &args.model) {
-        (Some(base), Some(name)) => {
-            let mut model = model::Model::new(base, std::env::var("LYON_RUST_API_KEY").ok(), name)?;
-            // Without a profile the saved preference is the only thing above the default.
-            model.effort = profiles::preference().unwrap_or(Effort::None);
-            Ok(Some(model))
+        Some(model)
+    } else {
+        match (&args.base_url, &args.model) {
+            (Some(base), Some(name)) => {
+                let mut model = model::Model::new(base, std::env::var("LYON_RUST_API_KEY").ok(), name)?;
+                // Without a profile the saved preference is the only thing above the default.
+                model.effort = profiles::preference().unwrap_or(Effort::None);
+                Some(model)
+            }
+            (None, Some(name)) => Some(profiles::resolve_spec(name)?),
+            (None, None) => profiles::resolve_startup()?,
+            _ => return Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
         }
-        (None, Some(name)) => profiles::resolve_spec(name).map(Some),
-        (None, None) => profiles::resolve_startup(),
-        _ => Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
+    };
+    if let (Some(model), Some(api)) = (&mut selected, args.api) {
+        model.set_api(match api {
+            ApiMode::Chat => model::Api::Chat,
+            ApiMode::Responses => model::Api::Responses,
+        });
     }
+    Ok(selected)
 }
 
 fn runtime() -> io::Result<tokio::runtime::Runtime> {

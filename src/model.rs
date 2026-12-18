@@ -296,7 +296,7 @@ impl std::error::Error for Status {}
 
 #[derive(Clone)]
 pub struct Model {
-    api: Api,
+    pub(crate) api: Api,
     /// Set once a `/responses` endpoint answers 404/405 so subsequent steps skip the doomed RTT.
     api_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub profile: Option<String>,
@@ -312,6 +312,23 @@ pub struct Model {
 }
 
 impl Model {
+    pub(crate) fn set_api(&mut self, api: Api) {
+        if self.api == api {
+            return;
+        }
+        let path = self.url.path().to_owned();
+        let trimmed = path
+            .strip_suffix("/chat/completions")
+            .or_else(|| path.strip_suffix("/responses"))
+            .unwrap_or(path.trim_end_matches('/'));
+        let suffix = match api {
+            Api::Chat => "chat/completions",
+            Api::Responses => "responses",
+        };
+        self.url.set_path(&format!("{trimmed}/{suffix}"));
+        self.api = api;
+    }
+
     pub fn new(base: &str, key: Option<String>, name: &str) -> Result<Self> {
         Self::configure(base, key, name, false, Api::Chat)
     }

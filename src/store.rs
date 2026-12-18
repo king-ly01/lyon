@@ -272,6 +272,36 @@ impl Store {
         })
     }
 
+    fn prompt_cache_path(&self, id: &str) -> Option<PathBuf> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return None;
+        }
+        let dir = self.directory.join("prompt_cache");
+        Some(dir.join(format!("{id}.txt")))
+    }
+
+    pub async fn get_system_prompt(&self, id: &str) -> Option<String> {
+        let path = self.prompt_cache_path(id)?;
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(path).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn set_system_prompt(&self, id: &str, prompt: &str) {
+        let Some(path) = self.prompt_cache_path(id) else {
+            return;
+        };
+        let prompt = prompt.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, prompt);
+        })
+        .await;
+    }
+
     pub async fn rename(&self, id: &str, title: &str) -> Result<()> {
         let (id, title) = (id.to_owned(), title.to_owned());
         self.blocking(move |db, cwd| {

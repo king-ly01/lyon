@@ -25,6 +25,7 @@ pub enum Event {
         elapsed: Duration,
         preview: Vec<String>,
     },
+    Usage(crate::model::Usage),
 }
 
 impl Event {
@@ -53,6 +54,7 @@ impl Event {
                 "type":"tool_end", "name":name, "summary":summary, "ok":ok,
                 "elapsed_ms":elapsed.as_millis(), "preview":preview
             }),
+            Self::Usage(u) => json!({"type":"usage","usage":u.to_json()}),
         };
         value["session"] = json!(session);
         value["ts_ms"] = json!(crate::log::now_ms());

@@ -1474,13 +1474,26 @@ impl Engine {
                 let agent_name = self.agent.as_ref().map_or("", |a| a.name.as_str());
                 format!("{sid}|{}|{agent_name}", extras.join(","))
             });
-            let cached_proj = cache_key.as_ref().and_then(|k| {
+            let persist_eligible = local.root.extra_dirs().is_empty() && self.agent.is_none();
+            let mut cached_proj = cache_key.as_ref().and_then(|k| {
                 self.inner
                     .system_prompts
                     .lock()
                     .ok()
                     .and_then(|map| map.get(k).cloned())
             });
+            if cached_proj.is_none() && persist_eligible {
+                if let Some(sid) = session {
+                    if let Some(saved) = self.inner.store.get_system_prompt(sid).await {
+                        if let Some(k) = &cache_key {
+                            if let Ok(mut map) = self.inner.system_prompts.lock() {
+                                map.insert(k.clone(), saved.clone());
+                            }
+                        }
+                        cached_proj = Some(saved);
+                    }
+                }
+            }
             if let Some(proj) = cached_proj {
                 model.project = proj;
                 if let Some(agent) = &self.agent {
@@ -1505,6 +1518,11 @@ impl Engine {
                             map.clear();
                         }
                         map.insert(k, model.project.clone());
+                    }
+                }
+                if persist_eligible {
+                    if let Some(sid) = session {
+                        self.inner.store.set_system_prompt(sid, &model.project).await;
                     }
                 }
             }
@@ -1645,6 +1663,9 @@ impl Engine {
                 let (captured_thinking, captured_thinking_ms) =
                     thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = result?;
+                if parent.is_none() && (used.prompt > 0 || used.completion > 0 || used.total > 0) {
+                    let _ = tx.send(Event::Usage(used)).await;
+                }
                 if let Some(obj) = assistant.as_object_mut() {
                     if !captured_thinking.trim().is_empty() {
                         obj.insert("lyon_thinking".into(), json!(captured_thinking));

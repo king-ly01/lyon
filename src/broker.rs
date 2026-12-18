@@ -114,6 +114,7 @@ impl WireEvent {
                     "elapsed_ms": elapsed.as_millis() as u64,
                     "preview": preview,
                 }),
+                Event::Usage(u) => json!({"type": "usage", "usage": u.to_json()}),
             },
             Self::Line { text } => json!({"type": "line", "text": text}),
             Self::Error { text } => json!({"type": "error", "text": text}),
