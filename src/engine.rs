@@ -1187,7 +1187,9 @@ impl Engine {
                         return Err(format!("user_prompt_submit hook blocked: {reason}").into());
                     }
                 }
+                let mut compacted = false;
                 if over_budget(&messages, self.compact_bytes) {
+                    compacted = true;
                     let payload = json!({"session_id": id, "message_count": messages.len(), "auto": true}).to_string();
                     let _ = self.hooks.run(HookEvent::PreCompact, "*", &payload, self.inner.model.key.as_deref()).await;
                     let snapshot_for_fallback = messages.clone();
@@ -1215,24 +1217,39 @@ impl Engine {
                 let (content, stored) = self.user_message(prompt, &files);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
-                let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images));
+                let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images, compacted));
                 self.begin_turn_checkpoint(id);
                 self.run_messages(&mut messages, &tx, Some((id, revision)), None, Some(id))
                     .await
             })
             .await;
-        let Some((_guard, expected, start, user, stored, images)) = turn else {
+        let Some((_guard, expected, start, user, stored, images, compacted)) = turn else {
             return result.map(|_| String::new());
         };
         // Cancellation may win right after the last model reply.
         if !self.begin_save()? {
             result = Err("已取消".into());
         }
-        if result.is_err() {
-            finish_interrupted(&mut messages, user);
+        if let Err(ref err) = result {
+            let err_text = err.to_string();
+            let lower = err_text.to_ascii_lowercase();
+            let is_model_err = err_text.starts_with("model HTTP ")
+                || lower.contains("quota_exhausted")
+                || lower.contains("rate_limit")
+                || lower.contains("upstream")
+                || lower.contains("timed out")
+                || lower.contains("connection");
+            finish_interrupted(&mut messages, user, is_model_err.then_some(err_text.as_str()));
             if messages.len() == user + 1 {
-                self.discard_turn_checkpoint(id);
-                return result.map(|_| String::new());
+                if !compacted && is_model_err {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": format!("[请求失败：{err_text}]")
+                    }));
+                } else {
+                    self.discard_turn_checkpoint(id);
+                    return result.map(|_| String::new());
+                }
             }
         }
         messages[user]["content"] = json!(stored);
@@ -2413,7 +2430,7 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
     })
 }
 
-fn finish_interrupted(messages: &mut Vec<Value>, user: usize) {
+fn finish_interrupted(messages: &mut Vec<Value>, user: usize, err_text: Option<&str>) {
     let Some(last) = messages[user + 1..]
         .iter()
         .rposition(|m| m["role"] == "assistant")
@@ -2431,7 +2448,11 @@ fn finish_interrupted(messages: &mut Vec<Value>, user: usize) {
         messages.extend(results);
     }
     if messages.len() > user + 1 {
-        messages.push(json!({"role":"assistant","content":crate::i18n::text(ABORT_NOTE)}));
+        let note = match err_text {
+            Some(err) if !err.is_empty() => format!("{}（[请求失败：{err}]）", crate::i18n::text(ABORT_NOTE)),
+            _ => crate::i18n::text(ABORT_NOTE).to_owned(),
+        };
+        messages.push(json!({"role":"assistant","content":note}));
     }
 }
 
@@ -2865,24 +2886,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_turn_is_not_persisted() {
+    async fn failed_turn_persists_prompt_and_error_for_model_switch_handoff() {
         let mut fixture = Fixture::new();
-        let id = fixture.store.create("failure").await.unwrap();
-        let engine = fixture.engine(1, false);
-        let task = start(&engine, &id, "hello");
+        let id = fixture.store.create("quota-handoff").await.unwrap();
+        let engine_a = fixture.engine(1, false);
+        let task = start(&engine_a, &id, "check batman 3mf for bambu x2d ams");
         fixture
             .request()
             .await
             .reply
-            .send((500, json!({"error":{"message":"failed"}})))
+            .send((
+                503,
+                json!({"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}),
+            ))
             .unwrap();
         assert!(task.await.unwrap().is_err());
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
-        let task = start(&engine, &id, "no tools");
-        fixture.request().await.answer(json!({"role":"assistant", "content":null,
-            "tool_calls":[{"id":"call", "type":"function", "function":{"name":"read_file","arguments":"{}"}}]}));
-        assert!(task.await.unwrap().is_err());
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0]["role"], "user");
+        assert_eq!(saved[0]["content"], "check batman 3mf for bambu x2d ams");
+        assert_eq!(saved[1]["role"], "assistant");
+        let note = saved[1]["content"].as_str().unwrap_or("");
+        assert!(note.contains("quota_exhausted"), "expected error in handoff note, got: {note}");
+
+        // Switching to a new Engine (simulating `/models` switch) and sending "继续" must
+        // carry the prior prompt AND the HTTP 503 quota_exhausted error into the new model.
+        let engine_b = fixture.engine(1, false);
+        let task_b = start(&engine_b, &id, "继续");
+        let req_b = fixture.request().await;
+        let sent = serde_json::to_string(&req_b.body["messages"]).unwrap();
+        assert!(sent.contains("check batman 3mf for bambu x2d ams"), "missing prior prompt: {sent}");
+        assert!(sent.contains("quota_exhausted"), "missing prior error: {sent}");
+        assert!(sent.contains("继续"), "missing follow-up: {sent}");
+        req_b.answer(answer("已接管，正在分析 3mf 文件"));
+        assert!(task_b.await.unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -3253,7 +3290,7 @@ mod tests {
             Value::Null,
             json!({"role":"tool","tool_call_id":"done","content":"[]"}),
         ];
-        finish_interrupted(&mut messages, 0);
+        finish_interrupted(&mut messages, 0, None);
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[1], call_as("done", "read_tasks", json!({})));
         assert_eq!(messages[2]["tool_call_id"], "done");
