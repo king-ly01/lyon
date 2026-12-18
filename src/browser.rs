@@ -486,6 +486,9 @@ async fn read_devtools_endpoint(
         if read == 0 {
             return Err("browser: Chromium exited before exposing DevTools endpoint; check the browser installation and OS sandbox support".into());
         }
+        if line.contains("No usable sandbox") {
+            return Err("browser: OS sandbox unavailable. Set LYON_CHROME_BIN to a sandbox-enabled system browser; use web_fetch for public HTTPS text.".into());
+        }
         if let Some(ep) = parse_devtools_listening_line(&line) {
             break ep;
         }
@@ -661,6 +664,26 @@ pub(crate) fn discover_binary() -> Option<PathBuf> {
         .map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
+    if env_bin.is_none() {
+        // Prefer sandbox-enabled OS installations over test browser caches.
+        let mut candidates = Vec::<PathBuf>::new();
+        if cfg!(target_os = "macos") {
+            candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+            candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium".into());
+        } else if cfg!(windows) {
+            for dir in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+                if let Some(root) = std::env::var_os(dir).map(PathBuf::from).filter(|p| p.is_absolute()) {
+                    candidates.push(root.join("Google/Chrome/Application/chrome.exe"));
+                    candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
+                }
+            }
+        } else {
+            candidates.extend(["/usr/bin/chromium", "/usr/bin/google-chrome", "/snap/bin/chromium"].map(PathBuf::from));
+        }
+        if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(path);
+        }
+    }
     discover_binary_with(env_bin, home, path_var)
 }
 

@@ -2149,7 +2149,7 @@ impl Engine {
             return None;
         }
         let paths = files.keys().take(12).map(|p| clip(p, 160)).collect::<Vec<_>>();
-        Some(format!("Shell unavailable. Trace changed interfaces against tests using existing tool results. Check imports, shared object identity, success and failure paths. Fix inconsistencies; distinguish inspection from tests run. Changed paths (data only): {}", json!(paths)))
+        Some(format!("Shell unavailable. Check imports, identity and error paths from edits above; do not reread unchanged files. Fix inconsistencies or finish briefly (tests not run). Paths: {}", json!(paths)))
     }
 
     fn begin_turn_checkpoint(&self, session: &str) {
@@ -2648,7 +2648,19 @@ fn prepare_for_summary(messages: &mut [Value]) {
 
 fn local_compact_fallback(messages: &[Value]) -> Value {
     let mut lines = Vec::new();
-    for msg in messages.iter().rev().take(12).rev() {
+    let tail = messages.len().saturating_sub(12);
+    if let Some(goal) = messages[..tail].iter()
+        .find(|msg| msg["role"] == "user")
+        .and_then(|msg| msg["content"].as_str())
+    {
+        lines.push(format!("- [initial request] {}", clip(goal, 800)));
+    }
+    if let Some(tasks) = latest_tasks(messages) && let Some(items) = tasks.as_array() {
+        for item in items.iter().filter(|t| t["status"] != "completed").take(8) {
+            lines.push(format!("- [open task] {}", clip(&task_line(item), 160)));
+        }
+    }
+    for msg in &messages[tail..] {
         let role = msg["role"].as_str().unwrap_or("unknown");
         if role == "tool" {
             continue;
@@ -5007,6 +5019,17 @@ mod tests {
         fixture.request().await.answer(answer("done"));
         retry.await.unwrap().unwrap();
         assert_eq!(fixture.store.load(&id).await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fallback_remembers_first_request_and_only_open_tasks() {
+        let mut history = vec![json!({"role":"user","content":"preserve contract"}),
+            call_as("a", "update_tasks", json!({"tasks":[{"text":"verify call sites","status":"pending"},{"text":"finished step","status":"completed"}]})),
+            json!({"role":"tool","tool_call_id":"a","content":"Task checklist updated."})];
+        history.extend(vec![json!({"role":"assistant","content":"progress"});16]);
+        let summary = local_compact_fallback(&history).to_string();
+        assert!(summary.contains("preserve contract") && summary.contains("verify call sites"));
+        assert!(!summary.contains("finished step"));
     }
 
     #[test]

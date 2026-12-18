@@ -289,7 +289,7 @@ impl Tools {
             json!(["name"]),
         ));
         if self.web {
-            specs.push(("web_search", "Search the public web for titles, URLs and snippets.",json!({"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10,"default":5}}),json!(["query"])));
+            specs.push(("web_search", "Search the public web. For official sources use site:domain plus keywords; checks same-host homepage links first.",json!({"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10,"default":5}}),json!(["query"])));
             specs.push((
                 "web_fetch",
                 "Fetch a public HTTPS page and return its visible text; HTML is stripped to text. Intranet, loopback, private and link-local addresses are refused. Optional max_chars from 1000 to 32768 (default 8000).",

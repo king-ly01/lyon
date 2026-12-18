@@ -22,6 +22,11 @@ jobs:
             asset: lyon-linux-x86_64
             archive: tar
             binary: lyon-rust
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: lyon-linux-arm64
+            archive: tar
+            binary: lyon-rust
           - os: macos-15
             target: aarch64-apple-darwin
             asset: lyon-macos-arm64
@@ -106,4 +111,6 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/SHA256SUMS
+          make_latest: true
+          fail_on_unmatched_files: true
           generate_release_notes: true

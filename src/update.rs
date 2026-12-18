@@ -479,6 +479,7 @@ pub(crate) fn newer(a: Version, b: Version) -> bool {
 pub(crate) fn asset_name() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("lyon-linux-x86_64.tar.gz"),
+        ("linux", "aarch64") => Ok("lyon-linux-arm64.tar.gz"),
         ("macos", "aarch64") => Ok("lyon-macos-arm64.tar.gz"),
         ("macos", "x86_64") => Ok("lyon-macos-x86_64.tar.gz"),
         ("windows", "x86_64") => Ok("lyon-windows-x86_64.zip"),
@@ -1110,6 +1111,8 @@ mod tests {
     fn asset_name_matches_the_platform() {
         let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             "lyon-linux-x86_64.tar.gz"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "lyon-linux-arm64.tar.gz"
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             "lyon-macos-arm64.tar.gz"
         } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {

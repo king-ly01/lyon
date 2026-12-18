@@ -38,7 +38,24 @@ impl Tools {
             Source::Bing,
             Source::Duck,
         ];
-        search(sources, limit, |source| request(source, query, limit)).await
+        let site = query.split_whitespace().find_map(|w| w.strip_prefix("site:"))
+            .filter(|s| s.contains('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+        let results = search_scoped(sources, limit, site, |source| request(source, query, limit));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            if let Some(host) = site {
+                let url = web_url(&format!("https://{host}/"))?;
+                if let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(3), async {
+                    let response = Tools::pinned_client(&url).await?.get(url.clone()).send().await?.error_for_status()?;
+                    web_body(response).await
+                }).await {
+                    let hits = site_links(&url, &String::from_utf8_lossy(&body), query, limit);
+                    if !hits.is_empty() {
+                        return Ok(hits.join("\n\n"));
+                    }
+                }
+            }
+            results.await
+        }).await.map_err(|_| "web_search: search budget exhausted")?
     }
 }
 
@@ -96,9 +113,45 @@ async fn request(source: Source<'_>, query: &str, limit: usize) -> Result<Vec<u8
     web_body(response).await.map_err(|_| "unreadable response".to_owned())
 }
 
+fn site_links(base: &Url, html: &str, query: &str, limit: usize) -> Vec<String> {
+    let terms: Vec<_> = query.split_whitespace().filter(|s| !s.starts_with("site:") && s.len() >= 3)
+        .take(12).map(str::to_lowercase).collect();
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for chunk in html.split("<a ").skip(1) {
+        let Some((attrs, body)) = chunk.split_once('>') else { continue };
+        let Some((_, href)) = attrs.split_once("href=") else { continue };
+        let Some(q @ ('"' | '\'')) = href.chars().next() else { continue };
+        let Some((path, _)) = href[1..].split_once(q) else { continue };
+        let Some((text, _)) = body.split_once("</a>") else { continue };
+        let Ok(url) = base.join(&decode_entities(path)) else { continue };
+        if url.origin() != base.origin() || url.path() == "/" || credential_bearing(url.as_str(), None)
+            || destination(url.as_str()).as_ref() != Some(&url) {
+            continue;
+        }
+        let title = html_to_text(text).replace(['\r','\n'], " ");
+        let lower = title.to_lowercase();
+        let score = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if score > 0 && seen.insert(url.clone()) {
+            let label: String = redact_shapes(&title).chars().take(200).collect();
+            hits.push((std::cmp::Reverse(score), format!("{label}\n   {url}")));
+        }
+    }
+    hits.sort_by_key(|x| x.0);
+    hits.into_iter().take(limit).enumerate().map(|(i, (_, hit))| format!("{}. {hit}", i+1)).collect()
+}
+
+#[cfg(test)]
 async fn search<'a, F: Future<Output = Result<Vec<u8>, String>>>(
+    sources: impl IntoIterator<Item = Source<'a>>, limit: usize, fetch: impl FnMut(Source<'a>) -> F,
+) -> crate::Result<String> {
+    search_scoped(sources, limit, None, fetch).await
+}
+
+async fn search_scoped<'a, F: Future<Output = Result<Vec<u8>, String>>>(
     sources: impl IntoIterator<Item = Source<'a>>,
     limit: usize,
+    site: Option<&str>,
     mut fetch: impl FnMut(Source<'a>) -> F,
 ) -> crate::Result<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -138,6 +191,9 @@ async fn search<'a, F: Future<Output = Result<Vec<u8>, String>>>(
             let Some(url) = destination(link) else {
                 return false;
             };
+            if site.is_some_and(|host| !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))) {
+                return false;
+            }
             if title.trim().is_empty() || credential_bearing(url.as_str(), key) {
                 return false;
             }
@@ -308,6 +364,13 @@ fn html_results(mut html: &str, mut add: impl FnMut(&str, &str, &str) -> bool) {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn scoped_search_keeps_authoritative_links_only() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let html = r#"<a href="/v2">Tool release</a><a href="//other.org/x">Tool release</a><a href="/v2">Tool release</a>"#;
+        assert_eq!(site_links(&base, html, "site:example.org Tool", 5), ["1. Tool release\n   https://example.org/v2"]);
+    }
 
     #[tokio::test]
     async fn reports_provider_failures_without_keys_or_response_bodies() {
