@@ -1514,6 +1514,7 @@ fn snapshot_config_with_workspace(
 }
 
 impl RegistryCache {
+    #[allow(dead_code)]
     pub(crate) async fn get(&self) -> Arc<AsyncMutex<Registry>> {
         self.get_with(path(), None, TIMEOUT, RETRY_COOLDOWN).await
     }

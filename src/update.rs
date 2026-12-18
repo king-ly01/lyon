@@ -626,20 +626,27 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|error| crate::t!("无法替换程序文件：{error}", error = error))?;
     #[cfg(windows)]
     {
-        let old = previous(exe);
-        let _ = fs::remove_file(&old);
-        fs::rename(exe, &old)
-            .map_err(|error| crate::t!("无法替换程序文件：{error}", error = error))?;
-        if let Err(error) = temporary.rename(exe) {
-            let _ = fs::rename(&old, exe);
-            return Err(crate::t!("无法替换程序文件：{error}", error = error).into());
+        let old = unique_previous(exe);
+        rename_with_retry(exe, &old).map_err(|error| {
+            crate::t!(
+                "无法替换程序文件：{error}（请关闭其他正在运行的 Lyon 窗口或检查目录写权限后重试）",
+                error = error
+            )
+        })?;
+        if let Err(error) = rename_temp_with_retry(temporary, exe) {
+            let _ = rename_with_retry(&old, exe);
+            return Err(crate::t!(
+                "无法替换程序文件：{error}（可能是杀毒软件短暂占用新文件，请稍后重试）",
+                error = error
+            )
+            .into());
         }
-        mark_pending_cleanup(exe);
+        mark_pending_cleanup_path(exe, &old);
     }
     Ok(())
 }
 
-/// `<exe>.lyon-update-old`: the name the previous executable takes on Windows while it still runs.
+/// `<exe>.lyon-update-old`: legacy fixed backup name (kept for compatibility with tests & cleanup).
 #[cfg(any(windows, test))]
 fn previous(exe: &Path) -> PathBuf {
     let mut old = OsString::from(exe.as_os_str());
@@ -647,8 +654,62 @@ fn previous(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
+/// Unique backup name per update attempt on Windows so a still-locked previous `.lyon-update-old`
+/// from another open window never causes `ERROR_ACCESS_DENIED` (os error 5).
+#[cfg(windows)]
+fn unique_previous(exe: &Path) -> PathBuf {
+    let ms = UNIX_EPOCH
+        .elapsed()
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut old = OsString::from(exe.as_os_str());
+    old.push(format!(".lyon-update-old-{}-{ms}", std::process::id()));
+    PathBuf::from(old)
+}
+
+#[cfg(windows)]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let delays = [100u64, 200, 400, 800, 1000];
+    let mut last_err = None;
+    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+}
+
+#[cfg(windows)]
+fn rename_temp_with_retry(temporary: Temporary, target: &Path) -> std::io::Result<()> {
+    let delays = [100u64, 200, 400, 800, 1000];
+    let mut last_err = None;
+    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        match fs::rename(&temporary.path, target) {
+            Ok(()) => {
+                std::mem::forget(temporary);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+}
+
 /// Marker written next to `exe` after a Windows self-update so startup cleanup only removes
-/// a backup created by Lyon's updater and never a user's own `.old` file.
+/// backups created by Lyon's updater and never a user's own `.old` file.
 #[cfg(any(windows, test))]
 fn cleanup_marker(exe: &Path) -> PathBuf {
     let mut marker = OsString::from(exe.as_os_str());
@@ -659,9 +720,23 @@ fn cleanup_marker(exe: &Path) -> PathBuf {
 #[cfg(any(windows, test))]
 fn mark_pending_cleanup(exe: &Path) {
     let old = previous(exe);
-    if let Some(name) = old.file_name().and_then(|name| name.to_str()) {
-        let _ = fs::write(cleanup_marker(exe), name.as_bytes());
+    mark_pending_cleanup_path(exe, &old);
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup_path(exe: &Path, old: &Path) {
+    let Some(name) = old.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let marker = cleanup_marker(exe);
+    let mut lines: Vec<String> = fs::read_to_string(&marker)
+        .ok()
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if !lines.iter().any(|l| l == name) {
+        lines.push(name.to_owned());
     }
+    let _ = fs::write(marker, lines.join("\n").as_bytes());
 }
 
 #[cfg(any(windows, test))]
@@ -673,14 +748,30 @@ fn cleanup_pending(exe: &Path) {
     if !meta.file_type().is_file() {
         return;
     }
-    let old = previous(exe);
-    let expected = old.file_name().and_then(|name| name.to_str());
-    let recorded = fs::read_to_string(&marker).ok();
-    if expected.is_some() && recorded.as_deref().map(str::trim) == expected {
-        if fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_file()) {
-            let _ = fs::remove_file(&old);
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{exe_name}.lyon-update-old");
+    let recorded = fs::read_to_string(&marker).unwrap_or_default();
+    let mut remaining = Vec::new();
+    for name in recorded.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !name.starts_with(&prefix) || name.contains("/") || name.contains("\\") {
+            continue;
         }
+        let candidate = dir.join(name);
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
+            if fs::remove_file(&candidate).is_err() {
+                remaining.push(name.to_owned());
+            }
+        }
+    }
+    if remaining.is_empty() {
         let _ = fs::remove_file(&marker);
+    } else {
+        let _ = fs::write(&marker, remaining.join("\n").as_bytes());
     }
 }
 
