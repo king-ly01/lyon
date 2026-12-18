@@ -41,6 +41,11 @@ pub fn global_dir() -> Result<PathBuf> {
 /// opened through a `NOFOLLOW` chain contributes nothing.
 pub fn load(global: Option<&Path>, project: Option<&Dir>) -> Result<Vec<Agent>> {
     let mut agents = BTreeMap::new();
+    for plugin_dir in crate::plugins::installed_agent_dirs(&crate::plugins::plugins_root()) {
+        if let Ok(dir) = platform::open_absolute_dir(&plugin_dir) {
+            collect(&dir, Origin::Global, &mut agents);
+        }
+    }
     if let Some(global) = global
         && let Ok(dir) = platform::open_absolute_dir(global)
     {

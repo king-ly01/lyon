@@ -683,7 +683,25 @@ fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
             )?;
             Ok(crate::workflow::format_run(&state))
         }
-        _ => Err("用法：/workflow [list | run <spec.json> | resume <run_id>]".into()),
+        "approve" if !rest.is_empty() => {
+            let mut ap = rest.split_whitespace();
+            let Some(run_id) = ap.next() else {
+                return Err("用法：/workflow approve <run_id> <node_id>".into());
+            };
+            let Some(node_id) = ap.next() else {
+                return Err("用法：/workflow approve <run_id> <node_id>".into());
+            };
+            let approved = crate::workflow::approve_node(&dir, run_id, node_id)?;
+            let state = crate::workflow::execute_or_resume(
+                &dir,
+                run_id,
+                approved.spec,
+                &chat.settings.root,
+                chat.settings.permissions.sandbox,
+            )?;
+            Ok(crate::workflow::format_run(&state))
+        }
+        _ => Err("用法：/workflow [list | run <spec.json> | resume <run_id> | approve <run_id> <node_id>]".into()),
     }
 }
 
@@ -1498,7 +1516,7 @@ pub(crate) fn reload(
     global: Option<&Path>,
 ) -> Result<usize> {
     let hooks = match hooks_path {
-        Some(path) => match crate::hooks::Hooks::load(path) {
+        Some(path) => match crate::hooks::Hooks::load_with_plugins(path) {
             Ok(hooks) => hooks,
             Err(_) if crate::hooks::through_linked_directory(path) => {
                 crate::hooks::Hooks::default()

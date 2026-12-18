@@ -497,12 +497,27 @@ pub fn installed_skill_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[allow(dead_code)]
 pub fn installed_agent_dirs(root: &Path) -> Vec<PathBuf> {
     verified_plugin_dirs(root)
         .into_iter()
         .map(|d| d.join("agents"))
         .filter(|d| d.is_dir())
+        .collect()
+}
+
+pub fn installed_hook_files(root: &Path) -> Vec<PathBuf> {
+    verified_plugin_dirs(root)
+        .into_iter()
+        .map(|d| d.join("hooks.json"))
+        .filter(|f| f.is_file())
+        .collect()
+}
+
+pub fn installed_mcp_files(root: &Path) -> Vec<PathBuf> {
+    verified_plugin_dirs(root)
+        .into_iter()
+        .map(|d| d.join("mcp.json"))
+        .filter(|f| f.is_file())
         .collect()
 }
 

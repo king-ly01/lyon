@@ -121,6 +121,21 @@ impl Hooks {
     }
     /// Reads `hooks.json` below the configuration root; a missing file means no hooks. Only
     /// a plain single-link regular file is accepted, at most 64 KiB.
+    pub fn extend(&mut self, other: Self) {
+        self.hooks.extend(other.hooks);
+    }
+
+    /// Loads `path` and merges all SHA-256-verified plugin `hooks.json` files.
+    pub fn load_with_plugins(path: &Path) -> Result<Self> {
+        let mut combined = Self::load(path)?;
+        for plugin_hooks in crate::plugins::installed_hook_files(&crate::plugins::plugins_root()) {
+            if let Ok(extra) = Self::load(&plugin_hooks) {
+                combined.extend(extra);
+            }
+        }
+        Ok(combined)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
             return Err("hooks 配置路径必须是绝对路径".into());

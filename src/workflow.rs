@@ -1,5 +1,6 @@
-//! Persistent DAG workflow engine with unified sandbox enforcement, cycle detection,
-//! parallel topological waves, per-node atomic state persistence, and resumable execution.
+//! Persistent hybrid DAG workflow engine supporting `shell`, `agent`, and `approval` nodes,
+//! unified sandbox enforcement, cycle detection, bounded wave concurrency, per-node timeouts,
+//! per-node atomic state persistence, and resumable execution.
 use crate::Result;
 use crate::platform::Dir;
 use crate::sandbox::SandboxPolicy;
@@ -7,22 +8,58 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_NODE_OUTPUT_BYTES: usize = 64 * 1024;
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+const DEFAULT_MAX_CONCURRENCY: usize = 4;
+const MAX_CONCURRENCY_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Shell,
+    Agent,
+    Approval,
+}
+
+impl NodeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Agent => "agent",
+            Self::Approval => "approval",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "shell" => Ok(Self::Shell),
+            "agent" | "llm" => Ok(Self::Agent),
+            "approval" | "gate" => Ok(Self::Approval),
+            other => Err(format!("unsupported workflow node kind: {other}").into()),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct WorkflowSpec {
     pub name: String,
+    pub max_concurrency: usize,
     pub nodes: Vec<WorkflowNode>,
 }
 
 #[derive(Clone, Debug)]
 pub struct WorkflowNode {
     pub id: String,
+    pub kind: NodeKind,
     pub depends_on: Vec<String>,
     pub command: String,
+    pub prompt: String,
+    pub agent: String,
+    pub timeout_secs: u64,
     pub description: String,
 }
 
@@ -31,6 +68,7 @@ pub enum NodeStatus {
     Pending,
     Completed,
     Failed,
+    AwaitingApproval,
 }
 
 impl NodeStatus {
@@ -39,6 +77,7 @@ impl NodeStatus {
             Self::Pending => "pending",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::AwaitingApproval => "awaiting_approval",
         }
     }
 
@@ -46,6 +85,7 @@ impl NodeStatus {
         match s {
             "completed" => Self::Completed,
             "failed" => Self::Failed,
+            "awaiting_approval" => Self::AwaitingApproval,
             _ => Self::Pending,
         }
     }
@@ -101,16 +141,6 @@ fn parse_policy(raw: &str) -> SandboxPolicy {
     }
 }
 
-fn truncate_output(s: &str) -> String {
-    if s.len() <= MAX_NODE_OUTPUT_BYTES {
-        return s.to_string();
-    }
-    let mut end = MAX_NODE_OUTPUT_BYTES;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...[truncated]", &s[..end])
-}
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -122,6 +152,23 @@ fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+fn truncate_output(s: &str) -> String {
+    if s.len() <= MAX_NODE_OUTPUT_BYTES {
+        return s.to_string();
+    }
+    format!("{}...[truncated]", utf8_prefix(s, MAX_NODE_OUTPUT_BYTES))
+}
+
+fn expand_dep_templates(template: &str, deps: &BTreeMap<String, String>) -> String {
+    let mut out = template.to_string();
+    for (id, val) in deps {
+        let placeholder = format!("{{{{dep.{id}}}}}");
+        if out.contains(&placeholder) {
+            out = out.replace(&placeholder, utf8_prefix(val, 4096));
+        }
+    }
+    out
+}
 
 pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
     let val: Value = serde_json::from_str(raw)?;
@@ -130,6 +177,11 @@ pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
         .and_then(Value::as_str)
         .unwrap_or("unnamed-workflow")
         .to_string();
+    let max_concurrency = val
+        .get("max_concurrency")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_CONCURRENCY_LIMIT))
+        .unwrap_or(DEFAULT_MAX_CONCURRENCY);
     let arr = val
         .get("nodes")
         .and_then(Value::as_array)
@@ -141,16 +193,38 @@ pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
             .and_then(Value::as_str)
             .ok_or("workflow node missing 'id'")?
             .to_string();
+        let kind = NodeKind::parse(item.get("kind").and_then(Value::as_str).unwrap_or("shell"))?;
         let command = item
             .get("command")
             .and_then(Value::as_str)
-            .ok_or("workflow node missing 'command'")?
+            .unwrap_or("")
             .to_string();
+        let prompt = item
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let agent = item
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let timeout_secs = item
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .map(|t| t.clamp(1, MAX_TIMEOUT_SECS))
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
         let description = item
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if kind == NodeKind::Shell && command.trim().is_empty() {
+            return Err(format!("shell workflow node '{id}' missing 'command'").into());
+        }
+        if kind == NodeKind::Agent && prompt.trim().is_empty() {
+            return Err(format!("agent workflow node '{id}' missing 'prompt'").into());
+        }
         let depends_on = item
             .get("depends_on")
             .and_then(Value::as_array)
@@ -163,12 +237,20 @@ pub fn parse_spec_json(raw: &str) -> Result<WorkflowSpec> {
             .unwrap_or_default();
         nodes.push(WorkflowNode {
             id,
+            kind,
             depends_on,
             command,
+            prompt,
+            agent,
+            timeout_secs,
             description,
         });
     }
-    Ok(WorkflowSpec { name, nodes })
+    Ok(WorkflowSpec {
+        name,
+        max_concurrency,
+        nodes,
+    })
 }
 
 fn spec_to_value(spec: &WorkflowSpec) -> Value {
@@ -178,13 +260,21 @@ fn spec_to_value(spec: &WorkflowSpec) -> Value {
         .map(|n| {
             json!({
                 "id": n.id,
+                "kind": n.kind.as_str(),
                 "depends_on": n.depends_on,
                 "command": n.command,
+                "prompt": n.prompt,
+                "agent": n.agent,
+                "timeout_secs": n.timeout_secs,
                 "description": n.description,
             })
         })
         .collect();
-    json!({ "name": spec.name, "nodes": nodes })
+    json!({
+        "name": spec.name,
+        "max_concurrency": spec.max_concurrency,
+        "nodes": nodes
+    })
 }
 
 /// Validates DAG structure and returns topological execution waves.
@@ -356,9 +446,58 @@ pub fn list_runs(dir: &Path) -> Vec<WorkflowRunState> {
     runs
 }
 
-/// Executes a workflow DAG under `policy` (never bypassing the active sandbox!),
-/// persisting each node's state atomically upon completion so mid-wave crashes
-/// do not lose completed sibling nodes.
+/// Marks an `AwaitingApproval` node as approved (`Completed`) and persists state.
+pub fn approve_node(dir: &Path, run_id: &str, node_id: &str) -> Result<WorkflowRunState> {
+    let mut state = load_run(dir, run_id)?;
+    let Some(entry) = state.nodes.get_mut(node_id) else {
+        return Err(format!("workflow node '{node_id}' not found in run '{run_id}'").into());
+    };
+    if entry.status != NodeStatus::AwaitingApproval {
+        return Err(format!(
+            "workflow node '{node_id}' is not awaiting approval (status: {})",
+            entry.status.as_str()
+        )
+        .into());
+    }
+    entry.status = NodeStatus::Completed;
+    entry.output = "approved".to_string();
+    state.updated_ms = now_ms();
+    save_run(dir, &state)?;
+    Ok(state)
+}
+
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<(bool, String)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(_status) = child.try_wait()? {
+            let out = child.wait_with_output()?;
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            return Ok((out.status.success(), text));
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((
+                false,
+                format!("workflow node timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 pub fn execute_or_resume(
     dir: &Path,
     run_id: &str,
@@ -366,8 +505,22 @@ pub fn execute_or_resume(
     cwd: &Path,
     policy: SandboxPolicy,
 ) -> Result<WorkflowRunState> {
+    execute_or_resume_with_runner(dir, run_id, spec, cwd, policy, None)
+}
+
+/// Executes a hybrid DAG (`shell`, `agent`, `approval`) under `policy`, respecting
+/// `spec.max_concurrency`, per-node `timeout_secs`, and per-node atomic persistence.
+pub fn execute_or_resume_with_runner(
+    dir: &Path,
+    run_id: &str,
+    spec: WorkflowSpec,
+    cwd: &Path,
+    policy: SandboxPolicy,
+    agent_runner: Option<&(dyn Fn(&WorkflowNode, &str) -> Result<String> + Sync)>,
+) -> Result<WorkflowRunState> {
     let waves = topological_waves(&spec)?;
     let pinned_dir = Dir::open_absolute(cwd)?;
+    let max_conc = spec.max_concurrency.clamp(1, MAX_CONCURRENCY_LIMIT);
     let node_map: BTreeMap<String, WorkflowNode> = spec
         .nodes
         .iter()
@@ -398,7 +551,7 @@ pub fn execute_or_resume(
         }
     });
 
-    // Never escalate permissions on resume: always enforce the stricter of current vs saved policy.
+    // Never escalate permissions on resume: always enforce the stricter policy.
     let effective_policy = std::cmp::max(policy, initial.sandbox_policy);
     initial.sandbox_policy = effective_policy;
     if initial.workspace.is_empty() {
@@ -434,105 +587,137 @@ pub fn execute_or_resume(
             continue;
         }
 
-        let wave_failed = Mutex::new(false);
+        let wave_halted = Mutex::new(false);
         let save_err: Mutex<Option<String>> = Mutex::new(None);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = to_run
-                .iter()
-                .map(|node| {
-                    let shared_ref = &shared;
-                    let failed_ref = &wave_failed;
-                    let save_err_ref = &save_err;
-                    let pinned_ref = &pinned_dir;
-                    let dep_ref = &dep_outputs;
-                    s.spawn(move || {
-                        let start = Instant::now();
-                        let cmd_res = effective_policy.shell(
-                            &node.command,
-                            (cwd, pinned_ref),
-                            std::iter::empty(),
-                        );
-                        let node_state = match cmd_res {
-                            Ok(mut cmd) => {
-                                // Pass upstream dependency outputs via bounded env vars.
-                                for dep in &node.depends_on {
-                                    if let Some(val) = dep_ref.get(dep) {
-                                        let key = format!(
-                                            "LYON_WF_DEP_{}",
-                                            dep.chars()
-                                                .map(|c| if c.is_ascii_alphanumeric() {
-                                                    c.to_ascii_uppercase()
-                                                } else {
-                                                    '_'
-                                                })
-                                                .collect::<String>()
-                                        );
-                                        cmd.env(key, utf8_prefix(val, 4096));
-                                    }
-                                }
-                                let res = cmd.output();
-                                let elapsed_ms = start.elapsed().as_millis() as u64;
-                                match res {
-                                    Ok(out) => {
-                                        let mut text =
-                                            String::from_utf8_lossy(&out.stdout).to_string();
-                                        let err = String::from_utf8_lossy(&out.stderr);
-                                        if !err.trim().is_empty() {
-                                            if !text.is_empty() {
-                                                text.push('\n');
-                                            }
-                                            text.push_str(&err);
-                                        }
-                                        let status = if out.status.success() {
-                                            NodeStatus::Completed
-                                        } else {
-                                            NodeStatus::Failed
-                                        };
-                                        NodeRunState {
-                                            status,
-                                            output: truncate_output(text.trim()),
-                                            elapsed_ms,
-                                        }
-                                    }
-                                    Err(e) => NodeRunState {
-                                        status: NodeStatus::Failed,
-                                        output: e.to_string(),
-                                        elapsed_ms,
-                                    },
-                                }
-                            }
-                            Err(e) => NodeRunState {
-                                status: NodeStatus::Failed,
-                                output: e.to_string(),
-                                elapsed_ms: start.elapsed().as_millis() as u64,
-                            },
-                        };
 
-                        if node_state.status == NodeStatus::Failed {
-                            *failed_ref.lock().unwrap() = true;
-                        }
-                        // Node-level atomic persistence immediately upon completion.
-                        let mut guard = shared_ref.lock().unwrap();
-                        guard.nodes.insert(node.id.clone(), node_state);
-                        guard.updated_ms = now_ms();
-                        if let Err(e) = save_run(dir, &guard) {
-                            let mut slot = save_err_ref.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(format!("failed to persist workflow state: {e}"));
+        for chunk in to_run.chunks(max_conc) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|node| {
+                        let shared_ref = &shared;
+                        let halted_ref = &wave_halted;
+                        let save_err_ref = &save_err;
+                        let pinned_ref = &pinned_dir;
+                        let dep_ref = &dep_outputs;
+                        s.spawn(move || {
+                            let start = Instant::now();
+                            let node_state = match node.kind {
+                                NodeKind::Approval => NodeRunState {
+                                    status: NodeStatus::AwaitingApproval,
+                                    output: if node.description.is_empty() {
+                                        "awaiting manual approval".to_string()
+                                    } else {
+                                        node.description.clone()
+                                    },
+                                    elapsed_ms: 0,
+                                },
+                                NodeKind::Agent => {
+                                    let rendered_prompt =
+                                        expand_dep_templates(&node.prompt, dep_ref);
+                                    match agent_runner {
+                                        Some(runner) => match runner(node, &rendered_prompt) {
+                                            Ok(out) => NodeRunState {
+                                                status: NodeStatus::Completed,
+                                                output: truncate_output(out.trim()),
+                                                elapsed_ms: start.elapsed().as_millis() as u64,
+                                            },
+                                            Err(e) => NodeRunState {
+                                                status: NodeStatus::Failed,
+                                                output: e.to_string(),
+                                                elapsed_ms: start.elapsed().as_millis() as u64,
+                                            },
+                                        },
+                                        None => NodeRunState {
+                                            status: NodeStatus::Failed,
+                                            output: "agent runner unavailable (no active model configured)".to_string(),
+                                            elapsed_ms: start.elapsed().as_millis() as u64,
+                                        },
+                                    }
+                                }
+                                NodeKind::Shell => {
+                                    let cmd_res = effective_policy.shell(
+                                        &node.command,
+                                        (cwd, pinned_ref),
+                                        std::iter::empty(),
+                                    );
+                                    match cmd_res {
+                                        Ok(mut cmd) => {
+                                            for dep in &node.depends_on {
+                                                if let Some(val) = dep_ref.get(dep) {
+                                                    let key = format!(
+                                                        "LYON_WF_DEP_{}",
+                                                        dep.chars()
+                                                            .map(|c| if c.is_ascii_alphanumeric() {
+                                                                c.to_ascii_uppercase()
+                                                            } else {
+                                                                '_'
+                                                            })
+                                                            .collect::<String>()
+                                                    );
+                                                    cmd.env(key, utf8_prefix(val, 4096));
+                                                }
+                                            }
+                                            let timeout = Duration::from_secs(
+                                                node.timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
+                                            );
+                                            match run_command_with_timeout(cmd, timeout) {
+                                                Ok((ok, text)) => NodeRunState {
+                                                    status: if ok {
+                                                        NodeStatus::Completed
+                                                    } else {
+                                                        NodeStatus::Failed
+                                                    },
+                                                    output: truncate_output(text.trim()),
+                                                    elapsed_ms: start.elapsed().as_millis() as u64,
+                                                },
+                                                Err(e) => NodeRunState {
+                                                    status: NodeStatus::Failed,
+                                                    output: e.to_string(),
+                                                    elapsed_ms: start.elapsed().as_millis() as u64,
+                                                },
+                                            }
+                                        }
+                                        Err(e) => NodeRunState {
+                                            status: NodeStatus::Failed,
+                                            output: e.to_string(),
+                                            elapsed_ms: start.elapsed().as_millis() as u64,
+                                        },
+                                    }
+                                }
+                            };
+
+                            if matches!(
+                                node_state.status,
+                                NodeStatus::Failed | NodeStatus::AwaitingApproval
+                            ) {
+                                *halted_ref.lock().unwrap() = true;
                             }
-                        }
+                            let mut guard = shared_ref.lock().unwrap();
+                            guard.nodes.insert(node.id.clone(), node_state);
+                            guard.updated_ms = now_ms();
+                            if let Err(e) = save_run(dir, &guard) {
+                                let mut slot = save_err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(format!("failed to persist workflow state: {e}"));
+                                }
+                            }
+                        })
                     })
-                })
-                .collect();
-            for h in handles {
-                let _ = h.join();
+                    .collect();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+            if save_err.lock().unwrap().is_some() {
+                break;
             }
-        });
+        }
 
         if let Some(msg) = save_err.into_inner().unwrap() {
             return Err(msg.into());
         }
-        if *wave_failed.lock().unwrap() {
+        if *wave_halted.lock().unwrap() {
             return Ok(shared.into_inner().unwrap());
         }
     }
@@ -550,23 +735,43 @@ pub fn format_run(state: &WorkflowRunState) -> String {
         .values()
         .filter(|n| n.status == NodeStatus::Failed)
         .count();
+    let awaiting: Vec<&String> = state
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.status == NodeStatus::AwaitingApproval)
+        .map(|(id, _)| id)
+        .collect();
+    let mut suffix = String::new();
+    if failed > 0 {
+        suffix.push_str(&format!(
+            " · {failed} 失败（可用 /workflow resume {} 恢复）",
+            state.run_id
+        ));
+    }
+    if !awaiting.is_empty() {
+        suffix.push_str(&format!(
+            " · 待审批：{}（用 /workflow approve {} <node_id> 放行）",
+            awaiting
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            state.run_id
+        ));
+    }
     let mut out = format!(
-        "Workflow {} [run_id: {} · sandbox: {}] · {}/{} 完成{}\n",
+        "Workflow {} [run_id: {} · sandbox: {}] · {}/{} 完成{suffix}\n",
         state.name,
         state.run_id,
         state.sandbox_policy.label(),
         done,
         state.nodes.len(),
-        if failed > 0 {
-            format!(" · {failed} 失败（可用 /workflow resume {} 恢复）", state.run_id)
-        } else {
-            String::new()
-        }
     );
     for (id, st) in &state.nodes {
         let icon = match st.status {
             NodeStatus::Completed => "✓",
             NodeStatus::Failed => "✗",
+            NodeStatus::AwaitingApproval => "⏸",
             NodeStatus::Pending => "○",
         };
         out.push_str(&format!("  {icon} {id} ({}ms)\n", st.elapsed_ms));
@@ -578,23 +783,27 @@ pub fn format_run(state: &WorkflowRunState) -> String {
 mod tests {
     use super::*;
 
+    fn shell_node(id: &str, deps: Vec<&str>, command: &str) -> WorkflowNode {
+        WorkflowNode {
+            id: id.into(),
+            kind: NodeKind::Shell,
+            depends_on: deps.into_iter().map(ToOwned::to_owned).collect(),
+            command: command.into(),
+            prompt: String::new(),
+            agent: String::new(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            description: String::new(),
+        }
+    }
+
     #[test]
     fn dag_rejects_cycles_and_resumes_skipping_completed_nodes() -> Result<()> {
         let cyclic = WorkflowSpec {
             name: "cycle".into(),
+            max_concurrency: 4,
             nodes: vec![
-                WorkflowNode {
-                    id: "a".into(),
-                    depends_on: vec!["b".into()],
-                    command: "echo a".into(),
-                    description: String::new(),
-                },
-                WorkflowNode {
-                    id: "b".into(),
-                    depends_on: vec!["a".into()],
-                    command: "echo b".into(),
-                    description: String::new(),
-                },
+                shell_node("a", vec!["b"], "echo a"),
+                shell_node("b", vec!["a"], "echo b"),
             ],
         };
         assert!(topological_waves(&cyclic).is_err());
@@ -606,19 +815,10 @@ mod tests {
         let marker = work.join("step1.count");
         let spec = WorkflowSpec {
             name: "build-and-test".into(),
+            max_concurrency: 2,
             nodes: vec![
-                WorkflowNode {
-                    id: "step1".into(),
-                    depends_on: vec![],
-                    command: format!("printf x >> {}", marker.display()),
-                    description: "first".into(),
-                },
-                WorkflowNode {
-                    id: "step2".into(),
-                    depends_on: vec!["step1".into()],
-                    command: "test -f ready.flag".into(),
-                    description: "fails until ready.flag exists".into(),
-                },
+                shell_node("step1", vec![], &format!("printf x >> {}", marker.display())),
+                shell_node("step2", vec!["step1"], "test -f ready.flag"),
             ],
         };
         let r1 = execute_or_resume(&dir, "run-1", spec.clone(), &work, SandboxPolicy::Off)?;
@@ -626,7 +826,6 @@ mod tests {
         assert_eq!(r1.nodes["step2"].status, NodeStatus::Failed);
         assert_eq!(fs::read_to_string(&marker)?, "x");
 
-        // Fix condition and resume: step1 must NOT re-run!
         fs::write(work.join("ready.flag"), "ok")?;
         let r2 = execute_or_resume(&dir, "run-1", spec, &work, SandboxPolicy::Off)?;
         assert_eq!(r2.nodes["step1"].status, NodeStatus::Completed);
@@ -649,19 +848,11 @@ mod tests {
         fs::create_dir_all(&work)?;
         let spec = WorkflowSpec {
             name: "ro-check".into(),
-            nodes: vec![WorkflowNode {
-                id: "write_attempt".into(),
-                depends_on: vec![],
-                command: "touch blocked.txt".into(),
-                description: "must fail under read-only".into(),
-            }],
+            max_concurrency: 2,
+            nodes: vec![shell_node("write_attempt", vec![], "touch blocked.txt")],
         };
         let r = execute_or_resume(&dir, "ro-1", spec, &work, SandboxPolicy::ReadOnly)?;
-        assert_eq!(
-            r.nodes["write_attempt"].status,
-            NodeStatus::Failed,
-            "workflow must not write files under read-only sandbox"
-        );
+        assert_eq!(r.nodes["write_attempt"].status, NodeStatus::Failed);
         assert!(!work.join("blocked.txt").exists());
         let _ = fs::remove_dir_all(&base);
         Ok(())
@@ -669,7 +860,6 @@ mod tests {
 
     #[test]
     fn workflow_utf8_dep_truncation_and_save_error_reporting() -> Result<()> {
-        // 2000 Chinese chars = 6000 UTF-8 bytes; 4096 is mid-character!
         let chinese = "中".repeat(2000);
         let pref = utf8_prefix(&chinese, 4096);
         assert!(pref.len() <= 4096);
@@ -681,38 +871,109 @@ mod tests {
         fs::create_dir_all(&work)?;
         let spec = WorkflowSpec {
             name: "utf8-dep".into(),
+            max_concurrency: 2,
             nodes: vec![
-                WorkflowNode {
-                    id: "up".into(),
-                    depends_on: vec![],
-                    command: r#"python3 -c 'print("中"*2000)'"#.into(),
-                    description: String::new(),
-                },
-                WorkflowNode {
-                    id: "down".into(),
-                    depends_on: vec!["up".into()],
-                    command: r#"test -n "$LYON_WF_DEP_UP""#.into(),
-                    description: String::new(),
-                },
+                shell_node("up", vec![], r#"python3 -c 'print("中"*2000)'"#),
+                shell_node("down", vec!["up"], r#"test -n "$LYON_WF_DEP_UP""#),
             ],
         };
         let r = execute_or_resume(&dir, "utf8-1", spec, &work, SandboxPolicy::Off)?;
         assert_eq!(r.nodes["up"].status, NodeStatus::Completed);
         assert_eq!(r.nodes["down"].status, NodeStatus::Completed);
 
-        // Save error must propagate when state path is not a writable directory (e.g. a regular file).
         let bad_dir = base.join("not-a-dir");
         fs::write(&bad_dir, "file")?;
         let spec2 = WorkflowSpec {
             name: "save-err".into(),
-            nodes: vec![WorkflowNode {
-                id: "n1".into(),
-                depends_on: vec![],
-                command: "echo ok".into(),
-                description: String::new(),
-            }],
+            max_concurrency: 1,
+            nodes: vec![shell_node("n1", vec![], "echo ok")],
         };
         assert!(execute_or_resume(&bad_dir, "err-1", spec2, &work, SandboxPolicy::Off).is_err());
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_dag_supports_agent_approval_and_timeout() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("lyon-wf-hybrid-{}", now_ms()));
+        let dir = base.join("runs");
+        let work = base.join("work");
+        fs::create_dir_all(&work)?;
+
+        let spec = WorkflowSpec {
+            name: "hybrid-pipeline".into(),
+            max_concurrency: 2,
+            nodes: vec![
+                shell_node("gather", vec![], "echo hello-dag"),
+                WorkflowNode {
+                    id: "review".into(),
+                    kind: NodeKind::Agent,
+                    depends_on: vec!["gather".into()],
+                    command: String::new(),
+                    prompt: "Review output: {{dep.gather}}".into(),
+                    agent: "reviewer".into(),
+                    timeout_secs: 30,
+                    description: "agent review".into(),
+                },
+                WorkflowNode {
+                    id: "gate".into(),
+                    kind: NodeKind::Approval,
+                    depends_on: vec!["review".into()],
+                    command: String::new(),
+                    prompt: String::new(),
+                    agent: String::new(),
+                    timeout_secs: 30,
+                    description: "approve deploy".into(),
+                },
+                shell_node("deploy", vec!["gate"], "echo deployed"),
+            ],
+        };
+
+        let runner = |node: &WorkflowNode, prompt: &str| -> Result<String> {
+            assert_eq!(node.agent, "reviewer");
+            assert_eq!(prompt, "Review output: hello-dag");
+            Ok("LGTM".into())
+        };
+
+        let r1 = execute_or_resume_with_runner(
+            &dir,
+            "hyb-1",
+            spec.clone(),
+            &work,
+            SandboxPolicy::Off,
+            Some(&runner),
+        )?;
+        assert_eq!(r1.nodes["gather"].status, NodeStatus::Completed);
+        assert_eq!(r1.nodes["review"].status, NodeStatus::Completed);
+        assert_eq!(r1.nodes["review"].output, "LGTM");
+        assert_eq!(r1.nodes["gate"].status, NodeStatus::AwaitingApproval);
+        assert_eq!(r1.nodes["deploy"].status, NodeStatus::Pending);
+
+        // Approve gate and resume
+        approve_node(&dir, "hyb-1", "gate")?;
+        let r2 = execute_or_resume_with_runner(
+            &dir,
+            "hyb-1",
+            spec,
+            &work,
+            SandboxPolicy::Off,
+            Some(&runner),
+        )?;
+        assert_eq!(r2.nodes["deploy"].status, NodeStatus::Completed);
+        assert_eq!(r2.nodes["deploy"].output, "deployed");
+
+        // Timeout test
+        let mut slow = shell_node("slow", vec![], "sleep 5");
+        slow.timeout_secs = 1;
+        let t_spec = WorkflowSpec {
+            name: "timeout-check".into(),
+            max_concurrency: 1,
+            nodes: vec![slow],
+        };
+        let rt = execute_or_resume(&dir, "to-1", t_spec, &work, SandboxPolicy::Off)?;
+        assert_eq!(rt.nodes["slow"].status, NodeStatus::Failed);
+        assert!(rt.nodes["slow"].output.contains("timed out"));
+
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }

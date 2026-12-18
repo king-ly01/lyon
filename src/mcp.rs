@@ -522,10 +522,24 @@ fn link_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
 
 #[allow(dead_code)]
 fn load(path: crate::Result<PathBuf>) -> crate::Result<Vec<ServerConfig>> {
-    match read(&path?)? {
-        None => Ok(Vec::new()),
-        Some(bytes) => parse(&bytes),
+    let mut servers = match read(&path?)? {
+        None => Vec::new(),
+        Some(bytes) => parse(&bytes)?,
+    };
+    let mut seen: std::collections::BTreeSet<String> =
+        servers.iter().map(|s| s.name.clone()).collect();
+    for plugin_mcp in crate::plugins::installed_mcp_files(&crate::plugins::plugins_root()) {
+        if let Ok(raw) = std::fs::read(&plugin_mcp)
+            && let Ok(extra) = parse(&raw)
+        {
+            for srv in extra {
+                if seen.insert(srv.name.clone()) {
+                    servers.push(srv);
+                }
+            }
+        }
     }
+    Ok(servers)
 }
 
 fn update_servers(
