@@ -5229,8 +5229,28 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             if done {
                 reply.finish(&mut out)?;
                 let mut active = running.take().unwrap();
+                let elapsed_secs = active.started.elapsed().as_secs_f64();
                 match chat.runtime.block_on(&mut active.task) {
-                    Ok(Ok(())) => (),
+                    Ok(Ok(())) => {
+                        let used = chat.runtime.block_on(chat.engine.usage());
+                        if used.total() > 0 {
+                            let cache_note = if used.prompt > 0 && used.cached > 0 {
+                                format!(" ({}% cached)", (used.cached.saturating_mul(100) / used.prompt).min(100))
+                            } else {
+                                String::new()
+                            };
+                            let footer = format!(
+                                "─ {elapsed_secs:.1}s · ↑ {}{cache_note} ↓ {} ─",
+                                crate::format_tokens_short(used.prompt),
+                                crate::format_tokens_short(used.completion),
+                            );
+                            if color {
+                                line(&mut out, &format!("\x1b[2m{footer}\x1b[0m"))?;
+                            } else {
+                                line(&mut out, &footer)?;
+                            }
+                        }
+                    }
                     Ok(Err(error)) => {
                         if let SessionPeer::Host { broker, .. } = &peer {
                             broker.publish(crate::broker::WireEvent::Error {
@@ -5310,7 +5330,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         );
         if redraw {
             if running.is_none() {
-                state.idle = crate::idle_label(Some(chat));
+                let mut idle = crate::idle_label(Some(chat));
+                if !background_runs.is_empty() {
+                    idle.push_str(&format!("  │  ⚡ 后台 {} 运行中 (/resume)", background_runs.len()));
+                }
+                state.idle = idle;
             }
             if let Some(top) = state.scroll
                 && std::mem::take(&mut out.dirty)

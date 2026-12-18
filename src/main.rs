@@ -826,6 +826,27 @@ fn directory(chat: Option<&Chat>) -> PathBuf {
     path
 }
 
+fn ctx_gauge(used_tokens: u64, compact_bytes: usize) -> Option<String> {
+    if used_tokens == 0 || compact_bytes == 0 {
+        return None;
+    }
+    let budget_tokens = (compact_bytes / 4).max(4096) as u64;
+    let pct = ((used_tokens.saturating_mul(100)) / budget_tokens).min(100) as usize;
+    let filled = (pct * 8 + 50) / 100;
+    let bar: String = "█".repeat(filled.min(8)) + &"░".repeat(8usize.saturating_sub(filled));
+    Some(format!("ctx {bar} {pct}%"))
+}
+
+fn format_tokens_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 fn idle_label(chat: Option<&Chat>) -> String {
     let path = directory(chat);
     let dir = path
@@ -833,12 +854,20 @@ fn idle_label(chat: Option<&Chat>) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
     let text = match chat {
-        Some(c) => format!(
-            "{} · {} · {} · {dir}",
-            c.engine.model().name,
-            label(c.settings.execution),
-            label(c.settings.effort)
-        ),
+        Some(c) => {
+            let mut base = format!(
+                "● {} · {} · {} · {dir}",
+                c.engine.model().name,
+                label(c.settings.execution),
+                label(c.settings.effort)
+            );
+            let used = c.runtime.block_on(c.engine.usage());
+            if let Some(gauge) = ctx_gauge(used.prompt, c.settings.compact_bytes) {
+                base.push_str("  │  ");
+                base.push_str(&gauge);
+            }
+            base
+        }
         None => crate::t!("未连接模型 · auto · none · {}", dir),
     };
     clean(&text).replace(['\n', '\t'], " ")
@@ -891,39 +920,60 @@ fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<
         |c| permissions(&c.settings),
     );
     let path = platform::display_path(&directory(chat));
-    for (i, (pixel, rgb, label)) in [
-        (
-            "███   ▄██▀",
-            "255;121;95",
-            concat!("Lyon ", env!("CARGO_PKG_VERSION")),
-        ),
-        ("███ ▄██▀  ", "255;174;66", &model),
-        ("██████    ", "255;220;101", &path),
-        ("███ ▀██▄  ", "83;227;173", &mode),
-        (
-            "███   ▀██▄",
-            "82;138;253",
-            crate::t!("/ 命令 · Ctrl+R 历史 · F6 复制 · Ctrl+C 中断"),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let label = clean(label).replace(['\t', '\n'], " ");
-        let label = render::clip(&label, width.saturating_sub(14));
+    let effort_tag = chat.map_or_else(String::new, |c| format!(" · effort: {}", label(c.settings.effort)));
+    let title_line = format!("Lyon {}{}", env!("CARGO_PKG_VERSION"), effort_tag);
+    let model_line = format!("● {model}");
+    let path_line = format!("⌁ {path}");
+    let mode_line = format!("⚒ {mode}");
+    let hint_line = crate::t!("/ 命令 · @ 文件 · Ctrl+R 历史 · F6 复制 · Ctrl+C 中断");
+    let rows = [
+        ("███   ▄██▀", "255;121;95", title_line.as_str()),
+        ("███ ▄██▀  ", "255;174;66", model_line.as_str()),
+        ("██████    ", "255;220;101", path_line.as_str()),
+        ("███ ▀██▄  ", "83;227;173", mode_line.as_str()),
+        ("███   ▀██▄", "82;138;253", hint_line),
+    ];
+    let boxed = color && width >= 66 && width < usize::MAX;
+    let inner_w = if boxed { width.min(92).saturating_sub(6) } else { width.saturating_sub(14) };
+    if boxed {
+        let bar = "─".repeat(inner_w + 2);
+        writeln!(out, "  \x1b[38;2;75;85;99m╭{bar}╮\x1b[0m")?;
+    }
+    for (i, (pixel, rgb, raw_label)) in rows.into_iter().enumerate() {
+        let cleaned = clean(raw_label).replace(['\t', '\n'], " ");
         if width < 14 {
             writeln!(out, "{}", pixel.chars().take(width).collect::<String>())?;
             continue;
         }
-        if color {
+        if boxed {
+            let max_label = inner_w.saturating_sub(13);
+            let clipped = render::clip(&cleaned, max_label);
+            let used_cols = 13 + unicode_width::UnicodeWidthStr::width(&*clipped);
+            let pad = " ".repeat(inner_w.saturating_sub(used_cols));
+            let style = match i {
+                0 => "1;38;2;125;211;252",
+                1 => "38;2;229;231;235",
+                _ => "2",
+            };
+            writeln!(
+                out,
+                "  \x1b[38;2;75;85;99m│\x1b[0m \x1b[38;2;{rgb}m{pixel}\x1b[0m   \x1b[{style}m{clipped}\x1b[0m{pad} \x1b[38;2;75;85;99m│\x1b[0m"
+            )?;
+        } else if color {
+            let clipped = render::clip(&cleaned, width.saturating_sub(14));
             let style = if i == 0 { "1;97" } else { "2" };
             writeln!(
                 out,
-                "  \x1b[38;2;{rgb}m{pixel}\x1b[0m  \x1b[{style}m{label}\x1b[0m"
+                "  \x1b[38;2;{rgb}m{pixel}\x1b[0m  \x1b[{style}m{clipped}\x1b[0m"
             )?;
         } else {
-            writeln!(out, "  {pixel}  {label}")?;
+            let clipped = render::clip(&cleaned, width.saturating_sub(14));
+            writeln!(out, "  {pixel}  {clipped}")?;
         }
+    }
+    if boxed {
+        let bar = "─".repeat(inner_w + 2);
+        writeln!(out, "  \x1b[38;2;75;85;99m╰{bar}╯\x1b[0m")?;
     }
     Ok(())
 }
