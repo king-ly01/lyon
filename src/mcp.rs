@@ -1200,6 +1200,35 @@ impl Registry {
             .collect()
     }
 
+    pub fn tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
+    pub fn server_summary(&self) -> String {
+        self.tools_by_server()
+            .into_iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(srv, names)| format!("{srv} ({} tools)", names.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn definitions_for_server(&self, server_name: &str) -> Vec<Value> {
+        let target = server_name.trim();
+        self.tools
+            .iter()
+            .filter(|(_, tool)| {
+                self.servers[tool.server]
+                    .config
+                    .name
+                    .eq_ignore_ascii_case(target)
+            })
+            .map(|(name, tool)| {
+                json!({"type":"function","function":{"name":name,"description":tool.description,"parameters":tool.schema}})
+            })
+            .collect()
+    }
+
     fn failed(&self, name: &str) -> Option<&str> {
         self.failures
             .iter()

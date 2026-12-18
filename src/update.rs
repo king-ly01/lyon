@@ -687,16 +687,22 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_temp_with_retry(temporary: Temporary, target: &Path) -> std::io::Result<()> {
+fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
+    let Some(path) = temporary.0.clone() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing temporary update file",
+        ));
+    };
     let delays = [100u64, 200, 400, 800, 1000];
     let mut last_err = None;
     for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        match fs::rename(&temporary.0, target) {
+        match fs::rename(&path, target) {
             Ok(()) => {
-                std::mem::forget(temporary);
+                temporary.0 = None;
                 return Ok(());
             }
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {

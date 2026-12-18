@@ -342,7 +342,7 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
             "Shell",
             &shield(&one_line(call.text("command").unwrap_or("")), key),
         ),
-        "delegate" | "update_tasks" => {
+        "delegate" | "update_tasks" | "load_mcp_tools" => {
             let verb = if name == "delegate" {
                 "Delegate"
             } else {
@@ -1404,7 +1404,19 @@ impl Engine {
                         eprintln!("Lyon: {failure}");
                     }
                 }
-                definitions.extend(locked.definitions());
+                const MCP_EAGER_LIMIT: usize = 12;
+                if locked.tool_count() <= MCP_EAGER_LIMIT {
+                    definitions.extend(locked.definitions());
+                } else {
+                    let summary = locked.server_summary();
+                    definitions.push(definition(
+                        "load_mcp_tools",
+                        &format!(
+                            "Load MCP tools from a server on demand (saves context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
+                        ),
+                        json!({"server": {"type": "string", "description": "MCP server name"}}),
+                    ));
+                }
             }
             registry = Some(mcp);
         }
@@ -1436,7 +1448,28 @@ impl Engine {
         let mut summary_failed = false;
         let mut call_repeats: HashMap<(String, String), usize> = HashMap::new();
         let mut consecutive_errors: usize = 0;
+        let mut tasks_incomplete = false;
+        let mut wrote_code = false;
+        let mut last_shell_failed = false;
+        let mut completion_nudges: u8 = 0;
+        let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         for step in 0..MAX_STEPS {
+            {
+                let drained: Vec<Value> = pending_mcp_defs.lock().unwrap().drain(..).collect();
+                if !drained.is_empty() {
+                    let existing: HashSet<String> = definitions
+                        .iter()
+                        .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
+                        .collect();
+                    for d in drained {
+                        if let Some(tname) = d["function"]["name"].as_str()
+                            && !existing.contains(tname)
+                        {
+                            definitions.push(d);
+                        }
+                    }
+                }
+            }
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
             let history = window.as_deref().unwrap_or(messages);
@@ -1541,6 +1574,37 @@ impl Engine {
             };
             let calls = tool_calls(&assistant)?;
             if calls.is_empty() {
+                let empty_reply = assistant["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty();
+                let nudge = if completion_nudges == 0 && step > 0 && step + 2 < MAX_STEPS && !plan {
+                    if empty_reply {
+                        Some("工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。")
+                    } else if (wrote_code || step >= 3) && tasks_incomplete {
+                        Some("你的任务清单（update_tasks）中仍有 pending 或 in_progress 未完成项。请完成剩余项并调用 update_tasks 全部标记为 completed，或明确说明阻塞原因后再结束。")
+                    } else if wrote_code && last_shell_failed {
+                        Some("你在本轮修改了代码，但上一次 shell 验证命令以非零退出码失败。请修复后重新运行验证确认通过；如果确实无法修复，请在答复中明确说明失败根因与当前状态后再结束。")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(prompt_nudge) = nudge {
+                    completion_nudges += 1;
+                    last_shell_failed = false;
+                    tasks_incomplete = false;
+                    messages.push(assistant);
+                    let reminder = json!({"role": "user", "content": prompt_nudge});
+                    messages.push(reminder.clone());
+                    if let Some(window) = &mut window {
+                        window.push(messages[messages.len() - 2].clone());
+                        window.push(reminder);
+                    }
+                    continue;
+                }
                 messages.push(assistant);
                 return Ok(());
             }
@@ -1646,6 +1710,7 @@ impl Engine {
                                 | "background_run"
                                 | "manage_task"
                                 | "update_tasks"
+                                | "load_mcp_tools"
                         )
                         || name.starts_with("mcp__")
                         || (name == "delegate" && call.0["writable"] == true))
@@ -1719,6 +1784,40 @@ impl Engine {
                             .await
                         }
                         Err(error) => Err(error),
+                    }
+                } else if name == "load_mcp_tools" {
+                    let srv = serde_json::from_str::<Value>(&args)
+                        .ok()
+                        .and_then(|v| v["server"].as_str().map(str::trim).map(str::to_owned))
+                        .unwrap_or_default();
+                    if srv.is_empty() {
+                        Err("load_mcp_tools requires a non-empty `server` name".into())
+                    } else if let Some(mcp) = registry.as_ref() {
+                        let locked = mcp.lock().await;
+                        let new_defs = locked.definitions_for_server(&srv);
+                        if new_defs.is_empty() {
+                            Err(format!(
+                                "unknown MCP server `{srv}`; available: {}",
+                                locked.server_summary()
+                            )
+                            .into())
+                        } else {
+                            let mut names = Vec::new();
+                            let mut pending = pending_mcp_defs.lock().unwrap();
+                            for d in new_defs {
+                                if let Some(tname) = d["function"]["name"].as_str() {
+                                    names.push(tname.to_owned());
+                                    pending.push(d);
+                                }
+                            }
+                            Ok(format!(
+                                "Loaded {} tools from MCP server `{srv}`: {}. You can now call them directly.",
+                                names.len(),
+                                names.join(", ")
+                            ))
+                        }
+                    } else {
+                        Err("MCP registry is not available".into())
                     }
                 } else {
                     self.call_tool(&name, &args, tools.as_ref(), session.unwrap_or_default())
@@ -1860,6 +1959,20 @@ impl Engine {
             }
             let mut max_failed_repeat = 0usize;
             for (sig, ok) in batch_signatures.into_iter().zip(batch_ok.iter().copied()) {
+                if ok && sig.0 == "update_tasks" {
+                    if let Ok(v) = serde_json::from_str::<Value>(&sig.1)
+                        && let Some(arr) = v["tasks"].as_array()
+                    {
+                        tasks_incomplete = arr.iter().any(|t| {
+                            matches!(t["status"].as_str(), Some("pending" | "in_progress"))
+                        });
+                    }
+                } else if sig.0 == "shell" {
+                    last_shell_failed = !ok;
+                } else if ok && matches!(sig.0.as_str(), "write_file" | "edit_file" | "apply_patch") {
+                    wrote_code = true;
+                    last_shell_failed = false;
+                }
                 if !ok {
                     let count = call_repeats.entry(sig).or_insert(0);
                     *count += 1;
