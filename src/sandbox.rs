@@ -34,7 +34,8 @@ impl SandboxPolicy {
         #[cfg(target_os = "linux")]
         return match linux::abi() {
             Ok(Some(_)) => format!("landlock ({})", self.label()),
-            Ok(None) => crate::t!("{} 不可用", "landlock"),
+            Ok(None) if linux::bwrap().is_some() => format!("bwrap ({})", self.label()),
+            Ok(None) => crate::t!("{} 不可用", "landlock/bwrap"),
             Err(e) => format!("landlock: {e}"),
         };
         #[cfg(target_os = "macos")]
@@ -45,7 +46,7 @@ impl SandboxPolicy {
         };
         #[cfg(windows)]
         return match self {
-            Self::WorkspaceWrite => "job-object (process-only; no fs sandbox)".into(),
+            Self::WorkspaceWrite => "windows-job-only (process-only; no fs sandbox)".into(),
             Self::ReadOnly => crate::t!("{} 不可用", self.label()),
             Self::Off => "off".into(),
         };
@@ -79,7 +80,13 @@ impl SandboxPolicy {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                return linux::shell(text, self, &roots, linux::required_abi(linux::abi()?)?);
+                {
+                    let abi = linux::abi()?;
+                    if abi.is_none() && let Some(bin) = linux::bwrap() {
+                        return linux::wrapped(bin, text, self, &roots);
+                    }
+                    return linux::shell(text, self, &roots, linux::required_abi(abi)?);
+                }
                 #[cfg(target_os = "macos")]
                 return mac_shell(text, self, &roots);
             }
@@ -163,6 +170,45 @@ mod linux {
         },
     };
 
+    pub(super) fn bwrap() -> Option<&'static str> {
+        ["/usr/bin/bwrap", "/bin/bwrap"].into_iter().find(|p| Path::new(p).is_file())
+    }
+
+    pub(super) fn wrapped(bin: &str, text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Command> {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]);
+        if policy == SandboxPolicy::WorkspaceWrite {
+            for &(path, dir) in roots {
+                // Keep the validated inode pinned until bwrap consumes the descriptor.
+                let file = dir.handle().try_clone()?;
+                cmd.arg("--bind-fd").arg(file.as_raw_fd().to_string()).arg(path);
+                // SAFETY: fcntl is async-signal-safe and changes only the child's copy.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+        cmd.arg("--chdir").arg(roots[0].0).args(["--", "/bin/sh", "-c", text]);
+        Ok(cmd)
+    }
+
+    #[test]
+    fn bwrap_only_grants_pinned_workspace_writes() {
+        let path = Path::new("/tmp");
+        let dir = crate::platform::open_absolute_dir(path).unwrap();
+        for mode in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
+            let cmd = wrapped("bwrap", "true", mode, &[(path, &dir)]).unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(args.iter().any(|a| *a == "--ro-bind"));
+            assert_eq!(args.iter().any(|a| *a == "--bind-fd"), mode == SandboxPolicy::WorkspaceWrite);
+        }
+    }
+
     const VERSION: u32 = 1;
     pub(super) fn required_abi(abi: Option<u32>) -> Result<u32> {
         abi.ok_or_else(|| {
@@ -200,7 +246,7 @@ mod linux {
             -1 => {
                 let e = io::Error::last_os_error();
                 match e.raw_os_error() {
-                    Some(libc::ENOSYS | libc::EOPNOTSUPP) => Ok(None),
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES) => Ok(None),
                     _ => Err(e),
                 }
             }

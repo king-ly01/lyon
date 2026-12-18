@@ -235,6 +235,7 @@ fn image_kind(path: &str) -> Option<(&'static str, ImageCheck)> {
     match extension.as_str() {
         "png" => Some(("image/png", |b| b.starts_with(b"\x89PNG\r\n\x1a\n"))),
         "jpg" | "jpeg" => Some(("image/jpeg", |b| b.starts_with(b"\xff\xd8\xff"))),
+        "gif" => Some(("image/gif", |b| b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a"))),
         "webp" => Some(("image/webp", |b| {
             b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP"
         })),
@@ -1728,6 +1729,16 @@ mod tests {
         root.write("notes.txt", "notes\n");
         root.write("fake.png", "not an image");
         root.write("huge.jpg", vec![0xffu8; IMAGE_LIMIT + 1]);
+        for sig in ["GIF87a", "GIF89a"] {
+            root.write("anim.GIF", sig);
+            assert_eq!(read_image(&tools, "anim.GIF").unwrap().unwrap().0, "image/gif");
+            let parts = message(&tools, "@anim.GIF", &[]);
+            assert_eq!(parts[1]["image_url"]["url"], format!("data:image/gif;base64,{}", base64(sig.as_bytes())));
+        }
+        root.write("fake.gif", PNG);
+        for invalid in ["fake.gif", "huge.jpg", "../anim.GIF"] {
+            assert!(read_image(&tools, invalid).is_err());
+        }
         symlink(root.join("shot.png"), root.join("link.png")).unwrap();
         std::fs::create_dir_all(root.join("dir.png")).unwrap();
         for index in 0..5 {

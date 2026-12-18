@@ -65,14 +65,21 @@ impl Browser {
         let allow_localhost = allow_localhost_from_env();
         let url = validate_url(raw_url, allow_localhost).await?;
         let mut guard = self.session.lock().await;
-        let session = ensure_session(&mut guard).await?;
-        match session.navigate(url.as_str()).await {
-            Ok(out) => Ok(out),
+        let start = Instant::now();
+        let session = ensure_session(&mut guard).await.map_err(|e| {
+            format!("{e} (launch_ms={}, navigate_ms=0)", start.elapsed().as_millis())
+        })?;
+        let launch_ms = start.elapsed().as_millis();
+        let nav = Instant::now();
+        let result = session.navigate(url.as_str()).await;
+        let timing = format!("launch_ms={launch_ms}, navigate_ms={}", nav.elapsed().as_millis());
+        match result {
+            Ok(out) => Ok(format!("{out}\n{timing}")),
             Err(err) => {
                 if session.broken {
                     *guard = None;
                 }
-                Err(err)
+                Err(format!("{err} ({timing})").into())
             }
         }
     }
@@ -336,9 +343,21 @@ impl BrowserSession {
         {
             return Err(format!("browser: navigate failed: {err_text}").into());
         }
-        if !already_loaded {
-            self.wait_for_event("Page.loadEventFired", NAVIGATE_TIMEOUT)
-                .await?;
+        if !already_loaded
+            && let Err(timeout) = self.wait_for_event("Page.loadEventFired", NAVIGATE_TIMEOUT).await
+        {
+            if self.broken {
+                return Err(timeout);
+            }
+            let ready = tokio::time::timeout(Duration::from_secs(2), async {
+                let (tree, _) = self.send_cdp("Page.getFrameTree", json!({}), None).await?;
+                let state = self.eval_value("document.readyState").await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(loaded_document(&result, &tree["frameTree"]["frame"], &state))
+            }).await;
+            if !matches!(ready, Ok(Ok(true))) {
+                self.broken = true;
+                return Err(timeout);
+            }
         }
         let info = self
             .eval_value("({ title: document.title || '', url: location.href || '' })")
@@ -1425,4 +1444,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+fn loaded_document(nav: &Value, frame: &Value, state: &Value) -> bool {
+    state == "complete" && ["frameId", "loaderId"].iter().all(|key| {
+        let field = if *key == "frameId" { "id" } else { *key };
+        nav[*key].as_str().is_some_and(|id| !id.is_empty() && frame[field] == id)
+    })
+}
+
+#[test]
+fn only_accept_complete_current_navigation() {
+    let nav = json!({"frameId":"f","loaderId":"new"});
+    let frame = json!({"id":"f","loaderId":"new"});
+    assert!(loaded_document(&nav, &frame, &json!("complete")));
+    assert!(!loaded_document(&nav, &frame, &json!("interactive")));
+    assert!(!loaded_document(&nav, &json!({"id":"f","loaderId":"old"}), &json!("complete")));
 }

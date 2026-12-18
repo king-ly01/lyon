@@ -3396,6 +3396,8 @@ mod tests {
             root.0.join("alias/dir/file.txt"),
             root.0.join("alias"),
             root.0.join("escape/secret"),
+            root.0.join("alias/../other.txt"),
+            root.0.join("nested/../../secret"),
             root.0.join("hard.txt"),
             root.0.join("nested"),
             root.0.join("nested/dir"),

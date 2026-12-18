@@ -4682,6 +4682,23 @@ impl LoadingThrottle {
     }
 }
 
+fn start_update(out: &mut Screen<impl Write>, state: &mut State, arg: &str, rt: &tokio::runtime::Handle) -> Result<()> {
+    if matches!(state.update, StartupUpdate::Installing(_)) {
+        line(out, crate::t!("正在下载并校验更新…"))?;
+    } else if arg.is_empty() {
+        line(out, crate::t!("正在下载并校验更新…"))?;
+        state.update = StartupUpdate::Installing(rt.spawn(crate::update::install_latest()));
+    } else if arg == "check" {
+        line(out, crate::t!("正在检查更新…"))?;
+        if !matches!(state.update, StartupUpdate::ManualChecking(_)) {
+            state.update = StartupUpdate::ManualChecking(rt.spawn(manual_update_check()));
+        }
+    } else {
+        return Err(crate::t!("用法：/update 或 /update check").into());
+    }
+    Ok(())
+}
+
 async fn manual_update_check() -> Result<String> {
     match crate::update::check().await? {
         crate::update::Status::Latest => Ok(crate::t!(
@@ -5331,7 +5348,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         );
         if redraw {
             if running.is_none() {
-                let mut idle = crate::idle_label(Some(chat));
+                let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
                 if !background_runs.is_empty() {
                     idle.push_str(&format!("  │  ⚡ 后台 {} 运行中 (/resume)", background_runs.len()));
                 }
@@ -5721,6 +5738,25 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 _ => return Ok(()),
             };
             let command = command.unwrap();
+            if matches!(command, Command::Status | Command::Local("/tasks")) {
+                let mut text = format!("{} · 后台会话 {}", chat.settings.sandbox_status(), background_runs.len());
+                if !background_runs.is_empty() {
+                    for (id, title) in chat.runtime.block_on(chat.store.list())? {
+                        if let Some(bg) = background_runs.get(&id) {
+                            text.push_str(&format!("\n/resume {} · {}s · {}", safe(&id), bg.running.started.elapsed().as_secs(), safe(&session_title(&title))));
+                        }
+                    }
+                }
+                if command == Command::Local("/tasks") && color && !background_runs.is_empty() {
+                    if chat.id.is_some() {
+                        text.push('\n');
+                        text.push_str(&crate::commands::execute(chat, "/tasks", "", busy)?);
+                    }
+                    open_picker(&mut state, Picker::view("Tasks", text));
+                    return Ok(());
+                }
+                line(&mut out, &text)?;
+            }
             if chat.id.is_none()
                 && let Some(text) = empty_session(command, chat.settings.compact_bytes)
             {
@@ -5746,31 +5782,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )?;
                     extra(&mut out, chat, "/settings", "", busy)?;
                 }
-                Command::Local("/update") if argument.is_empty() => {
-                    if matches!(state.update, StartupUpdate::Installing(_)) {
-                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
-                    } else {
-                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
-                        state.update = StartupUpdate::Installing(
-                            chat.runtime.spawn(crate::update::install_latest()),
-                        );
-                    }
-                }
-                Command::Local("/update") if argument == "check" => {
-                    if matches!(state.update, StartupUpdate::ManualChecking(_)) {
-                        line(&mut out, crate::t!("正在检查更新…"))?;
-                    } else if matches!(state.update, StartupUpdate::Installing(_)) {
-                        line(&mut out, crate::t!("正在下载并校验更新…"))?;
-                    } else {
-                        line(&mut out, crate::t!("正在检查更新…"))?;
-                        state.update = StartupUpdate::ManualChecking(
-                            chat.runtime.spawn(manual_update_check()),
-                        );
-                    }
-                }
-                Command::Local("/update") => {
-                    return Err(crate::t!("用法：/update 或 /update check").into());
-                }
+                Command::Local("/update") => start_update(&mut out, &mut state, &argument, &chat.runtime)?,
                 Command::Local("/language") => {
                     language_command(&mut out, &mut state, &argument, color)?;
                     state.idle = crate::idle_label(Some(chat));
@@ -8263,6 +8275,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     };
     let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
     loop {
+        if let Some(rt) = &discovery_runtime
+            && let Some(result) = state.update.poll(rt.handle())
+        {
+            out.restore()?;
+            update_result(&mut out, result)?;
+        }
         draw_input_row(&mut out, &mut state)?;
         if harvest_connect(&mut out, &mut state)? {
             continue;
@@ -8383,6 +8401,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 line(&mut out, crate::t!("可用命令："))?;
                 for text in help_lines(&state, &argument) {
                     line(&mut out, &text)?;
+                }
+            }
+            Command::Local("/update") if db.is_none() => {
+                if discovery_runtime.is_none() {
+                    discovery_runtime = Some(crate::runtime()?);
+                }
+                if let Err(e) = start_update(&mut out, &mut state, &argument, discovery_runtime.as_ref().unwrap().handle()) {
+                    failure(&mut out, &e.to_string())?;
                 }
             }
             Command::Connect | Command::Models if db.is_some() => {
