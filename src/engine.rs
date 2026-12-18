@@ -1394,7 +1394,7 @@ impl Engine {
         }
         let mut registry = None;
         if self.local.is_some() && !detached && !plan && permits(levels.mcp, ask) {
-            let mcp = self.inner.mcp.get().await;
+            let mcp = self.inner.mcp.get_for_workspace(self.tools.as_ref().map(|t| t.root_path())).await;
             {
                 let locked = mcp.lock().await;
                 for failure in locked.failures() {

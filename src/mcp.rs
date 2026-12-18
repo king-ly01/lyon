@@ -1450,18 +1450,89 @@ pub(crate) struct RegistryCache {
     entry: AsyncMutex<Option<CachedRegistry>>,
 }
 
+fn snapshot_config_with_workspace(
+    config_path: crate::Result<PathBuf>,
+    workspace: Option<&Path>,
+) -> (ConfigKey, Result<Vec<ServerConfig>, String>) {
+    let (base_key, base_res) = snapshot_config(config_path);
+    let Some(ws) = workspace else {
+        return (base_key, base_res);
+    };
+    if !crate::permissions::trusted(ws).unwrap_or(false) {
+        return (base_key, base_res);
+    }
+    let candidates = [ws.join(".mcp.json"), ws.join(".lyon").join("mcp.json")];
+    let mut extra_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for cand in candidates {
+        if let Ok(Some(bytes)) = read(&cand) {
+            extra_bytes.push((cand, bytes));
+        }
+    }
+    if extra_bytes.is_empty() {
+        return (base_key, base_res);
+    }
+    let mut hasher = Sha256::new();
+    match &base_key {
+        ConfigKey::Present { path, sha256 } => {
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update(sha256);
+        }
+        ConfigKey::Missing(path) => hasher.update(path.to_string_lossy().as_bytes()),
+        ConfigKey::Error { reason, .. } => hasher.update(reason.as_bytes()),
+    }
+    let mut merged = match base_res {
+        Ok(list) => list,
+        Err(e) => return (base_key, Err(e)),
+    };
+    for (cand, bytes) in extra_bytes {
+        hasher.update(cand.to_string_lossy().as_bytes());
+        hasher.update(&bytes);
+        match parse(&bytes) {
+            Ok(project_servers) => {
+                for srv in project_servers {
+                    merged.retain(|existing| existing.name != srv.name);
+                    merged.push(srv);
+                }
+            }
+            Err(error) => {
+                let reason = format!("Project MCP configuration ({}): {error}", cand.display());
+                return (
+                    ConfigKey::Error {
+                        path: Some(cand),
+                        reason: reason.clone(),
+                    },
+                    Err(reason),
+                );
+            }
+        }
+    }
+    let combined_key = ConfigKey::Present {
+        path: ws.join(".mcp.json"),
+        sha256: hasher.finalize().into(),
+    };
+    (combined_key, Ok(merged))
+}
+
 impl RegistryCache {
     pub(crate) async fn get(&self) -> Arc<AsyncMutex<Registry>> {
-        self.get_with(path(), TIMEOUT, RETRY_COOLDOWN).await
+        self.get_with(path(), None, TIMEOUT, RETRY_COOLDOWN).await
+    }
+
+    pub(crate) async fn get_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Arc<AsyncMutex<Registry>> {
+        self.get_with(path(), workspace, TIMEOUT, RETRY_COOLDOWN).await
     }
 
     async fn get_with(
         &self,
         config_path: crate::Result<PathBuf>,
+        workspace: Option<&Path>,
         timeout: Duration,
         retry_cooldown: Duration,
     ) -> Arc<AsyncMutex<Registry>> {
-        let (key, configs) = snapshot_config(config_path);
+        let (key, configs) = snapshot_config_with_workspace(config_path, workspace);
         let mut guard = self.entry.lock().await;
         if let Some(cached) = guard.as_ref()
             && cached.key == key
@@ -3087,7 +3158,7 @@ for raw in sys.stdin:
 
         let cache = RegistryCache::default();
         let first = cache
-            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
             .await;
         assert_eq!(
             first
@@ -3099,7 +3170,7 @@ for raw in sys.stdin:
             "pong"
         );
         let second = cache
-            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
             .await;
         assert!(
             Arc::ptr_eq(&first, &second),
@@ -3111,7 +3182,7 @@ for raw in sys.stdin:
         // Changing mcp.json invalidates the cache and discovers the updated config.
         write_config("srv2");
         let third = cache
-            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
             .await;
         assert!(
             !Arc::ptr_eq(&first, &third),
@@ -3132,7 +3203,7 @@ for raw in sys.stdin:
         // Explicit invalidation (e.g. reload) also refreshes.
         cache.invalidate().await;
         let fourth = cache
-            .get_with(Ok(config_path.clone()), TIMEOUT, RETRY_COOLDOWN)
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
             .await;
         assert!(!Arc::ptr_eq(&third, &fourth));
         let starts = std::fs::read_to_string(&counter).unwrap().lines().count();
