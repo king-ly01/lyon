@@ -296,12 +296,32 @@ pub(crate) enum Switch {
     Unavailable,
 }
 
+const REQUEST_FAILED: &str = "model request failed";
+const CONNECT_FAILED: &str = "model request failed: connection failed (check network, proxy or TLS)";
+const CONNECT_TIMEOUT: &str = "model request failed: connection timed out";
+const HEADER_TIMEOUT: &str = "model request failed: timeout waiting for response headers";
+
+fn send_error(error: reqwest::Error, idle: Duration) -> String {
+    // Never format the transport error: it can include the request URL.
+    match (error.is_connect(), error.is_timeout()) {
+        (true, true) => CONNECT_TIMEOUT.to_owned(),
+        (true, false) => CONNECT_FAILED.to_owned(),
+        (false, true) => format!(
+            "{HEADER_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)",
+            idle.as_secs()
+        ),
+        (false, false) => REQUEST_FAILED.to_owned(),
+    }
+}
+
 /// Whether a turn that ended with the final error `text` should be tried on the next
 /// fallback model. A quota refusal and an endpoint that is down or overloaded are worth
 /// another model; a 4xx about the request itself (a 400 schema error, a 401) would only
 /// fail the same way again.
 pub(crate) fn switchable(text: &str) -> Option<Switch> {
-    if text == "model request failed" {
+    if matches!(text, REQUEST_FAILED | CONNECT_FAILED | CONNECT_TIMEOUT)
+        || text.starts_with(HEADER_TIMEOUT)
+    {
         return Some(Switch::Unavailable);
     }
     let rest = text.strip_prefix("model HTTP ")?;
@@ -353,6 +373,7 @@ pub struct Model {
     pub(crate) project: String,
     pub(crate) cache_key: Option<String>,
     client: Client,
+    idle_read_timeout: Duration,
     url: Url,
     pub(crate) key: Option<String>,
     pub(crate) name: String,
@@ -405,7 +426,8 @@ impl Model {
             Api::Responses => "responses",
         };
         url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
-        let client = build_streaming_client(&url, key.is_some(), no_proxy, Duration::from_secs(45))?;
+        let idle_read_timeout = parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
+        let client = build_streaming_client(&url, key.is_some(), no_proxy, idle_read_timeout)?;
         Ok(Self {
             api,
             api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -413,6 +435,7 @@ impl Model {
             project: String::new(),
             cache_key: None,
             client,
+            idle_read_timeout,
             url,
             key,
             name: name.to_owned(),
@@ -604,7 +627,10 @@ impl Model {
             if let Some(key) = &self.key {
                 request = request.bearer_auth(key);
             }
-            let response = request.send().await.map_err(|_| "model request failed")?;
+            let response = request
+                .send()
+                .await
+                .map_err(|error| send_error(error, self.idle_read_timeout))?;
             let status = response.status();
             if status.is_success() {
                 if fell_back {
@@ -823,6 +849,14 @@ fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
         return Err("authenticated remote model endpoints require HTTPS".into());
     }
     Ok(())
+}
+
+fn parse_idle_timeout(value: Option<&str>) -> Duration {
+    let secs = value
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|n| (1..=3600).contains(n))
+        .unwrap_or(120);
+    Duration::from_secs(secs)
 }
 
 fn build_streaming_client(
@@ -1232,6 +1266,61 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn streaming_idle_timeout_accepts_only_seconds_in_range() {
+        for (value, secs) in [
+            (None, 120),
+            (Some(""), 120),
+            (Some("invalid"), 120),
+            (Some("-1"), 120),
+            (Some("0"), 120),
+            (Some("1"), 1),
+            (Some(" 300 "), 300),
+            (Some("3600"), 3600),
+            (Some("3601"), 120),
+            (Some("18446744073709551616"), 120),
+        ] {
+            assert_eq!(parse_idle_timeout(value), Duration::from_secs(secs), "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_timeout_waiting_for_headers_is_safe_and_switchable() {
+        // TCP connects, but the listener never sends response headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/private-path", listener.local_addr().unwrap());
+        let mut model = Model::without_proxy(&base, Some("secret-key".into()), "test").unwrap();
+        model.idle_read_timeout = Duration::from_secs(1);
+        model.client = build_streaming_client(&model.url, true, true, model.idle_read_timeout).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let error = tokio::time::timeout(Duration::from_secs(5), model.complete(&[], &[], &tx))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "model request failed: timeout waiting for response headers (1s; try increasing LYON_MODEL_IDLE_SECS)"
+        );
+        assert_eq!(switchable(&error), Some(Switch::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn send_connection_and_other_failures_are_safe_and_switchable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/private-path", listener.local_addr().unwrap());
+        drop(listener);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        for (key, expected) in [("secret-key", CONNECT_FAILED), ("invalid\nkey", REQUEST_FAILED)] {
+            let model = Model::without_proxy(&base, Some(key.into()), "test").unwrap();
+            let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+            assert_eq!(error, expected);
+            assert_eq!(switchable(&error), Some(Switch::Unavailable));
+        }
+        assert_eq!(switchable(CONNECT_TIMEOUT), Some(Switch::Unavailable));
+        assert_eq!(switchable("model response interrupted"), None);
+    }
 
     fn server(
         status: &str,
