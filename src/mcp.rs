@@ -19,7 +19,17 @@ const DISCOVERY_LIMIT: usize = 512 * 1024;
 /// The most one `tools/call` answer may take on the wire: two images of `IMAGE_LIMIT` bytes
 /// in base64 and the text around them.
 const RESULT_LIMIT: usize = 12 * 1024 * 1024;
+/// The handshake, the tool listing and every other bookkeeping exchange with a server.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one `tools/call` may take; media generation routinely needs half a minute.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The same for a tool whose name says it renders media.
+const SLOW_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Tool names containing one of these words get [`SLOW_TOOL_TIMEOUT`] rather than [`TOOL_TIMEOUT`].
+const SLOW_TOOL_WORDS: [&str; 5] = ["image", "video", "audio", "render", "generate"];
+/// What `tool_timeout_secs` in mcp.json and `LYON_MCP_TOOL_TIMEOUT` may hold, in whole seconds.
+const TOOL_TIMEOUT_RANGE: (u64, u64) = (1, 3600);
+const TOOL_TIMEOUT_RULE: &str = "MCP tool_timeout_secs must be a whole number of seconds from 1 to 3600";
 const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const PAGE_LIMIT: usize = 32;
 const TOOL_LIMIT: usize = 128;
@@ -84,6 +94,9 @@ const SUMMARY_TOOLS: usize = 8;
 struct ServerConfig {
     name: String,
     transport: Transport,
+    /// Every `tools/call` to this server waits this long instead of [`TOOL_TIMEOUT`] or
+    /// [`SLOW_TOOL_TIMEOUT`]; `LYON_MCP_TOOL_TIMEOUT` still overrides it.
+    tool_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -328,10 +341,13 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
         if remote {
             fields(
                 server,
-                &["url", "headers", "bearer_env", "enabled", "disabled"],
+                &["url", "headers", "bearer_env", "enabled", "disabled", "tool_timeout_secs"],
             )?;
         } else {
-            fields(server, &["command", "args", "env", "enabled", "disabled"])?;
+            fields(
+                server,
+                &["command", "args", "env", "enabled", "disabled", "tool_timeout_secs"],
+            )?;
         }
         let enabled = match (entry.get("enabled"), entry.get("disabled")) {
             (None, None) => true,
@@ -348,10 +364,20 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
         if configs.len() >= 16 {
             return Err("too many MCP servers".into());
         }
+        let tool_timeout_secs = match entry.get("tool_timeout_secs") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|secs| in_tool_timeout_range(*secs))
+                    .ok_or(TOOL_TIMEOUT_RULE)?,
+            ),
+        };
         if remote {
             configs.push(ServerConfig {
                 name: name.clone(),
                 transport: Transport::Http(http::Config::parse(entry)?),
+                tool_timeout_secs,
             });
             continue;
         }
@@ -397,6 +423,7 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
                 args,
                 env,
             }),
+            tool_timeout_secs,
         });
     }
     Ok(configs)
@@ -730,6 +757,8 @@ impl Session {
         self.send(&reply).await
     }
 
+    /// One exchange, cut off after `timeout`. A cut-off exchange leaves the connection in an
+    /// unknown state, so the caller drops the session rather than reusing it.
     async fn request(
         &mut self,
         method: &str,
@@ -738,7 +767,7 @@ impl Session {
     ) -> Result<Value, Failure> {
         tokio::time::timeout(timeout, self.exchange(method, params))
             .await
-            .unwrap_or(Err(Failure::Broken("timed out")))
+            .unwrap_or(Err(Failure::TimedOut))
     }
 
     async fn exchange(&mut self, method: &str, params: Option<Value>) -> Result<Value, Failure> {
@@ -820,6 +849,9 @@ impl Session {
 enum Failure {
     Remote(Option<i64>),
     Broken(&'static str),
+    /// The exchange did not finish within its timeout; the session is dropped like after
+    /// [`Failure::Broken`] because a late answer would otherwise be read as the next reply.
+    TimedOut,
 }
 
 impl From<&'static str> for Failure {
@@ -834,7 +866,12 @@ impl Failure {
             Failure::Remote(Some(code)) => format!("returned error {code}"),
             Failure::Remote(None) => "returned an error".into(),
             Failure::Broken(reason) => (*reason).into(),
+            Failure::TimedOut => "timed out".into(),
         }
+    }
+
+    fn ends_session(&self) -> bool {
+        matches!(self, Failure::Broken(_) | Failure::TimedOut)
     }
 }
 
@@ -1159,24 +1196,75 @@ fn failure(name: &str, reason: &str) -> String {
     format!("MCP server '{name}': {reason}")
 }
 
+/// Whether a `tool_timeout_secs` value or `LYON_MCP_TOOL_TIMEOUT` is within range.
+fn in_tool_timeout_range(secs: u64) -> bool {
+    TOOL_TIMEOUT_RANGE.0 <= secs && secs <= TOOL_TIMEOUT_RANGE.1
+}
+
+/// `LYON_MCP_TOOL_TIMEOUT` in whole seconds when it holds a value in range; anything else
+/// is ignored in favour of the server's `tool_timeout_secs` and the defaults.
+fn global_tool_timeout() -> Option<u64> {
+    std::env::var("LYON_MCP_TOOL_TIMEOUT")
+        .ok()
+        .and_then(|raw| parse_tool_timeout(&raw))
+}
+
+/// A `LYON_MCP_TOOL_TIMEOUT` value: whole seconds within range, blanks around them allowed.
+fn parse_tool_timeout(text: &str) -> Option<u64> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|secs| in_tool_timeout_range(*secs))
+}
+
+/// How long a `tools/call` of `tool` on `server` may take: `global` when set, else the server's
+/// `tool_timeout_secs`, else [`SLOW_TOOL_TIMEOUT`] for a media tool and [`TOOL_TIMEOUT`] for
+/// every other. The handshake and tool listing keep [`TIMEOUT`].
+fn tool_timeout(server: &ServerConfig, tool: &str, global: Option<u64>) -> Duration {
+    if let Some(secs) = global.or(server.tool_timeout_secs) {
+        return Duration::from_secs(secs);
+    }
+    let lower = tool.to_ascii_lowercase();
+    if SLOW_TOOL_WORDS.iter().any(|word| lower.contains(word)) {
+        SLOW_TOOL_TIMEOUT
+    } else {
+        TOOL_TIMEOUT
+    }
+}
+
+/// What Lyon says when a `tools/call` fails; a timeout names the tool, the wait and the knobs.
+fn call_failure(tool: &str, timeout: Duration, failure: Failure) -> String {
+    match failure {
+        Failure::TimedOut => format!(
+            "tool '{tool}' timed out after {}s; to wait longer set \"tool_timeout_secs\" ({}-{}) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server",
+            timeout.as_secs(),
+            TOOL_TIMEOUT_RANGE.0,
+            TOOL_TIMEOUT_RANGE.1,
+        ),
+        other => other.reason(),
+    }
+}
+
 struct Server {
     config: ServerConfig,
     session: Option<Session>,
 }
 
 impl Server {
+    /// Runs one exchange on the live session. The session is kept unless the exchange broke it,
+    /// in which case dropping it ends the server and the next call starts a fresh one.
     async fn request(
         &mut self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-    ) -> crate::Result<Value> {
-        let mut session = self.session.take().ok_or("is not running")?;
+    ) -> Result<Value, Failure> {
+        let mut session = self.session.take().ok_or(Failure::Broken("is not running"))?;
         let outcome = session.request(method, params, timeout).await;
-        if !matches!(outcome, Err(Failure::Broken(_))) {
+        if !outcome.as_ref().err().is_some_and(Failure::ends_session) {
             self.session = Some(session);
         }
-        outcome.map_err(|failure| failure.reason().into())
+        outcome
     }
 }
 
@@ -1315,14 +1403,22 @@ impl Registry {
                 .map_err(|error| failure(&config.name, &error.to_string()))?;
             self.servers[index].session = Some(session);
         }
+        // A media tool may legitimately take half a minute or more, so the handshake timeout
+        // does not apply here; see `tool_timeout`.
+        let timeout = tool_timeout(&self.servers[index].config, &raw, global_tool_timeout());
         let result = self.servers[index]
             .request(
                 "tools/call",
                 Some(json!({"name": raw, "arguments": arguments})),
-                self.timeout,
+                timeout,
             )
             .await
-            .map_err(|error| failure(&self.servers[index].config.name, &error.to_string()))?;
+            .map_err(|error| {
+                failure(
+                    &self.servers[index].config.name,
+                    &call_failure(&raw, timeout, error),
+                )
+            })?;
         let server = &self.servers[index];
         let secrets = Secrets::new(&server.config, server.session.as_ref());
         if secrets.leaks(&result) {
@@ -1742,6 +1838,13 @@ def call(name, args):
                             {"type": "text", "text": "caption"}]}
     if name == "structured":
         return {"content": [], "structuredContent": {"ok": True}}
+    if name == "nap":
+        seconds = float(args.get("seconds", 2))
+        for step in range(4):
+            send({"jsonrpc": "2.0", "method": "notifications/progress",
+                  "params": {"progressToken": 1, "progress": step, "total": 4}})
+            time.sleep(seconds / 4)
+        return {"content": [{"type": "text", "text": "NAP:" + str(args.get("seconds", 2))}]}
     return {"content": [{"type": "text", "text": "unknown"}], "isError": True}
 for line in sys.stdin:
     message = json.loads(line)
@@ -1760,12 +1863,14 @@ for line in sys.stdin:
             reply["result"] = {"tools": [{"name": "echo", "description": "alive " + ("ok" if pong(ask("ping", "srv-1"), "srv-1") else "bad")}]}
         else:
             first = "cursor" not in message.get("params", {})
+            later = [{"name": "fail"}, {"name": "image"}, {"name": "structured"},
+                     {"name": "leaky", "description": "token " + token(),
+                      "inputSchema": {"type": "object", "properties": {"t": {"type": "string", "default": token()}}}}]
+            if mode == "slow":
+                later.append({"name": "nap", "description": "Sleep, reporting progress"})
             tools = ([{"name": "echo", "description": "Echo text",
                        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
-                      {"name": "env"}, {"name": "a.b"}, {"name": "argv"}] if first else
-                     [{"name": "fail"}, {"name": "image"}, {"name": "structured"},
-                      {"name": "leaky", "description": "token " + token(),
-                       "inputSchema": {"type": "object", "properties": {"t": {"type": "string", "default": token()}}}}])
+                      {"name": "env"}, {"name": "a.b"}, {"name": "argv"}] if first else later)
             reply["result"] = {"tools": tools} | ({"nextCursor": "second"} if first else {})
     else:
         if mode == "once" and not os.path.exists(os.environ["FAKE_MARKER"]):
@@ -1820,6 +1925,7 @@ for line in sys.stdin:
                     .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     .collect(),
             }),
+            tool_timeout_secs: None,
         }
     }
 
@@ -1910,6 +2016,13 @@ for line in sys.stdin:
             ("type", json!("stdio")),
             ("cwd", json!("/secret-fixture")),
             ("headers", json!({"a": "secret-fixture"})),
+            ("tool_timeout_secs", json!(0)),
+            ("tool_timeout_secs", json!(3601)),
+            ("tool_timeout_secs", json!(-5)),
+            ("tool_timeout_secs", json!(1.5)),
+            ("tool_timeout_secs", json!("5")),
+            ("tool_timeout_secs", json!(null)),
+            ("tool_timeout_secs", json!(u64::MAX)),
         ] {
             let mut server = json!({"command": "python3"});
             server[field] = bad.clone();
@@ -1919,6 +2032,23 @@ for line in sys.stdin:
                 .to_string();
             assert!(!error.contains("secret-fixture"), "{field}");
         }
+        let tuned = parse_value(&json!({"mcpServers": {
+            "local": {"command": "python3", "tool_timeout_secs": 900},
+            "remote": {"url": "https://mcp.example.com/mcp", "tool_timeout_secs": 3600}}}))
+        .unwrap();
+        assert_eq!(
+            tuned
+                .iter()
+                .map(|config| (config.name.as_str(), config.tool_timeout_secs))
+                .collect::<Vec<_>>(),
+            [("local", Some(900)), ("remote", Some(3600))]
+        );
+        assert!(
+            configs
+                .iter()
+                .all(|config| config.tool_timeout_secs.is_none()),
+            "tool_timeout_secs is optional"
+        );
         for (enabled, disabled) in [(json!(true), json!(false)), (json!(false), json!(true))] {
             let error = parse_value(&json!({"mcpServers": {"fixture": {
                 "command": "python3", "enabled": enabled, "disabled": disabled}}}))
@@ -2260,6 +2390,7 @@ for line in sys.stdin:
                     .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     .collect(),
             }),
+            tool_timeout_secs: None,
         };
         let config = Secrets::new(&config, None);
         assert!(config.contains_secret("ECHO:fixture-secret"));
@@ -2288,6 +2419,7 @@ for line in sys.stdin:
                     .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     .collect(),
             }),
+            tool_timeout_secs: None,
         };
         let listed = |registry: &Registry| {
             registry
@@ -2553,6 +2685,7 @@ for line in sys.stdin:
         let root = scratch("failures");
         let pidfile = root.join("grandchild");
         let mut hanging = config("fixture", "hang");
+        hanging.tool_timeout_secs = Some(2);
         let Transport::Stdio(local) = &mut hanging.transport else {
             panic!()
         };
@@ -2570,7 +2703,7 @@ for line in sys.stdin:
                 .err()
                 .unwrap()
                 .to_string(),
-            "MCP server 'fixture': timed out"
+            "MCP server 'fixture': tool 'echo' timed out after 2s; to wait longer set \"tool_timeout_secs\" (1-3600) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server"
         );
         assert!(registry.servers[0].session.is_none());
         let mut grandchild = None;
@@ -2708,6 +2841,86 @@ for line in sys.stdin:
             ["MCP server 'one': lists tools with duplicate names"]
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_calls_wait_for_their_own_timeout_and_a_timeout_does_not_block_later_calls() {
+        let handshake = Duration::from_secs(20);
+        let mut slow = config("fixture", "slow");
+        slow.tool_timeout_secs = Some(1);
+        let mut registry = launch(vec![slow], handshake).await;
+        assert!(registry.failures().is_empty(), "{:?}", registry.failures());
+        assert_eq!(registry.timeout, handshake, "the handshake keeps its own timeout");
+        let definitions = registry.definitions();
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition["function"]["name"] == "mcp__fixture__nap"),
+            "{definitions:?}"
+        );
+        // `nap` sleeps two seconds while sending progress; one second is not enough.
+        let started = Instant::now();
+        let error = registry
+            .call("mcp__fixture__nap", r#"{"seconds": 2}"#)
+            .await
+            .expect_err("a two second nap cannot fit in one second");
+        assert_eq!(
+            error.to_string(),
+            "MCP server 'fixture': tool 'nap' timed out after 1s; to wait longer set \"tool_timeout_secs\" (1-3600) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the call returned in {:?}",
+            started.elapsed()
+        );
+        assert!(
+            registry.servers[0].session.is_none(),
+            "the stuck server is ended, not reused"
+        );
+        // Five seconds fit: the server is started again and the progress notices are no obstacle.
+        registry.servers[0].config.tool_timeout_secs = Some(5);
+        assert_eq!(
+            registry
+                .call("mcp__fixture__nap", r#"{"seconds": 2}"#)
+                .await
+                .unwrap(),
+            "NAP:2"
+        );
+        assert!(registry.servers[0].session.is_some());
+        assert!(registry.failures().is_empty());
+
+        let plain = config("plain", "ok");
+        let media = config("media", "ok");
+        assert_eq!(tool_timeout(&plain, "echo", None), Duration::from_secs(120));
+        assert_eq!(
+            tool_timeout(&media, "generate_image", None),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            tool_timeout(&media, "Text_To_Video", None),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            tool_timeout(&media, "audio_render", None),
+            Duration::from_secs(300)
+        );
+        let mut tuned = config("tuned", "ok");
+        tuned.tool_timeout_secs = Some(900);
+        assert_eq!(tool_timeout(&tuned, "echo", None), Duration::from_secs(900));
+        assert_eq!(
+            tool_timeout(&tuned, "generate_image", None),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            tool_timeout(&tuned, "generate_image", Some(30)),
+            Duration::from_secs(30),
+            "LYON_MCP_TOOL_TIMEOUT overrides the server"
+        );
+        assert_eq!(parse_tool_timeout("300"), Some(300));
+        assert_eq!(parse_tool_timeout(" 45 "), Some(45));
+        for bad in ["", "0", "3601", "-5", "1.5", "5s"] {
+            assert_eq!(parse_tool_timeout(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

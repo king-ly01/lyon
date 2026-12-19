@@ -240,11 +240,11 @@ def check(binary, port):
             for marker in markers.values():
                 marker.unlink(missing_ok=True)
 
-        def run(*args, timeout=40):
+        def run(*args, timeout=40, extra=None):
             before = len(server.requests)
             started = time.monotonic()
-            result = subprocess.run([binary, *args], env=env, cwd=root, capture_output=True,
-                                    text=True, timeout=timeout)
+            result = subprocess.run([binary, *args], env={**env, **(extra or {})}, cwd=root,
+                                    capture_output=True, text=True, timeout=timeout)
             elapsed = time.monotonic() - started
             output = result.stdout + result.stderr
             assert not [secret for secret in SECRETS if secret in output], (args, output[-600:])
@@ -369,10 +369,15 @@ def check(binary, port):
         assert "Lyon: MCP server 'fixture': returned an unsupported protocol version" in result.stderr
         assert not mcp_tools(requests) and markers['fixture'].exists()
 
-        for prompt, reason, least in (('hang', 'timed out', 15), ('flood', 'output exceeds limit', 0),
+        # A tools/call waits tool_timeout_secs (120s by default, 300s for media tools), so the stuck
+        # tool is given two seconds; LYON_MCP_TOOL_TIMEOUT overrides every server further down.
+        for prompt, reason, least in (('hang', 'timed out', 2), ('flood', 'output exceeds limit', 0),
                                       ('garbage', 'sent an unreadable message', 0),
                                       ('rpc_error', 'returned error -32000', 0)):
-            write({'fixture': entry('fixture')})
+            fixture = entry('fixture')
+            if prompt == 'hang':
+                fixture['tool_timeout_secs'] = 2
+            write({'fixture': fixture})
             result, requests, elapsed = run('-p', prompt, SKIP)
             assert result.returncode == 0 and 'MCP_DONE ' + prompt in result.stdout, (prompt, result.stdout)
             failure = requests[-1]['messages'][-1]
@@ -381,7 +386,12 @@ def check(binary, port):
             assert 'mcp__fixture__echo' in mcp_tools(requests), prompt
             assert elapsed >= least, (prompt, elapsed)
             if prompt == 'hang':
+                assert "tool 'slow' timed out after 2s" in failure['content'] and 'tool_timeout_secs' in failure['content'], failure
                 assert dead(int(pidfile.read_text())), 'grandchild outlived the timeout'
+        write({'fixture': entry('fixture')})
+        result, requests, elapsed = run('-p', 'hang', SKIP, extra={'LYON_MCP_TOOL_TIMEOUT': '2'})
+        assert 'timed out after 2s' in requests[-1]['messages'][-1]['content'], requests[-1]['messages'][-1]
+        assert dead(int(pidfile.read_text())), 'grandchild outlived the LYON_MCP_TOOL_TIMEOUT'
         print('PASS MCP stdio: discovery, handshake, tools/list, tools/call, clean environment,'
               ' safe names, argv/env redaction, server pings, protocol version, configuration rules,'
               ' bounded failures, process-group cleanup')
