@@ -139,6 +139,11 @@ impl Settings {
             })?,
             None => self.model.clone(),
         };
+        self.engine_for(model, store)
+    }
+
+    /// The engine for `model` under these settings, the agent's prompt included.
+    fn engine_for(&self, model: model::Model, store: &store::Store) -> Result<engine::Engine> {
         let engine = engine::Engine::new(model, store.clone(), self.tools.clone(), self.jobs)?
             .configured(self.compact_bytes, self.agents)
             .options(self)
@@ -178,7 +183,12 @@ fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
 }
 
 #[derive(Parser)]
-#[command(name = "Lyon", version, about = "Lyon · Rust 终端与编程助手")]
+#[command(
+    name = "Lyon",
+    version,
+    about = "Lyon · Rust 终端与编程助手",
+    group = clap::ArgGroup::new("output_target").args(["prompt", "list_models"]).multiple(true)
+)]
 struct Args {
     #[command(subcommand)]
     cluster: Option<cluster::Cluster>,
@@ -274,14 +284,17 @@ struct Args {
     /// 单轮最大工具调用次数上限（默认 256，大任务可调高如 500）
     #[arg(long)]
     max_tool_calls: Option<usize>,
-    /// 非交互列出所有已配置与缓存的可用模型并退出
+    /// 非交互列出所有已配置与缓存的可用模型并退出；--output-format json 输出 JSON 数组，stream-json 每行一个对象
     #[arg(long)]
     list_models: bool,
+    /// -p 模式下主模型配额不可用或无法连接时依次改用的模型，逗号分隔；每项为 profiles.json 中的名称、`<profile>/<model_id>` 或主模型所属配置下的 model_id
+    #[arg(long, value_name = "MODEL[,MODEL…]", requires = "prompt", conflicts_with = "batch")]
+    fallback_model: Option<String>,
     /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
     #[arg(short = 'C', long = "cd")]
     workdir: Option<PathBuf>,
     /// 单轮回答的输出格式
-    #[arg(long, value_enum, default_value = "text", requires = "prompt")]
+    #[arg(long, value_enum, default_value = "text", requires = "output_target")]
     output_format: Output,
 }
 
@@ -343,9 +356,13 @@ fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
     telemetry::spawn_daily_ping();
+    // A `-p` run cannot type `/models`, so its quota errors name the flags instead.
+    model::set_print_mode(args.prompt.is_some());
     if args.list_models {
         let choices = profiles::picker_choices()?;
-        if choices.is_empty() {
+        if args.output_format != Output::Text {
+            println!("{}", models_json(&choices, args.output_format));
+        } else if choices.is_empty() {
             println!("(no configured profiles or cached models; run /connect to add a provider)");
         } else {
             for (key, detail) in choices {
@@ -624,23 +641,209 @@ fn run() -> Result<()> {
             engine: chat.engine.cancellable_job(),
             ..chat
         };
-        return runtime.block_on(async {
-            let terminate = crate::platform::terminate()?;
-            let turn = ask(&chat, prompt, Some(args.output_format));
-            tokio::pin!(turn);
-            let reason = tokio::select! {
-                result = &mut turn => return result.map(drop),
-                _ = terminate => crate::t!("已终止"),
-                _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
-            };
-            let cancelled = chat.engine.try_cancel();
-            match turn.await {
-                Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
-                result => result.map(drop),
-            }
-        });
+        let fallbacks = fallback_models(
+            args.fallback_model.as_deref(),
+            &chat.settings.model,
+            args.base_url.as_deref(),
+            args.api,
+            args.effort,
+        )?;
+        return runtime
+            .block_on(ask_with_fallback(
+                &chat,
+                prompt,
+                Some(args.output_format),
+                fallbacks,
+                args.max_tool_calls,
+            ))
+            .map(drop);
     }
     terminal::run_live(mode, color, chat)
+}
+
+/// `--list-models` as JSON: one array under `--output-format json`, one object per line
+/// under `stream-json`. `key` is what `-m`, `--fallback-model` and `/models` take.
+fn models_json(choices: &[(String, String)], format: Output) -> String {
+    let entries: Vec<serde_json::Value> = choices
+        .iter()
+        .map(|(key, detail)| {
+            let (profile, model) = key.split_once('/').unwrap_or((key.as_str(), key.as_str()));
+            serde_json::json!({"model": model, "profile": profile, "key": key, "detail": detail})
+        })
+        .collect();
+    match format {
+        Output::Json => serde_json::Value::Array(entries).to_string(),
+        Output::StreamJson => entries
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Output::Text => String::new(),
+    }
+}
+
+/// The models a `-p` turn falls back to, in order: the `--fallback-model` list when
+/// given, else the `fallback` list of the main model's profile. Each takes the same
+/// `--api` and `--effort` the main model took, so a bad name stops the run before any
+/// request; `base_url` is the main model's own address when it came without a profile.
+fn fallback_models(
+    list: Option<&str>,
+    primary: &model::Model,
+    base_url: Option<&str>,
+    api: Option<ApiMode>,
+    effort: Option<Effort>,
+) -> Result<Vec<model::Model>> {
+    let resolved = match list {
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty())
+            .map(|spec| {
+                // Without a profile the main model came from `--base-url`: a bare id is
+                // another model on that address, under the same key and protocol.
+                profiles::resolve_fallback(primary, spec, || {
+                    let base = base_url.ok_or(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL"))?;
+                    let mut model = model::Model::new(base, primary.key.clone(), spec)?;
+                    model.set_api(primary.api);
+                    Ok(model)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => match primary.profile.as_deref() {
+            Some(profile) => profiles::fallbacks(profile)?,
+            None => Vec::new(),
+        },
+    };
+    Ok(resolved
+        .into_iter()
+        .map(|mut model| {
+            if let Some(api) = api {
+                model.set_api(match api {
+                    ApiMode::Chat => model::Api::Chat,
+                    ApiMode::Responses => model::Api::Responses,
+                });
+            }
+            model.effort = startup_effort(effort, &model);
+            model
+        })
+        .collect())
+}
+
+/// The session on another model, the way `/models` switches it: the model's own effort
+/// comes along, and the `-p` job stays cancellable and under `--max-tool-calls`.
+fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> Result<Chat> {
+    let mut settings = chat.settings.clone();
+    settings.effort = model.effort;
+    settings.model = model.clone();
+    let engine = settings.engine_for(model, &chat.store)?;
+    let engine = match max_tool_calls {
+        Some(limit) => engine.with_max_tool_calls(limit),
+        None => engine,
+    };
+    Ok(Chat {
+        settings,
+        engine: engine.cancellable_job(),
+        ..chat.clone()
+    })
+}
+
+/// Whether the session already holds the user's request; a `-f` file appends lines to it.
+fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
+    messages.iter().any(|message| {
+        message["role"] == "user"
+            && match &message["content"] {
+                serde_json::Value::String(text) => text.starts_with(prompt),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .any(|part| part["text"].as_str().is_some_and(|text| text.starts_with(prompt))),
+                _ => false,
+            }
+    })
+}
+
+/// The prompt for the model taking over: the failed turn already stored the user's
+/// request in the session, so the next model is asked to finish it rather than sent a
+/// second copy.
+async fn continued(chat: &Chat, prompt: &str) -> String {
+    let stored = match &chat.id {
+        Some(id) => chat.store.load(id).await.is_ok_and(|messages| asks(&messages, prompt)),
+        None => false,
+    };
+    if stored {
+        crate::t!("继续完成上一条任务").to_owned()
+    } else {
+        prompt.to_owned()
+    }
+}
+
+/// One `-p` turn on the session's model, then on each fallback while the failure is one
+/// the next model may not share (a spent quota, an endpoint that is down or overloaded).
+/// Ctrl+C and SIGTERM cancel whichever model is running.
+async fn ask_with_fallback(
+    chat: &Chat,
+    prompt: String,
+    format: Option<Output>,
+    fallbacks: Vec<model::Model>,
+    max_tool_calls: Option<usize>,
+) -> Result<(String, String)> {
+    let mut terminate = crate::platform::terminate()?;
+    let mut chat = chat.clone();
+    let mut fallbacks = fallbacks;
+    let mut prompt = prompt;
+    // The fallbacks continue this session, so it is opened here rather than inside `ask`.
+    if !fallbacks.is_empty() && chat.id.is_none() && !prompt.trim().is_empty() {
+        let title = prompt.chars().take(60).collect::<String>();
+        chat.id = Some(chat.store.create(&title).await?);
+    }
+    loop {
+        // A failure the next model may survive is reported by the turn that ends the run.
+        let result = {
+            let turn = ask(&chat, prompt.clone(), format, !fallbacks.is_empty());
+            tokio::pin!(turn);
+            'settled: {
+                let reason = tokio::select! {
+                    result = &mut turn => break 'settled result,
+                    _ = &mut terminate => crate::t!("已终止"),
+                    _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
+                };
+                let cancelled = chat.engine.try_cancel();
+                match turn.await {
+                    Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
+                    result => result,
+                }
+            }
+        };
+        let error = match result {
+            Err(error) => error,
+            result => return result,
+        };
+        let Some(reason) = model::switchable(&error.to_string()) else {
+            return Err(error);
+        };
+        if fallbacks.is_empty() {
+            return Err(error);
+        }
+        let next = fallbacks.remove(0);
+        let from = chat.engine.model_name();
+        let to = &next.name;
+        eprintln!(
+            "{}",
+            match reason {
+                model::Switch::Quota => crate::i18n::render(
+                    "· 模型 {} 配额不可用，已切换到 {}",
+                    &[&from, to],
+                    &[]
+                ),
+                model::Switch::Unavailable => crate::i18n::render(
+                    "· 模型 {} 暂不可用，已切换到 {}",
+                    &[&from, to],
+                    &[]
+                ),
+            }
+        );
+        prompt = continued(&chat, &prompt).await;
+        chat = switched(&chat, next, max_tool_calls)?;
+    }
 }
 
 fn clean(text: &str) -> String {
@@ -649,7 +852,9 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(String, String)> {
+/// One turn on the session's model. With `can_switch`, a failure the next fallback model
+/// may survive is left for the turn that ends the run to report.
+async fn ask(chat: &Chat, prompt: String, format: Option<Output>, can_switch: bool) -> Result<(String, String)> {
     let started = std::time::Instant::now();
     if prompt.trim().is_empty() {
         return Err(crate::t!("输入不能为空").into());
@@ -716,7 +921,8 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
                 "turn_failed",
                 serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "error": msg}),
             );
-            if matches!(format, Some(Output::Json | Output::StreamJson)) {
+            let handed_over = can_switch && model::switchable(&msg).is_some();
+            if !handed_over && matches!(format, Some(Output::Json | Output::StreamJson)) {
                 let _ = writeln!(
                     io::stdout(),
                     "{}",
@@ -845,10 +1051,10 @@ async fn batch(chat: Chat, path: PathBuf, jobs: usize, workspace: Option<Workspa
             let result = match line {
                 Ok(prompt) => match workspace {
                     Some(w) => match w.task(chat, n + 1).await {
-                        Ok(task) => ask(&task, prompt, None).await,
+                        Ok(task) => ask(&task, prompt, None, false).await,
                         Err(e) => Err(e),
                     },
-                    None => ask(chat, prompt, None).await,
+                    None => ask(chat, prompt, None, false).await,
                 },
                 Err(e) => Err(e.into()),
             };
@@ -1013,6 +1219,8 @@ mod tests {
             &["--agents", "2049"],
             &["--output-format", "stream-json"],
             &["--output-format", "xml", "-p", "test"],
+            &["--fallback-model", "a,b"],
+            &["--fallback-model", "a,b", "--batch", "tasks"],
             &["worker", "--token", "fixture"],
             &["serve", "--users", "{}", "--workers", "{}"],
             &["--file", "a.png", "--batch", "tasks"],
@@ -1036,6 +1244,176 @@ mod tests {
         assert!(args.allow_web && args.file.is_empty());
         let args = Args::try_parse_from(["Lyon", "--dangerously-skip-permissions"]).unwrap();
         assert!(args.dangerously_skip_permissions);
+    }
+
+    #[test]
+    fn list_models_takes_the_output_format_and_the_fallback_flag_a_prompt() {
+        for format in ["json", "stream-json"] {
+            let args =
+                Args::try_parse_from(["Lyon", "--list-models", "--output-format", format])
+                    .unwrap();
+            assert!(args.output_format != Output::Text, "{format}");
+        }
+        let args = Args::try_parse_from(["Lyon", "-p", "hi", "--fallback-model", "a, b"]).unwrap();
+        assert_eq!(args.fallback_model.as_deref(), Some("a, b"));
+        let choices = [
+            ("openai/gpt-4o".to_string(), "api.openai.com".to_string()),
+            ("local".to_string(), "Ollama 本地 · [默认]".to_string()),
+        ];
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&models_json(&choices, Output::Json))
+                .unwrap(),
+            serde_json::json!([
+                {"model": "gpt-4o", "profile": "openai", "key": "openai/gpt-4o", "detail": "api.openai.com"},
+                {"model": "local", "profile": "local", "key": "local", "detail": "Ollama 本地 · [默认]"},
+            ])
+        );
+        let lines = models_json(&choices, Output::StreamJson)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines.iter().map(|entry| entry["key"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["openai/gpt-4o", "local"]
+        );
+        assert_eq!(models_json(&choices, Output::Text), "");
+    }
+
+    /// Serves one connection per reply, in order, and returns every request it read.
+    fn serve(
+        replies: Vec<(&'static str, Vec<u8>)>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    request.push(byte[0]);
+                }
+                let length: usize = String::from_utf8_lossy(&request)
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut data = vec![0; length];
+                if socket.read_exact(&mut data).is_err() {
+                    return;
+                }
+                request.extend_from_slice(&data);
+                let _ = tx.send(String::from_utf8(request).unwrap());
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(&body);
+            }
+        });
+        (base, rx, handle)
+    }
+
+    fn recovered() -> Vec<u8> {
+        let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]});
+        format!("data: {delta}\r\n\r\ndata: [DONE]\n\n").into_bytes()
+    }
+
+    fn print_chat(base: &str, tag: &str) -> Result<(tokio::runtime::Runtime, Chat, std::path::PathBuf)> {
+        let root = std::env::temp_dir().join(format!("lyon-fallback-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let (rt, chat) = commands::fixture_chat(&root, &root.join("sessions.db"), base)?;
+        let chat = Chat {
+            engine: chat.engine.cancellable_job(),
+            ..chat
+        };
+        Ok((rt, chat, root))
+    }
+
+    #[test]
+    fn print_turn_moves_to_the_fallback_model_on_a_quota_error() -> Result<()> {
+        let (base, requests, handle) = serve(vec![
+            (
+                "503 Service Unavailable",
+                br#"{"error":{"message":"The quota pool for this model is used up","code":"quota_pool_exhausted"}}"#.to_vec(),
+            ),
+            ("200 OK", recovered()),
+        ]);
+        let (rt, chat, root) = print_chat(&base, "quota")?;
+        let fallback = model::Model::new(&base, None, "backup")?;
+        let (id, text) = rt.block_on(ask_with_fallback(
+            &chat,
+            "summarize the repo".into(),
+            None,
+            vec![fallback],
+            None,
+        ))?;
+        assert_eq!(text, "recovered");
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(first.contains(r#""model":"fixture""#), "{first}");
+        assert!(
+            second.contains(r#""model":"backup""#) && second.contains("继续完成上一条任务"),
+            "the fallback is asked to finish the stored request: {second}"
+        );
+        assert!(requests.try_recv().is_err(), "no third request");
+        let messages = rt.block_on(chat.store.load(&id))?;
+        assert!(asks(&messages, "summarize the repo"));
+        assert!(!asks(&messages, "nothing here"));
+        drop((chat, rt));
+        std::fs::remove_dir_all(&root)?;
+        handle.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn print_turn_keeps_a_request_error_for_the_main_model() -> Result<()> {
+        let (base, requests, handle) = serve(vec![(
+            "400 Bad Request",
+            br#"{"error":{"message":"Invalid schema for function 'lookup'","code":"invalid_request_error"}}"#.to_vec(),
+        )]);
+        let (rt, chat, root) = print_chat(&base, "schema")?;
+        let fallback = model::Model::new(&base, None, "backup")?;
+        let error = rt
+            .block_on(ask_with_fallback(
+                &chat,
+                "summarize the repo".into(),
+                None,
+                vec![fallback],
+                None,
+            ))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.starts_with("model HTTP 400: Invalid schema for function 'lookup'"),
+            "{error}"
+        );
+        assert!(requests.recv().unwrap().contains(r#""model":"fixture""#));
+        assert!(requests.try_recv().is_err(), "no fallback request for a 400");
+        drop((chat, rt));
+        std::fs::remove_dir_all(&root)?;
+        handle.join().unwrap();
+        Ok(())
     }
 
     #[test]

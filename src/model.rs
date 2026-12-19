@@ -220,11 +220,13 @@ impl HttpError {
             (None, None) => format!("model HTTP status {}", self.status),
         };
         if self.quota_restricted() {
-            crate::i18n::render(
-                "{}；上游配额或账号受限，请用 /models 切换备用模型（非交互模式可用 lyon --list-models 查看并用 -m <模型> 切换）",
-                &[&text],
-                &[],
-            )
+            // A `-p` run has no prompt to type `/models` at, so it is told the flags instead.
+            let hint = if print_mode() {
+                "{}；上游配额或账号受限，请用 lyon --list-models 查看可用模型，并以 -m <模型> 或 --fallback-model a,b 重试"
+            } else {
+                "{}；上游配额或账号受限，请用 /models 切换备用模型"
+            };
+            crate::i18n::render(hint, &[&text], &[])
         } else {
             text
         }
@@ -233,28 +235,8 @@ impl HttpError {
     /// A non-transient quota or account refusal from the upstream: the same key is
     /// final even when it arrives with 429 or 503, so retrying only delays the reply.
     fn quota_restricted(&self) -> bool {
-        if matches!(
-            self.code.as_deref(),
-            Some(
-                "quota_exhausted"
-                    | "upstream_account_restricted"
-                    | "insufficient_quota"
-                    | "insufficient_balance"
-                    | "quota_exceeded"
-                    | "billing_hard_limit_reached"
-            )
-        ) {
-            return true;
-        }
-        self.message.as_deref().is_some_and(|message| {
-            let message = message.to_ascii_lowercase();
-            message.contains("quota exhausted")
-                || message.contains("quota_exceeded")
-                || message.contains("insufficient_quota")
-                || message.contains("insufficient quota")
-                || message.contains("upstream_account_restricted")
-                || message.contains("account restricted")
-        })
+        self.code.as_deref().is_some_and(quota_signal)
+            || self.message.as_deref().is_some_and(quota_signal)
     }
 
     fn transient(&self) -> bool {
@@ -270,6 +252,66 @@ impl HttpError {
         matches!(self.status, 429 | 502 | 503 | 504)
             && (self.retryable != Some(false) || rate_limited)
             && !self.quota_restricted()
+    }
+}
+
+/// Text that says the key, the account or the model has no quota left, in the words the
+/// common gateways use: `quota_exhausted`, ai-union's `quota_pool_exhausted`, OpenAI's
+/// `insufficient_quota`, DeepSeek's 余额不足, `upstream_account_restricted`.
+fn quota_signal(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "quota",
+        "insufficient",
+        "account_restricted",
+        "account restricted",
+        "hard_limit_reached",
+        "余额",
+        "额度",
+        "配额",
+    ]
+    .iter()
+    .any(|signal| text.contains(signal))
+}
+
+/// Set for a `-p` run: its quota errors cannot point at `/models`, which has no prompt
+/// to be typed at, so they name the command-line way to another model.
+static PRINT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_print_mode(print: bool) {
+    PRINT_MODE.store(print, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn print_mode() -> bool {
+    PRINT_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why a failed turn may move on to the next fallback model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Switch {
+    /// The key or the model has no quota left.
+    Quota,
+    /// The endpoint could not be reached, or kept rate-limiting or overloaded through
+    /// every retry, Anthropic's `overloaded` being the familiar one.
+    Unavailable,
+}
+
+/// Whether a turn that ended with the final error `text` should be tried on the next
+/// fallback model. A quota refusal and an endpoint that is down or overloaded are worth
+/// another model; a 4xx about the request itself (a 400 schema error, a 401) would only
+/// fail the same way again.
+pub(crate) fn switchable(text: &str) -> Option<Switch> {
+    if text == "model request failed" {
+        return Some(Switch::Unavailable);
+    }
+    let rest = text.strip_prefix("model HTTP ")?;
+    let status = rest.strip_prefix("status ").unwrap_or(rest);
+    let status: u16 = status.split([' ', ':']).next()?.parse().ok()?;
+    let quota = status == 402 || quota_signal(rest);
+    match status {
+        429 | 500.. => Some(if quota { Switch::Quota } else { Switch::Unavailable }),
+        400..=499 if quota => Some(Switch::Quota),
+        _ => None,
     }
 }
 
@@ -2278,11 +2320,6 @@ mod tests {
     async fn quota_exhausted_and_non_transient_errors_are_not_retried() {
         for (status, body, expected) in [
             (
-                "503 Service Unavailable",
-                r#"{"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}"#,
-                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)；上游配额或账号受限，请用 /models 切换备用模型（非交互模式可用 lyon --list-models 查看并用 -m <模型> 切换）",
-            ),
-            (
                 "429 Too Many Requests",
                 r#"{"error":{"retryable":false}}"#,
                 "model HTTP status 429",
@@ -2312,6 +2349,106 @@ mod tests {
             assert!(rx.try_recv().is_err(), "no retry events for {status}");
             handle.join().unwrap();
         }
+    }
+
+    /// One request, no retry event, and the error text reduced to exactly `expected`.
+    async fn one_request(status: &'static str, body: &str, expected: &str) {
+        let (base, requests, count, handle) =
+            server_sequence(vec![(status, body.as_bytes().to_vec())]);
+        let model = Model::new(&base, None, "test").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "{status}");
+        assert!(
+            requests
+                .recv()
+                .unwrap()
+                .starts_with("POST /v1/chat/completions")
+        );
+        assert!(rx.try_recv().is_err(), "no retry events for {status}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn switchable_moves_the_main_model_on_quota_errors_only() {
+        for (text, expected) in [
+            // ai-union's pool is used up: a quota refusal even on a 503.
+            (
+                "model HTTP 503: The quota pool for this model is used up (quota_pool_exhausted)；上游配额或账号受限，请用 /models 切换备用模型",
+                Some(Switch::Quota),
+            ),
+            // OpenAI
+            (
+                "model HTTP 429: You exceeded your current quota, please check your plan and billing details. (insufficient_quota)；上游配额或账号受限，请用 /models 切换备用模型",
+                Some(Switch::Quota),
+            ),
+            // DeepSeek and the Chinese relays
+            (
+                "model HTTP 402: 余额不足，请充值后重试 (insufficient_balance)；上游配额或账号受限，请用 /models 切换备用模型",
+                Some(Switch::Quota),
+            ),
+            (
+                "model HTTP 429: 当前模型额度已用尽；上游配额或账号受限，请用 /models 切换备用模型",
+                Some(Switch::Quota),
+            ),
+            // Anthropic's overloaded is transient: retried first, then worth another model.
+            ("model HTTP 503: overloaded", Some(Switch::Unavailable)),
+            ("model HTTP 529: overloaded_error", Some(Switch::Unavailable)),
+            ("model HTTP status 503", Some(Switch::Unavailable)),
+            (
+                "model HTTP 429: Rate limit exceeded: free-models-per-day.",
+                Some(Switch::Unavailable),
+            ),
+            ("model request failed", Some(Switch::Unavailable)),
+            // The request itself is wrong: every model would refuse it the same way.
+            (
+                "model HTTP 400: Invalid schema for function 'lookup': function must be an object (invalid_request_error)",
+                None,
+            ),
+            ("model HTTP 404: The model `x` does not exist", None),
+            ("model HTTP status 401", None),
+            ("model HTTP 403: forbidden", None),
+            ("已取消", None),
+            ("输入不能为空", None),
+        ] {
+            assert_eq!(switchable(text), expected, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_errors_hint_at_the_switch_each_mode_has_without_retrying() {
+        // One function sets the process-wide mode, so the other mode is never asserted
+        // while this runs.
+        set_print_mode(false);
+        let interactive = "；上游配额或账号受限，请用 /models 切换备用模型";
+        for (status, body, expected) in [
+            (
+                "503 Service Unavailable",
+                r#"{"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}"#,
+                format!("model HTTP 503: individual weekly quota exhausted (quota_exhausted){interactive}"),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"error":{"message":"The quota pool for this model is used up","code":"quota_pool_exhausted"}}"#,
+                format!("model HTTP 503: The quota pool for this model is used up (quota_pool_exhausted){interactive}"),
+            ),
+            (
+                "402 Payment Required",
+                r#"{"error":{"message":"余额不足，请充值后重试"}}"#,
+                format!("model HTTP 402: 余额不足，请充值后重试{interactive}"),
+            ),
+        ] {
+            one_request(status, body, &expected).await;
+        }
+        set_print_mode(true);
+        one_request(
+            "429 Too Many Requests",
+            r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","code":"insufficient_quota"}}"#,
+            "model HTTP 429: You exceeded your current quota, please check your plan and billing details. (insufficient_quota)；上游配额或账号受限，请用 lyon --list-models 查看可用模型，并以 -m <模型> 或 --fallback-model a,b 重试",
+        )
+        .await;
+        set_print_mode(false);
     }
 
     #[tokio::test]
