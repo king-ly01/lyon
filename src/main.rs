@@ -20,6 +20,7 @@ mod progress;
 mod render;
 mod sandbox;
 mod store;
+mod telemetry;
 mod terminal;
 mod tools;
 mod update;
@@ -341,6 +342,7 @@ fn permission_cli(args: &Args) -> permissions::Change {
 fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
+    telemetry::spawn_daily_ping();
     if args.list_models {
         let choices = profiles::picker_choices()?;
         if choices.is_empty() {
