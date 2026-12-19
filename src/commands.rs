@@ -691,7 +691,7 @@ fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
             let Some(node_id) = ap.next() else {
                 return Err("用法：/workflow approve <run_id> <node_id>".into());
             };
-            let approved = crate::workflow::approve_node(&dir, run_id, node_id)?;
+            let approved = crate::workflow::approve_node(&dir, run_id, node_id, &chat.settings.root)?;
             let state = crate::workflow::execute_or_resume(
                 &dir,
                 run_id,

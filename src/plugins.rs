@@ -424,10 +424,20 @@ pub fn remove_plugin(root: &Path, name: &str) -> Result<bool> {
     }
     lf.plugins.remove(&safe);
     let dest = root.join(&safe);
-    if dest.exists() {
-        fs::remove_dir_all(&dest)?;
+    let backup = root.join(format!(".removing-{safe}-{}", now_ms()));
+    let moved = dest.exists();
+    if moved {
+        fs::rename(&dest, &backup)?;
     }
-    save_lockfile(root, &lf)?;
+    if let Err(e) = save_lockfile(root, &lf) {
+        if moved {
+            let _ = fs::rename(&backup, &dest);
+        }
+        return Err(e);
+    }
+    if moved {
+        fs::remove_dir_all(&backup)?;
+    }
     Ok(true)
 }
 
