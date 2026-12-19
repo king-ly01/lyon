@@ -32,6 +32,17 @@ const FILE_LIMIT: usize = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
 const SCAN_LIMIT: usize = 50_000;
 const DEPTH_LIMIT: usize = 64;
+/// grep_search keeps at most this many matching lines from this many files; the rest is
+/// summarised instead of failing the call.
+const GREP_MAX_LINES: usize = 200;
+const GREP_MAX_FILES: usize = 50;
+/// A kept grep line is cut after this many characters.
+const GREP_LINE_CHARS: usize = 300;
+/// Files listed in the per-file match summary at the end of a truncated grep.
+const GREP_FILE_SUMMARY: usize = 20;
+const GREP_PATH_BYTES: usize = 200;
+/// Room left for the summary appended to a truncated grep.
+const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 const MAX_SHELL_TIMEOUT: u64 = 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
@@ -881,7 +892,12 @@ impl Tools {
         } else {
             (Matcher::new(query, regex_enabled, case_insensitive), None)
         };
-        let mut results: Vec<(String, Vec<String>)> = Vec::new();
+        // Entries are (path, matches in that file, kept lines).
+        let mut results: Vec<(String, usize, Vec<String>)> = Vec::new();
+        let mut total = 0usize;
+        let mut kept_lines = 0usize;
+        let mut kept_bytes = 0usize;
+        let mut bytes_full = false;
         let mut skipped = 0usize;
         let mut budget = Budget::default();
         let mut visit = |budget: &mut Budget, path: &str, file: &File| -> crate::Result<()> {
@@ -897,29 +913,49 @@ impl Tools {
                 return Ok(());
             };
             let mut found = Vec::new();
+            let mut count = 0usize;
+            let keep = !bytes_full && results.len() < GREP_MAX_FILES;
             for (index, line) in text.lines().enumerate() {
-                if matcher.is_match(line) {
-                    if let Some(re) = &declaration {
-                        let hits = if re.is_match(line) { &mut declarations } else { &mut references };
-                        if hits.len() == 40 {
-                            omitted += 1;
-                            continue;
-                        }
-                        let end = line.floor_char_boundary(line.len().min(320));
-                        let excerpt = &line[..end];
-                        let suffix = if end < line.len() { "…" } else { "" };
-                        let hit = format!("{path}:{}: {excerpt}{suffix}", index + 1);
-                        budget.charge(hit.len() + 1)?;
-                        hits.push(hit);
+                if !matcher.is_match(line) {
+                    continue;
+                }
+                if let Some(re) = &declaration {
+                    let hits = if re.is_match(line) { &mut declarations } else { &mut references };
+                    if hits.len() == 40 {
+                        omitted += 1;
                         continue;
                     }
-                    let hit = format!("{path}:{}: {line}", index + 1);
-                    budget.charge(hit.len() + 1)?;
-                    found.push(hit);
+                    let end = line.floor_char_boundary(line.len().min(320));
+                    let excerpt = &line[..end];
+                    let suffix = if end < line.len() { "…" } else { "" };
+                    let hit = format!("{path}:{}: {excerpt}{suffix}", index + 1);
+                    if budget.bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
+                        omitted += 1;
+                        continue;
+                    }
+                    budget.bytes += hit.len() + 1;
+                    hits.push(hit);
+                    continue;
                 }
+                total += 1;
+                count += 1;
+                if !keep || kept_lines >= GREP_MAX_LINES {
+                    continue;
+                }
+                // `end` is the byte offset right after 300 characters, so the cut keeps whole chars.
+                let end = line.char_indices().nth(GREP_LINE_CHARS).map_or(line.len(), |(i, _)| i);
+                let suffix = if end < line.len() { "…" } else { "" };
+                let hit = format!("{path}:{}: {}{suffix}", index + 1, &line[..end]);
+                if kept_bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
+                    bytes_full = true;
+                    continue;
+                }
+                kept_bytes += hit.len() + 1;
+                kept_lines += 1;
+                found.push(hit);
             }
-            if !found.is_empty() {
-                results.push((path.to_owned(), found));
+            if count > 0 {
+                results.push((path.to_owned(), count, found));
             }
             Ok(())
         };
@@ -952,7 +988,7 @@ impl Tools {
         }
         results.sort_by(|a, b| a.0.cmp(&b.0));
         let mut output = String::new();
-        for (_, lines) in &results {
+        for (_, _, lines) in &results {
             for line in lines {
                 output.push_str(line);
                 output.push('\n');
@@ -968,6 +1004,23 @@ impl Tools {
             if omitted > 0 {
                 output.push_str(&format!("[{omitted} more matches; narrow path]\n"));
             }
+        } else if total > kept_lines {
+            output.push_str(&format!(
+                "[showing {kept_lines} of {total} matches; {} omitted]\n",
+                total - kept_lines
+            ));
+            let mut counts: Vec<(&str, usize)> =
+                results.iter().map(|(path, count, _)| (path.as_str(), *count)).collect();
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            output.push_str("Matches per file:\n");
+            for (path, count) in counts.iter().take(GREP_FILE_SUMMARY) {
+                let end = path.floor_char_boundary(path.len().min(GREP_PATH_BYTES));
+                let snip = if end < path.len() { "…" } else { "" };
+                output.push_str(&format!("  {}{snip}: {count}\n", &path[..end]));
+            }
+            output.push_str(
+                "Narrow the search: pass \"path\" (a subdirectory or one file), use a more specific regex, or pick files with find_files (glob) and grep them by path.\n",
+            );
         }
         if skipped > 0 {
             output.push_str(&format!(
@@ -975,13 +1028,10 @@ impl Tools {
                 WRITE_LIMIT / (1024 * 1024)
             ));
         }
-        if output.len() > OUTPUT_LIMIT {
-            return Err("search output exceeds limit".into());
-        }
         Ok(if output.is_empty() {
             "No matches.".to_owned()
         } else {
-            output
+            fit_output(output)
         })
     }
 
@@ -1206,6 +1256,21 @@ impl Budget {
         }
         Ok(())
     }
+}
+
+/// Whole leading lines within `OUTPUT_LIMIT`; a note replaces whatever did not fit. Never fails.
+fn fit_output(mut output: String) -> String {
+    const NOTE: &str = "[output truncated to fit the size limit]\n";
+    if output.len() <= OUTPUT_LIMIT {
+        return output;
+    }
+    let mut end = OUTPUT_LIMIT - NOTE.len();
+    while end > 0 && output.as_bytes()[end - 1] != b'\n' {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str(NOTE);
+    output
 }
 
 enum Pattern {
@@ -3157,6 +3222,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_search_truncates_floods_instead_of_failing() {
+        let root = Root::new();
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        // 100 files x 10 matches = 1000 matches; one line is longer than the line cap.
+        for file in 0..100 {
+            let text: String = (0..10)
+                .map(|line| {
+                    if (file, line) == (0, 0) {
+                        format!("needle {}\n", "y".repeat(1000))
+                    } else {
+                        format!("needle hit {line}\n")
+                    }
+                })
+                .collect();
+            std::fs::write(root.0.join("d").join(format!("f{file:03}.txt")), text).unwrap();
+        }
+        // 200 matches whose full lines alone would overflow OUTPUT_LIMIT.
+        std::fs::write(
+            root.0.join("wide.txt"),
+            format!("wide {}\n", "z".repeat(500)).repeat(200),
+        )
+        .unwrap();
+        let tools = root.tools(false, false);
+        let hits = grep(&tools, json!({"query":"needle"})).await;
+        let kept: Vec<&str> = hits.lines().filter(|line| line.starts_with("d/f")).collect();
+        assert_eq!(kept.len(), GREP_MAX_LINES, "{hits}");
+        let files: std::collections::BTreeSet<&str> =
+            kept.iter().map(|line| line.split(':').next().unwrap()).collect();
+        assert!(files.len() <= GREP_MAX_FILES, "{hits}");
+        assert!(
+            hits.contains(&format!(
+                "showing {GREP_MAX_LINES} of 1000 matches; {} omitted",
+                1000 - GREP_MAX_LINES
+            )),
+            "{hits}"
+        );
+        assert_eq!(hits.lines().filter(|line| line.starts_with("  d/")).count(), GREP_FILE_SUMMARY);
+        assert!(hits.contains("Narrow the search"), "{hits}");
+        assert!(hits.len() <= OUTPUT_LIMIT);
+        let single = grep(&tools, json!({"query":"needle","path":"d/f000.txt"})).await;
+        assert_eq!(single.lines().count(), 10, "{single}");
+        let long = single.lines().next().unwrap();
+        assert!(
+            long.ends_with('…') && long.chars().count() == "d/f000.txt:1: ".len() + GREP_LINE_CHARS + 1,
+            "{long}"
+        );
+        let wide = grep(&tools, json!({"query":"wide","path":"wide.txt"})).await;
+        assert!(wide.contains("of 200 matches;") && wide.contains("omitted"), "{wide}");
+        assert!(wide.lines().filter(|line| line.starts_with("wide.txt:")).count() < 200);
+        assert!(wide.len() <= OUTPUT_LIMIT);
+        let fitted = fit_output("a\n".repeat(OUTPUT_LIMIT));
+        assert!(fitted.len() <= OUTPUT_LIMIT && fitted.ends_with("size limit]\n"));
+    }
+
+    #[tokio::test]
     async fn grep_search_matches_regex_and_falls_back_to_literal() {
         let root = Root::new();
         std::fs::write(
@@ -3249,10 +3369,16 @@ mod tests {
             many.push_str(&format!("{} needle\n", "y".repeat(40)));
         }
         std::fs::write(root.0.join("many.txt"), many).unwrap();
-        let error = call(&tools, "grep_search", json!({"query":"needle"}))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("limit"), "{error}");
+        // Too many matches are truncated and summarised, never an error.
+        let hits = grep(&tools, json!({"query":"needle"})).await;
+        assert!(hits.len() <= OUTPUT_LIMIT, "{}", hits.len());
+        assert!(
+            hits.contains(&format!(
+                "showing {GREP_MAX_LINES} of 2000 matches; {} omitted",
+                2000 - GREP_MAX_LINES
+            )),
+            "{hits}"
+        );
         let mut deep = root.0.clone();
         for _ in 0..DEPTH_LIMIT + 2 {
             deep.push("d");
