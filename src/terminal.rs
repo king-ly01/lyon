@@ -5459,9 +5459,25 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             state.scroll = None;
             out.held = false;
             repaint(&mut out, &mut state)?;
-        } else if let Event::Resize(cols, _) = event {
-            out.width = usize::from(cols.max(1));
-            out.plain_draft = out.plain_draft.min(out.width - 1);
+        } else if let Event::Resize(cols, rows) = event {
+            let width = usize::from(cols.max(1));
+            // plain_draft counts display cells; a full last row is not another wrap.
+            let wrapped = out.plain_draft.saturating_sub(1) / width;
+            if width < out.width && wrapped > 0 {
+                queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                for _ in 0..wrapped.min(usize::from(rows.saturating_sub(1))) {
+                    queue!(
+                        out,
+                        cursor::MoveUp(1),
+                        cursor::MoveToColumn(0),
+                        Clear(ClearType::CurrentLine)
+                    )?;
+                }
+                out.plain_draft = 0;
+            } else {
+                out.restore()?;
+            }
+            out.width = width;
         }
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
