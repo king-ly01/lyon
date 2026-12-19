@@ -107,6 +107,9 @@ struct Profile {
     no_proxy: bool,
     /// What `/effort` saved for this profile; `None` follows the global preference.
     effort: Option<Effort>,
+    /// Model ids on this profile's endpoint that a `-p` turn moves to, in order, when the
+    /// main model runs out of quota or cannot be reached.
+    fallback: Vec<String>,
 }
 
 #[derive(Default)]
@@ -270,6 +273,28 @@ pub fn resolve_spec(spec: &str) -> Result<Model> {
         return config.resolve_with_model(default_name, spec, credential);
     }
     config.resolve(spec, credential)
+}
+
+/// The models a profile names as its fallbacks, each on the profile's own endpoint and
+/// key, in order; none for a profile that is not configured.
+pub fn fallbacks(profile: &str) -> Result<Vec<Model>> {
+    load()?.fallbacks(profile)
+}
+
+/// Resolves one `--fallback-model` entry for the model it backs up. A profile name or
+/// `<profile>/<model_id>` reads as `-m` reads it; a bare model id stays beside the main
+/// model, on its profile when it has one, otherwise as `endpoint` builds it (the main
+/// model's own address and key), so the fallback shares the provider.
+pub fn resolve_fallback(
+    primary: &Model,
+    spec: &str,
+    endpoint: impl FnOnce() -> Result<Model>,
+) -> Result<Model> {
+    let config = load()?;
+    match config.fallback_beside(primary, spec, endpoint) {
+        Some(model) => model,
+        None => resolve_spec(spec),
+    }
 }
 
 /// Saved profiles followed by cached upstream models from each ready configured provider,
@@ -708,6 +733,7 @@ impl Pending {
                 credential: stored,
                 no_proxy: self.provider.no_proxy,
                 effort: None,
+                fallback: Vec::new(),
             },
         );
         if config.default.is_none() {
@@ -925,7 +951,7 @@ impl Config {
             let fields = object(
                 value,
                 &[
-                    "base_url", "model", "key_env", "key_file", "no_proxy", "api", "effort",
+                    "base_url", "model", "key_env", "key_file", "no_proxy", "api", "effort", "fallback",
                 ],
             )?;
             let api = match fields.get("api") {
@@ -977,6 +1003,20 @@ impl Config {
                 None => None,
                 Some(value) => Some(parse_effort(value, "profile effort")?),
             };
+            let fallback = match fields.get("fallback") {
+                None => Vec::new(),
+                Some(Value::Array(list)) => list
+                    .iter()
+                    .map(|entry| entry.as_str().map(str::trim))
+                    .map(|entry| {
+                        entry
+                            .filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control))
+                            .map(str::to_owned)
+                            .ok_or_else(|| "profile fallback must be a list of model names".into())
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(_) => return Err("profile fallback must be a list of model names".into()),
+            };
             if base_url.trim() != base_url
                 || base_url.chars().any(char::is_control)
                 || model.trim().is_empty()
@@ -998,6 +1038,7 @@ impl Config {
                     credential,
                     no_proxy,
                     effort,
+                    fallback,
                 },
             );
         }
@@ -1057,6 +1098,9 @@ impl Config {
             }
             if profile.no_proxy {
                 fields.insert("no_proxy".into(), json!(true));
+            }
+            if !profile.fallback.is_empty() {
+                fields.insert("fallback".into(), json!(profile.fallback));
             }
             profiles.insert(name.clone(), Value::Object(fields));
         }
@@ -1125,6 +1169,41 @@ impl Config {
             return Err("model must be nonempty printable text".into());
         }
         self.resolve_inner(name, Some(model_id), credential)
+    }
+
+    fn fallbacks(&self, profile: &str) -> Result<Vec<Model>> {
+        match self.profiles.get(profile) {
+            Some(saved) => saved
+                .fallback
+                .iter()
+                .map(|spec| self.resolve_with_model(profile, spec, credential))
+                .collect(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The fallback `spec` resolved beside `primary`, or `None` when `spec` names a
+    /// profile or `<profile>/<model_id>` and is left to `resolve_spec`.
+    fn fallback_beside(
+        &self,
+        primary: &Model,
+        spec: &str,
+        endpoint: impl FnOnce() -> Result<Model>,
+    ) -> Option<Result<Model>> {
+        let spec = spec.trim();
+        Some(match primary.profile.as_deref() {
+            Some(profile) => {
+                let names_profile = self.profiles.contains_key(spec);
+                let names_member = spec
+                    .split_once('/')
+                    .is_some_and(|(name, _)| self.profiles.contains_key(name));
+                if names_profile || names_member {
+                    return None;
+                }
+                self.resolve_with_model(profile, spec, credential)
+            }
+            None => endpoint(),
+        })
     }
 
     fn resolve_inner(
@@ -1684,6 +1763,7 @@ mod tests {
                 credential: None,
                 no_proxy: false,
                 effort: None,
+                fallback: Vec::new(),
             },
         );
         assert_eq!(edited.fresh_name("alpha"), "alpha-3");
@@ -1725,6 +1805,78 @@ mod tests {
         round.remove("local").unwrap();
         assert_eq!(round.default, None, "removing the default clears it");
         assert_eq!(round.profiles.len(), 2);
+    }
+
+    #[test]
+    fn fallback_round_trips_and_resolves_beside_the_main_model() {
+        let config = parse(json!({"profiles":{
+            "main":{"base_url":"https://example.org/v1", "model":"a", "fallback":["b", "other/c"]},
+            "other":{"base_url":"https://other.org/v1", "model":"c"}
+        }}))
+        .unwrap();
+        assert_eq!(config.profiles["main"].fallback, ["b", "other/c"]);
+        let round = parse(config.to_value()).unwrap();
+        assert_eq!(round.to_value(), config.to_value());
+        assert!(
+            round.to_value()["profiles"]["other"].get("fallback").is_none(),
+            "an empty list is not written"
+        );
+        let fallbacks = config.fallbacks("main").unwrap();
+        assert_eq!(
+            fallbacks.iter().map(|model| model.name.as_str()).collect::<Vec<_>>(),
+            ["b", "other/c"]
+        );
+        assert!(fallbacks
+            .iter()
+            .all(|model| model.profile.as_deref() == Some("main")));
+        assert!(config.fallbacks("missing").unwrap().is_empty());
+
+        // A bare id stays beside the main model; a profile name or `<profile>/<model_id>`
+        // is a spec for another profile.
+        let primary = config.resolve("main", credential).unwrap();
+        let beside = config
+            .fallback_beside(&primary, "d", || unreachable!("a profile has an endpoint"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(beside.name, "d");
+        assert_eq!(beside.profile.as_deref(), Some("main"));
+        for spec in ["other", "other/c"] {
+            assert!(
+                config
+                    .fallback_beside(&primary, spec, || unreachable!("left to resolve_spec"))
+                    .is_none(),
+                "{spec}"
+            );
+        }
+        let plain = Model::new("https://example.org/v1", None, "a").unwrap();
+        let beside = config
+            .fallback_beside(&plain, "b", || Model::new("https://example.org/v1", None, "b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(beside.name, "b");
+        assert!(beside.profile.is_none());
+
+        for bad in [
+            json!("b"),
+            json!(1),
+            json!(null),
+            json!([""]),
+            json!([" "]),
+            json!([1]),
+            json!(["b\u{1b}"]),
+        ] {
+            let error = parse(json!({"profiles":{"main":{
+                "base_url":"https://example.org/v1", "model":"a", "fallback": bad
+            }}}))
+            .err()
+            .unwrap()
+            .to_string();
+            assert_eq!(
+                error,
+                "profile fallback must be a list of model names",
+                "{bad}"
+            );
+        }
     }
 
     #[test]
