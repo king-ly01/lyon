@@ -167,11 +167,9 @@ impl ReadLedger {
         text
     }
 
-    /// The wrap-up lines for the end-of-budget report.
-    fn report(&self) -> String {
-        if self.reads.is_empty() && self.changed.is_empty() {
-            return String::new();
-        }
+    /// The wrap-up lines for the end-of-budget report: what was read, what was
+    /// modified and what is still open, so the summary starts from the ledger.
+    fn report(&self, tasks_incomplete: bool, failed_checks: &HashSet<String>) -> String {
         let read: Vec<String> = self
             .reads
             .iter()
@@ -185,15 +183,38 @@ impl ReadLedger {
         } else {
             clip(&changed.join(", "), 600)
         };
-        format!("\n本轮已读文件：{read_line}\n本轮已改文件：{changed_line}\n未完成项：见上。")
+        let mut open: Vec<String> = Vec::new();
+        if tasks_incomplete {
+            open.push("任务清单仍有 pending/in_progress 项".to_owned());
+        }
+        if !failed_checks.is_empty() {
+            let mut checks: Vec<&str> = failed_checks.iter().map(String::as_str).collect();
+            checks.sort_unstable();
+            open.push(format!(
+                "写入后未通过的命令：{}",
+                clip(&checks.join(" ; "), 300)
+            ));
+        }
+        let open_line = if open.is_empty() {
+            "账本无记录（未用任务清单或已全部完成），请按上下文列出".to_owned()
+        } else {
+            open.join("；")
+        };
+        format!(
+            "\n本轮已读文件：{read_line}\n本轮已改文件：{changed_line}\n未完成项：{open_line}"
+        )
     }
 }
 
-fn ledger_report(ledger: &std::sync::Mutex<ReadLedger>) -> String {
+fn ledger_report(
+    ledger: &std::sync::Mutex<ReadLedger>,
+    tasks_incomplete: bool,
+    failed_checks: &HashSet<String>,
+) -> String {
     ledger
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .report()
+        .report(tasks_incomplete, failed_checks)
 }
 
 /// Paths a successful write touched: `write_file`/`edit_file` by `path`, `apply_patch`
@@ -224,11 +245,12 @@ fn ledger_path(path: &str) -> String {
 
 fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
+    // Millisecond resolution: a same-second rewrite with the same length still counts as a change.
     let mtime = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     Some((mtime, meta.len()))
 }
@@ -1989,8 +2011,14 @@ impl Engine {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .summary(LEDGER_LIMIT);
                         let mut summary = summary;
-                        if let Some(content) = summary["content"].as_str() {
-                            summary["content"] = json!(format!("{content}\n\n{ledger_text}"));
+                        // The file lists ride at the end of the summary, so they outlive
+                        // the tool outputs they replace.
+                        if !ledger_text.is_empty() {
+                            if let Some(content) = summary["content"].as_str() {
+                                summary["content"] = json!(format!("{content}\n\n{ledger_text}"));
+                            } else if summary["content"].is_null() {
+                                summary["content"] = json!(ledger_text);
+                            }
                         }
                         shortened.push(summary);
                         shortened.push(messages[user].clone());
@@ -2148,7 +2176,7 @@ impl Engine {
             }
             let tool_limit = self.max_tool_calls.max(1);
             if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
-                let ledger_report = ledger_report(&ledger);
+                let ledger_report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
@@ -2164,6 +2192,8 @@ impl Engine {
                 messages.push(wrap_msg);
                 return Ok(());
             }
+            // Calls consumed before this batch; the budget guard judges each call by it.
+            let used_before = call_ids.len();
             let mut pending = Vec::with_capacity(calls.len().min(tool_limit));
             for call in calls {
                 if call_ids.len() >= tool_limit {
@@ -2211,12 +2241,13 @@ impl Engine {
                     }
                 }
             }
-            // Budget guard (limit >= 32): with zero writes, remind once at 50% and from 75% on
-            // answer read-only calls with a steering error instead of running them.
+            // Budget guard (limit >= 32): with zero writes, remind once when a batch
+            // reaches 50%, and from 75% on answer read-only calls with a steering error
+            // instead of running them. Each call is judged by the calls used before it.
             let hard_limit = self.max_tool_calls >= 32;
-            let ordinal = call_ids.len();
-            let stage = budget_stage(ordinal, tool_limit);
-            if !plan && hard_limit && !wrote_code && !batch_has_edit {
+            let guard_on = !plan && hard_limit && !wrote_code && !batch_has_edit;
+            let stage = budget_stage(used_before + pending.len().saturating_sub(1), tool_limit);
+            if guard_on {
                 match stage {
                     Some(BudgetStage::Block) => read_thrash_note = None,
                     Some(BudgetStage::Remind) if !budget_reminded => {
@@ -2226,15 +2257,21 @@ impl Engine {
                     _ => {}
                 }
             }
-            let block_reads = !plan
-                && hard_limit
-                && !wrote_code
-                && !batch_has_edit
-                && stage == Some(BudgetStage::Block);
-            let steer_text = format!(
-                "[lyon guard] 已用 {}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即使用 edit_file / write_file / apply_patch 落盘修改，或运行测试命令；首次写入后恢复读取。",
-                ordinal
-            );
+            let positions: HashMap<String, usize> = pending
+                .iter()
+                .enumerate()
+                .map(|(index, (id, _, _))| (id.clone(), index))
+                .collect();
+            let steers = |index: usize, name: &str, args: &str| {
+                guard_on
+                    && is_read_only_tool(name, args)
+                    && budget_stage(used_before + index, tool_limit) == Some(BudgetStage::Block)
+            };
+            let steered_flags: Vec<bool> = pending
+                .iter()
+                .enumerate()
+                .map(|(index, (_, name, args))| steers(index, name, args))
+                .collect();
             latest = messages.len();
             messages.push(assistant);
             let read_preapproved = levels.read == Level::Allow
@@ -2327,11 +2364,17 @@ impl Engine {
                     None
                 };
                 let mut images = Vec::new();
+                let position = positions.get(id.as_str()).copied();
+                let steered = position.is_some_and(|index| steers(index, &name, &args));
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
-                } else if block_reads && is_read_only_tool(&name, &args) {
+                } else if steered {
                     // Past 75% of the budget with no write yet: read-only calls are not run.
-                    Err(steer_text.clone().into())
+                    Err(format!(
+                        "[lyon guard] 已用 {}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即使用 edit_file / write_file / apply_patch 落盘修改，或运行测试命令；首次写入后恢复读取。",
+                        used_before + position.unwrap_or_default()
+                    )
+                    .into())
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
@@ -2472,7 +2515,9 @@ impl Engine {
                     }
                     let root = self.tools.as_ref().map(|t| t.root_path());
                     for path in read_paths {
-                        if let Some(note) = ledger.record_read(&path, root, ordinal + 1) {
+                        if let Some(note) =
+                            ledger.record_read(&path, root, used_before + position.unwrap_or_default() + 1)
+                        {
                             reread_note = note;
                         }
                     }
@@ -2609,10 +2654,14 @@ impl Engine {
             }
             let mut max_failed_repeat = 0usize;
             let mut steered = 0usize;
-            for (sig, ok) in batch_signatures.into_iter().zip(batch_ok.iter().copied()) {
+            for (index, (sig, ok)) in batch_signatures
+                .into_iter()
+                .zip(batch_ok.iter().copied())
+                .enumerate()
+            {
                 // A call the budget guard refused to run is not a failing tool: it must not
                 // trip the repeat-abort, which would end the turn before the first write.
-                let steered_call = block_reads && is_read_only_tool(&sig.0, &sig.1);
+                let steered_call = steered_flags[index];
                 if ok && sig.0 == "update_tasks" {
                     if let Ok(v) = serde_json::from_str::<Value>(&sig.1)
                         && let Some(arr) = v["tasks"].as_array()
@@ -3439,8 +3488,9 @@ mod tests {
         let summary = ledger.summary(1500);
         assert!(summary.contains("已修改文件") && summary.contains("a.rs"), "{summary}");
         assert!(!summary.contains("a.rs(x") , "{summary}");
-        let report = ledger.report();
+        let report = ledger.report(true, &HashSet::new());
         assert!(report.contains("本轮已改文件：a.rs"), "{report}");
+        assert!(report.contains("未完成项：任务清单仍有"), "{report}");
         assert!(ReadLedger::default().summary(1500).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3454,7 +3504,18 @@ mod tests {
         let text = ledger.summary(1500);
         assert!(text.len() <= 1500, "{}", text.len());
         assert!(text.contains("module_000") && text.contains("module_199"), "{text}");
-        assert!(ledger.report().len() < 2200);
+        assert!(ledger.report(false, &HashSet::new()).len() < 2200);
+    }
+
+    #[test]
+    fn ledger_report_lists_open_items() {
+        let empty = ReadLedger::default().report(false, &HashSet::new());
+        assert!(empty.contains("本轮已读文件：无"), "{empty}");
+        assert!(empty.contains("本轮已改文件：无"), "{empty}");
+        assert!(empty.contains("未完成项：账本无记录"), "{empty}");
+        let checks = HashSet::from(["cargo test".to_owned(), "cargo build".to_owned()]);
+        let report = ReadLedger::default().report(true, &checks);
+        assert!(report.contains("未完成项：任务清单仍有 pending/in_progress 项；写入后未通过的命令：cargo build ; cargo test"), "{report}");
     }
 
     #[test]
@@ -4221,32 +4282,76 @@ mod tests {
         let id = fixture.store.create("gate").await.unwrap();
         let engine = fixture.engine(1, true).with_max_tool_calls(32);
         let task = start(&engine, &id, "gate");
-        for index in 0..32 {
+        // 32 single reads, then one more call that crosses the limit and starts the wrap-up.
+        for index in 0..33 {
             let request = fixture.request().await;
             request.answer(json!({"role":"assistant","content":null,
                 "tool_calls":[{"id":format!("r{index}"),"type":"function","function":{
                     "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
         }
         let final_request = fixture.request().await;
-        let texts: Vec<&str> = final_request.body["messages"]
-            .as_array().unwrap().iter()
+        let messages = final_request.body["messages"].as_array().unwrap();
+        let texts: Vec<&str> = messages
+            .iter()
             .filter(|m| m["role"] == "tool")
-            .filter_map(|m| m["content"].as_str()).collect();
-        assert!(texts[..16].iter().all(|t| t.contains("1: text")), "first 16 reads run");
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(texts.len(), 32, "the 33rd call is refused before it runs");
+        assert!(texts[..24].iter().all(|t| t.contains("1: text")), "reads before 75% run: {:?}", &texts[14..26]);
         assert!(texts[2].contains("已读 3 次"), "third unchanged read is nudged: {}", texts[2]);
-        let reminded = final_request.body["messages"].as_array().unwrap().iter()
+        assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "75%+ blocked: {:?}", &texts[24..]);
+        assert!(texts[24].contains("已用 24/32"), "{}", texts[24]);
+        let reminded = messages.iter()
             .filter(|m| m["role"] == "user")
             .filter_map(|m| m["content"].as_str())
             .filter(|t| t.contains("一半以上工具调用额度")).count();
         assert_eq!(reminded, 1, "exactly one half-budget reminder");
-        assert!(texts[16..24].iter().all(|t| t.contains("1: text")), "50-75% still reads: len={} {:?}", texts.len(), &texts[14..texts.len().min(26)]);
-        assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "75%+ blocked: {:?}", &texts[24..]);
-        // The limit report lists the ledger and the resume hint.
+        // The limit report lists the ledger, the open items and the resume hint.
+        let wrap = messages.iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .find(|t| t.contains("工具调用上限")).expect("wrap prompt");
+        assert!(wrap.contains("已读文件：input.txt(x24)") && wrap.contains("lyon -c -p"), "{wrap}");
+        assert!(wrap.contains("已改文件：无") && wrap.contains("未完成项：账本无记录"), "{wrap}");
+        final_request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn budget_gate_judges_each_call_of_a_batch_by_the_calls_before_it() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
+        let id = fixture.store.create("gate batch").await.unwrap();
+        let engine = fixture.engine(1, true).with_max_tool_calls(32);
+        let task = start(&engine, &id, "gate batch");
+        let batch = |first: usize, count: usize| {
+            let calls: Vec<Value> = (first..first + count)
+                .map(|index| json!({"id":format!("r{index}"),"type":"function","function":{
+                    "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}))
+                .collect();
+            json!({"role":"assistant","content":null,"tool_calls":calls})
+        };
+        // 20 reads in two batches, then a batch of 8 that straddles 75% of 32: its first
+        // four calls run and the other four are refused. A later batch crosses the limit.
+        fixture.request().await.answer(batch(0, 10));
+        fixture.request().await.answer(batch(10, 10));
+        fixture.request().await.answer(batch(20, 8));
+        fixture.request().await.answer(batch(28, 5));
+        let final_request = fixture.request().await;
+        let texts: Vec<&str> = final_request.body["messages"]
+            .as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(texts.len(), 28, "the batch over the limit never runs");
+        assert!(texts[..24].iter().all(|t| t.contains("1: text")), "{:?}", &texts[18..28]);
+        assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "{:?}", &texts[24..]);
+        assert!(texts[24].contains("已用 24/32") && texts[27].contains("已用 27/32"), "{} || {}", texts[24], texts[27]);
+        // Only the 24 reads that ran are in the ledger.
         let wrap = final_request.body["messages"].as_array().unwrap().iter()
             .filter(|m| m["role"] == "user")
             .filter_map(|m| m["content"].as_str())
             .find(|t| t.contains("工具调用上限")).expect("wrap prompt");
-        assert!(wrap.contains("已读文件：input.txt") && wrap.contains("lyon -c -p"), "{wrap}");
+        assert!(wrap.contains("已读文件：input.txt(x24)"), "{wrap}");
         final_request.answer(answer("done"));
         task.await.unwrap().unwrap();
     }
