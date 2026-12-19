@@ -99,6 +99,404 @@ const READ_TOOLS: [&str; 5] = [
     "load_skill",
 ];
 const WRITE_TOOLS: [&str; 3] = ["write_file", "edit_file", "apply_patch"];
+const BUDGET_REMIND_NOTE: &str = "[lyon guard] 已用掉一半以上工具调用额度且尚未修改任何文件。立即开始修改：基于已读内容直接调用 edit_file / write_file / apply_patch，不要再读取。";
+const LEDGER_LIMIT: usize = 1500;
+
+/// One file the model has read during this turn, with the stamp it had when last read.
+#[derive(Debug, Default, PartialEq)]
+struct ReadEntry {
+    count: usize,
+    stamp: Option<(u64, u64)>,
+    last_call: usize,
+}
+
+/// Files read during one turn: `path -> (reads, mtime+len at last read, call ordinal)`.
+#[derive(Debug, Default)]
+struct ReadLedger {
+    reads: std::collections::BTreeMap<String, ReadEntry>,
+    changed: std::collections::BTreeSet<String>,
+}
+
+impl ReadLedger {
+    /// Records a read of `path`; `Some(note)` when the file is unchanged and read 3+ times.
+    fn record_read(&mut self, path: &str, root: Option<&std::path::Path>, call: usize) -> Option<String> {
+        let path = ledger_path(path);
+        let stamp = root.and_then(|root| file_stamp(&root.join(&path)));
+        let entry = self.reads.entry(path.clone()).or_default();
+        if entry.stamp.is_some() && entry.stamp != stamp {
+            // The file changed since the last read: its content is new again.
+            entry.count = 0;
+        }
+        entry.count += 1;
+        entry.last_call = call;
+        entry.stamp = stamp;
+        if stamp.is_some() && entry.count >= 3 && !self.changed.contains(&path) {
+            Some(format!(
+                "\n[lyon guard] 该文件已读 {} 次、内容未变，请基于已有内容直接修改，不要再重读。",
+                entry.count
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn record_write(&mut self, path: &str) {
+        self.changed.insert(ledger_path(path));
+    }
+
+    /// The file lists kept across compaction, capped at `limit` bytes.
+    fn summary(&self, limit: usize) -> String {
+        if self.reads.is_empty() && self.changed.is_empty() {
+            return String::new();
+        }
+        let read: Vec<&str> = self
+            .reads
+            .iter()
+            .filter(|(path, _)| !self.changed.contains(*path))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let changed: Vec<&str> = self.changed.iter().map(String::as_str).collect();
+        let head = "[lyon file ledger] 本轮已读未改文件（内容已在上下文或此前摘要中，请勿重读）：";
+        let mid = "\n[lyon file ledger] 本轮已修改文件：";
+        let head_len = head.len() + mid.len() + 16;
+        let budget = limit.saturating_sub(head_len).max(16);
+        let half = budget / 2;
+        let mut text = format!("{head}{}", clip(&read.join(", "), half));
+        text.push_str(mid);
+        text.push_str(&clip(&changed.join(", "), half));
+        text
+    }
+
+    /// The wrap-up lines for the end-of-budget report.
+    fn report(&self) -> String {
+        if self.reads.is_empty() && self.changed.is_empty() {
+            return String::new();
+        }
+        let read: Vec<String> = self
+            .reads
+            .iter()
+            .filter(|(path, _)| !self.changed.contains(*path))
+            .map(|(path, entry)| format!("{path}(x{})", entry.count))
+            .collect();
+        let changed: Vec<&str> = self.changed.iter().map(String::as_str).collect();
+        let read_line = if read.is_empty() { "无".to_owned() } else { clip(&read.join(", "), 600) };
+        let changed_line = if changed.is_empty() {
+            "无".to_owned()
+        } else {
+            clip(&changed.join(", "), 600)
+        };
+        format!("\n本轮已读文件：{read_line}\n本轮已改文件：{changed_line}\n未完成项：见上。")
+    }
+}
+
+fn ledger_report(ledger: &std::sync::Mutex<ReadLedger>) -> String {
+    ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .report()
+}
+
+/// Paths a successful write touched: `write_file`/`edit_file` by `path`, `apply_patch`
+/// by the `*** Add/Update/Delete File:` headers of its patch body.
+fn patch_paths(name: &str, call: &Call) -> Vec<String> {
+    if name != "apply_patch" {
+        return call.text("path").map(|p| vec![p.to_owned()]).unwrap_or_default();
+    }
+    let text = call.text("patch").unwrap_or("");
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("*** ")?;
+            let rest = rest
+                .strip_prefix("Add File: ")
+                .or_else(|| rest.strip_prefix("Update File: "))
+                .or_else(|| rest.strip_prefix("Delete File: "))?;
+            Some(rest.trim().to_owned())
+        })
+        .collect()
+}
+
+/// Normalizes a path for the ledger so `./a.rs`, `a.rs` and `a.rs/` share one entry.
+fn ledger_path(path: &str) -> String {
+    let path = path.trim().trim_matches(['\'', '"']);
+    let path = path.strip_prefix("./").unwrap_or(path);
+    path.trim_end_matches('/').to_owned()
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+/// A shell command that writes to a file (`>`, `>>`, `tee`, `sed -i`, `mv`, `cp`, `rm`...).
+fn shell_is_write(command: &str) -> bool {
+    for line in command.split(|c| matches!(c, ';' | '\n' | '&' | '|')) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Quoted `2>&1`-style redirections never count; only output to a path does.
+        let bytes = line.as_bytes();
+        let mut in_quote = Option::<u8>::None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            match in_quote {
+                Some(q) if c == q => in_quote = None,
+                Some(_) => {}
+                None if c == b'\'' || c == b'"' => in_quote = Some(c),
+                None if c == b'>' => {
+                    // `2>&1` / `>&2` redirect to an fd, not a file.
+                    let rest = &line[i + 1..];
+                    let rest = rest.strip_prefix('>').unwrap_or(rest);
+                    if !rest.trim_start().starts_with('&') {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let word = line
+            .split(|c: char| c.is_whitespace())
+            .find(|w| !w.is_empty())
+            .unwrap_or("");
+        let word = word.rsplit('/').next().unwrap_or(word);
+        if matches!(word, "tee" | "rm" | "mv" | "cp" | "mkdir" | "touch" | "chmod" | "ln" | "install") {
+            return true;
+        }
+        if word == "sed" && line.split_whitespace().any(|w| w == "-i" || w.starts_with("-i")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Splits a shell command on `|`, `||`, `&&`, `;` and newlines outside quotes.
+fn split_shell(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote = Option::<char>::None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                current.push(c);
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            None if c == '\\' => {
+                current.push(c);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            None if c == ';' || c == '\n' || c == '|' || c == '&' => {
+                if c == '|' || c == '&' {
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                    } else if c == '&' {
+                        // A trailing `&` backgrounds; it does not end the words.
+                        continue;
+                    }
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            None => current.push(c),
+        }
+    }
+    segments.push(current);
+    segments
+}
+
+/// Splits one simple command into words, honoring quotes.
+fn shell_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = Option::<char>::None;
+    let mut had = false;
+    for c in segment.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                had = true;
+            }
+            None if c.is_whitespace() => {
+                if had || !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                    had = false;
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if had || !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Files a tool call reads: `read_file` directly, or the readers above through `shell`.
+fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
+    let call = Call::parse(args);
+    if name == "read_file" {
+        return call.text("path").map(|p| vec![ledger_path(p)]).unwrap_or_default();
+    }
+    if name != "shell" {
+        return Vec::new();
+    }
+    let Some(command) = call.text("command") else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for segment in split_shell(command) {
+        let tokens = shell_tokens(&segment);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let program = first.rsplit('/').next().unwrap_or(first);
+        if matches!(program, "sed" | "cat" | "head" | "tail" | "nl" | "awk") {
+            paths.extend(read_paths_of(program, &tokens[1..]));
+        }
+    }
+    paths
+}
+
+fn read_paths_of(program: &str, words: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut skip_next = false;
+    for token in words {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "|"
+            || token == "||"
+            || token == "&&"
+            || token == "<"
+            || token == ">"
+            || token == ">>"
+            || token.starts_with('>')
+        {
+            break;
+        }
+        if token.starts_with('-') {
+            if matches!((program, token.as_str()), ("awk", "-f") | ("awk", "--file") | ("sed", "-f") | ("sed", "--file")) {
+                skip_next = true;
+            }
+            continue;
+        }
+        if !looks_like_path(token) {
+            // `sed -n '120,200p' file`: the quoted address is a word, not a file.
+            continue;
+        }
+        if program == "awk" && token.contains('{') && !token.contains('/') {
+            continue;
+        }
+        paths.push(token.clone());
+    }
+    paths
+}
+
+/// A shell word that can name a file: not a `sed` address (`120,200p`, `$`), not an
+/// `awk` program, and not a redirection.
+fn looks_like_path(token: &str) -> bool {
+    let body = token.trim_start_matches(['-', '+']);
+    if body.is_empty() || body.contains(['{', '}', ';']) || token.contains('>') {
+        return false;
+    }
+    // `sed -n '120,200p' f`, `sed '$d' f`: digits/`$`/`,` then an optional short suffix.
+    let digits = body
+        .chars()
+        .take_while(|c| matches!(c, '0'..='9' | '$' | ','))
+        .count();
+    let address = digits > 0
+        && body[digits..]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic())
+        && body.len() - digits <= 3;
+    !address
+}
+
+/// Read-only tools blocked by the 75% no-write gate.
+fn is_read_only_tool(name: &str, args: &str) -> bool {
+    if matches!(name, "read_tasks" | "recall_memory" | "list_dir" | "find_files" | "grep_search" | "web_fetch" | "web_search" | "ask_question") {
+        return true;
+    }
+    if READ_TOOLS.contains(&name) {
+        return true;
+    }
+    if name != "shell" {
+        return false;
+    }
+    let call = Call::parse(args);
+    let command = call.text("command").unwrap_or("");
+    !shell_is_write(command) && !shell_is_test(command)
+}
+
+/// A shell command that only builds or runs tests, so it stays allowed under the gate.
+fn shell_is_test(command: &str) -> bool {
+    for segment in split_shell(command) {
+        let words = shell_tokens(&segment);
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let program = first.rsplit('/').next().unwrap_or(first);
+        let sub = words.get(1).map(String::as_str);
+        match program {
+            "cargo" if sub.is_some_and(|w| matches!(w, "test" | "build" | "check" | "clippy")) => {
+                return true;
+            }
+            "pytest" | "py.test" => return true,
+            "go" | "make" | "just" | "npx" | "pnpm" | "yarn" | "npm" | "bun" if sub == Some("test") => {
+                return true;
+            }
+            "python3" | "python" if sub == Some("-m") && words.get(2).is_some_and(|w| w == "pytest") => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Budget stage for the no-write guard: `None` until half the limit is used.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum BudgetStage {
+    Remind,
+    Block,
+}
+
+/// `Remind` once >= 50% of the limit is used with zero writes, `Block` from 75% on.
+fn budget_stage(used: usize, limit: usize) -> Option<BudgetStage> {
+    if limit < 32 || used == 0 {
+        return None;
+    }
+    if used * 4 >= limit * 3 {
+        Some(BudgetStage::Block)
+    } else if used * 2 >= limit {
+        Some(BudgetStage::Remind)
+    } else {
+        None
+    }
+}
 
 /// The ordered stream of model deltas, thoughts and tool progress for one turn.
 type Events = mpsc::Sender<Event>;
@@ -1544,6 +1942,8 @@ impl Engine {
         let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
         let mut consecutive_read_calls: usize = 0;
+        let ledger = std::sync::Mutex::new(ReadLedger::default());
+        let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         for step in 0..MAX_STEPS {
             {
@@ -1584,6 +1984,14 @@ impl Engine {
                             .filter(|m| m["role"] == "system")
                             .cloned()
                             .collect();
+                        let ledger_text = ledger
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .summary(LEDGER_LIMIT);
+                        let mut summary = summary;
+                        if let Some(content) = summary["content"].as_str() {
+                            summary["content"] = json!(format!("{content}\n\n{ledger_text}"));
+                        }
                         shortened.push(summary);
                         shortened.push(messages[user].clone());
                         shortened
@@ -1597,6 +2005,14 @@ impl Engine {
                             {
                                 message["content"] = json!(clip(text, 256));
                             }
+                        }
+                        let ledger_text = ledger
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .summary(LEDGER_LIMIT);
+                        if !ledger_text.is_empty() {
+                            // Right before the newest group, so older message indices hold.
+                            shortened.push(json!({"role":"user","content": ledger_text}));
                         }
                         shortened
                     };
@@ -1732,11 +2148,11 @@ impl Engine {
             }
             let tool_limit = self.max_tool_calls.max(1);
             if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
+                let ledger_report = ledger_report(&ledger);
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
-                        "已达到本轮工具调用上限（{} 次）。请停止调用工具，直接向用户做清晰收尾总结：1）已完成并落盘的文件；2）已运行的验证及结果；3）剩余未完成项与下一步建议。",
-                        tool_limit
+                        "已达到本轮工具调用上限（{tool_limit} 次）。请停止调用工具，直接向用户做清晰收尾总结：1）已完成并落盘的文件；2）已运行的验证及结果；3）剩余未完成项与下一步建议。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
                     )
                 });
                 messages.push(wrap_prompt);
@@ -1783,16 +2199,42 @@ impl Engine {
                 consecutive_read_calls = 0;
             } else if !plan && self.tools.as_ref().is_some_and(Tools::can_write) {
                 for (_, n, a) in &pending {
-                    let count = seen_read_calls.entry((n.clone(), a.clone())).or_insert(0);
-                    *count += 1;
-                    consecutive_read_calls += 1;
-                    if *count >= 2 {
-                        read_thrash_note = Some("[lyon guard] 检测到你在未修改文件的情况下重复执行了相同的只读/查询命令。请不要反复重读同一批文件，立即使用 edit_file / apply_patch / write_file 开始落盘修改。");
-                    } else if !wrote_code && consecutive_read_calls >= 12 && consecutive_read_calls % 6 == 0 {
-                        read_thrash_note = Some("[lyon guard] 你已连续执行 12+ 次只读/搜索调用仍未修改任何文件。请改为读一个改一个，立刻开始落盘修改，避免耗尽工具调用额度。");
+                    if is_read_only_tool(n, a) {
+                        let count = seen_read_calls.entry((n.clone(), a.clone())).or_insert(0);
+                        *count += 1;
+                        consecutive_read_calls += 1;
+                        if *count >= 2 {
+                            read_thrash_note = Some("[lyon guard] 检测到你在未修改文件的情况下重复执行了相同的只读/查询命令。请不要反复重读同一批文件，立即使用 edit_file / apply_patch / write_file 开始落盘修改。");
+                        } else if !wrote_code && consecutive_read_calls >= 12 && consecutive_read_calls % 6 == 0 {
+                            read_thrash_note = Some("[lyon guard] 你已连续执行 12+ 次只读/搜索调用仍未修改任何文件。请改为读一个改一个，立刻开始落盘修改，避免耗尽工具调用额度。");
+                        }
                     }
                 }
             }
+            // Budget guard (limit >= 32): with zero writes, remind once at 50% and from 75% on
+            // answer read-only calls with a steering error instead of running them.
+            let hard_limit = self.max_tool_calls >= 32;
+            let ordinal = call_ids.len();
+            let stage = budget_stage(ordinal, tool_limit);
+            if !plan && hard_limit && !wrote_code && !batch_has_edit {
+                match stage {
+                    Some(BudgetStage::Block) => read_thrash_note = None,
+                    Some(BudgetStage::Remind) if !budget_reminded => {
+                        budget_reminded = true;
+                        read_thrash_note = Some(BUDGET_REMIND_NOTE);
+                    }
+                    _ => {}
+                }
+            }
+            let block_reads = !plan
+                && hard_limit
+                && !wrote_code
+                && !batch_has_edit
+                && stage == Some(BudgetStage::Block);
+            let steer_text = format!(
+                "[lyon guard] 已用 {}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即使用 edit_file / write_file / apply_patch 落盘修改，或运行测试命令；首次写入后恢复读取。",
+                ordinal
+            );
             latest = messages.len();
             messages.push(assistant);
             let read_preapproved = levels.read == Level::Allow
@@ -1887,6 +2329,9 @@ impl Engine {
                 let mut images = Vec::new();
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
+                } else if block_reads && is_read_only_tool(&name, &args) {
+                    // Past 75% of the budget with no write yet: read-only calls are not run.
+                    Err(steer_text.clone().into())
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
@@ -2014,7 +2459,25 @@ impl Engine {
                 };
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
-                let result = match blocked {
+                // The read ledger: a file read a third time unchanged earns a nudge; writes
+                // mark the path so it is reported as modified and never nudged again.
+                let mut reread_note = String::new();
+                let read_paths = tool_read_paths(&name, &args);
+                if allowed && blocked.is_none() && succeeded {
+                    let mut ledger = ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if WRITE_TOOLS.contains(&name.as_str()) {
+                        for path in patch_paths(&name, &call) {
+                            ledger.record_write(&path);
+                        }
+                    }
+                    let root = self.tools.as_ref().map(|t| t.root_path());
+                    for path in read_paths {
+                        if let Some(note) = ledger.record_read(&path, root, ordinal + 1) {
+                            reread_note = note;
+                        }
+                    }
+                }
+                let mut result = match blocked {
                     Some(reason) => format!("pre_tool hook blocked {name}: {reason}"),
                     None => result.unwrap_or_else(|error| {
                         format!(
@@ -2023,6 +2486,9 @@ impl Engine {
                         )
                     }),
                 };
+                if succeeded && !reread_note.is_empty() {
+                    result.push_str(&reread_note);
+                }
                 // Record before any await: a hook or blocked display can be cancelled.
                 let bytes = result.len();
                 *slot = json!({"role": "tool", "tool_call_id": id, "content": tool_content(&name,result)});
@@ -2142,7 +2608,11 @@ impl Engine {
                 }
             }
             let mut max_failed_repeat = 0usize;
+            let mut steered = 0usize;
             for (sig, ok) in batch_signatures.into_iter().zip(batch_ok.iter().copied()) {
+                // A call the budget guard refused to run is not a failing tool: it must not
+                // trip the repeat-abort, which would end the turn before the first write.
+                let steered_call = block_reads && is_read_only_tool(&sig.0, &sig.1);
                 if ok && sig.0 == "update_tasks" {
                     if let Ok(v) = serde_json::from_str::<Value>(&sig.1)
                         && let Some(arr) = v["tasks"].as_array()
@@ -2155,6 +2625,9 @@ impl Engine {
                     if let Ok(args) = serde_json::from_str::<Value>(&sig.1)
                         && let Some(command) = args["command"].as_str()
                     {
+                        if ok && shell_is_write(command) {
+                            wrote_code = true;
+                        }
                         if ok {
                             failed_checks.remove(command.trim());
                         } else if wrote_code {
@@ -2165,14 +2638,18 @@ impl Engine {
                     wrote_code = true;
                 }
                 if !ok {
-                    let count = call_repeats.entry(sig).or_insert(0);
-                    *count += 1;
-                    max_failed_repeat = max_failed_repeat.max(*count);
+                    if steered_call {
+                        steered += 1;
+                    } else {
+                        let count = call_repeats.entry(sig).or_insert(0);
+                        *count += 1;
+                        max_failed_repeat = max_failed_repeat.max(*count);
+                    }
                 } else {
                     call_repeats.remove(&sig);
                 }
             }
-            let all_errors = !batch_ok.is_empty() && batch_ok.iter().all(|&ok| !ok);
+            let all_errors = batch_ok.len() > steered && batch_ok.iter().all(|&ok| !ok);
             if all_errors {
                 consecutive_errors += 1;
             } else {
@@ -2907,6 +3384,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ledger_parses_shell_read_paths() {
+        let cases = [
+            (r#"sed -n '120,200p' src/engine.rs"#, vec!["src/engine.rs"]),
+            ("cat a.txt b.txt", vec!["a.txt", "b.txt"]),
+            ("head -n 20 ./x.md", vec!["./x.md"]),
+            ("tail -f log.txt | grep ERROR", vec!["log.txt"]),
+            ("nl -ba 'src/main.rs'", vec!["src/main.rs"]),
+            ("awk '{print $1}' data.csv", vec!["data.csv"]),
+            ("awk -f prog.aww data.csv", vec!["data.csv"]),
+            ("cargo test && cat notes.md", vec!["notes.md"]),
+            ("grep -n foo src/engine.rs; cat src/main.rs", vec!["src/main.rs"]),
+            ("cat src/engine.rs > out.txt", vec!["src/engine.rs"]),
+            ("echo hi", vec![]),
+            ("cargo build --release 2>&1", vec![]),
+        ];
+        for (command, expected) in cases {
+            let args = json!({"command": command}).to_string();
+            assert_eq!(tool_read_paths("shell", &args), expected, "{command}");
+        }
+        let read = json!({"path":"./src/engine.rs"}).to_string();
+        assert_eq!(tool_read_paths("read_file", &read), vec!["src/engine.rs"]);
+        assert!(tool_read_paths("grep_search", &json!({"query":"x"}).to_string()).is_empty());
+    }
+
+    #[test]
+    fn ledger_nudges_third_unchanged_read_only() {
+        let dir = std::env::temp_dir().join(format!("lyon-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let root = dir.clone();
+        let mut ledger = ReadLedger::default();
+        assert_eq!(ledger.record_read("a.rs", Some(&root), 1), None);
+        assert_eq!(ledger.record_read("./a.rs", Some(&root), 2), None);
+        let note = ledger.record_read("a.rs", Some(&root), 3).unwrap();
+        assert!(note.contains("已读 3 次") && note.contains("内容未变"), "{note}");
+        assert_eq!(ledger.reads["a.rs"].count, 3);
+        assert_eq!(ledger.reads["a.rs"].last_call, 3);
+        // A modified file starts over: no nudge until it is read three times unchanged.
+        std::fs::write(&file, "fn main() { println!(\"x\"); }\n").unwrap();
+        assert_eq!(ledger.record_read("a.rs", Some(&root), 4), None);
+        assert_eq!(ledger.record_read("a.rs", Some(&root), 5), None);
+        let note = ledger.record_read("a.rs", Some(&root), 6).unwrap();
+        assert!(note.contains("已读 3 次"), "{note}");
+        // Missing files never count as unchanged.
+        assert_eq!(ledger.record_read("missing.rs", Some(&root), 7), None);
+        assert_eq!(ledger.record_read("missing.rs", Some(&root), 8), None);
+        assert_eq!(ledger.record_read("missing.rs", Some(&root), 9), None);
+        // After a write the path is "changed": listed under modified, never nudged.
+        ledger.record_write("a.rs");
+        assert_eq!(ledger.record_read("a.rs", Some(&root), 10), None);
+        let summary = ledger.summary(1500);
+        assert!(summary.contains("已修改文件") && summary.contains("a.rs"), "{summary}");
+        assert!(!summary.contains("a.rs(x") , "{summary}");
+        let report = ledger.report();
+        assert!(report.contains("本轮已改文件：a.rs"), "{report}");
+        assert!(ReadLedger::default().summary(1500).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_summary_respects_byte_limit() {
+        let mut ledger = ReadLedger::default();
+        for i in 0..200 {
+            ledger.record_write(&format!("src/deep/dir/module_{i:03}_with_a_long_name.rs"));
+        }
+        let text = ledger.summary(1500);
+        assert!(text.len() <= 1500, "{}", text.len());
+        assert!(text.contains("module_000") && text.contains("module_199"), "{text}");
+        assert!(ledger.report().len() < 2200);
+    }
+
+    #[test]
+    fn budget_stage_thresholds() {
+        assert_eq!(budget_stage(0, 80), None);
+        assert_eq!(budget_stage(39, 80), None);
+        assert_eq!(budget_stage(40, 80), Some(BudgetStage::Remind));
+        assert_eq!(budget_stage(59, 80), Some(BudgetStage::Remind));
+        assert_eq!(budget_stage(60, 80), Some(BudgetStage::Block));
+        assert_eq!(budget_stage(79, 80), Some(BudgetStage::Block));
+        // Below 32 the hard limit is disabled entirely.
+        assert_eq!(budget_stage(16, 16), None);
+        assert_eq!(budget_stage(31, 31), None);
+        assert_eq!(budget_stage(16, 32), Some(BudgetStage::Remind));
+        assert_eq!(budget_stage(24, 32), Some(BudgetStage::Block));
+        // Overflow-safe for large limits.
+        assert_eq!(budget_stage(1500, 2000), Some(BudgetStage::Block));
+    }
+
+    #[test]
+    fn gate_classifies_shell_commands() {
+        assert!(!is_read_only_tool("edit_file", r#"{"path":"a.rs"}"#));
+        assert!(!is_read_only_tool("apply_patch", r#"{"patch":"x"}"#));
+        assert!(is_read_only_tool("read_file", r#"{"path":"a.rs"}"#));
+        assert!(is_read_only_tool("grep_search", r#"{"query":"x"}"#));
+        assert!(is_read_only_tool("read_tasks", "{}"));
+        let shell = |command: &str| is_read_only_tool("shell", &json!({"command": command}).to_string());
+        assert!(shell("sed -n '1,5p' a.rs"));
+        assert!(shell("ls -la && cat README.md"));
+        assert!(shell("echo 'a > b'"));
+        assert!(!shell("cargo test --release engine"));
+        assert!(!shell("cargo build --release 2>&1"));
+        assert!(!shell("cargo check"));
+        assert!(!shell("pytest -q tests/"));
+        assert!(!shell("npm test"));
+        assert!(!shell("python3 -m pytest x"));
+        assert!(!shell("cat a.rs > b.rs"));
+        assert!(!shell("sed -i 's/a/b/' a.rs"));
+        assert!(!shell("tee log.txt"));
+        assert!(!shell("cargo test 2>&1 | tail -5; rm -rf tmp/"));
+        assert!(!is_read_only_tool("delegate", r#"{"tasks":["x"]}"#));
+    }
+
+    #[test]
+    fn apply_patch_paths_come_from_headers() {
+        let args = json!({"patch": "*** Begin Patch\n*** Update File: src/engine.rs\n@@\n-x\n+y\n*** Add File: tests/new.rs\n+fn t() {}\n*** Delete File: old.rs\n*** End Patch"}).to_string();
+        let call = Call::parse(&args);
+        assert_eq!(
+            patch_paths("apply_patch", &call),
+            vec!["src/engine.rs", "tests/new.rs", "old.rs"]
+        );
+        assert_eq!(patch_paths("write_file", &Call::parse(r#"{"path":"a.rs"}"#)), vec!["a.rs"]);
+        assert!(patch_paths("apply_patch", &Call::parse("{}")).is_empty());
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -3598,11 +4201,54 @@ mod tests {
             "model step limit exceeded"
         );
         let saved = fixture.store.load(&id).await.unwrap();
+        // 128 assistant/tool pairs, the user prompt, and the abort note.
         assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
-        for pair in saved[1..saved.len() - 1].as_chunks::<2>().0 {
+        let pairs: Vec<&Value> = saved[1..saved.len() - 1]
+            .iter()
+            .filter(|m| m["role"] != "user")
+            .collect();
+        assert_eq!(pairs.len(), MAX_STEPS * 2);
+        for pair in pairs.as_chunks::<2>().0 {
             assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
         }
         assert_eq!(saved.last().unwrap()["content"], ABORT_NOTE);
+    }
+
+    #[tokio::test]
+    async fn budget_gate_reminds_at_half_and_blocks_reads_at_three_quarters() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
+        let id = fixture.store.create("gate").await.unwrap();
+        let engine = fixture.engine(1, true).with_max_tool_calls(32);
+        let task = start(&engine, &id, "gate");
+        for index in 0..32 {
+            let request = fixture.request().await;
+            request.answer(json!({"role":"assistant","content":null,
+                "tool_calls":[{"id":format!("r{index}"),"type":"function","function":{
+                    "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
+        }
+        let final_request = fixture.request().await;
+        let texts: Vec<&str> = final_request.body["messages"]
+            .as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str()).collect();
+        assert!(texts[..16].iter().all(|t| t.contains("1: text")), "first 16 reads run");
+        assert!(texts[2].contains("已读 3 次"), "third unchanged read is nudged: {}", texts[2]);
+        let reminded = final_request.body["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|t| t.contains("一半以上工具调用额度")).count();
+        assert_eq!(reminded, 1, "exactly one half-budget reminder");
+        assert!(texts[16..24].iter().all(|t| t.contains("1: text")), "50-75% still reads: len={} {:?}", texts.len(), &texts[14..texts.len().min(26)]);
+        assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "75%+ blocked: {:?}", &texts[24..]);
+        // The limit report lists the ledger and the resume hint.
+        let wrap = final_request.body["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .find(|t| t.contains("工具调用上限")).expect("wrap prompt");
+        assert!(wrap.contains("已读文件：input.txt") && wrap.contains("lyon -c -p"), "{wrap}");
+        final_request.answer(answer("done"));
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3889,7 +4535,10 @@ mod tests {
         let history = &next.body["messages"];
         let old = history[2]["content"].as_str().unwrap();
         assert!(old.len() <= 256 && old.starts_with("1: start") && old.ends_with("end\n"));
-        assert!(history[4]["content"].as_str().unwrap().len() > 256);
+        // The file ledger rides along after the clipped group so it survives compaction.
+        let ledger = history[3]["content"].as_str().unwrap();
+        assert!(ledger.contains("已读未改文件") && ledger.contains("long"), "{ledger}");
+        assert!(history[5]["content"].as_str().unwrap().len() > 256);
         next.answer(answer("continued"));
         task.await.unwrap().unwrap();
         let saved = fixture.store.load(&id).await.unwrap();
