@@ -221,7 +221,7 @@ impl HttpError {
         };
         if self.quota_restricted() {
             crate::i18n::render(
-                "{}；上游配额或账号受限，请用 /models 切换备用模型",
+                "{}；上游配额或账号受限，请用 /models 切换备用模型（非交互模式可用 lyon --list-models 查看并用 -m <模型> 切换）",
                 &[&text],
                 &[],
             )
@@ -2280,7 +2280,7 @@ mod tests {
             (
                 "503 Service Unavailable",
                 r#"{"error":{"message":"individual weekly quota exhausted","code":"quota_exhausted"}}"#,
-                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)；上游配额或账号受限，请用 /models 切换备用模型",
+                "model HTTP 503: individual weekly quota exhausted (quota_exhausted)；上游配额或账号受限，请用 /models 切换备用模型（非交互模式可用 lyon --list-models 查看并用 -m <模型> 切换）",
             ),
             (
                 "429 Too Many Requests",

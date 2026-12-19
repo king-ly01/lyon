@@ -38,6 +38,91 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 const SHELL_PATH: &str = "/usr/bin:/bin";
 #[cfg(windows)]
 const SHELL_PATH: &str = r"C:\Windows\System32;C:\Windows";
+
+fn build_shell_path() -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let mut parts: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
+            .unwrap_or_default();
+        for extra in [r"C:\Program Files\nodejs", r"C:\Program Files\Go\bin"] {
+            let pb = std::path::PathBuf::from(extra);
+            if pb.is_dir() && !parts.contains(&pb) {
+                parts.push(pb);
+            }
+        }
+        return std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH));
+    }
+    #[cfg(not(windows))]
+    {
+        let mut parts: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_if_dir = |pb: std::path::PathBuf| {
+            if pb.is_absolute() && pb.is_dir() && !parts.contains(&pb) {
+                parts.push(pb);
+            }
+        };
+        if let Some(existing) = std::env::var_os("PATH") {
+            for entry in std::env::split_paths(&existing) {
+                push_if_dir(entry);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let h = std::path::PathBuf::from(home);
+            push_if_dir(h.join(".local/bin"));
+            push_if_dir(h.join(".cargo/bin"));
+            if let Ok(rd) = std::fs::read_dir(h.join(".nvm/versions/node")) {
+                let mut versions: Vec<std::path::PathBuf> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path().join("bin"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                if let Some(latest) = versions.pop() {
+                    push_if_dir(latest);
+                }
+            }
+        }
+        for std_dir in [
+            "/opt/homebrew/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/usr/local/go/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ] {
+            push_if_dir(std::path::PathBuf::from(std_dir));
+        }
+        if parts.is_empty() {
+            return std::ffi::OsString::from(SHELL_PATH);
+        }
+        std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH))
+    }
+}
+
+fn sandbox_temp_dir() -> Option<(std::path::PathBuf, platform::Dir)> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    let tmp = base.join("lyon").join("tmp");
+    std::fs::create_dir_all(&tmp).ok()?;
+    let dir = platform::open_absolute_dir(&tmp).ok()?;
+    Some((tmp, dir))
+}
+
+fn default_workspace_file_mode(existing: Option<std::fs::Permissions>) -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        existing.or_else(|| Some(std::fs::Permissions::from_mode(0o644)))
+    }
+    #[cfg(not(unix))]
+    {
+        existing
+    }
+}
+
+
 #[cfg(unix)]
 const SHELL_NOTE: &str = "";
 #[cfg(windows)]
@@ -414,7 +499,7 @@ impl Tools {
                 let (dir, name) = self.parent(path, true, false)?;
                 let _lock = dir.lock()?;
                 let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
-                dir.write(&name, bytes, mode)?;
+                dir.write(&name, bytes, default_workspace_file_mode(mode))?;
             }
             None => {
                 let (dir, name) = match self.parent(path, false, false) {
@@ -599,7 +684,7 @@ impl Tools {
                     }
                     None => (None, None),
                 };
-                dir.write(&name, content.as_bytes(), mode)?;
+                dir.write(&name, content.as_bytes(), default_workspace_file_mode(mode))?;
                 return Ok((
                     "File written.".into(),
                     vec![FileChange {
@@ -901,25 +986,37 @@ impl Tools {
     }
 
     pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
-        let mut command = tokio::process::Command::from(
-            self.sandbox.shell(
-                command,
-                (&self.root_path, &self.root),
-                self.extra
-                    .iter()
-                    .map(|d| (d.path.as_path(), d.dir.as_ref())),
-            )?,
+        let command = tokio::process::Command::from(
+            {
+                let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite {
+                    sandbox_temp_dir()
+                } else {
+                    None
+                };
+                let mut cmd = self.sandbox.shell(
+                    command,
+                    (&self.root_path, &self.root),
+                    self.extra
+                        .iter()
+                        .map(|d| (d.path.as_path(), d.dir.as_ref()))
+                        .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
+                )?;
+                cmd.env_clear();
+                #[cfg(windows)]
+                {
+                    platform::keep_basics(&mut cmd);
+                    cmd.env("PATH", build_shell_path());
+                }
+                #[cfg(not(windows))]
+                cmd.env("PATH", build_shell_path());
+                if let Some((ref tmp_path, _)) = tmp_root {
+                    cmd.env("TMPDIR", tmp_path);
+                    cmd.env("TEMP", tmp_path);
+                    cmd.env("TMP", tmp_path);
+                }
+                cmd
+            },
         );
-        command.env_clear();
-        #[cfg(windows)]
-        {
-            platform::keep_basics(&mut command);
-            if std::env::var_os("PATH").is_none() {
-                command.env("PATH", SHELL_PATH);
-            }
-        }
-        #[cfg(not(windows))]
-        command.env("PATH", SHELL_PATH);
         Ok(command)
     }
 
@@ -2695,7 +2792,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o600
+            0o644
         );
     }
 
@@ -3245,7 +3342,7 @@ mod tests {
         assert_eq!(result["status"], 0);
         for line in result["stdout"].as_str().unwrap().lines() {
             assert!(
-                line.starts_with("PATH=") || line.starts_with("PWD="),
+                line.starts_with("PATH=") || line.starts_with("PWD=") || line.starts_with("TMPDIR=") || line.starts_with("TEMP=") || line.starts_with("TMP="),
                 "unexpected inherited variable: {}",
                 line.split('=').next().unwrap()
             );

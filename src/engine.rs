@@ -611,6 +611,7 @@ pub struct Engine {
     cancel: Arc<Notify>,
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
+    max_tool_calls: usize,
     agents: usize,
     /// `-f` files for the first turn; shared by every clone and drained once.
     files: Arc<std::sync::Mutex<Vec<String>>>,
@@ -687,6 +688,7 @@ impl Engine {
             status: None,
             compact_bytes: 0,
             agents: 0,
+            max_tool_calls: MAX_TOOL_CALLS,
             files: Arc::new(std::sync::Mutex::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
             agent: None,
@@ -1120,6 +1122,11 @@ impl Engine {
             cancel: Arc::new(Notify::new()),
             ..self.clone()
         }
+    }
+
+    pub fn with_max_tool_calls(mut self, limit: usize) -> Self {
+        self.max_tool_calls = limit.clamp(16, 2000);
+        self
     }
 
     pub fn with_status(mut self, tx: mpsc::Sender<String>) -> Self {
@@ -1689,6 +1696,18 @@ impl Engine {
                         Some("你的任务清单（update_tasks）中仍有 pending 或 in_progress 未完成项。请完成剩余项并调用 update_tasks 全部标记为 completed，或明确说明阻塞原因后再结束。")
                     } else if wrote_code && !failed_checks.is_empty() && reminded.insert("checks") {
                         Some("你在本轮修改了代码，但仍有失败的 Shell 命令未通过复验。请修复后重新运行验证确认通过；如果确实无法修复，请在答复中明确说明失败根因与当前状态后再结束。")
+                    } else if call_ids.is_empty()
+                        && shell
+                        && assistant["content"]
+                            .as_str()
+                            .is_some_and(|t| {
+                                t.contains("```shell")
+                                    || t.contains("```bash")
+                                    || t.contains("```sh\n")
+                            })
+                        && reminded.insert("narrated_shell")
+                    {
+                        Some("你把要执行的命令写成了纯文本 Markdown 代码块，而没有发起真实的工具调用。请不要在回复中贴待执行命令块，立即调用 shell / read_file / edit_file 等工具执行并完成任务。")
                     } else {
                         None
                     }
@@ -1708,9 +1727,27 @@ impl Engine {
                 messages.push(assistant);
                 return Ok(());
             }
-            let mut pending = Vec::with_capacity(calls.len().min(MAX_TOOL_CALLS));
+            let tool_limit = self.max_tool_calls.max(1);
+            if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
+                let wrap_prompt = json!({
+                    "role": "user",
+                    "content": format!(
+                        "已达到本轮工具调用上限（{} 次）。请停止调用工具，直接向用户做清晰收尾总结：1）已完成并落盘的文件；2）已运行的验证及结果；3）剩余未完成项与下一步建议。",
+                        tool_limit
+                    )
+                });
+                messages.push(wrap_prompt);
+                let wrap_history = prune_stale_tool_outputs_if_large(&messages, 96 * 1024);
+                let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
+                let (wrap_msg, _) = model
+                    .complete_with_hint(wrap_eff, &[], tx, None)
+                    .await?;
+                messages.push(wrap_msg);
+                return Ok(());
+            }
+            let mut pending = Vec::with_capacity(calls.len().min(tool_limit));
             for call in calls {
-                if call_ids.len() >= MAX_TOOL_CALLS {
+                if call_ids.len() >= tool_limit {
                     return Err("tool call limit exceeded".into());
                 }
                 let id = call["id"]

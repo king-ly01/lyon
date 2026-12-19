@@ -270,6 +270,12 @@ struct Args {
     /// 沙箱隔离策略：workspace-write、read-only 或 off
     #[arg(long, value_enum)]
     sandbox: Option<sandbox::SandboxPolicy>,
+    /// 单轮最大工具调用次数上限（默认 256，大任务可调高如 500）
+    #[arg(long)]
+    max_tool_calls: Option<usize>,
+    /// 非交互列出所有已配置与缓存的可用模型并退出
+    #[arg(long)]
+    list_models: bool,
     /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
     #[arg(short = 'C', long = "cd")]
     workdir: Option<PathBuf>,
@@ -335,6 +341,18 @@ fn permission_cli(args: &Args) -> permissions::Change {
 fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
+    if args.list_models {
+        let choices = profiles::picker_choices()?;
+        if choices.is_empty() {
+            println!("(no configured profiles or cached models; run /connect to add a provider)");
+        } else {
+            for (key, detail) in choices {
+                let display = key.split_once('/').map(|(_, m)| m).unwrap_or(&key);
+                println!("{display}\t({key})\t{detail}");
+            }
+        }
+        return Ok(());
+    }
     if let Some(dir) = &args.workdir {
         std::env::set_current_dir(dir)
             .map_err(|e| format!("无法切换工作目录 {}: {e}", dir.display()))?;
@@ -578,7 +596,7 @@ fn run() -> Result<()> {
         hooks,
     };
     let engine = settings.engine(&store)?;
-    let chat = Chat {
+    let mut chat = Chat {
         settings,
         engine,
         store,
@@ -595,6 +613,9 @@ fn run() -> Result<()> {
             web: args.allow_web,
         });
         return runtime.block_on(batch(chat, path, jobs, workspace));
+    }
+    if let Some(limit) = args.max_tool_calls {
+        chat.engine = chat.engine.clone().with_max_tool_calls(limit);
     }
     if let Some(prompt) = args.prompt {
         let chat = Chat {
@@ -643,11 +664,31 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
     let answer = chat.engine.answer(&id, &prompt, tx);
     let (answer, output) = tokio::join!(answer, async {
         while let Some(event) = rx.recv().await {
-            let written = if format == Some(Output::Text)
-                && let progress::Event::Delta(chunk) = &event
-            {
-                let mut out = io::stdout().lock();
-                write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
+            let written = if format == Some(Output::Text) {
+                match &event {
+                    progress::Event::Delta(chunk) => {
+                        let mut out = io::stdout().lock();
+                        write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
+                    }
+                    progress::Event::ToolStart { title, .. } => {
+                        let _ = writeln!(io::stderr(), "[lyon] {title}");
+                        Ok(())
+                    }
+                    progress::Event::ToolEnd { summary, ok, elapsed, .. } => {
+                        let mark = if *ok { "ok" } else { "err" };
+                        let _ = writeln!(
+                            io::stderr(),
+                            "[lyon] {summary} ({mark} · {}ms)",
+                            elapsed.as_millis()
+                        );
+                        Ok(())
+                    }
+                    progress::Event::Thought(dur) if dur.as_millis() >= 500 => {
+                        let _ = writeln!(io::stderr(), "[lyon] Thought {:.1}s", dur.as_secs_f64());
+                        Ok(())
+                    }
+                    _ => continue,
+                }
             } else if format == Some(Output::StreamJson) {
                 writeln!(io::stdout(), "{}", event.json(&id))
             } else {
