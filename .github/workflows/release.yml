@@ -59,6 +59,18 @@ jobs:
           set -euo pipefail
           version=$(./"target/${{ matrix.target }}/release/${{ matrix.binary }}" --version | awk '{print $2}')
           test "v$version" = "$GITHUB_REF_NAME"
+      - name: Native CLI smoke test
+        shell: bash
+        env:
+          LYON_NO_TELEMETRY: '1'
+          LYON_RUST_NO_UPDATE_CHECK: '1'
+        run: |
+          set -euo pipefail
+          bin="./target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          "$bin" --help > help.txt
+          grep -q -- '--max-read-calls' help.txt
+          "$bin" --list-models --output-format json > models.json
+          python -c 'import json; assert json.load(open("models.json")) == []'
       - name: Package (tar.gz)
         if: matrix.archive == 'tar'
         shell: bash
