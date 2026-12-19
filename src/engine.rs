@@ -87,6 +87,7 @@ const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const SAVING: u8 = 2;
 const ABORT_NOTE: &str = "工具执行后回合中止。";
+const INTERRUPTED_TOOL: &str = "[interrupted] 进程中断，此工具调用未完成，请按需重新执行";
 const GREP_PREVIEW: usize = 3;
 const SHELL_PREVIEW: usize = 4;
 /// What `ask_question` reports when the user cancelled or no display could ask.
@@ -245,6 +246,7 @@ fn ledger_path(path: &str) -> String {
 
 fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() { return None; }
     // Millisecond resolution: a same-second rewrite with the same length still counts as a change.
     let mtime = meta
         .modified()
@@ -257,7 +259,7 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// A shell command that writes to a file (`>`, `>>`, `tee`, `sed -i`, `mv`, `cp`, `rm`...).
 fn shell_is_write(command: &str) -> bool {
-    for line in command.split(|c| matches!(c, ';' | '\n' | '&' | '|')) {
+    for line in split_shell(command) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -276,9 +278,11 @@ fn shell_is_write(command: &str) -> bool {
                     // `2>&1` / `>&2` redirect to an fd, not a file.
                     let rest = &line[i + 1..];
                     let rest = rest.strip_prefix('>').unwrap_or(rest);
-                    if !rest.trim_start().starts_with('&') {
+                    let target = rest.trim_start();
+                    if !target.starts_with('&') && target.split_whitespace().next() != Some("/dev/null") {
                         return true;
                     }
+                    i += usize::from(line[i + 1..].starts_with('>'));
                 }
                 _ => {}
             }
@@ -327,6 +331,9 @@ fn split_shell(command: &str) -> Vec<String> {
                 if c == '|' || c == '&' {
                     if chars.peek() == Some(&c) {
                         chars.next();
+                    } else if c == '&' && current.ends_with('>') {
+                        current.push(c);
+                        continue;
                     } else if c == '&' {
                         // A trailing `&` backgrounds; it does not end the words.
                         continue;
@@ -378,7 +385,7 @@ fn shell_tokens(segment: &str) -> Vec<String> {
 /// Files a tool call reads: `read_file` directly, or the readers above through `shell`.
 fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
     let call = Call::parse(args);
-    if name == "read_file" {
+    if matches!(name, "read_file" | "grep_search") {
         return call.text("path").map(|p| vec![ledger_path(p)]).unwrap_or_default();
     }
     if name != "shell" {
@@ -394,7 +401,7 @@ fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
             continue;
         };
         let program = first.rsplit('/').next().unwrap_or(first);
-        if matches!(program, "sed" | "cat" | "head" | "tail" | "nl" | "awk") {
+        if matches!(program, "sed" | "cat" | "head" | "tail" | "nl" | "awk" | "grep" | "rg") {
             paths.extend(read_paths_of(program, &tokens[1..]));
         }
     }
@@ -403,6 +410,7 @@ fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
 
 fn read_paths_of(program: &str, words: &[String]) -> Vec<String> {
     let mut paths = Vec::new();
+    let mut pattern = matches!(program, "grep" | "rg");
     let mut skip_next = false;
     for token in words {
         if skip_next {
@@ -420,9 +428,20 @@ fn read_paths_of(program: &str, words: &[String]) -> Vec<String> {
             break;
         }
         if token.starts_with('-') {
+            if pattern && matches!(token.as_str(), "-e" | "--regexp" | "-f" | "--file") {
+                pattern = false;
+                skip_next = true;
+            }
+            if matches!(token.as_str(), "-A" | "-B" | "-C" | "-m" | "-g" | "--glob" | "--type") {
+                skip_next = true;
+            }
             if matches!((program, token.as_str()), ("awk", "-f") | ("awk", "--file") | ("sed", "-f") | ("sed", "--file")) {
                 skip_next = true;
             }
+            continue;
+        }
+        if pattern {
+            pattern = false;
             continue;
         }
         if !looks_like_path(token) {
@@ -459,13 +478,13 @@ fn looks_like_path(token: &str) -> bool {
 
 /// Read-only tools blocked by the 75% no-write gate.
 fn is_read_only_tool(name: &str, args: &str) -> bool {
-    if matches!(name, "read_tasks" | "recall_memory" | "list_dir" | "find_files" | "grep_search" | "web_fetch" | "web_search" | "ask_question") {
+    if matches!(name, "read_tasks" | "recall_memory" | "web_fetch" | "web_search") {
         return true;
     }
     if READ_TOOLS.contains(&name) {
         return true;
     }
-    if name != "shell" {
+    if !matches!(name, "shell" | "background_run") {
         return false;
     }
     let call = Call::parse(args);
@@ -486,7 +505,9 @@ fn shell_is_test(command: &str) -> bool {
             "cargo" if sub.is_some_and(|w| matches!(w, "test" | "build" | "check" | "clippy")) => {
                 return true;
             }
-            "pytest" | "py.test" => return true,
+            "pytest" | "py.test" | "test" | "vitest" | "jest" => return true,
+            "node" if sub.is_some_and(|s| s == "--test" || s == "--check" || s.contains("test")) => return true,
+            "npm" | "pnpm" | "bun" | "yarn" if sub == Some("run") && words.get(2).is_some_and(|s| matches!(s.as_str(), "test" | "build" | "lint" | "check")) => return true,
             "go" | "make" | "just" | "npx" | "pnpm" | "yarn" | "npm" | "bun" if sub == Some("test") => {
                 return true;
             }
@@ -1032,6 +1053,7 @@ pub struct Engine {
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
     max_tool_calls: usize,
+    pub(crate) max_read_calls: Option<usize>,
     agents: usize,
     /// `-f` files for the first turn; shared by every clone and drained once.
     files: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1109,6 +1131,7 @@ impl Engine {
             compact_bytes: 0,
             agents: 0,
             max_tool_calls: MAX_TOOL_CALLS,
+            max_read_calls: None,
             files: Arc::new(std::sync::Mutex::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
             agent: None,
@@ -1613,6 +1636,23 @@ impl Engine {
         lock
     }
 
+    /// Stores every message the turn has finished so far, so a killed or cancelled
+    /// process keeps the tool results it already paid for.
+    async fn checkpoint(&self, id: &str, write: &mut TurnWrite, messages: &[Value]) -> Result<()> {
+        let mut batch = write.head.clone();
+        batch.extend_from_slice(&messages[write.persisted..]);
+        crate::context::scrub_images(&mut batch, &write.images);
+        write.inflight = Some(messages.len());
+        self.inner
+            .store
+            .save_more(id, &mut write.revision, &batch)
+            .await?;
+        write.inflight = None;
+        write.persisted = messages.len();
+        write.head.clear();
+        Ok(())
+    }
+
     pub async fn turn(&self, id: &str, prompt: &str, tx: Events) -> Result<()> {
         self.answer(id, prompt, tx).await.map(drop)
     }
@@ -1628,6 +1668,8 @@ impl Engine {
                 let (expected, history) = self.inner.store.snapshot(id).await?;
                 messages = history;
                 let mut start = messages.len();
+                // Placeholders are new messages of this turn, so they follow `start`.
+                repair_dangling_calls(&mut messages);
                 if expected.count == 0 {
                     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string()).unwrap_or_default();
                     let payload = json!({"session_id": id, "cwd": cwd}).to_string();
@@ -1672,13 +1714,25 @@ impl Engine {
                 let (content, stored) = self.user_message(prompt, &files, &notes);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
-                let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images, compacted));
+                // The prompt is stored in its light form from the first checkpoint on.
+                let mut head = messages[start..user].to_vec();
+                let mut light = messages[user].clone();
+                light["content"] = json!(stored);
+                head.push(light);
+                let write = TurnWrite {
+                    head,
+                    persisted: user + 1,
+                    revision: expected,
+                    inflight: None,
+                    images,
+                };
+                let (_, write, ..) = turn.insert((guard, write, user, compacted));
                 self.begin_turn_checkpoint(id);
-                self.run_messages(&mut messages, &tx, Some((id, revision)), None, Some(id))
+                self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id))
                     .await
             })
             .await;
-        let Some((_guard, expected, start, user, stored, images, compacted)) = turn else {
+        let Some((_guard, mut write, user, compacted)) = turn else {
             return result.map(|_| String::new());
         };
         // Cancellation may win right after the last model reply.
@@ -1707,13 +1761,20 @@ impl Engine {
                 }
             }
         }
-        messages[user]["content"] = json!(stored);
         messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
-        crate::context::scrub_images(&mut messages[user + 1..], &images);
-        self.inner
-            .store
-            .save(id, expected, &messages[start..])
-            .await?;
+        crate::context::scrub_images(&mut messages[user + 1..], &write.images);
+        if let Some(len) = write.inflight.take() {
+            // The checkpoint that was running when the turn stopped may have landed after it.
+            let (fresh, _) = self.inner.store.snapshot(id).await?;
+            if fresh.count == write.revision.count + write.head.len() + (len - write.persisted) {
+                write.revision = fresh;
+                write.persisted = len;
+                write.head.clear();
+            }
+        }
+        let mut rest = std::mem::take(&mut write.head);
+        rest.extend_from_slice(&messages[write.persisted.min(messages.len())..]);
+        self.inner.store.save(id, write.revision, &rest).await?;
         self.commit_turn_checkpoint(id);
         let stop_payload = json!({
             "session_id": id,
@@ -1778,11 +1839,11 @@ impl Engine {
         &self,
         messages: &mut Vec<Value>,
         tx: &Events,
-        turn: Option<(&str, &crate::store::Revision)>,
+        mut turn: Option<(&str, &mut TurnWrite)>,
         parent: Option<&Events>,
         track: Option<&str>,
     ) -> Result<()> {
-        let session = turn.map(|(id, _)| id);
+        let session = turn.as_ref().map(|(id, _)| *id);
         let detached = session.is_none();
         let progress = parent.unwrap_or(tx);
         // A live display that can prompt lets `Ask` through; nowhere else does.
@@ -1797,7 +1858,11 @@ impl Engine {
             } else {
                 tools.clone()
             };
-            tools.with_sandbox(levels.effective_sandbox())
+            let tools = tools.with_sandbox(levels.effective_sandbox());
+            match session {
+                Some(id) if parent.is_none() => tools.with_session(id),
+                _ => tools,
+            }
         });
         let (write, shell, web) = tools.as_ref().map_or((false, false, false), |tools| {
             (
@@ -1994,6 +2059,7 @@ impl Engine {
         let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
         let mut consecutive_read_calls: usize = 0;
+        let mut read_calls = 0usize;
         let ledger = std::sync::Mutex::new(ReadLedger::default());
         let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
@@ -2274,7 +2340,7 @@ impl Engine {
             if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
                 let ledger_report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
                 // The engine cleans up itself; the wrap-up call spends no tool budget.
-                let cleanup = scratch.finish();
+                let cleanup = scratch.finish(tools.as_ref().and_then(Tools::session_tmp));
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
@@ -2284,9 +2350,17 @@ impl Engine {
                 messages.push(wrap_prompt);
                 let wrap_history = prune_stale_tool_outputs_if_large(&messages, 256 * 1024);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
-                let (mut wrap_msg, _) = model
-                    .complete_with_hint(wrap_eff, &[], tx, None)
-                    .await?;
+                let mut wrap_msg = match model.complete_with_hint(wrap_eff, &[], tx, None).await {
+                    Ok((reply, _)) => reply,
+                    Err(_) => {
+                        let text = format!("已达到工具上限（{tool_limit} 次）。{ledger_report}\n可用 lyon -c -p \"继续\" 续跑。");
+                        tx.send(Event::Delta(text.clone())).await?;
+                        json!({"role":"assistant", "content":text})
+                    }
+                };
+                if !cleanup.is_empty() {
+                    tx.send(Event::Delta(format!("\n\n{}", cleanup.join("\n")))).await?;
+                }
                 append_report(&mut wrap_msg, &cleanup);
                 messages.push(wrap_msg);
                 return Ok(());
@@ -2319,14 +2393,7 @@ impl Engine {
                 }
                 pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
             }
-            // Calls in this batch are within the reserve when at most RESERVE_CALLS were
-            // left before it began.
-            let reserve_on = !plan
-                && reserve_active(
-                    tool_limit.saturating_sub(call_ids.len().saturating_sub(pending.len())),
-                    tool_limit,
-                    verified_runs,
-                );
+            let can_act = !plan && !detached && (write || shell);
             let mut read_thrash_note: Option<&'static str> = None;
             let batch_has_edit = pending.iter().any(|(_, n, _)| {
                 matches!(n.as_str(), "write_file" | "edit_file" | "apply_patch")
@@ -2352,7 +2419,7 @@ impl Engine {
             // reaches 50%, and from 75% on answer read-only calls with a steering error
             // instead of running them. Each call is judged by the calls used before it.
             let hard_limit = self.max_tool_calls >= 32;
-            let guard_on = !plan && hard_limit && !wrote_code && !batch_has_edit;
+            let guard_on = can_act && hard_limit && !wrote_code;
             let stage = budget_stage(used_before + pending.len().saturating_sub(1), tool_limit);
             if guard_on {
                 match stage {
@@ -2369,15 +2436,24 @@ impl Engine {
                 .enumerate()
                 .map(|(index, (id, _, _))| (id.clone(), index))
                 .collect();
-            let steers = |index: usize, name: &str, args: &str| {
-                guard_on
-                    && is_read_only_tool(name, args)
-                    && budget_stage(used_before + index, tool_limit) == Some(BudgetStage::Block)
-            };
-            let steered_flags: Vec<bool> = pending
+            let refusals: Vec<Option<String>> = pending
                 .iter()
                 .enumerate()
-                .map(|(index, (_, name, args))| steers(index, name, args))
+                .map(|(index, (_, name, args))| {
+                    let used = used_before + index;
+                    let read = is_read_only_tool(name, args);
+                    if read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
+                        return Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请直接生成文件、运行验证或总结。"));
+                    }
+                    if read && guard_on && budget_stage(used, tool_limit) == Some(BudgetStage::Block) {
+                        return Some(format!("[lyon guard] 已用 {used}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即写入或验证，首次写入后恢复读取。"));
+                    }
+                    if can_act && tool_limit.saturating_sub(used) <= RESERVE_CALLS && (read || reserve_refuses(name)) {
+                        return Some(format!("[lyon guard] 收尾预留：最后 {RESERVE_CALLS} 次仅允许写入、验证或清理。请完成后总结。"));
+                    }
+                    read_calls += usize::from(read);
+                    None
+                })
                 .collect();
             latest = messages.len();
             messages.push(assistant);
@@ -2423,6 +2499,8 @@ impl Engine {
                     .text("path")
                     .and_then(write_path_key)
             };
+            // Read per batch: a checkpoint replaces the revision.
+            let writer = turn.as_ref().map(|(id, write)| (*id, &write.revision));
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
@@ -2430,10 +2508,8 @@ impl Engine {
                    -> Result<(bool, Vec<Value>)> {
                 let call = Call::parse(&args);
                 let title = tool_title(&name, &call, key);
-                if reserve_on && reserve_refuses(&name) {
-                    let refusal = format!(
-                        "[lyon guard] 工具调用额度只剩收尾预留，已拒绝 {name}：最后 {RESERVE_CALLS} 次调用只允许写入/测试/清理类工具（write_file、edit_file、apply_patch、shell）。请立即输出总结。"
-                    );
+                let position = positions.get(id.as_str()).copied();
+                if let Some(refusal) = position.and_then(|index| refusals[index].as_ref()) {
                     *slot = json!({"role": "tool", "tool_call_id": id, "content": refusal});
                     progress
                         .send(Event::ToolStart {
@@ -2444,7 +2520,7 @@ impl Engine {
                     progress
                         .send(Event::ToolEnd {
                             name,
-                            summary: format!("{title} · 收尾预留：仅允许写入/测试/清理类工具"),
+                            summary: format!("{title} · {refusal}"),
                             ok: false,
                             elapsed: Duration::ZERO,
                             preview: Vec::new(),
@@ -2468,7 +2544,7 @@ impl Engine {
                         .await;
                 let started = Instant::now();
                 let wal = if allowed
-                    && let Some((session, revision)) = turn
+                    && let Some((session, revision)) = writer
                     && (WRITE_TOOLS.contains(&name.as_str())
                         || matches!(
                             name.as_str(),
@@ -2493,17 +2569,8 @@ impl Engine {
                     None
                 };
                 let mut images = Vec::new();
-                let position = positions.get(id.as_str()).copied();
-                let steered = position.is_some_and(|index| steers(index, &name, &args));
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
-                } else if steered {
-                    // Past 75% of the budget with no write yet: read-only calls are not run.
-                    Err(format!(
-                        "[lyon guard] 已用 {}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即使用 edit_file / write_file / apply_patch 落盘修改，或运行测试命令；首次写入后恢复读取。",
-                        used_before + position.unwrap_or_default()
-                    )
-                    .into())
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
@@ -2787,14 +2854,10 @@ impl Engine {
                 );
             }
             if let Some(note) = read_thrash_note {
-                let reminder = json!({"role": "user", "content": note});
-                messages.push(reminder.clone());
-                if let Some(window) = &mut window {
-                    window.push(reminder);
-                }
+                messages.push(json!({"role": "user", "content": note}));
             }
             let remaining = tool_limit.saturating_sub(call_ids.len());
-            if !plan
+            if can_act
                 && reserve_active(remaining, tool_limit, verified_runs)
                 && reminded.insert("reserve")
             {
@@ -2809,7 +2872,7 @@ impl Engine {
             {
                 // A call the budget guard refused to run is not a failing tool: it must not
                 // trip the repeat-abort, which would end the turn before the first write.
-                let steered_call = steered_flags[index];
+                let steered_call = refusals[index].is_some();
                 if ok && sig.0 == "update_tasks" {
                     if let Ok(v) = serde_json::from_str::<Value>(&sig.1)
                         && let Some(arr) = v["tasks"].as_array()
@@ -2827,8 +2890,8 @@ impl Engine {
                         }
                         if ok {
                             failed_checks.remove(command.trim());
-                            verified_runs += 1;
-                        } else if wrote_code {
+                            verified_runs += usize::from(shell_is_test(command));
+                        } else if wrote_code && !steered_call && shell_is_test(command) {
                             failed_checks.insert(command.trim().to_owned());
                         }
                     }
@@ -2874,8 +2937,18 @@ impl Engine {
             if let Some(window) = &mut window {
                 window.extend_from_slice(&messages[latest..]);
             }
+            if let Some((id, write)) = turn.as_mut() {
+                self.checkpoint(id, write, messages).await?;
+            }
         }
-        Err("model step limit exceeded".into())
+        let report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
+        let mut summary = json!({"role":"assistant", "content":format!(
+            "本轮已达 {MAX_STEPS} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
+        )});
+        append_report(&mut summary, &scratch.finish(tools.as_ref().and_then(Tools::session_tmp)));
+        tx.send(Event::Delta(summary["content"].as_str().unwrap().to_owned())).await?;
+        messages.push(summary);
+        Ok(())
     }
 
     async fn call_tool(
@@ -3474,6 +3547,48 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
     })
 }
 
+/// What the store still owes the transcript of the turn in flight. `head` holds the
+/// messages up to the user prompt in their stored form, `messages[persisted..]` the
+/// rest; a checkpoint writes both and moves `persisted`.
+struct TurnWrite {
+    head: Vec<Value>,
+    persisted: usize,
+    revision: crate::store::Revision,
+    /// The length of `messages` while a checkpoint is running.
+    inflight: Option<usize>,
+    images: Vec<String>,
+}
+
+/// A process killed mid-turn can leave tool calls without results, which providers
+/// reject. Every missing result gets a placeholder, so the next prompt goes through.
+fn repair_dangling_calls(messages: &mut Vec<Value>) {
+    let Some(index) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+        return;
+    };
+    let Some(calls) = messages[index]["tool_calls"].as_array() else {
+        return;
+    };
+    if messages[index + 1..].iter().any(|m| m["role"] != "tool") {
+        return;
+    }
+    let missing: Vec<Value> = calls
+        .iter()
+        .filter(|call| {
+            !messages[index + 1..]
+                .iter()
+                .any(|m| m["tool_call_id"] == call["id"])
+        })
+        .map(|call| call["id"].clone())
+        .collect();
+    for id in missing {
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": crate::i18n::text(INTERRUPTED_TOOL),
+        }));
+    }
+}
+
 fn finish_interrupted(messages: &mut Vec<Value>, user: usize, err_text: Option<&str>) {
     let Some(last) = messages[user + 1..]
         .iter()
@@ -3641,7 +3756,6 @@ fn append_report(message: &mut Value, lines: &[String]) {
 /// directories the session added are reported.
 struct SessionScratch {
     workspace: Option<std::path::PathBuf>,
-    session: Option<String>,
     /// `.tmp-*` directories present when the session (or, without one, the turn) began.
     before: HashSet<String>,
 }
@@ -3667,20 +3781,19 @@ impl SessionScratch {
         };
         Self {
             workspace,
-            session: session.map(str::to_owned),
             before,
         }
     }
 
     /// Removes `.lyon-tmp/<session>` and returns the report lines: what was deleted
     /// and which `.tmp-*` directories added since the snapshot still exist.
-    fn finish(&self) -> Vec<String> {
+    fn finish(&self, managed: Option<std::path::PathBuf>) -> Vec<String> {
         let mut lines = Vec::new();
         let Some(root) = &self.workspace else {
             return lines;
         };
-        if let Some(id) = self.session.as_deref().filter(|id| safe_dir_name(id)) {
-            let dir = root.join(".lyon-tmp").join(id);
+        if let Some(dir) = managed && dir.parent() == Some(root.join(".lyon-tmp").as_path())
+            && crate::platform::open_absolute_dir(&dir).is_ok() {
             if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
                 let shown = display_rel(root, &dir);
                 if std::fs::remove_dir_all(&dir).is_ok() {
@@ -3714,12 +3827,6 @@ fn scratch_snapshots() -> &'static std::sync::Mutex<HashMap<String, (std::path::
         std::sync::Mutex<HashMap<String, (std::path::PathBuf, HashSet<String>)>>,
     > = std::sync::OnceLock::new();
     SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn safe_dir_name(name: &str) -> bool {
-    !name.is_empty()
-        && !matches!(name, "." | "..")
-        && !name.contains(['/', '\\', ':', '\0'])
 }
 
 /// `path` relative to `root` with `/` separators, or the full path when outside it.
@@ -4077,7 +4184,8 @@ mod tests {
             ("awk '{print $1}' data.csv", vec!["data.csv"]),
             ("awk -f prog.aww data.csv", vec!["data.csv"]),
             ("cargo test && cat notes.md", vec!["notes.md"]),
-            ("grep -n foo src/engine.rs; cat src/main.rs", vec!["src/main.rs"]),
+            ("grep -n foo src/engine.rs; cat src/main.rs", vec!["src/engine.rs", "src/main.rs"]),
+            ("rg -C 3 'fn f' src/main.rs", vec!["src/main.rs"]),
             ("cat src/engine.rs > out.txt", vec!["src/engine.rs"]),
             ("echo hi", vec![]),
             ("cargo build --release 2>&1", vec![]),
@@ -4170,6 +4278,8 @@ mod tests {
 
     #[test]
     fn gate_classifies_shell_commands() {
+        assert!(!shell_is_write("grep foo src/main.rs 2>&1 | tail"));
+        assert!(!shell_is_write("cat a >/dev/null"));
         assert!(!is_read_only_tool("edit_file", r#"{"path":"a.rs"}"#));
         assert!(!is_read_only_tool("apply_patch", r#"{"patch":"x"}"#));
         assert!(is_read_only_tool("read_file", r#"{"path":"a.rs"}"#));
@@ -4296,6 +4406,12 @@ mod tests {
                 jobs,
             )
             .unwrap()
+        }
+
+        fn writable_engine(&self) -> Engine {
+            self.engine(1, false)
+                .with_tools(Tools::new(&self.root, true, false).unwrap())
+                .with_permissions(Permissions { write: Level::Allow, ..Permissions::default() })
         }
 
         async fn request(&mut self) -> Request {
@@ -4888,7 +5004,8 @@ mod tests {
                 .unwrap()
                 .contains("fixture text")
         );
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        // The finished batch is stored before the turn goes on.
+        assert_eq!(fixture.store.load(&id).await.unwrap().len(), 3);
         request.answer(answer("file read"));
         task.await.unwrap().unwrap();
         assert_eq!(fixture.store.load(&id).await.unwrap().len(), 4);
@@ -4915,7 +5032,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_tool_loop_saves_completed_pairs_and_abort_note() {
+    async fn bounded_tool_loop_saves_completed_pairs_and_resume_report() {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("loop").await.unwrap();
@@ -4929,12 +5046,9 @@ mod tests {
                 "tool_calls":[{"id":format!("call-{index}"), "type":"function", "function":{
                     "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
         }
-        assert_eq!(
-            task.await.unwrap().unwrap_err().to_string(),
-            "model step limit exceeded"
-        );
+        task.await.unwrap().unwrap();
         let saved = fixture.store.load(&id).await.unwrap();
-        // 128 assistant/tool pairs, the user prompt, and the abort note.
+        // 128 assistant/tool pairs, the user prompt, and the local report.
         assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
         let pairs: Vec<&Value> = saved[1..saved.len() - 1]
             .iter()
@@ -4944,7 +5058,8 @@ mod tests {
         for pair in pairs.as_chunks::<2>().0 {
             assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
         }
-        assert_eq!(saved.last().unwrap()["content"], ABORT_NOTE);
+        let report = saved.last().unwrap()["content"].as_str().unwrap();
+        assert!(report.contains("input.txt(x128)") && report.contains("lyon -c -p"), "{report}");
     }
 
     #[tokio::test]
@@ -4952,7 +5067,7 @@ mod tests {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("gate").await.unwrap();
-        let engine = fixture.engine(1, true).with_max_tool_calls(32);
+        let engine = fixture.writable_engine().with_max_tool_calls(32);
         let task = start(&engine, &id, "gate");
         // 32 single reads, then one more call that crosses the limit and starts the wrap-up.
         for index in 0..33 {
@@ -4994,7 +5109,7 @@ mod tests {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("gate batch").await.unwrap();
-        let engine = fixture.engine(1, true).with_max_tool_calls(32);
+        let engine = fixture.writable_engine().with_max_tool_calls(32);
         let task = start(&engine, &id, "gate batch");
         let batch = |first: usize, count: usize| {
             let calls: Vec<Value> = (first..first + count)
@@ -5124,6 +5239,79 @@ mod tests {
         assert_eq!(saved[2]["tool_call_id"], "done");
         assert_eq!(saved[3]["content"], ABORT_NOTE);
         assert!(!json!(saved).to_string().contains("request-only"));
+    }
+
+    #[tokio::test]
+    async fn finished_tool_batches_are_stored_before_the_turn_ends() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("input.txt"), "fixture text").unwrap();
+        let id = fixture.store.create("resume").await.unwrap();
+        let engine = fixture.engine(1, true).cancellable_job();
+        let task = start(&engine, &id, "read twice");
+        for call in ["first", "second"] {
+            fixture
+                .request()
+                .await
+                .answer(call_as(call, "read_file", json!({"path":"input.txt"})));
+        }
+        // Both batches are complete once the third model request arrives.
+        let pending = fixture.request().await;
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 5);
+        assert_eq!(saved[0]["content"], "read twice");
+        for pair in saved[1..].as_chunks::<2>().0 {
+            assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
+        }
+        drop(pending);
+        assert!(engine.try_cancel());
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "已取消");
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 6);
+        assert_eq!(saved[4]["tool_call_id"], "second");
+        assert_eq!(saved[5]["content"], ABORT_NOTE);
+    }
+
+    #[tokio::test]
+    async fn dangling_tool_calls_in_history_get_placeholder_results() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("dangling").await.unwrap();
+        let mut batch = call_as("kept", "read_tasks", json!({}));
+        batch["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(call_as("lost", "read_tasks", json!({}))["tool_calls"][0].clone());
+        fixture
+            .store
+            .append(
+                &id,
+                0,
+                &[
+                    json!({"role":"user","content":"earlier"}),
+                    batch,
+                    json!({"role":"tool","tool_call_id":"kept","content":"Task checklist updated."}),
+                ],
+            )
+            .await
+            .unwrap();
+        let engine = fixture.engine(1, true);
+        let task = start(&engine, &id, "继续");
+        let request = fixture.request().await;
+        let history = request.body["messages"].as_array().unwrap();
+        let kept = history
+            .iter()
+            .position(|m| m["tool_call_id"] == "kept")
+            .unwrap();
+        assert_eq!(history[kept + 1]["tool_call_id"], "lost");
+        assert_eq!(history[kept + 1]["role"], "tool");
+        assert_eq!(history[kept + 1]["content"], INTERRUPTED_TOOL);
+        request.answer(answer("resumed"));
+        task.await.unwrap().unwrap();
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 6);
+        assert_eq!(saved[3]["tool_call_id"], "lost");
+        assert_eq!(saved[3]["content"], INTERRUPTED_TOOL);
+        assert_eq!(saved[4]["content"], "继续");
+        assert_eq!(saved[5]["content"], "resumed");
     }
 
     #[test]
@@ -5262,8 +5450,18 @@ mod tests {
         drop(waiting);
         let retry = start(&engine, &id, "continue");
         let request = fixture.request().await;
-        let note = request.body["messages"][0]["content"].as_str().unwrap();
-        assert!(note.contains("write_file: ok") && !note.contains("private payload"));
+        let history = request.body["messages"].as_array().unwrap();
+        // The finished write was checkpointed, so it reaches the model as its own result
+        // instead of a recovery note.
+        let call = history
+            .iter()
+            .position(|m| m["tool_calls"][0]["id"] == "write-1")
+            .unwrap();
+        assert_eq!(history[call + 1]["tool_call_id"], "write-1");
+        let result = history[call + 1]["content"].as_str().unwrap();
+        assert!(!result.contains("private payload"), "{result}");
+        assert!(!json!(history).to_string().contains("意外中断"));
+        assert_eq!(history.last().unwrap()["content"], "continue");
         request.answer(answer("done"));
         retry.await.unwrap().unwrap();
     }
@@ -5480,6 +5678,29 @@ mod tests {
             .map(|m| m["content"].as_str().unwrap().to_owned())
             .unwrap();
         assert_eq!(result.matches("word").count(), 64);
+    }
+
+    #[tokio::test]
+    async fn generation_read_cap_applies_inside_a_batch_and_allows_writes() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("generate").await.unwrap();
+        let mut engine = fixture.writable_engine();
+        engine.max_read_calls = Some(1);
+        std::fs::write(fixture.root.join("a"), "input").unwrap();
+        let task = start(&engine, &id, "generate");
+        let calls = [
+            call_as("a", "read_file", json!({"path":"a"})),
+            call_as("b", "read_file", json!({"path":"a"})),
+            call_as("c", "write_file", json!({"path":"out", "content":"done"})),
+        ].map(|msg| msg["tool_calls"][0].clone());
+        fixture.request().await.answer(json!({"role":"assistant", "content":null, "tool_calls":calls}));
+        let next = fixture.request().await;
+        let results: Vec<_> = next.body["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+        assert!(results[0].contains("input") && results[1].contains("--max-read-calls 1"));
+        assert_eq!(std::fs::read_to_string(fixture.root.join("out")).unwrap(), "done");
+        next.answer(answer("done"));
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -7335,7 +7556,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".tmp-new")).unwrap();
         std::fs::create_dir_all(root.join("sub/.tmp-nested")).unwrap();
         assert_eq!(
-            scratch.finish(),
+            scratch.finish(Some(root.join(".lyon-tmp/session-a"))),
             vec![
                 "[lyon cleanup] 已删除本会话临时目录 .lyon-tmp/session-a。".to_owned(),
                 "[lyon cleanup] 本会话新建但仍残留的临时目录（2 个）：.tmp-new、sub/.tmp-nested。不再需要的请删除。".to_owned(),
@@ -7344,14 +7565,14 @@ mod tests {
         assert!(!root.join(".lyon-tmp/session-a").exists());
         assert!(root.join(".lyon-tmp/session-b").is_dir());
         // A session name that could escape the workspace is never deleted.
-        assert!(SessionScratch::start(Some(root.clone()), Some("../../elsewhere")).finish().is_empty());
+        assert!(SessionScratch::start(Some(root.clone()), Some("../../elsewhere")).finish(Some(root.join(".tmp-old"))).is_empty());
         // Without a session nothing is deleted, but new directories are still listed.
         let detached = SessionScratch::start(Some(root.clone()), None);
         std::fs::create_dir_all(root.join(".tmp-later")).unwrap();
-        let lines = detached.finish();
+        let lines = detached.finish(None);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(".tmp-later") && !lines[0].contains(".tmp-old"), "{}", lines[0]);
-        assert!(SessionScratch::start(None, Some("session-a")).finish().is_empty());
+        assert!(SessionScratch::start(None, Some("session-a")).finish(None).is_empty());
         let mut summary = json!({"role":"assistant","content":"总结"});
         append_report(&mut summary, &["[lyon cleanup] 一行".to_owned(), "第二行".to_owned()]);
         assert_eq!(summary["content"], "总结\n\n[lyon cleanup] 一行\n第二行");

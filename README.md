@@ -86,6 +86,14 @@ cargo test --locked
 
 无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
 
+### 长任务、续跑与预算
+
+`lyon -p "任务"` 启动时在 stderr 打印会话 ID。中断后在同一工作区运行 `lyon -s <ID> -p "继续"`，或用 `lyon -c -p "继续"` 恢复最近会话。工具批次执行后保存检查点；中断时仍在执行的外部操作应先核对结果。`--fallback-model a,b` 或 profile 的 `"fallback":["a","b"]` 可在配额耗尽或连续连接失败时按顺序接管同一会话。
+
+`--max-tool-calls` 默认 256，范围 16–2000。可执行修改的任务在上限至少为 32 时，若尚无写入，过半提醒、到 75% 暂停只读探索；最后两次留给写入、验证和清理。`lyon --allow-write --max-read-calls 0 -p "生成 hello.txt，内容为 hello"` 可跳过只读探索；该开关不授予权限。超过 400 行的文本默认先返回大纲，可指定行号或 `full=true`。
+
+`LYON_MAX_THINK_SECS` 默认 120，设为 0 取消纯思考限时。工作区笔记写在 `.lyon/notes.md`，设置 `LYON_NO_NOTES=1` 关闭。Lyon 清理自己创建的会话临时目录；达到上限时会列出新出现的 `.tmp-*` 目录供核对。
+
 每个配置可选 `api`。默认 `"chat"` 请求 `<base_url>/chat/completions`。在上例的 `local` 对象内加入 `"api":"responses"` 即可改用 `/v1/responses`。`/connect` 保存 GPT-5/6、o3/o4、codex 模型时默认写入 `"api":"responses"`，其余模型保持 `"chat"`；`/responses` 返回 404 或 405 时，本次会话内改走 `/chat/completions` 重试并记住该选择。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
 
 `key_file` 和 `key_env` 只能选一个。文件路径必须是绝对路径或以 `~/` 开头。仅接受硬链接数为 1 的普通文件，组和其他用户不能有任何权限，建议设为 `0600` 或 `0400`。路径中不允许符号链接。文件最多 4096 字节，去掉首尾换行后必须是非空的合法 HTTP 头值。`no_proxy` 默认 `false`，设为 `true` 可跳过宿主代理直连模型服务。
@@ -193,6 +201,8 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 ```
 
 远程服务用 `url` 代替 `command` 和 `args`。`bearer_env` 填环境变量名。设置该变量后启动 Lyon，配置文件无需包含令牌。`headers` 可传自定义请求头，不能包含控制字符。
+
+握手和列工具超时为 15 秒，工具调用默认 120 秒，名称含 `image`、`video`、`audio`、`render` 或 `generate` 的工具默认 300 秒。可在单个服务器配置中设置 `"tool_timeout_secs":600`，或用 `LYON_MCP_TOOL_TIMEOUT` 全局覆盖；均为 1–3600 的整数秒。
 
 ```json
 {"mcpServers":{"docs":{"url":"https://example.org/mcp","bearer_env":"DOCS_MCP_TOKEN","headers":{"X-Client":"Lyon"}}}}

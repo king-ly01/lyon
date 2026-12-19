@@ -65,17 +65,6 @@ fn build_shell_path() -> std::ffi::OsString {
     std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH))
 }
 
-fn sandbox_temp_dir() -> Option<(std::path::PathBuf, platform::Dir)> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
-    let tmp = base.join("lyon").join("tmp");
-    std::fs::create_dir_all(&tmp).ok()?;
-    let dir = platform::open_absolute_dir(&tmp).ok()?;
-    Some((tmp, dir))
-}
-
 fn default_workspace_file_mode(existing: Option<std::fs::Permissions>) -> Option<std::fs::Permissions> {
     #[cfg(unix)]
     {
@@ -134,11 +123,7 @@ pub struct Tools {
     /// The session the temporary directory below the workspace is named for; `with_session`
     /// sets it, otherwise the id is this process's own.
     session: String,
-    /// Set only when neither `$TMPDIR` nor `/tmp` takes a file: the directory below the
-    /// workspace that `TMPDIR` points at instead, removed when the last `Tools` sharing
-    /// it is dropped, which is the end of the run whether it reached its limit or was
-    /// interrupted.
-    session_tmp: Option<Arc<SessionTmp>>,
+    session_tmp: Arc<std::sync::OnceLock<Option<SessionTmp>>>,
 }
 
 /// A session's temporary directory below the workspace: `<workspace>/.lyon-tmp/<session>`,
@@ -161,16 +146,8 @@ impl SessionTmp {
         true
     }
 
-    /// The directory the shell uses when the system takes none, when one is needed.
-    fn prepare(workspace: &Path, session: &str) -> Option<Arc<Self>> {
-        if Self::system_takes_files() {
-            return None;
-        }
-        Self::create(workspace, session).ok().map(Arc::new)
-    }
-
     /// Creates `<workspace>/.lyon-tmp/<session>`.
-    fn create(workspace: &Path, session: &str) -> std::io::Result<Self> {
+    fn create(workspace: &Path, session: &str) -> crate::Result<Self> {
         platform::create_session_tmp(workspace, session)?;
         Ok(Self {
             workspace: workspace.to_owned(),
@@ -256,11 +233,15 @@ impl Tools {
 
     pub fn new(root: &Path, write: bool, shell: bool) -> crate::Result<Self> {
         let root_path = root.canonicalize()?;
+        Self::from_absolute(root_path, write, shell)
+    }
+
+    pub(crate) fn from_absolute(root_path: PathBuf, write: bool, shell: bool) -> crate::Result<Self> {
         let dir = Dir::open_absolute(&root_path)?;
         let skills_roots = open_skills_roots(crate::context::global_skill_dirs());
-        let session = format!("p{}", std::process::id());
+        let session = format!("p{}-{}", std::process::id(), platform::serial());
         Ok(Self {
-            session_tmp: SessionTmp::prepare(&root_path, &session),
+            session_tmp: Arc::default(),
             root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
@@ -278,17 +259,14 @@ impl Tools {
     /// Names the session the temporary directory below the workspace is for, so the
     /// engine can remove it with `platform::cleanup_session_tmp` at the end of a run.
     /// Call before the first shell command.
-    #[allow(dead_code)]
     pub fn with_session(mut self, session: &str) -> Self {
         self.session = session.to_owned();
-        self.session_tmp = SessionTmp::prepare(&self.root_path, session);
+        self.session_tmp = Arc::default();
         self
     }
 
-    /// The session's temporary directory below the workspace, when the system takes no
-    /// files and the shell uses it.
-    fn session_tmp(&self) -> Option<PathBuf> {
-        self.session_tmp.as_ref().map(|tmp| tmp.dir())
+    pub(crate) fn session_tmp(&self) -> Option<PathBuf> {
+        self.session_tmp.get()?.as_ref().map(SessionTmp::dir)
     }
 
     #[cfg(test)]
@@ -383,8 +361,8 @@ impl Tools {
         let mut specs = vec![
             (
                 "read_file",
-                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers.",
-                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
+                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file.",
+                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"}}),
                 json!(["path"]),
             ),
             (
@@ -444,8 +422,8 @@ impl Tools {
             ));
             specs.push((
                 "edit_file",
-                "Replace exact text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. Permissions are kept.",
-                json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}}}),
+                "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept.",
+                json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ));
         }
@@ -774,10 +752,15 @@ impl Tools {
                 let end = args["end_line"].as_u64();
                 // Every text read is numbered `1: ...`, so an edit or a follow-up range
                 // can quote the same line numbers the model already saw.
-                Ok((
-                    numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))?,
-                    Vec::new(),
-                ))
+                let whole = start.is_none()
+                    && end.is_none()
+                    && !args["full"].as_bool().unwrap_or(false);
+                let text = if whole {
+                    read_whole(file)?
+                } else {
+                    numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))?
+                };
+                Ok((text, Vec::new()))
             }
             _ => Err("unknown tool".into()),
         }
@@ -794,6 +777,8 @@ impl Tools {
                     )
                 })
                 .collect(),
+            // A line range needs no target to search for.
+            _ if args.get("start_line").is_some() => Vec::new(),
             _ => vec![(
                 args["target"].as_str().unwrap(),
                 args["replacement"].as_str().unwrap(),
@@ -808,69 +793,50 @@ impl Tools {
         }
         let before = bytes.clone();
         let mut content = String::from_utf8(bytes)?;
-        for (index, &(target, replacement)) in edits.iter().enumerate() {
-            let mut matched_span: Option<(usize, usize, String)> = None;
-            let first = content.find(target);
-            if let Some(offset) = first
-                && first == content.rfind(target)
-            {
-                matched_span = Some((offset, offset + target.len(), replacement.to_owned()));
-            } else if first.is_none()
-                && let Some((s, e, adjusted)) = fuzzy_indent_match(&content, target, replacement)
-            {
-                matched_span = Some((s, e, adjusted));
+        let message = match args.get("start_line").and_then(Value::as_u64) {
+            // A line range replaces those lines outright; `target`, when given, only verifies them.
+            Some(start) => {
+                let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start);
+                let target = args.get("target").and_then(Value::as_str);
+                let replacement = args["replacement"].as_str().unwrap();
+                edit_lines(&mut content, start, end, target, replacement)?
             }
-            if matched_span.is_none() {
-                let found = if first.is_none() { "0" } else { "at least 2" };
-                let first_line = target.lines().next().unwrap_or("");
-                let snippet: String = first_line.chars().take(60).collect();
-                let mut msg = format!(
-                    "edit {}: target {snippet:?} found {found} times, expected exactly 1",
-                    index + 1
-                );
-                if first.is_none() {
-                    let needle = first_line.trim();
-                    if !needle.is_empty() {
-                        let best = content
-                            .lines()
-                            .enumerate()
-                            .filter_map(|(i, line)| {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    return None;
-                                }
-                                let score = if trimmed == needle {
-                                    1000usize
-                                } else if trimmed.contains(needle) || needle.contains(trimmed) {
-                                    500usize
-                                } else {
-                                    needle
-                                        .split_whitespace()
-                                        .filter(|tok| tok.len() >= 3 && trimmed.contains(tok))
-                                        .count()
-                                        * 10
-                                };
-                                (score > 0).then_some((score, i + 1, line))
-                            })
-                            .max_by_key(|(score, _, _)| *score);
-                        if let Some((_, lineno, line)) = best {
-                            let preview: String = line.chars().take(100).collect();
-                            msg.push_str(&format!(
-                                "; nearest line L{lineno}: {preview:?} (check exact indentation/whitespace or call read_file around line {lineno})"
-                            ));
+            None => {
+                let mut notes = Vec::new();
+                for (index, &(target, replacement)) in edits.iter().enumerate() {
+                    let first = content.find(target);
+                    let span = match first {
+                        Some(offset) if offset == content.rfind(target).unwrap() => {
+                            Some(offset..offset + target.len())
                         }
+                        None => match patch::whitespace_tolerant_match(&content, target, replacement) {
+                            Some((start, end, adjusted)) => {
+                                content.replace_range(start..end, &adjusted);
+                                notes.push(format!(
+                                    "edit {} 已按空白容错匹配 (matched after whitespace normalization)",
+                                    index + 1
+                                ));
+                                None
+                            }
+                            None => return Err(no_match(&content, index, target, None).into()),
+                        },
+                        Some(_) => return Err(no_match(&content, index, target, first).into()),
+                    };
+                    if let Some(span) = span {
+                        content.replace_range(span, replacement);
+                    }
+                    if content.len() > WRITE_LIMIT {
+                        return Err("file exceeds write limit".into());
                     }
                 }
-                return Err(msg.into());
+                match notes.is_empty() {
+                    true => "File edited.".into(),
+                    false => format!("File edited. {}.", notes.join("; ")),
+                }
             }
-            let (start_off, end_off, final_rep) = matched_span.unwrap();
-            content.replace_range(start_off..end_off, &final_rep);
-            if content.len() > WRITE_LIMIT {
-                return Err("file exceeds write limit".into());
-            }
-        }
+        };
         dir.write(name, content.as_bytes(), Some(mode))?;
-        Ok(("File edited.".into(), before, content.into_bytes()))
+        Ok((message, before, content.into_bytes()))
     }
 
     fn find_files(&self, pattern: &str) -> crate::Result<String> {
@@ -1067,8 +1033,12 @@ impl Tools {
     pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
         let command = tokio::process::Command::from(
             {
-                let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite {
-                    sandbox_temp_dir()
+                let configured = crate::profiles::extra_env();
+                let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
+                let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
+                    let path = PathBuf::from(value);
+                    let dir = platform::open_absolute_dir(&path)?;
+                    Some((path, dir))
                 } else {
                     None
                 };
@@ -1081,6 +1051,15 @@ impl Tools {
                         .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
                 )?;
                 cmd.env_clear();
+                if custom.is_none() && (self.sandbox == SandboxPolicy::WorkspaceWrite
+                    || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
+                    self.session_tmp.get_or_init(|| {
+                        SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
+                            let unique = format!("p{}-{}", std::process::id(), platform::serial());
+                            SessionTmp::create(&self.root_path, &unique)
+                        }).ok()
+                    }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
+                }
                 #[cfg(windows)]
                 {
                     platform::keep_basics_std(&mut cmd);
@@ -1092,10 +1071,8 @@ impl Tools {
                     // the system takes no files. The profile's own `env` and `tmpdir` follow.
                     platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
                 }
-                if let Some((ref tmp_path, _)) = tmp_root {
-                    cmd.env("TMPDIR", tmp_path);
-                    cmd.env("TEMP", tmp_path);
-                    cmd.env("TMP", tmp_path);
+                if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
+                    for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
                 }
                 cmd
             },
@@ -1448,6 +1425,126 @@ fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
     Ok(String::from_utf8(output)?)
 }
 
+/// A file longer than this answers with an outline when read without a range.
+const OUTLINE_LINES: usize = 400;
+/// Leading lines quoted whole in an outline.
+const OUTLINE_HEAD: usize = 60;
+/// Declaration and heading lines listed in an outline.
+const OUTLINE_SYMBOLS: usize = 200;
+/// Bytes scanned for an outline; a bigger file reports a lower bound on its line count.
+const OUTLINE_SCAN: usize = 4 * 1024 * 1024;
+
+/// A text file read without a line range. Up to `OUTLINE_LINES` lines come back whole;
+/// a longer file answers with an outline — the line count, the first `OUTLINE_HEAD`
+/// lines and up to `OUTLINE_SYMBOLS` declaration or heading lines with their numbers —
+/// so the model asks for the range it needs instead of spending its budget on the
+/// whole file.
+fn read_whole(mut file: File) -> crate::Result<String> {
+    use std::fmt::Write;
+    use std::io::{BufRead, BufReader, Seek};
+    let mut reader = BufReader::new(&file);
+    let mut head = String::new();
+    let mut outline = String::new();
+    let mut line = Vec::new();
+    let (mut total, mut listed, mut scanned) = (0usize, 0usize, 0usize);
+    let complete = loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break true;
+        }
+        total += 1;
+        scanned += read;
+        if total <= OUTLINE_HEAD || listed < OUTLINE_SYMBOLS {
+            let text = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+            if total <= OUTLINE_HEAD {
+                let _ = writeln!(head, "{total}: {}", clip_line(text, 200));
+            }
+            if listed < OUTLINE_SYMBOLS && is_symbol_line(text) {
+                listed += 1;
+                // Indentation is kept: it shows how the declarations nest.
+                let _ = writeln!(outline, "{total}: {}", clip_line(text, 120));
+            }
+        }
+        if scanned > OUTLINE_SCAN {
+            break false;
+        }
+    };
+    if total <= OUTLINE_LINES {
+        file.rewind()?;
+        return numbered_lines(file, 1, u64::MAX);
+    }
+    let mut out = format!(
+        "File has {at_least}{total} lines (over {OUTLINE_LINES}): showing lines 1-{OUTLINE_HEAD} and {listed} declaration/heading lines. Read the part you need with start_line/end_line, or pass full=true for the whole file.\n",
+        at_least = if complete { "" } else { "at least " }
+    );
+    out.push_str(&head);
+    if listed > 0 {
+        out.push_str("--- declaration and heading lines ---\n");
+        out.push_str(&outline);
+    }
+    if listed == OUTLINE_SYMBOLS {
+        let _ = writeln!(
+            out,
+            "(only the first {OUTLINE_SYMBOLS} are listed; grep_search with symbol: true finds a specific one)"
+        );
+    }
+    Ok(out)
+}
+
+/// `text` cut to `max` bytes on a character boundary, with `…` when something was cut.
+fn clip_line(text: &str, max: usize) -> String {
+    let end = text.floor_char_boundary(max);
+    match end == text.len() {
+        true => text.to_owned(),
+        false => format!("{}…", &text[..end]),
+    }
+}
+
+/// `true` for a line worth listing in an outline: a `fn`, `struct`, `impl`, `trait`,
+/// `enum`, `class`, `function`, `def`, `export`, `interface`, `type`, `mod` or similar
+/// declaration, with or without modifiers such as `pub`, `async` or `static`, an
+/// arrow function assignment, or a Markdown heading (`## Title`).
+fn is_symbol_line(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if text.starts_with('#') {
+        let hashes = text.len() - text.trim_start_matches('#').len();
+        return (1..=6).contains(&hashes) && text[hashes..].starts_with(' ');
+    }
+    let mut rest = text;
+    loop {
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(rest.len());
+        let (word, tail) = (&rest[..end], rest[end..].trim_start());
+        match word {
+            "fn" | "fun" | "func" | "function" | "def" | "class" | "struct" | "impl" | "trait"
+            | "interface" | "enum" | "type" | "mod" | "module" | "union" | "namespace" | "record"
+            | "macro_rules" => return true,
+            "pub" | "async" | "unsafe" | "extern" | "export" | "default" | "static" | "abstract"
+            | "const" | "public" | "private" | "protected" | "final" | "override" | "readonly"
+            | "declare" | "sealed" | "partial" => {
+                // `pub(crate) fn`, `pub(super) const fn`, `extern "C" fn`
+                rest = match tail.chars().next() {
+                    Some('(') if word == "pub" => tail.split_once(')').map_or(tail, |(_, after)| after),
+                    Some('"') if word == "extern" => {
+                        tail[1..].find('"').map_or(tail, |close| &tail[close + 1..])
+                    }
+                    _ => tail,
+                }
+                .trim_start();
+                if rest.is_empty() {
+                    return false;
+                }
+            }
+            _ => return tail.starts_with('=') && tail.contains("=>"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
@@ -1499,7 +1596,11 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
     let (required, optional): (&[&str], &[(&str, Kind)]) = match tool {
         "read_file" => (
             &["path"],
-            &[("start_line", Kind::Line), ("end_line", Kind::Line)],
+            &[
+                ("start_line", Kind::Line),
+                ("end_line", Kind::Line),
+                ("full", Kind::Flag),
+            ],
         ),
         "list_dir" => (&["path"], &[]),
         "find_files" => (&["pattern"], &[]),
@@ -1519,6 +1620,8 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("target", Kind::Text),
                 ("replacement", Kind::Text),
                 ("edits", Kind::Edits),
+                ("start_line", Kind::Line),
+                ("end_line", Kind::Line),
             ],
         ),
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
@@ -1578,11 +1681,34 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
             return Err("read_file: start_line must not exceed end_line".into());
         }
         "edit_file" => {
-            let single = args.contains_key("target") || args.contains_key("replacement");
-            let many = args.contains_key("edits");
-            if single == many
-                || (single && !(args.contains_key("target") && args.contains_key("replacement")))
-            {
+            let has = |key: &str| args.contains_key(key);
+            let start = args.get("start_line").and_then(Value::as_u64);
+            let end = args.get("end_line").and_then(Value::as_u64);
+            let range = start.is_some() || end.is_some();
+            if has("edits") {
+                if range || has("target") || has("replacement") {
+                    return Err(if range {
+                        "edit_file: start_line/end_line cannot be combined with edits"
+                    } else {
+                        "edit_file: give either target and replacement, or edits"
+                    }
+                    .into());
+                }
+            } else if range {
+                // A line range replaces those lines: replacement is required, target only verifies them.
+                let Some(start) = start else {
+                    return Err(
+                        "edit_file: a line range needs start_line (end_line defaults to start_line)"
+                            .into(),
+                    );
+                };
+                if start > end.unwrap_or(start) {
+                    return Err("edit_file: start_line must not exceed end_line".into());
+                }
+                if !has("replacement") {
+                    return Err("edit_file: a line range needs replacement; target is optional".into());
+                }
+            } else if !(has("target") && has("replacement")) {
                 return Err("edit_file: give either target and replacement, or edits".into());
             }
             let targets = args
@@ -1594,7 +1720,12 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                         .map(|edit| edit["target"].as_str().unwrap())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_else(|| vec![text("target")]);
+                .unwrap_or_else(|| {
+                    args.get("target")
+                        .and_then(Value::as_str)
+                        .into_iter()
+                        .collect()
+                });
             if targets.iter().any(|target| target.is_empty()) {
                 return Err("edit_file: target must not be empty".into());
             }
@@ -2630,9 +2761,19 @@ mod tests {
         std::fs::write(root.0.join("lines"), "\n".repeat(FILE_LIMIT)).unwrap();
         // Every line carries a `N: ` prefix, so FILE_LIMIT empty lines number well past
         // the output limit; a read of all of them is refused like any oversized file
-        // while a bounded range still comes back.
+        // while a bounded range still comes back, and the read without a range answers
+        // with the outline a long file gets by default.
+        let outline = call(&tools, "read_file", json!({"path":"lines"}))
+            .await
+            .unwrap();
+        assert!(
+            outline.contains("lines (over 400): showing lines 1-60"),
+            "{outline}"
+        );
+        assert!(outline.ends_with("60: \n"), "{outline}");
+        assert!(outline.len() < 4096, "{} bytes", outline.len());
         for args in [
-            json!({"path":"lines"}),
+            json!({"path":"lines", "full":true}),
             json!({"path":"lines", "start_line":1}),
         ] {
             let error = call(&tools, "read_file", args.clone())
@@ -2650,6 +2791,399 @@ mod tests {
             .unwrap(),
             "1: \n2: \n"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_file_failure_quotes_the_closest_passages() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("main.rs");
+        let original = "fn main() {\n    let rows = load();\n    rows.iter().for_each(|row| {\n        println!(\"{row}\");\n    }) }),\n    finish(rows);\n}\n";
+        std::fs::write(&path, original).unwrap();
+        // One `)` short of the file's `}) }),`, and wrongly indented.
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"main.rs","target":"        }) }));\n    finish(rows);","replacement":"x"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found 0 times"), "{error}");
+        assert!(error.contains("closest passages"), "{error}");
+        assert!(error.contains("candidate 1: lines 5-6"), "{error}");
+        assert!(error.contains("2:     let rows = load();"), "{error}");
+        assert!(error.contains("5:     }) }),"), "{error}");
+        assert!(
+            error.contains("brackets: line 5 has `)` 2 vs 3 (file vs target)"),
+            "{error}"
+        );
+        assert!(error.len() <= 2048, "{} bytes: {error}", error.len());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        // A target that is not in the file at all gets no invented candidate.
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"main.rs","target":"entirely unrelated words here","replacement":"x"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found 0 times"), "{error}");
+        assert!(error.contains("no similar passage"), "{error}");
+        // A whitespace-only target that is not in the file fails just as plainly.
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"main.rs","target":"\t","replacement":"x"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("found 0 times") && error.contains("no similar passage"),
+            "{error}"
+        );
+        // Two occurrences: their lines are named, and a line range picks one of them.
+        let path = root.0.join("pair.rs");
+        std::fs::write(&path, "a {\n    go(1);\n}\nb {\n    go(2);\n}\n").unwrap();
+        let error = call(&tools, "edit_file", json!({"path":"pair.rs","target":"}\n","replacement":"x"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("found at least 2 times"), "{error}");
+        assert!(error.contains("occurrences start at lines 3, 6"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"pair.rs","start_line":6,"end_line":6,"replacement":"} // b\n"})
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 6 replaced."
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a {\n    go(1);\n}\nb {\n    go(2);\n} // b\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_matches_whitespace_tolerantly_when_unique() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("lib.rs");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            "mod a;\n\nimpl Tool {\n    fn run(&self) {\n        self.step(1,  2);\n    }\n}\n",
+        )
+        .unwrap();
+        // Indented two spaces instead of four and spaced differently inside: nothing
+        // else differs, so the edit goes through and says how it was matched.
+        let out = call(
+            &tools,
+            "edit_file",
+            json!({"path":"lib.rs","target":"  fn run(&self) {\n    self.step(1, 2);\n  }","replacement":"  fn run(&self) {\n    self.step(3, 4);\n  }"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("File edited."), "{out}");
+        assert!(out.contains("edit 1 已按空白容错匹配"), "{out}");
+        // A replacement written in the target's indentation is shifted to the file's.
+        assert_eq!(
+            read(),
+            "mod a;\n\nimpl Tool {\n    fn run(&self) {\n      self.step(3, 4);\n    }\n}\n"
+        );
+        // One already written in the file's indentation is taken as is.
+        let out = call(
+            &tools,
+            "edit_file",
+            json!({"path":"lib.rs","target":"  fn run(&self) {\n    self.step(3, 4);\n  }","replacement":"    fn run(&self) {\n        self.step(5, 6);\n    }"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("已按空白容错匹配"), "{out}");
+        assert_eq!(
+            read(),
+            "mod a;\n\nimpl Tool {\n    fn run(&self) {\n        self.step(5, 6);\n    }\n}\n"
+        );
+        // CRLF against LF, and a blank line the target left out, are whitespace too.
+        std::fs::write(&path, "fn a() {\r\n\r\n    b();\r\n}\r\n").unwrap();
+        let out = call(
+            &tools,
+            "edit_file",
+            json!({"path":"lib.rs","target":"fn a() {\n    b();\n}\n","replacement":"fn a() {\n    c();\n}\n"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("已按空白容错匹配"), "{out}");
+        assert_eq!(read(), "fn a() {\r\n    c();\r\n}\r\n");
+        // Two places that differ from the target only in whitespace: still ambiguous.
+        std::fs::write(&path, "a {\n\tx();\n}\nb {\nx();\n}\n").unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"lib.rs","target":"  x();\n}","replacement":"y"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found 0 times"), "{error}");
+        assert!(error.contains("candidate 1: lines 2-3"), "{error}");
+        assert!(error.contains("candidate 2: lines 5-6"), "{error}");
+        assert!(
+            error.contains("indentation: line 2 starts with 1 tab(s) in the file, 2 space(s) in the target"),
+            "{error}"
+        );
+        assert_eq!(read(), "a {\n\tx();\n}\nb {\nx();\n}\n");
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_a_line_range() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("range.txt");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        // Without a target the range alone says what to replace; the missing final
+        // newline is added so the following line stays on its own.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"range.txt","start_line":2,"end_line":3,"replacement":"TWO\nTHREE"})
+            )
+            .await
+            .unwrap(),
+            "File edited. Lines 2-3 replaced."
+        );
+        assert_eq!(read(), "one\nTWO\nTHREE\nfour\nfive\n");
+        // end_line defaults to start_line.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"range.txt","start_line":5,"replacement":"FIVE!"})
+            )
+            .await
+            .unwrap(),
+            "File edited. Line 5 replaced."
+        );
+        assert_eq!(read(), "one\nTWO\nTHREE\nfour\nFIVE!\n");
+        // A target verifies the range before anything changes.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"range.txt","start_line":1,"end_line":2,"target":"one\nTWO\n","replacement":"1\n2\n"})
+            )
+            .await
+            .unwrap(),
+            "File edited. Lines 1-2 replaced."
+        );
+        assert_eq!(read(), "1\n2\nTHREE\nfour\nFIVE!\n");
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"range.txt","start_line":3,"end_line":3,"target":"two","replacement":"x"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("edit_file: lines 3-3 do not match target"), "{error}");
+        // An empty replacement deletes the lines.
+        assert_eq!(
+            call(
+                &tools,
+                "edit_file",
+                json!({"path":"range.txt","start_line":4,"end_line":5,"replacement":""})
+            )
+            .await
+            .unwrap(),
+            "File edited. Lines 4-5 replaced."
+        );
+        assert_eq!(read(), "1\n2\nTHREE\n");
+        for args in [
+            json!({"path":"range.txt","start_line":3,"end_line":2,"replacement":"x"}),
+            json!({"path":"range.txt","start_line":3,"end_line":4,"replacement":"x"}),
+            json!({"path":"range.txt","start_line":0,"replacement":"x"}),
+            json!({"path":"range.txt","end_line":1,"replacement":"x"}),
+            json!({"path":"range.txt","start_line":1}),
+            json!({"path":"range.txt","start_line":1,"replacement":"x","edits":[{"target":"1","replacement":"y"}]}),
+            json!({"path":"range.txt","start_line":1,"replacement":1}),
+            json!({"path":"range.txt","start_line":"1","replacement":"x"}),
+            json!({"path":"range.txt","start_line":1,"end_line":2.5,"replacement":"x"}),
+        ] {
+            let error = call(&tools, "edit_file", args.clone())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("edit_file"), "{args}: {error}");
+        }
+        assert_eq!(read(), "1\n2\nTHREE\n");
+        // A last line without a newline keeps it that way; CRLF files keep their endings.
+        std::fs::write(&path, "a\nb").unwrap();
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"range.txt","start_line":2,"replacement":"B"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), "a\nB");
+        std::fs::write(&path, "a\r\nb\r\n").unwrap();
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"range.txt","start_line":1,"end_line":2,"replacement":"x\ny\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), "x\r\ny\r\n");
+        // The schema advertises the range as plain optional properties.
+        let definition = tools
+            .definitions()
+            .into_iter()
+            .find(|d| d["function"]["name"] == "edit_file")
+            .unwrap();
+        assert_eq!(definition["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            definition["function"]["parameters"]["properties"]["start_line"],
+            json!({"type":"integer","minimum":1})
+        );
+        assert_eq!(
+            definition["function"]["parameters"]["properties"]["end_line"],
+            json!({"type":"integer","minimum":1})
+        );
+        assert!(!definition.to_string().contains("oneOf"));
+        assert!(!definition.to_string().contains("anyOf"));
+    }
+
+    #[tokio::test]
+    async fn read_file_outlines_long_files_by_default() {
+        let root = Root::new();
+        let tools = root.tools(false, false);
+        let path = root.0.join("long.rs");
+        let mut text = String::new();
+        for number in 1..=450 {
+            text.push_str(&match number {
+                1 => "// crate".to_owned(),
+                10 => "pub struct Config {".to_owned(),
+                11 => "}".to_owned(),
+                30 => "impl Config {".to_owned(),
+                35 => "    fn new() -> Self {".to_owned(),
+                100 => "def helper():".to_owned(),
+                200 => "export function run() {".to_owned(),
+                300 => "## Usage".to_owned(),
+                301 => "#hashtag and #include <x.h> are not headings".to_owned(),
+                _ => format!("    filler {number};"),
+            });
+            if number < 450 {
+                text.push('\n');
+            }
+        }
+        std::fs::write(&path, &text).unwrap();
+        let outline = call(&tools, "read_file", json!({"path":"long.rs"}))
+            .await
+            .unwrap();
+        assert!(
+            outline.starts_with(
+                "File has 450 lines (over 400): showing lines 1-60 and 6 declaration/heading lines. Read the part you need with start_line/end_line, or pass full=true for the whole file.\n"
+            ),
+            "{outline}"
+        );
+        assert!(outline.contains("\n1: // crate\n"), "{outline}");
+        assert!(outline.contains("\n60:     filler 60;\n"), "{outline}");
+        assert!(!outline.contains("61: "), "{outline}");
+        assert!(!outline.contains("filler 61;"), "{outline}");
+        assert!(
+            outline.contains(
+                "--- declaration and heading lines ---\n10: pub struct Config {\n30: impl Config {\n35:     fn new() -> Self {\n100: def helper():\n200: export function run() {\n300: ## Usage\n"
+            ),
+            "{outline}"
+        );
+        assert!(!outline.contains("301:"), "{outline}");
+        // A range, or full=true, still reads the text itself.
+        assert_eq!(
+            call(
+                &tools,
+                "read_file",
+                json!({"path":"long.rs","start_line":61,"end_line":62})
+            )
+            .await
+            .unwrap(),
+            "61:     filler 61;\n62:     filler 62;\n"
+        );
+        let full = call(&tools, "read_file", json!({"path":"long.rs","full":true}))
+            .await
+            .unwrap();
+        assert!(full.starts_with("1: // crate\n"), "{full}");
+        assert!(full.ends_with("450:     filler 450;\n"), "{full}");
+        assert!(!full.contains("declaration"), "{full}");
+        let tail = call(&tools, "read_file", json!({"path":"long.rs","start_line":449}))
+            .await
+            .unwrap();
+        assert!(
+            tail.starts_with("449:     filler 449;\n450:     filler 450;\n"),
+            "{tail}"
+        );
+        // 400 lines is still read whole; 401 is outlined.
+        std::fs::write(&path, "x\n".repeat(400)).unwrap();
+        let whole = call(&tools, "read_file", json!({"path":"long.rs"}))
+            .await
+            .unwrap();
+        assert!(whole.contains("\n400: x\n"), "{whole}");
+        assert!(!whole.contains("File has"), "{whole}");
+        std::fs::write(&path, "x\n".repeat(401)).unwrap();
+        let brief = call(&tools, "read_file", json!({"path":"long.rs"}))
+            .await
+            .unwrap();
+        assert!(brief.contains("File has 401 lines"), "{brief}");
+        assert!(!brief.contains("401: "), "{brief}");
+        // An outline stays small even for a file too big to read whole.
+        std::fs::write(&path, format!("{}\n", "y".repeat(600)).repeat(450)).unwrap();
+        let big = call(&tools, "read_file", json!({"path":"long.rs"}))
+            .await
+            .unwrap();
+        assert!(big.contains("File has 450 lines"), "{big}");
+        assert!(big.contains("1: yyyyyyyyyy"), "{big}");
+        assert!(big.len() < 20_000, "{} bytes", big.len());
+        let error = call(&tools, "read_file", json!({"path":"long.rs","full":true}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        // `full` is a flag; the schema keeps a plain object shape.
+        for args in [
+            json!({"path":"long.rs","full":"yes"}),
+            json!({"path":"long.rs","full":1}),
+            json!({"path":"long.rs","full":null}),
+        ] {
+            let error = call(&tools, "read_file", args.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("read_file: full must be a boolean"),
+                "{args}: {error}"
+            );
+        }
+        let definition = tools
+            .definitions()
+            .into_iter()
+            .find(|d| d["function"]["name"] == "read_file")
+            .unwrap();
+        assert_eq!(definition["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            definition["function"]["parameters"]["properties"]["full"],
+            json!({"type":"boolean"})
+        );
+        assert_eq!(
+            definition["function"]["parameters"]["required"],
+            json!(["path"])
+        );
+        assert!(!definition.to_string().contains("oneOf"));
+        assert!(!definition.to_string().contains("anyOf"));
     }
 
     #[tokio::test]
@@ -3582,6 +4116,8 @@ mod tests {
         // The directory is one `find_files` skips like `target`.
         std::fs::create_dir_all(root.0.join(".lyon-tmp/t-2")).unwrap();
         std::fs::write(root.0.join(".lyon-tmp/t-2/secret"), "hidden").unwrap();
+        assert!(SessionTmp::create(&root.0, "t-2").is_err());
+        assert_eq!(std::fs::read_to_string(root.0.join(".lyon-tmp/t-2/secret")).unwrap(), "hidden");
         std::fs::write(root.0.join("visible"), "secret").unwrap();
         let found = call(&tools, "find_files", json!({"pattern":"**/secret"}))
             .await
@@ -4868,79 +5404,102 @@ mod tests {
     }
 }
 
-
-/// Safe indentation-normalized fallback for `edit_file`: matches ONLY when there is a
-/// single unambiguous contiguous line block whose trimmed lines equal target's trimmed
-/// lines 1-to-1, and adjusts replacement's leading indentation to match the file.
-fn fuzzy_indent_match(content: &str, target: &str, replacement: &str) -> Option<(usize, usize, String)> {
-    let target_lines: Vec<&str> = target.lines().collect();
-    if target_lines.is_empty() || target_lines.iter().all(|l| l.trim().is_empty()) {
-        return None;
-    }
-    let mut file_lines: Vec<(usize, usize, &str)> = Vec::new();
-    let mut pos = 0usize;
-    for chunk in content.split_inclusive('\n') {
-        let end = pos + chunk.len();
-        let line_no_nl = chunk.strip_suffix('\n').unwrap_or(chunk);
-        let line_clean = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
-        file_lines.push((pos, pos + line_no_nl.len(), line_clean));
-        pos = end;
-    }
-    if file_lines.len() < target_lines.len() {
-        return None;
-    }
-    let mut matches: Vec<usize> = Vec::new();
-    for i in 0..=file_lines.len() - target_lines.len() {
-        if target_lines
-            .iter()
-            .enumerate()
-            .all(|(j, tl)| file_lines[i + j].2.trim() == tl.trim())
-        {
-            matches.push(i);
-            if matches.len() > 1 {
-                return None;
-            }
-        }
-    }
-    let idx = *matches.first()?;
-    let start_off = file_lines[idx].0;
-    let end_off = if target.ends_with('\n') {
-        let last_end = file_lines[idx + target_lines.len() - 1].1;
-        if content.as_bytes().get(last_end) == Some(&b'\n') {
-            last_end + 1
-        } else {
-            last_end
-        }
-    } else {
-        file_lines[idx + target_lines.len() - 1].1
-    };
-    let file_indent: &str = file_lines[idx]
-        .2
-        .get(..file_lines[idx].2.len() - file_lines[idx].2.trim_start().len())
-        .unwrap_or("");
-    let target_indent: &str = target_lines[0]
-        .get(..target_lines[0].len() - target_lines[0].trim_start().len())
-        .unwrap_or("");
-    let adjusted = if file_indent == target_indent {
-        replacement.to_owned()
-    } else {
-        let mut out = String::with_capacity(replacement.len() + 32);
-        for chunk in replacement.split_inclusive('\n') {
-            let (line, nl) = match chunk.strip_suffix('\n') {
-                Some(l) => (l, "\n"),
-                None => (chunk, ""),
+/// The `edit_file` error for a target that is not found exactly once: how many there
+/// are, and either where the occurrences start (so a line range can name one) or the
+/// closest passages in the file with their line numbers.
+fn no_match(content: &str, index: usize, target: &str, first: Option<usize>) -> String {
+    let found = if first.is_none() { "0" } else { "at least 2" };
+    let first_line = target.lines().next().unwrap_or("");
+    let snippet: String = first_line.chars().take(60).collect();
+    let message = format!(
+        "edit {}: target {snippet:?} found {found} times, expected exactly 1",
+        index + 1
+    );
+    if let Some(first) = first {
+        let mut numbers = Vec::new();
+        let mut line = 1 + content[..first].matches('\n').count();
+        let mut offset = first;
+        while numbers.len() < 8 {
+            numbers.push(line);
+            let Some(next) = content[offset + target.len()..].find(target) else {
+                break;
             };
-            if line.trim().is_empty() {
-                out.push_str(line);
-            } else if let Some(rest) = line.strip_prefix(target_indent) {
-                out.push_str(file_indent);
-                out.push_str(rest);
-            } else {
-                out.push_str(line);
-            }
-            out.push_str(nl);
+            let from = offset;
+            offset += target.len() + next;
+            line += content[from..offset].matches('\n').count();
         }
-        out
+        let more = if content[offset + target.len()..].contains(target) {
+            ", ..."
+        } else {
+            ""
+        };
+        let listed = numbers
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "{message}; occurrences start at lines {listed}{more} — pass start_line/end_line with replacement to edit the one you mean"
+        );
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let wanted: Vec<&str> = target.lines().collect();
+    match patch::closest_passages(&lines, 1, &wanted) {
+        Some(passages) => format!("{message}; closest passages:\n{passages}"),
+        None => format!("{message}; no similar passage found, call read_file for the lines you mean"),
+    }
+}
+
+/// Replaces the whole lines `start..=end` (1-based) of `content` with `replacement`,
+/// which takes the place of those lines: a missing final newline is added, and a file
+/// with CRLF endings keeps them. With `target`, the range must hold exactly that text
+/// (a final newline may be left out) before anything changes.
+fn edit_lines(
+    content: &mut String,
+    start: u64,
+    end: u64,
+    target: Option<&str>,
+    replacement: &str,
+) -> crate::Result<String> {
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut position = 0;
+    for line in content.split_inclusive('\n') {
+        lines.push((position, position + line.len()));
+        position += line.len();
+    }
+    let total = lines.len() as u64;
+    if start > total || end > total {
+        return Err(format!(
+            "edit_file: lines {start}-{end} are past the end of the file ({total} line(s))"
+        )
+        .into());
+    }
+    let (from, to) = (lines[start as usize - 1].0, lines[end as usize - 1].1);
+    let range = &content[from..to];
+    if let Some(target) = target
+        && !target.lines().eq(range.lines())
+    {
+        let shown: String = range.chars().take(80).collect();
+        return Err(format!(
+            "edit_file: lines {start}-{end} do not match target; the range holds {shown:?}"
+        )
+        .into());
+    }
+    let newline = match range.ends_with(['\r', '\n']) {
+        true if range.ends_with("\r\n") => "\r\n",
+        true => "\n",
+        false => "",
     };
-    Some((start_off, end_off, adjusted))
+    let mut text = replacement.to_owned();
+    if content.contains("\r\n") {
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n");
+    }
+    if !newline.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push_str(newline);
+    }
+    content.replace_range(from..to, &text);
+    Ok(match start == end {
+        true => format!("File edited. Line {start} replaced."),
+        false => format!("File edited. Lines {start}-{end} replaced."),
+    })
 }

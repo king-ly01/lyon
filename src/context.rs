@@ -118,7 +118,9 @@ pub fn load_notes(workspace: &Path) -> String {
     if !notes_on() {
         return String::new();
     }
-    let Ok(data) = std::fs::read_to_string(workspace.join(NOTES_DIR).join(NOTES_FILE)) else {
+    let Ok(data) = crate::platform::open_absolute_dir(workspace)
+        .and_then(|root| root.child(NOTES_DIR))
+        .and_then(|dir| read_notes(&dir)) else {
         return String::new();
     };
     tail(&data, NOTES_INJECT)
@@ -173,21 +175,31 @@ pub fn save_notes(workspace: &Path, session: &str, text: &str) {
     let _ = append_note(workspace, session, text);
 }
 
-pub(crate) fn append_note(workspace: &Path, session: &str, text: &str) -> std::io::Result<()> {
+fn read_notes(dir: &crate::platform::Dir) -> crate::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some((mut file, _)) = dir.open_file(NOTES_FILE)? else { return Ok(String::new()) };
+    let start = file.metadata()?.len().saturating_sub(NOTES_LIMIT as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(NOTES_LIMIT as u64).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn append_note(workspace: &Path, session: &str, text: &str) -> crate::Result<()> {
     let note = extract_note(text, session);
     if note.is_empty() {
         return Ok(());
     }
-    let dir = workspace.join(NOTES_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(&ignore, "*\n")?;
+    let root = crate::platform::open_absolute_dir(workspace)?;
+    let dir = root.child_or_create(NOTES_DIR)?;
+    let _guard = dir.lock()?;
+    if dir.open_file(".gitignore")?.is_none() && dir.entry_names()?.is_empty() {
+        use std::io::Write;
+        dir.create_exclusive(".gitignore")?.write_all(b"*\n")?;
     }
-    let file = dir.join(NOTES_FILE);
-    let mut data = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut data = read_notes(&dir)?;
     data.push_str(&note);
-    std::fs::write(&file, tail(&data, NOTES_LIMIT))
+    dir.write(NOTES_FILE, tail(&data, NOTES_LIMIT).as_bytes(), None)
 }
 
 /// The note for one turn, `## <time> · session <id>` over its facts as bullets and a
@@ -207,7 +219,9 @@ fn extract_note(text: &str, session: &str) -> String {
         if fence || line.is_empty() || secret(line) || line.starts_with("[请求失败") || line.starts_with("![") {
             continue;
         }
-        if let Some(item) = fact(line) {
+        if let Some(item) = fact(line)
+            && (item.0 || has_file_ref(line) || ["结论", "已确认", "验证结果", "关键事实"]
+                .iter().any(|prefix| line.starts_with(prefix))) {
             lines.push(item);
         }
     }
@@ -1396,9 +1410,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn workspace_notes_do_not_follow_links_or_hide_existing_skills() {
+        let root = Root::new();
+        root.write(".lyon/skills/demo/SKILL.md", "keep");
+        root.write("outside", "private");
+        std::os::unix::fs::symlink(root.join("outside"), root.join(".lyon/notes.md")).unwrap();
+        assert!(load_notes(&root.0).is_empty());
+        assert!(append_note(&root.0, "session", "- src/main.rs:31").is_err());
+        assert_eq!(std::fs::read_to_string(root.join("outside")).unwrap(), "private");
+        assert!(!root.join(".lyon/.gitignore").exists());
+    }
+
+    #[test]
     fn a_reply_without_facts_leaves_no_note() {
         let root = Root::new();
-        let text = "[请求失败：model HTTP 500]\n\n好的。\n```rust\nlet hidden = 1;\n```\n\n---\n\n谢谢\n";
+        let text = "[请求失败：model HTTP 500]\n\n好的。\n```rust\nlet hidden = 1;\n```\n\n---\n\n谢谢\n普通对话不应成为跨会话事实。\n";
         append_note(&root.0, "ses_empty", text).unwrap();
         assert!(!root.join(".lyon").exists());
         append_note(&root.0, "ses_words", "The entry point is src/main.rs:31.").unwrap();

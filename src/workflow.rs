@@ -2,7 +2,7 @@
 //! unified sandbox enforcement, cycle detection, bounded wave concurrency, per-node timeouts,
 //! per-node atomic state persistence, and resumable execution.
 use crate::Result;
-use crate::platform::Dir;
+use crate::tools::Tools;
 use crate::sandbox::SandboxPolicy;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -570,7 +570,6 @@ pub fn execute_or_resume_with_runner(
     agent_runner: Option<&(dyn Fn(&WorkflowNode, &str) -> Result<String> + Sync)>,
 ) -> Result<WorkflowRunState> {
     let waves = topological_waves(&spec)?;
-    let pinned_dir = Dir::open_absolute(cwd)?;
     let max_conc = spec.max_concurrency.clamp(1, MAX_CONCURRENCY_LIMIT);
     let node_map: BTreeMap<String, WorkflowNode> = spec
         .nodes
@@ -604,6 +603,7 @@ pub fn execute_or_resume_with_runner(
 
     // Never escalate permissions on resume: always enforce the stricter policy.
     let effective_policy = std::cmp::max(policy, initial.sandbox_policy);
+    let tools = Tools::from_absolute(cwd.to_owned(), false, true)?.with_sandbox(effective_policy);
     initial.sandbox_policy = effective_policy;
     let want_ws = canonical_ws(cwd);
     if initial.workspace.is_empty() {
@@ -656,7 +656,7 @@ pub fn execute_or_resume_with_runner(
                         let shared_ref = &shared;
                         let halted_ref = &wave_halted;
                         let save_err_ref = &save_err;
-                        let pinned_ref = &pinned_dir;
+                        let tools = &tools;
                         let dep_ref = &dep_outputs;
                         s.spawn(move || {
                             let start = Instant::now();
@@ -694,11 +694,7 @@ pub fn execute_or_resume_with_runner(
                                     }
                                 }
                                 NodeKind::Shell => {
-                                    let cmd_res = effective_policy.shell(
-                                        &node.command,
-                                        (cwd, pinned_ref),
-                                        std::iter::empty(),
-                                    );
+                                    let cmd_res = tools.shell_command(&node.command).map(|cmd| cmd.into_std());
                                     match cmd_res {
                                         Ok(mut cmd) => {
                                             for dep in &node.depends_on {

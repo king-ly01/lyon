@@ -156,10 +156,17 @@ fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Co
     if policy == SandboxPolicy::ReadOnly {
         profile.push_str("(deny network*)");
     }
-    command
-        .current_dir(roots[0].0)
-        .args(["-p", &profile, "/bin/sh", "-c", text]);
+    command.current_dir(roots[0].0).args(["-p", &profile]);
+    wrapped_shell(&mut command, text);
     Ok(command)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wrapped_shell(wrapper: &mut Command, text: &str) {
+    let shell = platform::shell_command(text);
+    wrapper.arg(shell.get_program()).arg("-c").arg(format!(
+        "umask 022; {}", shell.get_args().last().unwrap().to_string_lossy()
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -197,7 +204,8 @@ mod linux {
                 }
             }
         }
-        cmd.arg("--chdir").arg(roots[0].0).args(["--", "/bin/sh", "-c", text]);
+        cmd.arg("--chdir").arg(roots[0].0).arg("--");
+        wrapped_shell(&mut cmd, text);
         Ok(cmd)
     }
 
@@ -313,23 +321,7 @@ mod linux {
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut private_tmp = None;
         if policy == SandboxPolicy::WorkspaceWrite {
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "lyon-sandbox-{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&tmp_dir)?;
-            if let Ok(fd) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(&tmp_dir)
-            {
-                allow(&fd, mask & !READ_EXEC)?;
-                private_tmp = Some(tmp_dir);
-            }
             for (_, dir) in roots {
                 allow(dir.handle(), mask & !READ_EXEC)?;
             }
@@ -337,9 +329,6 @@ mod linux {
         // Bind cwd and grants to the original handles, not replaceable pathnames.
         let cwd = roots[0].1.handle().try_clone()?;
         let mut command = platform::shell_command(text);
-        if let Some(tmp_dir) = &private_tmp {
-            command.env("TMPDIR", tmp_dir);
-        }
         // SAFETY: no allocation or locks between fork and exec; both fds are captured.
         unsafe {
             command.pre_exec(move || {

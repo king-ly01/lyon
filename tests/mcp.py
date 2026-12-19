@@ -218,7 +218,7 @@ def check(binary, port):
         script.write_text(SERVER)
         pidfile = root / 'pid'
         markers = {name: root / ('started-' + name) for name in ('fixture', 'off')}
-        env = dict(HOME=directory, XDG_CONFIG_HOME=str(root / 'config'),
+        env = dict(HOME=directory, LYON_NO_TELEMETRY='1', XDG_CONFIG_HOME=str(root / 'config'),
                    XDG_DATA_HOME=str(root / 'data'), XDG_CACHE_HOME=str(root / 'cache'),
                    PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='dumb',
                    LYON_RUST_STORE=str(root / 'store.db'),
@@ -260,8 +260,9 @@ def check(binary, port):
 
         write({'fixture': fixture, 'off': off, 'remote': remote})
         result, requests, _ = run('-p', 'happy', '--output-format', 'json', SKIP)
-        assert result.returncode == 0 and not result.stderr, result.stderr
+        assert result.returncode == 0, result.stderr
         report = json.loads(result.stdout)
+        assert result.stderr == f'· session {report["session"]} （中断后可用 lyon -s {report["session"]} -p "继续" 续跑）\n', result.stderr
         assert report['text'] == 'MCP_DONE happy' and report['type'] == 'result', result.stdout
         advertised = {t['function']['name'] for t in requests[-1].get('tools', [])}
         dotted = {n for n in advertised if re.fullmatch(r'mcp__fixture__ping_a_[0-9a-f]{16}', n)}
@@ -315,7 +316,7 @@ def check(binary, port):
 
         write()
         result, requests, _ = run('-p', 'none', SKIP)
-        assert result.returncode == 0 and not result.stderr, result.stderr
+        assert result.returncode == 0 and re.fullmatch(r'· session (\w+) （中断后可用 lyon -s \1 -p "继续" 续跑）\n', result.stderr), result.stderr
         assert result.stdout.strip() == 'MCP_DONE none' and not mcp_tools(requests)
 
         write(raw='{"mcpServers": {"fixture": {"command": "SECRET_TEXT"')

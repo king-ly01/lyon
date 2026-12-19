@@ -46,7 +46,19 @@ class Model(http.server.BaseHTTPRequestHandler):
             calls.append(dict(index=i, id=f'call{i}', type='function',
                               function=dict(name=name, arguments=json.dumps(args))))
 
-        if prompt == 'pipe-after-write':
+        if prompt == 'generate-directly':
+            tool('read_file', path='notes.md')
+            tool('shell', command='echo generated > direct-output')
+        elif prompt == 'kill-after-write':
+            tool('shell', command='echo once >> checkpoint; echo checkpoint-saved')
+        elif last['role'] == 'tool' and 'checkpoint-saved' in last['content']:
+            self.server.waiting.set()
+            self.server.resume.wait(10)
+            return
+        elif prompt == 'resume-checkpoint':
+            saved = [m for m in messages if m['role'] == 'tool' and 'checkpoint-saved' in m['content']]
+            emit(dict(content='RESUMED' if len(saved) == 1 else 'MISSING'), 'stop')
+        elif prompt == 'pipe-after-write':
             tool('shell', command='echo saved > piped; echo pipe-output')
         elif last['role'] == 'tool' and 'pipe-output' in last['content']:
             self.server.pipe_ready.set()
@@ -88,8 +100,14 @@ class Model(http.server.BaseHTTPRequestHandler):
             for part in ['safe\x1b[2J ', 'fixture-', 'credential']:
                 emit(dict(reasoning=part))
             tool('shell', command='cat unsafe')
+        if prompt == 'resume-checkpoint':
+            self.wfile.write(b'data: [DONE]\n\n')
+            return
         if calls:
             emit(dict(tool_calls=calls), 'tool_calls')
+        elif any(m.get('content') == 'generate-directly' for m in messages):
+            blocked = any(m['role'] == 'tool' and '--max-read-calls 0' in m['content'] for m in messages)
+            emit(dict(content='BLOCKED' if blocked else 'READ'), 'stop')
         elif prompt == '复核结果':
             emit(dict(content='复核通过\n第二行不预览'), 'stop')
         else:
@@ -102,7 +120,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 def run(root, server):
     binary = str(Path(sys.argv[1]).resolve())
-    env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=str(root), PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8',
+    env = dict(LYON_RUST_NO_UPDATE_CHECK='1', LYON_NO_TELEMETRY='1', LYON_NO_NOTES='1', HOME=str(root), PATH='/usr/bin:/bin', TERM='xterm-256color', LANG='C.UTF-8',
                LYON_RUST_MODEL='fixture', LYON_RUST_API_KEY='fixture-credential',
                LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1',
                LYON_RUST_STORE=str(root / 'store.db'))
@@ -142,12 +160,11 @@ def run(root, server):
         wait('调用工具: Shell', absent=[status])
         wait('回复中', '检查结果')
         server.finish.set()
-        frame = wait('FINAL_OK', '就绪', '○ Thought for ', '● Read notes.md', '4 lines',
-                     '● Grep', '4 matches', '  │ notes.md:3: check 3', '  ✓ exit 0 · ',
-                     '  │ ready', '  │ stderr-line', '  ✗ exit 7 · ', '● Subagent #1:',
-                     '  ✓ Subagent #1 · ', '  │ 复核通过', '通过 notes.md',
+        frame = wait('FINAL_OK', '就绪', '▾ Thinking · ', '┌─ Read notes.md', '4 lines',
+                     '┌─ Grep', '4 matches', 'exit 0 · 1 line stdout · 1 line stderr [ ✓ · ',
+                     'exit 7 · no output [ ✗ · ', '┌─ Subagent #1:', '╰─ Subagent #1 · completed', '通过  notes.md',
                      absent=['notes.md:4: check 4', '第二行不预览'])
-        assert re.search(r'○ Thought for \d+\.\ds', frame)
+        assert re.search(r'▾ Thinking · \d+\.\ds', frame)
         if len(sys.argv) > 2:
             Path(sys.argv[2]).write_text(frame)
         send('/copy')
@@ -159,29 +176,29 @@ def run(root, server):
         wire = (root / 'wire').read_bytes()
         copies = re.findall(rb'\x1b\]52;[^;]*;([a-zA-Z0-9+/=]+)', wire)
         assert [base64.b64decode(item).decode() for item in copies] == ([] if local else [ANSWER]), copies
-        assert b'\x1b[2m' in wire and b'\x1b[31m' in wire
+        assert b'\x1b[2m' in wire and re.search(rb'\x1b\[(?:91|38;5;210|38;2;255;133;147)m', wire)
         send('/clear')
         wait('就绪', absent=['FINAL_OK'])
         send('/thinking off')
         wait('thinking off')
         send('hidden')
-        wait('○ Thought for ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
+        wait('▸ Thinking · ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
         send('deny')
         wait('需要授权')
         tm('send-keys', 'n')
-        wait('  ✗ ', 'tool permission denied by user', '就绪')
+        wait('[ ✗ · ', 'tool permission denied by user', '就绪')
         assert not (root / 'denied').exists()
         tm('resize-window', '-x', '65', '-y', '24')
         send('/clear')
         wait('就绪', absent=['FINAL_OK'])
         send('silent')
-        silent = wait('○ Thought for ', 'FINAL_OK', '就绪')
-        assert silent.index('○ Thought for ') < silent.index('检查结果')
+        silent = wait('▸ Thinking · ', 'FINAL_OK', '就绪')
+        assert silent.index('▸ Thinking · ') < silent.index('检查结果')
         tm('new-window', '-n', 'plain', shlex.join(['env', 'NO_COLOR=1', *args]))
         tm('resize-window', '-x', '25', '-y', '9')
         wait('›')
         send('silent')
-        wait('○ Thought for ', 'FINAL_OK')
+        wait('▾ Thinking · ', 'FINAL_OK', '›')
     finally:
         server.resume.set()
         server.finish.set()
@@ -235,6 +252,25 @@ def run(root, server):
         finally:
             server.resume.set()
     assert (root / 'interrupted').read_text() == 'saved\n'
+    server.waiting.clear()
+    server.resume.clear()
+    with subprocess.Popen([*args, '-p', 'kill-after-write'], env=env, cwd=root,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            assert server.waiting.wait(8), 'no checkpoint before follow-up'
+            proc.kill()
+            _, err = proc.communicate(timeout=5)
+            session = re.search(rb'session ([a-f0-9]+)', err).group(1).decode()
+        finally:
+            server.resume.set()
+    resumed = subprocess.run([*args, '--resume', session, '-p', 'resume-checkpoint'], env=env,
+                             cwd=root, capture_output=True, text=True, timeout=10, check=True)
+    assert resumed.stdout.strip() == 'RESUMED', resumed
+    assert (root / 'checkpoint').read_text() == 'once\n'
+    direct = subprocess.run([*args, '--max-read-calls', '0', '-p', 'generate-directly'], env=env,
+                            cwd=root, capture_output=True, text=True, timeout=10, check=True)
+    assert direct.stdout.strip() == 'BLOCKED', direct
+    assert (root / 'direct-output').read_text() == 'generated\n'
     with subprocess.Popen([*args, '-p', 'pipe-after-write', '--output-format', 'stream-json'],
                           env=env, cwd=root, stdout=subprocess.PIPE) as proc:
         try:

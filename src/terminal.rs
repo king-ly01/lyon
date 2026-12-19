@@ -4851,7 +4851,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let shutdown = chat.runtime.spawn(terminate);
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
-    out.expanded=false;
+    out.expanded = chat.settings.thinking;
     out.inline = mode == Mode::Inline;
     let mut banner = Vec::new();
     splash(&mut banner, color, Some(chat))?;

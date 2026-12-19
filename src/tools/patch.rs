@@ -4,6 +4,7 @@ use crate::{
     platform::{self, Dir, Refusal, Staged},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::Permissions,
@@ -13,6 +14,8 @@ struct Change<'a> {
     path: &'a str,
     before: Option<(Vec<u8>, Permissions)>,
     after: Option<String>,
+    /// A hunk of this file only fit after whitespace normalization.
+    tolerant: bool,
 }
 
 fn snapshot(dir: &Dir, name: &str) -> Result<Option<(Vec<u8>, Permissions)>> {
@@ -31,7 +34,8 @@ fn snapshot(dir: &Dir, name: &str) -> Result<Option<(Vec<u8>, Permissions)>> {
 }
 
 // Match each hunk against the untouched tail, never against an earlier replacement.
-fn update(source: &str, mut lines: &[&str]) -> Result<String> {
+// The flag tells whether a hunk only fit after whitespace normalization.
+fn update(source: &str, mut lines: &[&str]) -> Result<(String, bool)> {
     if lines.is_empty() {
         return Err("missing @@ hunk".into());
     }
@@ -42,7 +46,8 @@ fn update(source: &str, mut lines: &[&str]) -> Result<String> {
     };
     let original = source.lines().collect::<Vec<_>>();
     let mut rest = original.as_slice();
-    let mut result = Vec::new();
+    let mut result: Vec<Cow<'_, str>> = Vec::new();
+    let mut tolerant = false;
     while let Some((&header, body)) = lines.split_first() {
         if header != "@@" && !header.starts_with("@@ ") {
             return Err("expected @@ hunk".into());
@@ -53,49 +58,463 @@ fn update(source: &str, mut lines: &[&str]) -> Result<String> {
             .unwrap_or(body.len());
         let hunk;
         (hunk, lines) = body.split_at(end);
+        // (prefix, text) per hunk line: ' ' is context, '-' removed, '+' added.
+        let mut ops: Vec<(char, &str)> = Vec::new();
+        for line in hunk {
+            let Some(prefix @ (' ' | '-' | '+')) = line.chars().next() else {
+                return Err("expected space, - or + in hunk".into());
+            };
+            ops.push((prefix, &line[prefix.len_utf8()..]));
+        }
         let mut old = Vec::new();
         let mut new = Vec::new();
-        for line in hunk {
-            if let Some(text) = line.strip_prefix(' ') {
-                old.push(text);
-                new.push(text);
-            } else if let Some(text) = line.strip_prefix('-') {
-                old.push(text);
-            } else if let Some(text) = line.strip_prefix('+') {
-                new.push(text);
-            } else {
-                return Err("expected space, - or + in hunk".into());
+        for &(prefix, text) in &ops {
+            match prefix {
+                ' ' => {
+                    old.push(text);
+                    new.push(text);
+                }
+                '-' => old.push(text),
+                _ => new.push(text),
             }
         }
         if old == new {
             return Err("empty or unchanged hunk".into());
         }
-        let start = if old.is_empty() {
+        let before = original.len() - rest.len();
+        let (start, rebased): (usize, Option<Vec<Cow<'_, str>>>) = if old.is_empty() {
             if !rest.is_empty() {
                 return Err("insertion requires context".into());
             }
-            0
+            (0, None)
         } else {
-            let mut matches = rest
+            let mut exact = rest
                 .windows(old.len())
                 .enumerate()
                 .filter(|(_, window)| *window == old);
-            let (start, _) = matches.next().ok_or("hunk context not found")?;
-            if matches.next().is_some() {
-                return Err("ambiguous hunk context".into());
+            let found = exact.next();
+            if let Some((start, _)) = found
+                && exact.next().is_none()
+            {
+                (start, None)
+            } else if let Some(start) = tolerant_window(rest, &old) {
+                // Context lines keep the file's own whitespace; added lines take its indentation.
+                let (file_indent, old_indent) = (indent(rest[start]), indent(old[0]));
+                let mut index = 0;
+                let rebased = ops
+                    .iter()
+                    .filter(|(prefix, _)| *prefix != '-')
+                    .map(|(prefix, text)| match *prefix {
+                        ' ' => {
+                            let line = rest[start + index];
+                            index += 1;
+                            Cow::Borrowed(line)
+                        }
+                        _ => re_indent(text, old_indent, file_indent),
+                    })
+                    .collect();
+                tolerant = true;
+                (start, Some(rebased))
+            } else {
+                let line_endings = if source.contains("\r\n") {
+                    "; the file uses CRLF line endings"
+                } else {
+                    ""
+                };
+                return Err(match found {
+                    Some(_) => format!(
+                        "ambiguous hunk context: matches {}; add context lines until it is unique",
+                        matched_lines(rest, &old, before)
+                    ),
+                    None => match closest_passages(rest, before + 1, &old) {
+                        Some(passages) => format!(
+                            "hunk context not found; closest passages:\n{passages}{line_endings}"
+                        ),
+                        None => format!("hunk context not found{line_endings}"),
+                    },
+                }
+                .into());
             }
-            start
         };
-        result.extend_from_slice(&rest[..start]);
-        result.extend(new);
+        result.extend(rest[..start].iter().copied().map(Cow::Borrowed));
+        match rebased {
+            Some(rebased) => result.extend(rebased),
+            None => result.extend(new.into_iter().map(Cow::Borrowed)),
+        }
         rest = &rest[start + old.len()..];
     }
-    result.extend_from_slice(rest);
+    result.extend(rest.iter().copied().map(Cow::Borrowed));
     let mut text = result.join(newline);
     if !result.is_empty() && (source.is_empty() || source.ends_with('\n')) {
         text.push_str(newline);
     }
-    Ok(text)
+    Ok((text, tolerant))
+}
+
+/// The lines a hunk's context matches, for the ambiguity error.
+fn matched_lines(rest: &[&str], old: &[&str], before: usize) -> String {
+    let mut text = String::new();
+    for (listed, start) in rest
+        .windows(old.len())
+        .enumerate()
+        .filter(|(_, window)| *window == old)
+        .map(|(index, _)| index)
+        .enumerate()
+    {
+        if listed == 8 {
+            text.push_str(", ...");
+            break;
+        }
+        if listed > 0 {
+            text.push_str(", ");
+        }
+        let first = before + start + 1;
+        if old.len() == 1 {
+            text.push_str(&format!("line {first}"));
+        } else {
+            text.push_str(&format!("lines {first}-{}", first + old.len() - 1));
+        }
+    }
+    text
+}
+
+// Matching helpers shared by `apply_patch` and `edit_file`: whitespace-normalized
+// comparison, the tolerant match, and the closest passages quoted when a match fails.
+
+/// Longest candidates section, in bytes, in a failed-match error.
+const PASSAGE_BUDGET: usize = 1800;
+/// Window similarity (0..=1000) below which a place is not worth quoting.
+const PASSAGE_FLOOR: u32 = 350;
+/// Target lines compared per window; longer targets are sampled evenly.
+const PASSAGE_PROBES: usize = 16;
+/// Context lines quoted before and after a candidate.
+const PASSAGE_CONTEXT: usize = 3;
+
+/// Non-space characters of `text`, each run of whitespace reduced to one space.
+fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut pending = false;
+    text.chars().filter_map(move |c| {
+        if c.is_whitespace() {
+            if pending {
+                None
+            } else {
+                pending = true;
+                Some(' ')
+            }
+        } else {
+            pending = false;
+            Some(c)
+        }
+    })
+}
+
+/// `true` when `a` and `b` differ only in the amount of whitespace between and around
+/// their non-space characters.
+pub(super) fn whitespace_eq(a: &str, b: &str) -> bool {
+    normalized(a.trim()).eq(normalized(b.trim()))
+}
+
+/// `text` with runs of whitespace reduced to one space and the ends trimmed.
+fn squash(text: &str) -> String {
+    normalized(text.trim()).collect()
+}
+
+/// Leading whitespace of `line`.
+fn indent(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// `text` moved from the indentation `from` to the indentation `to`.
+fn re_indent<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
+    match text.strip_prefix(from) {
+        Some(rest) if from != to && !text.trim().is_empty() => Cow::Owned(format!("{to}{rest}")),
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// `text` cut to `max` bytes on a character boundary.
+fn clip(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+/// The one block of `needle.len()` consecutive lines in `haystack` that equals `needle`
+/// line for line once whitespace is normalized; `None` when there is none or several.
+pub(super) fn tolerant_window(haystack: &[&str], needle: &[&str]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for (index, window) in haystack.windows(needle.len()).enumerate() {
+        if window
+            .iter()
+            .zip(needle)
+            .all(|(line, wanted)| whitespace_eq(line, wanted))
+            && found.replace(index).is_some()
+        {
+            return None;
+        }
+    }
+    found
+}
+
+/// The span of `content` that equals `target` once every run of whitespace is collapsed
+/// to one space, when that span is the only one, with `replacement` re-indented to the
+/// indentation the file uses. Whitespace-only differences (indentation, inner spacing,
+/// CRLF against LF, blank lines inside the target) are thereby forgiven; anything else
+/// still fails.
+pub(super) fn whitespace_tolerant_match(
+    content: &str,
+    target: &str,
+    replacement: &str,
+) -> Option<(usize, usize, String)> {
+    let needle = squash(target);
+    if needle.is_empty() {
+        return None;
+    }
+    // Normalized copy of the file; `offsets[i]` is the byte of `content` behind its byte i.
+    let mut haystack = String::with_capacity(content.len());
+    let mut offsets = Vec::with_capacity(content.len());
+    let mut pending = false;
+    for (offset, c) in content.char_indices() {
+        if c.is_whitespace() {
+            if pending {
+                continue;
+            }
+            pending = true;
+            haystack.push(' ');
+            offsets.push(offset as u32);
+        } else {
+            pending = false;
+            haystack.push(c);
+            offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
+        }
+    }
+    let mut hits = haystack.match_indices(&needle);
+    let (found, _) = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    let mut start = offsets[found] as usize;
+    let mut end = offsets[found + needle.len() - 1] as usize + 1;
+    // Indentation the target carries is the file's to keep: it joins the replaced range
+    // when the match starts a line, and the replacement is re-indented to match it.
+    let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+    let mut file_indent = "";
+    if target.starts_with(char::is_whitespace) {
+        let run = &content[line_start..start];
+        if run.chars().all(char::is_whitespace) {
+            start = line_start;
+            file_indent = run;
+        }
+    }
+    // A target ending in a newline takes the line terminator with it, as an exact match would.
+    if target.ends_with('\n')
+        && let Some(newline) = content[end..]
+            .char_indices()
+            .take_while(|(_, c)| c.is_whitespace())
+            .find_map(|(i, c)| (c == '\n').then_some(i))
+    {
+        end += newline + 1;
+    }
+    let target_indent = indent(target);
+    let mut adjusted = String::with_capacity(replacement.len());
+    // Only a replacement written in the target's own indentation is shifted; one that
+    // already uses another indentation is taken as is.
+    let shift = indent(replacement) == target_indent && file_indent != target_indent;
+    for line in replacement.split_inclusive('\n') {
+        let (text, newline) = match line.strip_suffix('\n') {
+            Some(text) => (text, "\n"),
+            None => (line, ""),
+        };
+        if shift {
+            adjusted.push_str(&re_indent(text, target_indent, file_indent));
+        } else {
+            adjusted.push_str(text);
+        }
+        adjusted.push_str(newline);
+    }
+    if content.contains("\r\n") {
+        adjusted = adjusted.replace("\r\n", "\n").replace("\n", "\r\n");
+    }
+    Some((start, end, adjusted))
+}
+
+/// 0..=1000: how closely `line` resembles `probe`, both trimmed.
+fn line_similarity(probe: &str, line: &str) -> u32 {
+    if probe == line {
+        return 1000;
+    }
+    let longest = probe.len().max(line.len()).max(1);
+    let prefix = probe
+        .bytes()
+        .zip(line.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = probe
+        .bytes()
+        .rev()
+        .zip(line.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut score = (1000 * (prefix + suffix) as u64 / longest as u64).min(1000) as u32;
+    if score < 900 && probe.len() >= 12 && line.len() >= 12 && (prefix >= 3 || suffix >= 3) {
+        // One text is part of the other, as with a target that covers half a line.
+        if line.contains(probe) {
+            score = score.max(900);
+        } else if probe.contains(line) {
+            score = score.max(800);
+        }
+    }
+    score
+}
+
+fn window_similarity(window: &[&str], probes: &[(usize, &str)]) -> u32 {
+    let total: u64 = probes
+        .iter()
+        .map(|&(j, probe)| u64::from(line_similarity(probe, window[j])))
+        .sum();
+    (total / probes.len() as u64) as u32
+}
+
+/// What sets `target` apart from the `passage` the file holds, in a few words.
+fn differences(target: &[&str], passage: &[&str], first_number: usize) -> String {
+    let describe = |ws: &str| match (ws.is_empty(), ws.contains('\t')) {
+        (true, _) => "no indentation".to_owned(),
+        (_, true) => format!("{} tab(s)", ws.chars().filter(|c| *c == '\t').count()),
+        (_, false) => format!("{} space(s)", ws.len()),
+    };
+    let count = |text: &str, c: char| text.chars().filter(|x| *x == c).count();
+    let mut notes: Vec<String> = Vec::new();
+    for (index, (wanted, actual)) in target.iter().zip(passage).enumerate() {
+        let number = first_number + index;
+        // One note per kind of difference is enough.
+        let fresh = |kind: &str| !notes.iter().any(|note| note.starts_with(kind));
+        if whitespace_eq(wanted, actual) {
+            if indent(wanted) != indent(actual) && fresh("indentation") {
+                notes.push(format!(
+                    "indentation: line {number} starts with {} in the file, {} in the target",
+                    describe(indent(actual)),
+                    describe(indent(wanted))
+                ));
+            } else if wanted.trim() != actual.trim() && fresh("whitespace") {
+                notes.push(format!("whitespace inside line {number} differs"));
+            }
+            continue;
+        }
+        let unbalanced: Vec<String> = "()[]{}"
+            .chars()
+            .filter(|&c| count(wanted, c) != count(actual, c))
+            .map(|c| format!("`{c}` {} vs {}", count(actual, c), count(wanted, c)))
+            .collect();
+        if !unbalanced.is_empty() && fresh("brackets") {
+            notes.push(format!(
+                "brackets: line {number} has {} (file vs target)",
+                unbalanced.join(", ")
+            ));
+        } else if unbalanced.is_empty() && fresh("line ") {
+            notes.push(format!(
+                "line {number} is {:?} in the file, {:?} in the target",
+                clip(actual.trim(), 60),
+                clip(wanted.trim(), 60)
+            ));
+        }
+        if notes.len() == 4 {
+            break;
+        }
+    }
+    match notes.is_empty() {
+        true => "whitespace only".to_owned(),
+        false => notes.join("; "),
+    }
+}
+
+/// The one or two places in `lines` (numbered from `first_number`) that look most like
+/// `target`, found by comparing each window of `target.len()` lines line by line. Each
+/// is quoted with three lines of context, the best one with what differs, and the whole
+/// stays within `PASSAGE_BUDGET` bytes.
+pub(super) fn closest_passages(
+    lines: &[&str],
+    first_number: usize,
+    target: &[&str],
+) -> Option<String> {
+    if target.is_empty() || lines.len() < target.len() {
+        return None;
+    }
+    let probes: Vec<(usize, &str)> = target
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(j, line)| (j, line.trim()))
+        .collect();
+    // A target of blank lines has nothing to compare.
+    if probes.is_empty() {
+        return None;
+    }
+    let step = (probes.len() / PASSAGE_PROBES).max(1);
+    let probes: Vec<(usize, &str)> = probes.into_iter().step_by(step).collect();
+    let probes = &probes[..probes.len().min(PASSAGE_PROBES)];
+    let trimmed: Vec<&str> = lines.iter().map(|line| clip(line.trim(), 240)).collect();
+    let mut scored: Vec<(u32, usize)> = trimmed
+        .windows(target.len())
+        .enumerate()
+        .map(|(start, window)| (window_similarity(window, probes), start))
+        .filter(|(score, _)| *score >= PASSAGE_FLOOR)
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut chosen: Vec<(u32, usize)> = Vec::new();
+    for &(score, start) in &scored {
+        let overlaps = |other: usize| start < other + target.len() && other < start + target.len();
+        if chosen.iter().any(|&(_, other)| overlaps(other)) {
+            continue;
+        }
+        chosen.push((score, start));
+        if chosen.len() == 2 {
+            break;
+        }
+    }
+    let mut out = String::new();
+    let mut cut = false;
+    for (rank, &(score, start)) in chosen.iter().enumerate() {
+        let end = (start + target.len()).min(lines.len());
+        let heading = format!(
+            "candidate {}: lines {}-{}, line similarity {:.2}\n",
+            rank + 1,
+            first_number + start,
+            first_number + end - 1,
+            f64::from(score) / 1000.0
+        );
+        let note = (rank == 0).then(|| {
+            format!(
+                "differs: {}\n",
+                differences(target, &lines[start..end], first_number + start)
+            )
+        });
+        let quoted = (start.saturating_sub(PASSAGE_CONTEXT)
+            ..(end + PASSAGE_CONTEXT).min(lines.len()))
+            .map(|index| {
+                let line = lines[index].trim_end();
+                let shown = clip(line, 160);
+                let ellipsis = if shown.len() < line.len() { "…" } else { "" };
+                format!("{}: {shown}{ellipsis}\n", first_number + index)
+            });
+        for part in std::iter::once(heading).chain(note).chain(quoted) {
+            if out.len() + part.len() > PASSAGE_BUDGET {
+                cut = true;
+                break;
+            }
+            out.push_str(&part);
+        }
+        if cut {
+            break;
+        }
+    }
+    if cut {
+        out.push_str("…\n");
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl Tools {
@@ -131,6 +550,7 @@ impl Tools {
                 Err(e) if platform::refusal(e.as_ref()) == Some(Refusal::Missing) => None,
                 Err(e) => return Err(e),
             };
+            let mut tolerant = false;
             let after = match (kind, &before) {
                 ("*** Add File", None) => {
                     let mut text = String::new();
@@ -140,10 +560,12 @@ impl Tools {
                     }
                     Some(text)
                 }
-                ("*** Update File", Some((bytes, _))) => Some(
-                    update(std::str::from_utf8(bytes)?, lines)
-                        .map_err(|e| format!("{path}: {e}"))?,
-                ),
+                ("*** Update File", Some((bytes, _))) => {
+                    let (text, relaxed) = update(std::str::from_utf8(bytes)?, lines)
+                        .map_err(|e| format!("{path}: {e}"))?;
+                    tolerant = relaxed;
+                    Some(text)
+                }
                 ("*** Delete File", Some(_)) if lines.is_empty() => None,
                 _ => {
                     return Err(
@@ -162,6 +584,7 @@ impl Tools {
                 path,
                 before,
                 after,
+                tolerant,
             });
         }
         if changes.is_empty() {
@@ -197,6 +620,11 @@ impl Tools {
             }
             return Err(message.into());
         }
+        let relaxed: Vec<&str> = changes
+            .iter()
+            .filter(|change| change.tolerant)
+            .map(|change| change.path)
+            .collect();
         let mut recorded = Vec::with_capacity(changes.len());
         for change in changes {
             let path = self.normalize_path(change.path)?;
@@ -206,7 +634,14 @@ impl Tools {
                 after: change.after.map(String::into_bytes),
             });
         }
-        Ok((format!("Patch applied to {} file(s).", recorded.len()), recorded))
+        let mut message = format!("Patch applied to {} file(s).", recorded.len());
+        if !relaxed.is_empty() {
+            message.push_str(&format!(
+                " 已按空白容错匹配 (hunk context matched after whitespace normalization): {}.",
+                relaxed.join(", ")
+            ));
+        }
+        Ok((message, recorded))
     }
 
     fn install<'a>(&self, changes: &[Change<'a>], created: &mut Vec<(Dir, &'a str)>) -> Result<()> {
@@ -438,5 +873,93 @@ mod tests {
             assert!(!outside.0.join("new").exists());
         }
         assert_eq!(fs::read(file).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn failed_hunk_quotes_the_closest_passages() {
+        let root = Root::new();
+        let path = root.0.join("a");
+        let original = "fn main() {\n    run(1);\n    finish();\n}\n";
+        fs::write(&path, original).unwrap();
+        let tools = root.tools();
+        // `run(2);` is not in the file; `finish();` is, right below the line that nearly matches.
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: a\n@@\n     run(2);\n     finish();\n+    extra();\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a: hunk context not found"), "{error}");
+        assert!(error.contains("closest passages"), "{error}");
+        assert!(error.contains("candidate 1: lines 2-3"), "{error}");
+        assert!(error.contains("1: fn main() {"), "{error}");
+        assert!(error.contains("2:     run(1);"), "{error}");
+        assert!(error.contains("4: }"), "{error}");
+        assert!(error.contains("differs: line 2 is \"run(1);\" in the file"), "{error}");
+        assert!(error.len() <= 2048, "{} bytes: {error}", error.len());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // A hunk of blank lines has nothing to compare against and fails plainly.
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: a\n@@\n-\n+x\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "a: hunk context not found");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn hunk_matching_tolerates_whitespace_when_unique() {
+        let root = Root::new();
+        let path = root.0.join("a");
+        fs::write(
+            &path,
+            "impl A {\n    fn one(&self) {\n        self.two();\n    }\n}\n",
+        )
+        .unwrap();
+        let tools = root.tools();
+        // The context lines carry two-space indentation where the file has four.
+        let message = tools
+            .apply_patch(
+                "*** Begin Patch\n*** Update File: a\n@@\n   fn one(&self) {\n     self.two();\n+    self.three();\n   }\n }\n*** End Patch",
+            )
+            .unwrap();
+        assert!(message.contains("Patch applied to 1 file(s)."), "{message}");
+        assert!(message.contains("已按空白容错匹配"), "{message}");
+        assert!(message.contains(": a"), "{message}");
+        // Context keeps the file's whitespace and the added line takes its indentation.
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "impl A {\n    fn one(&self) {\n        self.two();\n      self.three();\n    }\n}\n"
+        );
+        // Whitespace tolerance is not a license to pick one of two places.
+        let ambiguous = root.0.join("b");
+        fs::write(&ambiguous, "a {\n    x();\n}\nb {\n\tx();\n}\n").unwrap();
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: b\n@@\n   x();\n+  y();\n }\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("b: hunk context not found"), "{error}");
+        assert!(error.contains("candidate 1: lines 2-3"), "{error}");
+        assert!(error.contains("candidate 2: lines 5-6"), "{error}");
+        assert!(error.contains("indentation"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&ambiguous).unwrap(),
+            "a {\n    x();\n}\nb {\n\tx();\n}\n"
+        );
+    }
+
+    #[test]
+    fn ambiguous_hunk_names_the_matching_lines() {
+        let root = Root::new();
+        let path = root.0.join("b");
+        fs::write(&path, "a\nx\nb\nx\nc\n").unwrap();
+        let error = root
+            .tools()
+            .apply_patch("*** Begin Patch\n*** Update File: b\n@@\n x\n+y\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("b: ambiguous hunk context: matches line 2, line 4"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nx\nb\nx\nc\n");
     }
 }

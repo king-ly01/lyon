@@ -198,7 +198,7 @@ def run(binary, root, server, mode):
         assert b'$MOCK_TOKEN' not in output
         send('\x1b', '就绪')
         send('/models\r', '[当前]')
-        send('z-last\r', '已选择 ' + first)
+        send('z-last\r', '已选择 ' + entry['model'])
         send('picker-message\r', 'reply-z-last', ready=True)
         assert server.chats[-1][1] == 'Bearer ' + KEY
         send('/connect default ' + second + '\r', '就绪')

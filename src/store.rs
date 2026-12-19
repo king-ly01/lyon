@@ -618,6 +618,23 @@ impl Store {
     }
 
     pub async fn save(&self, id: &str, revision: Revision, messages: &[Value]) -> Result<()> {
+        self.write(id, revision, messages).await.map(drop)
+    }
+
+    /// [`Self::save`] for a session that is written again in the same turn: on success
+    /// `revision` becomes what that next write has to present.
+    pub async fn save_more(&self, id: &str, revision: &mut Revision, messages: &[Value]) -> Result<()> {
+        let copy = Revision {
+            count: revision.count,
+            updated: revision.updated,
+            journal: revision.journal.clone(),
+        };
+        *revision = self.write(id, copy, messages).await?;
+        Ok(())
+    }
+
+    /// Appends `messages` to session `id` and returns the revision of the result.
+    async fn write(&self, id: &str, revision: Revision, messages: &[Value]) -> Result<Revision> {
         let id = id.to_owned();
         let messages = messages
             .iter()
@@ -633,9 +650,12 @@ impl Store {
                 return Err("session changed; reload before writing".into());
             }
             let start = actual;
+            // The lock file only stays behind while a tool is still running; otherwise
+            // the next tool call of the session has to lock it again.
+            let mut held = false;
             if revision.journal.get().is_some() {
                 tx.execute("DELETE FROM tool_wal WHERE session_id=?1 AND status!='running'",[&id])?;
-                if !pending(&tx,&id)? { dir.remove(lock_name(&id))?; }
+                if pending(&tx,&id)? { held = true; } else { dir.remove(lock_name(&id))?; }
             } else if pending(&tx, &id)? {
                 return Err("session changed; reload before writing".into());
             }
@@ -644,9 +664,12 @@ impl Store {
                 let seq = start.checked_add(i64::try_from(offset)?).ok_or("too many messages")?;
                 tx.execute("INSERT INTO messages VALUES (?1, ?2, ?3)", params![id, seq, data])?;
             }
-            tx.execute("UPDATE sessions SET updated = (SELECT max(updated) + 1 FROM sessions) WHERE id = ?1", [&id])?;
+            let updated:i64=tx.query_row("SELECT coalesce(max(updated), 0) + 1 FROM sessions", [], |r| r.get(0))?;
+            tx.execute("UPDATE sessions SET updated = ?1 WHERE id = ?2", params![updated, &id])?;
             tx.commit()?;
-            Ok(())
+            let count = usize::try_from(start)? + messages.len();
+            let journal = if held { revision.journal } else { Arc::default() };
+            Ok(Revision { count, updated, journal })
         }).await
     }
 

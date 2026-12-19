@@ -326,7 +326,7 @@ pub(crate) fn client(https_only: bool) -> Result<Client> {
             }
         }));
     if let Some(proxy) = platform::system_proxy_url().and_then(|u| reqwest::Proxy::all(&u).ok()) {
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1")));
     }
     builder
         .build()

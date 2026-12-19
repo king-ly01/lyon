@@ -412,23 +412,23 @@ def check_alternate(binary, server, root, env):
         assert not re.search(r'\x1b\[\d+;1HL0[12]', out), 'live rows are never positioned absolutely'
         positioned = lambda out, line: re.search(r'\x1b\[\d+;1H' + line, out)  # noqa: E731
         out = s.send('\x1b[5~', REVIEW)
-        # One page is 20 of the 21 visible rows: the last row (L60) and the cursor row leave.
+        # Each page moves 20 of 21 visible rows; the elapsed-time footer uses two rows.
         assert REVIEW in s.status(out), out[-700:]
-        assert positioned(out, 'L21') and positioned(out, 'L41'), out[-700:]
-        assert not positioned(out, 'L20') and not positioned(out, 'L42'), out[-300:]
+        assert positioned(out, 'L23') and positioned(out, 'L43'), out[-700:]
+        assert not positioned(out, 'L22') and not positioned(out, 'L44'), out[-300:]
         assert '\x1b[2J' not in out and '\x1b[?1049' not in out, 'the review stays inside the screen'
         out = s.send('\x1b[5~', REVIEW)
-        assert positioned(out, 'L01') and positioned(out, 'L21') and not positioned(out, 'L22'), out[-700:]
+        assert positioned(out, 'L03') and positioned(out, 'L23') and not positioned(out, 'L24'), out[-700:]
         out = s.send('\x1b[6~', 'L41')
-        assert REVIEW in s.status(out) and positioned(out, 'L21') and positioned(out, 'L41'), out[-500:]
+        assert REVIEW in s.status(out) and positioned(out, 'L23') and positioned(out, 'L43'), out[-500:]
         out = s.send('\x1b[6~', '就绪')
         assert '回看中' not in s.status(out) and 'L60' in out, 'PageDown lands at the bottom'
         s.send('\x1b[5~', REVIEW)
         out = s.send('\x1b[F', '就绪')
         assert '回看中' not in s.status(out), 'End returns to the bottom'
         out = s.send('\x1b[<64;1;1M', REVIEW)
-        assert REVIEW in s.status(out) and positioned(out, 'L38'), 'wheel up reviews three rows: ' + out[-500:]
-        assert not positioned(out, 'L37') and not positioned(out, 'L59'), out[-500:]
+        assert REVIEW in s.status(out) and positioned(out, 'L40') and positioned(out, 'L60'), 'wheel up reviews three rows: ' + out[-500:]
+        assert not positioned(out, 'L39'), out[-500:]
         out = s.send('\x1b[<65;1;1M', '就绪')
         assert '回看中' not in s.status(out) and 'L60' in out, 'wheel down returns'
 
@@ -487,7 +487,7 @@ def check_inline(binary, server, root, env):
         assert re.search(r'\x1b\[7A\x1b\[1G\x1b\[J', erased), 'the list is erased before the answer: ' + erased[:600]
         assert ('? 用哪个方案？' not in ESC.sub('', after) and '2. 方案 B：完整' not in ESC.sub('', after)
                 and '自定义输入' not in ESC.sub('', after)), 'the list is never drawn again: ' + out[-600:]
-        assert '✓ Ask 用哪个方案？ · Answered 方案 B：完整' in ESC.sub('', after), out[-600:]
+        assert 'Ask 用哪个方案？ · Answered 方案 B：完整 [ ✓ ·' in ESC.sub('', after), out[-600:]
         assert tool_result(server) == '方案 B：完整', tool_result(server)
         out = s.send('ask-question multi\r', QUESTION)
         assert QHINT_MULTI in ESC.sub('', out), out[-600:]
@@ -611,7 +611,7 @@ def check(binary, server):
         for path in ['src/alpha.rs', 'src/beta.rs', 'docs/readme.md', *(f'src/f{i:02d}' for i in range(1, 9))]:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text('x\n')
-        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
+        env = dict(LYON_RUST_NO_UPDATE_CHECK='1', LYON_NO_TELEMETRY='1', LYON_RUST_STORE=str(root / 'store.db'), HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
                    LYON_RUST_MODEL='live-test', LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1')
         check_alternate(binary, server, root, env)
         check_inline(binary, server, root, env)

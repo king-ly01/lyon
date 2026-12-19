@@ -284,6 +284,9 @@ struct Args {
     /// 单轮最大工具调用次数上限（默认 256，大任务可调高如 500）
     #[arg(long)]
     max_tool_calls: Option<usize>,
+    /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
+    #[arg(long, requires = "prompt")]
+    max_read_calls: Option<usize>,
     /// 非交互列出所有已配置与缓存的可用模型并退出；--output-format json 输出 JSON 数组，stream-json 每行一个对象
     #[arg(long)]
     list_models: bool,
@@ -481,6 +484,7 @@ fn run() -> Result<()> {
         && !interactive
     {
         if !tty {
+            println!("{}", render::banner(56, false, true, false, &directory(None).display().to_string(), "Lyon", ""));
             return Ok(());
         }
         model = terminal::preview(mode, None, color)?;
@@ -663,11 +667,30 @@ fn run() -> Result<()> {
     if let Some(limit) = args.max_tool_calls {
         chat.engine = chat.engine.clone().with_max_tool_calls(limit);
     }
+    chat.engine.max_read_calls = args.max_read_calls;
     if let Some(prompt) = args.prompt {
-        let chat = Chat {
+        let mut chat = Chat {
             engine: chat.engine.cancellable_job(),
             ..chat
         };
+        // Name the session before any work starts, so an interrupted run can be resumed.
+        if prompt.trim().is_empty() {
+            return Err(crate::t!("输入不能为空").into());
+        }
+        if chat.id.is_none() {
+            chat.id = Some(runtime.block_on(
+                chat.store
+                    .create(&prompt.chars().take(60).collect::<String>()),
+            )?);
+        }
+        let id = chat.id.as_deref().unwrap_or_default();
+        eprintln!(
+            "{}",
+            crate::t!(
+                "· session {id} （中断后可用 lyon -s {id} -p \"继续\" 续跑）",
+                id = id
+            )
+        );
         let fallbacks = fallback_models(
             args.fallback_model.as_deref(),
             &chat.settings.model,
@@ -762,7 +785,8 @@ fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> 
     let mut settings = chat.settings.clone();
     settings.effort = model.effort;
     settings.model = model.clone();
-    let engine = settings.engine_for(model, &chat.store)?;
+    let mut engine = settings.engine_for(model, &chat.store)?;
+    engine.max_read_calls = chat.engine.max_read_calls;
     let engine = match max_tool_calls {
         Some(limit) => engine.with_max_tool_calls(limit),
         None => engine,
@@ -776,13 +800,19 @@ fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> 
 
 /// Whether the session already holds the user's request; a `-f` file appends lines to it.
 fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
+    let matches = |text: &str| {
+        let text = if text.starts_with("<lyon-notes>\n") {
+            text.split_once("</lyon-notes>\n\n").map_or(text, |(_, body)| body)
+        } else { text };
+        text.starts_with(prompt)
+    };
     messages.iter().any(|message| {
         message["role"] == "user"
             && match &message["content"] {
-                serde_json::Value::String(text) => text.starts_with(prompt),
+                serde_json::Value::String(text) => matches(text),
                 serde_json::Value::Array(parts) => parts
                     .iter()
-                    .any(|part| part["text"].as_str().is_some_and(|text| text.starts_with(prompt))),
+                    .any(|part| part["text"].as_str().is_some_and(matches)),
                 _ => false,
             }
     })
@@ -836,6 +866,16 @@ async fn ask_with_fallback(
                     _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
                 };
                 let cancelled = chat.engine.try_cancel();
+                // Finished tool batches are already stored; the turn below saves what is left.
+                let id = chat.id.as_deref().unwrap_or_default();
+                eprintln!(
+                    "{}",
+                    crate::t!(
+                        "· {reason}，已完成的步骤已保存，可用 lyon -s {id} -p \"继续\" 续跑",
+                        reason = reason,
+                        id = id
+                    )
+                );
                 match turn.await {
                     Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
                     result => result,

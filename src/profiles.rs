@@ -739,13 +739,13 @@ fn writable_dir(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".lyon-tmpdir-{}", std::process::id()));
+    let probe = dir.join(format!(".lyon-tmpdir-{}-{}", std::process::id(), platform::serial()));
     let writable = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
         .is_ok();
-    let _ = std::fs::remove_file(&probe);
+    if writable { let _ = std::fs::remove_file(&probe); }
     writable
 }
 
@@ -946,12 +946,11 @@ async fn probe_endpoint(
 ) -> (ProbeStatus, Option<u16>, String) {
     match tokio::time::timeout(PROBE_TIMEOUT, Model::list_models(base, key, no_proxy)).await {
         Ok(Ok(models)) => {
-            let detail = if models.iter().any(|id| id == model) {
-                format!("{} models listed", models.len())
+            if models.iter().any(|id| id == model) {
+                (ProbeStatus::Ok, None, format!("{} models listed", models.len()))
             } else {
-                format!("model not among the {} listed", models.len())
-            };
-            (ProbeStatus::Ok, None, detail)
+                (ProbeStatus::Other, None, format!("model not among the {} listed", models.len()))
+            }
         }
         Ok(Err(error)) => {
             let detail = error.to_string();

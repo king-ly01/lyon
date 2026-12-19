@@ -234,7 +234,7 @@ def check(binary, server, mode):
             send('/forget persistent-note\r', 'plan 模式禁止修改记忆')
             send('/thinking off\r', 'thinking off ·')
             out = send('probe\r', None)
-            assert 'THOUGHT_PROBE' not in out and '○ Thought for ' in out and 'ANSWER_probe' in out
+            assert 'THOUGHT_PROBE' not in out and '▸ Thinking · ' in out and 'ANSWER_probe' in out
             req = server.requests[-1]
             assert req['model'] == 'beta' and req['reasoning_effort'] == 'high'
             assert json.loads((config / 'profiles.json').read_text())['profiles']['beta']['effort'] == 'high'
@@ -320,9 +320,9 @@ def check(binary, server, mode):
             send('/cd other\r', '工作目录：')
             send('/read note\r', 'NEW_ROOT')
             out = send('read-probe\r', None)
-            assert all(x in out for x in ('● Read note', '✓ Read note', 'ANSWER_1: NEW_ROOT'))
+            assert all(x in out for x in ('┌─ Read note', '╰─ Read note', '[ ✓ ·', 'ANSWER_1: NEW_ROOT')), out[-1200:]
             out = send('recall-probe\r', None)
-            assert 'ANSWER_1: persistent-note' not in out and '✓ Recall memory' in out
+            assert 'ANSWER_1: persistent-note' not in out and '╰─ Recall memory' in out and '[ ✓ ·' in out
             mock = root / 'mock.py'
             mock.write_text('''import json, sys, subprocess, time
 from pathlib import Path

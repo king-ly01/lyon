@@ -1841,16 +1841,22 @@ pub fn session_tmp_dir(workspace: &Path, session: &str) -> PathBuf {
 }
 
 /// Creates the session's directory below the workspace and returns it.
-pub fn create_session_tmp(workspace: &Path, session: &str) -> std::io::Result<PathBuf> {
+pub fn create_session_tmp(workspace: &Path, session: &str) -> Result<PathBuf> {
     let dir = session_tmp_dir(workspace, session);
-    std::fs::create_dir_all(&dir)?;
+    let parent = open_absolute_dir(workspace)?.child_or_create(".lyon-tmp")?;
+    #[cfg(unix)]
+    mkdirat(&parent.file, session_id(session).as_str(), Mode::RWXU)?;
+    #[cfg(windows)]
+    parent.mkdir(&session_id(session))?;
     Ok(dir)
 }
 
 /// Removes the session's directory below the workspace, for the end of a run whether it
 /// reached its limit or was interrupted. Nothing happens when the directory is gone.
 pub fn cleanup_session_tmp(workspace: &Path, session: &str) {
-    let _ = std::fs::remove_dir_all(session_tmp_dir(workspace, session));
+    if open_absolute_dir(workspace).and_then(|root| root.child(".lyon-tmp")).is_ok() {
+        let _ = std::fs::remove_dir_all(session_tmp_dir(workspace, session));
+    }
 }
 
 /// The variables a Unix child gets after `env_clear`: `HOME` and `USER` (from the password
@@ -2297,6 +2303,7 @@ mod tests {
             ),
         }
         let workspace = scratch.0.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
         let fallback = session_tmp_dir(&workspace, "s1");
         let env = unix_child_env(&no_parent_vars(), None, Some(&fallback));
         assert_eq!(
