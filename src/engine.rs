@@ -1378,7 +1378,7 @@ impl Engine {
         if !detached {
             if shell && !plan {
                 definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
-                definitions.push(json!({"type":"function","function":{"name":"manage_task","description":"List background tasks, get status and recent output, or kill a task. Supply task_id for status and kill.","parameters":{"type":"object","properties":{"action":{"enum":["list","status","kill"]},"task_id":{"type":"string"}},"required":["action"],"additionalProperties":false}}}));
+                definitions.push(json!({"type":"function","function":{"name":"manage_task","description":"List background tasks, get status and recent output, or kill a task. Supply task_id for status and kill.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","status","kill"]},"task_id":{"type":"string"}},"required":["action"],"additionalProperties":false}}}));
             }
             if self.tools.is_some() && !self.isolated_workspace {
                 if permits(levels.read, ask) {

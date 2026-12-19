@@ -1195,6 +1195,35 @@ pub struct Registry {
     timeout: Duration,
 }
 
+fn sanitize_tool_schema(schema: &Value) -> Value {
+    let mut obj = schema
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("type".into(), json!("object"));
+    for forbidden in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
+        obj.remove(forbidden);
+    }
+    if !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".into(), json!({}));
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object).cloned() {
+        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+            let filtered: Vec<Value> = req
+                .iter()
+                .filter(|v| v.as_str().is_some_and(|k| props.contains_key(k)))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                obj.remove("required");
+            } else {
+                obj.insert("required".into(), Value::Array(filtered));
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
 impl Registry {
     #[allow(dead_code)]
     pub async fn discover() -> Self {
@@ -1209,7 +1238,7 @@ impl Registry {
         self.tools
             .iter()
             .map(|(name, tool)| {
-                json!({"type":"function","function":{"name":name,"description":tool.description,"parameters":tool.schema}})
+                json!({"type":"function","function":{"name":name,"description":tool.description,"parameters":sanitize_tool_schema(&tool.schema)}})
             })
             .collect()
     }
@@ -1238,7 +1267,7 @@ impl Registry {
                     .eq_ignore_ascii_case(target)
             })
             .map(|(name, tool)| {
-                json!({"type":"function","function":{"name":name,"description":tool.description,"parameters":tool.schema}})
+                json!({"type":"function","function":{"name":name,"description":tool.description,"parameters":sanitize_tool_schema(&tool.schema)}})
             })
             .collect()
     }
@@ -1659,6 +1688,19 @@ impl RegistryCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_tool_schema_strips_forbidden_top_level_and_invalid_required() {
+        let dirty = json!({
+            "anyOf": [{"type": "object"}],
+            "properties": {"server": {"type": "string"}},
+            "required": ["server", "nonexistent"]
+        });
+        let clean = sanitize_tool_schema(&dirty);
+        assert_eq!(clean["type"], "object");
+        assert!(clean.get("anyOf").is_none());
+        assert_eq!(clean["required"], json!(["server"]));
+    }
+
     use super::*;
     use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
