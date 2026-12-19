@@ -1,4 +1,5 @@
 mod background;
+mod verification;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
@@ -92,8 +93,9 @@ const GREP_PREVIEW: usize = 3;
 const SHELL_PREVIEW: usize = 4;
 /// What `ask_question` reports when the user cancelled or no display could ask.
 const CANCELLED_QUESTION: &str = "user cancelled question";
-const READ_TOOLS: [&str; 5] = [
+const READ_TOOLS: [&str; 6] = [
     "read_file",
+    "view_image",
     "list_dir",
     "find_files",
     "grep_search",
@@ -385,7 +387,7 @@ fn shell_tokens(segment: &str) -> Vec<String> {
 /// Files a tool call reads: `read_file` directly, or the readers above through `shell`.
 fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
     let call = Call::parse(args);
-    if matches!(name, "read_file" | "grep_search") {
+    if matches!(name, "read_file" | "view_image" | "grep_search") {
         return call.text("path").map(|p| vec![ledger_path(p)]).unwrap_or_default();
     }
     if name != "shell" {
@@ -732,6 +734,7 @@ fn write_path_key(path: &str) -> Option<String> {
 fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
     let path = || shield(&one_line(call.text("path").unwrap_or(".")), key);
     match name {
+        "view_image" => labeled("View image", &path()),
         "read_file" => match read_range(call) {
             Some(range) => format!("Read {}:{}", path(), range),
             None => labeled("Read", &path()),
@@ -847,6 +850,7 @@ fn tool_summary(
     let size = || format!("{} bytes", output.len());
     let path = shield(&one_line(call.text("path").unwrap_or(".")), key);
     match name {
+        "view_image" => parts.push(labeled("View image", &path)),
         "read_file" => {
             parts.push(labeled("Read", &path));
             if output.is_empty() {
@@ -1035,6 +1039,9 @@ fn tool_summary(
 
 #[derive(Clone)]
 pub struct Engine {
+    verification: verification::Config,
+    vision: Option<Arc<Model>>,
+    review: Option<Arc<Model>>,
     local: Option<Local>,
     approvals: Option<mpsc::Sender<Approval>>,
     questions: Option<mpsc::Sender<Question>>,
@@ -1115,6 +1122,9 @@ impl Engine {
             return Err("jobs must be between 1 and Semaphore::MAX_PERMITS".into());
         }
         Ok(Self {
+            verification: verification::Config::default(),
+            vision: None,
+            review: None,
             local: None,
             approvals: None,
             questions: None,
@@ -1577,6 +1587,17 @@ impl Engine {
         }
     }
 
+    pub fn with_review_models(mut self, vision: Option<Model>, review: Option<Model>) -> Self {
+        self.vision = vision.map(Arc::new);
+        self.review = review.map(Arc::new);
+        self
+    }
+
+    pub fn with_verification(mut self, quality: &str, verify: &str) -> Self {
+        self.verification = verification::Config::new(quality, verify);
+        self
+    }
+
     pub fn with_max_tool_calls(mut self, limit: usize) -> Self {
         self.max_tool_calls = limit.clamp(16, 2000);
         self
@@ -1720,6 +1741,8 @@ impl Engine {
                 light["content"] = json!(stored);
                 head.push(light);
                 let write = TurnWrite {
+                    request: prompt.to_owned(),
+                    defer_body: false,
                     head,
                     persisted: user + 1,
                     revision: expected,
@@ -1800,10 +1823,15 @@ impl Engine {
             }
         }
         result?;
-        Ok(messages.last().unwrap()["content"]
+        let answer = messages.last().unwrap()["content"]
             .as_str()
             .unwrap_or_default()
-            .to_owned())
+            .to_owned();
+        // Publish the same scrubbed, committed answer for every verification exit.
+        if write.defer_body {
+            tx.send(Event::Delta(answer.clone())).await?;
+        }
+        Ok(answer)
     }
 
     async fn supervise<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -2037,6 +2065,35 @@ impl Engine {
         let key = self.inner.model.key.as_deref();
         let mut attachments = Vec::<Value>::new();
         let user = messages.len() - 1;
+        let request = turn.as_ref().map(|(_, w)| w.request.clone()).unwrap_or_default();
+        let mut check = if plan || detached { None } else { self.verification.start(&request) };
+        let defer_body = check.is_some();
+        if let Some((_, write)) = &mut turn {
+            write.defer_body = defer_body;
+        }
+        // Stable for this turn, never mutate the cached system prefix or stored prompt.
+        if let Some(vision) = self.vision.as_deref() {
+            let images = crate::context::image_urls(&messages[user]);
+            if !images.is_empty() {
+                let note = self.consult(vision, &request, "User-supplied images", &images, tx).await;
+                if let Some(gate) = &mut check {
+                    gate.vision_note(&note);
+                }
+                if let Some(parts) = messages[user]["content"].as_array_mut() {
+                    parts.retain(|p| p["type"] != "image_url");
+                    parts.push(json!({"type":"text", "text":note}));
+                }
+            }
+        }
+        if let Some(gate) = &mut check {
+            gate.availability(write, shell, web, permits(levels.read, ask) && self.max_read_calls != Some(0));
+            let content = &mut messages[user]["content"];
+            if let Some(parts) = content.as_array_mut() {
+                parts.push(json!({"type":"text", "text":gate.guide()}));
+            } else if let Some(text) = content.as_str() {
+                *content = json!(format!("{text}\n\n{}", gate.guide()));
+            }
+        }
         let mut window: Option<Vec<Value>> = None;
         let mut latest = user + 1;
         let mut summary_failed = false;
@@ -2143,7 +2200,7 @@ impl Engine {
                 shortened.extend_from_slice(&messages[latest..]);
                 window = Some(shortened);
             }
-            let assistant = {
+            let mut assistant = {
                 let _permit = self.inner.permits.acquire().await?;
                 let history = window.as_deref().unwrap_or(messages);
                 let mut attached;
@@ -2184,6 +2241,10 @@ impl Engine {
                                 tally_task
                                     .body_chars
                                     .fetch_add(text.len(), Ordering::Relaxed);
+                                // Count even a discarded draft for the reasoning timeout.
+                                if defer_body {
+                                    continue;
+                                }
                             }
                             Event::Thought(dur) => {
                                 thought_ms = thought_ms.saturating_add(dur.as_millis() as u64);
@@ -2298,7 +2359,23 @@ impl Engine {
                     .unwrap_or("")
                     .trim()
                     .is_empty();
-                let nudge = if step + 2 < MAX_STEPS && !plan {
+                let mut assessment = None;
+                if let Some(gate) = &mut check {
+                    let remaining = self.max_tool_calls.saturating_sub(call_ids.len());
+                    let review = self.review_check(gate, &request, tx).await;
+                    let retry = step + 2 < MAX_STEPS && gate.retry(remaining);
+                    if step + 1 < MAX_STEPS && (retry || review.is_some()) {
+                        let instruction = if retry {
+                            "补验：只填补缺失的证据或修复失败，遵守原要求和权限，不能执行则如实收尾。"
+                        } else {
+                            "仅总结已有证据、限制及未完成项，不再调用工具。"
+                        };
+                        assessment = Some(format!("{}\n{}\n{instruction}\n{}", gate.report(), gate.guide(), review.unwrap_or_default()));
+                    }
+                }
+                let nudge = if check.is_some() {
+                    assessment.as_deref()
+                } else if step + 2 < MAX_STEPS && !plan {
                     if empty_reply && reminded.insert("empty") {
                         Some("工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。")
                     } else if tasks_incomplete && reminded.insert("tasks") {
@@ -2324,6 +2401,9 @@ impl Engine {
                     None
                 };
                 if let Some(prompt_nudge) = nudge {
+                    if defer_body {
+                        filter_verification_body(&mut assistant, false);
+                    }
                     messages.push(assistant);
                     let reminder = json!({"role": "user", "content": prompt_nudge});
                     messages.push(reminder.clone());
@@ -2333,6 +2413,9 @@ impl Engine {
                     }
                     continue;
                 }
+                if let Some(gate) = &check {
+                    append_verification(&mut assistant, gate, Vec::new());
+                }
                 messages.push(assistant);
                 return Ok(());
             }
@@ -2341,6 +2424,11 @@ impl Engine {
                 let ledger_report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
                 // The engine cleans up itself; the wrap-up call spends no tool budget.
                 let cleanup = scratch.finish(tools.as_ref().and_then(Tools::session_tmp));
+                if let Some(gate) = &mut check {
+                    if let Some(review) = self.review_check(gate, &request, tx).await {
+                        messages.push(json!({"role":"user", "content":review}));
+                    }
+                }
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
@@ -2350,18 +2438,29 @@ impl Engine {
                 messages.push(wrap_prompt);
                 let wrap_history = prune_stale_tool_outputs_if_large(&messages, 256 * 1024);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
-                let mut wrap_msg = match model.complete_with_hint(wrap_eff, &[], tx, None).await {
+                let wrap = if defer_body {
+                    verified_wrap_up(&model, wrap_eff, tx).await
+                } else {
+                    model.complete_with_hint(wrap_eff, &[], tx, None).await
+                };
+                let mut wrap_msg = match wrap {
                     Ok((reply, _)) => reply,
                     Err(_) => {
                         let text = format!("已达到工具上限（{tool_limit} 次）。{ledger_report}\n可用 lyon -c -p \"继续\" 续跑。");
-                        tx.send(Event::Delta(text.clone())).await?;
+                        if !defer_body {
+                            tx.send(Event::Delta(text.clone())).await?;
+                        }
                         json!({"role":"assistant", "content":text})
                     }
                 };
-                if !cleanup.is_empty() {
+                if !defer_body && !cleanup.is_empty() {
                     tx.send(Event::Delta(format!("\n\n{}", cleanup.join("\n")))).await?;
                 }
-                append_report(&mut wrap_msg, &cleanup);
+                if let Some(gate) = &check {
+                    append_verification(&mut wrap_msg, gate, cleanup);
+                } else {
+                    append_report(&mut wrap_msg, &cleanup);
+                }
                 messages.push(wrap_msg);
                 return Ok(());
             }
@@ -2403,7 +2502,7 @@ impl Engine {
                 consecutive_read_calls = 0;
             } else if !plan && self.tools.as_ref().is_some_and(Tools::can_write) {
                 for (_, n, a) in &pending {
-                    if is_read_only_tool(n, a) {
+                    if is_read_only_tool(n, a) && !check.as_ref().is_some_and(|g| g.verification_call(n, a)) {
                         let count = seen_read_calls.entry((n.clone(), a.clone())).or_insert(0);
                         *count += 1;
                         consecutive_read_calls += 1;
@@ -2436,6 +2535,7 @@ impl Engine {
                 .enumerate()
                 .map(|(index, (id, _, _))| (id.clone(), index))
                 .collect();
+            let reserve = check.as_ref().map_or(RESERVE_CALLS, |g| g.reserve(tool_limit).max(RESERVE_CALLS));
             let refusals: Vec<Option<String>> = pending
                 .iter()
                 .enumerate()
@@ -2445,17 +2545,21 @@ impl Engine {
                     if read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
                         return Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请直接生成文件、运行验证或总结。"));
                     }
-                    if read && guard_on && budget_stage(used, tool_limit) == Some(BudgetStage::Block) {
+                    let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
+                    if !verifying && read && guard_on && budget_stage(used, tool_limit) == Some(BudgetStage::Block) {
                         return Some(format!("[lyon guard] 已用 {used}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即写入或验证，首次写入后恢复读取。"));
                     }
-                    if can_act && tool_limit.saturating_sub(used) <= RESERVE_CALLS && (read || reserve_refuses(name)) {
-                        return Some(format!("[lyon guard] 收尾预留：最后 {RESERVE_CALLS} 次仅允许写入、验证或清理。请完成后总结。"));
+                    if !verifying && can_act && tool_limit.saturating_sub(used) <= reserve && (read || reserve_refuses(name)) {
+                        return Some(format!("[lyon guard] 收尾预留：最后 {reserve} 次仅允许写入、验证或清理。请完成后总结。"));
                     }
                     read_calls += usize::from(read);
                     None
                 })
                 .collect();
             latest = messages.len();
+            if defer_body {
+                filter_verification_body(&mut assistant, false);
+            }
             messages.push(assistant);
             let read_preapproved = levels.read == Level::Allow
                 || session.is_some_and(|s| {
@@ -2481,8 +2585,11 @@ impl Engine {
                         .unwrap()
                         .contains(&(s.to_owned(), "write".to_owned()))
                 });
+            let text_only = !pending.iter().any(|(_, name, args)| {
+                name == "view_image" || name == "read_file" && Call::parse(args).text("path").is_some_and(crate::context::image_path)
+            });
             let is_parallel_read = |name: &str| -> bool {
-                self.hooks.is_empty()
+                self.hooks.is_empty() && (text_only || !matches!(name, "read_file" | "view_image"))
                     && (matches!(name, "read_tasks" | "recall_memory")
                         || (READ_TOOLS.contains(&name) && read_preapproved)
                         || (matches!(name, "web_fetch" | "web_search") && web_preapproved))
@@ -2541,7 +2648,9 @@ impl Engine {
                 let allowed = blocked.is_none()
                     && self
                         .authorize(session.unwrap_or_default(), &name, &args)
-                        .await;
+                        .await
+                    && (name != "browser" || call.text("action") != Some("screenshot")
+                        || (write && self.authorize(session.unwrap_or_default(), "write_file", &args).await));
                 let started = Instant::now();
                 let wal = if allowed
                     && let Some((session, revision)) = writer
@@ -2602,13 +2711,11 @@ impl Engine {
                             .await
                             .map(|saved| latest_tasks(&saved).unwrap_or(json!([])).to_string())
                     }
-                } else if name == "read_file"
-                    && call.0.get("start_line").is_none()
-                    && call.0.get("end_line").is_none()
+                } else if matches!(name.as_str(), "read_file" | "view_image")
                     && let Some(path) = call.text("path")
                     && let Some(workspace) = tools.as_ref()
                 {
-                    match crate::context::read_image(workspace, path) {
+                    match workspace.image_call(&name, &serde_json::from_str::<Value>(&args).unwrap_or_default()) {
                         Ok(Some((mime, data))) => {
                             if !key.is_some_and(|k| !k.is_empty() && data.contains(k)) {
                                 images.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}));
@@ -2754,7 +2861,7 @@ impl Engine {
                     self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
                     if succeeded
                         && let Some(track) = track
-                        && matches!(name.as_str(), "read_file" | "write_file" | "edit_file")
+                        && matches!(name.as_str(), "read_file" | "view_image" | "write_file" | "edit_file")
                         && let Some(path) = call.text("path")
                     {
                         self.touch(track, path).await;
@@ -2776,6 +2883,11 @@ impl Engine {
                 .map(|(_, name, args)| (name.clone(), canonical_json_str(args)))
                 .collect();
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
+            let mut batch_images = Vec::with_capacity(batch_signatures.len());
+            let mut record = |(ok, imgs)| {
+                batch_ok.push(ok);
+                batch_images.push(CallImages::append(&mut attachments, imgs));
+            };
             let mut pending_iter = pending.into_iter().peekable();
             while let Some(first) = pending_iter.next() {
                 if is_parallel_read(&first.1)
@@ -2799,9 +2911,8 @@ impl Engine {
                             .map(|(call, slot)| execute(call, None, history, slot)),
                     )
                     .await?;
-                    for (ok, imgs) in batches {
-                        batch_ok.push(ok);
-                        attachments.extend(imgs);
+                    for result in batches {
+                        record(result);
                     }
                 } else if let Some(first_path) = parallel_write_path(&first.1, &first.2)
                     && pending_iter.peek().is_some_and(|next| {
@@ -2829,20 +2940,26 @@ impl Engine {
                             .map(|(call, slot)| execute(call, None, history, slot)),
                     )
                     .await?;
-                    for (ok, imgs) in batches {
-                        batch_ok.push(ok);
-                        attachments.extend(imgs);
+                    for result in batches {
+                        record(result);
                     }
                 } else {
                     messages.push(Value::Null);
                     let (slot, history) = messages.split_last_mut().unwrap();
-                    let (ok, imgs) = execute(first, registry.as_deref(), history, slot).await?;
-                    batch_ok.push(ok);
-                    attachments.extend(imgs);
+                    record(execute(first, registry.as_deref(), history, slot).await?);
                 }
             }
             // The batch's tool results follow its assistant message in order.
             let results_at = latest + 1;
+            if let Some(gate) = &mut check {
+                for (i, ((name, args), ok)) in batch_signatures.iter().zip(&batch_ok).enumerate() {
+                    let output = messages[results_at + i]["content"].as_str().unwrap_or_default();
+                    let image = batch_images[i]
+                        .verification_url(&attachments, name, args, *ok)
+                        .and_then(verification::Picture::inspect);
+                    gate.observe(name, args, *ok, output, image.as_ref());
+                }
+            }
             if messages.len() == results_at + batch_signatures.len() {
                 let root = self.tools.as_ref().map(Tools::root_path);
                 annotate_edits(
@@ -2853,15 +2970,24 @@ impl Engine {
                     root,
                 );
             }
+            if !attachments.is_empty() && let Some(vision) = self.vision.as_deref() {
+                let urls = attachments.drain(..).filter_map(|p| p["image_url"]["url"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+                let note = self.consult(vision, &request, "Tool images in call order", &urls, tx).await;
+                if let Some(gate) = &mut check { gate.vision_note(&note); }
+                messages.push(json!({"role":"user", "content":note}));
+            }
             if let Some(note) = read_thrash_note {
                 messages.push(json!({"role": "user", "content": note}));
             }
             let remaining = tool_limit.saturating_sub(call_ids.len());
             if can_act
-                && reserve_active(remaining, tool_limit, verified_runs)
+                && (remaining <= reserve || reserve_active(remaining, tool_limit, verified_runs))
                 && reminded.insert("reserve")
             {
-                messages.push(json!({"role": "user", "content": reserve_prompt(remaining)}));
+                let note = check.as_ref().map_or_else(|| reserve_prompt(remaining), |gate| {
+                    format!("[lyon reserve] {remaining} calls left. Save changes, then verify. {} {}", gate.report(), gate.guide())
+                });
+                messages.push(json!({"role": "user", "content": note}));
             }
             let mut max_failed_repeat = 0usize;
             let mut steered = 0usize;
@@ -2946,7 +3072,12 @@ impl Engine {
             "本轮已达 {MAX_STEPS} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
         )});
         append_report(&mut summary, &scratch.finish(tools.as_ref().and_then(Tools::session_tmp)));
-        tx.send(Event::Delta(summary["content"].as_str().unwrap().to_owned())).await?;
+        if let Some(gate) = &mut check {
+            let _ = self.review_check(gate, &request, tx).await;
+            append_report(&mut summary, &[gate.report()]);
+        } else {
+            tx.send(Event::Delta(summary["content"].as_str().unwrap().to_owned())).await?;
+        }
         messages.push(summary);
         Ok(())
     }
@@ -3551,6 +3682,8 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
 /// messages up to the user prompt in their stored form, `messages[persisted..]` the
 /// rest; a checkpoint writes both and moves `persisted`.
 struct TurnWrite {
+    request: String,
+    defer_body: bool,
     head: Vec<Value>,
     persisted: usize,
     revision: crate::store::Revision,
@@ -3736,6 +3869,75 @@ fn reserve_prompt(remaining: usize) -> String {
 /// Whether the engine refuses `name` while the reserve applies.
 fn reserve_refuses(name: &str) -> bool {
     !RESERVE_TOOLS.contains(&name)
+}
+
+// Unlike regular steps the tool-limit summary has no thinking/tally tee.
+async fn verified_wrap_up(model: &Model, history: &[Value], tx: &Events) -> Result<(Value, Usage)> {
+    let (sink, mut rx) = mpsc::channel(32);
+    let complete = async move { model.complete_with_hint(history, &[], &sink, None).await };
+    let forward = async move {
+        while let Some(event) = rx.recv().await {
+            if !matches!(event, Event::Delta(_)) && tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::join!(complete, forward).0
+}
+
+// MCP calls can attach several images; even a successful read can attach none.
+struct CallImages(std::ops::Range<usize>);
+
+impl CallImages {
+    fn append(attachments: &mut Vec<Value>, imgs: Vec<Value>) -> Self {
+        let start = attachments.len();
+        attachments.extend(imgs);
+        Self(start..attachments.len())
+    }
+
+    fn verification_url<'a>(
+        &self,
+        attachments: &'a [Value],
+        name: &str,
+        args: &str,
+        ok: bool,
+    ) -> Option<&'a str> {
+        if !ok || !matches!(name, "view_image" | "read_file")
+            || !Call::parse(args).text("path").is_some_and(crate::context::image_path)
+        {
+            return None;
+        }
+        attachments[self.0.clone()].first()?["image_url"]["url"].as_str()
+    }
+}
+
+fn filter_verification_body(message: &mut Value, passed: bool) {
+    let Some(Value::String(text)) = message.get_mut("content") else {
+        return;
+    };
+    // Match ASCII tokens next to Chinese text, but not identifiers like PASSWORD or bypass.
+    static SUCCESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i-u:\bpass(?:ed)?\b|\ball (?:tests? |checks? )?(?:passed|complete|done)\b)",
+            r"|(?:全部|全都|所有)(?:测试|检查|任务|功能)?[均都]?已?(?:通过|完成)",
+            r"|(?:验收|验证|测试)已?通过",
+        ))
+        .unwrap()
+    });
+    // Match the model stream's control-character filtering before checking verdicts.
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    *text = text
+        .lines()
+        .filter(|line| !line.contains("[lyon verification]") && (passed || !SUCCESS.is_match(line)))
+        .collect::<Vec<_>>()
+        .join("\n");
+}
+
+fn append_verification(message: &mut Value, gate: &verification::Check, mut cleanup: Vec<String>) {
+    let report = gate.report();
+    filter_verification_body(message, report.starts_with("[lyon verification] PASS "));
+    cleanup.push(report);
+    append_report(message, &cleanup);
 }
 
 /// Adds the engine's cleanup lines to the end of the wrap-up summary.
@@ -4624,6 +4826,91 @@ mod tests {
             result
         });
         (task, events)
+    }
+
+    #[tokio::test]
+    async fn verification_hides_drafts_and_publishes_only_the_saved_answer() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("retry").await.unwrap();
+        let engine = fixture.engine(1, false)
+            .with_tools(Tools::new(&fixture.root, false, true).unwrap())
+            .with_permissions(Permissions { shell: Level::Allow, ..Permissions::default() })
+            .with_verification("standard", "code");
+        let (tx, mut rx) = mpsc::channel(16);
+        let session = id.clone();
+        let task = tokio::spawn(async move { engine.answer(&session, "verify code", tx).await });
+        fixture.request().await.answer_with_usage(
+            answer("草稿 PASS"), json!({"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}),
+        );
+        let retry = fixture.request().await;
+        assert!(retry.body.to_string().contains("补验"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Usage { .. })));
+        assert!(rx.try_recv().is_err());
+        retry.answer(answer("[lyon verification] PASS\n**Pass**\nAll game checks passed.\n全部通过\n全部完成！\n验收通过\n保留 bypass 和 PASS_COUNT\n缺少证据"));
+        let text = task.await.unwrap().unwrap();
+        assert!(text.starts_with("保留 bypass 和 PASS_COUNT\n缺少证据\n\n[lyon verification] UNVERIFIED"), "{text}");
+        let stored = fixture.store.load(&id).await.unwrap();
+        assert_eq!(stored.last().unwrap()["content"], text);
+        assert!(!stored.iter().any(|m| m["content"] == "草稿 PASS"));
+        assert_eq!(rx.recv().await, Some(Event::Delta(text)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn verification_gates_tool_limit_wrap_and_initial_vision_audit() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("wrap").await.unwrap();
+        let png = [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(), &[0u8; 48]].concat();
+        std::fs::write(fixture.root.join("shot.png"), png).unwrap();
+        let mut engine = fixture.engine(1, true)
+            .local(Tools::new(&fixture.root, false, false).unwrap())
+            .with_files(vec!["shot.png".into()])
+            .with_review_models(Some(fixture.model.clone()), None)
+            .with_verification("fast", "visual");
+        engine.max_tool_calls = 1;
+        let (task, events) = start_events(&engine, &id, "inspect");
+        let vision = fixture.request().await;
+        assert!(vision.body.to_string().contains("User-supplied images"));
+        vision.answer(answer("GAP: clipped"));
+        let mut first = call_as("a", "list_dir", json!({"path":"."}));
+        first["content"] = json!("PASS before tool");
+        fixture.request().await.answer(first);
+        fixture.request().await.answer(call_as("b", "list_dir", json!({"path":"."})));
+        let wrap = fixture.request().await;
+        assert!(wrap.body.to_string().contains("工具调用上限"));
+        wrap.answer(answer("PASS\n验收通过\n仍需检查"));
+        task.await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        let text = stored.last().unwrap()["content"].as_str().unwrap();
+        assert!(text.starts_with("仍需检查\n\n") && text.contains("[lyon verification] BLOCKED"), "{text}");
+        assert!(text.contains("unresolved review concerns"));
+        let events = events.lock().unwrap();
+        assert_eq!(tool_ends(&events).len(), 1);
+        let mut deltas = events.iter().filter(|e| e["type"] == "delta");
+        assert_eq!(deltas.next().unwrap()["text"], text);
+        assert!(deltas.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_turn_still_streams_model_deltas_verbatim() {
+        let fixture = Fixture::new();
+        let id = fixture.store.create("ordinary").await.unwrap();
+        let model = scripted(vec![("200 OK", "text/event-stream", sse(2).replace("word ", "PASS "))]);
+        let engine = Engine::new(model, fixture.store.clone(), None, 1).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.turn(&id, "hello", tx).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(rx.recv().await, Some(Event::Delta("PASS ".into())));
+        }
+    }
+
+    #[test]
+    fn genuine_pass_preserves_success_but_only_the_engine_can_supply_the_report() {
+        let mut gate = verification::Config::new("fast", "code").start("check").unwrap();
+        gate.observe("shell", r#"{"command":"cargo test"}"#, true, r#"{"status":0}"#, None);
+        let mut message = answer("PASS，全部通过\nAll game checks passed.\n[lyon verification] PASS (model)");
+        append_verification(&mut message, &gate, Vec::new());
+        assert_eq!(message["content"], format!("PASS，全部通过\nAll game checks passed.\n\n{}", gate.report()));
     }
 
     /// The `(name, summary, ok)` of every `tool_end` event, in order.
@@ -5920,6 +6207,28 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    #[test]
+    fn verification_only_uses_images_from_the_successful_read() {
+        let image = |url: &str| json!({"type":"image_url", "image_url":{"url":url}});
+        let mut attachments = Vec::new();
+        let mcp = CallImages::append(&mut attachments, vec![image("mcp1"), image("mcp2")]);
+        let empty = CallImages::append(&mut attachments, vec![]);
+        let read = CallImages::append(&mut attachments, vec![image("read")]);
+        let failed = CallImages::append(&mut attachments, vec![image("failed")]);
+        let view = CallImages::append(&mut attachments, vec![image("view")]);
+
+        let args = r#"{"path":"shot.png"}"#;
+        assert_eq!(mcp.verification_url(&attachments, "mcp__shot", args, true), None);
+        assert_eq!(empty.verification_url(&attachments, "view_image", args, true), None);
+        assert_eq!(read.verification_url(&attachments, "read_file", args, true), Some("read"));
+        assert_eq!(failed.verification_url(&attachments, "read_file", args, false), None);
+        assert_eq!(view.verification_url(&attachments, "view_image", args, true), Some("view"));
+        assert_eq!(
+            read.verification_url(&attachments, "read_file", r#"{"path":"notes.txt"}"#, true),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn image_attachments_reach_the_model_but_never_the_store() {
         let mut fixture = Fixture::new();
@@ -6684,6 +6993,7 @@ mod tests {
                 names,
                 [
                     "read_file",
+                    "view_image",
                     "list_dir",
                     "find_files",
                     "grep_search",

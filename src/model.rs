@@ -17,6 +17,15 @@ pub(crate) enum Api {
     Responses,
 }
 
+impl Api {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Responses => "responses",
+        }
+    }
+}
+
 const LIMIT: usize = 32 * 1024 * 1024;
 const LIST_LIMIT: usize = 2 * 1024 * 1024;
 #[cfg(not(test))]
@@ -262,7 +271,12 @@ fn quota_signal(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     [
         "quota",
-        "insufficient",
+        "insufficient_balance",
+        "insufficient balance",
+        "insufficient_credits",
+        "insufficient credits",
+        "insufficient_funds",
+        "insufficient funds",
         "account_restricted",
         "account restricted",
         "hard_limit_reached",
@@ -383,6 +397,30 @@ pub struct Model {
 }
 
 impl Model {
+    pub(crate) fn diagnostic_name(&self) -> String {
+        diagnostic_id(&self.name, self.key.as_deref())
+    }
+
+    pub(crate) fn diagnostic_profile(&self) -> String {
+        diagnostic_id(self.profile.as_deref().unwrap_or_default(), self.key.as_deref())
+    }
+
+    pub(crate) fn effective_api(&self) -> Api {
+        if self.api_fallback.load(std::sync::atomic::Ordering::Relaxed) {
+            Api::Chat
+        } else {
+            self.api
+        }
+    }
+
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.url == other.url && self.api == other.api && self.effective_api() == other.effective_api()
+    }
+
+    pub(crate) fn vision_id(&self) -> String {
+        probe_id(self.profile.as_deref().unwrap_or(""), &self.name, self.url.as_str(), self.api)
+    }
+
     pub(crate) fn set_api(&mut self, api: Api) {
         if self.api == api {
             return;
@@ -398,6 +436,7 @@ impl Model {
         };
         self.url.set_path(&format!("{trimmed}/{suffix}"));
         self.api = api;
+        self.api_fallback = Default::default();
     }
 
     pub fn new(base: &str, key: Option<String>, name: &str) -> Result<Self> {
@@ -564,6 +603,7 @@ impl Model {
         self.complete_with_hint(messages, tools, tx, None).await
     }
 
+    /// Shared transport for normal turns and the isolated image probe.
     pub(crate) async fn complete_with_hint(
         &self,
         messages: &[Value],
@@ -590,7 +630,7 @@ impl Model {
             history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
         let (mut api, mut url) = if self.api == Api::Responses
-            && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed)
+            && self.effective_api() == Api::Chat
             && let Some(prefix) = self.url.path().strip_suffix("/responses")
         {
             let mut chat_url = self.url.clone();
@@ -901,6 +941,31 @@ fn build_client(
     builder
         .build()
         .map_err(|_| "could not initialize model client".into())
+}
+
+/// Bind probe evidence to the request target without writing URLs or keys to disk.
+pub(crate) fn probe_id(profile: &str, model: &str, endpoint: &str, api: Api) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [profile, model, endpoint, api.label()] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn diagnostic_id(id: &str, key: Option<&str>) -> String {
+    if safe_id(id)
+        && !id.contains(['@', '?', '#', '=', '\\'])
+        && !id.contains("://")
+        && !id.starts_with(['/', '.'])
+        && !id.to_ascii_lowercase().starts_with("sk-")
+        && crate::progress::safe_line(id, key) == id
+    {
+        id.to_owned()
+    } else {
+        "[redacted]".to_owned()
+    }
 }
 
 fn safe_id(id: &str) -> bool {
@@ -2495,6 +2560,10 @@ mod tests {
                 "model HTTP 400: Invalid schema for function 'lookup': function must be an object (invalid_request_error)",
                 None,
             ),
+            ("model HTTP 400: insufficient parameters (invalid_request_error)", None),
+            ("model HTTP 400: insufficient_parameters", None),
+            ("model HTTP 400: insufficient_balance", Some(Switch::Quota)),
+            ("model HTTP 400: insufficient quota", Some(Switch::Quota)),
             ("model HTTP 404: The model `x` does not exist", None),
             ("model HTTP status 401", None),
             ("model HTTP 403: forbidden", None),

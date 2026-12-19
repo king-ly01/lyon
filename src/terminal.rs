@@ -8719,9 +8719,19 @@ mod tests {
         assert!(state.draft.len() <= 65_536);
         assert!(state.draft.is_char_boundary(state.draft.len()));
         let mut output = Screen::new(Vec::new(), true);
+        output.width = 120;
+        output.density = Density::Compact;
         user_line(&mut output, "test\x1b[2J").unwrap();
         assert!(output.writer.starts_with(b"\r\n\x1b[94m"));
         assert!(!output.writer.windows(4).any(|bytes| bytes == b"\x1b[2J"));
+
+        let mut rich = Screen::new(Vec::new(), true);
+        rich.width = 120;
+        rich.density = Density::Rich;
+        user_line(&mut rich, "test\x1b[2J").unwrap();
+        let text = String::from_utf8(rich.writer).unwrap();
+        assert!(text.contains("test[2J"));
+        assert!(!text.contains("\x1b[2J"));
     }
 
     #[test]

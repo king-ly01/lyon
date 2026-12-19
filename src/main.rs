@@ -24,6 +24,7 @@ mod telemetry;
 mod terminal;
 mod tools;
 mod update;
+mod vision;
 mod workflow;
 
 use clap::{Parser, ValueEnum};
@@ -149,6 +150,13 @@ impl Settings {
             .options(self)
             .with_files(self.files.clone())
             .with_hooks(self.hooks.clone());
+        let engine = if let Some(options) = VERIFICATION.get() {
+            engine
+                .with_review_models(options.vision.clone(), options.review.clone())
+                .with_verification(&options.quality, &options.verify)
+        } else {
+            engine
+        };
         let engine = match &self.agent {
             Some(agent) => engine.with_agent(Some(agent.clone())),
             None => engine,
@@ -187,7 +195,7 @@ fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
     name = "Lyon",
     version,
     about = "Lyon · Rust 终端与编程助手",
-    group = clap::ArgGroup::new("output_target").args(["prompt", "list_models"]).multiple(true)
+    group = clap::ArgGroup::new("output_target").args(["prompt", "list_models", "runtime_info"]).multiple(true)
 )]
 struct Args {
     #[command(subcommand)]
@@ -251,6 +259,18 @@ struct Args {
     base_url: Option<String>,
     #[arg(short, long, env = "LYON_RUST_MODEL")]
     model: Option<String>,
+    /// 视觉复核模型，按 profiles.json 解析 NAME 或 NAME/MODEL
+    #[arg(long, value_name = "MODEL")]
+    vision_model: Option<String>,
+    /// 独立审查模型，按 profiles.json 解析 NAME 或 NAME/MODEL
+    #[arg(long, value_name = "MODEL")]
+    review_model: Option<String>,
+    /// 验证深度
+    #[arg(long, default_value = "standard", value_parser = ["fast", "standard", "thorough"])]
+    quality: String,
+    /// 验证类型
+    #[arg(long, default_value = "auto", value_parser = ["auto", "game", "visual", "e2e", "code"])]
+    verify: String,
     /// API 协议模式（chat 或 responses），覆盖默认或配置文件设置
     #[arg(long, value_enum)]
     api: Option<ApiMode>,
@@ -269,8 +289,8 @@ struct Args {
     /// 允许 web_fetch 访问公网 HTTPS 页面；非交互模式必须显式开启
     #[arg(long)]
     allow_web: bool,
-    /// 授权读取、写入、Shell、web_fetch 和本地 MCP 工具
-    #[arg(long)]
+    /// 仅本进程跳过读写、Shell、web_fetch 和本地 MCP 审批；不关闭沙箱，plan 仍为只读
+    #[arg(long, visible_alias = "yolo")]
     dangerously_skip_permissions: bool,
     /// 推理强度；未指定时沿用配置文件保存的值，否则按模型推断
     #[arg(long, value_enum)]
@@ -287,26 +307,32 @@ struct Args {
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
     #[arg(long, requires = "prompt")]
     max_read_calls: Option<usize>,
+    /// 离线显示版本、模型、协议、执行器、权限和视觉实测状态，不发送请求
+    #[arg(long, conflicts_with_all = ["prompt", "batch", "list_models", "import", "list", "file"])]
+    runtime_info: bool,
     /// 非交互列出所有已配置与缓存的可用模型并退出；--output-format json 输出 JSON 数组，stream-json 每行一个对象
     #[arg(long)]
     list_models: bool,
-    /// 与 --list-models 一起使用：对每个配置的模型发起极小请求探测可用性（4 并发、各 8 秒超时）
+    /// 与 --list-models 一起使用：探测各配置的模型列表，或配合 --vision 实测识图
     #[arg(long, requires = "list_models")]
     probe: bool,
+    /// 与 --list-models --probe 一起使用，向各配置发送随机测试图片（可能计费）
+    #[arg(long, requires = "probe")]
+    vision: bool,
     /// -p 模式下主模型配额不可用或无法连接时依次改用的模型，逗号分隔；每项为 profiles.json 中的名称、`<profile>/<model_id>` 或主模型所属配置下的 model_id
     #[arg(long, value_name = "MODEL[,MODEL…]", requires = "prompt", conflicts_with = "batch")]
     fallback_model: Option<String>,
     /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
     #[arg(short = 'C', long = "cd")]
     workdir: Option<PathBuf>,
-    /// 单轮回答的输出格式；json 也可用于 --list-models
+    /// 单轮回答、--list-models 或 --runtime-info 的输出格式
     #[arg(long, value_enum, default_value = "text", requires = "output_target")]
     output_format: Output,
 }
 
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
     let mut selected = if let Some(profile) = &args.profile {
-        let mut model = profiles::resolve(profile)?;
+        let mut model = profiles::selection(args.runtime_info)?.named(profile)?;
         if let Some(base) = &args.base_url {
             model = model::Model::new(base, model.key.clone(), args.model.as_deref().unwrap_or(&model.name))?;
         } else if let Some(name) = &args.model {
@@ -316,13 +342,14 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
     } else {
         match (&args.base_url, &args.model) {
             (Some(base), Some(name)) => {
-                let mut model = model::Model::new(base, std::env::var("LYON_RUST_API_KEY").ok(), name)?;
+                let key = if args.runtime_info { None } else { std::env::var("LYON_RUST_API_KEY").ok() };
+                let mut model = model::Model::new(base, key, name)?;
                 // Without a profile the saved preference is the only thing above the default.
                 model.effort = profiles::preference().unwrap_or(Effort::None);
                 Some(model)
             }
-            (None, Some(name)) => Some(profiles::resolve_spec(name)?),
-            (None, None) => profiles::resolve_startup()?,
+            (None, Some(name)) => Some(profiles::selection(args.runtime_info)?.spec(name)?),
+            (None, None) => profiles::selection(args.runtime_info)?.startup()?,
             _ => return Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
         }
     };
@@ -333,6 +360,140 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
         });
     }
     Ok(selected)
+}
+
+fn selected_agent(name: &Option<String>) -> Result<Option<agents::Agent>> {
+    Ok(match name {
+        Some(name) => {
+            let global = agents::global_dir().ok();
+            let project = tools::Tools::new(&std::env::current_dir()?, false, false)?
+                .open_dir(".lyon/agents")
+                .ok();
+            let list = agents::load(global.as_deref(), project.as_ref())?;
+            let available: Vec<String> = list.iter().map(|agent| agent.name.clone()).collect();
+            let found = list
+                .into_iter()
+                .find(|agent| agent.name == *name)
+                .ok_or_else(|| {
+                    let available = if available.is_empty() {
+                        crate::t!("无").to_owned()
+                    } else {
+                        available.join(", ")
+                    };
+                    crate::i18n::render(
+                        "未找到自定义 Agent：{arg}（可用：{}）",
+                        &[&available],
+                        &[("arg", &name)],
+                    )
+                })?;
+            Some(found)
+        }
+        None => None,
+    })
+}
+
+// One invocation can rebuild the engine on model, agent, workspace or fallback changes.
+static VERIFICATION: std::sync::OnceLock<Verification> = std::sync::OnceLock::new();
+
+struct Verification {
+    vision: Option<model::Model>,
+    review: Option<model::Model>,
+    quality: String,
+    verify: String,
+}
+
+impl Verification {
+    fn resolve(vision: Option<&str>, review: Option<&str>, quality: String, verify: String, metadata_only: bool) -> Result<Self> {
+        let (vision, review) = if vision.is_some() || review.is_some() {
+            let config = profiles::selection(metadata_only)?;
+            (vision.map(|s| config.spec(s)).transpose()?, review.map(|s| config.spec(s)).transpose()?)
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            vision,
+            review,
+            quality,
+            verify,
+        })
+    }
+}
+
+fn runtime_info(args: &Args) -> Result<()> {
+    if let Some(dir) = &args.workdir {
+        std::env::set_current_dir(dir)?;
+    }
+    let mut overlay = permission_cli(args);
+    if !args.add_dir.is_empty() {
+        overlay.read = Some(permissions::Level::Allow);
+    }
+    let permissions = permissions::load(&std::env::current_dir()?.canonicalize()?, &overlay)?;
+    let mut primary = selected_model(args)?;
+    if let Some(name) = selected_agent(&args.agent)?.and_then(|agent| agent.model) {
+        primary = Some(profiles::selection(true)?.named(&name)?);
+    }
+    let options = Verification::resolve(
+        args.vision_model.as_deref(), args.review_model.as_deref(),
+        args.quality.clone(), args.verify.clone(), true,
+    )?;
+    let vision_model = options.vision.as_ref().or(primary.as_ref());
+    let status = vision_model.map(vision::cached).unwrap_or(vision::Status::Unknown);
+    let info = runtime_json(primary.as_ref(), &options, permissions, args.execution, status);
+    if args.output_format == Output::Text {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        println!("{info}");
+    }
+    Ok(())
+}
+
+fn runtime_json(
+    primary: Option<&model::Model>,
+    options: &Verification,
+    mut policy: permissions::Permissions,
+    execution: Execution,
+    status: vision::Status,
+) -> serde_json::Value {
+    if execution == Execution::Plan {
+        policy.mode = permissions::Mode::Plan;
+    }
+    let plan = policy.mode == permissions::Mode::Plan;
+    let mode = if plan { Execution::Plan } else { execution };
+    let sandbox = policy.effective_sandbox();
+    if sandbox == sandbox::SandboxPolicy::ReadOnly {
+        policy.write = permissions::Level::Deny;
+    }
+    let api = primary.map(|m| m.api.label());
+    let mutable = |level: permissions::Level| if plan { "deny" } else { level.label() };
+    let vision_model = options.vision.as_ref().or(primary);
+    #[cfg(unix)]
+    let shell = if platform::shell_is_bash() { "bash" } else { "sh" };
+    #[cfg(windows)]
+    let shell = "cmd.exe";
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": primary.map(model::Model::diagnostic_name),
+        "api": api,
+        "protocol": api,
+        "runtime": env!("CARGO_PKG_NAME"),
+        "executor": env!("CARGO_PKG_NAME"),
+        "shell": shell,
+        "mode": label(mode),
+        "sandbox": sandbox.label(),
+        "permissions": {
+            "read": policy.read.label(), "write": policy.write.label(),
+            "shell": mutable(policy.shell), "web": mutable(policy.web), "mcp": mutable(policy.mcp),
+        },
+        "quality": options.quality,
+        "verify": options.verify,
+        "vision_model": vision_model.map(model::Model::diagnostic_name),
+        "vision_api": vision_model.map(|m| m.api.label()),
+        "review_model": options.review.as_ref().map(model::Model::diagnostic_name),
+        "review_api": options.review.as_ref().map(|m| m.api.label()),
+        "vision": status.label(),
+        "vision_tested": status.tested(),
+        "vision_verified": status == vision::Status::Verified,
+    })
 }
 
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
@@ -361,11 +522,33 @@ fn permission_cli(args: &Args) -> permissions::Change {
 fn run() -> Result<()> {
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
+    if args.runtime_info {
+        return runtime_info(&args).map_err(|_| "无法读取运行配置，请检查模型、工作目录和权限设置".into());
+    }
     telemetry::spawn_daily_ping();
     // A `-p` run cannot type `/models`, so its quota errors name the flags instead.
     model::set_print_mode(args.prompt.is_some());
     if args.list_models {
         let json = matches!(args.output_format, Output::Json | Output::StreamJson);
+        if args.vision {
+            let results = runtime()?.block_on(profiles::probe_vision())?;
+            if args.output_format == Output::Json {
+                println!("{}", serde_json::Value::Array(results));
+            } else {
+                for row in results {
+                    if json {
+                        println!("{row}");
+                    } else {
+                        println!("{}\t{}\t{}\tvision: {}",
+                            row["profile"].as_str().unwrap_or_default(),
+                            row["model"].as_str().unwrap_or_default(),
+                            row["api"].as_str().unwrap_or_default(),
+                            row["vision"].as_str().unwrap_or_default());
+                    }
+                }
+            }
+            return Ok(());
+        }
         if args.probe {
             let results = runtime()?.block_on(profiles::probe_profiles())?;
             for result in &results {
@@ -592,33 +775,7 @@ fn run() -> Result<()> {
         },
         Err(_) => hooks::Hooks::default(),
     };
-    let agent = match &args.agent {
-        Some(name) => {
-            let global = agents::global_dir().ok();
-            let project = tools::Tools::new(&std::env::current_dir()?, false, false)?
-                .open_dir(".lyon/agents")
-                .ok();
-            let list = agents::load(global.as_deref(), project.as_ref())?;
-            let available: Vec<String> = list.iter().map(|agent| agent.name.clone()).collect();
-            let found = list
-                .into_iter()
-                .find(|agent| agent.name == *name)
-                .ok_or_else(|| {
-                    let available = if available.is_empty() {
-                        crate::t!("无").to_owned()
-                    } else {
-                        available.join(", ")
-                    };
-                    crate::i18n::render(
-                        "未找到自定义 Agent：{arg}（可用：{}）",
-                        &[&available],
-                        &[("arg", &name)],
-                    )
-                })?;
-            Some(found)
-        }
-        None => None,
-    };
+    let agent = selected_agent(&args.agent)?;
     let jobs = usize::from(args.jobs);
     let root = std::env::current_dir()?.canonicalize()?;
     let permissions = permissions::load(&root, &permission_cli)?;
@@ -645,6 +802,9 @@ fn run() -> Result<()> {
         agent,
         hooks,
     };
+    VERIFICATION.set(Verification::resolve(
+        args.vision_model.as_deref(), args.review_model.as_deref(), args.quality, args.verify, false,
+    )?).map_err(|_| "验证选项已初始化")?;
     let engine = settings.engine(&store)?;
     let mut chat = Chat {
         settings,
@@ -779,6 +939,26 @@ fn fallback_models(
         .collect())
 }
 
+fn fallback_vision<'a>(
+    primary: &model::Model,
+    fallbacks: &'a [model::Model],
+    options: Option<&Verification>,
+    cached: impl Fn(&model::Model) -> vision::Status,
+) -> Option<&'a model::Model> {
+    if fallbacks.is_empty()
+        || options.is_some_and(|options| options.vision.is_some())
+        || cached(primary) != vision::Status::Mismatch
+    {
+        return None;
+    }
+    fallbacks.iter().find(|candidate| {
+        candidate.profile == primary.profile
+            && candidate.same_endpoint(primary)
+            && candidate.name != primary.name
+            && cached(candidate) == vision::Status::Verified
+    })
+}
+
 /// The session on another model, the way `/models` switches it: the model's own effort
 /// comes along, and the `-p` job stays cancellable and under `--max-tool-calls`.
 fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> Result<Chat> {
@@ -803,8 +983,23 @@ fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
     let matches = |text: &str| {
         let text = if text.starts_with("<lyon-notes>\n") {
             text.split_once("</lyon-notes>\n\n").map_or(text, |(_, body)| body)
-        } else { text };
-        text.starts_with(prompt)
+        } else {
+            text
+        };
+        if text == prompt {
+            return true;
+        }
+        // Only context::annotate's explicit attachment lines may follow the prompt.
+        text.strip_prefix(prompt)
+            .and_then(|suffix| suffix.strip_prefix("\n\n"))
+            .is_some_and(|lines| {
+                !lines.is_empty() && lines.lines().all(|line| {
+                    line.strip_prefix("[image: ")
+                        .or_else(|| line.strip_prefix("[attached: "))
+                        .and_then(|path| path.strip_suffix(']'))
+                        .is_some_and(|path| !path.is_empty())
+                })
+            })
     };
     messages.iter().any(|message| {
         message["role"] == "user"
@@ -854,6 +1049,12 @@ async fn ask_with_fallback(
         chat.id = Some(chat.store.create(&title).await?);
     }
     loop {
+        // A switch builds a fresh engine. Only the remaining chain can supply its image reviewer.
+        let options = VERIFICATION.get();
+        if let Some(vision) = fallback_vision(&chat.engine.model(), &fallbacks, options, vision::cached) {
+            let review = options.and_then(|options| options.review.clone());
+            chat.engine = chat.engine.with_review_models(Some(vision.clone()), review);
+        }
         // A failure the next model may survive is reported by the turn that ends the run.
         let mut refused = None;
         let result = {
@@ -1491,6 +1692,79 @@ mod tests {
     }
 
     #[test]
+    fn print_vision_uses_only_verified_models_on_the_current_service_in_order() -> Result<()> {
+        use vision::Status;
+        let base = "https://example.org/v1";
+        let mut primary = model::Model::new(base, None, "main")?;
+        primary.profile = Some("local".into());
+        let named = |name: &str| {
+            let mut model = primary.clone();
+            model.name = name.into();
+            model
+        };
+        let mut other_profile = named("other-profile");
+        other_profile.profile = Some("remote".into());
+        let mut other_path = model::Model::new("https://example.org/v2", None, "other-path")?;
+        other_path.profile = primary.profile.clone();
+        let mut responses = named("responses");
+        responses.set_api(model::Api::Responses);
+        let chain = [
+            other_profile, other_path, responses, named("unknown"), named("backup"),
+            named("first"), named("second"),
+        ];
+        let cached = |model: &model::Model| match model.name.as_str() {
+            "main" | "backup" => Status::Mismatch,
+            "unknown" => Status::Unknown,
+            _ => Status::Verified,
+        };
+        let selected = fallback_vision(&primary, &chain, None, cached).unwrap();
+        assert_eq!(selected.name, "first");
+        assert!(fallback_vision(&chain[0], &chain[1..], None, cached).is_none());
+        let selected = fallback_vision(&chain[4], &chain[5..], None, cached).unwrap();
+        assert_eq!(selected.name, "first");
+        Ok(())
+    }
+
+    #[test]
+    fn print_vision_requires_a_mismatch_and_never_overrides_explicit_vision() -> Result<()> {
+        use vision::Status;
+        let primary = model::Model::new("https://example.org/v1", None, "main")?;
+        let chain = fallback_models(Some("backup"), &primary, Some("https://example.org/v1"), None, None)?;
+        for status in [Status::Unknown, Status::Verified, Status::Timeout, Status::Error] {
+            assert!(fallback_vision(&primary, &chain, None, |model| {
+                if model.name == "main" { status } else { Status::Verified }
+            }).is_none());
+        }
+        let mut options = Verification {
+            vision: None,
+            review: Some(primary.clone()),
+            quality: String::new(),
+            verify: String::new(),
+        };
+        let cached = |model: &model::Model| {
+            if model.name == "main" { Status::Mismatch } else { Status::Verified }
+        };
+        let selected = fallback_vision(&primary, &chain, Some(&options), cached).unwrap();
+        assert_eq!(selected.name, "backup");
+        options.vision = Some(primary.clone());
+        assert!(fallback_vision(&primary, &chain, Some(&options), |_| panic!("unexpected cache read")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_matches_only_the_stored_prompt_and_attachment_markers() {
+        use serde_json::json;
+        let user = |content: serde_json::Value| json!({"role":"user", "content":content});
+        for text in ["fix it", "fix\nmore", "fix\n\n[image: x]\nmore", "fix\n\n[other: x]"] {
+            assert!(!asks(&[user(json!(text))], "fix"));
+        }
+        assert!(!asks(&[json!({"role":"assistant","content":"fix"})], "fix"));
+        assert!(asks(&[user(json!("fix"))], "fix"));
+        let stored = "<lyon-notes>\nold\n</lyon-notes>\n\nfix\n\n[image: x]\n[attached: y]\n";
+        assert!(asks(&[user(json!([{"type":"text","text":stored}]))], "fix"));
+    }
+
+    #[test]
     fn print_turn_moves_to_the_fallback_model_on_a_quota_error() -> Result<()> {
         let (base, requests, handle) = serve(vec![
             (
@@ -1530,7 +1804,7 @@ mod tests {
     fn print_turn_keeps_a_request_error_for_the_main_model() -> Result<()> {
         let (base, requests, handle) = serve(vec![(
             "400 Bad Request",
-            br#"{"error":{"message":"Invalid schema for function 'lookup'","code":"invalid_request_error"}}"#.to_vec(),
+            br#"{"error":{"message":"Invalid schema for function 'lookup': insufficient parameters","code":"invalid_request_error"}}"#.to_vec(),
         )]);
         let (rt, chat, root) = print_chat(&base, "schema")?;
         let fallback = model::Model::new(&base, None, "backup")?;
@@ -1554,6 +1828,76 @@ mod tests {
         drop((chat, rt));
         std::fs::remove_dir_all(&root)?;
         handle.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn yolo_is_visible_and_keeps_plan_read_only() {
+        let help = Args::try_parse_from(["Lyon", "--help"]).err().unwrap().to_string();
+        assert!(help.contains("--yolo") && help.contains("仅本进程") && help.contains("不关闭沙箱"));
+        let parse = |flag| Args::try_parse_from(["Lyon", flag, "--mode", "plan"]).unwrap();
+        let overlay = permission_cli(&parse("--yolo"));
+        assert_eq!(overlay, permission_cli(&parse("--dangerously-skip-permissions")));
+        assert_eq!(overlay.sandbox, None);
+        let policy = permissions::Permissions::default().apply(&overlay);
+        assert_eq!(policy.mode, permissions::Mode::Plan);
+        assert_eq!(policy.effective_sandbox(), sandbox::SandboxPolicy::ReadOnly);
+        let opts = Verification::resolve(None, None, "standard".into(), "auto".into(), true).unwrap();
+        let info = runtime_json(None, &opts, policy, Execution::Plan, vision::Status::Unknown);
+        assert_eq!(info["permissions"]["read"], "allow");
+        for tool in ["shell", "write", "web", "mcp"] {
+            assert_eq!(info["permissions"][tool], "deny");
+        }
+    }
+
+    #[test]
+    fn runtime_info_reports_configuration_not_secrets_or_assumed_vision() -> Result<()> {
+        let args = Args::try_parse_from(["Lyon", "--runtime-info", "--output-format", "json"])?;
+        assert!(args.runtime_info && args.output_format == Output::Json);
+        assert_eq!((&*args.quality, &*args.verify), ("standard", "auto"));
+        let options = Verification::resolve(None, None, args.quality, args.verify, true)?;
+        let model = model::Model::without_proxy("https://example.org/private", Some("fixture-value".into()), "vision-pro")?;
+        let info = runtime_json(Some(&model), &options, permissions::Permissions::default(), Execution::Auto, vision::Status::Unknown);
+        assert_eq!(info["model"], "vision-pro");
+        assert_eq!(info["runtime"], "lyon-rust");
+        assert_eq!(info["executor"], env!("CARGO_PKG_NAME"));
+        assert_eq!(info["api"], "chat");
+        assert_eq!(info["protocol"], info["api"]);
+        assert_eq!(info["vision_verified"], false);
+        assert_eq!(info["vision_tested"], false);
+        assert!(!info.to_string().contains("example.org"));
+        assert!(!info.to_string().contains("fixture-value"));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_info_distinguishes_read_only_shell_from_plan() -> Result<()> {
+        let options = Verification::resolve(None, None, "standard".into(), "auto".into(), true)?;
+        let policy = permissions::Permissions {
+            write: permissions::Level::Allow,
+            shell: permissions::Level::Allow,
+            ..permissions::Permissions::default()
+        };
+        let report = |policy, execution| {
+            runtime_json(None, &options, policy, execution, vision::Status::Unknown)
+        };
+        let info = report(policy, Execution::Auto);
+        assert_eq!(info.get("protocol"), Some(&serde_json::Value::Null));
+        assert_eq!(info["permissions"]["write"], "allow");
+
+        let read_only = permissions::Permissions {
+            sandbox: sandbox::SandboxPolicy::ReadOnly,
+            ..policy
+        };
+        let info = report(read_only, Execution::Auto);
+        assert_eq!(info["sandbox"], "read-only");
+        assert_eq!(info["permissions"]["write"], "deny");
+        assert_eq!(info["permissions"]["shell"], "allow");
+
+        let info = report(policy, Execution::Plan);
+        assert_eq!(info["sandbox"], "read-only");
+        assert_eq!(info["permissions"]["write"], "deny");
+        assert_eq!(info["permissions"]["shell"], "deny");
         Ok(())
     }
 
@@ -1739,16 +2083,26 @@ mod tests {
     fn main_probe_flags_parse_only_with_their_partners() {
         let args = Args::try_parse_from(["Lyon", "--list-models", "--probe", "--output-format", "json"])
             .unwrap();
-        assert!(args.list_models && args.probe);
+        assert!(args.list_models && args.probe && !args.vision);
+        assert!(Args::try_parse_from(["Lyon", "--list-models", "--probe", "--vision"]).unwrap().vision);
         assert!(matches!(args.output_format, Output::Json));
         let args =
             Args::try_parse_from(["Lyon", "--list-models", "--output-format", "stream-json"]).unwrap();
         assert!(args.list_models && !args.probe);
         let args =
-            Args::try_parse_from(["Lyon", "-p", "hi", "--fallback-model", "backup/gpt"]).unwrap();
+            Args::try_parse_from(["Lyon", "-p", "hi", "--fallback-model", "backup/gpt",
+                "--quality", "thorough", "--verify", "visual", "--vision-model", "a/img", "--review-model", "b"]).unwrap();
+        assert_eq!((&*args.quality, &*args.verify), ("thorough", "visual"));
+        assert_eq!(args.vision_model.as_deref(), Some("a/img"));
+        assert_eq!(args.review_model.as_deref(), Some("b"));
         assert_eq!(args.fallback_model.as_deref(), Some("backup/gpt"));
         for rejected in [
             &["--probe"][..],
+            &["--list-models", "--vision"],
+            &["--vision", "--probe"],
+            &["--quality", "high"],
+            &["--verify", "none"],
+            &["--runtime-info", "-p", "hi"],
             &["--fallback-model", "backup"],
             &["--list-models", "--probe", "--output-format", "xml"],
             &["--output-format", "stream-json"],

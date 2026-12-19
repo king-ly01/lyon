@@ -386,11 +386,41 @@ impl BrowserSession {
     }
 
     async fn click(&mut self, selector: &str) -> crate::Result<String> {
+        const CLICK_POINT: &str = r#"selector => {
+            const el = document.querySelector(selector);
+            const blocked = ':disabled, [disabled], [aria-disabled="true" i], [inert], [hidden]';
+            if (!el || el.closest(blocked)) return null;
+            el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+            const style = getComputedStyle(el);
+            if (style.visibility !== 'visible' || style.pointerEvents === 'none') return null;
+            for (let node = el; node; node = node.parentElement) {
+                const s = getComputedStyle(node);
+                if (s.opacity === '0' || s.contentVisibility === 'hidden') return null;
+            }
+            const rect = el.getBoundingClientRect();
+            const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+            const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+            if (right <= left || bottom <= top) return null;
+            const x = (left + right) / 2, y = (top + bottom) / 2;
+            const hit = document.elementFromPoint(x, y);
+            return hit && el.contains(hit) && !hit.closest(blocked) ? {x, y} : null;
+        }"#;
         let sel_json = serde_json::to_string(selector)?;
-        let expr = format!(
-            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; el.click(); return true; }})()"
-        );
-        let found = self.eval_value(&expr).await?.as_bool().unwrap_or(false);
+        let point = self.eval_value(&format!("({CLICK_POINT})({sel_json})")).await?;
+        let found = if let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) {
+            for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+                self.send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": kind, "x": x, "y": y, "button": "left",
+                           "buttons": buttons, "clickCount": 1}),
+                    None,
+                )
+                .await?;
+            }
+            true
+        } else {
+            false
+        };
         Ok(json!({ "found": found, "selector": selector }).to_string())
     }
 
@@ -1294,6 +1324,40 @@ pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a launchable Chromium"]
+    async fn click_requires_a_hit_and_sends_trusted_mouse_events() {
+        let browser = super::Browser::new();
+        browser.eval(r#"
+            document.body.innerHTML = `
+                <button id=hidden hidden>hidden</button>
+                <div style="opacity:0"><button id=transparent>transparent</button></div>
+                <button id=disabled disabled>disabled</button>
+                <button id=aria aria-disabled=true>disabled</button>
+                <button id=none style="pointer-events:none">none</button>
+                <div style="position:relative">
+                    <button id=covered>covered</button><div style="position:absolute;inset:0"></div>
+                </div>
+                <div style="height:200vh"></div>
+                <button id=go><span>Go</span></button>`;
+            window.eventsSeen = [];
+            for (const type of ['mousedown', 'mouseup', 'click']) {
+                document.addEventListener(type, e => eventsSeen.push([e.type, e.isTrusted, e.target.tagName]));
+            }
+        "#).await.unwrap();
+        for selector in ["#missing", "#hidden", "#transparent", "#disabled", "#aria", "#none", "#covered", "#go"] {
+            let result = browser.click(selector).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+                serde_json::json!({"found": selector == "#go", "selector": selector})
+            );
+        }
+        assert_eq!(
+            browser.eval("window.eventsSeen").await.unwrap(),
+            r#"[["mousedown",true,"SPAN"],["mouseup",true,"SPAN"],["click",true,"SPAN"]]"#
+        );
+    }
 
     #[test]
     fn url_validation_blocks_private_and_non_http_unless_allowed() {

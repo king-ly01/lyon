@@ -1840,11 +1840,333 @@ pub fn session_tmp_dir(workspace: &Path, session: &str) -> PathBuf {
     workspace.join(".lyon-tmp").join(session_id(session))
 }
 
+#[cfg(target_os = "linux")]
+mod session_tmp {
+    use super::*;
+    use rustix::fs::{RenameFlags, ResolveFlags, openat2, renameat_with};
+    use std::{
+        collections::HashMap,
+        fs::Metadata,
+        io::Read,
+        sync::{LazyLock, Mutex},
+        time::{Duration, SystemTime},
+    };
+
+    const WEEK: Duration = Duration::from_secs(7 * 86_400);
+    const LIMIT: usize = 64;
+
+    // A reused inode alone must never let an old receipt authorize a new directory.
+    fn identity(meta: &Metadata) -> Result<String> {
+        let birth = meta.created()?.duration_since(SystemTime::UNIX_EPOCH)?;
+        Ok(format!(
+            "{}.{}.{}",
+            meta.dev(),
+            meta.ino(),
+            birth.as_nanos()
+        ))
+    }
+
+    fn owned(meta: &Metadata) -> bool {
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
+    }
+
+    struct Store {
+        dir: Dir,
+        scope: String,
+    }
+
+    impl Store {
+        fn open(config: &Path, workspace: &Path, root: &Dir, parent: &Dir) -> Result<Self> {
+            if config.starts_with(workspace) {
+                return Err("session receipts must be outside the workspace".into());
+            }
+            let root_meta = root.file.metadata()?;
+            let key = identity(&root_meta)?;
+            let scope = format!(
+                "lyon-session-v1 {key} {}",
+                identity(&parent.file.metadata()?)?
+            );
+            // Tests have their own private trust root below the sandbox's TMPDIR.
+            #[cfg(test)]
+            let (mut dir, parts) = (
+                open_absolute_dir(config.parent().ok_or("no fixture")?)?,
+                vec!["config"],
+            );
+            #[cfg(not(test))]
+            let (mut dir, parts) = (root_dir()?, absolute(config)?);
+            // Do not chmod existing configuration or accept a planted receipt directory.
+            let first_private = parts.len();
+            for (index, part) in parts
+                .into_iter()
+                .chain(["session-tmp-v1", &key])
+                .enumerate()
+            {
+                dir = match dir.child(part) {
+                    Ok(child) => child,
+                    Err(e) if missing(e.as_ref()) => {
+                        mkdirat(&dir.file, part, Mode::RWXU)?;
+                        dir.child(part)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let meta = dir.file.metadata()?;
+                if (meta.dev(), meta.ino()) == (root_meta.dev(), root_meta.ino())
+                    || (index >= first_private && !owned(&meta))
+                    || (meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw())
+                    || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+                {
+                    return Err(format!("untrusted config directory: {part}").into());
+                }
+            }
+            let meta = dir.file.metadata()?;
+            if meta.dev() != parent.file.metadata()?.dev() {
+                return Err("cannot privately stage session directories".into());
+            }
+            Ok(Self { dir, scope })
+        }
+
+        fn proof(&self, name: &str, child: &Metadata, file: &File) -> Result<String> {
+            Ok(format!(
+                "{} {name} {} {}\n",
+                self.scope,
+                identity(child)?,
+                identity(&file.metadata()?)?
+            ))
+        }
+
+        fn register(&self, id: &str, child: &Dir) -> Result<Receipt> {
+            let meta = child.file.metadata()?;
+            let pid = std::process::id();
+            let name = format!("{id}.{pid}.{}", meta.ino());
+            let dir = self.dir.reopen()?;
+            let file = self.dir.create_exclusive(&name)?;
+            let receipt = Receipt { dir, name, file };
+            receipt.file.try_lock()?;
+            (&receipt.file)
+                .write_all(self.proof(&receipt.name, &meta, &receipt.file)?.as_bytes())?;
+            Ok(receipt)
+        }
+
+        // mkdirat doesn't return an fd. Open the new directory in private before
+        // publishing it, so a racing workspace replacement can never get a receipt.
+        fn publish(&self, parent: &Dir, id: &str) -> Result<Dir> {
+            let tmp = temporary_name();
+            mkdirat(&self.dir.file, tmp.as_str(), Mode::RWXU)?;
+            let result = self.dir.child(&tmp).and_then(|child| {
+                move_new(&self.dir, &tmp, parent, id)?;
+                Ok(child)
+            });
+            if result.is_err() {
+                let _ = self.dir.rmdir(&tmp);
+            }
+            result
+        }
+
+        fn sweep(&self, parent: &Dir, now: SystemTime) -> Result<()> {
+            for entry in RawDir::read_from(&self.dir.file)?.take(LIMIT) {
+                let entry = entry?;
+                if entry.file_type() == FileType::RegularFile
+                    && let Ok(name) = entry.file_name().to_str()
+                {
+                    let _ = self.reap(parent, name, now);
+                }
+            }
+            Ok(())
+        }
+
+        fn reap(&self, parent: &Dir, name: &str, now: SystemTime) -> Result<()> {
+            let mut parts = name.split('.');
+            let id = parts.next().ok_or("missing session")?;
+            let pid: u32 = parts.next().ok_or("missing pid")?.parse()?;
+            if id != session_id(id) || !(1..=4_194_304).contains(&pid) {
+                return Ok(());
+            }
+            let Some((mut file, _)) = self.dir.open_file(name)? else {
+                return Ok(());
+            };
+            file.try_lock()?;
+            let meta = file.metadata()?;
+            let expired = |m: &Metadata| -> Result<bool> {
+                Ok(owned(m) && now.duration_since(m.created()?.max(m.modified()?))? >= WEEK)
+            };
+            if meta.len() > 512 || !expired(&meta)? {
+                return Ok(());
+            }
+            let child = subdir(parent, OsStr::new(id))?;
+            let meta = child.file.metadata()?;
+            if !expired(&meta)? || name != format!("{id}.{pid}.{}", meta.ino()) {
+                return Ok(());
+            }
+            let mut text = String::new();
+            Read::by_ref(&mut file)
+                .take(513)
+                .read_to_string(&mut text)?;
+            if text != self.proof(name, &meta, &file)?
+                || rustix::process::test_kill_process(Pid::from_raw(pid as i32).unwrap())
+                    != Err(Errno::SRCH)
+            {
+                return Ok(());
+            }
+            // A session owns the directory, not arbitrary children left in it.
+            for entry in RawDir::read_from(&child.file)?.take(3) {
+                if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                    return Ok(());
+                }
+            }
+            // Linux has no unlink-if-same-inode. Claim the name without overwriting
+            // anything, then compare against the still-open fd in private before rmdir.
+            if !same(parent, id, &child.file) || !same(&self.dir, name, &file) {
+                return Ok(());
+            }
+            let tmp = temporary_name();
+            move_new(parent, id, &self.dir, &tmp)?;
+            if same(&self.dir, &tmp, &child.file) && self.dir.rmdir(&tmp).is_ok() {
+                if same(&self.dir, name, &file) {
+                    self.dir.remove(name)?;
+                }
+            } else {
+                move_new(&self.dir, &tmp, parent, id)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn move_new(from: &Dir, old: &str, to: &Dir, new: &str) -> Result<()> {
+        Ok(renameat_with(
+            &from.file,
+            old,
+            &to.file,
+            new,
+            RenameFlags::NOREPLACE,
+        )?)
+    }
+
+    fn subdir(parent: &Dir, name: &OsStr) -> Result<Dir> {
+        let fd = openat2(
+            &parent.file,
+            name,
+            dir_flags(),
+            Mode::empty(),
+            ResolveFlags::NO_XDEV,
+        )?;
+        Ok(Dir { file: fd.into() })
+    }
+
+    fn same(parent: &Dir, name: &str, file: &File) -> bool {
+        let Ok(stat) = statat(&parent.file, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return false;
+        };
+        file.metadata()
+            .is_ok_and(|m| m.dev() == stat.st_dev && m.ino() == stat.st_ino)
+    }
+
+    struct Receipt {
+        dir: Dir,
+        name: String,
+        file: File,
+    }
+
+    impl Drop for Receipt {
+        fn drop(&mut self) {
+            if same(&self.dir, &self.name, &self.file) {
+                let _ = self.dir.remove(&self.name);
+            }
+        }
+    }
+
+    struct Active {
+        child: Dir,
+        receipt: Option<Receipt>,
+    }
+
+    // SessionTmp in tools keeps only a path. Pin the original inode until its Drop,
+    // even when private storage, birth times or cross-directory renames are unavailable.
+    static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, Active>>> = LazyLock::new(Mutex::default);
+
+    #[cfg(test)]
+    thread_local! {
+        // Never consult the user's config from unit tests, including tools' Drop tests.
+        pub(super) static FIXTURE: std::cell::RefCell<Option<(PathBuf, SystemTime)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn create(root: &Dir, parent: &Dir, id: &str, path: &Path) -> Result<()> {
+        #[cfg(not(test))]
+        let (config, now) = (config_root().ok(), SystemTime::now());
+        #[cfg(test)]
+        let (config, now) = FIXTURE.with_borrow(|f| match f {
+            Some((config, now)) => (Some(config.clone()), *now),
+            None => (None, SystemTime::now()),
+        });
+        let store = config
+            .and_then(|config| Store::open(&config, path.parent()?.parent()?, root, parent).ok());
+        if let Some(store) = &store
+            && same(root, ".lyon-tmp", &parent.file)
+        {
+            let _ = store.sweep(parent, now);
+        }
+        let active = if let Some(store) = store
+            && let Ok(child) = store.publish(parent, id)
+        {
+            let receipt = store.register(id, &child).ok();
+            Active { child, receipt }
+        } else {
+            mkdirat(&parent.file, id, Mode::RWXU)?;
+            Active {
+                child: parent.child(id)?,
+                receipt: None,
+            }
+        };
+        ACTIVE.lock().unwrap().insert(path.to_owned(), active);
+        Ok(())
+    }
+
+    pub(super) fn finish(path: &Path) {
+        let Some(active) = ACTIVE.lock().unwrap().remove(path) else {
+            return;
+        };
+        drop(active.receipt);
+        let id = path.file_name().unwrap().to_str().unwrap();
+        if let Ok(parent) = open_absolute_dir(path.parent().unwrap())
+            && same(&parent, id, &active.child.file)
+            && empty_live(&active.child, 0).is_ok()
+            && same(&parent, id, &active.child.file)
+        {
+            let _ = parent.rmdir(id);
+        }
+    }
+
+    // Only normal Drop clears the contents of its own live session. Never cross a mount.
+    fn empty_live(dir: &Dir, depth: usize) -> Result<()> {
+        if depth >= 64 {
+            return Err("session directory too deep".into());
+        }
+        for entry in RawDir::read_from(&dir.file)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            match unlinkat(&dir.file, name, AtFlags::empty()) {
+                Err(Errno::ISDIR) => {
+                    let child = subdir(dir, OsStr::from_bytes(name.to_bytes()))?;
+                    empty_live(&child, depth + 1)?;
+                    unlinkat(&dir.file, name, AtFlags::REMOVEDIR)?;
+                }
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Creates the session's directory below the workspace and returns it.
 pub fn create_session_tmp(workspace: &Path, session: &str) -> Result<PathBuf> {
     let dir = session_tmp_dir(workspace, session);
-    let parent = open_absolute_dir(workspace)?.child_or_create(".lyon-tmp")?;
-    #[cfg(unix)]
+    let root = open_absolute_dir(workspace)?;
+    let parent = root.child_or_create(".lyon-tmp")?;
+    #[cfg(target_os = "linux")]
+    session_tmp::create(&root, &parent, &session_id(session), &dir)?;
+    #[cfg(all(unix, not(target_os = "linux")))]
     mkdirat(&parent.file, session_id(session).as_str(), Mode::RWXU)?;
     #[cfg(windows)]
     parent.mkdir(&session_id(session))?;
@@ -1854,7 +2176,13 @@ pub fn create_session_tmp(workspace: &Path, session: &str) -> Result<PathBuf> {
 /// Removes the session's directory below the workspace, for the end of a run whether it
 /// reached its limit or was interrupted. Nothing happens when the directory is gone.
 pub fn cleanup_session_tmp(workspace: &Path, session: &str) {
-    if open_absolute_dir(workspace).and_then(|root| root.child(".lyon-tmp")).is_ok() {
+    #[cfg(target_os = "linux")]
+    session_tmp::finish(&session_tmp_dir(workspace, session));
+    #[cfg(not(target_os = "linux"))]
+    if open_absolute_dir(workspace)
+        .and_then(|root| root.child(".lyon-tmp"))
+        .is_ok()
+    {
         let _ = std::fs::remove_dir_all(session_tmp_dir(workspace, session));
     }
 }
@@ -2336,6 +2664,98 @@ mod tests {
         assert_eq!(odd, PathBuf::from("/w/.lyon-tmp/etc"));
         assert!(session_id("").starts_with('p'));
         assert!(session_id(&"x".repeat(100)).len() <= 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_tmp_reaps_only_proven_expired_empty_orphans() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::{
+            fs,
+            os::unix::{fs::symlink, process::ExitStatusExt},
+            time::SystemTime,
+        };
+        const CHILD: &str = "LYON_TEST_SESSION_TMP_CHILD";
+        let setup = |base: &Path, days: u64| {
+            let now = SystemTime::now() + Duration::from_secs(days * 86400);
+            session_tmp::FIXTURE.set(Some((base.join("config"), now)));
+            base.join("ws")
+        };
+        if let Some(base) = std::env::var_os(CHILD) {
+            let ws = setup(Path::new(&base), 0);
+            for id in ["expired", "swapped", "link", "busy", "copied", "lost"] {
+                create_session_tmp(&ws, id).unwrap();
+            }
+            kill_process(rustix::process::getpid(), Signal::KILL).unwrap();
+            unreachable!();
+        }
+        // TMPDIR may itself be inside a group-writable workspace.
+        let base = std::env::temp_dir().join(temporary_name());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let scratch = Scratch(base);
+        let ws = setup(&scratch.0, 6);
+        fs::create_dir(&ws).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::tests::session_tmp_reaps_only_proven_expired_empty_orphans",
+            ])
+            .env(CHILD, &scratch.0)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let records = fs::read_dir(scratch.0.join("config/session-tmp-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record = |id: &str| {
+            fs::read_dir(&records)
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{id}."))
+                })
+                .map(|e| e.path())
+        };
+        let path = |id: &str| session_tmp_dir(&ws, id);
+        create_session_tmp(&ws, "live").unwrap();
+        assert!(path("expired").exists(), "less than seven days");
+        assert!(record("live").is_some());
+        fs::rename(path("swapped"), path("saved")).unwrap();
+        fs::create_dir(path("swapped")).unwrap();
+        fs::set_permissions(path("swapped"), Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(path("link")).unwrap();
+        symlink(path("saved"), path("link")).unwrap();
+        fs::write(path("busy").join("user"), "keep").unwrap();
+        let copied = record("copied").unwrap();
+        fs::rename(&copied, scratch.0.join("original")).unwrap();
+        fs::copy(scratch.0.join("original"), &copied).unwrap();
+        fs::remove_file(record("lost").unwrap()).unwrap();
+        fs::create_dir(path("user")).unwrap();
+        fs::write(path("user").join(".lyon-owner"), "fake").unwrap();
+        setup(&scratch.0, 8);
+        assert!(create_session_tmp(&ws, "user").is_err());
+        assert!(!path("expired").exists() && record("expired").is_none());
+        for id in ["saved", "swapped", "live", "copied", "lost"] {
+            assert!(path(id).is_dir(), "{id}");
+        }
+        assert!(path("link").is_symlink());
+        assert!(path("busy").join("user").is_file());
+        assert!(path("user").join(".lyon-owner").is_file());
+        let nested = path("live").join("nested");
+        fs::create_dir(&nested).unwrap();
+        symlink(path("user"), nested.join("link")).unwrap();
+        cleanup_session_tmp(&ws, "live");
+        assert!(!path("live").exists() && record("live").is_none());
+        assert!(path("user").join(".lyon-owner").is_file());
+        session_tmp::FIXTURE.set(None);
     }
 
     #[test]

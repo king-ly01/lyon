@@ -312,7 +312,7 @@ fn has_file_ref(line: &str) -> bool {
 /// Whether a line carries something shaped like a credential: a `key=`, `token=` or
 /// `password` style mark, or a known key prefix such as `sk-`, each only where a word
 /// begins so `task-1` and `monkey=` stay.
-fn secret(line: &str) -> bool {
+pub(crate) fn secret(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     SECRET_MARKS
         .iter()
@@ -524,6 +524,10 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// The MIME type and magic-number check for an image extension, case-insensitive.
+pub(crate) fn image_path(path: &str) -> bool {
+    image_kind(path).is_some()
+}
+
 fn image_kind(path: &str) -> Option<(&'static str, ImageCheck)> {
     let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
     match extension.as_str() {
@@ -635,12 +639,12 @@ const WORKSPACE_GUIDE: &str = "\
 Lyon workspace guide:
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
-- To inspect a rendered image, a screenshot or any local picture (.png/.jpg/.jpeg/.webp/.gif), call read_file on the file and look at the picture itself. Do not print ASCII art of it with a script instead.
+- Inspect actual pixels with view_image (or read_file on the file) for local PNG/JPEG/WebP/GIF images. For games and visual work, launch the shipped app with production assets, exercise real player/user inputs through every relevant entry, capture fresh nonblank PNG screenshots and inspect them. Check layout, clipping, contrast, missing assets and resulting state. A test floor, direct scene construction, logs or ASCII art cannot replace this.
 - Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it, skip exploratory `ls`, `python3 --version`, or `read_tasks` on an empty first turn, and do not call read_file on files already attached in the user message. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
 - Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not retry rejected file tools; use `shell` when permitted or ask the user to attach the directory with `/add-dir <path>`.
 - Termination discipline: never stop with failing tests, unverified edits, or `pending`/`in_progress` items left in `update_tasks`. Conversely, if an external blocker (unreachable port, missing credential, upstream 403/503) is confirmed after 1-2 direct checks, stop immediately and report the exact blocker instead of looping.
 - Speed & minimal tokens: write clean, compact, idiomatic code with zero filler comments or verbose docstrings; keep new unit tests concise (~45-90 lines covering core paths and edge cases). For read-only reviews/audits, reply with a crisp numbered list (line, root cause, 1-3 line fix) and no essays.
-- Finish immediately on green: the instant all requirements are met and tests exit 0, stop. No extra review rounds, polish edits, or redundant re-runs—reply in at most 2 short lines (<= 40 words: files changed + test pass count). Never pipe test commands through `tail` or `head`.
+- Finish once the requested acceptance criteria have evidence. Green builds or unit tests alone do not establish runtime, end-to-end or visual success. Briefly report what changed, checks actually run and remaining gaps or blockers; never claim an unobserved pass. Never pipe test commands through `tail` or `head`.
 - Before implementing, read how similar code and existing tests in this repository are written (naming, structure, fixtures) and follow those conventions instead of inventing new ones.
 - Scope discipline: when a file is forbidden to modify or lies outside the authorized scope, stop and state exactly which point needs changing and why; never work around it with side paths, duplication, or indirect edits.
 - Never revert an edit you just made in the same turn. Settle the requirement first, then change the code once—no back-and-forth modifications.
@@ -1168,6 +1172,9 @@ pub(crate) fn scrub_images(messages: &mut [serde_json::Value], attached: &[Strin
     for message in messages {
         if message["role"] == "user" {
             continue;
+        }
+        if let Some(serde_json::Value::String(text)) = message.get_mut("lyon_thinking") {
+            *text = without_data_uris(text, attached);
         }
         match message.get_mut("content") {
             Some(serde_json::Value::String(text)) => *text = without_data_uris(text, attached),
@@ -2209,6 +2216,12 @@ mod tests {
         root.write("clip.webp", WEBP);
         root.write("notes.txt", "notes\n");
         root.write("fake.png", "not an image");
+        let ranged = serde_json::json!({"path":"shot.png","start_line":1,"end_line":3});
+        let view = serde_json::json!({"path":"shot.png"});
+        assert_eq!(tools.image_call("read_file", &ranged).unwrap(), tools.image_call("view_image", &view).unwrap());
+        for path in ["fake.png", "notes.txt", "../shot.png"] {
+            assert!(tools.image_call("view_image", &serde_json::json!({"path":path})).is_err());
+        }
         root.write("huge.jpg", vec![0xffu8; IMAGE_LIMIT + 1]);
         for sig in ["GIF87a", "GIF89a"] {
             root.write("anim.GIF", sig);
@@ -2562,7 +2575,8 @@ mod tests {
             "together in one turn instead of one per reply",
             "do not run list_dir or find_files first",
             "Prefer edit_file over write_file for an existing file",
-            "stop. No extra review rounds",
+            "Green builds or unit tests alone",
+            "Inspect actual pixels with view_image",
         ] {
             assert_eq!(out.matches(rule).count(), 1, "{rule}");
         }

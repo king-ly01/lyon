@@ -25,7 +25,7 @@ const MODEL_CACHE_MAX_MODELS: usize = 512;
 const PROBE_CACHE_FILE: &str = "model_probe.json";
 const PROBE_CACHE_LIMIT: u64 = 256 * 1024;
 /// How long a probe result stands in for a live check of the same profile and model.
-const PROBE_TTL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const PROBE_TTL_SECS: u64 = 24 * 60 * 60;
 const PROBE_CONCURRENCY: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -124,8 +124,20 @@ struct Profile {
     tmpdir: Option<String>,
 }
 
+impl Profile {
+    fn probe_id(&self, name: &str) -> String {
+        crate::model::probe_id(name, &self.model, &self.base_url, self.api_for(&self.model))
+    }
+
+    fn api_for(&self, model: &str) -> Api {
+        self.api.unwrap_or_else(|| {
+            if responses_model(model) { Api::Responses } else { Api::Chat }
+        })
+    }
+}
+
 #[derive(Default)]
-struct Config {
+pub(crate) struct Config {
     default: Option<String>,
     /// Last model switched to via `/models` or `/connect`; restored on next startup.
     last_profile: Option<String>,
@@ -197,30 +209,6 @@ pub fn default_name() -> Result<Option<String>> {
     Ok(load()?.default)
 }
 
-/// Resolves the startup model: prefers the last model the user switched to (if its
-/// profile still exists), falling back to the explicit `default` profile.
-pub fn resolve_startup() -> Result<Option<Model>> {
-    let config = load()?;
-    if let Some(profile) = &config.last_profile
-        && config.profiles.contains_key(profile)
-    {
-        let last_res = match &config.last_model {
-            Some(model_id) => config
-                .resolve_with_model(profile, model_id, credential)
-                .map(Some),
-            None => config.resolve(profile, credential).map(Some),
-        };
-        if last_res.is_ok() || config.default.is_none() {
-            return last_res;
-        }
-    }
-    config
-        .default
-        .as_deref()
-        .map(|name| config.resolve(name, credential))
-        .transpose()
-}
-
 /// Persists the last model switched to so the next launch restores it automatically.
 pub fn remember_last(profile_name: &str, model_name: &str) -> Result<()> {
     let path = config_path()?;
@@ -242,53 +230,96 @@ pub fn resolve(name: &str) -> Result<Model> {
     load()?.resolve(name, credential)
 }
 
-/// Resolves a profile name, `<profile>/<model_id>`, or a cached `<model_id>` belonging
-/// to a ready configured profile.
 pub fn resolve_spec(spec: &str) -> Result<Model> {
-    let config = load()?;
-    if config.profiles.contains_key(spec) {
-        return config.resolve(spec, credential);
-    }
-    if let Some((profile_name, model_id)) = spec.split_once('/')
-        && config.profiles.contains_key(profile_name)
-    {
-        return config.resolve_with_model(profile_name, model_id, credential);
-    }
-    let cache = load_model_cache();
-    let ordered: Vec<&String> = config
-        .default
-        .iter()
-        .chain(
-            config
-                .profiles
-                .keys()
-                .filter(|name| config.default.as_deref() != Some(name.as_str())),
-        )
-        .collect();
-    for profile_name in ordered {
-        let Some(profile) = config.profiles.get(profile_name) else {
-            continue;
-        };
-        if !ready(profile) {
-            continue;
+    load()?.spec(spec)
+}
+
+/// Inspect configured routing without consulting key files or credential variables.
+pub(crate) fn selection(metadata_only: bool) -> Result<Config> {
+    let mut config = load()?;
+    if metadata_only {
+        for profile in config.profiles.values_mut() {
+            profile.credential = None;
         }
-        let endpoint = normalize_endpoint_key(&profile.base_url);
-        if cache
-            .get(&endpoint)
-            .is_some_and(|entry| entry.models.iter().any(|id| id == spec))
+    }
+    Ok(config)
+}
+
+impl Config {
+    pub(crate) fn named(&self, name: &str) -> Result<Model> {
+        self.resolve(name, credential)
+    }
+
+    /// Resolves the startup model: prefers the last model the user switched to (if its
+    /// profile still exists), falling back to the explicit `default` profile.
+    pub(crate) fn startup(&self) -> Result<Option<Model>> {
+        if let Some(profile) = &self.last_profile
+            && self.profiles.contains_key(profile)
         {
-            return config.resolve_with_model(profile_name, spec, credential);
+            let last_res = match &self.last_model {
+                Some(model_id) => self
+                    .resolve_with_model(profile, model_id, credential)
+                    .map(Some),
+                None => self.resolve(profile, credential).map(Some),
+            };
+            if last_res.is_ok() || self.default.is_none() {
+                return last_res;
+            }
         }
+        self
+            .default
+            .as_deref()
+            .map(|name| self.resolve(name, credential))
+            .transpose()
     }
-    if let Some(default_name) = config.default.as_deref()
-        && config
-            .profiles
-            .get(default_name)
-            .is_some_and(ready)
-    {
-        return config.resolve_with_model(default_name, spec, credential);
+
+    /// Resolves a profile name, `<profile>/<model_id>`, or a cached `<model_id>` belonging
+    /// to a ready configured profile.
+    pub(crate) fn spec(&self, spec: &str) -> Result<Model> {
+        if self.profiles.contains_key(spec) {
+            return self.resolve(spec, credential);
+        }
+        if let Some((profile_name, model_id)) = spec.split_once('/')
+            && self.profiles.contains_key(profile_name)
+        {
+            return self.resolve_with_model(profile_name, model_id, credential);
+        }
+        let cache = load_model_cache();
+        let ordered: Vec<&String> = self
+            .default
+            .iter()
+            .chain(
+                self
+                    .profiles
+                    .keys()
+                    .filter(|name| self.default.as_deref() != Some(name.as_str())),
+            )
+            .collect();
+        for profile_name in ordered {
+            let Some(profile) = self.profiles.get(profile_name) else {
+                continue;
+            };
+            if !ready(profile) {
+                continue;
+            }
+            let endpoint = normalize_endpoint_key(&profile.base_url);
+            if cache
+                .get(&endpoint)
+                .is_some_and(|entry| entry.models.iter().any(|id| id == spec))
+            {
+                return self.resolve_with_model(profile_name, spec, credential);
+            }
+        }
+        if let Some(default_name) = self.default.as_deref()
+            && self
+                .profiles
+                .get(default_name)
+                .is_some_and(ready)
+        {
+            return self.resolve_with_model(default_name, spec, credential);
+        }
+        self.resolve(spec, credential)
     }
-    config.resolve(spec, credential)
 }
 
 /// The models a profile names as its fallbacks, each on the profile's own endpoint and
@@ -443,7 +474,7 @@ struct EndpointCache {
 
 type ModelCache = BTreeMap<String, EndpointCache>;
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .map(|d| d.as_secs())
@@ -794,6 +825,7 @@ impl ProbeStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeResult {
+    target: String,
     pub profile: String,
     pub model: String,
     pub status: ProbeStatus,
@@ -885,6 +917,62 @@ pub fn classify_error(message: &str) -> (ProbeStatus, Option<u16>) {
     (status, http)
 }
 
+/// Probe the image path itself. A model-list GET is neither necessary nor evidence.
+pub(crate) async fn probe_vision() -> Result<Vec<Value>> {
+    use crate::vision::{self, Status};
+    use futures_util::{StreamExt, stream};
+
+    let config = load()?;
+    let requests = config.profiles.iter().map(|(name, profile)| {
+        let target = config.named(name);
+        async move {
+            let mut updates = Vec::new();
+            let start = Instant::now();
+            let (mut model, status) = match target {
+                Ok(model) => {
+                    let status = vision::probe(&model).await;
+                    (model, status)
+                }
+                Err(_) => {
+                    // Invalidate previous evidence even when the profile cannot authenticate.
+                    let mut model = Model::configure(&profile.base_url, None, &profile.model,
+                        profile.no_proxy, profile.api_for(&profile.model))?;
+                    model.profile = Some(name.clone());
+                    (model, Status::Error)
+                }
+            };
+            let configured = model.api;
+            let actual = model.effective_api();
+            if actual != configured {
+                updates.push((model.vision_id(), Status::Unknown));
+                model.set_api(actual);
+            }
+            updates.push((model.vision_id(), status));
+            let row = json!({
+                "profile": model.diagnostic_profile(),
+                "model": model.diagnostic_name(),
+                "configured_api": configured.label(), "api": actual.label(),
+                "vision": status.label(), "vision_tested": status.tested(),
+                "vision_verified": status == Status::Verified,
+                "elapsed_ms": start.elapsed().as_millis() as u64,
+            });
+            Result::Ok((row, updates))
+        }
+    });
+    let mut probes = stream::iter(requests).buffered(PROBE_CONCURRENCY);
+    let mut rows = Vec::new();
+    let mut records = Vec::new();
+    while let Some(result) = probes.next().await {
+        let (row, updates) = result?;
+        rows.push(row);
+        records.extend(updates);
+    }
+    if !records.is_empty() && vision::save(&records).is_err() {
+        eprintln!("Lyon: 无法保存视觉探测结果");
+    }
+    Ok(rows)
+}
+
 /// Asks every configured profile's endpoint for its model list, four at a time and at
 /// most eight seconds each, and records the outcome in `model_probe.json`. A profile
 /// whose credential is missing counts as an authentication failure.
@@ -902,6 +990,7 @@ pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
                 ),
             }
         });
+        let target = profile.probe_id(name);
         let name = name.clone();
         let model = profile.model.clone();
         let base_url = profile.base_url.clone();
@@ -920,6 +1009,7 @@ pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
                 None => probe_endpoint(&base_url, None, no_proxy, &model).await,
             };
             ProbeResult {
+                target,
                 profile: name,
                 model,
                 status,
@@ -980,6 +1070,7 @@ fn save_probe_results_at(path: &Path, results: &[ProbeResult], now: u64) -> Resu
         records.insert(
             result.profile.clone(),
             json!({
+                "target": result.target,
                 "model": result.model,
                 "status": result.status.as_str(),
                 "http": result.http,
@@ -997,6 +1088,7 @@ fn save_probe_results_at(path: &Path, results: &[ProbeResult], now: u64) -> Resu
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProbeRecord {
+    target: String,
     model: String,
     status: ProbeStatus,
     probed_at: u64,
@@ -1022,7 +1114,8 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
         let Some(record) = value.as_object() else {
             continue;
         };
-        let (Some(model), Some(status), Some(probed_at)) = (
+        let (Some(target), Some(model), Some(status), Some(probed_at)) = (
+            record.get("target").and_then(Value::as_str),
             record.get("model").and_then(Value::as_str),
             record.get("status").and_then(Value::as_str).and_then(ProbeStatus::parse),
             record.get("probed_at").and_then(Value::as_u64),
@@ -1033,6 +1126,7 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
             cache.insert(
                 name.clone(),
                 ProbeRecord {
+                    target: target.into(),
                     model: model.into(),
                     status,
                     probed_at,
@@ -1068,7 +1162,8 @@ fn fresh_probe_ok_from(
             let record = cache.get(name)?;
             (record.status == ProbeStatus::Ok
                 && record.model == profile.model
-                && now.saturating_sub(record.probed_at) < PROBE_TTL_SECS)
+                && record.target == profile.probe_id(name)
+                && now.checked_sub(record.probed_at).is_some_and(|age| age < PROBE_TTL_SECS))
                 .then(|| (name.clone(), profile.model.clone()))
         })
         .collect();
@@ -1806,13 +1901,7 @@ impl Config {
             return Err("profile credential must be nonempty and valid for an HTTP header".into());
         }
         let chosen_model = model_override.unwrap_or(&profile.model);
-        let api = profile.api.unwrap_or_else(|| {
-            if responses_model(chosen_model) {
-                Api::Responses
-            } else {
-                Api::Chat
-            }
-        });
+        let api = profile.api_for(chosen_model);
         let mut model =
             Model::configure(&profile.base_url, key, chosen_model, profile.no_proxy, api)?;
         model.profile = Some(name.to_owned());
@@ -3829,6 +3918,7 @@ mod tests {
             ),
             ("model list timeout (20s)", (ProbeStatus::Timeout, None)),
             ("probe timeout (8s)", (ProbeStatus::Timeout, None)),
+            ("model HTTP 400: insufficient parameters", (ProbeStatus::Other, Some(400))),
             ("model list HTTP status 404", (ProbeStatus::Other, Some(404))),
             ("model list HTTP status 503", (ProbeStatus::Other, Some(503))),
             ("model HTTP 504: upstream timeout", (ProbeStatus::Other, Some(504))),
@@ -3837,6 +3927,7 @@ mod tests {
             assert_eq!(classify_error(message), expected, "{message}");
         }
         let line = ProbeResult {
+            target: String::new(),
             profile: "p".into(),
             model: "m".into(),
             status: ProbeStatus::Quota,
@@ -3870,6 +3961,7 @@ mod tests {
         }))
         .unwrap();
         let result = |profile: &str, model: &str, status| ProbeResult {
+            target: config.profiles[profile].probe_id(profile),
             profile: profile.into(),
             model: model.into(),
             status,
@@ -3906,6 +3998,12 @@ mod tests {
             vec![("alpha".to_owned(), "a".to_owned())]
         );
 
+        config.profiles.get_mut("alpha").unwrap().api = Some(Api::Responses);
+        assert!(fresh_probe_ok_from(&config, &cache, now, "zzz").is_empty());
+        let profile = config.profiles.get_mut("alpha").unwrap();
+        profile.api = Some(Api::Chat);
+        profile.base_url.push_str("/another");
+        assert!(fresh_probe_ok_from(&config, &cache, now, "zzz").is_empty());
         std::fs::write(&path, b"{not json").unwrap();
         assert!(load_probe_cache_at(&path).is_empty());
         std::fs::write(&path, b"{\"alpha\": {\"model\": \"a\", \"status\": \"fine\", \"probed_at\": 1}, \"beta\": {\"model\": 2}}").unwrap();

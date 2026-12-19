@@ -366,6 +366,12 @@ impl Tools {
                 json!(["path"]),
             ),
             (
+                "view_image",
+                "Inspect a local PNG, JPEG, WebP or GIF image (up to 4 MiB) within the opted-in root. Use for rendered screenshots, not text files.",
+                json!({"path":{"type":"string"}}),
+                json!(["path"]),
+            ),
+            (
                 "list_dir",
                 "List a directory within the opted-in root. Use '.' for the root.",
                 json!({"path":{"type":"string"}}),
@@ -454,7 +460,7 @@ impl Tools {
         args: &str,
     ) -> crate::Result<(String, Vec<FileChange>)> {
         let allowed = match name {
-            "read_file" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
+            "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
             "write_file" | "edit_file" | "apply_patch" => self.write,
             "shell" => self.shell,
             "web_fetch" | "web_search" | "browser" => self.web,
@@ -715,6 +721,11 @@ impl Tools {
             _ => (),
         }
         let raw_path = text("path");
+        if (tool == "view_image" || (tool == "read_file" && crate::context::image_path(raw_path)))
+            && let Some((mime, _)) = self.image_call(tool, args)?
+        {
+            return Ok((format!("Image {raw_path} ({mime})"), Vec::new()));
+        }
         let (dir, name) = self.parent(raw_path, false, tool != "edit_file")?;
         match tool {
             "edit_file" => {
@@ -764,6 +775,15 @@ impl Tools {
             }
             _ => Err("unknown tool".into()),
         }
+    }
+
+    pub(crate) fn image_call(&self, tool: &str, args: &Value) -> crate::Result<Option<(&'static str, String)>> {
+        validate(tool, args.as_object().ok_or("arguments must be an object")?)?;
+        let image = crate::context::read_image(self, args["path"].as_str().ok_or("missing path")?)?;
+        if tool == "view_image" && image.is_none() {
+            return Err("view_image requires a supported image file".into());
+        }
+        Ok(image)
     }
 
     fn edit(&self, dir: &Dir, name: &str, args: &Value) -> crate::Result<(String, Vec<u8>, Vec<u8>)> {
@@ -1602,7 +1622,7 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("full", Kind::Flag),
             ],
         ),
-        "list_dir" => (&["path"], &[]),
+        "list_dir" | "view_image" => (&["path"], &[]),
         "find_files" => (&["pattern"], &[]),
         "grep_search" => (
             &["query"],
@@ -1966,17 +1986,40 @@ impl Tools {
             }
             "eval" => self.browser.eval(args["js"].as_str().unwrap()).await,
             "screenshot" => {
+                if !self.write || self.sandbox == SandboxPolicy::ReadOnly {
+                    return Err("tool permission denied".into());
+                }
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
                     .unwrap_or("screenshot.png");
+                // Query the live page, not a model-supplied asset list. Return only a
+                // boolean, never resource URLs (which may contain signed parameters).
+                let resources = self.browser.eval(r#"(() => {
+                    const test = /(?:fixture|mock|test[-_]?floor|test[-_]?scene|harness|sandbox|placeholder|\/tests?\/|debug=)/i;
+                    const visual = /\.(?:png|jpe?g|webp|gif|svg|avif|glb|gltf|ktx2?)$/i;
+                    const auxiliary = /\.(?:woff2?|atlas|css)$/i;
+                    let loaded = false;
+                    for (const r of performance.getEntriesByType('resource')) {
+                        const path = r.name.split(/[?#]/, 1)[0];
+                        const isVisual = visual.test(path);
+                        if (!isVisual && !auxiliary.test(path)) continue;
+                        if (test.test(r.name) || r.responseStatus >= 400) return false;
+                        if (isVisual && r.responseStatus >= 200 && r.responseStatus < 300 &&
+                            r.decodedBodySize > 0) loaded = true;
+                    }
+                    return loaded && !test.test(location.href) && Array.from(document.images).every(i =>
+                        !i.getClientRects().length || (i.complete && i.naturalWidth > 0 && i.naturalHeight > 0));
+                })()"#).await.is_ok_and(|s| s == "true");
                 let png = self.browser.screenshot_png().await?;
                 let bytes = png.len();
                 let (dir, name) = self.parent(path, true, false)?;
                 let _lock = dir.lock()?;
                 let mode = dir.open_file(&name)?.map(|(_, mode)| mode);
                 dir.write(&name, &png, mode)?;
-                Ok(format!("Screenshot saved to {path} ({bytes} bytes)"))
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(&png);
+                Ok(format!("Screenshot saved to {path} ({bytes} bytes) production={resources} sha256={digest:x}"))
             }
             _ => Err("browser: unknown action".into()),
         }
@@ -2484,6 +2527,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a launchable Chromium"]
+    async fn screenshot_requires_a_successful_nonempty_visual_resource() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        for (asset, status, size, expected) in [
+            ("theme.css?name=x.png", 200, 300, false),
+            ("font.woff2", 200, 300, false),
+            ("scene.glb", 200, 0, false),
+            ("scene.glb", 404, 300, false),
+            ("tile.png", 0, 300, false),
+            ("placeholder.png", 200, 300, false),
+            ("tile.png?v=1", 200, 300, true),
+            ("scene.glb", 200, 300, true),
+        ] {
+            let entries = json!([
+                {"name":"base.css", "responseStatus":200, "decodedBodySize":80},
+                {"name":asset, "responseStatus":status, "decodedBodySize":size}
+            ]);
+            tools.browser.eval(&format!("performance.getEntriesByType = () => {entries}; true"))
+                .await.unwrap();
+            let result = tools.browser_call(&json!({"action":"screenshot"})).await.unwrap();
+            assert!(result.contains(&format!(" production={expected} sha256=")), "{asset}: {result}");
+        }
+    }
+
+    #[tokio::test]
     async fn permissions_are_independent_and_enforced() {
         let root = Root::new();
         for write in [false, true] {
@@ -2495,6 +2564,7 @@ mod tests {
                 assert_eq!(names(&tools), {
                     let mut expected = vec![
                         "read_file",
+                        "view_image",
                         "list_dir",
                         "find_files",
                         "grep_search",
@@ -4844,6 +4914,7 @@ mod tests {
             names(&root.tools(true, true).with_web(true)),
             [
                 "read_file",
+                "view_image",
                 "list_dir",
                 "find_files",
                 "grep_search",

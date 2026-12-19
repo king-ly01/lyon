@@ -1,0 +1,25 @@
+name: Browser check
+
+on:
+  push:
+    branches: [feat/lyon025]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run both Rust browser tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          LYON_CHROME_BIN="$(command -v google-chrome)"
+          export LYON_CHROME_BIN
+          cargo test --locked --bin lyon-rust requires_a -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/browser-tests.log"
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/browser-tests.log"

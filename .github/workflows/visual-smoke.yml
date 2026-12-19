@@ -1,0 +1,41 @@
+name: Visual MCP transport and browser smoke
+
+on:
+  push:
+    branches: [feat/lyon025]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install visual MCP dependencies and FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/visual-venv"
+          source "$RUNNER_TEMP/visual-venv/bin/activate"
+          python -m pip install -r extras/visual-mcp/requirements.txt
+          # Jammy's FFmpeg 4.4 lacks the fd: protocol required by server.py.
+          python -m pip install --only-binary=:all: imageio-ffmpeg==0.6.0
+          ffmpeg="$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
+          sudo install -m 0755 "$ffmpeg" /usr/bin/ffmpeg
+      - name: Exercise MCP stdio with sandboxed system Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          chrome="$(readlink -f "$(command -v google-chrome)")"
+          test -f "$chrome"
+          test -x "$chrome"
+          "$RUNNER_TEMP/visual-venv/bin/python" extras/visual-mcp/smoke.py --chromium "$chrome"

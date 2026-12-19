@@ -1,4 +1,4 @@
-# Lyon 0.24.1
+# Lyon 0.25.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -86,6 +86,29 @@ cargo test --locked
 
 无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
 
+### 运行信息、识图盲测与验证
+
+```sh
+./target/release/lyon-rust --runtime-info --output-format json
+./target/release/lyon-rust --list-models --probe --vision --output-format json
+./target/release/lyon-rust --profile local --vision-model images --review-model audit/model-id \
+  --quality thorough --verify game -p '检查游戏画面和输入响应'
+```
+
+`--runtime-info` 离线显示版本、模型、配置协议 `api`、执行器与 Shell、权限策略、沙箱、验证选项和视觉实测状态。它不请求模型、不读取密钥文件、不验证认证状态，也不输出端点、目录、环境变量或原始配置。`--mode plan` 下写入、Shell、联网和 MCP 均显示为 `deny`。权限级别不是操作成功的保证；非交互运行仍需显式授权。
+
+`--list-models --probe` 只检查模型列表。加 `--vision` 改为对每个已配置的 profile 发送一张现场生成的随机六位数字 PNG（最多 4 并发，每项限时 30 秒，可能计费），不上传工作区文件。答案不写入文字提示；只有完整读对才是 `vision=verified`，仅返回 200、接受图片或自称能识图都不算通过。`json` 输出数组，`stream-json` 每行一个对象。
+
+实测记录单独保存在数据目录的 `vision_probe.json`，按配置名、模型、端点和协议的组合摘要隔离，有效期 24 小时。显式盲测始终重测。若 Responses 回退至 Chat，只记录 Chat 的识图结果。`--runtime-info` 查询 `--vision-model`（未指定则为主模型）对应的缓存。`vision_tested` 表示拿到了可判定的回答，`vision_verified` 仅在答对时为真；`mismatch` 代表回答不匹配，`timeout`、`error`、`unknown` 分别表示超时、请求失败、没有有效记录。失败不证明模型不能识图，读对数字也不保证能胜任画面评审。
+
+`--vision-model` 和 `--review-model` 分别给视觉复核和独立审查指定模型，按 `-m` 的 profile 规则解析（推荐 `NAME` 或 `NAME/MODEL`），各自沿用所属配置的端点和协议。指定外部模型前请确认允许把待复核内容发给该服务。
+
+`-p` 未指定 `--vision-model` 且主模型的有效盲测记录为 `mismatch` 时，Lyon 只从显式授权的 fallback（`--fallback-model` 或 profile 的 `fallback`）中按配置顺序选择第一个与主模型同 profile、同端点、同协议且缓存为 `verified` 的模型做视觉复核，不额外探测。
+
+`--quality fast|standard|thorough` 默认 `standard`，`--verify auto|game|visual|e2e|code` 默认 `auto`；这些设置在主模型回退时保留，不扩大工具权限。
+
+`--verify game` 要求从两条实际入口分别启动并操作游戏，核对资源加载情况，打开并查看原始截图。报告应逐项说明通过、失败或受阻的状态，列出未实测的内容及原因；仅保存截图或检查日志不能判定画面通过。[可选视觉工具](extras/visual-mcp/README.md) 可辅助浏览器交互、截图和看图，MCP 本身不会自动授予 `PASS`。
+
 ### 长任务、续跑与预算
 
 `lyon -p "任务"` 启动时在 stderr 打印会话 ID。中断后在同一工作区运行 `lyon -s <ID> -p "继续"`，或用 `lyon -c -p "继续"` 恢复最近会话。工具批次执行后保存检查点；中断时仍在执行的外部操作应先核对结果。`--fallback-model a,b` 或 profile 的 `"fallback":["a","b"]` 可在配额耗尽或连续连接失败时按顺序接管同一会话。
@@ -104,7 +127,7 @@ cargo test --locked
 {"default":"direct","profiles":{"direct":{"base_url":"https://example.org/v1","model":"model-id","key_file":"~/.config/lyon-rust/token","no_proxy":true}}}
 ```
 
-顶层和单个 profile 还可设置 `env`（字符串映射，profile 覆盖顶层）和 `tmpdir`（可写目录，支持 `~/` 与 `{workspace}` 占位）：子 Shell、钩子和 MCP 进程启动时注入，`tmpdir` 同时设为 `TMPDIR`/`TMP`/`TEMP`；`PATH`、`HOME`、`TMPDIR` 等基础变量、`LYON_*` 和各 profile 的 `key_env` 不会被覆盖，目录不可写时忽略。示例：`{"env":{"PYTHONPATH":"{workspace}/.venv"},"tmpdir":"~/.cache/lyon-tmp","profiles":{...}}`。`lyon --list-models --probe` 对每个 profile 发起 `GET /models` 探测（4 并发、各 8 秒超时），输出 profile、模型、状态（ok/配额耗尽/鉴权失败/超时/其他 + HTTP 码），支持 `--output-format json`；结果缓存到数据目录（`$XDG_DATA_HOME/lyon-rust`）的 `model_probe.json`，24 小时内有效。`-p` 模式首个请求就因配额或鉴权失败时，会列出最近探测为 ok 的替代模型并提示 `-m <模型>` 或 `--fallback-model <模型>`（给出 `--fallback-model` 时直接改用该模型重试一次）。
+顶层和单个 profile 还可设置 `env`（字符串映射，profile 覆盖顶层）和 `tmpdir`（可写目录，支持 `~/` 与 `{workspace}` 占位）：子 Shell、钩子和 MCP 进程启动时注入，`tmpdir` 同时设为 `TMPDIR`/`TMP`/`TEMP`；`PATH`、`HOME`、`TMPDIR` 等基础变量、`LYON_*` 和各 profile 的 `key_env` 不会被覆盖，目录不可写时忽略。示例：`{"env":{"PYTHONPATH":"{workspace}/.venv"},"tmpdir":"~/.cache/lyon-tmp","profiles":{...}}`。`lyon --list-models --probe` 对每个 profile 发起 `GET /models` 探测（4 并发、各 8 秒超时），输出 profile、模型、状态（ok/配额耗尽/鉴权失败/超时/其他 + HTTP 码），支持 `--output-format json`；结果缓存到数据目录（`$XDG_DATA_HOME/lyon-rust`）的 `model_probe.json`，24 小时内有效。`-p` 模式首个请求就因配额或鉴权失败时，会列出最近探测为 ok 的替代模型并提示 `-m <模型>` 或 `--fallback-model <模型>`。普通参数错误（如 HTTP 400 `insufficient parameters`）不触发模型回退。
 
 ## 项目上下文和文件引用
 
@@ -173,7 +196,7 @@ cargo test --locked
 
 Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 起可限制截断文件。macOS 使用 Seatbelt，`read-only` 还禁止网络访问。Linux 和 macOS 的 `workspace-write` 不限制网络。沙箱初始化失败时，Lyon 拒绝启动命令。Windows Job Object 只能管理进程树，因此 Windows 上使用 Shell 需显式设置 `"sandbox": "off"`。
 
-`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--dangerously-skip-permissions` 把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
+`-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--yolo` 是 `--dangerously-skip-permissions` 的别名，仅本进程生效，不写入权限配置、不关闭沙箱，`--mode plan` 仍为只读。该选项把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
 
 | 参数 | 能力 |
 |---|---|
