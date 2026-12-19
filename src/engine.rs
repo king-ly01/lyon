@@ -1424,13 +1424,9 @@ impl Engine {
                 // Zero-spawn lazy MCP: do not launch stdio MCP subprocesses until load_mcp_tools is called!
                 mcp_lazy_available = true;
                 let summary = configured.join(", ");
-                definitions.push(definition(
-                    "load_mcp_tools",
-                    &format!(
-                        "Load MCP tools from a server on demand (saves startup time, RAM, and context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
-                    ),
-                    json!({"server": {"type": "string", "description": "MCP server name"}}),
-                ));
+                definitions.push(load_mcp_tools_definition(&format!(
+                    "Load MCP tools from a server on demand (saves startup time, RAM, and context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
+                )));
             } else if !configured.is_empty() {
                 let mcp = self.inner.mcp.get_for_workspace(mcp_workspace.as_deref()).await;
                 {
@@ -1447,13 +1443,9 @@ impl Engine {
                         definitions.extend(locked.definitions());
                     } else {
                         let summary = locked.server_summary();
-                        definitions.push(definition(
-                            "load_mcp_tools",
-                            &format!(
-                                "Load MCP tools from a server on demand (saves context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
-                            ),
-                            json!({"server": {"type": "string", "description": "MCP server name"}}),
-                        ));
+                        definitions.push(load_mcp_tools_definition(&format!(
+                            "Load MCP tools from a server on demand (saves context tokens). Available MCP servers: {summary}. Pass the server name to enable its tools."
+                        )));
                     }
                 }
                 registry = Some(mcp);
@@ -2789,6 +2781,24 @@ pub(crate) fn latest_tasks(history: &[Value]) -> Option<Value> {
     None
 }
 
+fn load_mcp_tools_definition(description: &str) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "load_mcp_tools",
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name"}
+                },
+                "required": ["server"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 fn definition(name: &str, description: &str, properties: Value) -> Value {
     json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":["tasks"],"additionalProperties":false}}})
 }
@@ -2816,6 +2826,21 @@ fn tool_calls(message: &Value) -> Result<&[Value]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn load_mcp_tools_schema_is_valid_for_responses_api() {
+        let def = load_mcp_tools_definition("Load MCP tools");
+        let params = &def["function"]["parameters"];
+        assert_eq!(params["type"], "object");
+        for forbidden in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
+            assert!(params.get(forbidden).is_none(), "forbidden top-level key: {forbidden}");
+        }
+        let props = params["properties"].as_object().unwrap();
+        for req in params["required"].as_array().unwrap() {
+            let key = req.as_str().unwrap();
+            assert!(props.contains_key(key), "required key {key} missing from properties");
+        }
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
