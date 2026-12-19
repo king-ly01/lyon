@@ -643,14 +643,20 @@ impl Picker {
     fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
         let items = choices
             .into_iter()
-            .map(|(name, detail)| Choice {
-                note: if Some(name.as_str()) == current {
-                    crate::t!("[当前] {detail}", detail = detail)
-                } else {
-                    detail
-                },
-                label: name.clone(),
-                key: name,
+            .map(|(name, detail)| {
+                let display_label = name
+                    .split_once('/')
+                    .map(|(_, model_id)| model_id.to_owned())
+                    .unwrap_or_else(|| name.clone());
+                Choice {
+                    note: if Some(name.as_str()) == current {
+                        crate::t!("[当前] {detail}", detail = detail)
+                    } else {
+                        detail
+                    },
+                    label: display_label,
+                    key: name,
+                }
             })
             .collect();
         Self {

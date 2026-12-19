@@ -303,19 +303,22 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<(String, Str
             }
         }
     }
+    let multi_endpoint = rep_by_endpoint.len() > 1;
     for (endpoint, (profile_name, profile)) in rep_by_endpoint {
         let Some(entry) = cache.get(&endpoint) else {
             continue;
         };
         let host_label = host(&profile.base_url);
+        let detail = if multi_endpoint {
+            format!("{host_label} · {profile_name}")
+        } else {
+            host_label.clone()
+        };
         for model_id in &entry.models {
             if seen_models.contains(&(endpoint.clone(), model_id.clone())) {
                 continue;
             }
-            out.push((
-                format!("{profile_name}/{model_id}"),
-                format!("{profile_name} · {host_label}"),
-            ));
+            out.push((format!("{profile_name}/{model_id}"), detail.clone()));
         }
     }
     out
