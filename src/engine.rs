@@ -1037,6 +1037,27 @@ fn tool_summary(
     (parts.join(" · "), ok, protect(preview, key))
 }
 
+#[derive(Default)]
+struct RunningAgents {
+    next_id: u64,
+    titles: BTreeMap<u64, String>,
+}
+
+struct RunningAgent<'a> {
+    registry: &'a std::sync::Mutex<RunningAgents>,
+    id: u64,
+}
+
+impl Drop for RunningAgent<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .titles
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     verification: verification::Config,
@@ -1057,6 +1078,7 @@ pub struct Engine {
     tools: Option<Tools>,
     commit: Option<Arc<AtomicU8>>,
     cancel: Arc<Notify>,
+    running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
     max_tool_calls: usize,
@@ -1137,6 +1159,7 @@ impl Engine {
             tools,
             commit: None,
             cancel: Arc::new(Notify::new()),
+            running_agents: None,
             status: None,
             compact_bytes: 0,
             agents: 0,
@@ -1583,8 +1606,32 @@ impl Engine {
         Self {
             commit: Some(Arc::new(AtomicU8::new(RUNNING))),
             cancel: Arc::new(Notify::new()),
+            running_agents: Some(Arc::default()),
             ..self.clone()
         }
+    }
+
+    fn track_agent(&self, title: &str) -> Option<RunningAgent<'_>> {
+        let registry = self.running_agents.as_deref()?;
+        let mut agents = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = agents.next_id;
+        agents.next_id += 1;
+        agents.titles.insert(id, title.to_owned());
+        Some(RunningAgent { registry, id })
+    }
+
+    /// Live subagents of this job, in start order, including duplicate titles.
+    pub(crate) fn running_agent_titles(&self) -> Vec<String> {
+        let Some(registry) = &self.running_agents else {
+            return Vec::new();
+        };
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .titles
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn with_review_models(mut self, vision: Option<Model>, review: Option<Model>) -> Self {
@@ -3459,10 +3506,12 @@ impl Engine {
                 let number = index + 1;
                 let task = task.as_str().unwrap_or_default();
                 let started = Instant::now();
+                let title = shield(first_line(task), key);
+                let _running = self.track_agent(&title);
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
                     name: "subagent".into(),
-                    title: format!("Subagent #{number}: {}", shield(first_line(task), key)),
+                    title: format!("Subagent #{number}: {title}"),
                 })
                 .await?;
                 let instructions = if writable {
@@ -7025,6 +7074,59 @@ mod tests {
         }
         assert!(text.contains("Subagent 1 completed"));
         assert!(!text.contains("research A"));
+    }
+
+    #[tokio::test]
+    async fn running_agent_titles_follow_live_delegates_per_job() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("first session").await.unwrap();
+        let other_id = fixture.store.create("second session").await.unwrap();
+        let base = fixture.engine(4, false).configured(0, 2);
+        let job = base.cancellable_job();
+        let turn = start(&job, &id, "parent");
+        let parent = fixture.request().await;
+        assert!(job.running_agent_titles().is_empty());
+        parent.answer(call("delegate", json!({"tasks":["zulu\ndetails", "alpha"]})));
+        let a = fixture.request().await;
+        let b = fixture.request().await;
+        // HTTP arrival order need not match the order in which the agents started.
+        let (first, second) = if a.body["messages"][1]["content"] == "alpha" {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        assert_eq!(job.running_agent_titles(), ["zulu", "alpha"]);
+        assert!(base.running_agent_titles().is_empty());
+
+        let other = job.cancellable_job();
+        assert!(other.running_agent_titles().is_empty());
+        let cancelled = start(&other, &other_id, "other parent");
+        fixture
+            .request()
+            .await
+            .answer(call("delegate", json!({"tasks":["same\nA", "same\nB"]})));
+        let pending = (fixture.request().await, fixture.request().await);
+        assert_eq!(other.running_agent_titles(), ["same", "same"]);
+        assert_eq!(job.running_agent_titles(), ["zulu", "alpha"]);
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        assert!(other.running_agent_titles().is_empty());
+        drop(pending);
+
+        second.answer(answer("second result"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while job.running_agent_titles().len() == 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(job.running_agent_titles(), ["zulu"]);
+        first.answer(answer("first result"));
+        let parent = fixture.request().await;
+        assert!(job.running_agent_titles().is_empty());
+        parent.answer(answer("done"));
+        turn.await.unwrap().unwrap();
     }
 
     #[tokio::test]

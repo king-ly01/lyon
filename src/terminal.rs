@@ -327,6 +327,7 @@ struct State {
     history_at: Option<usize>,
     saved_draft: String,
     status: String,
+    running_agent_titles: Vec<String>,
     idle: String,
     search: Option<Search>,
     picker: Option<Picker>,
@@ -5399,6 +5400,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         redraw |= state.show_update(
             running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending(),
         );
+        let titles = running
+            .as_ref()
+            .map(|active| active.job.running_agent_titles())
+            .unwrap_or_default();
+        redraw |= state.set_running_agent_titles(titles);
         if redraw {
             if running.is_none() {
                 let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
@@ -5453,6 +5459,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             state.scroll = None;
             out.held = false;
             repaint(&mut out, &mut state)?;
+        } else if let Event::Resize(cols, _) = event {
+            out.width = usize::from(cols.max(1));
+            out.plain_draft = out.plain_draft.min(out.width - 1);
         }
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
@@ -7183,6 +7192,10 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
         let draft = clip(&draft, out.width.saturating_sub(3));
         write!(out, "\r› {draft}")?;
         out.plain_draft = 2 + draft.width();
+    } else if !state.running_agent_titles.is_empty() {
+        let divider = state.input_divider(out.width.saturating_sub(1), false);
+        write!(out, "\r{divider}")?;
+        out.plain_draft = divider.width();
     } else {
         let status = clip(&state.status, out.width.saturating_sub(1));
         write!(out, "\r{status}")?;
@@ -7216,6 +7229,89 @@ fn title_text(status: &str) -> String {
         .replace(['\n', '\t'], " ")
         .replace(['\x07', '\x1b'], "");
     format!("Lyon · {status}")
+}
+
+impl State {
+    fn set_running_agent_titles(&mut self, titles: Vec<String>) -> bool {
+        if self.running_agent_titles == titles {
+            return false;
+        }
+        self.running_agent_titles = titles;
+        true
+    }
+
+    fn input_divider(&self, width: usize, color: bool) -> String {
+        const DOT: &str = " · ";
+        const SEP: &str = "  /  ";
+        let total = self.running_agent_titles.len();
+        if total == 0 {
+            return styled(&"─".repeat(width), "2", color);
+        }
+        let count = total.to_string();
+        let header = "Agents ·  running".width() + count.len();
+        if width < header {
+            let mut line = styled(clip(&count, width), "1", color);
+            if width >= count.len() + " running".len() {
+                line.push_str(" running");
+            }
+            return line;
+        }
+        let dot = styled(DOT, "2", color);
+        let sep = styled(SEP, "2", color);
+        let mut line = format!("Agents{dot}{} running", styled(&count, "1", color));
+        let titles: Vec<_> = self
+            .running_agent_titles
+            .iter()
+            .map(|s| safe(s).replace(['\n', '\t', '\u{2028}', '\u{2029}'], " "))
+            .filter(|s| !s.trim().is_empty())
+            .take(3)
+            .collect();
+        // Reserve the hidden count and separators before sharing cells among titles.
+        for shown in (1..=titles.len()).rev() {
+            let more = if shown < total {
+                format!("+{}", total - shown)
+            } else {
+                String::new()
+            };
+            let fixed = header + DOT.width() + more.len()
+                + SEP.width() * (shown - 1 + usize::from(!more.is_empty()));
+            let mut left = width.saturating_sub(fixed);
+            // Fit short titles first, leaving the rest for longer ones in queue order.
+            let mut sizes = [0; 3];
+            for (i, title) in titles[..shown].iter().enumerate() {
+                sizes[i] = title.trim().width();
+            }
+            let mut order = [0, 1, 2];
+            order[..shown].sort_unstable_by_key(|&i| sizes[i]);
+            let mut budgets = [0; 3];
+            for (n, &i) in order[..shown].iter().enumerate() {
+                budgets[i] = sizes[i].min(left / (shown - n));
+                left -= budgets[i];
+            }
+            if (0..shown).any(|i| budgets[i] < sizes[i].min(3)) {
+                continue;
+            }
+            line.push_str(&dot);
+            for (i, title) in titles[..shown].iter().enumerate() {
+                if i > 0 {
+                    line.push_str(&sep);
+                }
+                let title = title.trim();
+                if sizes[i] > budgets[i] {
+                    line.push_str(clip(title, budgets[i] - 1));
+                    line.push('…');
+                } else {
+                    line.push_str(title);
+                }
+            }
+            if !more.is_empty() {
+                line.push_str(&sep);
+                line.push_str(&styled(&more, "1", color));
+            }
+            break;
+        }
+        line
+    }
 }
 
 fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
@@ -7361,7 +7457,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
             cursor::MoveTo(0, rows - FOOTER),
             Clear(ClearType::CurrentLine)
         )?;
-        write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
+        write!(out, "{}", state.input_divider(width, color))?;
     }
     if rows >= 2 {
         queue!(
@@ -7556,7 +7652,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         hint = status_line(&hint, right, width);
     }
     queue!(out, Clear(ClearType::CurrentLine))?;
-    write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
+    write!(out, "{}\r\n", state.input_divider(width, color))?;
     let (text, cursor) = state.prompt();
     let mut available = width.saturating_sub(2);
     let mut start_idx = cursor;
@@ -8563,6 +8659,54 @@ mod tests {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    #[test]
+    fn agent_divider_tracks_nine_running_and_clears_with_foreground_job() {
+        let mut state = State::default();
+        let mut titles = vec![
+            "整理真实 NPC 与场景素材".to_owned(),
+            "右手移动左手视角".to_owned(),
+            "准备手机实机联动验证".to_owned(),
+        ];
+        titles.resize(9, "未展示".to_owned());
+        assert!(state.set_running_agent_titles(titles.clone()));
+        assert!(!state.set_running_agent_titles(titles.clone()));
+        assert_eq!(
+            state.input_divider(120, false),
+            "Agents · 9 running · 整理真实 NPC 与场景素材  /  右手移动左手视角  /  准备手机实机联动验证  /  +6"
+        );
+        titles[0] = "检查地图".to_owned();
+        assert!(state.set_running_agent_titles(titles));
+        assert!(state.input_divider(120, false).contains("检查地图"));
+        assert!(state.set_running_agent_titles(Vec::new()));
+        assert_eq!(state.input_divider(12, false), "─".repeat(12));
+        assert!(!state.set_running_agent_titles(Vec::new()));
+    }
+
+    #[test]
+    fn agent_divider_preserves_counts_on_narrow_cjk_rows() {
+        let mut state = State::default();
+        state.set_running_agent_titles(vec!["准备手机实机联动验证".to_owned(); 9]);
+        assert_eq!(state.input_divider(1, false), "9");
+        assert_eq!(state.input_divider(9, false), "9 running");
+        assert_eq!(state.input_divider(31, false), "Agents · 9 running · 准…  /  +8");
+        assert_eq!(
+            state.input_divider(47, false),
+            "Agents · 9 running · 准…  /  准…  /  准…  /  +6"
+        );
+        for width in 0..=100 {
+            let row = state.input_divider(width, false);
+            assert!(row.width() <= width, "{width}: {row}");
+            assert!(!row.chars().any(char::is_control));
+        }
+    }
+
+    #[test]
+    fn agent_divider_keeps_titles_on_one_line_without_terminal_controls() {
+        let mut state = State::default();
+        state.set_running_agent_titles(vec!["整\x1b理\n场景\t素材\r\x07\u{009b}".to_owned()]);
+        assert_eq!(state.input_divider(80, false), "Agents · 1 running · 整理 场景 素材");
+    }
+
     fn pending_update(recommended: bool) -> State {
         State {
             update: StartupUpdate::Pending(crate::update::UpdateNotice {
@@ -8765,6 +8909,27 @@ mod tests {
         assert!(text.starts_with("\r思考中\r      \r"));
         assert!(text.contains("  │ 先看文件\r\n▾ Thinking · "));
         assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn plain_input_erases_agent_divider_and_restores_status() {
+        let mut out = Screen::new(Vec::new(), false);
+        out.width = 25;
+        let mut state = State {
+            status: "思考中".into(),
+            ..State::default()
+        };
+        state.set_running_agent_titles(vec!["检查地图".into()]);
+        plain_input(&mut out, &mut state).unwrap();
+        let divider = "Agents · 1 running · 检…";
+        assert_eq!(out.plain_draft, divider.width());
+
+        state.set_running_agent_titles(Vec::new());
+        plain_input(&mut out, &mut state).unwrap();
+        assert_eq!(
+            String::from_utf8(out.writer).unwrap(),
+            format!("\r{divider}\r{}\r\r思考中", " ".repeat(divider.width()))
+        );
     }
 
     #[test]
