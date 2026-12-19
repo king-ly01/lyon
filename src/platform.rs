@@ -1909,12 +1909,14 @@ fn unix_child_env(
 
 /// Keeps the variables a Unix child needs after `env_clear`: see [`unix_child_env`]. The
 /// tokio twin of [`keep_basics_std`] for a caller that builds its command with tokio.
+/// Both then add the active profile's `env` and `tmpdir`, as the Windows pair does.
 #[cfg(unix)]
 #[allow(dead_code)]
 pub fn keep_basics(command: &mut tokio::process::Command, tmp_fallback: Option<&Path>) {
     for (name, value) in unix_child_env(&ParentVars::current(), current_passwd_entry(), tmp_fallback) {
         command.env(name, value);
     }
+    apply_extra_env(command.as_std_mut());
 }
 
 #[cfg(unix)]
@@ -1922,6 +1924,7 @@ pub fn keep_basics_std(command: &mut std::process::Command, tmp_fallback: Option
     for (name, value) in unix_child_env(&ParentVars::current(), current_passwd_entry(), tmp_fallback) {
         command.env(name, value);
     }
+    apply_extra_env(command);
 }
 
 /// Keeps the variables a Windows program needs to start and locate user/system tools
@@ -1954,6 +1957,7 @@ pub fn keep_basics(command: &mut tokio::process::Command) {
     }
     command.env("PYTHONUTF8", "1");
     command.env("PYTHONIOENCODING", "utf-8");
+    apply_extra_env(command.as_std_mut());
 }
 
 #[cfg(windows)]
@@ -1965,6 +1969,16 @@ pub fn keep_basics_std(command: &mut std::process::Command) {
     }
     command.env("PYTHONUTF8", "1");
     command.env("PYTHONIOENCODING", "utf-8");
+    apply_extra_env(command);
+}
+
+/// The configured `env` and `tmpdir` of the active profile (`profiles.rs`), on every
+/// platform; after the basics, so a configured temp directory replaces the inherited one.
+/// A child that gets no basics, a hook or an MCP server, calls it alone.
+pub(crate) fn apply_extra_env(command: &mut std::process::Command) {
+    for (name, value) in crate::profiles::extra_env() {
+        command.env(name, value);
+    }
 }
 
 /// Gives the file at `temporary` its final name `path` only when nothing of that name

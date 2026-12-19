@@ -1089,7 +1089,7 @@ impl Tools {
                 #[cfg(unix)]
                 {
                     // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
-                    // the system takes no files.
+                    // the system takes no files. The profile's own `env` and `tmpdir` follow.
                     platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
                 }
                 if let Some((ref tmp_path, _)) = tmp_root {

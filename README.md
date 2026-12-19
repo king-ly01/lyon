@@ -94,6 +94,8 @@ cargo test --locked
 {"default":"direct","profiles":{"direct":{"base_url":"https://example.org/v1","model":"model-id","key_file":"~/.config/lyon-rust/token","no_proxy":true}}}
 ```
 
+顶层和单个 profile 还可设置 `env`（字符串映射，profile 覆盖顶层）和 `tmpdir`（可写目录，支持 `~/` 与 `{workspace}` 占位）：子 Shell、钩子和 MCP 进程启动时注入，`tmpdir` 同时设为 `TMPDIR`/`TMP`/`TEMP`；`PATH`、`HOME`、`TMPDIR` 等基础变量、`LYON_*` 和各 profile 的 `key_env` 不会被覆盖，目录不可写时忽略。示例：`{"env":{"PYTHONPATH":"{workspace}/.venv"},"tmpdir":"~/.cache/lyon-tmp","profiles":{...}}`。`lyon --list-models --probe` 对每个 profile 发起 `GET /models` 探测（4 并发、各 8 秒超时），输出 profile、模型、状态（ok/配额耗尽/鉴权失败/超时/其他 + HTTP 码），支持 `--output-format json`；结果缓存到数据目录（`$XDG_DATA_HOME/lyon-rust`）的 `model_probe.json`，24 小时内有效。`-p` 模式首个请求就因配额或鉴权失败时，会列出最近探测为 ok 的替代模型并提示 `-m <模型>` 或 `--fallback-model <模型>`（给出 `--fallback-model` 时直接改用该模型重试一次）。
+
 ## 项目上下文和文件引用
 
 实时对话和 `-p` 会把当前目录的 `LYON.md`、`AGENTS.md` 作为系统指令发送给模型，每个文件最多 16 KiB。技能索引取自配置目录 `skills/*/SKILL.md` 和项目 `.lyon/skills/*/SKILL.md` 的 frontmatter，包含名称和简介，合计最多 8 KiB。`/cd` 后按新目录读取。
