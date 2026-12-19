@@ -1541,6 +1541,15 @@ impl Engine {
         let mut reviewed_edits = false;
         let mut failed_checks = HashSet::new();
         let mut reminded = HashSet::new();
+        let mut edit_ledger = EditLedger::default();
+        let scratch = SessionScratch::start(
+            self.tools.as_ref().map(|tools| tools.root_path().to_path_buf()),
+            session,
+        );
+        let mut verified_runs = 0usize;
+        let turn_effort = model.effort;
+        let mut think_retry = false;
+        let think_limit = Duration::from_secs(max_think_secs());
         let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
         let mut consecutive_read_calls: usize = 0;
@@ -1618,20 +1627,32 @@ impl Engine {
                 };
                 let (tee_tx, mut tee_rx) = mpsc::channel::<Event>(32);
                 let forward_tx = tx.clone();
+                let tally = Arc::new(StreamTally::default());
+                let tally_task = tally.clone();
                 let thinking_task = tokio::spawn(async move {
                     let mut thought = String::new();
                     let mut thought_ms: u64 = 0;
                     const THINKING_LIMIT: usize = 16 * 1024;
                     while let Some(ev) = tee_rx.recv().await {
                         match &ev {
-                            Event::Thinking(text) if thought.len() < THINKING_LIMIT => {
-                                let room = THINKING_LIMIT - thought.len();
-                                let slice = if text.len() <= room {
-                                    text.as_str()
-                                } else {
-                                    &text[..text.floor_char_boundary(room)]
-                                };
-                                thought.push_str(slice);
+                            Event::Thinking(text) => {
+                                tally_task
+                                    .reasoning_chars
+                                    .fetch_add(text.len(), Ordering::Relaxed);
+                                if thought.len() < THINKING_LIMIT {
+                                    let room = THINKING_LIMIT - thought.len();
+                                    let slice = if text.len() <= room {
+                                        text.as_str()
+                                    } else {
+                                        &text[..text.floor_char_boundary(room)]
+                                    };
+                                    thought.push_str(slice);
+                                }
+                            }
+                            Event::Delta(text) => {
+                                tally_task
+                                    .body_chars
+                                    .fetch_add(text.len(), Ordering::Relaxed);
                             }
                             Event::Thought(dur) => {
                                 thought_ms = thought_ms.saturating_add(dur.as_millis() as u64);
@@ -1658,13 +1679,63 @@ impl Engine {
                     None
                 };
                 reviewed_edits |= review.is_some();
-                let result = model
-                    .complete_with_hint(effective_history, &definitions, &tee_tx, review)
-                    .await;
+                let mut request = Box::pin(model.complete_with_hint(
+                    effective_history,
+                    &definitions,
+                    &tee_tx,
+                    review,
+                ));
+                // A step that only reasons for longer than LYON_MAX_THINK_SECS is
+                // cancelled; once body text has started it is left alone.
+                let started = Instant::now();
+                let result = if think_limit.is_zero() || think_retry {
+                    request.as_mut().await
+                } else {
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(started + think_limit),
+                        request.as_mut(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) if think_too_long(
+                            think_limit,
+                            started.elapsed(),
+                            tally.reasoning_chars.load(Ordering::Relaxed),
+                            tally.body_chars.load(Ordering::Relaxed),
+                        ) => Err(THINK_TIMEOUT.to_owned().into()),
+                        Err(_) => request.as_mut().await,
+                    }
+                };
+                drop(request);
                 drop(tee_tx);
                 let (captured_thinking, captured_thinking_ms) =
                     thinking_task.await.unwrap_or_default();
-                let (mut assistant, used) = result?;
+                let (mut assistant, used) = match result {
+                    Ok(pair) => pair,
+                    Err(error) if error.to_string() == THINK_TIMEOUT => {
+                        // Keep what the step reasoned, tell it to act, and run this
+                        // step once more with one level less effort.
+                        let mut partial = json!({"role": "assistant", "content": ""});
+                        if !captured_thinking.trim().is_empty() {
+                            partial["lyon_thinking"] = json!(captured_thinking);
+                        }
+                        if captured_thinking_ms > 0 {
+                            partial["lyon_thinking_ms"] = json!(captured_thinking_ms);
+                        }
+                        messages.push(partial.clone());
+                        let nudge = json!({"role": "user", "content": THINK_NUDGE});
+                        messages.push(nudge.clone());
+                        if let Some(window) = &mut window {
+                            window.push(partial);
+                            window.push(nudge);
+                        }
+                        model.effort = lower_effort(model.effort);
+                        think_retry = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if parent.is_none() && (used.prompt > 0 || used.completion > 0 || used.total > 0) {
                     let prefix_hash = short_prefix_hash(&model.project);
                     let _ = tx.send(Event::Usage { usage: used, prefix_hash }).await;
@@ -1685,6 +1756,10 @@ impl Engine {
                 *usage = usage.saturating_add(&used);
                 assistant
             };
+            if think_retry {
+                think_retry = false;
+                model.effort = turn_effort;
+            }
             let calls = tool_calls(&assistant)?;
             if calls.is_empty() {
                 let empty_reply = assistant["content"]
@@ -1732,6 +1807,8 @@ impl Engine {
             }
             let tool_limit = self.max_tool_calls.max(1);
             if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
+                // The engine cleans up itself; the wrap-up call spends no tool budget.
+                let cleanup = scratch.finish();
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
@@ -1742,9 +1819,10 @@ impl Engine {
                 messages.push(wrap_prompt);
                 let wrap_history = prune_stale_tool_outputs_if_large(&messages, 256 * 1024);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
-                let (wrap_msg, _) = model
+                let (mut wrap_msg, _) = model
                     .complete_with_hint(wrap_eff, &[], tx, None)
                     .await?;
+                append_report(&mut wrap_msg, &cleanup);
                 messages.push(wrap_msg);
                 return Ok(());
             }
@@ -1774,6 +1852,14 @@ impl Engine {
                 }
                 pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
             }
+            // Calls in this batch are within the reserve when at most RESERVE_CALLS were
+            // left before it began.
+            let reserve_on = !plan
+                && reserve_active(
+                    tool_limit.saturating_sub(call_ids.len().saturating_sub(pending.len())),
+                    tool_limit,
+                    verified_runs,
+                );
             let mut read_thrash_note: Option<&'static str> = None;
             let batch_has_edit = pending.iter().any(|(_, n, _)| {
                 matches!(n.as_str(), "write_file" | "edit_file" | "apply_patch")
@@ -1844,6 +1930,28 @@ impl Engine {
                    -> Result<(bool, Vec<Value>)> {
                 let call = Call::parse(&args);
                 let title = tool_title(&name, &call, key);
+                if reserve_on && reserve_refuses(&name) {
+                    let refusal = format!(
+                        "[lyon guard] 工具调用额度只剩收尾预留，已拒绝 {name}：最后 {RESERVE_CALLS} 次调用只允许写入/测试/清理类工具（write_file、edit_file、apply_patch、shell）。请立即输出总结。"
+                    );
+                    *slot = json!({"role": "tool", "tool_call_id": id, "content": refusal});
+                    progress
+                        .send(Event::ToolStart {
+                            name: name.clone(),
+                            title: title.clone(),
+                        })
+                        .await?;
+                    progress
+                        .send(Event::ToolEnd {
+                            name,
+                            summary: format!("{title} · 收尾预留：仅允许写入/测试/清理类工具"),
+                            ok: false,
+                            elapsed: Duration::ZERO,
+                            preview: Vec::new(),
+                        })
+                        .await?;
+                    return Ok((false, Vec::new()));
+                }
                 progress
                     .send(Event::ToolStart {
                         name: name.clone(),
@@ -2134,12 +2242,31 @@ impl Engine {
                     attachments.extend(imgs);
                 }
             }
+            // The batch's tool results follow its assistant message in order.
+            let results_at = latest + 1;
+            if messages.len() == results_at + batch_signatures.len() {
+                let root = self.tools.as_ref().map(Tools::root_path);
+                annotate_edits(
+                    &mut messages[results_at..],
+                    &batch_signatures,
+                    &batch_ok,
+                    &mut edit_ledger,
+                    root,
+                );
+            }
             if let Some(note) = read_thrash_note {
                 let reminder = json!({"role": "user", "content": note});
                 messages.push(reminder.clone());
                 if let Some(window) = &mut window {
                     window.push(reminder);
                 }
+            }
+            let remaining = tool_limit.saturating_sub(call_ids.len());
+            if !plan
+                && reserve_active(remaining, tool_limit, verified_runs)
+                && reminded.insert("reserve")
+            {
+                messages.push(json!({"role": "user", "content": reserve_prompt(remaining)}));
             }
             let mut max_failed_repeat = 0usize;
             for (sig, ok) in batch_signatures.into_iter().zip(batch_ok.iter().copied()) {
@@ -2157,6 +2284,7 @@ impl Engine {
                     {
                         if ok {
                             failed_checks.remove(command.trim());
+                            verified_runs += 1;
                         } else if wrote_code {
                             failed_checks.insert(command.trim().to_owned());
                         }
@@ -2888,6 +3016,490 @@ fn tool_calls(message: &Value) -> Result<&[Value]> {
         Some(Value::Array(calls)) => Ok(calls),
         _ => Err("invalid tool calls".into()),
     }
+}
+
+// --- Wrap-up reserve, scratch cleanup, edit guards and think watchdog ---------------
+
+/// Tools the model may still call once the wrap-up reserve applies: write, test and
+/// cleanup only.
+const RESERVE_TOOLS: [&str; 7] = [
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "shell",
+    "background_run",
+    "manage_task",
+    "update_tasks",
+];
+/// Calls kept in reserve for saving and verifying before the tool limit.
+const RESERVE_CALLS: usize = 2;
+/// Directory scans (scratch directories, test lookups) stop after this long.
+const SCAN_BUDGET: Duration = Duration::from_secs(2);
+/// Directories neither scan descends into.
+const SCAN_SKIP: [&str; 9] = [
+    "target",
+    "node_modules",
+    ".git",
+    ".lyon-tmp",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "__pycache__",
+];
+const THINK_NUDGE: &str = "思考过长：请基于已知信息直接行动，先做最小改动";
+const THINK_TIMEOUT: &str = "lyon: reasoning exceeded LYON_MAX_THINK_SECS";
+const DEFAULT_MAX_THINK_SECS: u64 = 120;
+/// Extensions of files whose change may affect tests.
+const SOURCE_EXTENSIONS: [&str; 22] = [
+    "rs", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "go", "java", "kt", "rb", "c", "h",
+    "cc", "cpp", "hpp", "cs", "swift", "php", "sh",
+];
+const IDENTIFIER_LIMIT: usize = 5;
+const REGION_LIMIT: usize = 32 * 1024;
+
+/// Whether the wrap-up reserve applies: at most [`RESERVE_CALLS`] calls are left, or
+/// under 20% of the limit are left and nothing has been verified yet.
+fn reserve_active(remaining: usize, limit: usize, verified: usize) -> bool {
+    remaining <= RESERVE_CALLS || (limit > 0 && remaining * 5 < limit && verified == 0)
+}
+
+/// The reminder injected once the reserve applies.
+fn reserve_prompt(remaining: usize) -> String {
+    format!(
+        "工具调用额度仅剩 {remaining} 次，进入收尾预留：请先把改动保存落盘，并运行一次验证命令（测试或构建）。最后 {RESERVE_CALLS} 次调用只允许写入/测试/清理类工具（write_file、edit_file、apply_patch、shell），不要再读取或搜索文件。预留额度用完后必须直接输出总结：已完成并落盘的文件、已运行的验证及结果、剩余未完成项与下一步建议。"
+    )
+}
+
+/// Whether the engine refuses `name` while the reserve applies.
+fn reserve_refuses(name: &str) -> bool {
+    !RESERVE_TOOLS.contains(&name)
+}
+
+/// Adds the engine's cleanup lines to the end of the wrap-up summary.
+fn append_report(message: &mut Value, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let text = message["content"].as_str().unwrap_or_default();
+    message["content"] = json!(if text.is_empty() {
+        lines.join("\n")
+    } else {
+        format!("{text}\n\n{}", lines.join("\n"))
+    });
+}
+
+/// Scratch directories of a session, so the engine can clean up at the tool limit
+/// without spending a model call: `.lyon-tmp/<session>` is removed and the `.tmp-*`
+/// directories the session added are reported.
+struct SessionScratch {
+    workspace: Option<std::path::PathBuf>,
+    session: Option<String>,
+    /// `.tmp-*` directories present when the session (or, without one, the turn) began.
+    before: HashSet<String>,
+}
+
+impl SessionScratch {
+    fn start(workspace: Option<std::path::PathBuf>, session: Option<&str>) -> Self {
+        let before = match (workspace.as_deref(), session) {
+            (Some(root), Some(id)) => {
+                let mut snapshots = scratch_snapshots()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if snapshots.len() >= 64 {
+                    snapshots.clear();
+                }
+                snapshots
+                    .entry(id.to_owned())
+                    .or_insert_with(|| (root.to_path_buf(), scan_tmp_dirs(root)))
+                    .1
+                    .clone()
+            }
+            (Some(root), None) => scan_tmp_dirs(root),
+            (None, _) => HashSet::new(),
+        };
+        Self {
+            workspace,
+            session: session.map(str::to_owned),
+            before,
+        }
+    }
+
+    /// Removes `.lyon-tmp/<session>` and returns the report lines: what was deleted
+    /// and which `.tmp-*` directories added since the snapshot still exist.
+    fn finish(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let Some(root) = &self.workspace else {
+            return lines;
+        };
+        if let Some(id) = self.session.as_deref().filter(|id| safe_dir_name(id)) {
+            let dir = root.join(".lyon-tmp").join(id);
+            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+                let shown = display_rel(root, &dir);
+                if std::fs::remove_dir_all(&dir).is_ok() {
+                    lines.push(format!("[lyon cleanup] 已删除本会话临时目录 {shown}。"));
+                } else {
+                    lines.push(format!(
+                        "[lyon cleanup] 无法删除本会话临时目录 {shown}，请手动清理。"
+                    ));
+                }
+            }
+        }
+        let mut added: Vec<String> = scan_tmp_dirs(root)
+            .difference(&self.before)
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            added.sort();
+            lines.push(format!(
+                "[lyon cleanup] 本会话新建但仍残留的临时目录（{} 个）：{}。不再需要的请删除。",
+                added.len(),
+                added.join("、")
+            ));
+        }
+        lines
+    }
+}
+
+/// The `.tmp-*` snapshot of every session that has run in this process.
+fn scratch_snapshots() -> &'static std::sync::Mutex<HashMap<String, (std::path::PathBuf, HashSet<String>)>> {
+    static SNAPSHOTS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (std::path::PathBuf, HashSet<String>)>>,
+    > = std::sync::OnceLock::new();
+    SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn safe_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// `path` relative to `root` with `/` separators, or the full path when outside it.
+fn display_rel(root: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Relative paths of the `.tmp-*` directories up to two levels below `root`, within
+/// [`SCAN_BUDGET`].
+fn scan_tmp_dirs(root: &std::path::Path) -> HashSet<String> {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let mut found = HashSet::new();
+    let mut queue = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = queue.pop() {
+        if Instant::now() > deadline {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(4096) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if name.starts_with(".tmp-") {
+                found.insert(display_rel(root, &path));
+            } else if depth < 2 && !SCAN_SKIP.contains(&name.as_str()) {
+                queue.push((path, depth + 1));
+            }
+        }
+    }
+    found
+}
+
+/// One `edit_file` replacement of a turn: the target it replaced, by path.
+struct EditRecord {
+    path: String,
+    old: String,
+}
+
+/// Every `edit_file` replacement of a turn, in order, to notice a later edit whose
+/// replacement restores what an earlier one replaced.
+#[derive(Default)]
+struct EditLedger {
+    edits: Vec<EditRecord>,
+}
+
+impl EditLedger {
+    /// Records one replacement and returns the 1-based ordinal of the earlier edit
+    /// on the same path whose target it restores, if any.
+    fn record(&mut self, path: &str, old: &str, new: &str) -> Option<usize> {
+        let undone = self
+            .edits
+            .iter()
+            .position(|edit| edit.path == path && edit.old == new)
+            .map(|index| index + 1);
+        self.edits.push(EditRecord {
+            path: path.to_owned(),
+            old: old.to_owned(),
+        });
+        undone
+    }
+}
+
+/// `(path, target, replacement)` triples of `edit_file` arguments.
+fn edit_pairs(args: &Value) -> Vec<(String, String, String)> {
+    let Some(path) = args["path"].as_str() else {
+        return Vec::new();
+    };
+    let pairs: Vec<(&str, &str)> = match args["edits"].as_array() {
+        Some(edits) => edits
+            .iter()
+            .filter_map(|edit| Some((edit["target"].as_str()?, edit["replacement"].as_str()?)))
+            .collect(),
+        None => match (args["target"].as_str(), args["replacement"].as_str()) {
+            (Some(target), Some(replacement)) => vec![(target, replacement)],
+            _ => Vec::new(),
+        },
+    };
+    pairs
+        .into_iter()
+        .map(|(target, replacement)| (path.to_owned(), target.to_owned(), replacement.to_owned()))
+        .collect()
+}
+
+/// Appends the edit guards to the tool results of a batch that just ran:
+/// `[lyon guard]` when an edit restores what an earlier edit of the turn replaced, and
+/// the tests that may be affected by a source edit.
+fn annotate_edits(
+    results: &mut [Value],
+    batch: &[(String, String)],
+    ok: &[bool],
+    ledger: &mut EditLedger,
+    root: Option<&std::path::Path>,
+) {
+    for (slot, ((name, args), ok)) in results.iter_mut().zip(batch.iter().zip(ok.iter())) {
+        if !ok || !WRITE_TOOLS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(args) = serde_json::from_str::<Value>(args) else {
+            continue;
+        };
+        let mut notes = Vec::new();
+        if name == "edit_file" {
+            for (path, old, new) in edit_pairs(&args) {
+                if let Some(ordinal) = ledger.record(&path, &old, &new) {
+                    notes.push(format!(
+                        "[lyon guard] 你正在撤销第 {ordinal} 次修改，请确认需求后再改，不要来回改。"
+                    ));
+                }
+            }
+        }
+        if let Some(root) = root
+            && let Some(path) = args["path"].as_str()
+            && is_source_path(path)
+        {
+            let tests = affected_tests(root, &extract_identifiers(&modified_region(name, &args)));
+            if !tests.is_empty() {
+                notes.push(format!(
+                    "可能受影响的测试：{}，完成后请运行并同步更新。",
+                    tests.join("、")
+                ));
+            }
+        }
+        if !notes.is_empty()
+            && let Some(content) = slot["content"].as_str()
+        {
+            slot["content"] = json!(format!("{content}\n{}", notes.join("\n")));
+        }
+    }
+}
+
+/// The text an edit changed, each part cut at [`REGION_LIMIT`].
+fn modified_region(name: &str, args: &Value) -> String {
+    match name {
+        "write_file" => head(args["content"].as_str().unwrap_or_default()).to_owned(),
+        "apply_patch" => head(args["patch"].as_str().unwrap_or_default())
+            .lines()
+            .filter(|line| line.starts_with(['+', '-']))
+            .map(|line| line.trim_start_matches(['+', '-']))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => edit_pairs(args)
+            .into_iter()
+            .flat_map(|(_, old, new)| [head(&old).to_owned(), head(&new).to_owned()])
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The first `REGION_LIMIT` bytes of `text`, on a char boundary.
+fn head(text: &str) -> &str {
+    &text[..text.floor_char_boundary(text.len().min(REGION_LIMIT))]
+}
+
+/// Whether a path names a source file that is not itself a test.
+fn is_source_path(path: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((_, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    SOURCE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()) && !looks_like_test_path(path)
+}
+
+/// Whether a path names a test file: a `test`/`tests`/`spec`/`specs`/`__tests__`
+/// directory, or a `test_*`, `*_test.*`, `*.test.*`, `*.spec.*` file.
+fn looks_like_test_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let (dirs, file) = lower.rsplit_once('/').unwrap_or(("", lower.as_str()));
+    if dirs
+        .split('/')
+        .any(|part| matches!(part, "test" | "tests" | "spec" | "specs" | "__tests__"))
+    {
+        return true;
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+        || stem.ends_with("tests")
+}
+
+/// Up to [`IDENTIFIER_LIMIT`] function, method and export names declared in `region`.
+fn extract_identifiers(region: &str) -> Vec<String> {
+    static DECLARATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let declaration = DECLARATION.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:fn|def|function|func|class|struct|enum|trait|interface|type|impl|mod|module|const|static|let|var)\s+(?:mut\s+|ref\s+)?(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .unwrap()
+    });
+    let mut names: Vec<String> = Vec::new();
+    for caps in declaration.captures_iter(region) {
+        let name = &caps[1];
+        if name.len() < 3
+            || matches!(name, "self" | "super" | "crate" | "Some" | "None" | "Ok" | "Err" | "new")
+        {
+            continue;
+        }
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+            if names.len() == IDENTIFIER_LIMIT {
+                break;
+            }
+        }
+    }
+    names
+}
+
+/// Up to [`IDENTIFIER_LIMIT`] test files under `root` that reference any of `names`,
+/// searched within [`SCAN_BUDGET`] with [`SCAN_SKIP`] directories left out.
+fn affected_tests(root: &std::path::Path, names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let mut found = Vec::new();
+    let mut queue = vec![root.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        if Instant::now() > deadline {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(4096) {
+            if Instant::now() > deadline {
+                break;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if !SCAN_SKIP.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                    queue.push(path);
+                }
+                continue;
+            }
+            let shown = display_rel(root, &path);
+            if !looks_like_test_path(&shown) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut head = std::io::Read::take(&mut file, 4 * 1024 * 1024);
+            if std::io::Read::read_to_end(&mut head, &mut bytes).is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            if names.iter().any(|name| contains_word(&text, name)) {
+                found.push(shown);
+                if found.len() == IDENTIFIER_LIMIT {
+                    return found;
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Whether `text` contains the ASCII identifier `name` as a whole word.
+fn contains_word(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(name) {
+        let start = from + offset;
+        let end = start + name.len();
+        let glued = (start > 0 && identifier(bytes[start - 1]))
+            || (end < bytes.len() && identifier(bytes[end]));
+        if !glued {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// `LYON_MAX_THINK_SECS`: seconds a response may stream reasoning with no body text
+/// before the engine cancels it. `0` means unlimited.
+fn max_think_secs() -> u64 {
+    parse_max_think_secs(&std::env::var("LYON_MAX_THINK_SECS").unwrap_or_default())
+}
+
+fn parse_max_think_secs(raw: &str) -> u64 {
+    raw.trim().parse().unwrap_or(DEFAULT_MAX_THINK_SECS)
+}
+
+/// Whether a step reasoned for longer than `limit` with nothing else to show for it.
+fn think_too_long(
+    limit: Duration,
+    elapsed: Duration,
+    reasoning_chars: usize,
+    body_chars: usize,
+) -> bool {
+    !limit.is_zero() && elapsed >= limit && body_chars == 0 && reasoning_chars > 0
+}
+
+/// One level of reasoning effort lower; `Low` and `None` both end at `None`.
+fn lower_effort(effort: crate::Effort) -> crate::Effort {
+    use crate::Effort;
+    match effort {
+        Effort::Max => Effort::High,
+        Effort::High => Effort::Medium,
+        Effort::Medium => Effort::Low,
+        Effort::Low | Effort::None => Effort::None,
+    }
+}
+
+/// What a streaming response has produced so far; read by the think watchdog.
+#[derive(Default)]
+struct StreamTally {
+    reasoning_chars: std::sync::atomic::AtomicUsize,
+    body_chars: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -5785,6 +6397,166 @@ mod tests {
             std::fs::read_to_string(fixture.root.join("user_keep.txt")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn edit_ledger_flags_an_edit_that_restores_an_earlier_target() {
+        let mut ledger = EditLedger::default();
+        assert_eq!(ledger.record("src/a.rs", "old", "mid"), None);
+        assert_eq!(ledger.record("src/b.rs", "x", "y"), None);
+        // A follow-up on the same region is not an undo.
+        assert_eq!(ledger.record("src/a.rs", "mid", "new"), None);
+        // Restoring the target of edit 1 on the same path undoes it.
+        assert_eq!(ledger.record("src/a.rs", "new", "old"), Some(1));
+        // The same text on another path is unrelated.
+        assert_eq!(ledger.record("src/c.rs", "y", "x"), None);
+        assert_eq!(ledger.record("src/b.rs", "y", "x"), Some(2));
+        let triple = |path: &str, old: &str, new: &str| (path.to_owned(), old.to_owned(), new.to_owned());
+        assert_eq!(
+            edit_pairs(&json!({"path":"p.rs","edits":[{"target":"1","replacement":"2"},{"target":"3","replacement":"4"}]})),
+            vec![triple("p.rs", "1", "2"), triple("p.rs", "3", "4")]
+        );
+        assert_eq!(edit_pairs(&json!({"path":"p.rs","target":"a","replacement":"b"})), vec![triple("p.rs", "a", "b")]);
+        assert!(edit_pairs(&json!({"edits":[]})).is_empty());
+        assert!(edit_pairs(&json!({"path":"p.rs"})).is_empty());
+    }
+
+    #[test]
+    fn extract_identifiers_finds_declarations_across_languages() {
+        let region = concat!(
+            "pub fn compute(&self) {}\nimpl Ledger {}\nfunc (s *Server) Start() {}\n",
+            "def run_case(): pass\nexport async function render() {}\nexport const limit = 1;\n",
+            "let mut value = 2;\nclass Box\n",
+        );
+        assert_eq!(
+            extract_identifiers(region),
+            ["compute", "Ledger", "Start", "run_case", "render"]
+        );
+        assert!(extract_identifiers("").is_empty());
+        let many: String = (0..9).map(|index| format!("fn f{index}_x() {{}}\n")).collect();
+        assert_eq!(extract_identifiers(&many).len(), IDENTIFIER_LIMIT);
+        assert!(is_source_path("src/engine.rs") && is_source_path("lib/a.ts"));
+        assert!(!is_source_path("notes.txt") && !is_source_path("tests/a.rs") && !is_source_path("a.test.ts"));
+        assert!(looks_like_test_path("tests/a.rs") && looks_like_test_path("src/foo_test.rs"));
+        assert!(looks_like_test_path("lib/foo.spec.ts") && looks_like_test_path("__tests__/x.js") && looks_like_test_path("test_foo.py"));
+        assert!(!looks_like_test_path("src/latest.rs") && !looks_like_test_path("src/inspect.rs"));
+        assert!(contains_word("use cart::total;", "total"));
+        assert!(!contains_word("let totals = cart::subtotal();", "total"));
+    }
+
+    #[test]
+    fn annotate_edits_appends_guard_and_affected_tests() {
+        let root = std::env::temp_dir().join(format!("lyon-annotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("tests/cart_test.rs"),
+            "use cart::total;\n#[test] fn t() { assert_eq!(total(2), 2); }",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/cart.rs"), "pub fn total(n: u32) -> u32 { n }").unwrap();
+        std::fs::write(root.join("src/notes.txt"), "total").unwrap();
+        let call = |target: &str, replacement: &str| {
+            (
+                "edit_file".to_owned(),
+                json!({"path":"src/cart.rs","target":target,"replacement":replacement}).to_string(),
+            )
+        };
+        let batch = vec![
+            call("fn total(n: u32)", "fn total(n: u64)"),
+            call("fn total(n: u64)", "fn total(n: u32)"),
+        ];
+        let mut results = vec![
+            json!({"role":"tool","tool_call_id":"1","content":"Edited src/cart.rs"}),
+            json!({"role":"tool","tool_call_id":"2","content":"Edited src/cart.rs"}),
+        ];
+        let mut ledger = EditLedger::default();
+        annotate_edits(&mut results, &batch, &[true, true], &mut ledger, Some(&root));
+        let first = results[0]["content"].as_str().unwrap();
+        assert!(first.starts_with("Edited src/cart.rs\n"), "{first}");
+        assert!(first.contains("可能受影响的测试：tests/cart_test.rs，完成后请运行并同步更新。"), "{first}");
+        assert!(!first.contains("[lyon guard]"), "{first}");
+        let second = results[1]["content"].as_str().unwrap();
+        assert!(second.contains("[lyon guard] 你正在撤销第 1 次修改，请确认需求后再改，不要来回改。"), "{second}");
+        // A failed call records nothing and is left alone.
+        let mut failed = vec![json!({"role":"tool","tool_call_id":"3","content":"tool error"})];
+        annotate_edits(&mut failed, &batch[..1], &[false], &mut ledger, Some(&root));
+        assert_eq!(failed[0]["content"], "tool error");
+        assert_eq!(ledger.edits.len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn think_timeout_needs_reasoning_only_past_the_limit() {
+        let limit = Duration::from_secs(120);
+        assert!(!think_too_long(Duration::ZERO, Duration::from_secs(3600), 5000, 0), "0 is unlimited");
+        assert!(!think_too_long(limit, Duration::from_secs(119), 5000, 0));
+        assert!(think_too_long(limit, Duration::from_secs(120), 5000, 0));
+        assert!(!think_too_long(limit, Duration::from_secs(600), 5000, 12), "body text started");
+        assert!(!think_too_long(limit, Duration::from_secs(600), 0, 0), "nothing streamed is not reasoning");
+        assert_eq!(parse_max_think_secs("0"), 0);
+        assert_eq!(parse_max_think_secs(" 45 "), 45);
+        assert_eq!(parse_max_think_secs(""), DEFAULT_MAX_THINK_SECS);
+        assert_eq!(parse_max_think_secs("soon"), DEFAULT_MAX_THINK_SECS);
+        assert_eq!(lower_effort(crate::Effort::Max), crate::Effort::High);
+        assert_eq!(lower_effort(crate::Effort::High), crate::Effort::Medium);
+        assert_eq!(lower_effort(crate::Effort::Medium), crate::Effort::Low);
+        assert_eq!(lower_effort(crate::Effort::Low), crate::Effort::None);
+        assert_eq!(lower_effort(crate::Effort::None), crate::Effort::None);
+    }
+
+    #[test]
+    fn session_scratch_removes_managed_dir_and_reports_new_tmp_dirs() {
+        let root = std::env::temp_dir().join(format!("lyon-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".tmp-old")).unwrap();
+        std::fs::create_dir_all(root.join(".lyon-tmp/session-a")).unwrap();
+        std::fs::write(root.join(".lyon-tmp/session-a/scratch.txt"), "x").unwrap();
+        std::fs::create_dir_all(root.join(".lyon-tmp/session-b")).unwrap();
+        let scratch = SessionScratch::start(Some(root.clone()), Some("session-a"));
+        // Added after the snapshot: at the root and one level down.
+        std::fs::create_dir_all(root.join(".tmp-new")).unwrap();
+        std::fs::create_dir_all(root.join("sub/.tmp-nested")).unwrap();
+        assert_eq!(
+            scratch.finish(),
+            vec![
+                "[lyon cleanup] 已删除本会话临时目录 .lyon-tmp/session-a。".to_owned(),
+                "[lyon cleanup] 本会话新建但仍残留的临时目录（2 个）：.tmp-new、sub/.tmp-nested。不再需要的请删除。".to_owned(),
+            ]
+        );
+        assert!(!root.join(".lyon-tmp/session-a").exists());
+        assert!(root.join(".lyon-tmp/session-b").is_dir());
+        // A session name that could escape the workspace is never deleted.
+        assert!(SessionScratch::start(Some(root.clone()), Some("../../elsewhere")).finish().is_empty());
+        // Without a session nothing is deleted, but new directories are still listed.
+        let detached = SessionScratch::start(Some(root.clone()), None);
+        std::fs::create_dir_all(root.join(".tmp-later")).unwrap();
+        let lines = detached.finish();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(".tmp-later") && !lines[0].contains(".tmp-old"), "{}", lines[0]);
+        assert!(SessionScratch::start(None, Some("session-a")).finish().is_empty());
+        let mut summary = json!({"role":"assistant","content":"总结"});
+        append_report(&mut summary, &["[lyon cleanup] 一行".to_owned(), "第二行".to_owned()]);
+        assert_eq!(summary["content"], "总结\n\n[lyon cleanup] 一行\n第二行");
+        append_report(&mut summary, &[]);
+        assert_eq!(summary["content"], "总结\n\n[lyon cleanup] 一行\n第二行");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reserve_applies_for_the_last_calls_or_an_unverified_low_budget() {
+        assert!(reserve_active(2, 16, 3));
+        assert!(reserve_active(0, 16, 3));
+        assert!(!reserve_active(3, 16, 3));
+        // Under 20% left (3 of 16) with nothing verified yet.
+        assert!(reserve_active(3, 16, 0));
+        assert!(!reserve_active(4, 20, 0), "exactly 20% is not under it");
+        assert!(reserve_active(1, 1, 5));
+        assert!(reserve_refuses("read_file") && reserve_refuses("grep_search") && reserve_refuses("mcp__x"));
+        assert!(!reserve_refuses("shell") && !reserve_refuses("edit_file") && !reserve_refuses("write_file"));
+        let prompt = reserve_prompt(1);
+        assert!(prompt.contains("仅剩 1 次") && prompt.contains("保存") && prompt.contains("验证") && prompt.contains("总结"));
     }
 }
 

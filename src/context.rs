@@ -347,6 +347,10 @@ Lyon workspace guide:
 - Termination discipline: never stop with failing tests, unverified edits, or `pending`/`in_progress` items left in `update_tasks`. Conversely, if an external blocker (unreachable port, missing credential, upstream 403/503) is confirmed after 1-2 direct checks, stop immediately and report the exact blocker instead of looping.
 - Speed & minimal tokens: write clean, compact, idiomatic code with zero filler comments or verbose docstrings; keep new unit tests concise (~45-90 lines covering core paths and edge cases). For read-only reviews/audits, reply with a crisp numbered list (line, root cause, 1-3 line fix) and no essays.
 - Finish immediately on green: the instant all requirements are met and tests exit 0, stop. No extra review rounds, polish edits, or redundant re-runs—reply in at most 2 short lines (<= 40 words: files changed + test pass count). Never pipe test commands through `tail` or `head`.
+- Before implementing, read how similar code and existing tests in this repository are written (naming, structure, fixtures) and follow those conventions instead of inventing new ones.
+- Scope discipline: when a file is forbidden to modify or lies outside the authorized scope, stop and state exactly which point needs changing and why; never work around it with side paths, duplication, or indirect edits.
+- Never revert an edit you just made in the same turn. Settle the requirement first, then change the code once—no back-and-forth modifications.
+- Run commands through bash with `set -o pipefail` so a pipeline's exit code reflects every stage; a failure hidden behind `| tail` or `| head` still counts as a failure.
 
 ";
 
