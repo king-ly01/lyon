@@ -1502,7 +1502,7 @@ impl Engine {
     }
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
-        let mut messages = vec![self.user_message(prompt, &[]).0];
+        let mut messages = vec![self.user_message(prompt, &[], "").0];
         self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
             .await
     }
@@ -1525,15 +1525,25 @@ impl Engine {
         )
     }
 
-    /// The user message for the model and the lighter text that is stored for it.
-    fn user_message(&self, prompt: &str, files: &[String]) -> (Value, String) {
+    /// The user message for the model and the lighter text that is stored for it. The
+    /// notes of earlier sessions, when any, go ahead of a new session's prompt.
+    fn user_message(&self, prompt: &str, files: &[String], notes: &str) -> (Value, String) {
         match &self.local {
             None => (json!({"role":"user","content":prompt}), prompt.to_owned()),
             Some(local) => {
                 let (content, stored) = crate::context::compose(&local.root, prompt, files);
+                let (content, stored) = crate::context::with_notes(content, stored, notes);
                 (json!({"role":"user","content":content}), stored)
             }
         }
+    }
+
+    /// The facts earlier sessions confirmed, for the first message of a session only:
+    /// ahead of the prompt, so the cached system prefix stays as it was.
+    fn recent_notes(&self) -> String {
+        self.local
+            .as_ref()
+            .map_or_else(String::new, |local| crate::context::load_notes(local.root.root_path()))
     }
 
     pub fn cancellable_job(&self) -> Self {
@@ -1656,7 +1666,10 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                let (content, stored) = self.user_message(prompt, &files);
+                // A new session opens on what earlier ones confirmed; later turns and a
+                // resumed session already carry that block in their history.
+                let notes = if expected.count == 0 { self.recent_notes() } else { String::new() };
+                let (content, stored) = self.user_message(prompt, &files, &notes);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 let (_, revision, ..) = turn.insert((guard, expected, start, user, stored, images, compacted));
@@ -1717,6 +1730,14 @@ impl Engine {
                 self.inner.model.key.as_deref(),
             )
             .await;
+        // Keep the facts of the final report for the next session, however the turn ended
+        // (finished, out of tool calls or interrupted); nothing came of a turn without one.
+        if let Some(local) = &self.local {
+            let last = messages.last().unwrap();
+            if let Some(text) = last["content"].as_str().filter(|_| last["role"] == "assistant") {
+                crate::context::save_notes(local.root.root_path(), id, text);
+            }
+        }
         result?;
         Ok(messages.last().unwrap()["content"]
             .as_str()
@@ -3921,6 +3942,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notes_precede_the_first_prompt_of_a_new_session_only() {
+        if !crate::context::notes_on() {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        let first = fixture.store.create("one").await.unwrap();
+        let engine = fixture.engine(1, true).local(Tools::new(&fixture.root, false, false).unwrap());
+        let run = start(&engine, &first, "find the entry point");
+        fixture.request().await.answer(answer(
+            "## 结论\n- src/engine.rs:1190 是 answer 入口\n- token=leak stays out\n",
+        ));
+        run.await.unwrap().unwrap();
+        let notes = std::fs::read_to_string(fixture.root.join(".lyon/notes.md")).unwrap();
+        assert!(notes.contains("- src/engine.rs:1190 是 answer 入口"));
+        assert!(notes.contains(&format!("session {first}")) && !notes.contains("leak"), "{notes}");
+        assert_eq!(std::fs::read_to_string(fixture.root.join(".lyon/.gitignore")).unwrap(), "*\n");
+
+        let second = fixture.store.create("two").await.unwrap();
+        let run = start(&engine, &second, "continue");
+        let request = fixture.request().await;
+        let messages = request.body["messages"].as_array().unwrap();
+        let opening = messages.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap();
+        assert!(opening.starts_with("<lyon-notes>\n前几轮已确认的事实"), "{opening}");
+        assert!(opening.contains("src/engine.rs:1190") && opening.ends_with("\n\ncontinue"), "{opening}");
+        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 1);
+        request.answer(answer("second turn"));
+        run.await.unwrap().unwrap();
+
+        let run = start(&engine, &second, "and now");
+        let request = fixture.request().await;
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().filter(|m| m.to_string().contains("<lyon-notes>")).count(), 1);
+        assert_eq!(messages.last().unwrap()["content"], "and now");
+        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 1);
+        request.answer(answer("done"));
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn global_bound_allows_parallel_sessions_and_cancellation_releases_capacity() {
         let mut fixture = Fixture::new();
         let engine = fixture.engine(2, false);
@@ -5083,6 +5143,8 @@ mod tests {
         task.await.unwrap().unwrap();
 
         // `-f`: the file rides on the first turn only, with a lightweight stored text.
+        // The earlier turns left their notes in the workspace; this part is about images.
+        let _ = std::fs::remove_dir_all(fixture.root.join(".lyon"));
         let other = fixture.store.create("files").await.unwrap();
         let fresh = fixture
             .engine(1, true)
