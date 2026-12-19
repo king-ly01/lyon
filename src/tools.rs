@@ -1008,7 +1008,12 @@ impl Tools {
                     cmd.env("PATH", build_shell_path());
                 }
                 #[cfg(not(windows))]
-                cmd.env("PATH", build_shell_path());
+                {
+                    cmd.env("PATH", build_shell_path());
+                    if let Some(home) = std::env::var_os("HOME") {
+                        cmd.env("HOME", home);
+                    }
+                }
                 if let Some((ref tmp_path, _)) = tmp_root {
                     cmd.env("TMPDIR", tmp_path);
                     cmd.env("TEMP", tmp_path);
@@ -3342,7 +3347,7 @@ mod tests {
         assert_eq!(result["status"], 0);
         for line in result["stdout"].as_str().unwrap().lines() {
             assert!(
-                line.starts_with("PATH=") || line.starts_with("PWD=") || line.starts_with("TMPDIR=") || line.starts_with("TEMP=") || line.starts_with("TMP="),
+                line.starts_with("PATH=") || line.starts_with("PWD=") || line.starts_with("HOME=") || line.starts_with("TMPDIR=") || line.starts_with("TEMP=") || line.starts_with("TMP="),
                 "unexpected inherited variable: {}",
                 line.split('=').next().unwrap()
             );
