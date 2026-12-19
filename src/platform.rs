@@ -1452,12 +1452,30 @@ pub fn data_root() -> Result<PathBuf> {
     }
 }
 
-/// The shell every command runs through: `/bin/sh -c` on Unix, `cmd.exe /C` on Windows.
+/// The shell every command runs through: `/bin/bash -c` with `pipefail` set first when
+/// bash is there, else `/bin/sh -c`, on Unix, under a `022` umask so new files are `0644`
+/// and directories `0755` whatever this program inherited; `cmd.exe /C` on Windows.
 pub fn shell_command(command: &str) -> std::process::Command {
     #[cfg(unix)]
     {
-        let mut shell = std::process::Command::new("/bin/sh");
-        shell.args(["-c", command]);
+        use std::os::unix::process::CommandExt;
+        let mut shell = if shell_is_bash() {
+            let mut bash = std::process::Command::new("/bin/bash");
+            bash.arg("-c").arg(format!("set -o pipefail; {command}"));
+            bash
+        } else {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", command]);
+            sh
+        };
+        // SAFETY: `umask` is a system call; nothing between it and the return allocates
+        // or takes a lock.
+        unsafe {
+            shell.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
         shell
     }
     #[cfg(windows)]
@@ -1511,6 +1529,31 @@ pub fn interactive_shell() -> PathBuf {
     }
 }
 
+/// Whether `/bin/bash` is there to run: the shell [`shell_command`] goes through when it is.
+#[cfg(unix)]
+pub fn shell_is_bash() -> bool {
+    std::fs::metadata("/bin/bash").is_ok_and(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    })
+}
+
+/// The sentence the shell tool's description ends with, naming the shell that runs.
+pub fn shell_note() -> &'static str {
+    #[cfg(unix)]
+    {
+        if shell_is_bash() {
+            " Runs through /bin/bash with `set -o pipefail`: a pipeline fails when any of its steps fails, so `| tail` or `| head` never hides the exit status, and `$PIPESTATUS` is available."
+        } else {
+            " Runs through /bin/sh: a pipeline's exit status is that of its last step, so check the exit status before piping the output."
+        }
+    }
+    #[cfg(windows)]
+    {
+        " Runs through cmd.exe."
+    }
+}
+
 /// Starts `command` in a process group of its own on Unix, so the whole tree below it can
 /// be ended at once. On Windows, starts the child suspended in a new process group
 /// (`CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP`) so [`Group::of`] can assign it to a job
@@ -1524,6 +1567,360 @@ pub fn own_group(command: &mut tokio::process::Command) {
         command
             .as_std_mut()
             .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// System directories appended to a child's `PATH` when they exist.
+#[cfg(unix)]
+const SYSTEM_PATH_DIRS: [&str; 6] = [
+    "/usr/local/bin",
+    "/usr/local/go/bin",
+    "/opt/homebrew/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+    "/usr/bin",
+    "/bin",
+];
+
+/// `(name, home)` of the `/etc/passwd` line whose user id is `uid`.
+#[cfg(unix)]
+fn passwd_line(raw: &str, uid: u32) -> Option<(&str, &str)> {
+    raw.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let id = fields.next()?.parse::<u32>().ok()?;
+        let _group = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?;
+        (id == uid && !home.is_empty()).then_some((name, home))
+    })
+}
+
+/// `(name, home)` the password database lists for `uid`: `getpwuid_r`, which also asks
+/// NSS, then a parse of `/etc/passwd` when that fails or lists nothing.
+#[cfg(unix)]
+fn passwd_entry(uid: libc::uid_t) -> Option<(OsString, PathBuf)> {
+    use std::ffi::CStr;
+    let mut size = 16 * 1024usize;
+    loop {
+        let mut buffer = vec![0u8; size];
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `entry`, `buffer` and `found` are valid for the call and owned here.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && size < 1024 * 1024 {
+            size *= 2;
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_name.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: both pointers are into `buffer`, alive here, and NUL-terminated by the call.
+        let (name, dir) = unsafe {
+            (
+                CStr::from_ptr(entry.pw_name).to_bytes(),
+                CStr::from_ptr(entry.pw_dir).to_bytes(),
+            )
+        };
+        return (!dir.is_empty()).then(|| {
+            (
+                OsString::from(OsStr::from_bytes(name)),
+                PathBuf::from(OsStr::from_bytes(dir)),
+            )
+        });
+    }
+}
+
+/// `(name, home)` of the current user from the password database.
+#[cfg(unix)]
+fn current_passwd_entry() -> Option<(OsString, PathBuf)> {
+    // SAFETY: `getuid` only reads.
+    let uid = unsafe { libc::getuid() };
+    passwd_entry(uid).or_else(|| {
+        let raw = std::fs::read_to_string("/etc/passwd").ok()?;
+        passwd_line(&raw, uid).map(|(name, home)| (OsString::from(name), PathBuf::from(home)))
+    })
+}
+
+/// The environment variables read from this process that shape a child's; `tmpdir` is
+/// the first directory among `$TMPDIR` and `/tmp` that takes a file, `None` when neither
+/// does.
+#[cfg(unix)]
+struct ParentVars {
+    home: Option<OsString>,
+    user: Option<OsString>,
+    lang: Option<OsString>,
+    path: Option<OsString>,
+    tmpdir: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+fn nonempty(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+#[cfg(unix)]
+impl ParentVars {
+    fn current() -> Self {
+        Self {
+            home: nonempty("HOME"),
+            user: nonempty("USER"),
+            lang: nonempty("LANG"),
+            path: nonempty("PATH"),
+            tmpdir: writable_tmp(nonempty("TMPDIR").as_deref()),
+        }
+    }
+}
+
+/// `v20.11.0` as `[20, 11, 0]`, so versions sort by number and not by spelling.
+#[cfg(unix)]
+fn version_key(name: &str) -> Option<Vec<u64>> {
+    let version = name.strip_prefix('v')?;
+    let parts: Vec<u64> = version.split('.').map(|part| part.parse().ok()).collect::<Option<_>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// `bin` below the highest-numbered `~/.nvm/versions/node/<version>`.
+#[cfg(unix)]
+fn newest_nvm_bin(versions: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(versions)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let key = version_key(&entry.file_name().into_string().ok()?)?;
+            Some((key, entry.path().join("bin")))
+        })
+        .max_by_key(|(key, _)| key.clone())
+        .map(|(_, bin)| bin)
+}
+
+/// The directory of the newest `node` under `~/.vscode-server` (or its Insiders twin):
+/// the server's own binary, which is what a remote host without a system `node` has.
+#[cfg(unix)]
+fn newest_vscode_node_dir(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for server in [".vscode-server", ".vscode-server-insiders"] {
+        let base = home.join(server);
+        for (list, inside) in [("bin", "node"), ("cli/servers", "server/node")] {
+            let Ok(entries) = std::fs::read_dir(base.join(list)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let node = entry.path().join(inside);
+                let Ok(meta) = std::fs::metadata(&node) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.mode() & 0o111 == 0 {
+                    continue;
+                }
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+                    let dir = Path::new(inside)
+                        .parent()
+                        .filter(|dir| !dir.as_os_str().is_empty())
+                        .map(|dir| entry.path().join(dir))
+                        .unwrap_or_else(|| entry.path());
+                    newest = Some((modified, dir));
+                }
+            }
+        }
+    }
+    newest.map(|(_, dir)| dir)
+}
+
+/// Whether `dir` holds an executable `node`.
+#[cfg(unix)]
+fn has_node(dir: &Path) -> bool {
+    std::fs::metadata(dir.join("node")).is_ok_and(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    })
+}
+
+/// `PATH` for a child: the entries it already has, in their order, then the directories
+/// below the home directory and the system ones when they exist, each once; and, when
+/// no entry has `node`, the directory of the newest one under `~/.vscode-server`.
+#[cfg(unix)]
+fn extended_path(existing: Option<&OsStr>, home: Option<&Path>) -> OsString {
+    fn push_once(parts: &mut Vec<PathBuf>, dir: PathBuf) {
+        if !dir.as_os_str().is_empty() && !parts.contains(&dir) {
+            parts.push(dir);
+        }
+    }
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if let Some(existing) = existing {
+        for dir in std::env::split_paths(existing) {
+            push_once(&mut parts, dir);
+        }
+    }
+    if let Some(home) = home {
+        for name in [".local/bin", ".cargo/bin", ".volta/bin", ".bun/bin"] {
+            let dir = home.join(name);
+            if dir.is_dir() {
+                push_once(&mut parts, dir);
+            }
+        }
+        if let Some(bin) = newest_nvm_bin(&home.join(".nvm/versions/node")).filter(|dir| dir.is_dir()) {
+            push_once(&mut parts, bin);
+        }
+    }
+    for dir in SYSTEM_PATH_DIRS.iter().map(PathBuf::from).filter(|dir| dir.is_dir()) {
+        push_once(&mut parts, dir);
+    }
+    if !parts.iter().any(|dir| has_node(dir))
+        && let Some(dir) = home.and_then(newest_vscode_node_dir)
+    {
+        push_once(&mut parts, dir);
+    }
+    if parts.is_empty() {
+        parts.push(PathBuf::from("/usr/bin"));
+        parts.push(PathBuf::from("/bin"));
+    }
+    std::env::join_paths(parts).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+}
+
+/// Whether a new file can be created in `dir`, tried by creating and removing one.
+pub fn takes_a_file(dir: &Path) -> bool {
+    let probe = dir.join(format!(".lyon-probe-{}-{}", std::process::id(), serial()));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe);
+    match created {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The first directory among `$TMPDIR` (when set and not empty) and `/tmp` that takes a
+/// new file; `None` when neither does.
+#[cfg(unix)]
+pub fn writable_tmp(tmpdir: Option<&OsStr>) -> Option<PathBuf> {
+    tmpdir
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/tmp")])
+        .find(|dir| takes_a_file(dir))
+}
+
+/// `session` reduced to the characters a directory name takes, within 32; the process id
+/// when nothing is left.
+fn session_id(session: &str) -> String {
+    let id: String = session
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    if id.is_empty() {
+        format!("p{}", std::process::id())
+    } else {
+        id
+    }
+}
+
+/// `<workspace>/.lyon-tmp/<session>`: where a session keeps temporary files when the
+/// system takes none.
+pub fn session_tmp_dir(workspace: &Path, session: &str) -> PathBuf {
+    workspace.join(".lyon-tmp").join(session_id(session))
+}
+
+/// Creates the session's directory below the workspace and returns it.
+pub fn create_session_tmp(workspace: &Path, session: &str) -> std::io::Result<PathBuf> {
+    let dir = session_tmp_dir(workspace, session);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Removes the session's directory below the workspace, for the end of a run whether it
+/// reached its limit or was interrupted. Nothing happens when the directory is gone.
+pub fn cleanup_session_tmp(workspace: &Path, session: &str) {
+    let _ = std::fs::remove_dir_all(session_tmp_dir(workspace, session));
+}
+
+/// The variables a Unix child gets after `env_clear`: `HOME` and `USER` (from the password
+/// database when unset or empty), `LANG` (`C.UTF-8` when empty), a `PATH` built by
+/// [`extended_path`], `TMPDIR` pointing at the first directory that takes a file —
+/// `tmp_fallback` when neither `$TMPDIR` nor `/tmp` does — and `PLAYWRIGHT_BROWSERS_PATH`
+/// when `~/.cache/ms-playwright` exists.
+#[cfg(unix)]
+fn unix_child_env(
+    parent: &ParentVars,
+    passwd: Option<(OsString, PathBuf)>,
+    tmp_fallback: Option<&Path>,
+) -> Vec<(&'static str, OsString)> {
+    let mut env = Vec::new();
+    let home = parent
+        .home
+        .clone()
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| passwd.as_ref().map(|(_, home)| home.clone()));
+    if let Some(home) = &home {
+        env.push(("HOME", home.as_os_str().to_owned()));
+    }
+    if let Some(user) = parent
+        .user
+        .clone()
+        .filter(|user| !user.is_empty())
+        .or_else(|| passwd.as_ref().map(|(name, _)| name.clone()))
+    {
+        env.push(("USER", user));
+    }
+    env.push((
+        "LANG",
+        parent
+            .lang
+            .clone()
+            .filter(|lang| !lang.is_empty())
+            .unwrap_or_else(|| "C.UTF-8".into()),
+    ));
+    env.push(("PATH", extended_path(parent.path.as_deref(), home.as_deref())));
+    let tmp = parent
+        .tmpdir
+        .clone()
+        .or_else(|| tmp_fallback.filter(|dir| takes_a_file(dir)).map(PathBuf::from));
+    if let Some(tmp) = tmp {
+        env.push(("TMPDIR", tmp.into_os_string()));
+    }
+    if let Some(home) = &home {
+        let browsers = home.join(".cache/ms-playwright");
+        if browsers.is_dir() {
+            env.push(("PLAYWRIGHT_BROWSERS_PATH", browsers.into_os_string()));
+        }
+    }
+    env
+}
+
+/// Keeps the variables a Unix child needs after `env_clear`: see [`unix_child_env`]. The
+/// tokio twin of [`keep_basics_std`] for a caller that builds its command with tokio.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn keep_basics(command: &mut tokio::process::Command, tmp_fallback: Option<&Path>) {
+    for (name, value) in unix_child_env(&ParentVars::current(), current_passwd_entry(), tmp_fallback) {
+        command.env(name, value);
+    }
+}
+
+#[cfg(unix)]
+pub fn keep_basics_std(command: &mut std::process::Command, tmp_fallback: Option<&Path>) {
+    for (name, value) in unix_child_env(&ParentVars::current(), current_passwd_entry(), tmp_fallback) {
+        command.env(name, value);
     }
 }
 
@@ -1705,6 +2102,261 @@ mod tests {
         let output = shell_command("echo hi").output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "hi\n");
+    }
+
+    /// A fresh directory below the system temp, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lyon-platform-{}-{}",
+                std::process::id(),
+                serial()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn no_parent_vars() -> ParentVars {
+        ParentVars {
+            home: None,
+            user: None,
+            lang: None,
+            path: None,
+            tmpdir: None,
+        }
+    }
+
+    fn value<'a>(env: &'a [(&'static str, OsString)], name: &str) -> Option<&'a OsStr> {
+        env.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_os_str())
+    }
+
+    /// Writes an executable file at `path`.
+    fn executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        let mut mode = std::fs::metadata(path).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+
+    #[test]
+    fn passwd_line_finds_the_user() {
+        let raw = "root:x:0:0:root:/root:/bin/bash\n\
+                   alice:x:1001:1001:Alice:/home/alice:/bin/sh\n\
+                   nobody:x:65534:65534::/nonexistent:/bin/sh\n";
+        assert_eq!(passwd_line(raw, 1001), Some(("alice", "/home/alice")));
+        assert_eq!(passwd_line(raw, 0), Some(("root", "/root")));
+        assert_eq!(passwd_line(raw, 7), None);
+        assert_eq!(
+            passwd_line("root:x:0:0:root::/bin/bash\n", 0),
+            None,
+            "a line without a home is no home"
+        );
+    }
+
+    #[test]
+    fn child_env_fills_home_user_and_lang_when_the_process_has_none() {
+        let passwd = Some((OsString::from("alice"), PathBuf::from("/home/alice")));
+        let env = unix_child_env(&no_parent_vars(), passwd.clone(), None);
+        assert_eq!(value(&env, "HOME"), Some(OsStr::new("/home/alice")));
+        assert_eq!(value(&env, "USER"), Some(OsStr::new("alice")));
+        assert_eq!(value(&env, "LANG"), Some(OsStr::new("C.UTF-8")));
+        let set = ParentVars {
+            home: Some("/kept".into()),
+            user: Some("bob".into()),
+            lang: Some("zh_CN.UTF-8".into()),
+            path: None,
+            tmpdir: None,
+        };
+        let env = unix_child_env(&set, passwd, None);
+        assert_eq!(value(&env, "HOME"), Some(OsStr::new("/kept")));
+        assert_eq!(value(&env, "USER"), Some(OsStr::new("bob")));
+        assert_eq!(value(&env, "LANG"), Some(OsStr::new("zh_CN.UTF-8")));
+        let env = unix_child_env(&no_parent_vars(), None, None);
+        assert_eq!(value(&env, "HOME"), None, "nothing to fill it from");
+        assert_eq!(value(&env, "USER"), None);
+    }
+
+    #[test]
+    fn child_path_keeps_its_entries_and_appends_existing_directories_once() {
+        let scratch = Scratch::new();
+        let home = scratch.0.join("home");
+        for dir in [
+            ".local/bin",
+            ".cargo/bin",
+            ".volta/bin",
+            ".bun/bin",
+            ".nvm/versions/node/v18.20.4/bin",
+            ".nvm/versions/node/v20.11.1/bin",
+            ".nvm/versions/node/v9.0.0/bin",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let server = home.join(".vscode-server/cli/servers/Stable-6b955b7/server");
+        std::fs::create_dir_all(&server).unwrap();
+        executable(&server.join("node"));
+        assert_eq!(newest_vscode_node_dir(&home), Some(server.clone()));
+        let bin = home.join(".vscode-server-insiders/bin/0f48a73");
+        std::fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("node"));
+        assert_eq!(
+            newest_vscode_node_dir(&home).is_none_or(|dir| dir == server || dir == bin),
+            true
+        );
+        let entries = |existing: Option<&str>, home: Option<&Path>| {
+            std::env::split_paths(&extended_path(existing.map(OsStr::new), home))
+                .map(|dir| {
+                    dir.strip_prefix(&scratch.0)
+                        .map(|dir| dir.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| dir.display().to_string())
+                })
+                .collect::<Vec<_>>()
+        };
+        let local = home.join(".local/bin");
+        let got = entries(Some(&format!("/usr/bin:/bin:{}", local.display())), Some(&home));
+        assert_eq!(&got[..3], ["/usr/bin", "/bin", "home/.local/bin"]);
+        let position = |dir: &str| {
+            got.iter()
+                .position(|entry| entry == dir)
+                .unwrap_or_else(|| panic!("{dir} missing from {got:?}"))
+        };
+        assert!(position("/usr/bin") < position("/bin"), "the order it had stays");
+        assert!(position("home/.cargo/bin") < position("home/.volta/bin"));
+        assert!(position("home/.volta/bin") < position("home/.bun/bin"));
+        assert!(position("home/.bun/bin") < position("home/.nvm/versions/node/v20.11.1/bin"));
+        assert!(
+            !got.iter().any(|entry| entry.contains("v18.20.4") || entry.contains("v9.0.0")),
+            "only the newest nvm version, by number: {got:?}"
+        );
+        // A `node` in any entry (the host may have one in `/usr/bin`) means the VS Code
+        // server's is not added; otherwise it comes last.
+        let host_node = got
+            .iter()
+            .filter(|entry| !entry.contains("vscode-server"))
+            .any(|entry| has_node(&scratch.0.join(entry)));
+        assert_eq!(
+            got.iter().any(|entry| entry.contains("vscode-server")),
+            !host_node,
+            "{got:?}"
+        );
+        if !host_node {
+            assert_eq!(got.last().unwrap(), "home/.vscode-server/cli/servers/Stable-6b955b7/server");
+        }
+        let mut sorted = got.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), got.len(), "no entry twice: {got:?}");
+        executable(&home.join(".local/bin/node"));
+        let got = entries(Some("/usr/bin:/bin"), Some(&home));
+        assert!(
+            !got.iter().any(|entry| entry.contains("vscode-server")),
+            "a node already in PATH means the VS Code one is not added: {got:?}"
+        );
+        let got = entries(Some("/custom/bin"), None);
+        assert_eq!(got[0], "/custom/bin");
+        assert!(got.iter().all(|entry| !entry.starts_with("home/")));
+        assert!(got.iter().any(|entry| entry == "/usr/bin"), "{got:?}");
+    }
+
+    #[test]
+    fn child_tmp_falls_back_to_the_workspace_when_the_system_takes_no_file() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!takes_a_file(&file));
+        assert!(takes_a_file(&scratch.0));
+        match writable_tmp(Some(file.as_os_str())) {
+            Some(tmp) => assert_eq!(tmp, Path::new("/tmp")),
+            None => assert!(
+                !takes_a_file(Path::new("/tmp")),
+                "only when /tmp takes no file either"
+            ),
+        }
+        let workspace = scratch.0.join("ws");
+        let fallback = session_tmp_dir(&workspace, "s1");
+        let env = unix_child_env(&no_parent_vars(), None, Some(&fallback));
+        assert_eq!(
+            value(&env, "TMPDIR"),
+            None,
+            "a fallback that is not there is not handed out"
+        );
+        assert_eq!(create_session_tmp(&workspace, "s1").unwrap(), fallback);
+        let env = unix_child_env(&no_parent_vars(), None, Some(&fallback));
+        assert_eq!(value(&env, "TMPDIR"), Some(fallback.as_os_str()));
+        cleanup_session_tmp(&workspace, "s1");
+        assert!(!fallback.exists());
+        assert!(workspace.exists(), "the workspace itself stays");
+        cleanup_session_tmp(&workspace, "s1");
+        let with_system_tmp = ParentVars {
+            tmpdir: Some(PathBuf::from("/tmp")),
+            ..no_parent_vars()
+        };
+        let env = unix_child_env(&with_system_tmp, None, Some(&fallback));
+        assert_eq!(value(&env, "TMPDIR"), Some(OsStr::new("/tmp")));
+    }
+
+    #[test]
+    fn session_directories_stay_below_the_workspace() {
+        assert_eq!(
+            session_tmp_dir(Path::new("/w"), "ab-12_x"),
+            PathBuf::from("/w/.lyon-tmp/ab-12_x")
+        );
+        let odd = session_tmp_dir(Path::new("/w"), "../../etc");
+        assert_eq!(odd, PathBuf::from("/w/.lyon-tmp/etc"));
+        assert!(session_id("").starts_with('p'));
+        assert!(session_id(&"x".repeat(100)).len() <= 32);
+    }
+
+    #[test]
+    fn a_pipeline_fails_when_a_step_fails_and_new_files_are_0644() {
+        let scratch = Scratch::new();
+        let run = |command: &str| {
+            let mut command = shell_command(command);
+            command
+                .current_dir(&scratch.0)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            // SAFETY: `umask` only touches this process's file creation mask, restored
+            // right after the fork so the child inherits `077` and nothing else does.
+            let before = unsafe { libc::umask(0o077) };
+            let child = command.spawn().unwrap();
+            unsafe { libc::umask(before) };
+            child.wait_with_output().unwrap()
+        };
+        let mode = |name: &str| {
+            std::fs::metadata(scratch.0.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let output = run("false | cat");
+        if shell_is_bash() {
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "pipefail: the failing step fails the pipeline"
+            );
+            let output = run("false | cat; echo ${PIPESTATUS[0]}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "/bin/sh keeps the last status");
+        }
+        let output = run("printf x > plain; mkdir made; umask");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "0022\n");
+        assert_eq!(mode("plain"), 0o644, "new files are 0644 under a 077 parent");
+        assert_eq!(mode("made"), 0o755, "new directories are 0755");
     }
 
     #[test]

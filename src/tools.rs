@@ -45,69 +45,24 @@ const GREP_PATH_BYTES: usize = 200;
 const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 const MAX_SHELL_TIMEOUT: u64 = 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(unix)]
-const SHELL_PATH: &str = "/usr/bin:/bin";
 #[cfg(windows)]
 const SHELL_PATH: &str = r"C:\Windows\System32;C:\Windows";
 
+/// `PATH` for a Windows child: the entries of the process's `PATH` that are absolute, then
+/// the Node.js and Go directories when they exist. On Unix, `platform::keep_basics_std`
+/// builds it.
+#[cfg(windows)]
 fn build_shell_path() -> std::ffi::OsString {
-    #[cfg(windows)]
-    {
-        let mut parts: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
-            .unwrap_or_default();
-        for extra in [r"C:\Program Files\nodejs", r"C:\Program Files\Go\bin"] {
-            let pb = std::path::PathBuf::from(extra);
-            if pb.is_dir() && !parts.contains(&pb) {
-                parts.push(pb);
-            }
+    let mut parts: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect())
+        .unwrap_or_default();
+    for extra in [r"C:\Program Files\nodejs", r"C:\Program Files\Go\bin"] {
+        let pb = std::path::PathBuf::from(extra);
+        if pb.is_dir() && !parts.contains(&pb) {
+            parts.push(pb);
         }
-        return std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH));
     }
-    #[cfg(not(windows))]
-    {
-        let mut parts: Vec<std::path::PathBuf> = Vec::new();
-        let mut push_if_dir = |pb: std::path::PathBuf| {
-            if pb.is_absolute() && pb.is_dir() && !parts.contains(&pb) {
-                parts.push(pb);
-            }
-        };
-        if let Some(existing) = std::env::var_os("PATH") {
-            for entry in std::env::split_paths(&existing) {
-                push_if_dir(entry);
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let h = std::path::PathBuf::from(home);
-            push_if_dir(h.join(".local/bin"));
-            push_if_dir(h.join(".cargo/bin"));
-            if let Ok(rd) = std::fs::read_dir(h.join(".nvm/versions/node")) {
-                let mut versions: Vec<std::path::PathBuf> = rd
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path().join("bin"))
-                    .filter(|p| p.is_dir())
-                    .collect();
-                versions.sort();
-                if let Some(latest) = versions.pop() {
-                    push_if_dir(latest);
-                }
-            }
-        }
-        for std_dir in [
-            "/opt/homebrew/bin",
-            "/home/linuxbrew/.linuxbrew/bin",
-            "/usr/local/go/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-        ] {
-            push_if_dir(std::path::PathBuf::from(std_dir));
-        }
-        if parts.is_empty() {
-            return std::ffi::OsString::from(SHELL_PATH);
-        }
-        std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH))
-    }
+    std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from(SHELL_PATH))
 }
 
 fn sandbox_temp_dir() -> Option<(std::path::PathBuf, platform::Dir)> {
@@ -134,11 +89,9 @@ fn default_workspace_file_mode(existing: Option<std::fs::Permissions>) -> Option
 }
 
 
-#[cfg(unix)]
-const SHELL_NOTE: &str = "";
-#[cfg(windows)]
-const SHELL_NOTE: &str = " Runs through cmd.exe.";
-const SKIPPED_NAMES: [&str; 3] = [".git", "target", "node_modules"];
+/// Directory names the file tools never list nor descend into; `.lyon-tmp` is where the
+/// sessions keep temporary files when the system takes none, so it stays out of the way.
+const SKIPPED_NAMES: [&str; 4] = [".git", "target", "node_modules", ".lyon-tmp"];
 const COMPLETIONS: usize = 200;
 const COMPLETION_PATH: usize = 1024;
 const COMPLETION_QUERY: usize = 256;
@@ -178,6 +131,62 @@ pub struct Tools {
     sandbox: SandboxPolicy,
     web: bool,
     browser: Arc<crate::browser::Browser>,
+    /// The session the temporary directory below the workspace is named for; `with_session`
+    /// sets it, otherwise the id is this process's own.
+    session: String,
+    /// Set only when neither `$TMPDIR` nor `/tmp` takes a file: the directory below the
+    /// workspace that `TMPDIR` points at instead, removed when the last `Tools` sharing
+    /// it is dropped, which is the end of the run whether it reached its limit or was
+    /// interrupted.
+    session_tmp: Option<Arc<SessionTmp>>,
+}
+
+/// A session's temporary directory below the workspace: `<workspace>/.lyon-tmp/<session>`,
+/// created up front and removed on drop.
+#[derive(Debug)]
+struct SessionTmp {
+    workspace: PathBuf,
+    session: String,
+}
+
+impl SessionTmp {
+    /// Whether the system offers a temporary directory at all.
+    #[cfg(unix)]
+    fn system_takes_files() -> bool {
+        platform::writable_tmp(std::env::var_os("TMPDIR").as_deref()).is_some()
+    }
+
+    #[cfg(windows)]
+    fn system_takes_files() -> bool {
+        true
+    }
+
+    /// The directory the shell uses when the system takes none, when one is needed.
+    fn prepare(workspace: &Path, session: &str) -> Option<Arc<Self>> {
+        if Self::system_takes_files() {
+            return None;
+        }
+        Self::create(workspace, session).ok().map(Arc::new)
+    }
+
+    /// Creates `<workspace>/.lyon-tmp/<session>`.
+    fn create(workspace: &Path, session: &str) -> std::io::Result<Self> {
+        platform::create_session_tmp(workspace, session)?;
+        Ok(Self {
+            workspace: workspace.to_owned(),
+            session: session.to_owned(),
+        })
+    }
+
+    fn dir(&self) -> PathBuf {
+        platform::session_tmp_dir(&self.workspace, &self.session)
+    }
+}
+
+impl Drop for SessionTmp {
+    fn drop(&mut self) {
+        platform::cleanup_session_tmp(&self.workspace, &self.session);
+    }
 }
 
 /// How a `grep_search` query is matched against each line: as a regular expression when
@@ -249,7 +258,9 @@ impl Tools {
         let root_path = root.canonicalize()?;
         let dir = Dir::open_absolute(&root_path)?;
         let skills_roots = open_skills_roots(crate::context::global_skill_dirs());
+        let session = format!("p{}", std::process::id());
         Ok(Self {
+            session_tmp: SessionTmp::prepare(&root_path, &session),
             root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
@@ -260,7 +271,24 @@ impl Tools {
             sandbox: SandboxPolicy::default(),
             web: false,
             browser: Arc::new(crate::browser::Browser::new()),
+            session,
         })
+    }
+
+    /// Names the session the temporary directory below the workspace is for, so the
+    /// engine can remove it with `platform::cleanup_session_tmp` at the end of a run.
+    /// Call before the first shell command.
+    #[allow(dead_code)]
+    pub fn with_session(mut self, session: &str) -> Self {
+        self.session = session.to_owned();
+        self.session_tmp = SessionTmp::prepare(&self.root_path, session);
+        self
+    }
+
+    /// The session's temporary directory below the workspace, when the system takes no
+    /// files and the shell uses it.
+    fn session_tmp(&self) -> Option<PathBuf> {
+        self.session_tmp.as_ref().map(|tmp| tmp.dir())
     }
 
     #[cfg(test)]
@@ -422,7 +450,8 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{SHELL_NOTE}"
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{}",
+            platform::shell_note()
         );
         if self.shell {
             specs.push((
@@ -1057,12 +1086,11 @@ impl Tools {
                     platform::keep_basics_std(&mut cmd);
                     cmd.env("PATH", build_shell_path());
                 }
-                #[cfg(not(windows))]
+                #[cfg(unix)]
                 {
-                    cmd.env("PATH", build_shell_path());
-                    if let Some(home) = std::env::var_os("HOME") {
-                        cmd.env("HOME", home);
-                    }
+                    // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
+                    // the system takes no files.
+                    platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
                 }
                 if let Some((ref tmp_path, _)) = tmp_root {
                     cmd.env("TMPDIR", tmp_path);
@@ -3471,11 +3499,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["status"], 0);
-        for line in result["stdout"].as_str().unwrap().lines() {
+        let stdout = result["stdout"].as_str().unwrap();
+        for line in stdout.lines() {
+            let name = line.split('=').next().unwrap();
+            // The shell itself adds PWD (and SHLVL and `_` under bash); the rest is what
+            // `platform::keep_basics_std` hands over.
             assert!(
-                line.starts_with("PATH=") || line.starts_with("PWD=") || line.starts_with("HOME=") || line.starts_with("TMPDIR=") || line.starts_with("TEMP=") || line.starts_with("TMP="),
-                "unexpected inherited variable: {}",
-                line.split('=').next().unwrap()
+                matches!(
+                    name,
+                    "PATH" | "PWD" | "SHLVL" | "_" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TEMP" | "TMP" | "PLAYWRIGHT_BROWSERS_PATH"
+                ),
+                "unexpected inherited variable: {name}"
+            );
+        }
+        for name in ["PATH=", "HOME=", "USER=", "LANG=", "TMPDIR="] {
+            assert!(
+                stdout.lines().any(|line| line.starts_with(name) && line != name),
+                "the shell gets a non-empty {name}: {stdout}"
             );
         }
         let result: Value = serde_json::from_str(
@@ -3491,6 +3531,66 @@ mod tests {
         assert_eq!(result["stdout"], format!("{}\n", root.0.display()));
         assert_eq!(result["stderr"], "problem");
         assert_eq!(result["status"], 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_runs_bash_pipeline_status_and_session_tmp_is_removed_on_drop() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        async fn status(tools: &Tools, command: &str) -> (u64, String) {
+            let result: Value = serde_json::from_str(
+                &call(tools, "shell", json!({"command": command}))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            (
+                result["status"].as_u64().unwrap(),
+                result["stdout"].as_str().unwrap().to_owned(),
+            )
+        }
+        if platform::shell_is_bash() {
+            assert_eq!(status(&tools, "false | cat").await.0, 1, "pipefail: `| cat` does not hide the failure");
+            assert_eq!(status(&tools, "false | cat; echo ${PIPESTATUS[0]}").await.1, "1\n", "$PIPESTATUS is bash's");
+            assert_eq!(status(&tools, "true | cat").await.0, 0);
+        } else {
+            assert_eq!(status(&tools, "false | cat").await.0, 0, "/bin/sh keeps the last status");
+        }
+        let definitions = tools.definitions();
+        let shell = definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == "shell")
+            .unwrap();
+        assert!(
+            shell["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(if platform::shell_is_bash() { "/bin/bash" } else { "/bin/sh" }),
+            "{shell}"
+        );
+        let tmp = Arc::new(SessionTmp::create(&root.0, "t-1").unwrap());
+        let dir = tmp.dir();
+        assert_eq!(dir, root.0.join(".lyon-tmp/t-1"));
+        assert!(dir.is_dir());
+        let shared = tmp.clone();
+        drop(tmp);
+        assert!(dir.is_dir(), "a live clone keeps the directory");
+        drop(shared);
+        assert!(!dir.exists(), "the end of the run removes it");
+        assert!(root.0.is_dir(), "the workspace itself stays");
+        // The directory is one `find_files` skips like `target`.
+        std::fs::create_dir_all(root.0.join(".lyon-tmp/t-2")).unwrap();
+        std::fs::write(root.0.join(".lyon-tmp/t-2/secret"), "hidden").unwrap();
+        std::fs::write(root.0.join("visible"), "secret").unwrap();
+        let found = call(&tools, "find_files", json!({"pattern":"**/secret"}))
+            .await
+            .unwrap();
+        assert!(!found.contains(".lyon-tmp"), "{found}");
+        let found = call(&tools, "find_files", json!({"pattern":"**/visible"}))
+            .await
+            .unwrap();
+        assert!(found.contains("visible"), "{found}");
     }
 
     #[tokio::test]
