@@ -159,7 +159,7 @@ impl Settings {
 }
 
 fn connect(chat: &mut Chat, model: model::Model) -> Result<String> {
-    let name = model.profile.clone().unwrap_or_else(|| model.name.clone());
+    let name = model.name.clone();
     // The effort belongs to the model: a profile brings its own, found when it was
     // resolved, so switching is also switching back to what that profile asks for.
     chat.settings.effort = model.effort;
@@ -1073,7 +1073,7 @@ mod tests {
         model.effort = Effort::High;
         assert_eq!(
             connect(&mut chat, model)?,
-            crate::t!("已选择 gpt，下次发送时使用。")
+            crate::t!("已选择 gpt-5，下次发送时使用。")
         );
         assert_eq!(chat.settings.effort, Effort::High);
         assert_eq!(chat.settings.model.profile.as_deref(), Some("gpt"));

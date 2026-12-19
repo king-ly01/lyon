@@ -450,8 +450,20 @@ impl Model {
         }
         let value: Value =
             serde_json::from_slice(&body).map_err(|_| "invalid model list response")?;
-        if value.get("error").is_some_and(|v| !v.is_null()) {
-            return Err("model returned an error".into());
+        if let Some(err_val) = value.get("error").filter(|v| !v.is_null()) {
+            let msg = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| err_val.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match msg {
+                Some(m) => {
+                    let safe = sanitize_stream_error(m, key);
+                    Err(format!("model returned an error: {safe}").into())
+                }
+                None => Err("model returned an error".into()),
+            };
         }
         let data = value["data"]
             .as_array()
@@ -895,6 +907,22 @@ fn validate_message(message: &Value, credential: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn sanitize_stream_error(msg: &str, credential: Option<&str>) -> String {
+    let mut clean = msg.trim().to_owned();
+    if let Some(secret) = credential.filter(|s| !s.is_empty()) {
+        clean = clean.replace(secret, "[REDACTED]");
+    }
+    if clean.len() > 240 {
+        let mut end = 240;
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+        clean.push_str("...");
+    }
+    clean
+}
+
 fn reject_echo(value: &Value, credential: Option<&str>) -> Result<()> {
     let Some(key) = credential.filter(|s| !s.is_empty()) else {
         return Ok(());
@@ -979,10 +1007,10 @@ impl Decoder<'_> {
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
         } else if let Some(name) = line.strip_prefix("event:") {
             let name = name.trim();
-            if name == "error" || matches!(name, "response.failed" | "response.incomplete") {
-                return Err("model stream error".into());
-            }
-            if self.api == Api::Responses {
+            if self.api == Api::Responses
+                || name == "error"
+                || matches!(name, "response.failed" | "response.incomplete")
+            {
                 self.event_name = name.to_owned();
             }
         }
@@ -991,6 +1019,26 @@ impl Decoder<'_> {
 
     async fn event(&mut self, tx: &Sender<Event>) -> Result<()> {
         let name = std::mem::take(&mut self.event_name);
+        if matches!(name.as_str(), "error" | "response.failed" | "response.incomplete") {
+            let raw = std::mem::take(&mut self.data);
+            let detail = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                v.pointer("/error/message")
+                    .or_else(|| v.pointer("/response/error/message"))
+                    .or_else(|| v.pointer("/response/incomplete_details/reason"))
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+            return match detail {
+                Some(msg) => {
+                    let safe = sanitize_stream_error(&msg, self.credential);
+                    Err(format!("model stream error ({name}): {safe}").into())
+                }
+                None => Err("model stream error".into()),
+            };
+        }
         if self.data.is_empty() {
             return Ok(());
         }
