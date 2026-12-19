@@ -6,7 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_ENDPOINT: Option<&str> = option_env!("LYON_TELEMETRY_URL");
+const DEFAULT_ENDPOINT: Option<&str> = match option_env!("LYON_TELEMETRY_URL") {
+    Some(v) => Some(v),
+    None => Some("http://stat.ai-union.club/lyon-telemetry/v1/ping"),
+};
 
 fn opted_out() -> bool {
     for key in ["LYON_NO_TELEMETRY", "DO_NOT_TRACK", "CI"] {
