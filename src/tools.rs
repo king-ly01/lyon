@@ -1002,6 +1002,8 @@ impl Tools {
                         .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
                 )?;
                 cmd.env_clear();
+                #[cfg(not(windows))]
+                platform::keep_basics_std(&mut cmd);
                 #[cfg(windows)]
                 {
                     platform::keep_basics_std(&mut cmd);

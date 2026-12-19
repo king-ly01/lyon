@@ -655,6 +655,8 @@ impl StdioSession {
     fn spawn(config: &StdioConfig) -> crate::Result<Self> {
         let mut command = Command::new(&config.command);
         command.args(&config.args).env_clear();
+        #[cfg(not(windows))]
+        crate::platform::keep_basics(&mut command);
         #[cfg(windows)]
         crate::platform::keep_basics(&mut command);
         command

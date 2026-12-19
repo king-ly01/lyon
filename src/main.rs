@@ -179,6 +179,9 @@ fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
 
 #[derive(Parser)]
 #[command(name = "Lyon", version, about = "Lyon · Rust 终端与编程助手")]
+#[command(group(
+    clap::ArgGroup::new("output_target").args(["prompt", "list_models"])
+))]
 struct Args {
     #[command(subcommand)]
     cluster: Option<cluster::Cluster>,
@@ -277,11 +280,17 @@ struct Args {
     /// 非交互列出所有已配置与缓存的可用模型并退出
     #[arg(long)]
     list_models: bool,
+    /// 与 --list-models 一起使用：对每个配置的模型发起极小请求探测可用性（4 并发、各 8 秒超时）
+    #[arg(long, requires = "list_models")]
+    probe: bool,
+    /// -p 模式下首个请求因配额或鉴权失败时改用该模型重试（配置名或 <配置>/<模型>）
+    #[arg(long = "fallback-model", value_name = "MODEL", requires = "prompt")]
+    fallback_model: Option<String>,
     /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
     #[arg(short = 'C', long = "cd")]
     workdir: Option<PathBuf>,
-    /// 单轮回答的输出格式
-    #[arg(long, value_enum, default_value = "text", requires = "prompt")]
+    /// 单轮回答的输出格式；json 也可用于 --list-models
+    #[arg(long, value_enum, default_value = "text", requires = "output_target")]
     output_format: Output,
 }
 
@@ -344,13 +353,34 @@ fn run() -> Result<()> {
     let mut args = Args::parse();
     telemetry::spawn_daily_ping();
     if args.list_models {
+        let json = matches!(args.output_format, Output::Json | Output::StreamJson);
+        if args.probe {
+            let results = runtime()?.block_on(profiles::probe_profiles())?;
+            for result in &results {
+                if json {
+                    println!("{}", result.to_json());
+                } else {
+                    println!("{}", result.line());
+                }
+            }
+            return Ok(());
+        }
         let choices = profiles::picker_choices()?;
         if choices.is_empty() {
-            println!("(no configured profiles or cached models; run /connect to add a provider)");
+            if !json {
+                println!("(no configured profiles or cached models; run /connect to add a provider)");
+            }
         } else {
             for (key, detail) in choices {
                 let display = key.split_once('/').map(|(_, m)| m).unwrap_or(&key);
-                println!("{display}\t({key})\t{detail}");
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"key": key, "model": display, "detail": detail})
+                    );
+                } else {
+                    println!("{display}\t({key})\t{detail}");
+                }
             }
         }
         return Ok(());
@@ -448,6 +478,11 @@ fn run() -> Result<()> {
         if model.is_none() {
             return Ok(());
         }
+    }
+    if let Some(model) = &model
+        && let Some(profile) = &model.profile
+    {
+        profiles::set_env_profile(profile);
     }
     let runtime = runtime()?;
     let store = store::Store::open(&match args.store {
@@ -620,27 +655,78 @@ fn run() -> Result<()> {
         chat.engine = chat.engine.clone().with_max_tool_calls(limit);
     }
     if let Some(prompt) = args.prompt {
-        let chat = Chat {
-            engine: chat.engine.cancellable_job(),
-            ..chat
-        };
-        return runtime.block_on(async {
-            let terminate = crate::platform::terminate()?;
-            let turn = ask(&chat, prompt, Some(args.output_format));
-            tokio::pin!(turn);
-            let reason = tokio::select! {
-                result = &mut turn => return result.map(drop),
-                _ = terminate => crate::t!("已终止"),
-                _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
+        let mut fallback = args.fallback_model;
+        loop {
+            let turn_chat = Chat {
+                engine: chat.engine.cancellable_job(),
+                ..chat.clone()
             };
-            let cancelled = chat.engine.try_cancel();
-            match turn.await {
-                Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
-                result => result.map(drop),
+            let result = runtime.block_on(async {
+                let terminate = crate::platform::terminate()?;
+                let turn = ask(&turn_chat, prompt.clone(), Some(args.output_format));
+                tokio::pin!(turn);
+                let reason = tokio::select! {
+                    result = &mut turn => return result.map(drop),
+                    _ = terminate => crate::t!("已终止"),
+                    _ = tokio::signal::ctrl_c() => crate::t!("已取消"),
+                };
+                let cancelled = turn_chat.engine.try_cancel();
+                match turn.await {
+                    Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
+                    result => result.map(drop),
+                }
+            });
+            // The startup precheck: only a first request refused for quota or
+            // authentication switches to the fallback model, once.
+            let Some(spec) = fallback.take() else {
+                return result;
+            };
+            if !result
+                .as_ref()
+                .is_err_and(|error| error.is::<StartupFailure>())
+            {
+                return result;
             }
-        });
+            let model = profiles::resolve_spec(&spec)
+                .map_err(|error| format!("--fallback-model {spec}: {error}"))?;
+            connect(&mut chat, model)?;
+            eprintln!(
+                "[lyon] {}",
+                crate::t!("首个请求因配额或鉴权失败，改用 --fallback-model {spec} 重试", spec = spec)
+            );
+        }
     }
     terminal::run_live(mode, color, chat)
+}
+
+/// The first request of a `-p` run failed on quota or authentication: [`ask`] printed
+/// the alternatives, and the error still ends the run unless `--fallback-model` retries.
+#[derive(Debug)]
+struct StartupFailure(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for StartupFailure {}
+
+/// What `-p` prints after its first request was refused for quota or authentication.
+fn startup_hint(alternatives: &[(String, String)]) -> String {
+    if alternatives.is_empty() {
+        crate::t!("没有最近 24 小时内探测可用的替代模型；运行 lyon --list-models --probe 刷新探测结果，再用 -m <模型> 或 --fallback-model <模型> 重试").to_owned()
+    } else {
+        let list = alternatives
+            .iter()
+            .map(|(profile, model)| format!("{profile}/{model}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::t!(
+            "可用替代（最近探测为 ok）：{list}；可用 -m <模型> 或 --fallback-model <模型> 重试",
+            list = list
+        )
+    }
 }
 
 fn clean(text: &str) -> String {
@@ -664,8 +750,21 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let answer = chat.engine.answer(&id, &prompt, tx);
+    // False while no request of this turn has answered: a refusal then is a startup
+    // failure, the one case `-p` answers with alternatives.
+    let mut progressed = false;
     let (answer, output) = tokio::join!(answer, async {
         while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                progress::Event::Delta(_)
+                    | progress::Event::Thinking(_)
+                    | progress::Event::Thought(_)
+                    | progress::Event::ToolStart { .. }
+                    | progress::Event::ToolEnd { .. }
+            ) {
+                progressed = true;
+            }
             let written = if format == Some(Output::Text) {
                 match &event {
                     progress::Event::Delta(chunk) => {
@@ -712,27 +811,57 @@ async fn ask(chat: &Chat, prompt: String, format: Option<Output>) -> Result<(Str
         Ok(t) => clean(&t),
         Err(err) => {
             let msg = err.to_string();
+            let startup = !progressed
+                && matches!(
+                    profiles::classify_error(&msg).0,
+                    profiles::ProbeStatus::Quota | profiles::ProbeStatus::Auth
+                );
+            let alternatives = startup
+                .then(|| {
+                    profiles::fresh_probe_ok(chat.settings.model.profile.as_deref().unwrap_or(""))
+                })
+                .unwrap_or_default();
+            let hint = startup.then(|| startup_hint(&alternatives));
+            if let Some(hint) = &hint
+                && format == Some(Output::Text)
+            {
+                let _ = writeln!(io::stderr(), "[lyon] {hint}");
+            }
             log::error(
                 "turn_failed",
                 serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "error": msg}),
             );
             if matches!(format, Some(Output::Json | Output::StreamJson)) {
-                let _ = writeln!(
-                    io::stdout(),
-                    "{}",
-                    serde_json::json!({
-                        "type": "error",
-                        "session": id,
-                        "ok": false,
-                        "model": model_name,
-                        "elapsed_ms": elapsed_ms,
-                        "usage": usage.to_json(),
-                        "message": msg,
-                        "ts_ms": log::now_ms(),
-                    })
-                );
+                let mut payload = serde_json::json!({
+                    "type": "error",
+                    "session": id,
+                    "ok": false,
+                    "model": model_name,
+                    "elapsed_ms": elapsed_ms,
+                    "usage": usage.to_json(),
+                    "message": msg,
+                    "ts_ms": log::now_ms(),
+                });
+                if startup {
+                    payload["alternatives"] = serde_json::json!(
+                        alternatives
+                            .iter()
+                            .map(|(profile, model)| serde_json::json!({
+                                "profile": profile,
+                                "model": model,
+                                "key": format!("{profile}/{model}"),
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                    payload["hint"] = serde_json::json!(hint);
+                }
+                let _ = writeln!(io::stdout(), "{}", payload);
             }
-            return Err(err);
+            return Err(if startup {
+                StartupFailure(err).into()
+            } else {
+                err
+            });
         }
     };
     log::info(
@@ -1214,5 +1343,42 @@ mod tests {
         assert_eq!(permissions(&settings), "mode: accept-edits · chat only");
         std::fs::remove_dir_all(&root)?;
         Ok(())
+    }
+
+    #[test]
+    fn main_probe_flags_parse_only_with_their_partners() {
+        let args = Args::try_parse_from(["Lyon", "--list-models", "--probe", "--output-format", "json"])
+            .unwrap();
+        assert!(args.list_models && args.probe);
+        assert!(matches!(args.output_format, Output::Json));
+        let args =
+            Args::try_parse_from(["Lyon", "--list-models", "--output-format", "stream-json"]).unwrap();
+        assert!(args.list_models && !args.probe);
+        let args =
+            Args::try_parse_from(["Lyon", "-p", "hi", "--fallback-model", "backup/gpt"]).unwrap();
+        assert_eq!(args.fallback_model.as_deref(), Some("backup/gpt"));
+        for rejected in [
+            &["--probe"][..],
+            &["--fallback-model", "backup"],
+            &["--list-models", "--probe", "--output-format", "xml"],
+            &["--output-format", "stream-json"],
+        ] {
+            assert!(
+                Args::try_parse_from(std::iter::once("Lyon").chain(rejected.iter().copied()))
+                    .is_err(),
+                "{rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_startup_hint_names_both_switches() {
+        let none = startup_hint(&[]);
+        assert!(none.contains("--list-models --probe"));
+        assert!(none.contains("-m <模型>") && none.contains("--fallback-model"));
+        let some = startup_hint(&[("alpha".into(), "a1".into()), ("beta".into(), "b2".into())]);
+        assert!(some.starts_with("可用替代"));
+        assert!(some.contains("alpha/a1, beta/b2"));
+        assert!(some.contains("-m <模型>") && some.contains("--fallback-model"));
     }
 }

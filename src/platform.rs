@@ -1557,6 +1557,7 @@ pub fn keep_basics(command: &mut tokio::process::Command) {
     }
     command.env("PYTHONUTF8", "1");
     command.env("PYTHONIOENCODING", "utf-8");
+    apply_extra_env(command.as_std_mut());
 }
 
 #[cfg(windows)]
@@ -1568,6 +1569,25 @@ pub fn keep_basics_std(command: &mut std::process::Command) {
     }
     command.env("PYTHONUTF8", "1");
     command.env("PYTHONIOENCODING", "utf-8");
+    apply_extra_env(command);
+}
+
+/// The configured `env` and `tmpdir` of the active profile (`profiles.rs`), on every
+/// platform; after the basics, so a configured temp directory replaces the inherited one.
+fn apply_extra_env(command: &mut std::process::Command) {
+    for (name, value) in crate::profiles::extra_env() {
+        command.env(name, value);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn keep_basics(command: &mut tokio::process::Command) {
+    apply_extra_env(command.as_std_mut());
+}
+
+#[cfg(not(windows))]
+pub fn keep_basics_std(command: &mut std::process::Command) {
+    apply_extra_env(command);
 }
 
 /// Gives the file at `temporary` its final name `path` only when nothing of that name

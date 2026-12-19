@@ -9,6 +9,8 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -20,6 +22,12 @@ const MODEL_CACHE_FILE: &str = "model-cache.json";
 const MODEL_CACHE_LIMIT: u64 = 2 * 1024 * 1024;
 const MODEL_CACHE_TTL_SECS: u64 = 300;
 const MODEL_CACHE_MAX_MODELS: usize = 512;
+const PROBE_CACHE_FILE: &str = "model_probe.json";
+const PROBE_CACHE_LIMIT: u64 = 256 * 1024;
+/// How long a probe result stands in for a live check of the same profile and model.
+const PROBE_TTL_SECS: u64 = 24 * 60 * 60;
+const PROBE_CONCURRENCY: usize = 4;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Provider {
@@ -107,6 +115,10 @@ struct Profile {
     no_proxy: bool,
     /// What `/effort` saved for this profile; `None` follows the global preference.
     effort: Option<Effort>,
+    /// Environment every child process gets under this profile, over the global `env`.
+    env: BTreeMap<String, String>,
+    /// Where this profile's child processes find their temp directory.
+    tmpdir: Option<String>,
 }
 
 #[derive(Default)]
@@ -119,6 +131,10 @@ struct Config {
     /// without a profile.
     effort: Option<Effort>,
     profiles: BTreeMap<String, Profile>,
+    /// Environment every child process gets, whatever the profile.
+    env: BTreeMap<String, String>,
+    /// The temp directory of every profile without its own.
+    tmpdir: Option<String>,
 }
 
 #[cfg(test)]
@@ -558,6 +574,487 @@ pub(crate) fn responses_model(name: &str) -> bool {
         .any(|family| name.contains(family))
 }
 
+/// Variables a configured `env` may never set: the ones the shell, hook and MCP spawn
+/// paths set themselves (or Lyon reads to start), so a profile cannot redirect `PATH`,
+/// `HOME` or the temp directory the sandbox chose; `LYON_*` and the profiles' credential
+/// variables are refused as well.
+const RESERVED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+];
+
+static ENV_PROFILE: OnceLock<String> = OnceLock::new();
+static EXTRA_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// The profile whose `env` and `tmpdir` child processes get when that is not the
+/// startup profile (`last_profile`, else `default`); call before the first child starts.
+pub fn set_env_profile(name: &str) {
+    let _ = ENV_PROFILE.set(name.to_owned());
+}
+
+/// The environment every child shell, hook and tool process gets besides what the spawn
+/// path sets: read once per process, empty without a configuration.
+pub fn extra_env() -> &'static [(String, String)] {
+    EXTRA_ENV.get_or_init(|| {
+        let Ok(config) = load() else {
+            return Vec::new();
+        };
+        let profile = ENV_PROFILE
+            .get()
+            .map(String::as_str)
+            .filter(|name| config.profiles.contains_key(*name))
+            .or(config.last_profile.as_deref())
+            .or(config.default.as_deref());
+        let workspace = std::env::current_dir().ok();
+        child_env(
+            &config,
+            profile,
+            workspace.as_deref(),
+            platform::home().as_deref(),
+        )
+    })
+}
+
+/// The global `env` under the profile's own, without the reserved names, then
+/// `TMPDIR`/`TMP`/`TEMP` pointing at the profile's or the global `tmpdir` when that
+/// directory exists and is writable. `~` and a leading `{workspace}` expand in values.
+fn child_env(
+    config: &Config,
+    profile: Option<&str>,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<(String, String)> {
+    let profile = profile.and_then(|name| config.profiles.get(name));
+    let mut merged = config.env.clone();
+    if let Some(profile) = profile {
+        merged.extend(profile.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let secrets: Vec<&str> = config
+        .profiles
+        .values()
+        .filter_map(|profile| match &profile.credential {
+            Some(Credential::Env(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<(String, String)> = merged
+        .into_iter()
+        .filter(|(name, _)| !reserved_env(name, &secrets))
+        .map(|(name, value)| (name, expand_value(&value, workspace, home)))
+        .collect();
+    let tmpdir = profile
+        .and_then(|profile| profile.tmpdir.as_deref())
+        .or(config.tmpdir.as_deref());
+    if let Some(dir) = tmpdir
+        .and_then(|raw| expand_path(raw, workspace, home))
+        .filter(|dir| writable_dir(dir))
+    {
+        let dir = dir.to_string_lossy().into_owned();
+        out.extend(
+            ["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_owned(), dir.clone())),
+        );
+    }
+    out
+}
+
+fn reserved_env(name: &str, secrets: &[&str]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    RESERVED_ENV.contains(&upper.as_str())
+        || upper.starts_with("LYON_")
+        || secrets.iter().any(|secret| secret.eq_ignore_ascii_case(name))
+}
+
+fn expand_value(raw: &str, workspace: Option<&Path>, home: Option<&Path>) -> String {
+    expand_path(raw, workspace, home)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+/// `~` to the home directory and a leading `{workspace}` to the workspace root, then
+/// `None` unless the result is absolute.
+fn expand_path(raw: &str, workspace: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let (root, rest) = match raw.strip_prefix("~/") {
+        Some(rest) => (home?, rest),
+        None if raw == "~" => (home?, ""),
+        None => match raw.strip_prefix("{workspace}/") {
+            Some(rest) => (workspace?, rest),
+            None if raw == "{workspace}" => (workspace?, ""),
+            None => {
+                let path = PathBuf::from(raw);
+                return path.is_absolute().then_some(path);
+            }
+        },
+    };
+    Some(if rest.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rest)
+    })
+}
+
+/// Creates the directory when missing and reports whether a file can be created in it.
+fn writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".lyon-tmpdir-{}", std::process::id()));
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    let _ = std::fs::remove_file(&probe);
+    writable
+}
+
+/// What probing a profile's model established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeStatus {
+    Ok,
+    Quota,
+    Auth,
+    Timeout,
+    Other,
+}
+
+impl ProbeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Quota => "quota",
+            Self::Auth => "auth",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Quota => "配额耗尽",
+            Self::Auth => "鉴权失败",
+            Self::Timeout => "超时",
+            Self::Other => "其他",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ok" => Some(Self::Ok),
+            "quota" => Some(Self::Quota),
+            "auth" => Some(Self::Auth),
+            "timeout" => Some(Self::Timeout),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub profile: String,
+    pub model: String,
+    pub status: ProbeStatus,
+    pub http: Option<u16>,
+    pub detail: String,
+    pub elapsed_ms: u64,
+}
+
+impl ProbeResult {
+    /// One tab-separated line: profile, model, status, then the HTTP code and what
+    /// happened.
+    pub fn line(&self) -> String {
+        let mut detail = Vec::new();
+        if let Some(http) = self.http {
+            detail.push(format!("HTTP {http}"));
+        }
+        if !self.detail.is_empty() {
+            detail.push(self.detail.clone());
+        }
+        detail.push(format!("{}ms", self.elapsed_ms));
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.profile,
+            self.model,
+            self.status.label(),
+            detail.join(" · ")
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "profile": self.profile,
+            "model": self.model,
+            "status": self.status.as_str(),
+            "http": self.http,
+            "detail": self.detail,
+            "elapsed_ms": self.elapsed_ms,
+        })
+    }
+}
+
+/// Classes a model error by its text: the model layer's `model HTTP <n> ...` (a
+/// completion) and `model list HTTP status <n>` (a listing) forms, its timeouts and the
+/// credential refusals. 401/403 are authentication failures, 402/429 and every quota
+/// wording a spent quota; anything else keeps its HTTP code.
+pub fn classify_error(message: &str) -> (ProbeStatus, Option<u16>) {
+    let http = [
+        "model list HTTP status ",
+        "model HTTP status ",
+        "model HTTP ",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        message
+            .match_indices(prefix)
+            .find_map(|(at, _)| {
+                message[at + prefix.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u16>()
+                    .ok()
+            })
+            .filter(|code| (100..=599).contains(code))
+    });
+    let lower = message.to_ascii_lowercase();
+    let quota = matches!(http, Some(402 | 429))
+        || [
+            "quota exhausted",
+            "quota_exceeded",
+            "quota_exhausted",
+            "insufficient_quota",
+            "insufficient quota",
+            "insufficient_balance",
+            "billing_hard_limit_reached",
+            "account restricted",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let status = if quota {
+        ProbeStatus::Quota
+    } else if matches!(http, Some(401 | 403)) || lower.contains("credential") {
+        ProbeStatus::Auth
+    } else if http.is_none() && (lower.contains("timeout") || lower.contains("timed out")) {
+        ProbeStatus::Timeout
+    } else {
+        ProbeStatus::Other
+    };
+    (status, http)
+}
+
+/// Asks every configured profile's endpoint for its model list, four at a time and at
+/// most eight seconds each, and records the outcome in `model_probe.json`. A profile
+/// whose credential is missing counts as an authentication failure.
+pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
+    let config = load()?;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (name, profile) in &config.profiles {
+        let key = profile.credential.as_ref().map(|source| {
+            match source.read(credential) {
+                Err(error) => Err(error),
+                Ok(key) if valid_credential(&key) => Ok(key),
+                Ok(_) => Err(
+                    "profile credential must be nonempty and valid for an HTTP header".into()
+                ),
+            }
+        });
+        let name = name.clone();
+        let model = profile.model.clone();
+        let base_url = profile.base_url.clone();
+        let no_proxy = profile.no_proxy;
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| format!("model probe semaphore closed: {error}"))?;
+        tasks.spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            let (status, http, detail) = match &key {
+                Some(Err(refusal)) => (ProbeStatus::Auth, None, refusal.to_string()),
+                Some(Ok(key)) => probe_endpoint(&base_url, Some(key.as_str()), no_proxy, &model).await,
+                None => probe_endpoint(&base_url, None, no_proxy, &model).await,
+            };
+            ProbeResult {
+                profile: name,
+                model,
+                status,
+                http,
+                detail,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        results.push(joined.map_err(|error| format!("model probe task failed: {error}"))?);
+    }
+    results.sort_by(|a, b| a.profile.cmp(&b.profile));
+    let _ = save_probe_results(&results);
+    Ok(results)
+}
+
+async fn probe_endpoint(
+    base: &str,
+    key: Option<&str>,
+    no_proxy: bool,
+    model: &str,
+) -> (ProbeStatus, Option<u16>, String) {
+    match tokio::time::timeout(PROBE_TIMEOUT, Model::list_models(base, key, no_proxy)).await {
+        Ok(Ok(models)) => {
+            let detail = if models.iter().any(|id| id == model) {
+                format!("{} models listed", models.len())
+            } else {
+                format!("model not among the {} listed", models.len())
+            };
+            (ProbeStatus::Ok, None, detail)
+        }
+        Ok(Err(error)) => {
+            let detail = error.to_string();
+            let (status, http) = classify_error(&detail);
+            (status, http, detail)
+        }
+        Err(_) => (
+            ProbeStatus::Timeout,
+            None,
+            format!("probe timeout ({}s)", PROBE_TIMEOUT.as_secs()),
+        ),
+    }
+}
+
+fn probe_cache_path() -> Result<PathBuf> {
+    platform::data_root().map(|dir| dir.join(PROBE_CACHE_FILE))
+}
+
+/// Replaces the probe cache with one run's results.
+pub fn save_probe_results(results: &[ProbeResult]) -> Result<()> {
+    save_probe_results_at(&probe_cache_path()?, results, now_secs())
+}
+
+fn save_probe_results_at(path: &Path, results: &[ProbeResult], now: u64) -> Result<()> {
+    let mut records = Map::new();
+    for result in results {
+        records.insert(
+            result.profile.clone(),
+            json!({
+                "model": result.model,
+                "status": result.status.as_str(),
+                "http": result.http,
+                "probed_at": now,
+            }),
+        );
+    }
+    let mut bytes = serde_json::to_vec(&Value::Object(records))?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > PROBE_CACHE_LIMIT {
+        return Err("model probe cache exceeds 256 KiB".into());
+    }
+    platform::atomic_config(path, &bytes).map_err(|_| "could not write model probe cache".into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeRecord {
+    model: String,
+    status: ProbeStatus,
+    probed_at: u64,
+}
+
+type ProbeCache = BTreeMap<String, ProbeRecord>;
+
+fn load_probe_cache_at(path: &Path) -> ProbeCache {
+    let mut cache = ProbeCache::new();
+    let Ok(Some(file)) = platform::open_config(path) else {
+        return cache;
+    };
+    let mut bytes = Vec::new();
+    if file.take(PROBE_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > PROBE_CACHE_LIMIT
+    {
+        return cache;
+    }
+    let Ok(Value::Object(records)) = serde_json::from_slice::<Value>(&bytes) else {
+        return cache;
+    };
+    for (name, value) in records {
+        let Some(record) = value.as_object() else {
+            continue;
+        };
+        let (Some(model), Some(status), Some(probed_at)) = (
+            record.get("model").and_then(Value::as_str),
+            record.get("status").and_then(Value::as_str).and_then(ProbeStatus::parse),
+            record.get("probed_at").and_then(Value::as_u64),
+        ) else {
+            continue;
+        };
+        if valid_name(&name) {
+            cache.insert(
+                name.clone(),
+                ProbeRecord {
+                    model: model.into(),
+                    status,
+                    probed_at,
+                },
+            );
+        }
+    }
+    cache
+}
+
+/// The ready profiles whose most recent probe was ok for the model they now name,
+/// within the cache's 24 hours, the default profile first; `exclude` is left out.
+pub fn fresh_probe_ok(exclude: &str) -> Vec<(String, String)> {
+    let cache = probe_cache_path()
+        .ok()
+        .map(|path| load_probe_cache_at(&path))
+        .unwrap_or_default();
+    let config = load().unwrap_or_default();
+    fresh_probe_ok_from(&config, &cache, now_secs(), exclude)
+}
+
+fn fresh_probe_ok_from(
+    config: &Config,
+    cache: &ProbeCache,
+    now: u64,
+    exclude: &str,
+) -> Vec<(String, String)> {
+    let mut fresh: Vec<(String, String)> = config
+        .profiles
+        .iter()
+        .filter(|(name, profile)| name.as_str() != exclude && ready(profile))
+        .filter_map(|(name, profile)| {
+            let record = cache.get(name)?;
+            (record.status == ProbeStatus::Ok
+                && record.model == profile.model
+                && now.saturating_sub(record.probed_at) < PROBE_TTL_SECS)
+                .then(|| (name.clone(), profile.model.clone()))
+        })
+        .collect();
+    let default = config.default.as_deref();
+    fresh.sort_by(|(a, _), (b, _)| {
+        (Some(b.as_str()) == default).cmp(&(Some(a.as_str()) == default))
+    });
+    fresh
+}
+
 fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Result<()> {
     if !valid_name(name) {
         return Err("invalid profile name".into());
@@ -708,6 +1205,8 @@ impl Pending {
                 credential: stored,
                 no_proxy: self.provider.no_proxy,
                 effort: None,
+                env: BTreeMap::new(),
+                tmpdir: None,
             },
         );
         if config.default.is_none() {
@@ -821,6 +1320,62 @@ fn parse_effort(value: &Value, field: &str) -> Result<Effort> {
         .ok_or_else(|| format!("{field} must be none, low, medium, high or max").into())
 }
 
+/// A `tmpdir` setting: `~`, a path below `~`, a path starting with `{workspace}` or an
+/// absolute one, so the expansion is always a known absolute directory.
+fn parse_tmpdir(value: &Value, field: &str) -> Result<String> {
+    match value.as_str() {
+        Some(path)
+            if (path == "~"
+                || path.starts_with("~/")
+                || path.starts_with("{workspace}")
+                || Path::new(path).is_absolute())
+                && !path.chars().any(char::is_control) =>
+        {
+            Ok(path.to_owned())
+        }
+        Some(_) => Err(format!(
+            "{field} must be an absolute directory or start with ~/ or {{workspace}}"
+        )
+        .into()),
+        None => Err(format!("{field} must be a string").into()),
+    }
+}
+
+/// An `env` setting: variable names as `key_env` accepts them and values free of control
+/// characters, so every entry can go straight into a child environment.
+fn parse_env(value: &Value, field: &str) -> Result<BTreeMap<String, String>> {
+    let Some(entries) = value.as_object() else {
+        return Err(format!("{field} must be an object of variable names to values").into());
+    };
+    let mut env = BTreeMap::new();
+    for (name, value) in entries {
+        if !valid_env(name) {
+            return Err(format!("{field} keys must be environment variable names").into());
+        }
+        let Some(value) = value.as_str().filter(|v| !v.chars().any(char::is_control)) else {
+            return Err(format!(
+                "{field}.{name} must be a string without control characters"
+            )
+            .into());
+        };
+        env.insert(name.clone(), value.to_owned());
+    }
+    Ok(env)
+}
+
+fn put_env_fields(
+    fields: &mut Map<String, Value>,
+    env: &BTreeMap<String, String>,
+    tmpdir: Option<&str>,
+) {
+    if !env.is_empty() {
+        fields.insert("env".into(), json!(env));
+    }
+    if let Some(tmpdir) = tmpdir {
+        fields.insert("tmpdir".into(), json!(tmpdir));
+    }
+}
+
 fn credential(key: &str) -> Result<String> {
     std::env::var(key).map_err(|_| "profile credential environment variable is unavailable".into())
 }
@@ -895,8 +1450,18 @@ impl Config {
                 "last_model",
                 "effort",
                 "profiles",
+                "env",
+                "tmpdir",
             ],
         )?;
+        let env = match root.get("env") {
+            None => BTreeMap::new(),
+            Some(value) => parse_env(value, "env")?,
+        };
+        let tmpdir = match root.get("tmpdir") {
+            None => None,
+            Some(value) => Some(parse_tmpdir(value, "tmpdir")?),
+        };
         let last_profile = match root.get("last_profile") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) if valid_name(name) => Some(name.clone()),
@@ -926,6 +1491,7 @@ impl Config {
                 value,
                 &[
                     "base_url", "model", "key_env", "key_file", "no_proxy", "api", "effort",
+                    "env", "tmpdir",
                 ],
             )?;
             let api = match fields.get("api") {
@@ -977,6 +1543,14 @@ impl Config {
                 None => None,
                 Some(value) => Some(parse_effort(value, "profile effort")?),
             };
+            let profile_env = match fields.get("env") {
+                None => BTreeMap::new(),
+                Some(value) => parse_env(value, "profile env")?,
+            };
+            let profile_tmpdir = match fields.get("tmpdir") {
+                None => None,
+                Some(value) => Some(parse_tmpdir(value, "profile tmpdir")?),
+            };
             if base_url.trim() != base_url
                 || base_url.chars().any(char::is_control)
                 || model.trim().is_empty()
@@ -998,6 +1572,8 @@ impl Config {
                     credential,
                     no_proxy,
                     effort,
+                    env: profile_env,
+                    tmpdir: profile_tmpdir,
                 },
             );
         }
@@ -1012,6 +1588,8 @@ impl Config {
             last_model,
             effort,
             profiles,
+            env,
+            tmpdir,
         })
     }
 
@@ -1029,6 +1607,7 @@ impl Config {
         if let Some(effort) = self.effort {
             root.insert("effort".into(), json!(crate::label(effort)));
         }
+        put_env_fields(&mut root, &self.env, self.tmpdir.as_deref());
         let mut profiles = Map::new();
         for (name, profile) in &self.profiles {
             let mut fields = Map::new();
@@ -1058,6 +1637,7 @@ impl Config {
             if profile.no_proxy {
                 fields.insert("no_proxy".into(), json!(true));
             }
+            put_env_fields(&mut fields, &profile.env, profile.tmpdir.as_deref());
             profiles.insert(name.clone(), Value::Object(fields));
         }
         root.insert("profiles".into(), Value::Object(profiles));
@@ -1684,6 +2264,8 @@ mod tests {
                 credential: None,
                 no_proxy: false,
                 effort: None,
+                env: BTreeMap::new(),
+                tmpdir: None,
             },
         );
         assert_eq!(edited.fresh_name("alpha"), "alpha-3");
@@ -2948,6 +3530,235 @@ mod tests {
         assert_eq!(remembered.last_profile, None);
         assert_eq!(remembered.last_model, None);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn env_config(workspace: &str) -> Config {
+        parse(json!({
+            "default": "alpha",
+            "env": {
+                "SHARED": "global",
+                "PATH": "/evil/bin",
+                "path": "/evil/bin",
+                "LYON_RUST_MODEL": "x",
+                "NO_COLOR": "1"
+            },
+            "tmpdir": format!("{workspace}/lyon-global"),
+            "profiles": {
+                "alpha": {
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "a",
+                    "key_env": "ALPHA_KEY",
+                    "env": {
+                        "SHARED": "profile",
+                        "ALPHA_KEY": "leaked",
+                        "alpha_key": "leaked",
+                        "EDITOR": "{workspace}/bin/ed",
+                        "TOOLS": "~/tools",
+                        "PLAIN": "as-is"
+                    },
+                    "tmpdir": "~/lyon-alpha"
+                },
+                "beta": {
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "b"
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn env_map(entries: Vec<(String, String)>) -> BTreeMap<String, String> {
+        entries.into_iter().collect()
+    }
+
+    #[test]
+    fn env_merges_profile_over_global_and_refuses_reserved_names() {
+        let root = key_dir("env");
+        let workspace = root.join("ws");
+        let home = root.join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = env_config(workspace.to_str().unwrap());
+
+        fn get<'a>(map: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+            map.get(name).map(String::as_str)
+        }
+        let alpha = env_map(child_env(&config, Some("alpha"), Some(&workspace), Some(&home)));
+        assert_eq!(get(&alpha, "SHARED"), Some("profile"));
+        assert_eq!(get(&alpha, "PLAIN"), Some("as-is"));
+        assert_eq!(get(&alpha, "NO_COLOR"), Some("1"));
+        assert_eq!(get(&alpha, "EDITOR"), Some(format!("{}/bin/ed", workspace.display()).as_str()));
+        assert_eq!(get(&alpha, "TOOLS"), Some(format!("{}/tools", home.display()).as_str()));
+        let alpha_tmp = home.join("lyon-alpha");
+        assert!(alpha_tmp.is_dir(), "the profile tmpdir is created");
+        let alpha_tmp = alpha_tmp.to_string_lossy().into_owned();
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(get(&alpha, name), Some(alpha_tmp.as_str()));
+        }
+        for refused in ["PATH", "path", "LYON_RUST_MODEL", "ALPHA_KEY", "alpha_key", "HOME"] {
+            assert!(!alpha.contains_key(refused), "{refused} must not be injected");
+        }
+
+        let beta = env_map(child_env(&config, Some("beta"), Some(&workspace), Some(&home)));
+        assert_eq!(get(&beta, "SHARED"), Some("global"));
+        assert_eq!(get(&beta, "EDITOR"), None);
+        let global_tmp = workspace.join("lyon-global");
+        assert!(global_tmp.is_dir());
+        let global_tmp = global_tmp.to_string_lossy().into_owned();
+        assert_eq!(get(&beta, "TMPDIR"), Some(global_tmp.as_str()));
+
+        let global = env_map(child_env(&config, None, Some(&workspace), Some(&home)));
+        assert_eq!(get(&global, "SHARED"), Some("global"));
+        assert_eq!(get(&global, "TMPDIR"), Some(global_tmp.as_str()));
+
+        let missing_home = env_map(child_env(&config, Some("alpha"), Some(&workspace), None));
+        assert_eq!(get(&missing_home, "TOOLS"), Some("~/tools"));
+        assert!(!missing_home.contains_key("TMPDIR"));
+
+        let roundtrip = Config::parse(&config.bytes().unwrap()).unwrap();
+        assert_eq!(roundtrip.env, config.env);
+        assert_eq!(roundtrip.tmpdir, config.tmpdir);
+        let alpha = &roundtrip.profiles["alpha"];
+        assert_eq!(alpha.env["SHARED"], "profile");
+        assert_eq!(alpha.tmpdir.as_deref(), Some("~/lyon-alpha"));
+        assert_eq!(roundtrip.profiles["beta"].env, BTreeMap::new());
+
+        for value in [
+            json!({"profiles": {}, "env": []}),
+            json!({"profiles": {}, "env": {"bad-name": "x"}}),
+            json!({"profiles": {}, "env": {"OK": 1}}),
+            json!({"profiles": {}, "tmpdir": "relative/dir"}),
+            json!({"profiles": {}, "tmpdir": 7}),
+            json!({"profiles": {"p": {
+                "base_url": "http://127.0.0.1:11434/v1", "model": "m", "env": "x"
+            }}}),
+            json!({"profiles": {"p": {
+                "base_url": "http://127.0.0.1:11434/v1", "model": "m", "tmpdir": "./t"
+            }}}),
+        ] {
+            assert!(parse(value.clone()).is_err(), "{value}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tmpdir_placeholders_expand() {
+        let workspace = Path::new("/work/space");
+        let home = Path::new("/home/u");
+        assert_eq!(expand_path("~", None, Some(home)), Some(home.to_path_buf()));
+        assert_eq!(expand_path("~/a", None, Some(home)), Some(home.join("a")));
+        assert_eq!(expand_path("{workspace}", Some(workspace), None), Some(workspace.to_path_buf()));
+        assert_eq!(
+            expand_path("{workspace}/x/y", Some(workspace), None),
+            Some(workspace.join("x").join("y"))
+        );
+        assert_eq!(expand_path("/abs/p", None, None), Some(PathBuf::from("/abs/p")));
+        assert_eq!(expand_path("rel/p", Some(workspace), Some(home)), None);
+        assert_eq!(expand_path("~/a", Some(workspace), None), None);
+        assert_eq!(expand_path("{workspace}/a", None, Some(home)), None);
+        assert_eq!(expand_value("plain", Some(workspace), Some(home)), "plain");
+        assert_eq!(expand_value("{workspace}/v", Some(workspace), Some(home)), "/work/space/v");
+    }
+
+    #[test]
+    fn probe_status_classification() {
+        for (message, expected) in [
+            ("model list HTTP status 429", (ProbeStatus::Quota, Some(429))),
+            ("model HTTP 402: payment required", (ProbeStatus::Quota, Some(402))),
+            (
+                "model HTTP 400: quota exhausted (insufficient_quota)",
+                (ProbeStatus::Quota, Some(400)),
+            ),
+            ("model HTTP status 401", (ProbeStatus::Auth, Some(401))),
+            ("model HTTP 403: forbidden", (ProbeStatus::Auth, Some(403))),
+            (
+                "profile credential environment variable is unavailable",
+                (ProbeStatus::Auth, None),
+            ),
+            ("model list timeout (20s)", (ProbeStatus::Timeout, None)),
+            ("probe timeout (8s)", (ProbeStatus::Timeout, None)),
+            ("model list HTTP status 404", (ProbeStatus::Other, Some(404))),
+            ("model list HTTP status 503", (ProbeStatus::Other, Some(503))),
+            ("model HTTP 504: upstream timeout", (ProbeStatus::Other, Some(504))),
+            ("model list request failed", (ProbeStatus::Other, None)),
+        ] {
+            assert_eq!(classify_error(message), expected, "{message}");
+        }
+        let line = ProbeResult {
+            profile: "p".into(),
+            model: "m".into(),
+            status: ProbeStatus::Quota,
+            http: Some(429),
+            detail: "model HTTP 429: rate limited".into(),
+            elapsed_ms: 812,
+        };
+        assert_eq!(line.line(), "p\tm\t配额耗尽\tHTTP 429 · model HTTP 429: rate limited · 812ms");
+        assert_eq!(
+            line.to_json(),
+            json!({"profile": "p", "model": "m", "status": "quota", "http": 429,
+                   "detail": "model HTTP 429: rate limited", "elapsed_ms": 812})
+        );
+    }
+
+    #[test]
+    fn probe_cache_keeps_recent_ok_results_only() {
+        let dir = key_dir("probe");
+        let path = dir.join("model_probe.json");
+        let mut config = parse(json!({
+            "default": "alpha",
+            "profiles": {
+                "alpha": {"base_url": "http://127.0.0.1:11434/v1", "model": "a"},
+                "beta": {"base_url": "http://127.0.0.1:11434/v1", "model": "b"},
+                "gamma": {
+                    "base_url": "http://127.0.0.1:11434/v1", "model": "g",
+                    "key_env": "LYON_PROBE_TEST_MISSING_7f3a"
+                },
+                "delta": {"base_url": "http://127.0.0.1:11434/v1", "model": "d"}
+            }
+        }))
+        .unwrap();
+        let result = |profile: &str, model: &str, status| ProbeResult {
+            profile: profile.into(),
+            model: model.into(),
+            status,
+            http: None,
+            detail: String::new(),
+            elapsed_ms: 1,
+        };
+        let now = now_secs();
+        save_probe_results_at(
+            &path,
+            &[
+                result("alpha", "a", ProbeStatus::Ok),
+                result("beta", "b", ProbeStatus::Quota),
+                result("gamma", "g", ProbeStatus::Ok),
+                result("delta", "d", ProbeStatus::Ok),
+            ],
+            now,
+        )
+        .unwrap();
+        let cache = load_probe_cache_at(&path);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(
+            fresh_probe_ok_from(&config, &cache, now + 3600, "alpha"),
+            vec![("delta".to_owned(), "d".to_owned())]
+        );
+        assert_eq!(
+            fresh_probe_ok_from(&config, &cache, now + 3600, "zzz"),
+            vec![("alpha".to_owned(), "a".to_owned()), ("delta".to_owned(), "d".to_owned())]
+        );
+        assert!(fresh_probe_ok_from(&config, &cache, now + PROBE_TTL_SECS, "zzz").is_empty());
+        config.profiles.get_mut("delta").unwrap().model = "other".into();
+        assert_eq!(
+            fresh_probe_ok_from(&config, &cache, now + 3600, "zzz"),
+            vec![("alpha".to_owned(), "a".to_owned())]
+        );
+
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(load_probe_cache_at(&path).is_empty());
+        std::fs::write(&path, b"{\"alpha\": {\"model\": \"a\", \"status\": \"fine\", \"probed_at\": 1}, \"beta\": {\"model\": 2}}").unwrap();
+        assert!(load_probe_cache_at(&path).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -296,6 +296,8 @@ fn spawn(program: &str, hook: &Hook, tool: &str) -> std::result::Result<Child, S
     command.args(["-c", &hook.command]).env_clear();
     #[cfg(windows)]
     command.arg("/C").arg(&hook.command).env_clear();
+    #[cfg(not(windows))]
+    platform::keep_basics(&mut command);
     #[cfg(windows)]
     platform::keep_basics(&mut command);
     command
