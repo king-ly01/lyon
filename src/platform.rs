@@ -1531,23 +1531,37 @@ pub fn own_group(command: &mut tokio::process::Command) {
 /// after `env_clear`, while still excluding API keys and secrets. Also configures Python
 /// UTF-8 stdio so piped Chinese output is not mojibake under CP936/GBK.
 #[cfg(windows)]
+const WINDOWS_BASIC_ENVS: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+];
+
+#[cfg(windows)]
 pub fn keep_basics(command: &mut tokio::process::Command) {
-    for name in [
-        "SYSTEMROOT",
-        "SYSTEMDRIVE",
-        "COMSPEC",
-        "PATHEXT",
-        "PATH",
-        "TEMP",
-        "TMP",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "COMMONPROGRAMFILES",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-    ] {
+    for name in WINDOWS_BASIC_ENVS {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.env("PYTHONUTF8", "1");
+    command.env("PYTHONIOENCODING", "utf-8");
+}
+
+#[cfg(windows)]
+pub fn keep_basics_std(command: &mut std::process::Command) {
+    for name in WINDOWS_BASIC_ENVS {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

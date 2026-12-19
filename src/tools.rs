@@ -1004,7 +1004,7 @@ impl Tools {
                 cmd.env_clear();
                 #[cfg(windows)]
                 {
-                    platform::keep_basics(&mut cmd);
+                    platform::keep_basics_std(&mut cmd);
                     cmd.env("PATH", build_shell_path());
                 }
                 #[cfg(not(windows))]
