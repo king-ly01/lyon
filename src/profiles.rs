@@ -185,12 +185,15 @@ pub fn resolve_startup() -> Result<Option<Model>> {
     if let Some(profile) = &config.last_profile
         && config.profiles.contains_key(profile)
     {
-        return match &config.last_model {
+        let last_res = match &config.last_model {
             Some(model_id) => config
                 .resolve_with_model(profile, model_id, credential)
                 .map(Some),
             None => config.resolve(profile, credential).map(Some),
         };
+        if last_res.is_ok() || config.default.is_none() {
+            return last_res;
+        }
     }
     config
         .default
@@ -1145,16 +1148,13 @@ impl Config {
             return Err("profile credential must be nonempty and valid for an HTTP header".into());
         }
         let chosen_model = model_override.unwrap_or(&profile.model);
-        let api = match model_override {
-            Some(id) => {
-                if responses_model(id) {
-                    Api::Responses
-                } else {
-                    Api::Chat
-                }
+        let api = profile.api.unwrap_or_else(|| {
+            if responses_model(chosen_model) {
+                Api::Responses
+            } else {
+                Api::Chat
             }
-            None => profile.api.unwrap_or_default(),
-        };
+        });
         let mut model =
             Model::configure(&profile.base_url, key, chosen_model, profile.no_proxy, api)?;
         model.profile = Some(name.to_owned());

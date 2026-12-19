@@ -1453,11 +1453,53 @@ fn snapshot_config(
             );
         }
     };
+    let plugin_files = crate::plugins::installed_mcp_files(&crate::plugins::plugins_root());
+    let mut plugin_servers: Vec<ServerConfig> = Vec::new();
+    let mut plugin_hasher = Sha256::new();
+    for pf in &plugin_files {
+        if let Ok(raw) = std::fs::read(pf) {
+            plugin_hasher.update(pf.to_string_lossy().as_bytes());
+            plugin_hasher.update([0u8]);
+            plugin_hasher.update(&raw);
+            if let Ok(extra) = parse(&raw) {
+                plugin_servers.extend(extra);
+            }
+        }
+    }
     match read(&config_path) {
-        Ok(None) => (ConfigKey::Missing(config_path), Ok(Vec::new())),
+        Ok(None) => {
+            if plugin_servers.is_empty() {
+                (ConfigKey::Missing(config_path), Ok(Vec::new()))
+            } else {
+                let sha256: [u8; 32] = plugin_hasher.finalize().into();
+                (
+                    ConfigKey::Present {
+                        path: config_path,
+                        sha256,
+                    },
+                    Ok(plugin_servers),
+                )
+            }
+        }
         Ok(Some(bytes)) => {
-            let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-            let parsed = parse(&bytes).map_err(|error| format!("MCP configuration: {error}"));
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            if !plugin_files.is_empty() {
+                hasher.update(plugin_hasher.finalize());
+            }
+            let sha256: [u8; 32] = hasher.finalize().into();
+            let parsed = parse(&bytes)
+                .map(|mut servers| {
+                    let mut seen: std::collections::BTreeSet<String> =
+                        servers.iter().map(|s| s.name.clone()).collect();
+                    for srv in plugin_servers {
+                        if seen.insert(srv.name.clone()) {
+                            servers.push(srv);
+                        }
+                    }
+                    servers
+                })
+                .map_err(|error| format!("MCP configuration: {error}"));
             (
                 ConfigKey::Present {
                     path: config_path,

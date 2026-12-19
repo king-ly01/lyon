@@ -104,7 +104,7 @@ fn highlight(s:&str,lang:&str,color:bool)->String{
 pub fn cols(w:usize)->usize{match w{120.. =>104,96.. =>92,_=>w.saturating_sub(1)}}
 #[derive(Default)]
 pub struct Markdown{
- pending:String,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
+ pending:String,streamed_line:bool,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
 }
 impl Markdown{
  pub fn push(&mut self,text:&str,color:bool,width:usize)->String{
@@ -114,13 +114,26 @@ impl Markdown{
  let mut out=String::new();
  for part in text.split_inclusive('\n'){
  self.pending.push_str(part.trim_end_matches('\n'));
- if part.ends_with('\n'){let line=std::mem::take(&mut self.pending);self.emit(&mut out,&line.replace('\t',"    "),width)}
+ if part.ends_with('\n'){
+  let line=std::mem::take(&mut self.pending);
+  if self.streamed_line{self.streamed_line=false;if !line.is_empty(){out.push_str(&line.replace('\t',"    "));}out.push('\n');}
+  else{self.emit(&mut out,&line.replace('\t',"    "),width)}
+ }else if self.lang.is_none()&&self.table.is_empty(){
+  let trimmed=self.pending.trim_start();
+  let is_block=trimmed.is_empty()||trimmed.starts_with('#')||trimmed.starts_with('|')||trimmed.starts_with('`')||trimmed.starts_with('>')||trimmed.starts_with('-')||trimmed.starts_with('*')||trimmed.starts_with('+')||trimmed.chars().next().is_some_and(|c|c.is_ascii_digit());
+  let has_inline=self.pending.contains('`')||self.pending.contains('*')||self.pending.contains('[');
+  if (self.streamed_line&&!has_inline)||(!is_block&&!has_inline&&self.pending.len()>=8){
+   let chunk=std::mem::take(&mut self.pending);
+   out.push_str(&chunk.replace('\t',"    "));
+   self.streamed_line=true;
+  }
+ }
  }
  out
  }
  pub fn finish(&mut self,width:usize)->String{
  let mut out=String::new();
- if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);self.emit(&mut out,&s.replace('\t',"    "),width)}
+ if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);if self.streamed_line{out.push_str(&s.replace('\t',"    "));}else{self.emit(&mut out,&s.replace('\t',"    "),width)}}
  self.flush(&mut out,width);
  if self.lang.is_some(){self.emit(&mut out,"```",width)}
  *self=Self::default();out

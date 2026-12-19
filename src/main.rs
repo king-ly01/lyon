@@ -511,7 +511,7 @@ fn run() -> Result<()> {
     // Without HOME or XDG_CONFIG_HOME there is nowhere to configure them, so there are none.
     let hooks_path = hooks::path();
     let hooks = match hooks_path.as_deref() {
-        Ok(path) => match hooks::Hooks::load(path) {
+        Ok(path) => match hooks::Hooks::load_with_plugins(path) {
             Ok(hooks) => hooks,
             Err(error) if hooks::through_linked_directory(path) => {
                 eprintln!(
