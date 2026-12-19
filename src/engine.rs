@@ -1541,6 +1541,9 @@ impl Engine {
         let mut reviewed_edits = false;
         let mut failed_checks = HashSet::new();
         let mut reminded = HashSet::new();
+        let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        let mut consecutive_read_calls: usize = 0;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         for step in 0..MAX_STEPS {
             {
@@ -1642,7 +1645,7 @@ impl Engine {
                     (thought, thought_ms)
                 });
                 let pruned_history = if step >= 2 {
-                    prune_stale_tool_outputs_if_large(history, 96 * 1024)
+                    prune_stale_tool_outputs_if_large(history, 256 * 1024)
                 } else {
                     None
                 };
@@ -1737,7 +1740,7 @@ impl Engine {
                     )
                 });
                 messages.push(wrap_prompt);
-                let wrap_history = prune_stale_tool_outputs_if_large(&messages, 96 * 1024);
+                let wrap_history = prune_stale_tool_outputs_if_large(&messages, 256 * 1024);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
                 let (wrap_msg, _) = model
                     .complete_with_hint(wrap_eff, &[], tx, None)
@@ -1770,6 +1773,25 @@ impl Engine {
                     return Err("model requested an unadvertised tool".into());
                 }
                 pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
+            }
+            let mut read_thrash_note: Option<&'static str> = None;
+            let batch_has_edit = pending.iter().any(|(_, n, _)| {
+                matches!(n.as_str(), "write_file" | "edit_file" | "apply_patch")
+            });
+            if batch_has_edit {
+                seen_read_calls.clear();
+                consecutive_read_calls = 0;
+            } else if !plan && self.tools.as_ref().is_some_and(Tools::can_write) {
+                for (_, n, a) in &pending {
+                    let count = seen_read_calls.entry((n.clone(), a.clone())).or_insert(0);
+                    *count += 1;
+                    consecutive_read_calls += 1;
+                    if *count >= 2 {
+                        read_thrash_note = Some("[lyon guard] 检测到你在未修改文件的情况下重复执行了相同的只读/查询命令。请不要反复重读同一批文件，立即使用 edit_file / apply_patch / write_file 开始落盘修改。");
+                    } else if !wrote_code && consecutive_read_calls >= 12 && consecutive_read_calls % 6 == 0 {
+                        read_thrash_note = Some("[lyon guard] 你已连续执行 12+ 次只读/搜索调用仍未修改任何文件。请改为读一个改一个，立刻开始落盘修改，避免耗尽工具调用额度。");
+                    }
+                }
             }
             latest = messages.len();
             messages.push(assistant);
@@ -2110,6 +2132,13 @@ impl Engine {
                     let (ok, imgs) = execute(first, registry.as_deref(), history, slot).await?;
                     batch_ok.push(ok);
                     attachments.extend(imgs);
+                }
+            }
+            if let Some(note) = read_thrash_note {
+                let reminder = json!({"role": "user", "content": note});
+                messages.push(reminder.clone());
+                if let Some(window) = &mut window {
+                    window.push(reminder);
                 }
             }
             let mut max_failed_repeat = 0usize;
@@ -5771,11 +5800,15 @@ fn prune_stale_tool_outputs_if_large(history: &[Value], min_bytes: usize) -> Opt
     if total_bytes < min_bytes {
         return None;
     }
-    prune_stale_tool_outputs(history)
+    prune_stale_tool_outputs_with_keep(history, 8)
 }
 
+#[allow(dead_code)]
 fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
-    const KEEP_RECENT_ASSISTANT: usize = 2;
+    prune_stale_tool_outputs_with_keep(history, 2)
+}
+
+fn prune_stale_tool_outputs_with_keep(history: &[Value], keep_recent: usize) -> Option<Vec<Value>> {
     const PRUNE_THRESHOLD: usize = 2048;
     const HEAD_BYTES: usize = 700;
     const TAIL_BYTES: usize = 300;
@@ -5784,7 +5817,7 @@ fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
     for (i, m) in history.iter().enumerate().rev() {
         if m["role"] == "assistant" {
             assistant_seen += 1;
-            if assistant_seen == KEEP_RECENT_ASSISTANT {
+            if assistant_seen == keep_recent {
                 cutoff = i;
                 break;
             }
