@@ -58,6 +58,9 @@ pub enum WireEvent {
         id: u64,
         name: String,
         summary: String,
+        rule: Option<String>,
+        once_only: bool,
+        unsandboxed: bool,
     },
     ApprovalResolved {
         id: u64,
@@ -127,8 +130,8 @@ impl WireEvent {
                 queued,
                 busy,
             } => json!({"type": "state", "status": status, "queued": queued, "busy": busy}),
-            Self::ApprovalRequested { id, name, summary } => {
-                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary})
+            Self::ApprovalRequested { id, name, summary, rule, once_only, unsandboxed } => {
+                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary, "rule":rule, "once_only":once_only, "unsandboxed":unsandboxed})
             }
             Self::ApprovalResolved { id, decision } => {
                 json!({"type": "approval_resolved", "id": id, "decision": decision})
@@ -216,6 +219,9 @@ impl WireEvent {
                 id: value.get("id")?.as_u64()?,
                 name: value.get("name")?.as_str()?.to_owned(),
                 summary: value.get("summary")?.as_str()?.to_owned(),
+                rule: value["rule"].as_str().map(str::to_owned),
+                unsandboxed: value["unsandboxed"].as_bool().unwrap_or(false),
+                once_only: value["once_only"].as_bool().unwrap_or(false),
             }),
             "approval_resolved" => Some(Self::ApprovalResolved {
                 id: value.get("id")?.as_u64()?,
@@ -247,7 +253,7 @@ struct HostSnapshot {
     status: String,
     queued: usize,
     busy: bool,
-    pending_approval: Option<(u64, String, String)>,
+    pending_approval: Option<WireEvent>,
     /// `(id, question, options, multi)` of a question still waiting for an answer.
     pending_question: Option<(u64, String, Vec<String>, bool)>,
     turn_events: VecDeque<(u64, WireEvent)>,
@@ -383,14 +389,14 @@ impl SessionHost {
                     snap.pending_question = None;
                     snap.turn_events.clear();
                 }
-                WireEvent::ApprovalRequested { id, name, summary } => {
-                    snap.pending_approval = Some((*id, name.clone(), summary.clone()));
+                WireEvent::ApprovalRequested { .. } => {
+                    snap.pending_approval = Some(event.clone());
                 }
                 WireEvent::ApprovalResolved { id, .. } => {
                     if snap
                         .pending_approval
                         .as_ref()
-                        .is_some_and(|(cur, _, _)| cur == id)
+                        .is_some_and(|ev| matches!(ev, WireEvent::ApprovalRequested { id: cur, .. } if cur == id))
                     {
                         snap.pending_approval = None;
                     }
@@ -543,8 +549,10 @@ impl SessionClient {
 
     pub fn approve(&self, id: u64, decision: Decision) {
         let label = match decision {
+            Decision::UnsandboxedOnce => "unsandboxed_once",
             Decision::Once => "once",
             Decision::Session => "session",
+            Decision::Always => "always",
             Decision::Deny => "deny",
         };
         self.post_json("/approve", json!({ "id": id, "decision": label }));
@@ -685,15 +693,8 @@ async fn events_handler(
             },
         ));
         list.extend(snap.turn_events.iter().cloned());
-        if let Some((id, name, summary)) = &snap.pending_approval {
-            list.push((
-                0,
-                WireEvent::ApprovalRequested {
-                    id: *id,
-                    name: name.clone(),
-                    summary: summary.clone(),
-                },
-            ));
+        if let Some(event) = &snap.pending_approval {
+            list.push((0, event.clone()));
         }
         if let Some((id, question, options, multi)) = &snap.pending_question {
             list.push((
@@ -788,8 +789,10 @@ async fn approve_handler(
         return StatusCode::BAD_REQUEST;
     };
     let decision = match body.get("decision").and_then(Value::as_str) {
+        Some("unsandboxed_once") => Decision::UnsandboxedOnce,
         Some("once") => Decision::Once,
         Some("session") => Decision::Session,
+        Some("always") => Decision::Always,
         Some("deny") => Decision::Deny,
         _ => return StatusCode::BAD_REQUEST,
     };
@@ -1011,6 +1014,9 @@ mod tests {
             id: aid,
             name: "write_file".into(),
             summary: "Write a.txt".into(),
+            rule: Some("write_file(a.txt)".into()),
+            once_only: false,
+            unsandboxed: false,
         });
 
         // Client B attaches mid-turn and must immediately receive the replayed state,
@@ -1052,13 +1058,13 @@ mod tests {
         assert!(
             b_events
                 .iter()
-                .any(|e| matches!(e, WireEvent::ApprovalRequested { id, .. } if *id == aid)),
+                .any(|e| matches!(e, WireEvent::ApprovalRequested { id, rule: Some(rule), .. } if *id == aid && rule == "write_file(a.txt)")),
             "{b_events:?}"
         );
 
         // Client B submits a prompt, approves, and cancels -> Host receives all 3 commands.
         client_b.submit("from client b".into());
-        client_b.approve(aid, Decision::Once);
+        client_b.approve(aid, Decision::Always);
         client_b.cancel();
 
         let mut cmds = Vec::new();
@@ -1074,7 +1080,7 @@ mod tests {
         }));
         assert!(cmds.contains(&RemoteCommand::Approve {
             id: aid,
-            decision: Decision::Once
+            decision: Decision::Always
         }));
         assert!(cmds.contains(&RemoteCommand::Cancel));
 

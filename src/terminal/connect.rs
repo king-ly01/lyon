@@ -17,13 +17,13 @@ enum Step {
 }
 
 #[derive(Default)]
-struct Field {
-    text: String,
-    cursor: usize,
+pub(super) struct Field {
+    pub(super) text: String,
+    pub(super) cursor: usize,
 }
 
 impl Field {
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         let mut field = Self {
             text: text.to_owned(),
             cursor: 0,
@@ -40,34 +40,34 @@ impl Field {
         self.cursor += added.len();
     }
 
-    fn backspace(&mut self) {
+    pub(super) fn backspace(&mut self) {
         if let Some((previous, _)) = self.text[..self.cursor].char_indices().next_back() {
             self.text.drain(previous..self.cursor);
             self.cursor = previous;
         }
     }
 
-    fn delete(&mut self) {
+    pub(super) fn delete(&mut self) {
         if let Some(c) = self.text[self.cursor..].chars().next() {
             self.text.drain(self.cursor..self.cursor + c.len_utf8());
         }
     }
 
-    fn left(&mut self) {
+    pub(super) fn left(&mut self) {
         self.cursor = self.text[..self.cursor]
             .char_indices()
             .next_back()
             .map_or(0, |(i, _)| i);
     }
 
-    fn right(&mut self) {
+    pub(super) fn right(&mut self) {
         self.cursor += self.text[self.cursor..]
             .chars()
             .next()
             .map_or(0, char::len_utf8);
     }
 
-    fn delete_before_cursor(&mut self) {
+    pub(super) fn delete_before_cursor(&mut self) {
         self.text.drain(..self.cursor);
         self.cursor = 0;
     }

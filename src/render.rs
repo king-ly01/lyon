@@ -116,7 +116,7 @@ impl Markdown{
  self.pending.push_str(part.trim_end_matches('\n'));
  if part.ends_with('\n'){
   let line=std::mem::take(&mut self.pending);
-  if self.streamed_line{self.streamed_line=false;if !line.is_empty(){out.push_str(&line.replace('\t',"    "));}out.push('\n');}
+  if self.streamed_line{self.streamed_line=false;inline(&mut out,&line.replace('\t',"    "),color);out.push('\n');}
   else{self.emit(&mut out,&line.replace('\t',"    "),width)}
  }else if self.lang.is_none()&&self.table.is_empty(){
   let trimmed=self.pending.trim_start();
@@ -133,7 +133,7 @@ impl Markdown{
  }
  pub fn finish(&mut self,width:usize)->String{
  let mut out=String::new();
- if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);if self.streamed_line{out.push_str(&s.replace('\t',"    "));}else{self.emit(&mut out,&s.replace('\t',"    "),width)}}
+ if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);if self.streamed_line{inline(&mut out,&s.replace('\t',"    "),self.color);}else{self.emit(&mut out,&s.replace('\t',"    "),width)}}
  self.flush(&mut out,width);
  if self.lang.is_some(){self.emit(&mut out,"```",width)}
  *self=Self::default();out
@@ -210,13 +210,17 @@ impl Markdown{
  if let Some(v)=line.strip_prefix("- ").or_else(||line.strip_prefix("* ")){
  *out+=&" ".repeat(indent);*out+=if indent>0{"├─ "}else{"• "};body=v
  }
- for(i,part)in body.split('`').enumerate(){
- if i%2==1{*out+=&styled(&paint(&format!(" {part} "),11,color),"48;5;236",color)}
- else{for(j,t)in part.split("**").enumerate(){*out+=&styled(t,if j%2==1{"1"}else{""},color)}}
- }
+ inline(out,body,color);
  }
  }
  out.push('\n')
+ }
+}
+
+fn inline(out:&mut String,body:&str,color:bool){
+ for(i,part)in body.split('`').enumerate(){
+ if i%2==1{*out+=&styled(&paint(&format!(" {part} "),11,color),"48;5;236",color)}
+ else{for(j,t)in part.split("**").enumerate(){*out+=&styled(t,if j%2==1{"1"}else{""},color)}}
  }
 }
 
@@ -251,4 +255,3 @@ for l in b.lines(){if w>=40{assert_eq!(l.width(),if w<76{40}else{76},"{l}")}else
 }}
 }
 }
-

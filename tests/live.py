@@ -3,7 +3,7 @@
 Run with: python3 -I tests/live.py /absolute/path/to/lyon-rust
 
 A loopback model answers scripted prompts so the terminal can be driven by real keystrokes:
-the approval question drawn as a list (↑/↓ move the highlight and Enter confirms it, 1/2/3 or
+the approval question drawn as a list (↑/↓ move the highlight and Enter confirms it, 1/2/3/4 or
 y/a/n answer at once, Esc denies, swallowed keys, Ctrl+C leaving nothing stale, and PgUp/PgDn
 paging a long header without ever gating the answer), the model's own `ask_question` list
 (↓ Enter and 1-3 pick an option, the custom row takes typed text, Esc cancels, Space checks
@@ -30,10 +30,10 @@ import unicodedata
 from pathlib import Path
 
 ESC = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-HINT = '↑↓ 选择 · Enter 确认 · 1/2/3 或 y/a/n 快捷 · Esc 拒绝'
+HINT = '↑↓ 选择 · Enter 确认 · 4 全局记住此目标 · Esc 拒绝'
 PAGED = ' · PgUp/PgDn 查看完整'
 ROWS = ['1. 允许一次  本次放行该工具调用', '2. 本会话允许同类  本会话内自动放行同类工具',
-        '3. 拒绝  拒绝本次调用']
+        '3. 拒绝  拒绝本次调用', '4. 始终允许（全局）  write_file(narrow.txt)']
 QUESTION = '? 用哪个方案？'
 QROWS = ['1. 方案 A：轻量', '2. 方案 B：完整', '3. 方案 C：延后', '4. 自定义输入… 输入自己的答案']
 QHINT = '↑↓ 选择 · Enter 确认 · 1-3 快捷 · Esc 取消'
@@ -264,7 +264,7 @@ def check_alternate(binary, server, root, env):
         s.send('\x1b[B', '[3. 拒绝]')
         s.send('\x1b[A', '[2. 本会话允许同类]')
         s.send('\x1b[A', '[1. 允许一次]')
-        s.send('\x1b[A', '[3. 拒绝]')
+        s.send('\x1b[A', '[4. 始终允许（全局）]')
         out = s.send('\x1b[B', '[1. 允许一次]')
         assert '[3. 拒绝]' not in ESC.sub('', out).split('[1. 允许一次]')[-1], out[-600:]
         out = s.idle(s.send('\r', '· 已允许一次：write_file'))
@@ -286,6 +286,15 @@ def check_alternate(binary, server, root, env):
         out = s.idle(s.send('\x1b', '· 已拒绝：write_file'))
         assert not (root / 'esc.txt').exists() and '\x1b[0mkeepme' in out, out[-500:]
         s.send('\x15', '\x1b[0m\x1b[')
+
+        ask('ask-write remembered.txt\r')
+        out = s.idle(s.send('4', '已保存全局允许规则'))
+        assert (root / 'remembered.txt').read_text() == 'ok', out[-600:]
+        rules = root / '.config/lyon-rust/permission-rules.json'
+        assert json.loads(rules.read_text()) == {'allow': ['write_file(remembered.txt)']}
+        (root / 'remembered.txt').unlink()
+        out = s.idle(s.send('ask-write remembered.txt\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and (root / 'remembered.txt').exists(), out[-600:]
 
         # a highlights session-allow without immediately granting; Enter confirms.
         ask('ask-write three.txt\r')
@@ -474,7 +483,7 @@ def check_inline(binary, server, root, env):
         out = s.idle(s.send('\r', '· 本会话允许同类：write_file'))
         assert (root / 'inline.txt').exists(), out[-500:]
         erased, _, after = out.partition('· 本会话允许同类：write_file')
-        assert re.search(r'\x1b\[6A\x1b\[1G\x1b\[J', erased), 'the list is erased before the answer: ' + erased[:600]
+        assert re.search(r'\x1b\[7A\x1b\[1G\x1b\[J', erased), 'the list is erased before the answer: ' + erased[:600]
         assert '3. 拒绝' not in ESC.sub('', after) and '需要授权' not in ESC.sub('', after), out[-600:]
         # The model's question in the scrollback: the same numbered rows, ↓ Enter answers,
         # the list is erased before the answer; a multi question checks with Space.
@@ -514,7 +523,7 @@ def check_plain_narrow(binary, server, root, env):
         out = s.send('ask-write narrow.txt\r', '需要授权：')
         s.drain(0.4)
         assert '\x1b' not in out, 'NO_COLOR prints no escapes'
-        # The header, the three rows and the hint, each wrapped to 40 columns; the row the
+        # The header, the four rows and the hint, each wrapped to 40 columns; the row the
         # highlight moves to is named in the transcript since nothing can be redrawn.
         lines = []
         for line in out[out.index('需要授权：'):].splitlines():

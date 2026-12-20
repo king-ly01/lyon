@@ -25,7 +25,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             chunks = [('A' * 65, None), ('B**done**', 'stop')] if prompt == 'stream-probe' else [
                 ('```rust\nfirst_line\n', None), ('**literal**\n```\n' + '中' * 100 + 'TAIL', 'stop')]
             if prompt == 'mcps-probe':
-                chunks = [('BEFORE', None), ('MIDDLE', None), ('LAST', 'stop')]
+                # The renderer buffers the first eight bytes to detect Markdown blocks.
+                chunks = [('BEFORE--', None), ('MIDDLE', None), ('LAST', 'stop')]
             for text, reason in chunks:
                 event = dict(choices=[dict(index=0, delta=dict(content=text), finish_reason=reason)])
                 self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
@@ -48,7 +49,6 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 def check(binary, tmux, mode, live):
-    version = subprocess.check_output([binary, "--version"], text=True).strip()
     label = f"{mode}/{'live' if live else 'preview'}"
     with tempfile.TemporaryDirectory(prefix="lyon-slash-") as directory:
         root = Path(directory)
@@ -126,12 +126,16 @@ def check(binary, tmux, mode, live):
             size = tm("display-message", "-p", "-t", "slash:0.0", "#{pane_width}x#{pane_height}").stdout.strip()
             assert size == "65x24", size
             initial = wait("initial prompt", draft(""))
-            permissions = 'tools: read/write?/shell?/web?' if live else 'mode: auto · chat only'
-            assert version in initial and permissions in initial, initial
+            banner = '╭─ ╱╱ LYON '
+            assert initial.startswith(banner), initial
+            assert ('~ · slash-test' if live else '~ · 未连…nect 选择') in initial.splitlines()[1], initial
+            shortcuts = initial.splitlines()[2].split()
+            assert shortcuts == ['│', '/model', '/resume', '●', 'ready', '│'], initial
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
-            assert 'Ctrl+R 历史' in initial and '就绪' in last_nonempty(initial)
+            status = last_nonempty(initial)
+            model = '● slash-test' if live else '未连接模型'
+            assert status.startswith(f'{model} · auto · none · ~') and status.endswith('就绪'), initial
             assert nonempty(initial)[-3] == '─' * 64, initial
-            assert ('slash-test' if live else '未连接模型 · /connect 选择') in initial.splitlines()[1]
             send('/connect', 'Enter')
             wait('provider list', lambda s: 'OpenAI' in s)
             send('ollama', 'Enter')
@@ -171,8 +175,8 @@ def check(binary, tmux, mode, live):
                 assert sessions() == 0, "a command answered before any session existed created one"
                 send("slash-model-probe", "Enter")
                 screen = wait("dummy loopback model reply", lambda s: "SLASH_MODEL_OK" in s and draft("")(s) and '就绪' in last_nonempty(s))
-                assert '\n\n› slash-model-probe\n\n检查结果\n  • 通过 cargo test\n│ 可运行示例\n─ rust ' in screen, screen
-                assert '  fn main() {}' in screen and '任务完成。' not in screen
+                assert '\n\n▎ 你    slash-model-probe\n\n01   检查结果\n• 通过  cargo test\n│ 可运行示例\n╭─ rust ' in screen, screen
+                assert '│ fn main() {}' in screen and '任务完成。' not in screen, screen
                 print(screen, end='')
                 assert len(server.requests) == 1, server.requests
                 # /pin marks the current session: the picker puts the pin before the
@@ -224,7 +228,7 @@ def check(binary, tmux, mode, live):
             send("/res", "Tab")
             wait("Tab fills /resume without executing", draft("/resume"))
             send("C-u", "/", "NPage", "NPage")
-            wait("last page", lambda s: "/quit" in s and "/agents" in s)
+            wait("third page", lambda s: "/rename" in s and "/agents" in s)
             send("PPage", "Tab")
             wait("previous page completion", draft("/resume"))
             send("C-u", "/co")
@@ -258,7 +262,7 @@ def check(binary, tmux, mode, live):
                  lambda s: draft('')(s) and '命令帮助' not in s and '工作目录' not in s)
             if mode == "inline":
                 scrollback = tm("capture-pane", "-p", "-S", "-200", "-t", "slash:0.0").stdout
-                assert version in scrollback, "inline mode must push history into native scrollback"
+                assert banner in scrollback, "inline mode must push history into native scrollback"
                 if live:
                     assert "SLASH_MODEL_OK" in scrollback, scrollback
             # Reopened, Left/Right/Tab switch tabs from the first row; Shift+Tab does not.
@@ -628,7 +632,7 @@ def check(binary, tmux, mode, live):
                 send('-l', ' hello')
                 send('Enter')
                 wait('custom command with arguments sends the expanded body',
-                     lambda s: '› 请记录：hello' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
+                     lambda s: '▎ 你    请记录：hello' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
                 assert server.requests[-1]['messages'][-1]['content'] == '请记录：hello', server.requests[-1]['messages'][-1]
                 send('/demo', 'Enter')
                 wait('skill by its directory name fills the draft',
@@ -692,8 +696,9 @@ def check(binary, tmux, mode, live):
                 wait('command mid-fence', lambda s: '运行中 · 排队 0' in s)
                 server.resume.set()
                 final = wait('close code fence', lambda s: 'TAIL' in s and '就绪' in s)
-                assert '  **literal**' in final, final
-                tm('resize-window', '-x', '25', '-y', '9')
+                assert '│ **literal**' in final, final
+                # Leave room for the wrapped separator and elapsed-time footer in inline mode.
+                tm('resize-window', '-x', '25', '-y', '12')
                 wait('wrapped tail', lambda s: '中中TAIL' in s and len(nonempty(s)) >= 3 and nonempty(s)[-3] == '─' * 24)
                 tm('resize-window', '-x', '65', '-y', '24')
                 wait('restored tail', lambda s: 'TAIL' in s and len(nonempty(s)) >= 3 and nonempty(s)[-3] == '─' * 64)
@@ -725,7 +730,7 @@ def check(binary, tmux, mode, live):
                 assert len(server.requests) == before + 1
                 send('/boost 整理测试', 'Enter')
                 settled(before + 2, 'boost turn')
-                assert '› 推进：整理测试' in frame(), frame()
+                assert '▎ 你    推进：整理测试' in frame(), frame()
                 boost = server.requests[-1]
                 assert boost.get('reasoning_effort') == 'high', boost.get('reasoning_effort')
                 assert '严格验证' in boost['messages'][-1]['content'], boost['messages'][-1]
@@ -737,18 +742,20 @@ def check(binary, tmux, mode, live):
                 # /init and /handoff send their fixed prompts as turns; a path outside
                 # the directory is refused before anything is sent.
                 send('/init', 'Enter')
-                settled(before + 4, 'init turn')
-                assert '› 初始化：分析仓库并生成或更新 LYON.md' in frame(), frame()
-                assert server.requests[-1]['messages'][-1]['content'].startswith('请分析当前代码仓库并生成或更新根目录的 LYON.md'), (
-                    server.requests[-1]['messages'][-1])
+                # The mock makes no edits or checks, so /init gets one verification retry.
+                settled(before + 5, 'init turn and verification retry')
+                assert '▎ 你    初始化：分析仓库并生成或更新 LYON.md' in frame(), frame()
+                init, retry = (request['messages'][-1]['content'] for request in server.requests[-2:])
+                assert init.startswith('请分析当前代码仓库并生成或更新根目录的 LYON.md'), init
+                assert retry.startswith('[lyon verification] UNVERIFIED · Code'), retry
                 send('/handoff', 'Enter')
-                settled(before + 5, 'handoff turn')
+                settled(before + 6, 'handoff turn')
                 assert server.requests[-1]['messages'][-1]['content'].startswith('请把本次会话的交接记录写到 docs/handoff/HANDOFF.md'), (
                     server.requests[-1]['messages'][-1])
                 send('/handoff ../x', 'Enter')
                 wait('handoff refuses a path outside the directory',
                      lambda s: '· 路径必须位于当前目录内' in s and draft('')(s))
-                assert len(server.requests) == before + 5, server.requests[before + 5:]
+                assert len(server.requests) == before + 6, server.requests[before + 6:]
 
             send("Escape")
             wait("Escape clears input", draft(""))
@@ -767,7 +774,7 @@ def check(binary, tmux, mode, live):
                     break
             else:
                 raise AssertionError(f"{label}: second Enter did not exit\n{frame()}")
-            assert len(server.requests) == 11 * int(live), "slash commands contacted the model"
+            assert len(server.requests) == 12 * int(live), "slash commands contacted the model"
             print(f"PASS {label}")
         finally:
             tm("kill-server", check=False)

@@ -1550,7 +1550,7 @@ pub fn shell_note() -> &'static str {
     }
     #[cfg(windows)]
     {
-        " Runs through cmd.exe."
+        r#" Runs through cmd.exe. To leave a desktop app running, use shell with start "" "C:\path\app.exe" <NUL >NUL 2>&1. background_run kills descendants when its launcher exits."#
     }
 }
 
@@ -2376,12 +2376,13 @@ impl Group {
     /// Releases the guard after a normal exit so detached GUI apps launched by the command
     /// survive instead of being terminated on drop. Timeouts and cancellations leave the guard
     /// armed so runaway trees are still killed.
-    pub fn disarm(&mut self) {
+    pub fn disarm(&mut self) -> std::io::Result<()> {
         #[cfg(windows)]
         if !raw::clear_kill_on_close(&self.job) {
-            return;
+            return Err(std::io::Error::last_os_error());
         }
         self.armed = false;
+        Ok(())
     }
 
     /// Ends every process in the tree now.

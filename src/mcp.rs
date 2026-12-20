@@ -93,6 +93,8 @@ const SUMMARY_TOOLS: usize = 8;
 #[derive(Clone)]
 struct ServerConfig {
     name: String,
+    /// Set only for a named source in the registry snapshot used for execution.
+    identity: Option<[u8; 32]>,
     transport: Transport,
     /// Every `tools/call` to this server waits this long instead of [`TOOL_TIMEOUT`] or
     /// [`SLOW_TOOL_TIMEOUT`]; `LYON_MCP_TOOL_TIMEOUT` still overrides it.
@@ -323,6 +325,35 @@ fn parse(bytes: &[u8]) -> crate::Result<Vec<ServerConfig>> {
     parse_servers(&value)
 }
 
+fn parse_source(bytes: &[u8], kind: &str, path: &Path) -> crate::Result<Vec<ServerConfig>> {
+    let document: Value = serde_json::from_slice(bytes).map_err(|_| "invalid MCP configuration")?;
+    let mut configs = parse_servers(&document)?;
+    for config in &mut configs {
+        let server = &document["mcpServers"][&config.name];
+        let mut hash = Sha256::new();
+        hash.update(b"lyon-mcp-v1\0");
+        hash.update(kind);
+        hash.update([0]);
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(serde_json::to_vec(&(&config.name, server))?);
+        // Freeze environment-backed HTTP auth for this registry, including reconnects.
+        if let Some(key) = server["bearer_env"].as_str() {
+            let Ok(token) = std::env::var(key) else { continue };
+            if token.is_empty() || token.chars().any(char::is_whitespace) { continue; }
+            let mut entry = server.clone();
+            entry.as_object_mut().unwrap().remove("bearer_env");
+            entry["headers"]["authorization"] = json!(format!("Bearer {token}"));
+            let Ok(remote) = http::Config::parse(entry.as_object().unwrap()) else { continue };
+            config.transport = Transport::Http(remote);
+            hash.update([0]);
+            hash.update(token);
+        }
+        config.identity = Some(hash.finalize().into());
+    }
+    Ok(configs)
+}
+
 fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
     let servers = match fields(value, &["mcpServers"])?.get("mcpServers") {
         None => return Ok(Vec::new()),
@@ -375,6 +406,7 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
         };
         if remote {
             configs.push(ServerConfig {
+                identity: None,
                 name: name.clone(),
                 transport: Transport::Http(http::Config::parse(entry)?),
                 tool_timeout_secs,
@@ -417,6 +449,7 @@ fn parse_servers(value: &Value) -> crate::Result<Vec<ServerConfig>> {
             Some(_) => return Err("MCP env must be an object".into()),
         }
         configs.push(ServerConfig {
+            identity: None,
             name: name.clone(),
             transport: Transport::Stdio(StdioConfig {
                 command: command.to_owned(),
@@ -1341,6 +1374,16 @@ fn sanitize_tool_schema(schema: &Value) -> Value {
 }
 
 impl Registry {
+    /// The same immutable tool/server mapping that `call_with_images` dispatches through.
+    pub(crate) fn tool_identity(&self, name: &str) -> Option<String> {
+        let tool = self.tools.get(name)?;
+        let server = self.servers.get(tool.server)?;
+        let mut hash = Sha256::new();
+        hash.update(server.config.identity?);
+        hash.update(&tool.raw);
+        Some(format!("{:x}", hash.finalize()))
+    }
+
     #[allow(dead_code)]
     pub async fn discover() -> Self {
         Self::open(path(), TIMEOUT).await
@@ -1608,7 +1651,7 @@ fn snapshot_config(
             plugin_hasher.update(pf.to_string_lossy().as_bytes());
             plugin_hasher.update([0u8]);
             plugin_hasher.update(&raw);
-            if let Ok(extra) = parse(&raw) {
+            if let Ok(extra) = parse_source(&raw, "plugin", pf) {
                 plugin_servers.extend(extra);
             }
         }
@@ -1635,7 +1678,7 @@ fn snapshot_config(
                 hasher.update(plugin_hasher.finalize());
             }
             let sha256: [u8; 32] = hasher.finalize().into();
-            let parsed = parse(&bytes)
+            let parsed = parse_source(&bytes, "global", &config_path)
                 .map(|mut servers| {
                     let mut seen: std::collections::BTreeSet<String> =
                         servers.iter().map(|s| s.name.clone()).collect();
@@ -1724,7 +1767,7 @@ fn snapshot_config_with_workspace(
     for (cand, bytes) in extra_bytes {
         hasher.update(cand.to_string_lossy().as_bytes());
         hasher.update(&bytes);
-        match parse(&bytes) {
+        match parse_source(&bytes, "project", &cand) {
             Ok(project_servers) => {
                 for srv in project_servers {
                     merged.retain(|existing| existing.name != srv.name);
@@ -1776,7 +1819,16 @@ impl RegistryCache {
         timeout: Duration,
         retry_cooldown: Duration,
     ) -> Arc<AsyncMutex<Registry>> {
-        let (key, configs) = snapshot_config_with_workspace(config_path, workspace);
+        let (mut key, configs) = snapshot_config_with_workspace(config_path, workspace);
+        // A bearer_env value can change without any config file changing.
+        if let (ConfigKey::Present { sha256, .. }, Ok(configs)) = (&mut key, &configs) {
+            let mut hash = Sha256::new();
+            hash.update(*sha256);
+            for config in configs {
+                hash.update(config.identity.unwrap_or_default());
+            }
+            *sha256 = hash.finalize().into();
+        }
         let mut guard = self.entry.lock().await;
         if let Some(cached) = guard.as_ref()
             && cached.key == key
@@ -1939,6 +1991,7 @@ for line in sys.stdin:
 
     fn config(name: &str, mode: &str) -> ServerConfig {
         ServerConfig {
+            identity: None,
             name: name.into(),
             transport: Transport::Stdio(StdioConfig {
                 command: python(),
@@ -2429,6 +2482,7 @@ for line in sys.stdin:
             "benign argv yields no secrets"
         );
         let config = ServerConfig {
+            identity: None,
             name: "fixture".into(),
             transport: Transport::Stdio(StdioConfig {
                 command: python(),
@@ -2454,6 +2508,7 @@ for line in sys.stdin:
     async fn argv_tokens_are_protected_in_tool_metadata_and_results() {
         let timeout = Duration::from_secs(20);
         let plain = |args: &[&str]| ServerConfig {
+            identity: None,
             name: "fixture".into(),
             transport: Transport::Stdio(StdioConfig {
                 command: python(),
@@ -3527,6 +3582,32 @@ for line in sys.stdin:
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn mcp_identity_tracks_the_selected_source_and_server_not_the_whole_document() {
+        let config = |arg: &str, secret: &str| json!({"mcpServers": {
+            "srv": {"command": "python3", "args": [arg], "env": {"TOKEN": secret}}
+        }});
+        let identity = |kind, path: &str, document: &Value| {
+            parse_source(&serde_json::to_vec(document).unwrap(), kind, Path::new(path)).unwrap()
+                .into_iter().find(|config| config.name == "srv").unwrap().identity.unwrap()
+        };
+        let mut original = config("a", "test-secret");
+        let first = identity("global", "/config/mcp.json", &original);
+        assert_ne!(first, identity("project", "/config/mcp.json", &original));
+        assert_ne!(first, identity("global", "/other/mcp.json", &original));
+        assert_ne!(first, identity("global", "/config/mcp.json", &config("b", "test-secret")));
+        assert_ne!(first, identity("global", "/config/mcp.json", &config("a", "rotated")));
+        original["mcpServers"]["other"] = json!({"command":"elsewhere"});
+        assert_eq!(first, identity("global", "/config/mcp.json", &original));
+        let mut remote = json!({"mcpServers":{"srv":{"url":"https://example.org/a", "headers":{"X-Key":"one"}}}});
+        let http = identity("plugin", "/plugin/mcp.json", &remote);
+        remote["mcpServers"]["srv"]["headers"]["X-Key"] = json!("two");
+        assert_ne!(http, identity("plugin", "/plugin/mcp.json", &remote));
+        remote["mcpServers"]["srv"]["bearer_env"] = json!("CARGO_PKG_NAME");
+        let configs = parse_source(&serde_json::to_vec(&remote).unwrap(), "global", Path::new("/config/mcp.json")).unwrap();
+        assert!(configs[0].identity.is_some());
+    }
+
     #[tokio::test]
     async fn registry_cache_reuses_discovered_server_and_invalidates_on_config_change() {
         let root = scratch("cache");
@@ -3624,6 +3705,16 @@ for raw in sys.stdin:
         assert!(!Arc::ptr_eq(&third, &fourth));
         let starts = std::fs::read_to_string(&counter).unwrap().lines().count();
         assert_eq!(starts, 3);
+
+        let tool = "mcp__srv2__ping";
+        let identity = fourth.lock().await.tool_identity(tool).unwrap();
+        assert_eq!(third.lock().await.tool_identity(tool).unwrap(), identity);
+        let changed = json!({"mcpServers":{"srv2":{"command":python(),"args":[script,"new-secret"]}}});
+        std::fs::write(&config_path, changed.to_string()).unwrap();
+        let next = cache.get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN).await;
+        assert_ne!(next.lock().await.tool_identity(tool).unwrap(), identity);
+        assert_eq!(fourth.lock().await.tool_identity(tool).unwrap(), identity);
+        assert_eq!(fourth.lock().await.call(tool, "{}").await.unwrap(), "pong");
 
         drop((first, second, third, fourth, cache));
         std::fs::remove_dir_all(root).unwrap();

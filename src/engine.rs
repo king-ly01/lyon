@@ -15,7 +15,7 @@ use crate::{
     agents::Agent,
     hooks::{HookEvent, Hooks},
     model::{Model, Usage},
-    permissions::{Level, Mode, Permissions},
+    permissions::{Level, Mode, Permissions, rules},
     store::Store,
     tools::{FileChange, Tools},
 };
@@ -550,12 +550,17 @@ type Events = mpsc::Sender<Event>;
 pub enum Decision {
     Once,
     Session,
+    Always,
+    UnsandboxedOnce,
     Deny,
 }
 
 pub struct Approval {
     pub name: String,
     pub summary: String,
+    pub rule: Option<String>,
+    pub once_only: bool,
+    pub unsandboxed: bool,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -1114,6 +1119,8 @@ pub struct Engine {
     effort: crate::Effort,
     thinking: bool,
     isolated_workspace: bool,
+    /// A writable subagent's temporary worktree does not carry the parent's local rules.
+    parent_rule_root: Option<std::path::PathBuf>,
     inner: Arc<Inner>,
     tools: Option<Tools>,
     commit: Option<Arc<AtomicU8>>,
@@ -1162,6 +1169,7 @@ struct SessionCheckpoints {
 
 struct Inner {
     mcp: crate::mcp::RegistryCache,
+    approval_slot: Mutex<()>,
     grants: std::sync::Mutex<HashSet<(String, String)>>,
     session_policy: std::sync::Mutex<Option<SessionPolicy>>,
     usage: Mutex<Usage>,
@@ -1206,6 +1214,7 @@ impl Engine {
             effort: crate::Effort::None,
             thinking: true,
             isolated_workspace: false,
+            parent_rule_root: None,
             tools,
             commit: None,
             cancel: Arc::new(Notify::new()),
@@ -1222,6 +1231,7 @@ impl Engine {
             background: Arc::default(),
             inner: Arc::new(Inner {
                 mcp: crate::mcp::RegistryCache::default(),
+                approval_slot: Mutex::new(()),
                 grants: std::sync::Mutex::default(),
                 session_policy: std::sync::Mutex::default(),
                 usage: Mutex::default(),
@@ -1470,10 +1480,20 @@ impl Engine {
         Ok(answer.unwrap_or_else(|| CANCELLED_QUESTION.into()))
     }
 
-    /// Whether the model may run `name` with `args` in `session`: a class at `Allow` runs
-    /// and one at `Deny` never does, without a prompt; one at `Ask` needs the display's
-    /// approval, remembered for the class (the tool, for MCP) once granted for the session.
+    #[cfg(test)]
     async fn authorize(&self, session: &str, name: &str, args: &str) -> bool {
+        self.check_permission(session, name, args).await.unwrap()
+    }
+
+    async fn check_permission(&self, session: &str, name: &str, args: &str) -> Result<bool> {
+        self.check_bound_permission(session, name, args, None).await
+    }
+
+    async fn check_bound_permission(&self, session: &str, name: &str, args: &str, mcp_identity: Option<&str>) -> Result<bool> {
+        self.authorize_call(session, name, args, mcp_identity, false).await
+    }
+
+    async fn authorize_call(&self, session: &str, name: &str, args: &str, mcp_identity: Option<&str>, unsandboxed: bool) -> Result<bool> {
         let permissions = self.effective_permissions((!session.is_empty()).then_some(session));
         let (level, class) = match name {
             _ if READ_TOOLS.contains(&name) => (permissions.read, "read"),
@@ -1484,31 +1504,48 @@ impl Engine {
             "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
-            _ => return true,
+            _ => return Ok(true),
         };
-        if class == "write"
-            && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly
+        if level == Level::Deny || (permissions.mode == Mode::Plan && class != "read")
+            || (class == "write" && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
         {
-            return false;
+            return Ok(false);
         }
-        match level {
-            Level::Deny => return false,
-            Level::Allow => return true,
-            Level::Ask if self.accept_edits && WRITE_TOOLS.contains(&name) => return true,
-            Level::Ask => (),
+        if (WRITE_TOOLS.contains(&name) || name == "screenshot")
+            && let Some(tools) = &self.tools
+            && patch_paths(name, &Call::parse(args)).iter().any(|path| rules::protected(tools, path))
+        {
+            return Err("Permission settings can only be edited outside file tools".into());
         }
-        let Some(tx) = &self.approvals else {
-            return false;
+        let root = self.parent_rule_root.as_deref().or_else(|| self.tools.as_ref().map(Tools::root_path));
+        let mcp = name.starts_with("mcp__");
+        let bound = mcp_identity.and_then(|digest| rules::bound_mcp(name, digest));
+        let target = bound.clone().or_else(|| rules::target(name, args));
+        let resolve = || match target.as_deref() {
+            Some(rule) => rules::resolve(root, rule),
+            None => Ok(None),
         };
-        if permissions.mode != Mode::Plan && crate::permissions::global_auto() {
-            return true;
-        }
-        let grant = (!session.is_empty()).then(|| (session.to_owned(), class.to_owned()));
-        if let Some(grant) = &grant
-            && self.inner.grants.lock().unwrap().contains(grant)
-        {
-            return true;
-        }
+        let grant = (!session.is_empty()).then(|| (session.to_owned(), bound.as_deref().unwrap_or(class).to_owned()));
+        // Parallel waves can now include exact asks. Re-evaluate after waiting for the UI.
+        let mut slot = None;
+        let (tx, force_ask) = loop {
+            let policy = resolve()?;
+            if policy == Some(Level::Deny) {
+                return Ok(false);
+            }
+            let force_ask = unsandboxed || policy == Some(Level::Ask);
+            if !force_ask && (level == Level::Allow || (self.accept_edits && WRITE_TOOLS.contains(&name))) {
+                return Ok(true);
+            }
+            let Some(tx) = &self.approvals else { return Ok(false) };
+            if !force_ask && (policy == Some(Level::Allow)
+                || (permissions.mode != Mode::Plan && crate::permissions::global_auto())
+                || grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g))) {
+                return Ok(true);
+            }
+            if slot.is_some() { break (tx, force_ask); }
+            slot = Some(self.inner.approval_slot.lock().await);
+        };
         let mut data = serde_json::from_str::<Value>(args).unwrap_or_default();
         let field = match name {
             "shell" | "background_run" => "command",
@@ -1534,7 +1571,7 @@ impl Engine {
                 .and_then(|raw| crate::tools::web_url(raw).ok())
             {
                 Some(url) => shield(&crate::tools::web_summary(&url), key),
-                None => return true,
+                None => return Ok(true),
             }
         } else {
             data[field]
@@ -1548,31 +1585,52 @@ impl Engine {
             let payload = json!({"class":class, "summary":shield(&one_line(&summary), key)});
             if let Some(reason) = self.hooks.run(HookEvent::PreApproval, name, &payload.to_string(), key).await {
                 self.notice(&format!("pre_approval blocked {name}: {reason}"));
-                return false;
+                return Ok(false);
             }
         }
+        let rule = target.as_ref().filter(|s| !force_ask && (!mcp || bound.is_some()) && crate::progress::redact(s, key) == **s
+            && self.routed.as_ref().is_none_or(|m| crate::progress::redact(s, m.key.as_deref()) == **s));
         let (reply, rx) = oneshot::channel();
         if tx
             .send(Approval {
                 name: name.to_owned(),
                 summary: crate::progress::redact(&summary, key),
+                rule: rule.cloned(),
+                once_only: force_ask,
+                unsandboxed,
                 reply,
             })
             .await
             .is_err()
         {
-            return false;
+            return Ok(false);
         }
-        match rx.await {
-            Ok(Decision::Once) => true,
-            Ok(Decision::Session) => {
+        let decision = rx.await;
+        let current = resolve()?;
+        if current == Some(Level::Deny) {
+            return Err("A deny rule was added while awaiting approval; no approval saved".into());
+        }
+        Ok(match decision {
+            Ok(Decision::UnsandboxedOnce) => unsandboxed,
+            Ok(Decision::Once) => !unsandboxed,
+            Ok(Decision::Always) => {
+                let rule = rule.ok_or("Cannot persist this approval")?;
+                let chinese = matches!(crate::i18n::current(), crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw);
+                if let Err(error) = rules::remember(root, rule) {
+                    self.notice(if chinese { "✗ 全局规则保存失败，本次未执行" } else { "✗ Global approval not saved; tool blocked" });
+                    return Err(format!("Failed to save global approval: {error}").into());
+                }
+                self.notice(if chinese { "☑ 已保存全局允许规则" } else { "☑ Global approval saved" });
+                true
+            }
+            Ok(Decision::Session) if !force_ask && current != Some(Level::Ask) => {
                 if let Some(grant) = grant {
                     self.inner.grants.lock().unwrap().insert(grant);
                 }
                 true
             }
             _ => false,
-        }
+        })
     }
 
     pub(crate) fn model(&self) -> Model {
@@ -2859,12 +2917,32 @@ impl Engine {
                 // advisory.
                 let blocked = self.hooks.run(HookEvent::PreTool, &name, &args, key).await;
                 let screenshot = name == "browser" && call.text("action") == Some("screenshot");
-                let allowed = blocked.is_none()
-                    && self
-                        .authorize(session.unwrap_or_default(), &name, &args)
-                        .await
-                    && (!screenshot
-                        || (write && self.authorize(session.unwrap_or_default(), "screenshot", &args).await));
+                let unsandboxed = cfg!(windows) && ask && parent.is_none()
+                    && matches!(name.as_str(), "shell" | "background_run")
+                    && levels.effective_sandbox() == crate::sandbox::SandboxPolicy::WorkspaceWrite;
+                let mut approval = if blocked.is_none() && unsandboxed {
+                    self.authorize_call(session.unwrap_or_default(), &name, &args, None, true).await
+                } else if blocked.is_none() && name.starts_with("mcp__") {
+                    // Cache invalidation swaps the Arc, never the mapping in this turn's registry.
+                    let identity = match registry {
+                        Some(registry) => registry.lock().await.tool_identity(&name),
+                        None => None,
+                    };
+                    self.check_bound_permission(session.unwrap_or_default(), &name, &args, identity.as_deref()).await
+                } else if blocked.is_none() {
+                    self.check_permission(session.unwrap_or_default(), &name, &args).await
+                } else { Ok(false) };
+                if screenshot && matches!(approval, Ok(true)) {
+                    approval = if write {
+                        self.check_permission(session.unwrap_or_default(), "screenshot", &args).await
+                    } else { Ok(false) };
+                }
+                let allowed = matches!(approval, Ok(true));
+                let denial = approval.err().map_or_else(|| "tool permission denied by user".to_string(), |e| {
+                    let message = format!("permission denied: {}", shield(&one_line(&e.to_string()), key));
+                    self.notice(&format!("✗ {message}"));
+                    "permission denied: unable to verify or save approval; tool not executed".to_owned()
+                });
                 let started = Instant::now();
                 let wal = if allowed
                     && let Some((session, revision)) = writer
@@ -2895,7 +2973,7 @@ impl Engine {
                 let mut images = Vec::new();
                 let mut mcp_is_error = false;
                 let result = if !allowed {
-                    Ok("tool permission denied by user".into())
+                    Ok(denial.clone())
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
@@ -2993,7 +3071,10 @@ impl Engine {
                         Err("MCP registry is not available".into())
                     }
                 } else {
-                    self.call_tool(&name, &args, tools.as_ref(), session.unwrap_or_default())
+                    let one_call = if unsandboxed {
+                        tools.as_ref().map(|t| t.clone().with_sandbox(crate::sandbox::SandboxPolicy::Off))
+                    } else { None };
+                    self.call_tool(&name, &args, one_call.as_ref().or(tools.as_ref()), session.unwrap_or_default())
                         .await
                 };
                 // Whatever a tool echoes of the model key is redacted before it reaches the
@@ -3007,7 +3088,7 @@ impl Engine {
                     ),
                     (None, Ok(output)) if allowed => tool_summary(mcp_is_error, &name, &call, output, key),
                     (None, Ok(_)) => (
-                        format!("{title} · tool permission denied by user"),
+                        format!("{title} · {denial}"),
                         false,
                         Vec::new(),
                     ),
@@ -3722,6 +3803,7 @@ impl Engine {
                     tokio::task::spawn_blocking(move || crate::commands::worktree::create(&root, 1)).await??.pop()
                 } else { None };
                 if let Some(tree) = &tree {
+                    delegated.parent_rule_root = self.tools.as_ref().map(|tools| tools.root_path().to_owned());
                     delegated.hooks = Arc::new(self.hooks().in_workspace(tree.path()));
                     delegated.tools = Some(Tools::for_agent(tree.path(), allow_agent_shell)?);
                 }
@@ -6499,6 +6581,115 @@ mod tests {
                 completion: 15,
                 total: 45, ..Default::default() }
         );
+    }
+
+    #[tokio::test]
+    async fn exact_rules_cannot_be_written_by_file_tools() {
+        let fixture = Fixture::new();
+        let engine = fixture.writable_engine();
+        assert!(engine.authorize("s", "write_file", r#"{"path":"tests/fixtures/permissions.json"}"#).await);
+        for (name, args) in [
+            ("write_file", json!({"path":"./.lyon//permission-rules.json", "content":"{}"})),
+            ("edit_file", json!({"path":"@project/.lyon/permission-rules.json"})),
+            ("apply_patch", json!({"patch":"*** Begin Patch\n*** Add File: a\n+text\n*** Add File: .lyon/permission-rules.json\n+{}\n*** End Patch"})),
+        ] {
+            assert!(engine.check_permission("s", name, &args.to_string()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_rules_approval_flow() {
+        // Run global writes only in a child process with a private configuration root.
+        let fixture = Fixture::new();
+        let Some(config) = std::env::var_os("LYON_TEST_RULE_ROOT") else {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::tests::exact_rules_approval_flow"])
+                .env("LYON_TEST_RULE_ROOT", &fixture.root)
+                .env("XDG_CONFIG_HOME", &fixture.root)
+                .env("APPDATA", &fixture.root)
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert_eq!(crate::platform::config_root().unwrap(), PathBuf::from(config).join("lyon-rust"));
+        let root = Some(fixture.root.as_path());
+        let rule = Some("command(git status)");
+        let args = r#"{"command":"git status"}"#;
+        rules::change(root, Level::Allow, None, rule).unwrap();
+        assert_eq!(rules::resolve(root, rule.unwrap()).unwrap(), None);
+        crate::permissions::set_trust(&fixture.root, true, &Default::default()).unwrap();
+        assert_eq!(rules::resolve(root, rule.unwrap()).unwrap(), Some(Level::Allow));
+        rules::change(root, Level::Allow, rule, None).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let engine = fixture.engine(1, true).with_approvals(tx);
+        let check = || engine.check_permission("s", "shell", args);
+        let (a, b, ()) = tokio::join!(biased; check(), check(), async {
+            let approval = rx.recv().await.unwrap();
+            assert_eq!(approval.rule.as_deref(), rule);
+            assert!(!approval.once_only);
+            approval.reply.send(Decision::Always).unwrap();
+            rx.close();
+        });
+        assert!(a.unwrap() && b.unwrap());
+        assert_eq!(rules::list(None, Level::Allow).unwrap(), [rule.unwrap()]);
+        assert!(!fixture.engine(1, true).authorize("s", "shell", args).await);
+        assert!(!engine.authorize("s", "shell", r#"{"command":"git status -sb"}"#).await);
+        let (tx, mut rx) = mpsc::channel(1);
+        let engine = engine.with_approvals(tx);
+        crate::permissions::set_global_auto(true).unwrap();
+        rules::change(root, Level::Ask, None, rule).unwrap();
+        for decision in [Decision::Once, Decision::Session, Decision::Always] {
+            let (result, ()) = tokio::join!(engine.check_permission("s", "shell", args), async {
+                let approval = rx.recv().await.unwrap();
+                assert!(approval.once_only && approval.rule.is_none());
+                approval.reply.send(decision).unwrap();
+            });
+            assert_eq!(result.unwrap_or(false), decision == Decision::Once);
+        }
+        let (result, ()) = tokio::join!(engine.check_permission("s", "shell", args), async {
+            let approval = rx.recv().await.unwrap();
+            rules::change(None, Level::Deny, None, rule).unwrap();
+            approval.reply.send(Decision::Once).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(!engine.authorize("s", "shell", args).await);
+        crate::permissions::set_global_auto(false).unwrap();
+        let (failed, ()) = tokio::join!(engine.check_permission("s", "shell", r#"{"command":"pwd"}"#), async {
+            let approval = rx.recv().await.unwrap();
+            rules::change(None, Level::Ask, None, Some("command(pwd)")).unwrap();
+            approval.reply.send(Decision::Always).unwrap();
+        });
+        assert!(failed.is_err());
+        assert_eq!(rules::list(None, Level::Allow).unwrap(), [rule.unwrap()]);
+
+        let name = "mcp__mock__stamp";
+        let legacy = "mcp(mcp__mock__stamp)";
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let bound = format!("mcp({name}@{a})");
+        assert!(rules::change(None, Level::Allow, None, Some(legacy)).is_err());
+        std::fs::write(rules::path(None).unwrap(), json!({"allow":[legacy]}).to_string()).unwrap();
+        assert_eq!(rules::resolve(root, legacy).unwrap(), None);
+        assert_eq!(rules::resolve(root, &bound).unwrap(), None);
+        let (saved, ()) = tokio::join!(engine.check_bound_permission("s", name, "{}", Some(&a)), async {
+            let approval = rx.recv().await.unwrap();
+            assert_eq!(approval.rule.as_deref(), Some(bound.as_str()));
+            approval.reply.send(Decision::Always).unwrap();
+        });
+        assert!(saved.unwrap());
+        assert_eq!(rules::resolve(root, &bound).unwrap(), Some(Level::Allow));
+        let (changed, ()) = tokio::join!(engine.check_bound_permission("s", name, "{}", Some(&b)), async {
+            let approval = rx.recv().await.unwrap();
+            assert_eq!(approval.rule, Some(format!("mcp({name}@{b})")));
+            approval.reply.send(Decision::Deny).unwrap();
+        });
+        assert!(!changed.unwrap());
+        rules::change(root, Level::Ask, None, Some(legacy)).unwrap();
+        assert_eq!(rules::resolve(root, &bound).unwrap(), Some(Level::Ask));
+        rules::change(None, Level::Deny, None, Some(legacy)).unwrap();
+        assert_eq!(rules::resolve(root, &bound).unwrap(), Some(Level::Deny));
+        rules::change(None, Level::Allow, Some(legacy), None).unwrap();
+        assert_eq!(rules::list(None, Level::Allow).unwrap(), [bound]);
     }
 
     #[tokio::test]

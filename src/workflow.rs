@@ -2,12 +2,14 @@
 //! unified sandbox enforcement, cycle detection, bounded wave concurrency, per-node timeouts,
 //! per-node atomic state persistence, and resumable execution.
 use crate::Result;
+use crate::permissions::{Level, Permissions, rules};
+use sha2::{Digest, Sha256};
 use crate::tools::Tools;
 use crate::sandbox::SandboxPolicy;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -294,8 +296,8 @@ pub fn topological_waves(spec: &WorkflowSpec) -> Result<Vec<Vec<String>>> {
     let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in &spec.nodes {
-        if n.id.trim().is_empty() {
-            return Err("workflow node id cannot be empty".into());
+        if n.id.is_empty() || n.id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("workflow node id must be a single printable word".into());
         }
         if !ids.insert(n.id.clone()) {
             return Err(format!("duplicate workflow node id: {}", n.id).into());
@@ -354,7 +356,6 @@ pub fn topological_waves(spec: &WorkflowSpec) -> Result<Vec<Vec<String>>> {
 }
 
 pub fn save_run(dir: &Path, state: &WorkflowRunState) -> Result<()> {
-    fs::create_dir_all(dir)?;
     let mut nodes_map = Map::new();
     for (id, st) in &state.nodes {
         nodes_map.insert(
@@ -375,17 +376,26 @@ pub fn save_run(dir: &Path, state: &WorkflowRunState) -> Result<()> {
         "nodes": nodes_map,
         "updated_ms": state.updated_ms,
     });
-    let path = dir.join(format!("{}.json", state.run_id));
-    let tmp = dir.join(format!("{}.json.tmp", state.run_id));
-    fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::platform::atomic_config(&run_path(dir, &state.run_id)?, &serde_json::to_vec_pretty(&payload)?)
+}
+
+fn run_path(dir: &Path, id: &str) -> Result<PathBuf> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("invalid workflow run ID".into());
+    }
+    Ok(std::path::absolute(dir)?.join(format!("{id}.json")))
 }
 
 pub fn load_run(dir: &Path, run_id: &str) -> Result<WorkflowRunState> {
-    let path = dir.join(format!("{run_id}.json"));
-    let raw = fs::read_to_string(&path)?;
-    let val: Value = serde_json::from_str(&raw)?;
+    let file = crate::platform::open_absolute(&run_path(dir, run_id)?)?;
+    let val: Value = serde_json::from_reader(file)?;
+    if val["run_id"] != run_id {
+        return Err("workflow run ID mismatch".into());
+    }
     let spec_val = val.get("spec").ok_or("missing spec in workflow run")?;
     let spec = parse_spec_json(&spec_val.to_string())?;
     let mut nodes = BTreeMap::new();
@@ -395,7 +405,9 @@ pub fn load_run(dir: &Path, run_id: &str) -> Result<WorkflowRunState> {
                 id.clone(),
                 NodeRunState {
                     status: NodeStatus::parse(
-                        st.get("status").and_then(Value::as_str).unwrap_or("pending"),
+                        st.get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending"),
                     ),
                     output: st
                         .get("output")
@@ -454,168 +466,190 @@ pub fn list_runs(dir: &Path) -> Vec<WorkflowRunState> {
     runs
 }
 
-/// Marks an `AwaitingApproval` node as approved (`Completed`) and persists state.
-pub fn approve_node(
-    dir: &Path,
-    run_id: &str,
-    node_id: &str,
-    expected_cwd: &Path,
-) -> Result<WorkflowRunState> {
-    let mut state = load_run(dir, run_id)?;
-    let want_ws = canonical_ws(expected_cwd);
-    if !state.workspace.is_empty() && state.workspace != want_ws {
-        return Err(format!(
-            "workflow '{}' belongs to workspace '{}'; refusing cross-workspace approve from '{}'",
-            run_id, state.workspace, want_ws
-        )
-        .into());
+pub(crate) fn access(root: &Path, base: Level, tool: &str, args: Value) -> Result<Level> {
+    if base == Level::Deny {
+        return Ok(Level::Deny);
     }
-    let Some(entry) = state.nodes.get_mut(node_id) else {
-        return Err(format!("workflow node '{node_id}' not found in run '{run_id}'").into());
+    let Some(target) = rules::target(tool, &args.to_string()) else {
+        return Ok(base);
     };
-    if entry.status != NodeStatus::AwaitingApproval {
-        return Err(format!(
-            "workflow node '{node_id}' is not awaiting approval (status: {})",
-            entry.status.as_str()
-        )
-        .into());
-    }
-    entry.status = NodeStatus::Completed;
-    entry.output = "approved".to_string();
-    state.updated_ms = now_ms();
-    save_run(dir, &state)?;
-    Ok(state)
+    Ok(rules::resolve(Some(root), &target)?.unwrap_or(base))
 }
 
-fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+fn shell_access(root: &Path, level: Level, node: &WorkflowNode) -> Result<Level> {
+    let access = access(root, level, "shell", json!({"command": node.command}))?;
+    if access == Level::Deny {
+        return Err(format!("工作流节点 {} 被 shell 权限拒绝", node.id).into());
+    }
+    Ok(access)
+}
+
+// Bind a one-shot confirmation to the exact invocation shown before returning to the TUI.
+fn confirmation(state: &WorkflowRunState, node: &WorkflowNode) -> String {
+    let deps: Vec<_> = node
+        .depends_on
+        .iter()
+        .map(|id| {
+            (
+                id,
+                state.nodes.get(id).map(|s| utf8_prefix(&s.output, 4096)),
+            )
+        })
+        .collect();
+    let input = json!([state.workspace, state.run_id, node.id, node.command, deps]);
+    format!("{:x}", Sha256::digest(input.to_string()))[..24].to_owned()
+}
+
+async fn drain_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut buf) {
+    loop {
+        let n = reader.read(&mut buf).await?;
         if n == 0 {
-            break;
+            return Ok(out);
         }
-        if out.len() < limit {
-            let take = (limit - out.len()).min(n);
-            out.extend_from_slice(&buf[..take]);
-        }
+        let take = (MAX_NODE_OUTPUT_BYTES + 1024 - out.len()).min(n);
+        out.extend_from_slice(&buf[..take]);
     }
-    out
 }
 
 fn run_command_with_timeout(
-    mut cmd: std::process::Command,
+    mut cmd: tokio::process::Command,
     timeout: Duration,
 ) -> std::io::Result<(bool, String)> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let limit = MAX_NODE_OUTPUT_BYTES + 1024;
-    let out_handle = child
-        .stdout
-        .take()
-        .map(|r| std::thread::spawn(move || drain_bounded(r, limit)));
-    let err_handle = child
-        .stderr
-        .take()
-        .map(|r| std::thread::spawn(move || drain_bounded(r, limit)));
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let stdout = out_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let stderr = err_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let mut text = String::from_utf8_lossy(&stdout).to_string();
-            let err = String::from_utf8_lossy(&stderr);
-            if !err.trim().is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            return Ok((status.success(), text));
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+    // Each node already runs on its own scoped worker. Bound pipe draining as well
+    // as wait(): a descendant may keep stdout open after the shell exits.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::platform::own_group(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let _group = crate::platform::Group::of(&child)
+            .ok_or_else(|| std::io::Error::other("missing workflow process group"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing stderr"))?;
+        let result = tokio::time::timeout(timeout, async {
+            tokio::try_join!(drain_bounded(stdout), drain_bounded(stderr), child.wait())
+        })
+        .await;
+        let Ok(output) = result else {
             return Ok((
                 false,
                 format!("workflow node timed out after {}s", timeout.as_secs()),
             ));
+        };
+        let (stdout, stderr, status) = output?;
+        let mut text = String::from_utf8_lossy(&stdout).to_string();
+        let err = String::from_utf8_lossy(&stderr);
+        if !err.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&err);
         }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+        Ok((status.success(), text))
+    })
 }
 
-pub fn execute_or_resume(
-    dir: &Path,
-    run_id: &str,
-    spec: WorkflowSpec,
-    cwd: &Path,
-    policy: SandboxPolicy,
-) -> Result<WorkflowRunState> {
-    execute_or_resume_with_runner(dir, run_id, spec, cwd, policy, None)
-}
-
-/// Executes a hybrid DAG (`shell`, `agent`, `approval`) under `policy`, respecting
-/// `spec.max_concurrency`, per-node `timeout_secs`, and per-node atomic persistence.
-pub fn execute_or_resume_with_runner(
-    dir: &Path,
-    run_id: &str,
-    spec: WorkflowSpec,
-    cwd: &Path,
-    policy: SandboxPolicy,
-    agent_runner: Option<&(dyn Fn(&WorkflowNode, &str) -> Result<String> + Sync)>,
-) -> Result<WorkflowRunState> {
-    let waves = topological_waves(&spec)?;
-    let max_conc = spec.max_concurrency.clamp(1, MAX_CONCURRENCY_LIMIT);
-    let node_map: BTreeMap<String, WorkflowNode> = spec
+pub(crate) fn new_run(spec: WorkflowSpec, cwd: &Path, policy: SandboxPolicy) -> WorkflowRunState {
+    let nodes = spec
         .nodes
         .iter()
-        .cloned()
-        .map(|n| (n.id.clone(), n))
-        .collect();
-
-    let mut initial = load_run(dir, run_id).unwrap_or_else(|_| {
-        let mut nodes = BTreeMap::new();
-        for n in &spec.nodes {
-            nodes.insert(
+        .map(|n| {
+            (
                 n.id.clone(),
                 NodeRunState {
                     status: NodeStatus::Pending,
                     output: String::new(),
                     elapsed_ms: 0,
                 },
-            );
-        }
-        WorkflowRunState {
-            run_id: run_id.to_string(),
-            name: spec.name.clone(),
-            workspace: canonical_ws(cwd),
-            sandbox_policy: policy,
-            spec: spec.clone(),
-            nodes,
-            updated_ms: now_ms(),
-        }
-    });
-
-    // Never escalate permissions on resume: always enforce the stricter policy.
-    let effective_policy = std::cmp::max(policy, initial.sandbox_policy);
-    let tools = Tools::from_absolute(cwd.to_owned(), false, true)?.with_sandbox(effective_policy);
-    initial.sandbox_policy = effective_policy;
-    let want_ws = canonical_ws(cwd);
-    if initial.workspace.is_empty() {
-        initial.workspace = want_ws;
-    } else if initial.workspace != want_ws {
-        return Err(format!(
-            "workflow '{}' belongs to workspace '{}'; refusing cross-workspace resume from '{}'",
-            run_id, initial.workspace, want_ws
-        )
-        .into());
+            )
+        })
+        .collect();
+    WorkflowRunState {
+        run_id: format!(
+            "wf-{}-{}-{}",
+            now_ms(),
+            std::process::id(),
+            crate::platform::serial()
+        ),
+        name: spec.name.clone(),
+        workspace: canonical_ws(cwd),
+        sandbox_policy: policy,
+        spec,
+        nodes,
+        updated_ms: now_ms(),
     }
+}
 
+/// Check and execute the same snapshot. No approval channel is polled on the terminal thread.
+pub(crate) fn execute(
+    dir: &Path,
+    mut initial: WorkflowRunState,
+    cwd: &Path,
+    policy: Permissions,
+    approval: Option<(&str, Option<&str>)>,
+    agent_runner: Option<&(dyn Fn(&WorkflowNode, &str) -> Result<String> + Sync)>,
+) -> Result<WorkflowRunState> {
+    let effective_policy = policy.effective_sandbox().max(initial.sandbox_policy);
+    if effective_policy == SandboxPolicy::ReadOnly {
+        return Err("plan 或只读模式下仅可查看工作流".into());
+    }
+    if initial.workspace != canonical_ws(cwd) {
+        return Err("refusing cross-workspace workflow execution".into());
+    }
+    initial.sandbox_policy = effective_policy;
+    let spec = &initial.spec;
+    let waves = topological_waves(spec)?;
+    let max_conc = spec.max_concurrency.clamp(1, MAX_CONCURRENCY_LIMIT);
+    let node_map: BTreeMap<_, _> = spec
+        .nodes
+        .iter()
+        .cloned()
+        .map(|n| (n.id.clone(), n))
+        .collect();
+    // Reject the whole request before committing a gate or running a sibling.
+    for node in &spec.nodes {
+        let st = initial
+            .nodes
+            .get(&node.id)
+            .ok_or("missing workflow node state")?;
+        if node.kind == NodeKind::Shell && st.status != NodeStatus::Completed {
+            shell_access(cwd, policy.shell, node)?;
+        }
+    }
+    let mut approved_shell = None;
+    if let Some((id, code)) = approval {
+        let node = node_map.get(id).ok_or("unknown workflow node")?;
+        if initial.nodes[id].status != NodeStatus::AwaitingApproval {
+            return Err("workflow node is not awaiting approval".into());
+        }
+        match node.kind {
+            NodeKind::Approval if code.is_none() => {
+                let entry = initial.nodes.get_mut(id).unwrap();
+                entry.status = NodeStatus::Completed;
+                entry.output = "approved".into();
+                initial.updated_ms = now_ms();
+                save_run(dir, &initial)?;
+            }
+            NodeKind::Shell if code == Some(confirmation(&initial, node).as_str()) => {
+                approved_shell = Some(id);
+            }
+            _ => return Err("审批参数无效或命令已变化，请 /workflow resume 后重新核对".into()),
+        }
+    }
+    let tools = Tools::from_absolute(cwd.to_owned(), false, true)?.with_sandbox(effective_policy);
     let shared = Mutex::new(initial);
 
     for wave in waves {
@@ -649,6 +683,15 @@ pub fn execute_or_resume_with_runner(
         let save_err: Mutex<Option<String>> = Mutex::new(None);
 
         for chunk in to_run.chunks(max_conc) {
+            let mut waiting = BTreeSet::new();
+            for node in chunk {
+                if node.kind == NodeKind::Shell
+                    && shell_access(cwd, policy.shell, node)? == Level::Ask
+                    && approved_shell != Some(node.id.as_str())
+                {
+                    waiting.insert(node.id.as_str());
+                }
+            }
             std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()
@@ -658,6 +701,7 @@ pub fn execute_or_resume_with_runner(
                         let save_err_ref = &save_err;
                         let tools = &tools;
                         let dep_ref = &dep_outputs;
+                        let needs_approval = waiting.contains(node.id.as_str());
                         s.spawn(move || {
                             let start = Instant::now();
                             let node_state = match node.kind {
@@ -693,8 +737,13 @@ pub fn execute_or_resume_with_runner(
                                         },
                                     }
                                 }
+                                NodeKind::Shell if needs_approval => NodeRunState {
+                                    status: NodeStatus::AwaitingApproval,
+                                    output: String::new(),
+                                    elapsed_ms: 0,
+                                },
                                 NodeKind::Shell => {
-                                    let cmd_res = tools.shell_command(&node.command).map(|cmd| cmd.into_std());
+                                    let cmd_res = tools.shell_command(&node.command);
                                     match cmd_res {
                                         Ok(mut cmd) => {
                                             for dep in &node.depends_on {
@@ -804,18 +853,17 @@ pub fn format_run(state: &WorkflowRunState) -> String {
     }
     if !awaiting.is_empty() {
         suffix.push_str(&format!(
-            " · 待审批：{}（用 /workflow approve {} <node_id> 放行）",
+            " · 待审批：{}",
             awaiting
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<Vec<_>>()
-                .join(", "),
-            state.run_id
+                .join(", ")
         ));
     }
     let mut out = format!(
         "Workflow {} [run_id: {} · sandbox: {}] · {}/{} 完成{suffix}\n",
-        state.name,
+        state.name.escape_debug(),
         state.run_id,
         state.sandbox_policy.label(),
         done,
@@ -829,6 +877,21 @@ pub fn format_run(state: &WorkflowRunState) -> String {
             NodeStatus::Pending => "○",
         };
         out.push_str(&format!("  {icon} {id} ({}ms)\n", st.elapsed_ms));
+        if st.status == NodeStatus::AwaitingApproval
+            && let Some(node) = state.spec.nodes.iter().find(|n| n.id == *id)
+        {
+            let approve = format!("/workflow approve {} {id}", state.run_id);
+            if node.kind == NodeKind::Shell {
+                let command =
+                    crate::progress::safe_text(&node.command.escape_debug().to_string(), None);
+                out.push_str(&format!(
+                    "    shell: {command}\n    仅批准本次执行：{approve} {}\n",
+                    confirmation(state, node)
+                ));
+            } else {
+                out.push_str(&format!("    {approve}\n"));
+            }
+        }
     }
     out.trim_end().to_string()
 }
@@ -836,6 +899,33 @@ pub fn format_run(state: &WorkflowRunState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execute_or_resume(
+        dir: &Path,
+        id: &str,
+        spec: WorkflowSpec,
+        cwd: &Path,
+        sandbox: SandboxPolicy,
+    ) -> Result<WorkflowRunState> {
+        let mut state = if run_path(dir, id)?.exists() {
+            load_run(dir, id)?
+        } else {
+            new_run(spec, cwd, sandbox)
+        };
+        state.run_id = id.into();
+        execute(
+            dir,
+            state,
+            cwd,
+            Permissions {
+                sandbox,
+                shell: Level::Allow,
+                ..Permissions::default()
+            },
+            None,
+            None,
+        )
+    }
 
     fn shell_node(id: &str, deps: Vec<&str>, command: &str) -> WorkflowNode {
         WorkflowNode {
@@ -890,12 +980,18 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    #[test]
+    fn workflow_timeout_includes_descendant_pipes() -> Result<()> {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5 & exit 0"]);
+        let (ok, text) = run_command_with_timeout(cmd, Duration::from_secs(1))?;
+        assert!(!ok && text.contains("timed out"));
+        Ok(())
+    }
+
     #[test]
     fn workflow_respects_read_only_sandbox() -> Result<()> {
-        if !SandboxPolicy::landlock_available() {
-            return Ok(());
-        }
         let base = std::env::temp_dir().join(format!("lyon-wf-ro-{}", now_ms()));
         let dir = base.join("runs");
         let work = base.join("work");
@@ -905,8 +1001,7 @@ mod tests {
             max_concurrency: 2,
             nodes: vec![shell_node("write_attempt", vec![], "touch blocked.txt")],
         };
-        let r = execute_or_resume(&dir, "ro-1", spec, &work, SandboxPolicy::ReadOnly)?;
-        assert_eq!(r.nodes["write_attempt"].status, NodeStatus::Failed);
+        assert!(execute_or_resume(&dir, "ro-1", spec, &work, SandboxPolicy::ReadOnly).is_err());
         assert!(!work.join("blocked.txt").exists());
         let _ = fs::remove_dir_all(&base);
         Ok(())
@@ -989,12 +1084,17 @@ mod tests {
             Ok("LGTM".into())
         };
 
-        let r1 = execute_or_resume_with_runner(
+        let policy = Permissions {
+            sandbox: SandboxPolicy::Off,
+            shell: Level::Allow,
+            ..Permissions::default()
+        };
+        let r1 = execute(
             &dir,
-            "hyb-1",
-            spec.clone(),
+            new_run(spec, &work, policy.sandbox),
             &work,
-            SandboxPolicy::Off,
+            policy,
+            None,
             Some(&runner),
         )?;
         assert_eq!(r1.nodes["gather"].status, NodeStatus::Completed);
@@ -1004,13 +1104,12 @@ mod tests {
         assert_eq!(r1.nodes["deploy"].status, NodeStatus::Pending);
 
         // Approve gate and resume
-        approve_node(&dir, "hyb-1", "gate", &work)?;
-        let r2 = execute_or_resume_with_runner(
+        let r2 = execute(
             &dir,
-            "hyb-1",
-            spec,
+            load_run(&dir, &r1.run_id)?,
             &work,
-            SandboxPolicy::Off,
+            policy,
+            Some(("gate", None)),
             Some(&runner),
         )?;
         assert_eq!(r2.nodes["deploy"].status, NodeStatus::Completed);
@@ -1058,7 +1157,7 @@ mod tests {
         };
         let r1 = execute_or_resume(&dir, "ws-1", spec.clone(), &ws_a, SandboxPolicy::Off)?;
         assert_eq!(r1.nodes["gate"].status, NodeStatus::AwaitingApproval);
-        assert!(approve_node(&dir, "ws-1", "gate", &ws_b).is_err());
+        assert!(execute(&dir, r1, &ws_b, Permissions::default(), Some(("gate", None)), None).is_err());
         assert!(execute_or_resume(&dir, "ws-1", spec, &ws_b, SandboxPolicy::Off).is_err());
 
         // 2. Large output (>150 KiB, well above 64 KiB OS pipe buffer) must NOT deadlock

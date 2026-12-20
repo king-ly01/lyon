@@ -1,3 +1,5 @@
+pub mod rules;
+
 use crate::sandbox::SandboxPolicy;
 use crate::{
     Result,
@@ -459,6 +461,46 @@ mod tests {
     }
 
     #[test]
+    fn exact_rules_serialize_concurrent_changes_and_reject_stale_edits() {
+        let dir = Dir::new("rules");
+        let root = Some(dir.0.as_path());
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                scope.spawn(move || rules::change(root, Level::Ask, None, Some(&format!("command(echo {i})"))).unwrap());
+            }
+        });
+        assert_eq!(rules::list(root, Level::Ask).unwrap().len(), 8);
+        let old = Some("command(echo 0)");
+        rules::change(root, Level::Ask, old, Some("read_file(./src/main.rs)")).unwrap();
+        assert!(rules::change(root, Level::Ask, old, None).is_err());
+        rules::change(root, Level::Ask, Some("read_file(src/main.rs)"), None).unwrap();
+        assert_eq!(rules::list(root, Level::Ask).unwrap().len(), 7);
+        assert!(!project_path(&dir.0).exists());
+    }
+
+    #[test]
+    fn exact_rules_reject_sensitive_and_ambiguous_targets() {
+        for command in [r#"bash -o pipefail -c 'pwd; find . -maxdepth 4 -type f -printf "%T@ %p\n" | sort -r | sed -n "1,20p"'"#, "find . -print", "find . -print0"] {
+            let args = json!({"command":command}).to_string();
+            assert_eq!(rules::target("shell", &args), Some(format!("command({command})")));
+        }
+        assert_eq!(rules::target("shell", r#"{"command":"git status -sb"}"#).as_deref(), Some("command(git status -sb)"));
+        assert_eq!(rules::target("write_file", r#"{"path":"./a","content":"secret"}"#).as_deref(), Some("write_file(a)"));
+        assert_eq!(rules::target("mcp__srv__tool", r#"{"token":"secret"}"#).as_deref(), Some("mcp(mcp__srv__tool)"));
+        assert_eq!(rules::target("web_fetch", r#"{"url":"https://example.org/doc"}"#).as_deref(), Some("web_fetch(https://example.org/doc)"));
+        for command in ["echo sk-proj-123", "curl -u me:pw host", "mysql -pabc", "mysql -p abc", "ls *", "echo ok\nwhoami", "TOKEN=abc run"] {
+            assert_eq!(rules::target("shell", &json!({"command":command}).to_string()), None);
+        }
+        for url in ["https://example.org/?a=1", "https://a:b@example.org/", "https://example.org/#x"] {
+            assert_eq!(rules::target("web_fetch", &json!({"url":url}).to_string()), None);
+        }
+        let dir = Dir::new("invalid-rules");
+        for rule in ["shell(*)", "command(curl --token abc)", "read_file(../x)", "mcp(mcp__x__*)"] {
+            assert!(rules::change(Some(&dir.0), Level::Allow, None, Some(rule)).is_err());
+        }
+    }
+
+    #[test]
     fn default_reads_freely_asks_for_the_rest_and_levels_cycle() {
         assert_eq!(
             Permissions::default(),
@@ -782,6 +824,26 @@ mod tests {
             ),
             "an invalid project file fails closed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_rules_refuse_links_and_never_overwrite_broken_data() {
+        let dir = Dir::new("linked-rules");
+        let root = Some(dir.0.as_path());
+        let change = || rules::change(root, Level::Allow, None, Some("read_file(a)"));
+        let path = file(&dir.0.join(".lyon/permission-rules.json"), "{");
+        assert!(change().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+        std::fs::remove_file(&path).unwrap();
+        let target = file(&dir.0.join("other"), "{}");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(rules::list(root, Level::Allow).is_err());
+        assert!(change().is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(change().is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "{}");
     }
 
     #[cfg(unix)]

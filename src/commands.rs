@@ -626,13 +626,21 @@ fn tools(chat: &Chat) -> Result<&Tools> {
 
 fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
     let dir = crate::workflow::workflows_root();
+    workflow_in(chat, arg, &dir)
+}
+
+fn workflow_in(chat: &Chat, arg: &str, dir: &Path) -> Result<String> {
+    use crate::permissions::Level;
+    use crate::workflow;
+    let root = &chat.settings.root;
+    let policy = crate::execution_policy(chat.settings.permissions, chat.settings.execution);
     let trimmed = arg.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let sub = parts.next().unwrap_or("");
     let rest = parts.next().map(str::trim).unwrap_or("");
     match sub {
         "" | "list" => {
-            let runs = crate::workflow::list_runs(&dir);
+            let runs = workflow::list_runs(dir);
             if runs.is_empty() {
                 return Ok("暂无持久化工作流记录。用法：/workflow run <spec.json> | resume <run_id>".into());
             }
@@ -646,62 +654,56 @@ fn workflow_command(chat: &mut Chat, arg: &str) -> Result<String> {
                 out.push_str(&format!(
                     "- {} ({}) · {}/{} 完成\n",
                     run.run_id,
-                    run.name,
+                    run.name.escape_debug(),
                     done,
                     run.nodes.len()
                 ));
             }
             Ok(out.trim_end().to_string())
         }
-        "run" if !rest.is_empty() => {
-            let path = std::path::PathBuf::from(rest);
-            let full = if path.is_absolute() {
-                path
+        "run" | "resume" | "approve" if !rest.is_empty() => {
+            if policy.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly {
+                return Err("plan 或只读模式下仅可查看工作流".into());
+            }
+            let mut approval = None;
+            let state = if sub == "run" {
+                let (path, approved) = match rest.strip_prefix("--approve-read ") {
+                    Some(path) => (path.trim(), true),
+                    None => (rest, false),
+                };
+                let path = Path::new(path).strip_prefix(root).unwrap_or(Path::new(path));
+                let path = Tools::parts(path.to_str().ok_or("工作流路径必须是 UTF-8")?)?.join("/");
+                if path.is_empty() || path.starts_with('@') {
+                    return Err("请指定当前工作区内的工作流文件".into());
+                }
+                match workflow::access(root, policy.read, "read_file", json!({"path": path}))? {
+                    Level::Deny => return Err("工作流文件读取被拒绝".into()),
+                    Level::Ask if !approved => return Err(format!(
+                        "读取工作流文件需要批准：/workflow run --approve-read {path}"
+                    ).into()),
+                    _ => (),
+                }
+                let file = tools(chat)?.open(&path)?.ok_or("未找到工作流文件")?;
+                let (bytes, over) = crate::tools::read_up_to(&file, 1024 * 1024)?;
+                if over {
+                    return Err("工作流文件超过 1 MiB".into());
+                }
+                workflow::new_run(workflow::parse_spec_json(std::str::from_utf8(&bytes)?)?, root, policy.sandbox)
             } else {
-                chat.settings.root.join(path)
+                let mut args = rest.split_whitespace();
+                let id = args.next().ok_or("缺少工作流 ID")?;
+                if sub == "approve" {
+                    approval = Some((args.next().ok_or("缺少节点 ID")?, args.next()));
+                }
+                if args.next().is_some() {
+                    return Err("工作流参数过多".into());
+                }
+                workflow::load_run(dir, id)?
             };
-            let raw = std::fs::read_to_string(&full)?;
-            let spec = crate::workflow::parse_spec_json(&raw)?;
-            let run_id = format!(
-                "wf-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            );
-            let state = crate::workflow::execute_or_resume(&dir, &run_id, spec, &chat.settings.root, chat.settings.permissions.sandbox)?;
-            Ok(crate::workflow::format_run(&state))
+            let state = workflow::execute(dir, state, root, policy, approval, None)?;
+            Ok(workflow::format_run(&state))
         }
-        "resume" if !rest.is_empty() => {
-            let existing = crate::workflow::load_run(&dir, rest)?;
-            let state = crate::workflow::execute_or_resume(
-                &dir,
-                rest,
-                existing.spec,
-                &chat.settings.root,
-                chat.settings.permissions.sandbox,
-            )?;
-            Ok(crate::workflow::format_run(&state))
-        }
-        "approve" if !rest.is_empty() => {
-            let mut ap = rest.split_whitespace();
-            let Some(run_id) = ap.next() else {
-                return Err("用法：/workflow approve <run_id> <node_id>".into());
-            };
-            let Some(node_id) = ap.next() else {
-                return Err("用法：/workflow approve <run_id> <node_id>".into());
-            };
-            let approved = crate::workflow::approve_node(&dir, run_id, node_id, &chat.settings.root)?;
-            let state = crate::workflow::execute_or_resume(
-                &dir,
-                run_id,
-                approved.spec,
-                &chat.settings.root,
-                chat.settings.permissions.sandbox,
-            )?;
-            Ok(crate::workflow::format_run(&state))
-        }
-        _ => Err("用法：/workflow [list | run <spec.json> | resume <run_id> | approve <run_id> <node_id>]".into()),
+        _ => Err("用法：/workflow [list | run <spec.json> | resume <run_id> | approve <run_id> <node_id> [确认码]]".into()),
     }
 }
 
@@ -2373,6 +2375,116 @@ mod tests {
 
     fn chat(root: &Path) -> Result<(tokio::runtime::Runtime, Chat)> {
         chat_at(root, &root.join("sessions.db"))
+    }
+
+    #[test]
+    fn workflow_ask_is_per_node_and_rechecks_rules_on_approval() -> Result<()> {
+        use crate::permissions::Level;
+        use std::fs;
+        let root = scratch("workflow-ask")?;
+        let dir = root.join("runs");
+        let (_rt, mut chat) = chat(&root)?;
+        chat.settings.permissions.sandbox = crate::sandbox::SandboxPolicy::Off;
+        fs::create_dir(root.join(".lyon"))?;
+        let rules = root.join(".lyon/permission-rules.json");
+        fs::write(
+            root.join("spec.json"),
+            r#"{"nodes":[{"id":"a","command":"printf a >> marker"},{"id":"b","command":"printf b >> marker"}]}"#,
+        )?;
+        let marker = root.join("marker");
+        let report = workflow_in(&chat, "run spec.json", &dir)?;
+        let approve = |text: &str, id: &str| -> String {
+            text.lines()
+                .filter_map(|line| line.split_once("/workflow approve "))
+                .find(|(_, args)| args.split_whitespace().nth(1) == Some(id))
+                .map(|(_, args)| format!("approve {args}"))
+                .expect("copyable approval")
+        };
+        let a = approve(&report, "a");
+        let b = approve(&report, "b");
+        let run_id = a.split_whitespace().nth(1).unwrap();
+        let resume = format!("resume {run_id}");
+        assert!(report.contains("printf a >> marker"));
+        workflow_in(&chat, &resume, &dir)?;
+        assert!(workflow_in(&chat, &format!("approve {run_id} a"), &dir).is_err());
+        assert!(workflow_in(&chat, &a.replace(" a ", " b "), &dir).is_err());
+        let original = crate::workflow::load_run(&dir, run_id)?;
+        let mut changed = original.clone();
+        changed.spec.nodes[0].command = "touch unexpected".into();
+        crate::workflow::save_run(&dir, &changed)?;
+        assert!(workflow_in(&chat, &a, &dir).is_err());
+        assert!(!root.join("unexpected").exists());
+        crate::workflow::save_run(&dir, &original)?;
+        assert!(!marker.exists());
+        let report = workflow_in(&chat, &a, &dir)?;
+        assert_eq!(fs::read_to_string(&marker)?, "a");
+        assert_eq!(approve(&report, "b"), b);
+        assert!(workflow_in(&chat, &a, &dir).is_err());
+
+        chat.settings.permissions.shell = Level::Allow;
+        fs::write(&rules, r#"{"deny":["command(printf b >> marker)"]}"#)?;
+        for action in ["run spec.json", &resume, &b] {
+            assert!(workflow_in(&chat, action, &dir).is_err());
+        }
+        fs::write(&rules, r#"{"ask":["command(printf b >> marker)"]}"#)?;
+        assert_eq!(approve(&workflow_in(&chat, &resume, &dir)?, "b"), b);
+        assert_eq!(fs::read_to_string(&marker)?, "a");
+        workflow_in(&chat, &b, &dir)?;
+        assert_eq!(fs::read_to_string(&marker)?, "ab");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_blocks_before_read_execution_or_gate_commit() -> Result<()> {
+        use crate::{permissions::Level, sandbox::SandboxPolicy};
+        use std::fs;
+        let root = scratch("workflow-gate")?;
+        let dir = root.join("runs");
+        let (_rt, mut chat) = chat(&root)?;
+        let spec = root.join("spec.json");
+        fs::write(
+            &spec,
+            r#"{"nodes":[{"id":"gate","kind":"approval"},{"id":"next","depends_on":["gate"],"command":"touch marker"}]}"#,
+        )?;
+        symlink(&spec, root.join("link.json"))?;
+        for action in ["run ../spec.json", "run link.json", "resume ../run"] {
+            assert!(workflow_in(&chat, action, &dir).is_err());
+        }
+        fs::create_dir(root.join(".lyon"))?;
+        let rules = root.join(".lyon/permission-rules.json");
+        fs::write(&rules, r#"{"deny":["read_file(spec.json)"]}"#)?;
+        assert!(workflow_in(&chat, "run --approve-read ./spec.json", &dir).is_err());
+        fs::write(&rules, r#"{"ask":["read_file(spec.json)"]}"#)?;
+        assert!(workflow_in(&chat, "run spec.json", &dir).is_err());
+        assert!(!dir.exists());
+        workflow_in(&chat, "run --approve-read spec.json", &dir)?;
+        let run = crate::workflow::list_runs(&dir).pop().unwrap();
+        let id = &run.run_id;
+        let path = dir.join(format!("{id}.json"));
+        let before = fs::read(&path)?;
+        let approve = format!("approve {id} gate");
+        fs::remove_file(&rules)?;
+        for (execution, sandbox, shell) in [
+            (Execution::Plan, SandboxPolicy::Off, Level::Allow),
+            (Execution::Auto, SandboxPolicy::ReadOnly, Level::Allow),
+            (Execution::Auto, SandboxPolicy::Off, Level::Deny),
+        ] {
+            chat.settings.execution = execution;
+            chat.settings.permissions.sandbox = sandbox;
+            chat.settings.permissions.shell = shell;
+            for action in ["run spec.json", &format!("resume {id}"), &approve] {
+                assert!(workflow_in(&chat, action, &dir).is_err());
+            }
+            assert!(workflow_in(&chat, "list", &dir)?.contains(id));
+            assert_eq!(fs::read(&path)?, before);
+        }
+        chat.settings.permissions.shell = Level::Ask;
+        let result = workflow_in(&chat, &approve, &dir)?;
+        assert!(result.contains(&format!("/workflow approve {id} next ")));
+        assert!(!root.join("marker").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     /// A fresh directory below the temp dir, named after this process and `what`.

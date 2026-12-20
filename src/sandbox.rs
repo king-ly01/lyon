@@ -29,7 +29,7 @@ type Root<'a> = (&'a Path, &'a Dir);
 /// every directory the user can write reachable, so it is not directory isolation and is
 /// neither probed nor applied.
 #[cfg(windows)]
-const WINDOWS_REASON: &str = "Windows has no backend that confines reads or writes to the workspace; a restricted token is not directory isolation";
+const WINDOWS_REASON: &str = "Windows workspace isolation unavailable";
 
 impl SandboxPolicy {
     pub fn label(self) -> &'static str {

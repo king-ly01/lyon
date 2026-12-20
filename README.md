@@ -1,4 +1,4 @@
-# Lyon 0.27.2
+# Lyon 0.28.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -31,7 +31,7 @@ cargo test --locked
 ./target/release/lyon-rust inline
 ```
 
-从 Releases 获取：四个资产 `lyon-linux-x86_64.tar.gz`、`lyon-macos-arm64.tar.gz`、`lyon-macos-x86_64.tar.gz`、`lyon-windows-x86_64.zip`（内含 `lyon.exe`），以及合并的 `SHA256SUMS`，用 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）校验。tag `v*` 或手动触发 `.github/workflows/release.yml` 构建。
+从 Releases 获取：五个归档 `lyon-linux-arm64.tar.gz`、`lyon-linux-x86_64.tar.gz`、`lyon-macos-arm64.tar.gz`、`lyon-macos-x86_64.tar.gz`、`lyon-windows-x86_64.zip`（内含 `lyon.exe`），以及合并的 `SHA256SUMS`，用 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）校验。tag `v*` 或手动触发 `.github/workflows/release.yml` 构建。
 
 从源码构建：Linux/macOS 执行 `cargo build --release --locked`，产物为 `./target/release/lyon-rust`；Windows PowerShell 执行同一命令，产物为 `.\target\release\lyon-rust.exe`。macOS 需要 Xcode 命令行工具，Windows 需要 MSVC Build Tools（依赖里的 `ring` 编译 C 代码）。Linux 上交叉检查其他平台：`rustup target add x86_64-pc-windows-gnu` 后 `cargo check --target x86_64-pc-windows-gnu`；在 Mac 上 `cargo check --target x86_64-apple-darwin`。
 
@@ -195,7 +195,28 @@ cargo test --locked
 
 ## 工具权限
 
-`mode: auto` 仍按规则询问。在 `/permissions` 首屏选择「全局自动批准」可直接切换。进入 Project、Global 或 Session 后，也可从 mode 按 ↑ 到首行「全局自动批准」，按 Enter 选择 ON 或 OFF，再按 Enter 确认。此操作独立于规则保存。也可输入 `/permissions global on`。开启后，当前用户所有项目的交互窗口会自动批准原本需要询问的工具，包括 Shell、联网和 MCP。新窗口和重启后继续生效，`deny`、计划模式、只读限制及沙箱仍然有效。输入 `/permissions global status` 查看，`/permissions global off` 关闭。开关单独保存在配置目录的 `auto-approve`，不改写项目或全局规则。「本会话允许」仍只对当前会话生效。
+### 只记住这一条工具调用
+
+例如，遇到 `git status` 的审批时，按 **4** 保存 `command(git status)`。下次即使重启或换项目，这条命令也可以直接执行；`git status -s` 仍按自己的规则判断。无需开启全局自动批准。
+
+| 按键 | 授权范围 |
+|---|---|
+| `1` 或 `y` | 仅本次，默认选中 |
+| `2` | 当前会话内的同类工具，范围比单个目标大；`a` 仅选中，再按 Enter 确认 |
+| `3`、`n` 或 Esc | 拒绝本次 |
+| `4` | 始终允许所示目标，保存到全局 allowlist。仅在可保存时显示 |
+
+也可用 ↑↓ 选择、Enter 确认。Ctrl+C 取消任务。写入与编辑共用会话写入授权，Shell 单独授权，MCP 按工具名授权。
+
+在彩色实时终端输入 `/permissions` → **Global**（所有项目）或 **Project**（当前项目）。←→ 切换 `allowlist`、`denylist`、`asklist`；↑↓ 选择规则，`a` 添加、`e` 编辑、`d` 或 Backspace 删除，Enter 确认、Esc 返回。撤销上面的授权：Global → allowlist → 选中 `command(git status)` → `d` → Enter。
+
+- 规则按 `拒绝 > 每次询问 > 允许` 生效。每次询问只可允许一次或拒绝，优先于全局自动批准和会话授权。工具类别的拒绝、计划模式、只读和沙箱限制仍生效。未信任项目的 allowlist 不生效。
+- 精确匹配，不支持前缀、正则或通配。`command`、`background_run` 匹配命令文本；`read_file`、`write_file`、`edit_file`、`list_dir`、`view_image` 匹配工作区相对路径（如 `write_file(notes.md)`，不限定写入内容）；`web_fetch` 匹配规范化网址；MCP 永久允许请在审批时按 `4`，匹配服务配置及工具名，适用于该工具的所有参数。服务配置变化需重新批准。拒绝或每次询问可直接填写 `mcp(mcp__server__tool)`。全局规则在每个工作区按相同目标解释。
+- 规则明文保存在配置目录或项目 `.lyon/` 下的 `permission-rules.json`。含查询参数的网址、疑似凭据、无法表示为单个目标的调用等不提供永久授权。保存失败不会执行该次调用。
+
+### 全局自动批准与工具边界
+
+`mode: auto` 仍按规则询问。在 `/permissions` 首屏选择「全局自动批准」可直接切换。进入 Project、Global 或 Session 后，也可从清单标签或 Session 的 mode 按 ↑ 到首行「全局自动批准」，按 Enter 选择 ON 或 OFF，再按 Enter 确认。此操作独立于规则保存。也可输入 `/permissions global on`。开启后，当前用户所有项目的交互窗口会自动批准原本需要询问的工具，包括 Shell、联网和 MCP。新窗口和重启后继续生效，`deny`、`asklist`、计划模式、只读限制及沙箱仍然有效。输入 `/permissions global status` 查看，`/permissions global off` 关闭。开关单独保存在配置目录的 `auto-approve`，不改写项目或全局规则。「本会话允许」仍只对当前会话生效。
 
 工具执行失败时，`tool_end` 的 `ok` 为 `false`。模型会收到脱敏后的 `tool error (工具名): 原因`，可以改用其他工具或解释失败原因。`elapsed_ms` 从审批通过后计算。无需审批或钩子的纯只读调用可并行执行，模型按原顺序收到结果。
 
@@ -209,13 +230,11 @@ cargo test --locked
 
 新项目默认未信任。`.lyon/permissions.json` 只能收紧默认或全局权限。例如，项目可以把 `read` 降为 `ask`，不能把 `shell` 提升为 `allow` 或把 `workspace-write` 改成 `off`。
 
-用 `/trust` 查看当前目录状态。`/trust allow` 或 `/trust on` 信任当前目录，`/trust revoke` 或 `/trust off` 撤销信任。保存 `/permissions` 的 Project 设置也会信任当前目录。`<配置目录>/trusted.json` 记录规范绝对路径，不包含其子目录。信任后项目可以覆盖默认的 `ask`，仍不能覆盖全局显式 `deny` 或更严的全局沙箱。
+用 `/trust` 查看当前目录状态。`/trust allow` 或 `/trust on` 信任当前目录，`/trust revoke` 或 `/trust off` 撤销信任。保存 Project 的高级设置也会信任当前目录；仅编辑目标清单不会授予信任。`<配置目录>/trusted.json` 记录规范绝对路径，不包含其子目录。信任后项目可以覆盖默认的 `ask`，仍不能覆盖全局显式 `deny` 或更严的全局沙箱。
 
 切换信任时保留当前的计划模式和 Session 权限限制。即使项目权限文件已经损坏，`/trust revoke` 仍会移除信任记录。此时 Lyon 会报告配置错误并禁用当前会话的工具，修复文件后可再次执行 `/trust revoke` 重载配置。
 
 `/cd`、`/open 目录` 同时切换项目权限和 `pre_tool`、`post_tool` 的工作目录。`--batch --workspaces` 在每个任务目录建好后分别读取权限。显式命令行开关仍优先。
-
-实时会话默认允许读取。启动画面中的 `write?`、`shell?` 和 `web?` 表示执行前询问，弹出三行列表：`[1. 允许一次] 本次放行该工具调用`、`2. 本会话允许同类 本会话内自动放行同类工具`、`3. 拒绝 拒绝本次调用`，默认高亮第一行。`↑`/`↓` 移动高亮（首尾循环），Enter 确认高亮行；`1`/`y` 允许一次，`2`/`a` 本会话允许同类，`3`/`n`/Esc 拒绝，Ctrl+C 取消任务。写入与编辑共用文件写入授权，Shell 单独授权，`web_fetch` 单独授权并显示目标地址，MCP 按工具名授权。拒绝时模型收到 `tool permission denied by user`。取消不会撤销已执行的操作。
 
 彩色终端里，长命令和 MCP 参数可用 PgUp、PgDn 翻页（状态行显示 `PgUp/PgDn n/m`），翻页只影响查看，任何一页都能直接作答。Alternate、`inline` 与 `NO_COLOR` 下是同一组行，`NO_COLOR` 用纯文本换行并在移动高亮时打印 `> 2. 本会话允许同类`，实时会话仍开启终端的粘贴分帧，以区分按键和粘贴。计划模式下 `/remember` 和 `/forget` 也会被拒绝。
 
@@ -225,7 +244,7 @@ cargo test --locked
 {"mode": "auto", "read": "allow", "write": "ask", "shell": "deny", "web": "ask", "mcp": "allow", "sandbox": "workspace-write"}
 ```
 
-文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步首行为全局自动批准，后面七行是 `mode`、`read`、`write`、`shell`、`web`、`mcp`、`sandbox`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部七个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
+文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，选择 Project 或 Global 后进入目标清单，选择末尾的「高级设置」或从首页选择 Session 才进入分类编辑。分类页首行为全局自动批准，后面七行是 `mode`、`read`、`write`、`shell`、`web`、`mcp`、`sandbox`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部七个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
 
 ### Shell 写入范围
 
@@ -237,7 +256,7 @@ cargo test --locked
 | `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
 | `off` | 显式关闭 Shell 文件系统限制。 |
 
-- **Windows**：`workspace-write` 和 `read-only` 下拒绝启动受限 Shell。Job Object 只能管理进程树，不能限制文件写入。只有显式设置 `"sandbox": "off"` 且获得 Shell 权限后才能启动命令。
+- **Windows**：Job Object 可以管理进程树，不能隔离工作目录。默认 `workspace-write` 下，交互主会话请求 `shell` 或 `background_run` 时，按 **5** 仅让本次命令以当前用户权限运行，可访问工作区外的文件。默认选中拒绝，`Esc` 取消。全局自动批准和普通允许规则不会替你选 5。只读、计划、显式拒绝及非交互运行均不提供此例外。启动独立桌面应用请用前台 `shell` 的 `start "" "C:\路径\应用.exe" <NUL >NUL 2>&1`；`background_run` 会在启动器退出时清理子进程。
 - **Linux**：受限 Shell 要求 Landlock ABI >= 3，才能限制文件截断。Landlock 不可用或 ABI 过低时尝试 `bwrap`（Bubblewrap）；无法建立沙箱就拒绝启动，不会自动切换到 `off`。这两种受限模式都**不保证断网**，不要把 `read-only` 当作网络隔离。
 - **macOS**：使用 Seatbelt，`read-only` 还禁止网络访问，`workspace-write` 不限制网络。沙箱初始化失败时拒绝启动命令。
 
@@ -336,6 +355,8 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 
 空草稿时按 `?` 在对话中打印快捷键速查（Shift+Tab、Ctrl+R、F6、Tab、PgUp/PgDn、Ctrl+C、`@`、`/`），不输入字符。输入 `/` 在输入框上方查看命令和说明，每页最多 6 条，按前缀筛选。上下键选择，PgUp/PgDn 翻页。菜单展开时 Tab 或鼠标点击可补全。部分命令按 Enter 先补全，再按 Enter 执行。完整命令按 Enter 立即执行。Esc 先收起菜单并保留输入，Tab 可重新打开；再次按 Esc 清空草稿。Ctrl+C 在空闲且无面板时退出并恢复终端。支持中文输入和退格，调整窗口保留草稿。蓝色提示符遵循 `NO_COLOR`。
 
+输入 `/` 浏览 66 组内置命令，别名跟在主命令旁；输入 `/help /` 查看全部 81 个拼写。详见[完整命令目录](docs/slash-commands.md)。
+
 未连接时用 `/connect` 接入供应商，或用 `/models` 选择已有配置。显式 `--db` 快照模式只展示只读预览命令。
 
 还没有会话时，`/usage`、`/stats`、`/cost` 显示零统计，`/context` 显示 `消息 0 · 上下文 0 字节`，`/tasks` 显示「当前暂无任务清单」；`/timeline`、`/history`、`/copy`、`/compact`、`/undo`、`/redo`、`/export`、`/fork`、`/rename` 只提示「当前还没有对话记录，发送一条消息后即可使用」。这些回答不创建会话，也不显示红色错误。
@@ -351,10 +372,12 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 | 外部程序 | `/editor` 在 `$VISUAL`、`$EDITOR`（按空白拆成程序和参数，回退 `vi`、`nano`）中编辑当前草稿，编辑器退出后内容回到草稿，按 Enter 才发送；编辑器无法启动、以非零退出，或退出后没有留下文件时，草稿都不变并说明原因。`/terminal` 打开 `$SHELL`（回退 `/bin/sh`），退出后回到 Lyon。两者都暂时释放终端并交给子进程，返回后重绘界面；子进程被 Ctrl-Z 挂起时直接结束，草稿不变。 |
 | 诊断 | `/status`、`/settings` 查看运行状态或有效配置（含每类工具的级别），`/permissions` 打开权限配置编辑器（`NO_COLOR` 下输出级别和配置文件路径），`/debug` 查看版本、进程和工作目录，不显示原始配置。`/settings` 和启动画面的权限标签含 `web`。`/context` 显示上下文占比。`/stats`、`/usage`、`/cost` 按会话统计轮次、字符和已记录耗时，token 为本进程累计（标注「本次运行累计」），不代表实际账单。 |
 | 更新 | `/update` 向 `https://api.github.com/repos/king-ly01/lyon/releases/latest` 询问最新版本（只接受 HTTPS，10 秒超时，`User-Agent: lyon-rust/<版本>`），有新版本时下载本平台的安装包和 `SHA256SUMS` 到程序所在目录的临时文件，核对 SHA-256 后原子替换当前可执行文件，输出 `已更新至 Lyon vX.Y.Z，重启 lyon 后生效`；已是最新则输出 `当前已是最新版本 Lyon X.Y.Z`。`/update check` 只检查。校验和不匹配时放弃并删除下载文件；安装包必须恰好包含一个普通文件且路径不能指向包外；任何失败都输出 `更新失败：…`，不显示响应内容。Windows 上正在运行的 `lyon.exe` 先改名为 `lyon.exe.old`，下次启动时清理。 |
-| 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono` 直接应用。`/language`（别名 `/lang`）选择或切换界面语言，`/language <代码或母语名>` 直接切换并保存，见上文「界面语言」。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
+| 界面 | 彩色终端中，`/theme`（或 `/themes`）打开主题选择器，↑/↓ 预览，Enter 应用，Esc 取消。`/themes default\|ocean\|mono\|edge\|sigil` 直接应用。`/language`（别名 `/lang`）选择或切换界面语言，`/language <代码或母语名>` 直接切换并保存，见上文「界面语言」。`/help` 打开帮助，←/→ 或 Tab 切换概览、命令和快捷键，↑/↓ 浏览；Esc 关闭，重新打开保留标签页和行号。`/help 关键词` 输出筛选结果。`/title on\|off` 开关终端标题，`/exit`、`/quit`、`/q` 退出。 |
 | 钩子 | `/hooks` 列出已加载的 pre_tool / post_tool 钩子。 |
 
-设置 `LYON_RUST_OPENCODE` 为可信 OpenCode 程序的绝对路径后，本地实时会话可用 `/plugins`（别名 `/plugin`）查看 OpenCode 插件，并用 `/plugins check`、`/plugins add 包`、`/plugins update 包` 或 `/plugins remove 包` 管理。操作使用当前用户的 OpenCode 配置，不会把插件加载到 Lyon；空闲且非 plan 模式时才可运行。安装或更新只应使用你信任的软件包。见 [OpenCode Mini 命令对照](docs/opencode-mini-parity.md)。
+`/plugins`（别名 `/plugin`）管理 Lyon 原生扩展：`list`、`reload`、`install 路径或git来源`、`update 名称`、`remove 名称`、`verify`。`/reload` 可刷新整个命令目录。
+
+`/workflow run spec.json` 从工作区读取工作流，`/workflow list` 查看进度，`/workflow resume 运行ID` 继续。遇到需批准的节点，请核对命令后使用输出中的 `/workflow approve` 指令，包含提示的确认码。
 
 `~/.config/lyon-rust/commands/*.md` 和项目 `.lyon/commands/*.md` 是自定义命令，文件名即命令名（`[A-Za-z0-9_-]+`），项目同名覆盖全局，并出现在 `/` 菜单中。符号链接、目录、非 UTF-8 和超过 16 KiB 的文件跳过。开头的 `---` frontmatter 可写 `description` 作为菜单说明，否则取正文第一行；正文中的 `$ARGUMENTS` 替换为参数。`/名称 参数` 立即发送替换后的正文，`/名称` 只把正文填入草稿等待编辑。输入 `/技能目录名 参数` 时，若名称与内置命令、自定义命令都不冲突而恰好是 `skills/` 下的目录名，则发送 `请阅读并遵循技能 <名称>（<SKILL.md 路径>）：<参数>`；不带参数只填入草稿。没有对应命令的名称给出最接近的 1 到 3 个名称，例如 `· 未找到命令 /hlep，你是不是想输入：/help（输入 /help 查看全部）`。
 
@@ -383,9 +406,9 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 ### 平台差异
 
 - 文件安全：Unix 以目录描述符为根，`openat` + `NOFOLLOW` 逐级打开，目录列表也经描述符读取；Windows 先 `canonicalize`，再对每一级用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并检查句柄，符号链接、junction 与其他 reparse point 一律拒绝，普通文件还要求单个硬链接（`GetFileInformationByHandle`）。Windows 上中间各级是先按路径检查再使用，检查与使用之间的间隙没有消除，不如 Unix 的描述符逐级打开严密。配置写入都是临时文件 + 原子替换。
-- 进程：Unix 下 shell、钩子、MCP 服务和 `/plugins` 在自己的进程组里运行，结束时整组结束；Windows 把每个子进程放进 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），Lyon 退出或结束任务时整棵进程树一起结束，Job Object 创建失败时退回只结束直接子进程（`kill_on_drop`）。子进程带 `CREATE_NEW_PROCESS_GROUP`，避免 Ctrl+C 直接传给它。
+- 进程：Unix 使用进程组，Windows 使用 Job Object。前台 `shell` 的启动器正常成功退出后，独立启动的桌面应用可以继续运行。超时或取消时清理进程树；`background_run` 的子进程随任务结束。
 - 路径显示：Windows 的 verbatim 路径在状态栏、欢迎行、`/settings`、`/permissions`、`/debug` 等处去掉系统前缀，`\\?\C:\dir` 显示为 `C:\dir`，`\\?\UNC\server\share\dir` 显示为 `\\server\share\dir`。
-- Shell：`shell` 工具与钩子在 Unix 走 `/bin/sh -c`，在 Windows 走 `cmd.exe /C`（PATH 只含 System32）。Windows 上的 `shell` 工具仅在显式关闭沙箱且已获授权时可用，见 [Shell 写入范围](#shell-写入范围)。
+- Shell：Windows 使用 `cmd.exe /C`。单次无沙箱审批及桌面应用启动方式见 [Shell 写入范围](#shell-写入范围)。
 - `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
 - 剪贴板 `/copy`：macOS `pbcopy`，Linux `wl-copy`、`xclip`、`xsel`，Windows `clip.exe`，都没有时回退 OSC 52。
 - 配置与数据目录：Linux 遵循 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`（否则 `~/.config/lyon-rust`、`~/.local/share/lyon-rust`）；macOS 同 Linux（`HOME` 下同样路径）；Windows 为 `%APPDATA%\lyon-rust` 与 `%LOCALAPPDATA%\lyon-rust`。Windows 上的 `%APPDATA%` 等目录按用户配置文件私有，不再额外设置权限位。

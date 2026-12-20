@@ -1125,20 +1125,35 @@ impl Tools {
         let mut group = platform::Group::of(&child).ok_or("missing child PID")?;
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
-        let output = tokio::time::timeout(timeout, async {
-            let (stdout, stderr, status) = tokio::try_join!(
-                drain_bounded_read(stdout),
-                drain_bounded_read(stderr),
-                async { Ok::<_, Box<dyn std::error::Error + Send + Sync>>(child.wait().await?) }
-            )?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                json!({"status": status.code(), "stdout": stdout, "stderr": stderr}).to_string(),
-            )
+        #[cfg(windows)]
+        let (exited, exit) = tokio::sync::watch::channel(());
+        let (stdout, stderr, status) = tokio::time::timeout(timeout, async {
+            let wait = async {
+                let status = child.wait().await?;
+                #[cfg(windows)]
+                {
+                    if !status.success() {
+                        group.kill();
+                    }
+                    drop(exited);
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status)
+            };
+            #[cfg(windows)]
+            let pipes = (
+                drain_bounded_read(stdout, exit.clone()),
+                drain_bounded_read(stderr, exit),
+            );
+            #[cfg(unix)]
+            let pipes = (drain_bounded_read(stdout), drain_bounded_read(stderr));
+            tokio::try_join!(pipes.0, pipes.1, wait)
         })
         .await
         .map_err(|_| ShellTimeout)??;
-        group.disarm();
-        Ok(output)
+        if status.success() {
+            group.disarm()?;
+        }
+        Ok(json!({"status": status.code(), "stdout": stdout, "stderr": stderr}).to_string())
     }
 }
 
@@ -1835,11 +1850,12 @@ pub(crate) async fn bounded_read(
     Ok(bytes)
 }
 
-/// Reads all bytes from `reader` until EOF so the child process never hits SIGPIPE or blocks
-/// on a full pipe buffer. Up to `OUTPUT_LIMIT` bytes are returned verbatim; beyond that, the
+/// Drains until EOF or the Windows post-exit cutoff so the shell never blocks on a full pipe.
+/// Up to `OUTPUT_LIMIT` bytes are returned verbatim; beyond that, the
 /// first and last `OUTPUT_LIMIT / 2` bytes are kept with a truncation notice in between.
 async fn drain_bounded_read(
     mut reader: impl tokio::io::AsyncRead + Unpin,
+    #[cfg(windows)] mut exit: tokio::sync::watch::Receiver<()>,
 ) -> crate::Result<String> {
     const HEAD_KEEP: usize = OUTPUT_LIMIT / 2;
     const TAIL_KEEP: usize = OUTPUT_LIMIT - HEAD_KEEP;
@@ -1850,7 +1866,20 @@ async fn drain_bounded_read(
     let mut total: usize = 0;
     let mut buf = [0u8; 4096];
 
+    // A launched Windows GUI may keep the shell's pipes open for its entire lifetime.
+    #[cfg(windows)]
+    let mut cutoff = std::pin::pin!(async {
+        let _ = exit.changed().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
     loop {
+        #[cfg(windows)]
+        let n = tokio::select! {
+            biased;
+            _ = &mut cutoff => break,
+            read = reader.read(&mut buf) => read?,
+        };
+        #[cfg(unix)]
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
@@ -1886,6 +1915,21 @@ async fn drain_bounded_read(
     ));
     out.push_str(&decode_shell_bytes(tail.make_contiguous()));
     Ok(out)
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn shell_keeps_output_when_a_descendant_holds_the_pipe_open() {
+    use tokio::io::AsyncWriteExt;
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let (exited, exit) = tokio::sync::watch::channel(());
+    writer.write_all(b"launched").await.unwrap();
+    drop(exited);
+    let output = tokio::time::timeout(Duration::from_secs(2), drain_bounded_read(reader, exit))
+        .await
+        .expect("still waiting for the descendant to close the pipe")
+        .unwrap();
+    assert_eq!(output, "launched");
 }
 
 fn decode_shell_bytes(bytes: &[u8]) -> String {
