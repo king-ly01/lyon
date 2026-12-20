@@ -1,4 +1,6 @@
 mod agents;
+mod agent_routing;
+mod scheduler;
 mod broker;
 mod browser;
 mod cluster;
@@ -47,6 +49,17 @@ impl Chat {
         if self.id != next {
             if let Some(previous) = &self.id {
                 self.engine.clear_tasks(previous);
+                if self.settings.session_policy {
+                    let base = permissions::load(&self.settings.root, &self.settings.permission_cli)
+                        .unwrap_or_else(|_| permissions::Permissions {
+                            mode: permissions::Mode::Plan,
+                            read: permissions::Level::Deny,
+                            ..Default::default()
+                        });
+                    self.settings.session_policy = false;
+                    self.settings.set_permissions(base);
+                    self.engine = self.engine.clone().options(&self.settings);
+                }
             }
             self.id = next;
         }
@@ -82,12 +95,22 @@ enum ApiMode {
     Responses,
 }
 
+impl From<ApiMode> for model::Api {
+    fn from(mode: ApiMode) -> Self {
+        match mode {
+            ApiMode::Chat => Self::Chat,
+            ApiMode::Responses => Self::Responses,
+        }
+    }
+}
+
 pub(crate) fn label<T: ValueEnum>(v: T) -> String {
     v.to_possible_value().unwrap().get_name().to_owned()
 }
 
 #[derive(Clone)]
 struct Settings {
+    api_override: Option<model::Api>,
     local: bool,
     /// The effective permissions: the default under the global and project files and `permission_cli`.
     permissions: permissions::Permissions,
@@ -100,6 +123,7 @@ struct Settings {
     thinking: bool,
     tools: Option<tools::Tools>,
     jobs: usize,
+    schedule: scheduler::Policy,
     compact_bytes: usize,
     agents: usize,
     files: Vec<String>,
@@ -109,6 +133,14 @@ struct Settings {
 }
 
 impl Settings {
+    fn select_execution(&mut self, requested: Execution) {
+        self.execution = if self.permissions.mode == permissions::Mode::Plan {
+            Execution::Plan
+        } else {
+            requested
+        };
+    }
+
     fn sandbox_status(&self) -> String {
         let policy = match self.execution {
             Execution::Plan => sandbox::SandboxPolicy::ReadOnly,
@@ -146,6 +178,7 @@ impl Settings {
     /// The engine for `model` under these settings, the agent's prompt included.
     fn engine_for(&self, model: model::Model, store: &store::Store) -> Result<engine::Engine> {
         let engine = engine::Engine::new(model, store.clone(), self.tools.clone(), self.jobs)?
+            .scheduled(self.schedule)
             .configured(self.compact_bytes, self.agents)
             .options(self)
             .with_files(self.files.clone())
@@ -172,13 +205,20 @@ impl Settings {
     }
 }
 
-fn connect(chat: &mut Chat, model: model::Model) -> Result<String> {
+fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
+    if let Some(api) = chat.settings.api_override {
+        model.set_api(api);
+    }
     let name = model.name.clone();
     // The effort belongs to the model: a profile brings its own, found when it was
     // resolved, so switching is also switching back to what that profile asks for.
-    chat.settings.effort = model.effort;
-    chat.settings.model = model;
-    let engine = chat.settings.engine(&chat.store)?;
+    let mut next = chat.settings.clone();
+    next.effort = model.effort;
+    next.model = model;
+    let mut engine = next.engine(&chat.store)?;
+    engine.inherit_session(&chat.engine, chat.id.as_deref());
+    profiles::set_env_profile(next.model.profile.as_deref(), &next.root);
+    chat.settings = next;
     // The rebuilt engine continues the run's token count.
     chat.runtime.block_on(engine.inherit_usage(&chat.engine));
     chat.engine = engine;
@@ -210,8 +250,8 @@ struct Args {
     #[arg(long, default_value_t = 786432)]
     compact_bytes: usize,
     /// 允许模型并发委派的子任务数，0 关闭
-    #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u16).range(0..=2048))]
-    agents: u16,
+    #[arg(long,value_parser=clap::value_parser!(u16).range(0..=2048))]
+    agents: Option<u16>,
     /// 使用原生滚动历史，不进入备用屏幕
     #[arg(value_enum)]
     mode: Option<terminal::Mode>,
@@ -252,8 +292,8 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     agent: Option<String>,
     /// 最大同时运行任务数
-    #[arg(short, long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=2048))]
-    jobs: u16,
+    #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..=2048))]
+    jobs: Option<u16>,
     /// 模型服务根地址，含 /v1
     #[arg(long, env = "LYON_RUST_BASE_URL", hide_env_values = true)]
     base_url: Option<String>,
@@ -335,11 +375,9 @@ struct Args {
 
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
     let mut selected = if let Some(profile) = &args.profile {
-        let mut model = profiles::selection(args.runtime_info)?.named(profile)?;
+        let mut model = profiles::selection(args.runtime_info)?.selected(profile, args.model.as_deref())?;
         if let Some(base) = &args.base_url {
-            model = model::Model::new(base, model.key.clone(), args.model.as_deref().unwrap_or(&model.name))?;
-        } else if let Some(name) = &args.model {
-            model.name = name.clone();
+            model = model.override_base(base)?;
         }
         Some(model)
     } else {
@@ -357,10 +395,7 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
         }
     };
     if let (Some(model), Some(api)) = (&mut selected, args.api) {
-        model.set_api(match api {
-            ApiMode::Chat => model::Api::Chat,
-            ApiMode::Responses => model::Api::Responses,
-        });
+        model.set_api(api.into());
     }
     Ok(selected)
 }
@@ -450,6 +485,29 @@ fn runtime_info(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn execution_policy(mut policy: permissions::Permissions, execution: Execution) -> permissions::Permissions {
+    if execution == Execution::Plan {
+        policy.mode = permissions::Mode::Plan;
+    }
+    if policy.mode == permissions::Mode::Plan {
+        policy.shell = permissions::Level::Deny;
+        policy.web = permissions::Level::Deny;
+        policy.mcp = permissions::Level::Deny;
+    }
+    if policy.effective_sandbox() == sandbox::SandboxPolicy::ReadOnly {
+        policy.write = permissions::Level::Deny;
+    }
+    policy
+}
+
+fn displayed_policy(policy: permissions::Permissions, execution: Execution) -> permissions::Permissions {
+    let mut policy = execution_policy(policy, execution);
+    if execution == Execution::AcceptEdits && policy.write == permissions::Level::Ask {
+        policy.write = permissions::Level::Allow;
+    }
+    policy
+}
+
 fn runtime_json(
     primary: Option<&model::Model>,
     options: &Verification,
@@ -457,9 +515,7 @@ fn runtime_json(
     execution: Execution,
     status: vision::Status,
 ) -> serde_json::Value {
-    if execution == Execution::Plan {
-        policy.mode = permissions::Mode::Plan;
-    }
+    policy = displayed_policy(policy, execution);
     let plan = policy.mode == permissions::Mode::Plan;
     let mode = if plan { Execution::Plan } else { execution };
     let sandbox = policy.effective_sandbox();
@@ -469,9 +525,6 @@ fn runtime_json(
         "unavailable" => "UNAVAILABLE",
         _ => "PARTIAL",
     };
-    if sandbox == sandbox::SandboxPolicy::ReadOnly {
-        policy.write = permissions::Level::Deny;
-    }
     let api = primary.map(|m| m.api.label());
     let mutable = |level: permissions::Level| if plan { "deny" } else { level.label() };
     let vision_model = options.vision.as_ref().or(primary);
@@ -577,16 +630,8 @@ fn run() -> Result<()> {
         } else if choices.is_empty() {
             println!("(no configured profiles or cached models; run /connect to add a provider)");
         } else {
-            for (key, detail) in choices {
-                let display = key.split_once('/').map(|(_, m)| m).unwrap_or(&key);
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({"key": key, "model": display, "detail": detail})
-                    );
-                } else {
-                    println!("{display}\t({key})\t{detail}");
-                }
+            for row in choices {
+                println!("{}\t({})\t{}", row.display, row.key, row.detail);
             }
         }
         return Ok(());
@@ -618,7 +663,8 @@ fn run() -> Result<()> {
         };
         return runtime()?.block_on(cluster::run(cmd, model));
     }
-    if args.batch.is_some() && (args.allow_write || args.allow_shell) && args.workspaces.is_none() {
+    let write = args.allow_write || args.execution == Execution::AcceptEdits;
+    if args.batch.is_some() && (write || args.allow_shell) && args.workspaces.is_none() {
         return Err(crate::t!("批量写入或执行命令须指定 --workspaces 新目录").into());
     }
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -682,6 +728,9 @@ fn run() -> Result<()> {
             return Ok(());
         }
         model = terminal::preview(mode, None, color)?;
+        if let (Some(selected), Some(api)) = (&mut model, args.api) {
+            selected.set_api(api.into());
+        }
         if model.is_none() {
             return Ok(());
         }
@@ -689,7 +738,7 @@ fn run() -> Result<()> {
     if let Some(model) = &model
         && let Some(profile) = &model.profile
     {
-        profiles::set_env_profile(profile);
+        profiles::set_env_profile(Some(profile), &std::env::current_dir()?);
     }
     let runtime = runtime()?;
     let store = store::Store::open(&match args.store {
@@ -753,11 +802,11 @@ fn run() -> Result<()> {
     // An added directory is only useful to the model, so the flag brings read access along.
     let allow_read = args.allow_read || !args.add_dir.is_empty();
     let tools = if args.workspaces.is_none()
-        && (live || allow_read || args.allow_write || args.allow_shell || args.allow_web)
+        && (live || allow_read || write || args.allow_shell || args.allow_web)
     {
         let mut tools = tools::Tools::new(
             &std::env::current_dir()?,
-            args.allow_write,
+            write,
             args.allow_shell,
         )?
         .with_web(args.allow_web);
@@ -787,7 +836,15 @@ fn run() -> Result<()> {
         Err(_) => hooks::Hooks::default(),
     };
     let agent = selected_agent(&args.agent)?;
-    let jobs = usize::from(args.jobs);
+    let mut schedule = scheduler::Policy::load().unwrap_or_else(|error| {
+        eprintln!("Lyon: scheduler configuration unavailable: {error}; delegation disabled");
+        scheduler::Policy { tasks: 0, ..scheduler::Policy::fixed(1) }
+    });
+    if let Some(n) = args.jobs {
+        schedule.mode = "manual";
+        schedule.ceiling = n.into();
+    }
+    let jobs = schedule.start();
     let root = std::env::current_dir()?.canonicalize()?;
     let permissions = permissions::load(&root, &permission_cli)?;
     let execution = if permissions.mode == permissions::Mode::Plan {
@@ -796,6 +853,7 @@ fn run() -> Result<()> {
         args.execution
     };
     let settings = Settings {
+        api_override: args.api.map(Into::into),
         local: args.batch.is_none(),
         permissions,
         session_policy: false,
@@ -806,8 +864,9 @@ fn run() -> Result<()> {
         thinking: true,
         tools,
         jobs,
+        schedule,
         compact_bytes: args.compact_bytes,
-        agents: usize::from(args.agents),
+        agents: args.agents.map(usize::from).unwrap_or(if live { schedule.tasks } else { 0 }),
         files,
         model,
         agent,
@@ -824,21 +883,21 @@ fn run() -> Result<()> {
         id,
         runtime: runtime.handle().clone(),
     };
+    if let Some(limit) = args.max_tool_calls {
+        chat.engine = chat.engine.with_max_tool_calls(limit.into());
+    }
+    chat.engine.max_read_calls = args.max_read_calls;
     if let Some(path) = args.batch {
         let workspace = args.workspaces.map(|root| Workspace {
             root,
             source: args.source,
             read: args.allow_read,
-            write: args.allow_write,
+            write,
             shell: args.allow_shell,
             web: args.allow_web,
         });
         return runtime.block_on(batch(chat, path, jobs, workspace));
     }
-    if let Some(limit) = args.max_tool_calls {
-        chat.engine = chat.engine.clone().with_max_tool_calls(limit.into());
-    }
-    chat.engine.max_read_calls = args.max_read_calls;
     if let Some(prompt) = args.prompt {
         let mut chat = Chat {
             engine: chat.engine.cancellable_job(),
@@ -885,14 +944,12 @@ fn run() -> Result<()> {
 
 /// `--list-models` as JSON: one array under `--output-format json`, one object per line
 /// under `stream-json`. `key` is what `-m`, `--fallback-model` and `/models` take.
-fn models_json(choices: &[(String, String)], format: Output) -> String {
-    let entries: Vec<serde_json::Value> = choices
-        .iter()
-        .map(|(key, detail)| {
-            let (profile, model) = key.split_once('/').unwrap_or((key.as_str(), key.as_str()));
-            serde_json::json!({"model": model, "profile": profile, "key": key, "detail": detail})
-        })
-        .collect();
+fn models_json(choices: &[profiles::ModelChoice], format: Output) -> String {
+    let entries: Vec<serde_json::Value> = choices.iter().map(|row| {
+        serde_json::json!({"model": row.model, "profile": row.profile, "key": row.key,
+            "display": row.display, "detail": row.detail, "api": row.api.label(),
+            "current": row.current, "default": row.default, "base_url": row.base_url})
+    }).collect();
     match format {
         Output::Json => serde_json::Value::Array(entries).to_string(),
         Output::StreamJson => entries
@@ -940,10 +997,7 @@ fn fallback_models(
         .into_iter()
         .map(|mut model| {
             if let Some(api) = api {
-                model.set_api(match api {
-                    ApiMode::Chat => model::Api::Chat,
-                    ApiMode::Responses => model::Api::Responses,
-                });
+                model.set_api(api.into());
             }
             model.effort = startup_effort(effort, &model);
             model
@@ -1419,7 +1473,7 @@ impl Workspace {
         let permissions = permissions::load(&path, &base.settings.permission_cli)?;
         chat.settings.root = path.clone();
         chat.settings.set_permissions(permissions);
-        chat.engine.set_permissions(permissions);
+        chat.engine.set_permissions(execution_policy(permissions, chat.settings.execution));
         if self.read || self.write || self.shell || self.web {
             chat.engine = chat
                 .engine
@@ -1549,7 +1603,7 @@ fn permissions(s: &Settings) -> String {
     if s.tools.is_none() {
         return format!("mode: {mode} · chat only");
     }
-    let levels = s.permissions;
+    let levels = displayed_policy(s.permissions, s.execution);
     let mut classes = vec![("read", levels.read)];
     if s.execution != Execution::Plan {
         classes.extend([
@@ -1684,15 +1738,15 @@ mod tests {
         let args = Args::try_parse_from(["Lyon", "-p", "hi", "--fallback-model", "a, b"]).unwrap();
         assert_eq!(args.fallback_model.as_deref(), Some("a, b"));
         let choices = [
-            ("openai/gpt-4o".to_string(), "api.openai.com".to_string()),
-            ("local".to_string(), "Ollama 本地 · [默认]".to_string()),
+            profiles::ModelChoice { key: "openai/gpt-4o".into(), profile: "openai".into(), model: "gpt-4o".into(), display: "gpt-4o".into(), detail: "api.openai.com".into(), ..Default::default() },
+            profiles::ModelChoice { key: "local".into(), profile: "local".into(), model: "vendor/id".into(), display: "local".into(), detail: "Ollama 本地 · [默认]".into(), ..Default::default() },
         ];
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&models_json(&choices, Output::Json))
                 .unwrap(),
             serde_json::json!([
-                {"model": "gpt-4o", "profile": "openai", "key": "openai/gpt-4o", "detail": "api.openai.com"},
-                {"model": "local", "profile": "local", "key": "local", "detail": "Ollama 本地 · [默认]"},
+                {"api":"chat","current":false,"default":false,"base_url":"","model": "gpt-4o", "display": "gpt-4o", "profile": "openai", "key": "openai/gpt-4o", "detail": "api.openai.com"},
+                {"api":"chat","current":false,"default":false,"base_url":"","model": "vendor/id", "display": "local", "profile": "local", "key": "local", "detail": "Ollama 本地 · [默认]"},
             ])
         );
         let lines = models_json(&choices, Output::StreamJson)
@@ -2132,6 +2186,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lyon-splash-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         let mut settings = Settings {
+            api_override: None,
             local: true,
             permissions: permissions::Permissions::default(),
             session_policy: false,
@@ -2142,6 +2197,7 @@ mod tests {
             thinking: true,
             tools: Some(tools::Tools::new(&root, false, false)?),
             jobs: 1,
+            schedule: scheduler::Policy::fixed(1),
             compact_bytes: 0,
             agents: 2,
             files: Vec::new(),

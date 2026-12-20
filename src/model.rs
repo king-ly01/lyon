@@ -384,6 +384,9 @@ impl std::error::Error for Status {}
 
 #[derive(Clone)]
 pub struct Model {
+    pub(crate) admission: Option<std::sync::Arc<crate::scheduler::Gate>>,
+    pub(crate) provider: Option<std::sync::Arc<crate::scheduler::Gate>>,
+    pub(crate) budget: Option<crate::scheduler::Budget>,
     pub(crate) api: Api,
     /// Set once a `/responses` endpoint answers 404/405 so subsequent steps skip the doomed RTT.
     api_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -419,6 +422,20 @@ impl Model {
 
     pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
         self.url == other.url && self.api == other.api && self.effective_api() == other.effective_api()
+    }
+
+    pub(crate) fn origin(&self) -> String {
+        self.url.origin().ascii_serialization()
+    }
+
+    pub(crate) fn override_base(&self, base: &str) -> Result<Self> {
+        if self.key.is_some() && endpoint(base)?.origin() != self.url.origin() {
+            return Err("cannot send a profile credential to a different origin; configure a separate profile".into());
+        }
+        let mut replacement = Self::configure(base, self.key.clone(), &self.name, false, self.api)?;
+        replacement.effort = self.effort;
+        replacement.profile = self.profile.clone();
+        Ok(replacement)
     }
 
     pub(crate) fn vision_id(&self) -> String {
@@ -473,6 +490,9 @@ impl Model {
         let client = build_streaming_client(&url, key.is_some(), no_proxy, idle_read_timeout)?;
         Ok(Self {
             api,
+            admission: None,
+            provider: None,
+            budget: None,
             api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             profile: None,
             project: String::new(),
@@ -615,6 +635,20 @@ impl Model {
         tx: &Sender<Event>,
         hint: Option<String>,
     ) -> Result<(Value, Usage)> {
+        let mut slots = Vec::with_capacity(2);
+        let result = self.stream_attempts(messages, tools, tx, hint, &mut slots).await;
+        if let Ok((_, usage)) = &result {
+            if let Some(budget) = &self.budget {
+                let mut spend = budget.1.lock().unwrap();
+                spend.tokens = spend.tokens.saturating_add(usage.total());
+            }
+            if let Some(gate) = &self.admission { gate.success(); }
+            if let Some(gate) = &self.provider { gate.success(); }
+        }
+        result
+    }
+
+    async fn stream_attempts(&self, messages: &[Value], tools: &[Value], tx: &Sender<Event>, hint: Option<String>, slots: &mut Vec<crate::scheduler::Slot>) -> Result<(Value, Usage)> {
         let mut base_body = json!({"model": self.name, "messages": messages, "stream": true});
         let history = base_body["messages"].as_array_mut().unwrap();
         for msg in history.iter_mut() {
@@ -643,6 +677,12 @@ impl Model {
         } else {
             (self.api, self.url.clone())
         };
+        // A background refresh can discover /v1 after this live client was built.
+        if self.profile.is_some() && matches!(url.path(), "/responses" | "/chat/completions")
+            && crate::profiles::discovered_v1(&url.origin().ascii_serialization(), self.key.as_deref())
+        {
+            url.set_path(&format!("/v1{}", url.path()));
+        }
         let build_body = |api: Api, mut body: Value| -> Result<Value> {
             match api {
                 Api::Chat => {
@@ -667,6 +707,9 @@ impl Model {
         let mut attempt = 0;
         let mut fell_back = false;
         let response = loop {
+            if let Some(gate) = &self.provider { slots.push(gate.acquire().await); }
+            if let Some(gate) = &self.admission { slots.push(gate.acquire().await); }
+            if let Some(budget) = &self.budget { budget.request()?; }
             requested = std::time::Instant::now();
             let mut request = self.client.post(url.clone()).json(&body);
             if let Some(key) = &self.key {
@@ -684,6 +727,8 @@ impl Model {
                 }
                 break response;
             }
+            slots.clear();
+            if status.as_u16() == 429 && let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) { gate.throttled(); }
             if api == Api::Responses
                 && matches!(status.as_u16(), 404 | 405)
                 && let Some(prefix) = url.path().strip_suffix("/responses")

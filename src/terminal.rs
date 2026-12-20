@@ -328,6 +328,7 @@ struct State {
     saved_draft: String,
     status: String,
     running_agent_titles: Vec<String>,
+    agent_counts: (usize, usize),
     idle: String,
     search: Option<Search>,
     picker: Option<Picker>,
@@ -784,6 +785,9 @@ impl Picker {
             {
                 other.push(index);
             }
+        }
+        if self.kind == Pick::Profile {
+            exact.sort_by_key(|&idx| self.items[idx].label != self.query);
         }
         exact.extend(prefix);
         exact.extend(label_contains);
@@ -1325,6 +1329,7 @@ fn mode_label(mode: crate::permissions::Mode) -> &'static str {
 /// permissions in force over it again, or keeps the values in memory (`Session`); the
 /// result leaves as `Action::Permissions`. Nothing is written before Enter.
 struct PermissionPanel {
+    global_auto: bool,
     workspace: std::path::PathBuf,
     cli: crate::permissions::Change,
     values: crate::permissions::Permissions,
@@ -1338,6 +1343,7 @@ struct PermissionPanel {
 impl PermissionPanel {
     fn open(chat: &crate::Chat) -> Self {
         Self {
+            global_auto: crate::permissions::global_auto(),
             workspace: chat.settings.root.clone(),
             cli: chat.settings.permission_cli,
             values: chat.settings.permissions,
@@ -1379,6 +1385,14 @@ impl PermissionPanel {
             (
                 crate::i18n::text(Scope::Session.name()).to_owned(),
                 crate::t!("仅本次会话，不写入文件").to_owned(),
+            ),
+            (
+                crate::permissions::auto_label(self.global_auto).to_owned(),
+                match crate::i18n::current() {
+                    crate::i18n::Lang::ZhCn => "Enter 切换 · 所有项目及新窗口 · 自动批准 ask，保留 deny 和沙箱",
+                    crate::i18n::Lang::ZhTw => "Enter 切換 · 所有專案及新視窗 · 自動核准 ask，保留 deny 和沙箱",
+                    _ => "Enter to toggle for all projects and new windows · keeps deny and sandbox",
+                }.to_owned(),
             ),
         ]
         .into()
@@ -1498,6 +1512,9 @@ impl PermissionPanel {
                 if let Some(scope) = self.edit {
                     return self.save(scope);
                 }
+                if *selected == SCOPES.len() {
+                    return Outcome::Save;
+                }
                 self.edit = Some(SCOPES[*selected]);
                 *selected = 0;
             }
@@ -1578,6 +1595,12 @@ impl PermissionPanel {
         };
         let name = crate::i18n::text(scope.name());
         let mut notice = crate::t!("已保存权限配置（{scope}）并应用", scope = name);
+        let effective = crate::execution_policy(permissions, crate::Execution::Auto);
+        if effective != values {
+            notice.push_str(&format!(" · read={} write={} shell={} web={} mcp={} sandbox={}",
+                effective.read.label(), effective.write.label(), effective.shell.label(),
+                effective.web.label(), effective.mcp.label(), effective.effective_sandbox().label()));
+        }
         if !self.cli.is_empty() {
             notice.push_str(crate::t!("；命令行 --allow-* 参数优先于文件"));
         }
@@ -2702,6 +2725,10 @@ impl State {
                 Outcome::Save => {
                     let panel = self.permissions.take().unwrap();
                     self.selected = 0;
+                    if panel.edit.is_none() {
+                        let next = if panel.global_auto { "off" } else { "on" };
+                        return Action::Preview(format!("/permissions global {next}"));
+                    }
                     panel.saved.map_or(Action::None, |(permissions, notice)| {
                         Action::Permissions(permissions, notice, panel.edit == Some(Scope::Session))
                     })
@@ -3495,7 +3522,7 @@ impl Reply {
                 self.finish(out)?;
                 *status = crate::t!(
                     "调用工具: {}",
-                    title.split_whitespace().next().unwrap_or_default()
+                    clip(&crate::progress::redact_shapes(&safe(&title)), out.width.saturating_sub(46).clamp(8, 72))
                 );
                 if out.density.effective(out.width)!=Density::Rich{return Ok(())}
                 progress(out,&format!("┌─ {}",clip(&title,out.width.saturating_sub(4))))
@@ -4488,8 +4515,7 @@ fn open_profile_picker(
 ) -> io::Result<()> {
     match crate::profiles::picker_choices() {
         Ok(choices) if !choices.is_empty() => {
-            let current = current_profile_key(&choices, current_profile, current_model);
-            state.picker = Some(Picker::profiles(choices, current.as_deref()));
+            state.picker = Some(profile_picker(choices, current_profile, current_model));
         }
         Ok(_) => line(out, crate::t!("暂无已配置模型，请输入 /connect 接入供应商"))?,
         Err(error) => failure(out, &error.to_string())?,
@@ -4497,19 +4523,27 @@ fn open_profile_picker(
     Ok(())
 }
 
-fn current_profile_key(
-    choices: &[(String, String)],
+fn profile_picker(
+    choices: Vec<crate::profiles::ModelChoice>,
     current_profile: Option<&str>,
     current_model: Option<&str>,
-) -> Option<String> {
-    let profile = current_profile?;
-    if let Some(model) = current_model {
-        let compound = format!("{profile}/{model}");
-        if choices.iter().any(|(key, _)| key == &compound) {
-            return Some(compound);
+) -> Picker {
+    let mut current = None;
+    let mut items = Vec::new();
+    for row in choices {
+        // Bind a provider explicitly so a later refresh cannot reinterpret the key as an ID.
+        let key = if row.key.contains('/') { format!("@{}/{}", row.profile, row.model) } else { row.key };
+        if current_profile == Some(&row.profile) && current_model.is_none_or(|m| m == row.model) {
+            current = Some(key.clone());
         }
+        items.push((key, row.detail));
     }
-    Some(profile.to_owned())
+    if current.is_none() && let (Some(profile), Some(model)) = (current_profile, current_model) {
+        let key = format!("@{profile}/{model}");
+        items.push((key.clone(), profile.to_owned()));
+        current = Some(key);
+    }
+    Picker::profiles(items, current.as_deref())
 }
 
 /// `/title on|off`: OSC 0 titles follow the status bar once switched on.
@@ -4557,8 +4591,16 @@ fn next_mode(mode: crate::Execution) -> crate::Execution {
 fn profile_argument(
     out: &mut Screen<impl Write>,
     argument: &str,
+    current: Option<&str>,
 ) -> Result<Option<crate::model::Model>> {
-    let words = argument.split_whitespace().collect::<Vec<_>>();
+    let mut words = argument.split_whitespace().collect::<Vec<_>>();
+    if let Some((prefix, rest)) = argument.trim().split_once(char::is_whitespace) {
+        if !matches!(prefix, "default" | "remove") {
+            words = vec![argument.trim()];
+        } else if prefix == "default" && rest.trim().split_whitespace().next().is_some_and(|s| s.contains('/')) {
+            words = vec![prefix, rest.trim()];
+        }
+    }
     match words.as_slice() {
         ["default", name] => {
             if crate::profiles::set_default(name).is_ok() {
@@ -4568,7 +4610,7 @@ fn profile_argument(
                 )?;
                 return Ok(None);
             }
-            let model = crate::profiles::resolve_spec(name)?;
+            let model = crate::profiles::resolve_spec(name, current)?;
             if let Some(profile) = model.profile.as_deref() {
                 crate::profiles::remember_last(profile, &model.name)?;
             }
@@ -4594,7 +4636,7 @@ fn profile_argument(
             }
             Ok(None)
         }
-        [name] => crate::profiles::resolve_spec(name).map(Some),
+        [name] => crate::profiles::resolve_spec(name, current).map(Some),
         ["default", ..] => Err(crate::t!("用法：/connect default NAME").into()),
         ["remove", ..] => Err(crate::t!("用法：/connect remove NAME").into()),
         _ => Err(
@@ -5114,8 +5156,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         && !choices.is_empty()
                     {
                         let active = chat.engine.model();
-                        let current = current_profile_key(
-                            &choices,
+                        let mut updated = profile_picker(
+                            choices,
                             active.profile.as_deref(),
                             Some(active.name.as_str()),
                         );
@@ -5124,7 +5166,6 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             .get(state.selected)
                             .map(|&idx| picker.items[idx].key.clone());
                         let query = picker.query.clone();
-                        let mut updated = Picker::profiles(choices, current.as_deref());
                         updated.query = query;
                         let matches = updated.matches();
                         if let Some(key) = selected_key
@@ -5400,6 +5441,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             .map(|active| active.job.running_agent_titles())
             .unwrap_or_default();
         redraw |= state.set_running_agent_titles(titles);
+        let counts = running.as_ref().map(|active| active.job.agent_counts()).unwrap_or_default();
+        redraw |= counts != state.agent_counts;
+        state.agent_counts = counts;
         if redraw {
             if running.is_none() {
                 let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
@@ -5592,7 +5636,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut out,
                         &format!(
                             "> {}",
-                            crate::i18n::text(APPROVAL_CHOICES[state.approval_selected].0)
+                            approval_choices(state.approval.as_ref().is_some_and(|a| a.name.starts_with("mcp__")))[state.approval_selected].0
                         ),
                     )?;
                 }
@@ -5742,7 +5786,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     if busy {
                         return Ok(());
                     }
-                    chat.settings.execution = next_mode(chat.settings.execution);
+                    chat.settings.select_execution(next_mode(chat.settings.execution));
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
                     state.idle = crate::idle_label(Some(chat));
@@ -5753,6 +5797,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::Permissions(permissions, notice, session) => {
+                    if let Some(id) = &chat.id {
+                        chat.engine.clear_grants(id);
+                    }
                     chat.settings.session_policy = session;
                     chat.settings.set_permissions(permissions);
                     chat.engine = chat.engine.clone().options(&chat.settings);
@@ -5915,6 +5962,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let mut picker =
                         Picker::setting("/agents", crate::t!("选择 Agent"), &["off"], current);
                     picker.items[0].label = "default".into();
+                    picker.items.push(Choice { label: "Schedule".into(), key: "schedule".into(), note: chat.engine.schedule_status() });
+                    picker.items.push(Choice { label: "Models".into(), key: "model".into(), note: crate::agent_routing::summary().unwrap_or_else(|_| "Invalid agent-routing.json".into()) });
+                    for (mode, limit) in [("auto", "4→16"), ("eco", "2"), ("balanced", "4"), ("performance", "8"), ("turbo", "16")] {
+                        picker.items.push(Choice { label: format!("Schedule · {mode}"), key: format!("schedule {mode}"), note: limit.into() });
+                    }
                     picker.items.extend(agents.into_iter().map(|agent| Choice {
                         note: if agent.name == current {
                             crate::t!("当前").to_owned()
@@ -6040,7 +6092,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     state.connect = Some(Connect::start(chat.runtime.clone()));
                 }
                 Command::Connect | Command::Models => {
-                    if let Some(model) = profile_argument(&mut out, &argument)? {
+                    if let Some(model) = profile_argument(&mut out, &argument, chat.engine.model().profile.as_deref())? {
                         connect_and_remember(&mut out, chat, model)?;
                     }
                 }
@@ -7259,7 +7311,7 @@ impl State {
             return styled(&"─".repeat(width), "2", color);
         }
         let count = total.to_string();
-        let header = "Agents ·  running".width() + count.len();
+        let mut header = "Agents ·  running".width() + count.len();
         if width < header {
             let mut line = styled(clip(&count, width), "1", color);
             if width >= count.len() + " running".len() {
@@ -7270,6 +7322,12 @@ impl State {
         let dot = styled(DOT, "2", color);
         let sep = styled(SEP, "2", color);
         let mut line = format!("Agents{dot}{} running", styled(&count, "1", color));
+        let (queued, completed) = self.agent_counts;
+        if queued + completed > 0 && width >= header + 48 {
+            let extra = format!("{DOT}{queued} queued{DOT}{completed} done");
+            header += extra.width();
+            line.push_str(&extra);
+        }
         let titles: Vec<_> = self
             .running_agent_titles
             .iter()
@@ -7821,15 +7879,24 @@ fn list_rows(
 
 /// The three approval choices in the current interface language; the order matches
 /// [`APPROVAL_CHOICES`] so the row index still selects the decision.
-fn approval_choices() -> [(&'static str, &'static str); 3] {
-    [
+fn approval_choices(mcp: bool) -> [(&'static str, &'static str); 3] {
+    let mut choices = [
         (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),
         (
             crate::t!("2. 本会话允许同类"),
             crate::t!("本会话内自动放行同类工具"),
         ),
         (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
-    ]
+    ];
+    if mcp {
+        let label = match crate::i18n::current() {
+            crate::i18n::Lang::ZhCn => "2. 仅允许此 MCP 工具",
+            crate::i18n::Lang::ZhTw => "2. 僅允許此 MCP 工具",
+            _ => "2. Allow this MCP tool only",
+        };
+        choices[1] = (label, crate::t!("仅本次会话，不写入文件"));
+    }
+    choices
 }
 
 fn approval_rows(
@@ -7840,7 +7907,7 @@ fn approval_rows(
     rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    list_rows(out, view, &approval_choices(), color, theme, rows, width)
+    list_rows(out, view, &approval_choices(view.mcp), color, theme, rows, width)
 }
 
 /// A list prompt in Inline mode: the same rows as Alternate mode written one after
@@ -7907,7 +7974,7 @@ fn approval_inline(
     rows: u16,
     width: usize,
 ) -> io::Result<()> {
-    list_inline(out, view, &approval_choices(), color, theme, rows, width)
+    list_inline(out, view, &approval_choices(view.mcp), color, theme, rows, width)
 }
 
 fn status_line(label: &str, right: &str, width: usize) -> String {
@@ -7991,6 +8058,7 @@ fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
 /// and the status row. The page only picks the visible part of a long header; the
 /// keys answer at once whatever page is shown.
 struct ListView {
+    mcp: bool,
     selected: usize,
     page: String,
     hint: String,
@@ -8014,6 +8082,7 @@ fn list_view(
     *page = (*page).min(pages.len() - 1);
     let paged = paging && pages.len() > 1;
     ListView {
+        mcp: false,
         selected,
         page: pages[*page].clone(),
         hint: if paged {
@@ -8033,7 +8102,7 @@ fn list_view(
 /// The view of the pending approval, with `approval_page` clamped to its last page.
 fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
     let approval = state.approval.as_ref()?;
-    Some(list_view(
+    let mut view = list_view(
         &approval_head(&approval.name, &approval.summary),
         &mut state.approval_page,
         state.approval_selected,
@@ -8041,7 +8110,9 @@ fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
         safe(&state.status),
         width,
         true,
-    ))
+    );
+    view.mcp = approval.name.starts_with("mcp__");
+    Some(view)
 }
 
 /// The header of the question: one line, whatever the model wrote.
@@ -8172,7 +8243,7 @@ fn question_plain_note(
 /// hint carries no paging suffix.
 fn approval_plain(tool: &str, summary: &str, width: usize) -> Vec<String> {
     let mut rows = wrap(&approval_head(tool, summary), width);
-    for (label, note) in approval_choices() {
+    for (label, note) in approval_choices(tool.starts_with("mcp__")) {
         rows.extend(wrap(&format!("{label}  {note}"), width));
     }
     rows.extend(wrap(crate::i18n::text(APPROVAL_HINT), width));
@@ -8193,6 +8264,7 @@ fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
         crate::engine::Decision::Once => {
             crate::t!("已允许一次：{name}", name = name)
         }
+        crate::engine::Decision::Session if name.starts_with("mcp__") => format!("✓ {name} · {}", crate::t!("仅本次会话，不写入文件")),
         crate::engine::Decision::Session => {
             crate::t!("本会话允许同类：{name}", name = name)
         }
@@ -8607,7 +8679,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 }
                 state.connect = Some(Connect::start(handle));
             }
-            Command::Connect | Command::Models => match profile_argument(&mut out, &argument) {
+            Command::Connect | Command::Models => match profile_argument(&mut out, &argument, None) {
                 Ok(Some(model)) => {
                     if let Some(profile) = model.profile.as_deref() {
                         let _ = crate::profiles::remember_last(profile, &model.name);
@@ -10178,6 +10250,19 @@ mod tests {
     }
 
     #[test]
+    fn model_picker_marks_manual_id_and_prefers_exact_case() {
+        let mut picker = profile_picker(vec![crate::profiles::ModelChoice {
+            key: "local".into(), profile: "local".into(), model: "base".into(), ..Default::default()
+        }], Some("local"), Some("custom ID"));
+        assert!(!picker.items[0].note.contains("[当前]"));
+        assert!(picker.items[1].note.contains("[当前]"));
+        assert_eq!(picker.command(&picker.items[1].key), "/models @local/custom ID");
+        picker = Picker::models(&["Model".into(), "model".into()]);
+        picker.insert("model");
+        assert_eq!(picker.chosen(0).unwrap().key, "model");
+    }
+
+    #[test]
     fn profile_picker_previews_availability_and_confirms_connect() {
         let picker = Picker::profiles(
             vec![
@@ -10665,6 +10750,7 @@ mod tests {
     ) -> State {
         State {
             permissions: Some(PermissionPanel {
+                global_auto: false,
                 workspace: root.to_path_buf(),
                 cli,
                 values,
@@ -10785,7 +10871,7 @@ mod tests {
         assert_eq!(s.entries()[6].1, "[read-only]");
 
         key(&mut s, KeyCode::Esc);
-        assert_eq!(s.entries().len(), 3, "Esc goes back to the scopes");
+        assert_eq!(s.entries().len(), 4, "Esc goes back to the scopes and global switch");
         assert_eq!(
             s.selected, 0,
             "the scope that was open stays under the cursor"
@@ -10826,6 +10912,18 @@ mod tests {
         drop(_rt);
         std::fs::remove_dir_all(&root)?;
         Ok(())
+    }
+
+    #[test]
+    fn permissions_global_toggle_uses_explicit_state() {
+        for (enabled, next) in [(false, "on"), (true, "off")] {
+            let mut state = permissions_state(Path::new("."), Default::default(), Default::default());
+            state.permissions.as_mut().unwrap().global_auto = enabled;
+            key(&mut state, KeyCode::Up);
+            assert_eq!(state.selected, SCOPES.len());
+            assert!(matches!(key(&mut state, KeyCode::Enter), Action::Preview(command)
+                if command == format!("/permissions global {next}")));
+        }
     }
 
     #[test]
@@ -10940,7 +11038,7 @@ mod tests {
         assert_eq!(loaded.write, Level::Allow);
         assert_eq!(
             notice,
-            "已保存权限配置（Project）并应用；命令行 --allow-* 参数优先于文件"
+            "已保存权限配置（Project）并应用 · read=allow write=deny shell=deny web=deny mcp=deny sandbox=read-only；命令行 --allow-* 参数优先于文件"
         );
         assert_eq!(
             Permissions::default().apply(&crate::permissions::read(&project)?),
@@ -10961,6 +11059,7 @@ mod tests {
         // The Global scope stores the same way wherever its file lives; the real
         // configuration directory is not touched here.
         let panel = PermissionPanel {
+            global_auto: false,
             workspace: root.clone(),
             cli,
             values,
@@ -10972,7 +11071,7 @@ mod tests {
         let (loaded, notice) = panel.store(Scope::Global, &aside)?;
         assert_eq!(
             notice,
-            "已保存权限配置（Global）并应用；命令行 --allow-* 参数优先于文件"
+            "已保存权限配置（Global）并应用 · read=allow write=deny shell=deny web=deny mcp=deny sandbox=read-only；命令行 --allow-* 参数优先于文件"
         );
         assert_eq!(
             Permissions::default().apply(&crate::permissions::read(&aside)?),
@@ -11049,14 +11148,13 @@ mod tests {
     fn profile_argument_rejects_incomplete_forms_before_touching_config() {
         let mut out = Screen::new(Vec::new(), false);
         let mut error = |argument: &str| {
-            profile_argument(&mut out, argument)
+            profile_argument(&mut out, argument, None)
                 .err()
                 .unwrap()
                 .to_string()
         };
         let usage = "用法：/connect NAME | /connect default NAME | /connect remove NAME";
         assert_eq!(error(""), usage);
-        assert_eq!(error("one two"), usage);
         assert_eq!(error("default two names"), "用法：/connect default NAME");
         assert_eq!(error("remove a b"), "用法：/connect remove NAME");
         assert!(
@@ -14284,6 +14382,7 @@ mod tests {
         });
 
         let settings = crate::Settings {
+            api_override: None,
             local: true,
             permissions: crate::permissions::Permissions::default(),
             session_policy: false,
@@ -14291,6 +14390,7 @@ mod tests {
             root: root.clone(),
             tools: Some(crate::tools::Tools::new(&root, false, false)?),
             jobs: 2,
+            schedule: crate::scheduler::Policy::fixed(2),
             compact_bytes: 1024,
             agents: 0,
             files: Vec::new(),

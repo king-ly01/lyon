@@ -1245,6 +1245,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             chat.engine = engine;
             chat.store = store;
             chat.settings = next;
+            crate::profiles::set_env_profile(chat.settings.model.profile.as_deref(), &chat.settings.root);
             let root = crate::platform::display_path(&chat.settings.root);
             Ok(match dropped {
                 0 => crate::t!("工作目录：{root}", root = root),
@@ -1394,8 +1395,8 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                             .map_err(|_| "effort: none|low|medium|high|max")?
                     }
                     "/mode" => {
-                        s.execution = Execution::from_str(arg, false)
-                            .map_err(|_| "mode: auto|accept-edits|plan")?
+                        s.select_execution(Execution::from_str(arg, false)
+                            .map_err(|_| "mode: auto|accept-edits|plan")?)
                     }
                     "/thinking" => {
                         s.thinking = match arg {
@@ -1423,9 +1424,36 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 s.jobs
             ))
         }
+        "/agents" if arg == "schedule" || arg.starts_with("schedule ") => {
+            let action = arg[8..].trim();
+            if !matches!(action, "" | "status") {
+                let mut policy = crate::scheduler::Policy::update(action)?;
+                if action.starts_with("tasks ") {
+                    chat.settings.agents = policy.tasks;
+                }
+                if matches!(action.split_whitespace().next(), Some("tasks" | "tokens" | "requests")) {
+                    policy.mode = chat.settings.schedule.mode;
+                    policy.ceiling = chat.settings.schedule.ceiling;
+                }
+                chat.settings.schedule = policy;
+                chat.settings.jobs = policy.start();
+                chat.engine = chat.engine.clone().scheduled(policy).configured(chat.settings.compact_bytes, chat.settings.agents);
+            }
+            Ok(chat.engine.schedule_status())
+        }
+        "/agents" if arg == "model" || arg.starts_with("model ") => crate::agent_routing::command(arg[5..].trim()),
         "/agents" => agents(chat, arg, crate::agents::global_dir().ok().as_deref()),
+        "/permissions" if !arg.is_empty() => {
+            match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["global", "on"] => crate::permissions::set_global_auto(true)?,
+                ["global", "off"] => crate::permissions::set_global_auto(false)?,
+                ["global"] | ["global", "status"] => (),
+                _ => return Err("/permissions global on|off|status".into()),
+            }
+            Ok(crate::permissions::auto_label(crate::permissions::global_auto()).to_owned())
+        }
         "/settings" | "/permissions" => {
-            let levels = settings.permissions;
+            let levels = crate::displayed_policy(settings.permissions, settings.execution);
             let mut lines = vec![
                 crate::t!(
                     "模型 {} · mode {} · effort {} · thinking {}",
@@ -1446,6 +1474,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                     settings.compact_bytes
                 ),
                 settings.sandbox_status(),
+                crate::permissions::auto_label(crate::permissions::global_auto()).to_owned(),
             ];
             if settings.execution == Execution::Plan {
                 lines.push(crate::t!("计划模式 · 只读").to_owned());
@@ -1813,6 +1842,7 @@ pub(crate) fn fixture_chat(
     let rt = crate::runtime()?;
     let store = crate::store::Store::open(store)?;
     let settings = crate::Settings {
+        api_override: None,
         local: true,
         permissions: crate::permissions::Permissions::default(),
         session_policy: false,
@@ -1820,6 +1850,7 @@ pub(crate) fn fixture_chat(
         root: root.to_path_buf(),
         tools: Some(Tools::new(root, false, false)?),
         jobs: 2,
+        schedule: crate::scheduler::Policy::fixed(2),
         compact_bytes: 1024,
         agents: 0,
         files: Vec::new(),
@@ -2042,6 +2073,7 @@ mod tests {
         std::fs::create_dir(&root)?;
         let store = crate::store::Store::open(&root.join("sessions.db"))?;
         let settings = crate::Settings {
+            api_override: None,
             local: true,
             permissions: crate::permissions::Permissions::default(),
             session_policy: false,
@@ -2049,6 +2081,7 @@ mod tests {
             root: root.clone(),
             tools: Some(Tools::new(&root, false, false)?),
             jobs: 2,
+            schedule: crate::scheduler::Policy::fixed(2),
             compact_bytes: 1024,
             agents: 0,
             files: Vec::new(),
@@ -2088,14 +2121,14 @@ mod tests {
         assert!(result.contains(&chat.settings.sandbox_status()));
         assert!(execute(&mut chat, "/debug", "", false)?.contains(&chat.settings.sandbox_status()));
         assert!(
-            result.contains("read allow · write ask · shell ask · web ask · mcp ask · agents 2048")
+            result.contains("read allow · write allow · shell ask · web ask · mcp ask · agents 2048")
         );
         assert!(result.ends_with("使用 /permissions 打开权限配置编辑器"));
         execute(&mut chat, "/mode", "plan", false)?;
         let result = execute(&mut chat, "/permissions", "", false)?;
         assert!(result.contains("mode plan · effort max"));
         assert!(result.contains("\n计划模式 · 只读\n"));
-        assert!(result.contains("read allow · write ask · shell ask · web ask · mcp ask"));
+        assert!(result.contains("read allow · write deny · shell deny · web deny · mcp deny"));
         assert!(result.contains(&format!(
             "项目 {}（不存在）",
             crate::permissions::project_path(&root).display()

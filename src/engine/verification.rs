@@ -88,6 +88,7 @@ impl Engine {
         let id = source.vision_id();
         if audit_cooldowns().active(&id, Instant::now()) { return AUDIT_UNAVAILABLE.into(); }
         let mut model = source.clone();
+        self.bind_limits(&mut model);
         model.project.clear();
         model.cache_key = None;
         model.progress = None;

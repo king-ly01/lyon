@@ -131,6 +131,9 @@ impl Permissions {
     /// Project and in-memory edits cannot lift a global deny. Only the CLI may
     /// override it, after this step.
     fn under_global(mut self, global: &Change) -> Self {
+        if global.mode == Some(Mode::Plan) {
+            self.mode = Mode::Plan;
+        }
         if let Some(minimum) = global.sandbox {
             self.sandbox = self.sandbox.max(minimum);
         }
@@ -264,6 +267,29 @@ pub fn project_path(workspace: &Path) -> PathBuf {
 /// directory.
 pub fn global_path() -> Result<PathBuf> {
     platform::config_root().map(|root| root.join(FILE))
+}
+
+pub fn global_auto() -> bool {
+    let Ok(root) = platform::config_root() else { return false };
+    let Ok(Some(file)) = platform::open_config(&root.join("auto-approve")) else { return false };
+    let mut data = Vec::new();
+    file.take(4).read_to_end(&mut data).is_ok() && data == b"on\n"
+}
+
+pub fn set_global_auto(enabled: bool) -> Result<()> {
+    let path = platform::config_root()?.join("auto-approve");
+    platform::atomic_config(&path, if enabled { b"on\n" } else { b"off\n" })
+}
+
+pub fn auto_label(enabled: bool) -> &'static str {
+    match (crate::i18n::current(), enabled) {
+        (crate::i18n::Lang::ZhCn, true) => "全局自动批准：开启 (on)",
+        (crate::i18n::Lang::ZhCn, false) => "全局自动批准：关闭 (off)",
+        (crate::i18n::Lang::ZhTw, true) => "全域自動核准：開啟 (on)",
+        (crate::i18n::Lang::ZhTw, false) => "全域自動核准：關閉 (off)",
+        (_, true) => "Global auto-approve: on",
+        (_, false) => "Global auto-approve: off",
+    }
 }
 
 /// The overlay stored at `path`. A missing file, or one only reachable through a link,

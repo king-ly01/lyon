@@ -9,7 +9,6 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -100,8 +99,7 @@ pub struct Pending {
     provider: &'static Provider,
     base_url: String,
     secret: Option<Secret>,
-    /// The API the caller named; the wizard has no prompt for it, so a saved profile
-    /// takes the Responses API from its model name when this is `None`.
+    /// Only an explicit protocol is persisted.
     api: Option<Api>,
     /// Models discovered during `/connect`; persisted to `model-cache.json` only on save.
     discovered: Vec<String>,
@@ -129,6 +127,14 @@ impl Profile {
         crate::model::probe_id(name, &self.model, &self.base_url, self.api_for(&self.model))
     }
 
+    fn cache_key(&self) -> Option<String> {
+        let key = match &self.credential {
+            None => None,
+            Some(source) => Some(source.read(credential).ok().filter(|k| valid_credential(k))?),
+        };
+        Some(cache_scope(&self.base_url, key.as_deref()))
+    }
+
     fn api_for(&self, model: &str) -> Api {
         self.api.unwrap_or_else(|| {
             if responses_model(model) { Api::Responses } else { Api::Chat }
@@ -138,6 +144,7 @@ impl Profile {
 
 #[derive(Default)]
 pub(crate) struct Config {
+    metadata_only: bool,
     default: Option<String>,
     /// Last model switched to via `/models` or `/connect`; restored on next startup.
     last_profile: Option<String>,
@@ -230,14 +237,15 @@ pub fn resolve(name: &str) -> Result<Model> {
     load()?.resolve(name, credential)
 }
 
-pub fn resolve_spec(spec: &str) -> Result<Model> {
-    load()?.spec(spec)
+pub fn resolve_spec(spec: &str, current: Option<&str>) -> Result<Model> {
+    load()?.route(spec, current, &load_model_cache())
 }
 
 /// Inspect configured routing without consulting key files or credential variables.
 pub(crate) fn selection(metadata_only: bool) -> Result<Config> {
     let mut config = load()?;
     if metadata_only {
+        config.metadata_only = true;
         for profile in config.profiles.values_mut() {
             profile.credential = None;
         }
@@ -256,15 +264,12 @@ impl Config {
         if let Some(profile) = &self.last_profile
             && self.profiles.contains_key(profile)
         {
-            let last_res = match &self.last_model {
+            return match &self.last_model {
                 Some(model_id) => self
                     .resolve_with_model(profile, model_id, credential)
                     .map(Some),
                 None => self.resolve(profile, credential).map(Some),
             };
-            if last_res.is_ok() || self.default.is_none() {
-                return last_res;
-            }
         }
         self
             .default
@@ -273,52 +278,58 @@ impl Config {
             .transpose()
     }
 
-    /// Resolves a profile name, `<profile>/<model_id>`, or a cached `<model_id>` belonging
-    /// to a ready configured profile.
+    pub(crate) fn selected(&self, name: &str, id: Option<&str>) -> Result<Model> {
+        match id {
+            Some(id) => self.resolve_with_model(name, id, credential),
+            None => self.named(name),
+        }
+    }
+
     pub(crate) fn spec(&self, spec: &str) -> Result<Model> {
+        self.route(spec, None, &load_model_cache())
+    }
+
+    fn route(&self, spec: &str, current: Option<&str>, cache: &ModelCache) -> Result<Model> {
+        let spec = spec.trim();
+        if let Some((name, id)) = spec.strip_prefix('@').and_then(|s| s.split_once('/'))
+            && self.profiles.contains_key(name) {
+            return self.resolve_with_model(name, id, credential);
+        }
         if self.profiles.contains_key(spec) {
-            return self.resolve(spec, credential);
+            return self.named(spec);
         }
-        if let Some((profile_name, model_id)) = spec.split_once('/')
-            && self.profiles.contains_key(profile_name)
-        {
-            return self.resolve_with_model(profile_name, model_id, credential);
-        }
-        let cache = load_model_cache();
-        let ordered: Vec<&String> = self
-            .default
-            .iter()
-            .chain(
-                self
-                    .profiles
-                    .keys()
-                    .filter(|name| self.default.as_deref() != Some(name.as_str())),
-            )
-            .collect();
-        for profile_name in ordered {
-            let Some(profile) = self.profiles.get(profile_name) else {
-                continue;
+        let current = current.or(self.last_profile.as_deref())
+            .filter(|name| self.profiles.contains_key(*name)).or(self.default.as_deref());
+        let mut matches = BTreeMap::new();
+        for (name, profile) in &self.profiles {
+            let key = if self.metadata_only {
+                format!("metadata:{name}")
+            } else if let Some(key) = profile.cache_key() {
+                key
+            } else {
+                format!("unavailable:{name}")
             };
-            if !ready(profile) {
-                continue;
-            }
-            let endpoint = normalize_endpoint_key(&profile.base_url);
-            if cache
-                .get(&endpoint)
-                .is_some_and(|entry| entry.models.iter().any(|id| id == spec))
-            {
-                return self.resolve_with_model(profile_name, spec, credential);
+            let remembered = self.last_profile.as_ref() == Some(name) && self.last_model.as_deref() == Some(spec);
+            if remembered || profile.model == spec || cache.get(&key).is_some_and(|e| e.models.iter().any(|m| m == spec)) {
+                if Some(name.as_str()) == current {
+                    return self.resolve_with_model(name, spec, credential);
+                }
+                matches.entry(key).or_insert(name);
             }
         }
-        if let Some(default_name) = self.default.as_deref()
-            && self
-                .profiles
-                .get(default_name)
-                .is_some_and(ready)
-        {
-            return self.resolve_with_model(default_name, spec, credential);
+        if matches.len() > 1 {
+            return Err("ambiguous model ID; specify --profile or profile/model".into());
         }
-        self.resolve(spec, credential)
+        if let Some(name) = matches.values().next() {
+            return self.resolve_with_model(name, spec, credential);
+        }
+        if let Some((name, id)) = spec.split_once('/') && self.profiles.contains_key(name) {
+            return self.resolve_with_model(name, id, credential);
+        }
+        if let Some(name) = current {
+            return self.resolve_with_model(name, spec, credential);
+        }
+        self.named(spec)
     }
 }
 
@@ -340,21 +351,36 @@ pub fn resolve_fallback(
     let config = load()?;
     match config.fallback_beside(primary, spec, endpoint) {
         Some(model) => model,
-        None => resolve_spec(spec),
+        None => config.route(spec, primary.profile.as_deref(), &load_model_cache()),
     }
 }
 
 /// Saved profiles followed by cached upstream models from each ready configured provider,
 /// deduplicated per `(endpoint, model_id)` so users can browse and switch any provider
 /// model from `/models` without creating duplicate profiles.
-pub fn picker_choices() -> Result<Vec<(String, String)>> {
+#[derive(Default)]
+pub struct ModelChoice {
+    pub api: Api,
+    pub current: bool,
+    pub default: bool,
+    pub base_url: String,
+    pub key: String,
+    pub profile: String,
+    pub model: String,
+    pub display: String,
+    pub detail: String,
+}
+
+pub fn picker_choices() -> Result<Vec<ModelChoice>> {
     let config = load()?;
     let cache = load_model_cache();
     Ok(build_picker_choices(&config, &cache))
 }
 
-fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<(String, String)> {
+fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice> {
     let mut out = Vec::new();
+    let active = config.last_profile.as_deref().filter(|name| config.profiles.contains_key(*name))
+        .or(config.default.as_deref());
     let mut seen_models = std::collections::HashSet::new();
     let mut rep_by_endpoint: BTreeMap<String, (&str, &Profile)> = BTreeMap::new();
     for (name, profile) in &config.profiles {
@@ -362,20 +388,21 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<(String, Str
         if config.default.as_deref() == Some(name.as_str()) {
             detail.push_str(" · [默认]");
         }
-        let is_ready = ready(profile);
+        let scope = profile.cache_key();
+        let is_ready = scope.is_some();
         detail.push_str(if is_ready {
             " · ✓ 可连接"
         } else {
             " · ✗ 不可用"
         });
-        out.push((name.clone(), detail));
-        let endpoint = normalize_endpoint_key(&profile.base_url);
+        out.push(ModelChoice {
+            key: name.clone(), profile: name.clone(), model: profile.model.clone(),
+            display: name.clone(), detail, ..Default::default()
+        });
+        let Some(endpoint) = scope else { continue };
         seen_models.insert((endpoint.clone(), profile.model.clone()));
-        if is_ready {
-            let prefer = config.default.as_deref() == Some(name.as_str());
-            if prefer || !rep_by_endpoint.contains_key(&endpoint) {
-                rep_by_endpoint.insert(endpoint, (name.as_str(), profile));
-            }
+        if active == Some(name.as_str()) || !rep_by_endpoint.contains_key(&endpoint) {
+            rep_by_endpoint.insert(endpoint, (name.as_str(), profile));
         }
     }
     let multi_endpoint = rep_by_endpoint.len() > 1;
@@ -393,7 +420,33 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<(String, Str
             if seen_models.contains(&(endpoint.clone(), model_id.clone())) {
                 continue;
             }
-            out.push((format!("{profile_name}/{model_id}"), detail.clone()));
+            out.push(ModelChoice {
+                key: format!("{profile_name}/{model_id}"), profile: profile_name.into(),
+                model: model_id.clone(), display: model_id.clone(), detail: detail.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    if let (Some(name), Some(id)) = (active, config.last_model.as_deref())
+        && config.last_profile.as_deref() == Some(name)
+        && !out.iter().any(|row| row.profile == name && row.model == id)
+    {
+        out.push(ModelChoice {
+            key: format!("{name}/{id}"), profile: name.into(), model: id.into(),
+            display: id.into(), detail: name.into(), ..Default::default()
+        });
+    }
+    let ids: std::collections::HashSet<_> = out.iter().map(|row| row.model.clone()).collect();
+    for row in &mut out {
+        let profile = &config.profiles[&row.profile];
+        row.api = profile.api_for(&row.model);
+        row.base_url = reqwest::Url::parse(&profile.base_url)
+            .map(|url| url.origin().ascii_serialization()).unwrap_or_default();
+        row.default = config.default.as_ref() == Some(&row.profile) && row.model == profile.model;
+        let last = config.last_model.as_deref().filter(|_| config.last_profile.as_ref() == Some(&row.profile));
+        row.current = active == Some(&row.profile) && row.model == last.unwrap_or(&profile.model);
+        if row.key.contains('/') && ids.contains(&row.key) {
+            row.key.insert(0, '@');
         }
     }
     out
@@ -409,38 +462,30 @@ pub fn cache_needs_refresh() -> bool {
     config
         .profiles
         .values()
-        .filter(|p| ready(p))
-        .any(|profile| {
-            let key = normalize_endpoint_key(&profile.base_url);
-            match cache.get(&key) {
+        .filter_map(Profile::cache_key)
+        .any(|key| match cache.get(&key) {
                 None => true,
                 Some(entry) => {
                     entry.models.is_empty()
                         || now.saturating_sub(entry.updated_at) >= MODEL_CACHE_TTL_SECS
                 }
-            }
         })
 }
 
-/// Refreshes upstream `/v1/models` for every distinct ready configured endpoint and merges
-/// non-empty results into `model-cache.json`. Individual endpoint errors never erase
+/// Replace each ready account’s snapshot after a non-empty listing. Errors never erase
 /// previously cached models. Returns `(refreshed_endpoints, total_cached_models)`.
 pub async fn refresh_cached_models() -> Result<(usize, usize)> {
     let config = load()?;
     let mut targets: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
     for profile in config.profiles.values() {
-        if !ready(profile) {
-            continue;
-        }
-        let endpoint = normalize_endpoint_key(&profile.base_url);
-        if targets.contains_key(&endpoint) {
-            continue;
-        }
-        let key = profile
-            .credential
-            .as_ref()
-            .and_then(|source| source.read(credential).ok())
-            .filter(|k| valid_credential(k));
+        let key = match &profile.credential {
+            None => None,
+            Some(source) => match source.read(credential) {
+                Ok(key) if valid_credential(&key) => Some(key),
+                _ => continue,
+            },
+        };
+        let endpoint = cache_scope(&profile.base_url, key.as_deref());
         targets.insert(endpoint, (profile.base_url.clone(), key, profile.no_proxy));
     }
     let mut refreshed = 0usize;
@@ -449,11 +494,8 @@ pub async fn refresh_cached_models() -> Result<(usize, usize)> {
             Model::discover_models(base_url, key.as_deref(), *no_proxy).await
             && !models.is_empty()
         {
-            let _ = save_cached_models(endpoint, &models);
-            let adopted_key = normalize_endpoint_key(&adopted);
-            if adopted_key != *endpoint {
-                let _ = save_cached_models(&adopted_key, &models);
-            }
+            let v1 = adopted == format!("{}/v1", crate::model::normalize_base(base_url));
+            save_cached_models(endpoint, &models, v1)?;
             refreshed += 1;
         }
     }
@@ -469,6 +511,7 @@ pub async fn refresh_cached_models() -> Result<(usize, usize)> {
 #[derive(Default)]
 struct EndpointCache {
     updated_at: u64,
+    v1: bool,
     models: Vec<String>,
 }
 
@@ -479,6 +522,19 @@ pub(crate) fn now_secs() -> u64 {
         .elapsed()
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+pub(crate) fn discovered_v1(base: &str, key: Option<&str>) -> bool {
+    load_model_cache().get(&cache_scope(base, key)).is_some_and(|e| e.v1)
+}
+
+fn cache_scope(base: &str, key: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let base = crate::model::normalize_base(base);
+    match key {
+        Some(key) => format!("auth:{:x}", Sha256::digest(format!("{base}\0{key}"))),
+        None => base,
+    }
 }
 
 fn normalize_endpoint_key(base_url: &str) -> String {
@@ -535,19 +591,19 @@ fn load_model_cache_at(path: &Path) -> ModelCache {
         if !models.is_empty() {
             out.insert(
                 normalize_endpoint_key(url),
-                EndpointCache { updated_at, models },
+                EndpointCache { updated_at, models, v1: obj.get("v1").and_then(Value::as_bool).unwrap_or(false) },
             );
         }
     }
     out
 }
 
-fn save_cached_models(base_url: &str, discovered: &[String]) -> Result<()> {
+fn save_cached_models(base_url: &str, discovered: &[String], v1: bool) -> Result<()> {
     let path = model_cache_path()?;
-    save_cached_models_at(&path, base_url, discovered)
+    save_cached_models_at(&path, base_url, discovered, v1)
 }
 
-fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String]) -> Result<()> {
+fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String], v1: bool) -> Result<()> {
     let clean: Vec<String> = discovered
         .iter()
         .map(|s| s.trim())
@@ -564,7 +620,8 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String]) -> 
     let _lock = platform::config_lock(path)?;
     let mut cache = load_model_cache_at(path);
     let entry = cache.entry(key).or_default();
-    entry.models.extend(clean);
+    entry.v1 = v1;
+    entry.models = clean;
     entry.models.sort();
     entry.models.dedup();
     entry.models.truncate(MODEL_CACHE_MAX_MODELS);
@@ -575,6 +632,7 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String]) -> 
             url,
             json!({
                 "updated_at": item.updated_at,
+                "v1": item.v1,
                 "models": item.models,
             }),
         );
@@ -656,36 +714,23 @@ const RESERVED_ENV: &[&str] = &[
     "PYTHONIOENCODING",
 ];
 
-static ENV_PROFILE: OnceLock<String> = OnceLock::new();
-static EXTRA_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+type ChildEnv = Vec<(String, String)>;
+static EXTRA_ENV: std::sync::LazyLock<std::sync::RwLock<ChildEnv>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(resolve_child_env(None, std::env::current_dir().ok().as_deref())));
 
-/// The profile whose `env` and `tmpdir` child processes get when that is not the
-/// startup profile (`last_profile`, else `default`); call before the first child starts.
-pub fn set_env_profile(name: &str) {
-    let _ = ENV_PROFILE.set(name.to_owned());
+pub fn set_env_profile(name: Option<&str>, workspace: &Path) {
+    let env = resolve_child_env(name, Some(workspace));
+    *EXTRA_ENV.write().unwrap() = env;
 }
 
-/// The environment every child shell, hook and tool process gets besides what the spawn
-/// path sets: read once per process, empty without a configuration.
-pub fn extra_env() -> &'static [(String, String)] {
-    EXTRA_ENV.get_or_init(|| {
-        let Ok(config) = load() else {
-            return Vec::new();
-        };
-        let profile = ENV_PROFILE
-            .get()
-            .map(String::as_str)
-            .filter(|name| config.profiles.contains_key(*name))
-            .or(config.last_profile.as_deref())
-            .or(config.default.as_deref());
-        let workspace = std::env::current_dir().ok();
-        child_env(
-            &config,
-            profile,
-            workspace.as_deref(),
-            platform::home().as_deref(),
-        )
-    })
+pub fn extra_env() -> ChildEnv {
+    EXTRA_ENV.read().unwrap().clone()
+}
+
+fn resolve_child_env(active: Option<&str>, workspace: Option<&Path>) -> ChildEnv {
+    let Ok(config) = load() else { return Vec::new() };
+    let profile = active.or(config.last_profile.as_deref()).or(config.default.as_deref());
+    child_env(&config, profile, workspace, platform::home().as_deref())
 }
 
 /// The global `env` under the profile's own, without the reserved names, then
@@ -1311,14 +1356,11 @@ impl Pending {
                 Some(Credential::File(reference))
             }
         };
-        let base_url_for_cache = self.base_url.clone();
         let discovered = self.discovered;
         config.profiles.insert(
             name.clone(),
             Profile {
-                api: self
-                    .api
-                    .or_else(|| responses_model(model).then_some(Api::Responses)),
+                api: self.api,
                 base_url: self.base_url,
                 model: model.to_owned(),
                 credential: stored,
@@ -1340,7 +1382,8 @@ impl Pending {
         write(&path, &bytes)?;
         drop(_lock);
         if !discovered.is_empty() {
-            let _ = save_cached_models(&base_url_for_cache, &discovered);
+            let scope = cache_scope(&config.profiles[&name].base_url, resolved.key.as_deref());
+            let _ = save_cached_models(&scope, &discovered, false);
         }
         Ok(resolved)
     }
@@ -1415,7 +1458,7 @@ fn object<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value
     Ok(object)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
@@ -1718,6 +1761,7 @@ impl Config {
             Some(_) => return Err("default must name a configured profile".into()),
         };
         Ok(Self {
+            metadata_only: false,
             default,
             last_profile,
             last_model,
@@ -1868,7 +1912,7 @@ impl Config {
         Some(match primary.profile.as_deref() {
             Some(profile) => {
                 let names_profile = self.profiles.contains_key(spec);
-                let names_member = spec
+                let names_member = spec.strip_prefix('@').unwrap_or(spec)
                     .split_once('/')
                     .is_some_and(|(name, _)| self.profiles.contains_key(name));
                 if names_profile || names_member {
@@ -1902,8 +1946,13 @@ impl Config {
         }
         let chosen_model = model_override.unwrap_or(&profile.model);
         let api = profile.api_for(chosen_model);
-        let mut model =
-            Model::configure(&profile.base_url, key, chosen_model, profile.no_proxy, api)?;
+        let mut base = crate::model::normalize_base(&profile.base_url);
+        if !self.metadata_only && reqwest::Url::parse(&base).is_ok_and(|url| url.path() == "/")
+            && discovered_v1(&base, key.as_deref())
+        {
+            base.push_str("/v1");
+        }
+        let mut model = Model::configure(&base, key, chosen_model, profile.no_proxy, api)?;
         model.profile = Some(name.to_owned());
         // The profile's own effort, else the preference, else what the model asks for.
         model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
@@ -3080,7 +3129,8 @@ mod tests {
                 } else {
                     "application/json"
                 };
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                let status = if head.starts_with("GET /models ") { "404 Not Found" } else { "200 OK" };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
                 tx.send((head, body)).unwrap();
             }
         });
@@ -3197,6 +3247,20 @@ mod tests {
         let openai = provider("openai");
         let custom = provider("custom");
         match case.as_str() {
+            "refresh_v1" => {
+                let (address, requests) = model_server(4);
+                let live = prepare(custom, &format!("http://{address}"), "fixture-token")
+                    .unwrap().save("initial").unwrap();
+                let before = contents();
+                assert_eq!(refresh_cached_models().await.unwrap(), (1, 2));
+                assert!(captured(&requests).0.starts_with("GET /models "));
+                assert!(captured(&requests).0.starts_with("GET /v1/models "));
+                for model in [live, resolve_spec("a-model", None).unwrap()] {
+                    chat(&model).await;
+                    assert!(captured(&requests).0.starts_with("POST /v1/chat/completions "));
+                }
+                assert_eq!(contents(), before);
+            }
             "direct" => {
                 let (address, requests) = model_server(2);
                 let mut pending = prepare(
@@ -3582,13 +3646,11 @@ mod tests {
                     value["effort"], "low",
                     "saving a profile keeps the preference"
                 );
-                for (name, api) in [
-                    ("openai", "responses"),
-                    ("openai-2", "responses"),
-                    ("openai-4", "chat"),
-                ] {
-                    assert_eq!(value["profiles"][name]["api"], json!(api), "{name}");
+                for name in ["openai", "openai-2"] {
+                    assert!(value["profiles"][name].get("api").is_none());
+                    assert_eq!(resolve(name).unwrap().api, Api::Responses);
                 }
+                assert_eq!(value["profiles"]["openai-4"]["api"], "chat");
                 assert_eq!(
                     value["profiles"]["openai-3"],
                     json!({"base_url":"https://api.openai.com/v1", "model":"manual"}),
@@ -3640,6 +3702,7 @@ mod tests {
     fn interactive_flow_runs_in_isolated_children() {
         let root = key_dir("interactive");
         for case in [
+            "refresh_v1",
             "direct",
             "direct_no_proxy",
             "names",
@@ -3685,7 +3748,55 @@ mod tests {
     }
 
     #[test]
-    fn model_cache_merges_without_dropping_and_picker_resolves_provider_models() {
+    fn missing_profile_key_never_redirects_to_the_default() {
+        let cfg = parse(json!({"default":"alpha", "last_profile":"beta", "profiles":{
+            "alpha":{"base_url":"https://alpha.invalid/v1", "model":"normal"},
+            "beta":{"base_url":"https://beta.invalid/v1", "model":"solo", "key_env":"LYON_TEST_MISSING_BETA_98575"}
+        }})).unwrap();
+        assert!(cfg.startup().is_err());
+        assert!(cfg.route("solo", Some("alpha"), &ModelCache::new()).is_err());
+    }
+
+    #[test]
+    fn model_route_prefers_full_ids_and_active_account_and_rejects_ambiguity() {
+        let dir = key_dir("routes");
+        let a = key_file(&dir.join("a"), b"fixture-key-a", 0o600);
+        let b = key_file(&dir.join("b"), b"fixture-key-b", 0o600);
+        let cfg = parse(json!({"default":"vendor", "last_profile":"b", "profiles":{
+            "vendor":{"base_url":"https://vendor.invalid/v1", "model":"id", "api":"chat"},
+            "a":{"base_url":"https://same.invalid/v1", "key_file":a, "model":"shared"},
+            "b":{"base_url":"https://same.invalid/v1", "key_file":b, "model":"shared"}
+        }})).unwrap();
+        let ka = cfg.profiles["a"].cache_key().unwrap();
+        let kb = cfg.profiles["b"].cache_key().unwrap();
+        assert_ne!(ka, kb);
+        assert!(!ka.contains("fixture-key"));
+        let cache = ModelCache::from([(ka, EndpointCache {
+            models: vec!["vendor/id".into(), "model with spaces".into()], ..Default::default()
+        })]);
+        let route = |spec, current| cfg.route(spec, current, &cache);
+        let bound = cfg.named("a").unwrap();
+        assert!(bound.override_base("https://same.invalid/alt").is_ok());
+        assert!(bound.override_base("https://same.invalid:9443/v1").is_err());
+        assert!(bound.override_base("https://other.invalid/v1").is_err());
+        assert_eq!(route("shared", None).unwrap().profile.as_deref(), Some("b"));
+        assert!(route("shared", Some("vendor")).is_err());
+        assert_eq!(route("vendor/id", None).unwrap().name, "vendor/id");
+        assert_eq!(route("@vendor/id", None).unwrap().name, "id");
+        assert_eq!(route("a/model with spaces", None).unwrap().name, "model with spaces");
+        assert_eq!(route("a/gpt-5", None).unwrap().api, Api::Responses);
+        assert_eq!(cfg.selected("a", Some("gpt-5")).unwrap().api, Api::Responses);
+        assert_eq!(route("vendor/gpt-5", None).unwrap().api, Api::Chat);
+        let rows = build_picker_choices(&cfg, &cache);
+        assert_eq!(rows.iter().filter(|r|r.current).count(), 1);
+        assert!(rows.iter().any(|r|r.current && r.profile=="b"));
+        assert!(rows.iter().any(|r|r.default && r.profile=="vendor"));
+        assert!(!rows.iter().any(|r|r.profile=="b" && r.model=="vendor/id"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_cache_replaces_on_success_and_picker_resolves_provider_models() {
         let dir = key_dir("model-cache");
         let cache_file = dir.join(MODEL_CACHE_FILE);
         let endpoint = "https://gateway.example/v1/";
@@ -3696,28 +3807,26 @@ mod tests {
                 "gpt-6.3-astra".into(),
                 "glm-5.4".into(),
                 "claude-sonnet".into(),
-            ],
+            ], false,
         )
         .unwrap();
-        // A later partial upstream response must not erase previously cached models.
+        // A successful snapshot retires missing IDs.
         save_cached_models_at(
             &cache_file,
             "https://gateway.example/v1",
-            &["glm-5.4".into(), "deepseek-r1".into()],
+            &["glm-5.4".into(), "deepseek-r1".into()], false,
         )
         .unwrap();
         // An empty response must also leave the cache intact.
-        save_cached_models_at(&cache_file, endpoint, &[]).unwrap();
+        save_cached_models_at(&cache_file, endpoint, &[], false).unwrap();
 
         let cache = load_model_cache_at(&cache_file);
         let stored = &cache["https://gateway.example/v1"].models;
         assert_eq!(
             stored,
             &vec![
-                "claude-sonnet".to_owned(),
                 "deepseek-r1".to_owned(),
                 "glm-5.4".to_owned(),
-                "gpt-6.3-astra".to_owned(),
             ]
         );
 
@@ -3732,14 +3841,12 @@ mod tests {
         }))
         .unwrap();
         let choices = build_picker_choices(&config, &cache);
-        let keys: Vec<&str> = choices.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = choices.iter().map(|row| row.key.as_str()).collect();
         assert_eq!(
             keys,
             vec![
                 "custom",
-                "custom/claude-sonnet",
                 "custom/deepseek-r1",
-                "custom/gpt-6.3-astra",
             ]
         );
 

@@ -1,4 +1,4 @@
-# Lyon 0.26.1
+# Lyon 0.27.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -54,6 +54,10 @@ cargo test --locked
 | `/connect default NAME`、`/models default NAME` | 设置下次启动的默认配置。 |
 | `/connect remove NAME` | 移除配置。如果它是默认值，同时清除默认设置。保留密钥文件。 |
 
+`-m` 和 `/models` 先匹配配置名或完整模型 ID，再解释 `配置名/模型ID`。同名 ID 优先当前账户；多个其他账户匹配时需明确指定。可用 `--profile P -m M` 或 `@P/M` 强制使用配置 P。`/models refresh` 按地址和凭据隔离缓存：成功取得非空列表后替换旧快照，失败或空列表保留上次结果。旧的未分账户缓存不用于带凭据的配置，请刷新一次。
+
+`--list-models --output-format json` 的 `profile` 是配置名，`model` 是实际请求 ID，`display` 是显示名，`key` 可用于选择。`api`、`current`、`default` 分别表示协议、上次选择和默认配置；`base_url` 只显示协议、主机和端口。
+
 `/models`、`/models NAME`、`/connect NAME` 在任务运行或排队中也能切换：正在进行的请求不受影响，下一轮改用新模型，状态栏随切换更新；Ctrl+C 中止当前请求。
 
 设置 `LYON_RUST_BASE_URL` 为兼容 Chat Completions 的模型服务地址，包含 `/v1`。设置 `LYON_RUST_MODEL` 为模型 ID。需要认证时，通过环境变量 `LYON_RUST_API_KEY` 提供令牌。程序不会自动导入现有凭据。
@@ -98,7 +102,7 @@ cargo test --locked
 {"default":"local","profiles":{"local":{"base_url":"http://127.0.0.1:8000/v1","model":"local-model","key_env":"LYON_RUST_API_KEY"}}}
 ```
 
-无需认证可省略 `key_env`。优先级为 `--profile NAME`、完整地址和模型参数或环境变量、配置文件的 `default`。
+无需认证可省略 `key_env`。指定凭据不可用时，启动或切换会报错，不会改用其他账户。带密钥的配置仅允许同源地址覆盖。显式 `--api` 在本次会话切换模型后仍有效。
 
 ### 运行信息、识图盲测与验证
 
@@ -137,7 +141,7 @@ cargo test --locked
 
 `LYON_MAX_THINK_SECS` 默认 120，设为 0 取消纯思考限时。工作区笔记写在 `.lyon/notes.md`，设置 `LYON_NO_NOTES=1` 关闭。Lyon 清理自己创建的会话临时目录；达到上限时会列出新出现的 `.tmp-*` 目录供核对。
 
-每个配置可选 `api`。默认 `"chat"` 请求 `<base_url>/chat/completions`。在上例的 `local` 对象内加入 `"api":"responses"` 即可改用 `/v1/responses`。`/connect` 保存 GPT-5/6、o3/o4、codex 模型时默认写入 `"api":"responses"`，其余模型保持 `"chat"`；`/responses` 返回 404 或 405 时，本次会话内改走 `/chat/completions` 重试并记住该选择。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
+每个配置可选 `api`。未指定时，按最终模型 ID 为 GPT-5/6、o3/o4、codex 选择 `responses`，其余使用 `chat`；自动选择的协议不写入配置。显式 `--api` 优先于配置中的 `api`。`/responses` 返回 404 或 405 时，本次会话内改走 `/chat/completions` 重试并记住该选择。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
 
 `key_file` 和 `key_env` 只能选一个。文件路径必须是绝对路径或以 `~/` 开头。仅接受硬链接数为 1 的普通文件，组和其他用户不能有任何权限，建议设为 `0600` 或 `0400`。路径中不允许符号链接。文件最多 4096 字节，去掉首尾换行后必须是非空的合法 HTTP 头值。`no_proxy` 默认 `false`，设为 `true` 可跳过宿主代理直连模型服务。
 
@@ -159,11 +163,28 @@ cargo test --locked
 
 ## 并行编程
 
-批量文件每行一个提示，按完成顺序输出 JSON 行，`line` 从 1 开始。任何任务失败会使进程返回非零退出码。`--jobs` 默认 4，所有工作目录及子任务共享模型请求限额。`--agents N` 允许模型用 `delegate` 一次委派最多 N 个独立子任务（默认关闭，上限 2048）。子任务默认只读，不能递归委派或执行 Shell，合计返回文本上限 4 MiB。
+批量文件每行一个提示，按完成顺序输出 JSON 行，`line` 从 1 开始。任何任务失败会使进程返回非零退出码。`--jobs N` 临时指定固定并发，`--agents N` 临时指定单批子任务上限（0 关闭，最大 2048）。交互窗口默认允许模型按需委派，单批最多 64 项；`-p`、`--batch` 仍需显式传入 `--agents N` 启用。只读子任务不能递归委派、写文件或执行 Shell。
+
+### 子任务调度与费用控制
+
+`/agents` 面板显示调度及角色绑定。`/agents schedule` 查看实际并发与预算，以下设置保存到用户配置目录的 `scheduler`，重启继续生效：
+
+| 命令 | 行为 |
+|---|---|
+| `/agents schedule auto` | 初始 4，持续有负载且请求成功时逐步增加，最多 16；`auto 8` 可自设上限。各服务地址按 origin 独立响应 429，减半 HTTP 并发，冷却后恢复。Linux 低可用内存时收紧委派并发。 |
+| `/agents schedule eco`、`balanced`、`performance`、`turbo` | 固定 2、4、8、16 并发。`/agents schedule manual 24` 可手动指定，范围 1–2048。 |
+| `/agents schedule tasks 32` | 单批最多 32 项。`/agents 8` 仍只修改当前会话。 |
+| `/agents schedule requests 80` | 每轮最多 80 次模型 HTTP 尝试，含子任务和重试，默认 512 次。 |
+| `/agents schedule tokens 200000` | 按供应商返回的 usage 累计；达到阈值停止后续请求。0 为不限制（默认）。已发出的并行请求仍可能产生用量，供应商不报 usage 时以请求上限为准。 |
+| `/agents model explore PROFILE` | 为探索任务绑定已有配置；`core` 用于复杂修改，`audit` 用于独立审计。`/agents model` 查询，`/agents model audit off` 解绑。角色依据任务文本推断，未绑定继承父模型。绑定信息在 `agent-routing.json`，不保存密钥。 |
+
+角色分工由你指定模型，不自动比较价格。跨供应商绑定后子任务内容和该子任务读取的资料会交给对应服务。模型负责决定是否委派及是否补跑；同轮成功的相同只读任务可复用，出现写入或其他可能改变工作区的操作后丢弃缓存。工具和读取预算由整个父子任务共享，编译与测试命令另有并发上限。任务间同路径写入在独立工作树中完成，报告会提示重叠文件，需检查后合并。
 
 交互模式下，当前会话委派子任务时，底栏显示 `Agents · 9 running · 任务一 / 任务二 / 任务三 / +6`。底栏最多显示三个任务标题，其余用 `+N` 表示，所有子任务结束或取消后自动收起。`9 running` 表示已启动但尚未结束的子任务数，不是同时发出的模型请求数；后者受 `--jobs` 限制。
 
-`/swarm 任务` 排队一次协作请求，让模型拆分并行任务、调用 `delegate`、汇总结果并验证。未配置并发代理时，该轮临时允许 4 个子任务。需要写文件时，模型可传 `writable: true`。Lyon 检查写权限，要求当前目录是干净的 Git 主工作树根目录，并为每项任务创建独立的临时分支和工作树。成功后，报告包含分支名、路径、文件列表和 `git diff --stat`。改动保留在对应工作树中，尚未提交。用 `git -C <路径> diff HEAD` 查看。委派失败或取消时清理本次临时工作树与分支。
+独立任务宜放在同一次 `delegate` 的 `tasks` 数组里。部分子任务失败时，父模型按原顺序收到成功报告和 `Subagent #N failed: …`，可以只重试失败项。全部失败或合计输出超过 4 MiB 时，整批返回错误。
+
+`/swarm 任务` 排队一次协作请求，让模型拆分并行任务、调用 `delegate`、汇总结果并验证。关闭普通委派时，该轮临时允许 4 个子任务。需要写文件时，模型可传 `writable: true`。Lyon 检查写权限，要求当前目录是干净的 Git 主工作树根目录，在取得执行槽位后创建独立分支和工作树。成功后，报告包含分支名、路径、文件列表和 `git diff --stat`。改动保留在对应工作树中，尚未提交。用 `git -C <路径> diff HEAD` 查看。失败或取消时仅自动清理可确认干净的工作树。
 
 ```sh
 ./target/release/lyon-rust --agents 8 --jobs 4 --allow-read -p '并行检查各模块的测试覆盖'
@@ -173,6 +194,8 @@ cargo test --locked
 批量写入或执行命令必须指定 `--workspaces` 新目录，各行分别使用编号子目录。`--source` 从本地 Git 项目克隆当前分支的已提交内容，省略时目录为空。产物留在各目录，不自动合并。每进程最多同时进行 4 次克隆、64 个文件操作和 16 个 Shell。每个批量 Shell 使用该任务的目录作为沙箱工作区。系统临时目录仍然共享。
 
 ## 工具权限
+
+在 `/permissions` 选择「全局自动批准」，或输入 `/permissions global on`。开启后，当前用户所有项目的交互窗口会自动批准原本需要询问的工具，包括 Shell、联网和 MCP。新窗口和重启后继续生效，`deny`、计划模式、只读限制及沙箱仍然有效。输入 `/permissions global status` 查看，`/permissions global off` 关闭。开关单独保存在配置目录的 `auto-approve`，不改写项目或全局规则。「本会话允许」仍只对当前会话生效。
 
 工具执行失败时，`tool_end` 的 `ok` 为 `false`。模型会收到脱敏后的 `tool error (工具名): 原因`，可以改用其他工具或解释失败原因。`elapsed_ms` 从审批通过后计算。无需审批或钩子的纯只读调用可并行执行，模型按原顺序收到结果。
 
@@ -231,7 +254,9 @@ cargo test --locked
 
 文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 256 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
 
-`--mode auto` 和 `--mode accept-edits` 都遵循启动授权。`--mode plan` 先规划，禁止修改文件、执行命令和写入模型记忆。`--effort` 支持 `none`、`low`、`medium`、`high`、`max`，优先于配置文件和模型推断。实时会话中 `/effort 级别`（`/variants 级别` 同）立即生效，并保存到当前配置的 `effort`；未通过配置连接（`--model`、`LYON_RUST_MODEL`）时保存到 `profiles.json` 顶层的 `effort`，重启后沿用，保存失败时会话内仍生效并提示原因。取值顺序为配置的 `effort`、顶层 `effort`、按模型推断：模型 ID 含 GPT-5/6、o1/o3/o4、codex、R1、QwQ、thinking 等推理模型时为 `high`，其余为 `none`（省略 `reasoning_effort`）。`/models`、`/connect` 切换后按新配置重新取值。
+`--mode auto` 遵循权限配置。`--mode accept-edits` 仅自动批准待询问的 `write_file`、`edit_file` 和 `apply_patch`，保留拒绝和只读限制；写入记忆、可写委派、Shell、网络和 MCP 仍按配置执行。`--mode plan` 只读。选择「本会话允许」后，切换模型保留授权；新会话或切换目录重新检查。MCP 授权仅适用于选中的具体工具。
+
+`--effort` 支持 `none`、`low`、`medium`、`high`、`max`，优先于配置文件和模型推断。实时会话中 `/effort 级别`（`/variants 级别` 同）立即生效，并保存到当前配置的 `effort`；未通过配置连接（`--model`、`LYON_RUST_MODEL`）时保存到 `profiles.json` 顶层的 `effort`，重启后沿用，保存失败时会话内仍生效并提示原因。取值顺序为配置的 `effort`、顶层 `effort`、按模型推断：模型 ID 含 GPT-5/6、o1/o3/o4、codex、R1、QwQ、thinking 等推理模型时为 `high`，其余为 `none`（省略 `reasoning_effort`）。`/models`、`/connect` 切换后按新配置重新取值。
 
 ## 查看实时过程
 

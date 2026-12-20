@@ -71,6 +71,7 @@ jobs:
           grep -q -- '--max-read-calls' help.txt
           "$bin" --list-models --output-format json > models.json
           python -c 'import json; assert json.load(open("models.json")) == []'
+          python tests/scheduler_smoke.py "$bin"
       - name: Package (tar.gz)
         if: matrix.archive == 'tar'
         shell: bash

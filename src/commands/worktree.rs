@@ -77,7 +77,7 @@ impl Tree {
     pub(crate) fn keep(mut self) {
         self.keep = true;
     }
-    pub(crate) fn report(&self, text: &str) -> Result<String> {
+    pub(crate) fn report(&self, text: &str, paths: &mut Vec<String>) -> Result<String> {
         git(&self.path, &["add", "--intent-to-add", "--all", "--", "."])?;
         let files = git(
             &self.path,
@@ -90,6 +90,7 @@ impl Tree {
                 "--",
             ],
         )?;
+        paths.extend(files.lines().map(str::to_owned));
         let stat = git(
             &self.path,
             &[
