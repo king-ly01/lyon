@@ -1,4 +1,4 @@
-# Lyon 0.27.1
+# Lyon 0.27.2
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -195,7 +195,7 @@ cargo test --locked
 
 ## 工具权限
 
-在 `/permissions` 选择「全局自动批准」，或输入 `/permissions global on`。开启后，当前用户所有项目的交互窗口会自动批准原本需要询问的工具，包括 Shell、联网和 MCP。新窗口和重启后继续生效，`deny`、计划模式、只读限制及沙箱仍然有效。输入 `/permissions global status` 查看，`/permissions global off` 关闭。开关单独保存在配置目录的 `auto-approve`，不改写项目或全局规则。「本会话允许」仍只对当前会话生效。
+`mode: auto` 仍按规则询问。在 `/permissions` 首屏选择「全局自动批准」可直接切换。进入 Project、Global 或 Session 后，也可从 mode 按 ↑ 到首行「全局自动批准」，按 Enter 选择 ON 或 OFF，再按 Enter 确认。此操作独立于规则保存。也可输入 `/permissions global on`。开启后，当前用户所有项目的交互窗口会自动批准原本需要询问的工具，包括 Shell、联网和 MCP。新窗口和重启后继续生效，`deny`、计划模式、只读限制及沙箱仍然有效。输入 `/permissions global status` 查看，`/permissions global off` 关闭。开关单独保存在配置目录的 `auto-approve`，不改写项目或全局规则。「本会话允许」仍只对当前会话生效。
 
 工具执行失败时，`tool_end` 的 `ok` 为 `false`。模型会收到脱敏后的 `tool error (工具名): 原因`，可以改用其他工具或解释失败原因。`elapsed_ms` 从审批通过后计算。无需审批或钩子的纯只读调用可并行执行，模型按原顺序收到结果。
 
@@ -225,7 +225,7 @@ cargo test --locked
 {"mode": "auto", "read": "allow", "write": "ask", "shell": "deny", "web": "ask", "mcp": "allow", "sandbox": "workspace-write"}
 ```
 
-文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步七行 `mode`、`read`、`write`、`shell`、`web`、`mcp`、`sandbox`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部七个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
+文件里没写的字段沿用下一层，未知字段忽略，经符号链接到达的文件按不存在处理；存在但无法解析的文件让启动失败，而不是放行。文件经 `openat` + `NOFOLLOW`（Windows 不跟随 reparse point）读取，经临时文件 + 原子替换写入，权限 `0600`。没有配置目录时没有全局层。彩色终端里 `/permissions` 打开权限配置编辑器：第一步选 Project、Global 或 Session 作用域并显示文件路径与是否已存在，第二步首行为全局自动批准，后面七行是 `mode`、`read`、`write`、`shell`、`web`、`mcp`、`sandbox`，初值为当前生效的级别；↑/↓ 移动，Space 或 → 切到下一级别（allow → ask → deny），← 反向，Enter 保存并立即应用到本会话（Session 只改会话，不写文件；Project 和 Global 写入全部七个字段再重新叠加命令行），Esc 回到上一步或关闭。`NO_COLOR` 或带参数时 `/permissions` 输出文本。没有显示可以询问的运行（`-p`、`--batch`、集群）里 `ask` 等同于不提供：只有命令行允许且级别为 `allow` 的类别可用，配置文件不能在非交互运行中放开命令行没有授予的类别。
 
 ### Shell 写入范围
 

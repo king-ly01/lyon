@@ -1330,6 +1330,7 @@ fn mode_label(mode: crate::permissions::Mode) -> &'static str {
 /// result leaves as `Action::Permissions`. Nothing is written before Enter.
 struct PermissionPanel {
     global_auto: bool,
+    choosing_auto: bool,
     workspace: std::path::PathBuf,
     cli: crate::permissions::Change,
     values: crate::permissions::Permissions,
@@ -1344,6 +1345,7 @@ impl PermissionPanel {
     fn open(chat: &crate::Chat) -> Self {
         Self {
             global_auto: crate::permissions::global_auto(),
+            choosing_auto: false,
             workspace: chat.settings.root.clone(),
             cli: chat.settings.permission_cli,
             values: chat.settings.permissions,
@@ -1354,6 +1356,23 @@ impl PermissionPanel {
     }
 
     fn entries(&self) -> Vec<(String, String)> {
+        if self.choosing_auto {
+            let (off, on) = match crate::i18n::current() {
+                crate::i18n::Lang::ZhCn => (
+                    "按规则询问",
+                    "所有项目及新窗口自动批准 ask · 保留 deny、计划模式和沙箱",
+                ),
+                crate::i18n::Lang::ZhTw => (
+                    "按規則詢問",
+                    "所有專案及新視窗自動核准 ask · 保留 deny、計畫模式和沙箱",
+                ),
+                _ => (
+                    "Ask according to rules",
+                    "All projects and new windows · keeps deny, plan and sandbox",
+                ),
+            };
+            return vec![("OFF".into(), off.into()), ("ON".into(), on.into())];
+        }
         match self.edit {
             None => self.scopes(),
             Some(_) => self.fields(),
@@ -1400,17 +1419,28 @@ impl PermissionPanel {
 
     /// Step 2: the fields with the working value in brackets.
     fn fields(&self) -> Vec<(String, String)> {
-        [
-            ("mode", mode_label(self.values.mode)),
-            ("read", self.values.read.label()),
-            ("write", self.values.write.label()),
-            ("shell", self.values.shell.label()),
-            ("web", self.values.web.label()),
-            ("mcp", self.values.mcp.label()),
-            ("sandbox", self.values.sandbox.label()),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), format!("[{value}]")))
+        let hint = match crate::i18n::current() {
+            crate::i18n::Lang::ZhCn => "Enter 选择 ON/OFF · 所有项目 · mode:auto 不等于免询问",
+            crate::i18n::Lang::ZhTw => "Enter 選擇 ON/OFF · 所有專案 · mode:auto 不等於免詢問",
+            _ => "Enter: ON/OFF for all projects · mode:auto still asks",
+        };
+        std::iter::once((
+            crate::permissions::auto_label(self.global_auto).into(),
+            hint.into(),
+        ))
+        .chain(
+            [
+                ("mode", mode_label(self.values.mode)),
+                ("read", self.values.read.label()),
+                ("write", self.values.write.label()),
+                ("shell", self.values.shell.label()),
+                ("web", self.values.web.label()),
+                ("mcp", self.values.mcp.label()),
+                ("sandbox", self.values.sandbox.label()),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), format!("[{value}]"))),
+        )
         .collect()
     }
 
@@ -1452,6 +1482,10 @@ impl PermissionPanel {
         let fit = |full: String, short: String| {
             if full.width() <= width { full } else { short }
         };
+        if self.choosing_auto || (self.edit.is_some() && selected == 0 && self.notice.is_none()) {
+            let label = crate::permissions::auto_label(self.global_auto);
+            return format!("{label} · ↑↓ ON/OFF · Enter · Esc");
+        }
         let (full, short) = match self.edit {
             None if height == 0 => (
                 crate::t!("[{row}] · Esc 关闭", row = entries[selected].0),
@@ -1501,12 +1535,30 @@ impl PermissionPanel {
         *selected = (*selected).min(count - 1);
         self.notice = None;
         match key.code {
+            KeyCode::Esc if self.choosing_auto => {
+                self.choosing_auto = false;
+                *selected = 0;
+            }
             KeyCode::Esc => {
                 if let Some(scope) = self.edit.take() {
                     *selected = SCOPES.iter().position(|other| *other == scope).unwrap_or(0);
                 } else {
                     return Outcome::Cancel;
                 }
+            }
+            KeyCode::Enter if self.choosing_auto => {
+                if (*selected == 1) != self.global_auto {
+                    return Outcome::Save;
+                }
+                self.choosing_auto = false;
+                *selected = 0;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if self.edit.is_some() && *selected == 0 && !self.choosing_auto =>
+            {
+                self.global_auto = crate::permissions::global_auto();
+                self.choosing_auto = true;
+                *selected = usize::from(self.global_auto);
             }
             KeyCode::Enter => {
                 if let Some(scope) = self.edit {
@@ -1516,15 +1568,16 @@ impl PermissionPanel {
                     return Outcome::Save;
                 }
                 self.edit = Some(SCOPES[*selected]);
-                *selected = 0;
+                *selected = 1;
             }
             KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
                 if self.edit.is_some()
+                    && !self.choosing_auto
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.cycle(*selected, key.code != KeyCode::Left);
+                self.cycle(*selected - 1, key.code != KeyCode::Left);
             }
             KeyCode::Up | KeyCode::Down => {
                 *selected = (*selected
@@ -2725,7 +2778,7 @@ impl State {
                 Outcome::Save => {
                     let panel = self.permissions.take().unwrap();
                     self.selected = 0;
-                    if panel.edit.is_none() {
+                    if panel.edit.is_none() || panel.choosing_auto {
                         let next = if panel.global_auto { "off" } else { "on" };
                         return Action::Preview(format!("/permissions global {next}"));
                     }
@@ -10751,6 +10804,7 @@ mod tests {
         State {
             permissions: Some(PermissionPanel {
                 global_auto: false,
+                choosing_auto: false,
                 workspace: root.to_path_buf(),
                 cli,
                 values,
@@ -10819,7 +10873,7 @@ mod tests {
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
         let entries = s.entries();
         assert_eq!(
-            entries,
+            entries[1..],
             [
                 ("mode".to_owned(), "[plan]".to_owned()),
                 ("read".to_owned(), "[allow]".to_owned()),
@@ -10834,41 +10888,41 @@ mod tests {
         let panel = s.permissions.as_ref().unwrap();
         assert_eq!(panel.edit, Some(Scope::Project));
         assert_eq!(
-            panel.hint(&entries, 6, 0, 100),
+            panel.hint(&entries, 6, 1, 100),
             "Permission Config Editor · Project · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回"
         );
         assert_eq!(
-            panel.hint(&entries, 6, 0, 64),
+            panel.hint(&entries, 6, 1, 64),
             "Project · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存 · Esc 返回"
         );
-        assert_eq!(panel.hint(&entries, 0, 3, 64), "[shell] · Esc 返回");
+        assert_eq!(panel.hint(&entries, 0, 4, 64), "[shell] · Esc 返回");
         assert!(!project.exists(), "nothing is written before Enter");
 
         key(&mut s, KeyCode::Down);
         key(&mut s, KeyCode::Char(' '));
-        assert_eq!(s.entries()[1].1, "[ask]", "Space cycles forward");
+        assert_eq!(s.entries()[2].1, "[ask]", "Space cycles forward");
         key(&mut s, KeyCode::Right);
-        assert_eq!(s.entries()[1].1, "[deny]", "→ cycles forward");
+        assert_eq!(s.entries()[2].1, "[deny]", "→ cycles forward");
         key(&mut s, KeyCode::Left);
-        assert_eq!(s.entries()[1].1, "[ask]", "← cycles backward");
+        assert_eq!(s.entries()[2].1, "[ask]", "← cycles backward");
         key(&mut s, KeyCode::Up);
         key(&mut s, KeyCode::Left);
-        assert_eq!(s.entries()[0].1, "[auto]", "the mode toggles either way");
+        assert_eq!(s.entries()[1].1, "[auto]", "the mode toggles either way");
         key(&mut s, KeyCode::Right);
-        assert_eq!(s.entries()[0].1, "[plan]");
+        assert_eq!(s.entries()[1].1, "[plan]");
         for _ in 0..5 {
             key(&mut s, KeyCode::Down);
         }
-        assert_eq!(s.selected, 5);
+        assert_eq!(s.selected, 6);
         key(&mut s, KeyCode::Right);
-        assert_eq!(s.entries()[5].1, "[deny]");
+        assert_eq!(s.entries()[6].1, "[deny]");
         key(&mut s, KeyCode::Down);
         key(&mut s, KeyCode::Right);
-        assert_eq!(s.entries()[6].1, "[read-only]");
+        assert_eq!(s.entries()[7].1, "[read-only]");
         key(&mut s, KeyCode::Char(' '));
-        assert_eq!(s.entries()[6].1, "[off]");
+        assert_eq!(s.entries()[7].1, "[off]");
         key(&mut s, KeyCode::Left);
-        assert_eq!(s.entries()[6].1, "[read-only]");
+        assert_eq!(s.entries()[7].1, "[read-only]");
 
         key(&mut s, KeyCode::Esc);
         assert_eq!(s.entries().len(), 4, "Esc goes back to the scopes and global switch");
@@ -10885,7 +10939,7 @@ mod tests {
         assert_eq!(s.entries()[1].0, "Global");
         key(&mut s, KeyCode::Enter);
         assert_eq!(
-            s.entries()[1].1,
+            s.entries()[2].1,
             "[ask]",
             "the working values survive the round trip"
         );
@@ -10912,6 +10966,35 @@ mod tests {
         drop(_rt);
         std::fs::remove_dir_all(&root)?;
         Ok(())
+    }
+
+    #[test]
+    fn permissions_rules_offer_global_choice_without_saving_rules() {
+        for scope in 0..SCOPES.len() {
+            let mut state =
+                permissions_state(Path::new("."), Default::default(), Default::default());
+            state.selected = scope;
+            key(&mut state, KeyCode::Enter);
+            assert!(state.entries()[0].1.contains("ON/OFF"));
+            key(&mut state, KeyCode::Up);
+            key(&mut state, KeyCode::Enter);
+            let enabled = state.permissions.as_ref().unwrap().global_auto;
+            assert_eq!(state.selected, usize::from(enabled));
+            assert_eq!(
+                state.entries()[state.selected].0,
+                if enabled { "ON" } else { "OFF" }
+            );
+            key(&mut state, KeyCode::Down);
+            assert!(matches!(key(&mut state, KeyCode::Esc), Action::None));
+            assert_eq!(state.selected, 0);
+            key(&mut state, KeyCode::Enter);
+            key(&mut state, KeyCode::Down);
+            let next = if enabled { "off" } else { "on" };
+            assert!(
+                matches!(key(&mut state, KeyCode::Enter), Action::Preview(command)
+                if command == format!("/permissions global {next}"))
+            );
+        }
     }
 
     #[test]
@@ -11011,7 +11094,7 @@ mod tests {
         key(&mut s, KeyCode::Down);
         key(&mut s, KeyCode::Down);
         key(&mut s, KeyCode::Enter);
-        assert_eq!(s.selected, 0);
+        assert_eq!(s.selected, 1);
         key(&mut s, KeyCode::Char(' '));
         let Action::Permissions(applied, notice, true) = key(&mut s, KeyCode::Enter) else {
             panic!("Session applies the edited values")
@@ -11060,6 +11143,7 @@ mod tests {
         // configuration directory is not touched here.
         let panel = PermissionPanel {
             global_auto: false,
+            choosing_auto: false,
             workspace: root.clone(),
             cli,
             values,
