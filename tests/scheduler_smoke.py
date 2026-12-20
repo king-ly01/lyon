@@ -35,7 +35,8 @@ if __name__ == '__main__':
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            output = run(Path(sys.argv[1]).resolve(), Path(tmp), f'http://127.0.0.1:{server.server_port}/v1',
+            # macOS TMPDIR uses /var -> /private/var; SQLite rejects symlinked HOME paths.
+            output = run(Path(sys.argv[1]).resolve(), Path(tmp).resolve(), f'http://127.0.0.1:{server.server_port}/v1',
                          '--api', 'chat', '--agents', '3', '--jobs', '2', '-p', 'parent')
             assert b'done' in output and len(server.messages) == 4, server.messages
             assert json.loads(server.messages[-1]['content']) == ['inspect one', 'inspect one', 'inspect two']
