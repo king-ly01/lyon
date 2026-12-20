@@ -1,4 +1,4 @@
-# Lyon 0.26.0
+# Lyon 0.26.1
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -50,7 +50,7 @@ cargo test --locked
 | 命令 | 操作 |
 |---|---|
 | `/models` | 搜索配置名、模型和主机，查看当前与默认标记。用 ↑/↓ 和 Enter 切换，Esc 取消。 |
-| `/connect NAME`、`/models NAME` | 立即切换当前会话的模型。 |
+| `/connect NAME`、`/models NAME`、`/model NAME` | 切换并记住所选模型。菜单确认也会保存，重启或升级后优先恢复。启动参数 `-m`、`--profile` 仅覆盖本次启动。 |
 | `/connect default NAME`、`/models default NAME` | 设置下次启动的默认配置。 |
 | `/connect remove NAME` | 移除配置。如果它是默认值，同时清除默认设置。保留密钥文件。 |
 

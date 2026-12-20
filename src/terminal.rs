@@ -4776,16 +4776,6 @@ async fn manual_update_check() -> Result<String> {
     }
 }
 
-fn connect_for_window(
-    out: &mut Screen<impl Write>,
-    chat: &mut crate::Chat,
-    model: crate::model::Model,
-) -> Result<()> {
-    let message = crate::connect(chat, model)?;
-    line(out, &message)?;
-    Ok(())
-}
-
 fn connect_and_remember(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
@@ -6051,7 +6041,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument)? {
-                        connect_for_window(&mut out, chat, model)?;
+                        connect_and_remember(&mut out, chat, model)?;
                     }
                 }
                 Command::Help if color && argument.is_empty() => {

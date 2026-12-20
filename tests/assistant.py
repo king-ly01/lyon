@@ -218,10 +218,20 @@ def check(binary, server, mode):
             send('', '› ')
             send('/connect\r', 'OpenAI')
             send('\x1b', '就绪')
+            def startup_model(*args):
+                clean = {k: v for k, v in env.items() if k not in ('LYON_RUST_MODEL', 'LYON_RUST_BASE_URL')}
+                output = subprocess.check_output([binary, '--runtime-info', *args], env=clean, cwd=root, timeout=10)
+                return json.loads(output)['model']
             send('/models\r', 'alpha')
             send('\x1b[B\r', '已选择 beta')
+            assert startup_model() == 'beta'
             send('/connect alpha\r', '已选择 alpha')
+            assert startup_model() == 'alpha'
+            send('/model alpha/alternate\r', '已选择 alternate')
+            assert startup_model('-m', 'beta') == 'beta'
+            assert startup_model() == 'alternate'
             send('/models beta\r', '已选择 beta')
+            assert startup_model() == 'beta'
             send('/models\r', 'alpha')
             send('\x1b', '就绪')
             send('/new ORIGINAL\r', '新会话：')
