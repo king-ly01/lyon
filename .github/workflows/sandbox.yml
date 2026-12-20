@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --bin lyon-rust sandbox::
+      - run: 'cargo test --locked --bin lyon-rust sandbox::'
 
   platform:
     strategy:
