@@ -86,9 +86,13 @@ pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_micros() as u64;
             let listener = tokio::net::TcpListener::bind(bind).await?;
+            let terminate = crate::platform::terminate()?;
             axum::serve(listener, router(broker))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = terminate => {},
+                    }
                 })
                 .await?;
             Ok(())
@@ -226,20 +230,21 @@ impl Broker {
         }))
     }
 
+    // Return false only when the finished job's retention period has elapsed.
+    fn sweep_job(&self, job: &mut Job, now: Instant) -> bool {
+        let lease_expired = match job.state {
+            JobState::Finished { at, .. } => return now.duration_since(at) < self.limits.timeout,
+            JobState::Running { heartbeat, .. } => now.duration_since(heartbeat) >= self.limits.lease,
+            JobState::Pending => false,
+        };
+        if now.duration_since(job.created) >= self.limits.timeout || lease_expired {
+            job.finish("timed_out", None, now);
+        }
+        true
+    }
+
     fn sweep(&self, queue: &mut Queue, now: Instant) {
-        queue.jobs.retain(|_, job| {
-            if let JobState::Finished { at, .. } = job.state {
-                return now.duration_since(at) < self.limits.timeout;
-            }
-            if now.duration_since(job.created) >= self.limits.timeout {
-                job.finish("timed_out", None, now);
-            } else if let JobState::Running { heartbeat, .. } = job.state
-                && now.duration_since(heartbeat) >= self.limits.lease
-            {
-                job.finish("timed_out", None, now);
-            }
-            true
-        });
+        queue.jobs.retain(|_, job| self.sweep_job(job, now));
     }
 }
 
@@ -387,8 +392,11 @@ async fn heartbeat(State(b): State<Arc<Broker>>, h: HeaderMap, Path(id): Path<u6
     let worker = authenticate(&h, &b.workers)?;
     let mut q = b.queue.lock().await;
     let now = Instant::now();
-    b.sweep(&mut q, now);
     let job = q.jobs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    if !b.sweep_job(job, now) {
+        q.jobs.remove(&id);
+        return Err(StatusCode::NOT_FOUND);
+    }
     match &mut job.state {
         JobState::Running {
             worker: w,
@@ -899,17 +907,22 @@ mod tests {
                 Job {
                     owner: "alice".into(),
                     prompt: "secret".into(),
-                    created: now - Duration::from_secs(if id == 1 { 61 } else { 5 }),
+                    created: now - if id == 1 { b.limits.timeout } else { b.limits.lease },
                     state: if id == 3 {
                         JobState::Pending
                     } else {
                         JobState::Running {
                             worker: "w1".into(),
-                            heartbeat: now - Duration::from_secs(if id == 2 { 4 } else { 0 }),
+                            heartbeat: if id == 2 { now - b.limits.lease } else { now },
                         }
                     },
                 },
             );
+        }
+        let tick = Duration::from_millis(1);
+        b.sweep(&mut q, now - tick);
+        for id in [1, 2] {
+            assert_eq!(q.jobs[&id].view(id)["status"], "running");
         }
         b.sweep(&mut q, now);
         for id in [1, 2] {
@@ -917,9 +930,69 @@ mod tests {
             assert!(q.jobs[&id].prompt.is_empty());
         }
         assert_eq!(q.jobs[&3].view(3)["status"], "pending");
-        b.sweep(&mut q, now + Duration::from_secs(61));
+        b.sweep(&mut q, now + b.limits.timeout - tick);
+        assert_eq!(q.jobs.len(), 3);
+        b.sweep(&mut q, now + b.limits.timeout);
         assert_eq!(q.jobs.len(), 1);
         assert_eq!(q.jobs[&3].view(3)["status"], "timed_out");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_expires_only_its_target_and_cannot_revive_it() {
+        let b = broker();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {W1}").parse().unwrap());
+        let beat = |id| heartbeat(State(b.clone()), headers.clone(), Path(id));
+        let mut q = b.queue.lock().await;
+        let now = Instant::now();
+        q.jobs.insert(
+            1,
+            Job {
+                owner: "alice".into(),
+                prompt: "secret".into(),
+                created: now,
+                state: JobState::Running {
+                    worker: "w1".into(),
+                    heartbeat: now,
+                },
+            },
+        );
+        q.jobs.insert(
+            2,
+            Job {
+                owner: "bob".into(),
+                prompt: "waiting".into(),
+                created: now - b.limits.timeout,
+                state: JobState::Pending,
+            },
+        );
+        drop(q);
+
+        assert_eq!(beat(1).await.unwrap().0["active"], true);
+        let mut q = b.queue.lock().await;
+        assert!(matches!(q.jobs[&2].state, JobState::Pending));
+        q.jobs.get_mut(&1).unwrap().created = now - b.limits.timeout;
+        drop(q);
+
+        assert_eq!(beat(1).await.unwrap_err(), StatusCode::NOT_FOUND);
+        let mut q = b.queue.lock().await;
+        let job = q.jobs.get_mut(&1).unwrap();
+        assert!(job.prompt.is_empty());
+        let JobState::Finished { status, at, .. } = &mut job.state else {
+            panic!("heartbeat renewed an expired job");
+        };
+        assert_eq!(*status, "timed_out");
+        *at = now - b.limits.timeout;
+        drop(q);
+
+        assert_eq!(beat(1).await.unwrap_err(), StatusCode::NOT_FOUND);
+        let q = b.queue.lock().await;
+        assert!(!q.jobs.contains_key(&1));
+        assert!(matches!(q.jobs[&2].state, JobState::Pending));
+        drop(q);
+
+        assert!(pull(State(b.clone()), headers).await.unwrap().0.is_null());
+        assert_eq!(b.queue.lock().await.jobs[&2].view(2)["status"], "timed_out");
     }
 
     #[tokio::test]

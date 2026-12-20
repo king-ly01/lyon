@@ -1,39 +1,81 @@
-//! Privacy-first anonymous daily usage heartbeat (opt-out via `DO_NOT_TRACK=1` or `LYON_NO_TELEMETRY=1`).
-//! Generates a random UUID v4 in `<config>/installation_id` and sends at most one non-blocking
-//! daily ping with `{install_id, app, version, os, arch}`. Never sends prompts, paths, or keys.
+//! Opt-in anonymous daily usage heartbeat, enabled only by `LYON_TELEMETRY=1`.
+//! `LYON_NO_TELEMETRY`, `DO_NOT_TRACK` and `CI` are checked first and always win: without an
+//! opt-in nothing is generated, written or sent. An opted-in run generates a random UUID v4 in
+//! `<config>/installation_id` and sends at most one non-blocking daily ping with
+//! `{install_id, app, version, os, arch}` to an `https://` endpoint, never following redirects.
+//! Never sends prompts, paths, or keys.
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_ENDPOINT: Option<&str> = match option_env!("LYON_TELEMETRY_URL") {
-    Some(v) => Some(v),
-    None => Some("http://stat.ai-union.club/lyon-telemetry/v1/ping"),
+/// Only this exact value (after trimming) enables telemetry; `true` or `yes` do not.
+const ENABLE_KEY: &str = "LYON_TELEMETRY";
+/// Any of these set to `1`, `true` or `yes` disables telemetry regardless of `ENABLE_KEY`.
+const OPT_OUT_KEYS: [&str; 3] = ["LYON_NO_TELEMETRY", "DO_NOT_TRACK", "CI"];
+/// Build-time default; like the runtime override it is used only while it is an absolute
+/// `https://` URL, so an `http://` build never pings.
+const DEFAULT_ENDPOINT: &str = match option_env!("LYON_TELEMETRY_URL") {
+    Some(v) => v,
+    None => "https://stat.ai-union.club/lyon-telemetry/v1/ping",
 };
 
-fn opted_out() -> bool {
-    for key in ["LYON_NO_TELEMETRY", "DO_NOT_TRACK", "CI"] {
-        if let Ok(val) = std::env::var(key) {
-            let v = val.trim().to_ascii_lowercase();
-            if matches!(v.as_str(), "1" | "true" | "yes") {
-                return true;
-            }
-        }
-    }
-    false
+fn truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
-fn endpoint() -> Option<String> {
-    if let Ok(v) = std::env::var("LYON_TELEMETRY_URL") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+/// Opt-outs and CI win over the opt-in; only `LYON_TELEMETRY=1` enables telemetry.
+fn enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    if OPT_OUT_KEYS
+        .iter()
+        .any(|key| lookup(key).is_some_and(|v| truthy(&v)))
+    {
+        return false;
     }
-    DEFAULT_ENDPOINT
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    lookup(ENABLE_KEY).is_some_and(|v| v.trim() == "1")
+}
+
+/// Accepts only absolute HTTPS URLs. HTTP URLs, URLs without a host, and URLs
+/// with a username or password are rejected and treated as unconfigured.
+fn https_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    // The URL parser follows browsers and would read `https:///ping` or `https:ping` as the
+    // host `ping`; only a spelled-out `https://authority` is accepted.
+    let spelled_out = trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let rest = trimmed.get(8..).filter(|_| spelled_out)?;
+    if rest.split(['/', '?', '#']).next().is_none_or(str::is_empty) {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if url.scheme() == "https"
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// The runtime override `LYON_TELEMETRY_URL` decides alone once it is set, even when it is
+/// empty or unusable: pings stop instead of quietly going to the default endpoint.
+fn endpoint(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    match lookup("LYON_TELEMETRY_URL") {
+        Some(v) => https_endpoint(&v),
+        None => https_endpoint(DEFAULT_ENDPOINT),
+    }
+}
+
+/// The endpoint to ping, or `None` when telemetry is off: no opt-in, an opt-out or CI variable,
+/// or an address that is not an absolute HTTPS URL.
+fn active_endpoint(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    enabled(&lookup).then(|| endpoint(&lookup)).flatten()
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -72,12 +114,32 @@ fn generate_uuid_v4() -> String {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     )
+}
+
+/// Shape check for a UUID (`8-4-4-4-12` hex digits); only well-formed ids are ever sent.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 fn today_utc() -> String {
@@ -103,7 +165,7 @@ pub fn load_or_create_install_id(dir: &Path) -> Option<String> {
     let path = dir.join("installation_id");
     if let Ok(existing) = fs::read_to_string(&path) {
         let trimmed = existing.trim();
-        if trimmed.len() == 36 {
+        if is_uuid(trimmed) {
             return Some(trimmed.to_owned());
         }
     }
@@ -136,12 +198,13 @@ fn mark_pinged_today(dir: &Path, today: &str) {
     let _ = fs::write(&path, payload.to_string());
 }
 
-/// Spawns a detached background daily heartbeat if an endpoint is configured and not opted out.
+/// Spawns a detached background daily heartbeat, but only when `LYON_TELEMETRY=1` opted in, no
+/// opt-out or CI variable is set, and the configured endpoint is a valid HTTPS URL. Otherwise it
+/// returns before touching the config dir: no installation id is created and nothing is sent.
 pub fn spawn_daily_ping() {
-    if opted_out() {
-        return;
-    }
-    let Some(url) = endpoint() else {
+    // A set but non-UTF-8 value reads as an empty override, which disables pings.
+    let lookup = |key: &str| std::env::var_os(key).map(|v| v.into_string().unwrap_or_default());
+    let Some(url) = active_endpoint(lookup) else {
         return;
     };
     let Some(dir) = config_dir() else {
@@ -173,12 +236,19 @@ fn send_ping_blocking(url: &str, install_id: &str, dir: &Path, today: &str) -> b
     ok
 }
 
-async fn send_ping_async(url: &str, install_id: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+/// The only client pings use: a 2s budget and no redirect following, so a 3xx answer is a
+/// failed ping rather than a request to an address nobody approved.
+fn ping_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-    else {
+        .ok()
+}
+
+async fn send_ping_async(url: &str, install_id: &str) -> bool {
+    let Some(client) = ping_client() else {
         return false;
     };
     let body = json!({
@@ -200,6 +270,114 @@ async fn send_ping_async(url: &str, install_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Stands in for the process environment so the gating rules are tested without mutating it.
+    fn env(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |key| map.get(key).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn opt_in_is_required_and_opt_outs_win() {
+        assert!(!enabled(env(&[])));
+        for value in ["0", "true", "yes", ""] {
+            assert!(
+                !enabled(env(&[("LYON_TELEMETRY", value)])),
+                "LYON_TELEMETRY={value:?} must not enable telemetry"
+            );
+        }
+        assert!(enabled(env(&[("LYON_TELEMETRY", "1")])));
+        assert!(enabled(env(&[("LYON_TELEMETRY", " 1 ")])));
+        for (key, value) in [
+            ("LYON_NO_TELEMETRY", "1"),
+            ("DO_NOT_TRACK", "TRUE"),
+            ("CI", " yes "),
+        ] {
+            assert!(
+                !enabled(env(&[("LYON_TELEMETRY", "1"), (key, value)])),
+                "{key}={value:?} must win over the opt-in"
+            );
+        }
+        assert!(enabled(env(&[
+            ("LYON_TELEMETRY", "1"),
+            ("CI", "0"),
+            ("DO_NOT_TRACK", ""),
+        ])));
+    }
+
+    #[test]
+    fn endpoint_accepts_only_absolute_https_urls() {
+        assert_eq!(
+            https_endpoint(" https://stat.example/ping "),
+            Some("https://stat.example/ping".to_owned())
+        );
+        assert_eq!(
+            https_endpoint("HTTPS://STAT.example:443/ping"),
+            Some("https://stat.example/ping".to_owned())
+        );
+        for raw in [
+            "http://stat.example/ping",
+            "//stat.example/ping",
+            "stat.example/ping",
+            "https://user:pw@stat.example/ping",
+            "https://user@stat.example/ping",
+            "https:///ping",
+            "https:ping",
+            "https://:443/ping",
+            "ftp://stat.example/ping",
+            "",
+            "   ",
+        ] {
+            assert_eq!(https_endpoint(raw), None, "{raw:?} must be refused");
+        }
+        // The default endpoint is used only when the override is not set at all, and has to
+        // pass its own check whatever the build configured.
+        assert_eq!(endpoint(env(&[])), https_endpoint(DEFAULT_ENDPOINT));
+        for explicit in ["", "   ", "http://127.0.0.1:9/ping", "not a url"] {
+            assert_eq!(
+                endpoint(env(&[("LYON_TELEMETRY_URL", explicit)])),
+                None,
+                "explicit override {explicit:?} must disable pings, not fall back to the default"
+            );
+        }
+        assert_eq!(
+            endpoint(env(&[(
+                "LYON_TELEMETRY_URL",
+                " https://runtime.example/ping "
+            )])),
+            Some("https://runtime.example/ping".to_owned())
+        );
+    }
+
+    #[test]
+    fn heartbeat_is_inactive_without_opt_in_or_usable_endpoint() {
+        let url = ("LYON_TELEMETRY_URL", "https://stat.example/ping");
+        assert_eq!(
+            active_endpoint(env(&[url])),
+            None,
+            "without an opt-in there is no endpoint, so no id and no request"
+        );
+        assert_eq!(
+            active_endpoint(env(&[url, ("LYON_TELEMETRY", "1"), ("CI", "1")])),
+            None
+        );
+        assert_eq!(
+            active_endpoint(env(&[url, ("LYON_TELEMETRY", "1")])),
+            Some("https://stat.example/ping".to_owned())
+        );
+        assert_eq!(
+            active_endpoint(env(&[
+                ("LYON_TELEMETRY", "1"),
+                ("LYON_TELEMETRY_URL", "http://stat.example/ping")
+            ])),
+            None
+        );
+    }
 
     #[test]
     fn install_id_is_persistent_uuid_v4_and_daily_dedup_works() {
@@ -207,8 +385,17 @@ mod tests {
         let id1 = load_or_create_install_id(&base).unwrap();
         let id2 = load_or_create_install_id(&base).unwrap();
         assert_eq!(id1, id2);
+        assert!(is_uuid(&id1));
         assert_eq!(id1.len(), 36);
         assert_eq!(&id1[14..15], "4");
+
+        // A file that is not a UUID is regenerated rather than sent.
+        fs::write(base.join("installation_id"), "x".repeat(36)).unwrap();
+        let id3 = load_or_create_install_id(&base).unwrap();
+        assert!(
+            id3 != id1 && is_uuid(&id3),
+            "malformed id file was kept: {id3}"
+        );
 
         let today = today_utc();
         assert!(should_ping_today(&base, &today));
@@ -216,5 +403,82 @@ mod tests {
         assert!(!should_ping_today(&base, &today));
         assert!(should_ping_today(&base, "1999-01-01"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Loopback HTTP/1.1 server that counts hits and answers every request with `response`
+    /// once the request has been drained. Plain HTTP is fine here: the test calls the sender
+    /// directly, while every caller reaches it only through `https_endpoint`.
+    fn tiny_http_server(
+        response: impl Fn() -> String + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                drain_request(&mut stream);
+                let _ = stream.write_all(response().as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (url, hits)
+    }
+
+    fn drain_request(stream: &mut TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let Ok(n) = stream.read(&mut chunk) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buf[..head]).to_ascii_lowercase();
+            let body_len = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= head + 4 + body_len {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn ping_client_never_follows_redirects() {
+        let (target, target_hits) = tiny_http_server(|| {
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        });
+        let location = format!("{target}/elsewhere");
+        let (source, source_hits) = tiny_http_server(move || {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sent = rt.block_on(send_ping_async(
+            &format!("{source}/ping"),
+            "00000000-0000-4000-8000-000000000000",
+        ));
+        assert!(!sent, "a redirect answer is not a successful ping");
+        assert_eq!(source_hits.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "the redirect target must never be contacted"
+        );
     }
 }

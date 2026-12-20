@@ -5,7 +5,11 @@ use crate::{
 use futures_util::StreamExt;
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::mpsc::Sender;
 
 mod responses;
@@ -658,6 +662,7 @@ impl Model {
         let mut fallback_base = (api == Api::Responses).then(|| base_body.clone());
         let mut body = build_body(api, base_body)?;
         let key = self.key.as_deref();
+        let retry_limit = parse_max_retries(std::env::var("LYON_MAX_RETRIES").ok().as_deref());
         let mut requested;
         let mut attempt = 0;
         let mut fell_back = false;
@@ -691,25 +696,22 @@ impl Model {
                 body = build_body(Api::Chat, chat_base)?;
                 continue;
             }
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|secs| Duration::from_secs(secs.clamp(1, 20)));
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
             let error = HttpError::parse(status.as_u16(), &error_body(response).await);
             let text = error.text(key);
-            if error.transient() && attempt < RETRY_LIMIT {
+            if error.transient() && attempt < retry_limit {
                 tx.send(Event::Retry {
                     attempt: attempt + 1,
-                    max: RETRY_LIMIT,
+                    max: retry_limit,
                     reason: text.clone(),
                 })
                 .await
                 .map_err(|_| "model output receiver closed")?;
-                let wait = retry_after
-                    .map(|hint| hint.max(RETRY_BACKOFF[attempt]))
-                    .unwrap_or(RETRY_BACKOFF[attempt]);
+                let wait = retry_delay(
+                    retry_after.as_ref().and_then(|v| v.to_str().ok()),
+                    SystemTime::now(),
+                    RETRY_BACKOFF[attempt],
+                );
                 tokio::time::sleep(wait).await;
                 attempt += 1;
                 continue;
@@ -889,6 +891,23 @@ fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
         return Err("authenticated remote model endpoints require HTTPS".into());
     }
     Ok(())
+}
+
+fn parse_max_retries(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n <= RETRY_LIMIT)
+        .unwrap_or(RETRY_LIMIT)
+}
+
+fn retry_delay(value: Option<&str>, now: SystemTime, backoff: Duration) -> Duration {
+    let hint = value.map(str::trim).and_then(|s| {
+        if let Ok(secs) = s.parse::<u64>() {
+            return Some(Duration::from_secs(secs));
+        }
+        httpdate::parse_http_date(s).ok()?.duration_since(now).ok()
+    });
+    backoff.max(hint.unwrap_or_default().min(Duration::from_secs(30)))
 }
 
 fn parse_idle_timeout(value: Option<&str>) -> Duration {
@@ -1331,6 +1350,58 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn max_retries_can_only_reduce_the_default_budget() {
+        for (value, expected) in [
+            (None, 6),
+            (Some(""), 6),
+            (Some("invalid"), 6),
+            (Some("-1"), 6),
+            (Some("0"), 0),
+            (Some(" 3 "), 3),
+            (Some("6"), 6),
+            (Some("7"), 6),
+            (Some("18446744073709551616"), 6),
+        ] {
+            assert_eq!(parse_max_retries(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_seconds_respect_backoff_and_cap() {
+        let backoff = Duration::from_secs(4);
+        for (value, secs) in [
+            (None, 4),
+            (Some(""), 4),
+            (Some("invalid"), 4),
+            (Some("-1"), 4),
+            (Some("0"), 4),
+            (Some("3"), 4),
+            (Some(" 21 "), 21),
+            (Some("30"), 30),
+            (Some("31"), 30),
+            (Some("18446744073709551615"), 30),
+        ] {
+            let wait = retry_delay(value, SystemTime::UNIX_EPOCH, backoff);
+            assert_eq!(wait, Duration::from_secs(secs), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_dates_are_relative_to_now_with_the_same_bounds() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        for (date, secs) in [
+            ("Thu, 01 Jan 1970 00:00:09 GMT", 4),
+            ("Thu, 01 Jan 1970 00:00:10 GMT", 4),
+            ("Thu, 01 Jan 1970 00:00:12 GMT", 4),
+            ("Thu, 01 Jan 1970 00:00:35 GMT", 25),
+            ("Thu, 01 Jan 1970 00:00:41 GMT", 30),
+        ] {
+            let wait = retry_delay(Some(date), now, Duration::from_secs(4));
+            assert_eq!(wait, Duration::from_secs(secs), "{date}");
+        }
+    }
 
     #[test]
     fn streaming_idle_timeout_accepts_only_seconds_in_range() {

@@ -196,17 +196,22 @@ impl Config {
         Some(Check {
             kind, implement: implement && kind != Kind::Review, left: self.retries, last: None,
             evidence: Evidence::default(), reviewed: false, review_gap: false, unavailable: false,
-            review_required, audit_unavailable: false,
+            review_required, audit_unavailable: false, unbound_pngs: HashSet::new(),
         })
     }
 }
+
+const BROWSER_BLOCKS: [(&str, &str); 2] = [
+    ("OS sandbox unavailable", "browser blocked: OS sandbox unavailable"),
+    ("no Chromium/Chrome binary found", "browser blocked: Chromium/Chrome binary missing"),
+];
 
 #[derive(Default)]
 struct Evidence {
     changed: bool,
     checks: HashSet<String>,
     failures: HashSet<String>,
-    blocked: HashSet<String>,
+    blocked: HashMap<String, Option<&'static str>>,
     e2e: bool,
     page: Option<String>,
     entry: Option<String>,
@@ -222,6 +227,7 @@ pub(super) struct Check {
     left: usize,
     last: Option<usize>,
     evidence: Evidence,
+    unbound_pngs: HashSet<String>, // Turn-wide digests for reporting only, never evidence.
     review_required: bool,
     audit_unavailable: bool,
     pub(super) reviewed: bool,
@@ -252,6 +258,12 @@ impl Check {
 
     fn visual(&self) -> bool { matches!(self.kind, Kind::Game | Kind::Visual) }
 
+    pub(super) fn is_code(&self) -> bool { self.kind == Kind::Code }
+
+    pub(super) fn needs_code_check(&self) -> bool {
+        self.is_code() && self.evidence.checks.is_empty()
+    }
+
     pub(super) fn guide(&self) -> String {
         let gate = match self.kind {
             Kind::Game | Kind::Visual => "Use browser.navigate to the actual shipped app, then browser.click on a real player/user control. Repeat from launch for at least two distinct entry routes, covering every requested path. For EACH route use production resources, capture browser.screenshot to PNG and inspect that exact file with view_image. Check nonblank pixels and the resulting state. Never substitute a test floor, mock, direct construction, injected state or eval.",
@@ -259,7 +271,10 @@ impl Check {
             Kind::Code => "Run a relevant test/check/build on the final changes. A read, echo or checklist is not verification.",
             Kind::Review => "Report the independent review outcome or its unavailability. Review alone is not execution evidence.",
         };
-        format!("[lyon acceptance {:?}] {gate} Honor user constraints and permissions. Report gaps honestly; the engine determines the verdict.", self.kind)
+        let browser = if self.visual() || self.kind == Kind::E2e {
+            " If the browser is blocked, never disable its sandbox. Never infer why login failed from a loading screen or mix screenshots from different runs."
+        } else { "" };
+        format!("[lyon acceptance {:?}] {gate}{browser} Honor user constraints and permissions. Report gaps honestly; the engine determines the verdict.", self.kind)
     }
 
     pub(super) fn reserve(&self, limit: usize) -> usize {
@@ -297,47 +312,59 @@ impl Check {
             _ => return,
         };
         if !ok {
-            if any(output, &["permission denied", "pre_tool hook blocked", "[lyon guard]", "no workspace", "not installed", "not available", "not found"]) {
-                e.blocked.insert(key);
+            let reason = if name == "browser" {
+                let error = output.strip_prefix("tool error (browser): ").unwrap_or(output);
+                let error = error.strip_prefix("browser: ").unwrap_or(error);
+                BROWSER_BLOCKS.into_iter().find_map(|(prefix, reason)| error.starts_with(prefix).then_some(reason))
+            } else { None };
+            if reason.is_some() || any(output, &["permission denied", "pre_tool hook blocked", "[lyon guard]", "no workspace"])
+                || (name != "browser" && any(output, &["not installed", "not available", "not found"])) {
+                e.blocked.insert(key, reason);
             } else {
                 e.failures.insert(key);
             }
             if name == "browser" { e.entry = None; e.page = None; }
             return;
         }
-        e.blocked.remove(&key);
+        if name != "browser" { e.blocked.remove(&key); }
         if write && name == "shell" {
             let status = serde_json::Deserializer::from_str(output).into_iter::<Value>()
                 .next().and_then(|r| r.ok()).and_then(|v| v["status"].as_i64());
             if status != Some(0) { e.failures.insert(key); return; }
         }
         if write {
-            // No positive evidence survives a later edit. A failed test still needs a rerun.
+            // Edits invalidate positive evidence, not failures or unresolved browser blocks.
             let mut failures = std::mem::take(&mut e.failures);
             failures.remove("write");
-            *e = Evidence { changed: true, failures, ..Evidence::default() };
-        } else if let Some(end_to_end) = check {
+            let mut blocked = std::mem::take(&mut e.blocked);
+            blocked.retain(|key, _| key.starts_with("browser:"));
+            *e = Evidence { changed: true, failures, blocked, ..Evidence::default() };
+        } else if let Some(runner) = check {
             let result = serde_json::Deserializer::from_str(output).into_iter::<Value>().next().and_then(|r| r.ok()).unwrap_or_default();
             if result["status"] != 0 { e.failures.insert(key); return; }
+            let stdout = result["stdout"].as_str().unwrap_or_default();
+            let stderr = result["stderr"].as_str().unwrap_or_default();
+            if runner.no_tests(stdout, stderr) {
+                e.checks.remove(&key);
+                return;
+            }
             e.failures.remove(&key);
             e.checks.insert(key);
-            let stdout = result["stdout"].as_str().unwrap_or_default();
-            e.e2e |= end_to_end && stdout.split_whitespace().collect::<Vec<_>>().windows(2).any(|pair| {
+            e.e2e |= runner == Runner::E2e && stdout.split_whitespace().collect::<Vec<_>>().windows(2).any(|pair| {
                 pair[0].parse::<usize>().is_ok_and(|n| n > 0) && pair[1].starts_with("passed")
             });
         } else if name == "browser" {
-            e.failures.remove(&key);
             match action {
                 "navigate" => {
                     e.entry = None;
-                    let url = output.rsplit_once("\nURL: ").map(|(_, url)| url).unwrap_or_default();
-                    e.page = production_page(url);
+                    e.page = output.lines().rev().find_map(|line| line.strip_prefix("URL: ")).and_then(production_page);
                 }
                 "click" | "type" => {
                     let result = serde_json::from_str::<Value>(output).unwrap_or_default();
                     if result["found"] != true {
                         e.failures.insert(key);
                         e.entry = None;
+                        return;
                     } else if let Some(page) = &e.page && e.entry.is_none() && action == "click" {
                         let id = format!("{page} {}", call.text("selector").unwrap_or_default().trim());
                         e.interactions.insert(id.clone());
@@ -354,12 +381,18 @@ impl Check {
                 }
                 _ => {}
             }
+            e.blocked.remove(&key);
+            e.failures.remove(&key);
         } else if let Some(image) = image {
             e.failures.remove(&key);
-            if let Some((entry, digest)) = e.captures.get(&path) {
-                if image.nonblank && *digest == image.digest && !e.inspected.values().any(|d| d == digest) {
+            let capture = e.captures.get(&path);
+            if let Some((entry, digest)) = capture && image.nonblank && *digest == image.digest {
+                if !e.inspected.values().any(|d| d == digest) {
                     e.inspected.insert(entry.clone(), digest.clone());
-                } else if !image.nonblank || *digest != image.digest {
+                }
+            } else {
+                if image.nonblank { self.unbound_pngs.insert(image.digest.clone()); }
+                if let Some((entry, _)) = capture {
                     e.rejected = true;
                     e.inspected.remove(entry);
                 }
@@ -376,7 +409,7 @@ impl Check {
         }
     }
 
-    fn verdict(&self) -> &'static str {
+    pub(super) fn verdict(&self) -> &'static str {
         let e = &self.evidence;
         if !e.failures.is_empty() { "FAILED" }
         else if !e.blocked.is_empty() || self.unavailable { "BLOCKED" }
@@ -388,10 +421,15 @@ impl Check {
 
     pub(super) fn report(&self) -> String {
         let e = &self.evidence;
-        let mut text = format!("[lyon verification] {} · {:?} | changed={} checks={} failed={} blocked={}", self.verdict(), self.kind, e.changed, e.checks.len(), e.failures.len(), e.blocked.len());
+        let blocked = e.blocked.len() + usize::from(self.unavailable);
+        let mut text = format!("[lyon verification] {} · {:?} | changed={} checks={} failed={} blocked={blocked}", self.verdict(), self.kind, e.changed, e.checks.len(), e.failures.len());
+        for (_, reason) in BROWSER_BLOCKS {
+            if e.blocked.values().any(|r| *r == Some(reason)) { text.push_str(&format!(" | {reason}")); }
+        }
         if self.visual() {
             text.push_str(&format!(" | player entries={} production captures={} distinct nonblank inspected={}/2", e.interactions.len(), e.captures.len(), e.inspected.len()));
             if e.rejected { text.push_str(" (blank/unsupported or mismatched image rejected)"); }
+            text.push_str(&format!(" | unbound nonblank PNGs={} (this turn, informational only)", self.unbound_pngs.len()));
         } else if self.kind == Kind::E2e { text.push_str(&format!(" | e2e={}", e.e2e)); }
         if self.unavailable { text.push_str(" | required tool unavailable"); }
         if self.audit_unavailable { text.push_str(" | independent audit unavailable"); }
@@ -420,8 +458,43 @@ fn production_page(url: &str) -> Option<String> {
     Some(format!("{}{}", url.origin().ascii_serialization(), url.path()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runner { Standard, Unittest, CargoTest, GoTest, E2e }
+
+impl Runner {
+    fn no_tests(self, stdout: &str, stderr: &str) -> bool {
+        let mut empty = false;
+        for line in stdout.lines().chain(stderr.lines()) {
+            let mut words = line.split_whitespace();
+            match self {
+                Self::Unittest => {
+                    if words.take(3).eq(["Ran", "0", "tests"]) { return true; }
+                }
+                Self::CargoTest if words.next() == Some("running") => {
+                    let Some(count) = words.next().and_then(|n| n.parse::<usize>().ok()) else { continue; };
+                    if matches!(words.next(), Some("test" | "tests")) {
+                        if count > 0 { return false; }
+                        empty = true;
+                    }
+                }
+                Self::GoTest => {
+                    let status = words.next();
+                    if line.contains("[no tests to run]")
+                        || (status == Some("?") && line.trim_end().ends_with("[no test files]")) {
+                        empty = true;
+                    } else if status == Some("ok") { return false; }
+                }
+                _ => {}
+            }
+        }
+        empty
+    }
+}
+
 /// Only a real runner invocation, never an echo, file-existence probe or masked exit.
-fn check_command(command: &str) -> Option<bool> {
+pub(super) fn is_check_command(command: &str) -> bool { check_command(command).is_some() }
+
+fn check_command(command: &str) -> Option<Runner> {
     if command.contains([';', '|', '&', '`', '$', '\n', '>', '<']) { return None; }
     let words = shell_tokens(command);
     let exe = words.first()?.rsplit('/').next()?;
@@ -429,10 +502,32 @@ fn check_command(command: &str) -> Option<bool> {
     let e2e = matches!(exe, "playwright" | "cypress") && matches!(sub, Some("test" | "run"))
         || exe == "npx" && matches!(sub, Some("playwright" | "cypress")) && words.get(2).is_some_and(|s| matches!(s.as_str(), "test" | "run"))
         || matches!(exe, "npm" | "yarn" | "pnpm" | "bun") && sub == Some("run") && words.get(2).is_some_and(|s| matches!(s.as_str(), "e2e" | "test:e2e"));
-    if exe == "test" || any(command, &["--help", "--version", "--list", "--no-run", "--collect-only"]) { return None; }
-    if e2e { return Some(true); }
-    (shell_is_test(command) || matches!((exe, sub), ("go" | "make", Some("build")))
-        || matches!((exe, sub), ("python" | "python3", Some("-m"))) && words.get(2).is_some_and(|s| s == "unittest")).then_some(false)
+    if exe == "test" || any(command, &["--help", "--version", "--list", "--no-run", "--collect-only"])
+        || words.iter().skip(1).any(|w| w == "-h" || w == "--dry-run" || w.starts_with("--dry-run=")) {
+        return None;
+    }
+    if e2e { return Some(Runner::E2e); }
+    if (exe, sub) == ("cargo", Some("test")) { return Some(Runner::CargoTest); }
+    if (exe, sub) == ("go", Some("test")) {
+        for arg in &words[2..] {
+            let (flag, value) = arg.split_once('=').unwrap_or((arg.as_str(), ""));
+            match flag {
+                // Go's list flag takes a regexp, so even "false" selects list mode.
+                "-list" | "--list" | "-test.list" | "--test.list" => return None,
+                "-n" | "--n" | "-c" | "--c" if !matches!(value, "0" | "f" | "F" | "false" | "False" | "FALSE") => return None,
+                _ => {}
+            }
+        }
+        return Some(Runner::GoTest);
+    }
+    if exe == "make" && words.iter().any(|w| w == "-n") { return None; }
+    let pytest = matches!(exe, "pytest" | "py.test")
+        || matches!((exe, sub), ("python" | "python3", Some("-m"))) && words.get(2).is_some_and(|w| w == "pytest");
+    if pytest && words.iter().any(|w| w == "--co") { return None; }
+    if matches!((exe, sub), ("python" | "python3", Some("-m"))) && words.get(2).is_some_and(|s| s == "unittest") {
+        return Some(Runner::Unittest);
+    }
+    (shell_is_test(command) || matches!((exe, sub), ("go" | "make", Some("build")))).then_some(Runner::Standard)
 }
 
 pub(super) struct Picture { digest: String, nonblank: bool }
@@ -585,6 +680,102 @@ mod tests {
     }
 
     #[test]
+    fn help_and_dry_runs_do_not_count_as_verification() {
+        for command in [
+            "cargo test --dry-run", "pytest -h", "python3 -m unittest '-h'",
+            "npx playwright test --dry-run", "npm test -- --dry-run=true",
+            "go test -n ./...", "go test ./... -c", "go test -n=true", "go test -c=1",
+            "go test -list .", "go test -list=false", "go test -test.list TestFoo",
+            "go test ./... -test.list=false", "go test -args --test.list=.",
+            "make -n test", "make test -n", "make build -n",
+            "pytest --co", "py.test --co", "python3 -m pytest --co",
+        ] {
+            let mut g = Config::new("standard", "code").start("fix bug").unwrap();
+            g.observe("edit_file", "{}", true, "ok", None);
+            let args = json!({"command": command}).to_string();
+            assert!(!g.verification_call("shell", &args), "{command}");
+            g.observe("shell", &args, true, r#"{"status":0,"stdout":"1 passed"}"#, None);
+            assert_eq!(g.verdict(), "IMPLEMENTED", "{command}");
+        }
+        assert!(check_command("cargo test -p my-helper").is_some());
+    }
+
+    #[test]
+    fn disabled_go_flags_and_parallel_pytest_still_count() {
+        for command in [
+            "go test -n=false ./...", "go test -c=false", "go test -n=false -c=false -count=1",
+            "go test --n=0 --c=F",
+        ] {
+            assert!(check_command(command) == Some(Runner::GoTest), "{command}");
+        }
+        for command in ["pytest -n 2", "python3 -m pytest -n 2", "pytest -c pytest.ini"] {
+            assert!(check_command(command) == Some(Runner::Standard), "{command}");
+        }
+    }
+
+    #[test]
+    fn zero_unittests_neither_verify_nor_clear_an_earlier_failure() {
+        for (stream, args) in [
+            ("stderr", r#"{"command":"python3 -m unittest"}"#),
+            ("stdout", r#"{"command":"python3 -m unittest discover"}"#),
+        ] {
+            let mut g = Config::new("standard", "code").start("run tests").unwrap();
+            let empty = json!({"status":0, (stream):"---\nRan 0 tests in 0.000s\n\nOK\n"}).to_string();
+            let passed = r#"{"status":0,"stderr":"Ran 1 test in 0.001s\nOK"}"#;
+            g.observe("shell", args, true, &empty, None);
+            assert_eq!(g.verdict(), "UNVERIFIED");
+            g.observe("shell", args, true, r#"{"status":1}"#, None);
+            g.observe("shell", args, true, &empty, None);
+            assert_eq!(g.verdict(), "FAILED");
+            g.observe("shell", args, true, passed, None);
+            assert_eq!(g.verdict(), "PASS");
+            g.observe("shell", args, true, &empty, None);
+            assert_eq!(g.verdict(), "UNVERIFIED");
+        }
+    }
+
+    #[test]
+    fn empty_runs_do_not_verify_but_mixed_suites_do() {
+        for (command, empty, passed) in [
+            ("cargo test --workspace", "running 0 tests\n\nrunning 0 tests", "running 1 test"),
+            ("cargo test filter", "running 0 tests", "running 12 tests"),
+            ("go test ./...", "?\ta\t[no test files]", "ok\tb\t0.01s"),
+            ("go test ./...", "? a [no test files]\n? b [no test files]", "ok\tc\t(cached)"),
+            ("go test ./...", "?\ta\t[no test files]\nok\tb\t0.01s [no tests to run]", "ok\tc\t(cached)"),
+        ] {
+            let mut g = Config::new("standard", "code").start("run tests").unwrap();
+            let args = json!({"command": command}).to_string();
+            let output = |stdout: &str, stderr: &str| json!({"status":0, "stdout":stdout, "stderr":stderr}).to_string();
+            g.observe("shell", &args, true, &output(empty, ""), None);
+            assert_eq!(g.verdict(), "UNVERIFIED", "{command}");
+            g.observe("shell", &args, true, r#"{"status":1}"#, None);
+            g.observe("shell", &args, true, &output("", empty), None);
+            assert_eq!(g.verdict(), "FAILED", "{command}");
+            for mixed in [output(empty, passed), output(passed, empty)] {
+                g.observe("shell", &args, true, &mixed, None);
+                assert_eq!(g.verdict(), "PASS", "{command}");
+                g.observe("shell", &args, true, &output(empty, ""), None);
+                assert_eq!(g.verdict(), "UNVERIFIED", "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn report_counts_missing_capability_separately_from_tool_blocks() {
+        let mut g = Config::new("standard", "code").start("fix bug").unwrap();
+        g.availability(true, false, false, false);
+        assert_eq!(g.verdict(), "BLOCKED");
+        assert!(g.report().contains("failed=0 blocked=1 | required tool unavailable"));
+
+        g.observe("write_file", "{}", false, "tool permission denied by user", None);
+        assert!(g.report().contains("failed=0 blocked=2 | required tool unavailable"));
+
+        g.availability(true, true, false, false);
+        assert_eq!(g.verdict(), "BLOCKED");
+        assert!(g.report().ends_with("failed=0 blocked=1"));
+    }
+
+    #[test]
     fn audit_rejection_overrides_passing_checks() {
         let mut g = Config::new("standard", "code").start("run tests").unwrap();
         g.observe("shell", r#"{"command":"cargo test"}"#, true, r#"{"status":0}"#, None);
@@ -640,6 +831,64 @@ mod tests {
     }
 
     #[test]
+    fn king_sandbox_block_survives_script_writes_and_external_png_reads() {
+        let mut g = Config::new("thorough", "visual").start("verify King").unwrap();
+        let nav = r#"{"action":"navigate","url":"https://king.example/play"}"#;
+        let error = "tool error (browser): browser: OS sandbox unavailable. Set LYON_CHROME_BIN to a sandbox-enabled system browser; use web_fetch for public HTTPS text. (launch_ms=27, navigate_ms=0)";
+        g.observe("browser", nav, false, error, None);
+        assert_eq!(g.verdict(), "BLOCKED");
+        let view = |g: &mut Check, path: &str, digest: &str, nonblank: bool| {
+            let image = Picture { digest: digest.into(), nonblank };
+            g.observe("view_image", &json!({"path":path}).to_string(), true, "ok", Some(&image));
+        };
+        g.observe("write_file", r#"{"path":"capture.js"}"#, true, "ok", None);
+        view(&mut g, "private/loading.png", "a", true);
+        view(&mut g, "private/start.png", "b", true);
+        g.observe("write_file", r#"{"path":"retry.js"}"#, true, "ok", None);
+        view(&mut g, "private/copy.png", "a", true);
+        view(&mut g, "private/blank.png", "blank", false);
+        view(&mut g, "private/retry.png", "c", true);
+        let report = g.report();
+        assert_eq!(g.verdict(), "BLOCKED");
+        assert!(report.contains("failed=0 blocked=1 | browser blocked: OS sandbox unavailable"));
+        assert!(report.contains("player entries=0 production captures=0 distinct nonblank inspected=0/2"));
+        assert!(report.contains("unbound nonblank PNGs=3"));
+        assert!(!any(&report, &["LYON_CHROME_BIN", "web_fetch", "launch_ms", "private/"]));
+        assert!(!g.retry(20));
+
+        g.observe("browser", r#"{"action":"text"}"#, true, "Loading", None);
+        assert_eq!(g.verdict(), "BLOCKED");
+        g.observe("browser", nav, true, "Title: King\nURL: https://king.example/play\nlaunch_ms=27, navigate_ms=102", None);
+        assert_eq!(g.evidence.page.as_deref(), Some("https://king.example/play"));
+        assert_eq!(g.verdict(), "IMPLEMENTED");
+        assert!(!g.report().contains("browser blocked"));
+        assert!(g.retry(20));
+        view(&mut g, "private/later.png", "d", true);
+        assert_eq!(g.verdict(), "IMPLEMENTED");
+        assert!(!g.retry(20));
+    }
+
+    #[test]
+    fn browser_binary_block_does_not_mask_selector_failure() {
+        let mut g = Config::new("standard", "visual").start("verify").unwrap();
+        let nav = r#"{"action":"navigate"}"#;
+        let text = r##"{"action":"text","selector":"#start"}"##;
+        g.observe("browser", nav, false, "tool error (browser): browser: no Chromium/Chrome binary found (set LYON_CHROME_BIN or install chromium) (launch_ms=1, navigate_ms=0)", None);
+        assert_eq!(g.verdict(), "BLOCKED");
+        assert!(g.report().contains("browser blocked: Chromium/Chrome binary missing"));
+        assert!(!g.report().contains("LYON_CHROME_BIN"));
+        g.observe("browser", text, false, "tool error (browser): browser: selector not found", None);
+        g.observe("write_file", "{}", true, "ok", None);
+        assert_eq!(g.verdict(), "FAILED");
+        assert!(g.report().contains("failed=1 blocked=1"));
+        g.observe("browser", text, true, "Start", None);
+        assert_eq!(g.verdict(), "BLOCKED");
+        g.observe("shell", r#"{"command":"cargo test"}"#, false, "browser: OS sandbox unavailable", None);
+        assert_eq!(g.verdict(), "FAILED");
+        assert!(!g.report().contains("OS sandbox"));
+    }
+
+    #[test]
     fn two_distinct_live_production_paths_and_pixels_are_required() {
         let mut g = Config::new("standard", "game").start("playtest").unwrap();
         let inspect = |g: &mut Check, page: &str, id: &str, production: bool, nonblank: bool| {
@@ -661,6 +910,7 @@ mod tests {
         assert_eq!(g.verdict(), "PARTIAL");
         inspect(&mut g, "", "continue", true, true);
         assert_eq!(g.verdict(), "PASS");
+        assert!(g.report().contains("unbound nonblank PNGs=2"));
         g.vision_note("[audit] GAP: empty scene");
         assert_ne!(g.verdict(), "PASS");
     }

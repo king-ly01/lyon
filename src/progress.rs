@@ -4,6 +4,25 @@ use tokio::sync::mpsc::Sender;
 
 const FOLD: &str = "\n… (思考已折叠)";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Succeeded,
+    Failed,
+    Blocked,
+    Unknown,
+}
+
+impl ToolStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Delta(String),
@@ -15,10 +34,13 @@ pub enum Event {
         reason: String,
     },
     ToolStart {
+        call_id: Option<String>,
         name: String,
         title: String,
     },
     ToolEnd {
+        call_id: Option<String>,
+        status: ToolStatus,
         name: String,
         summary: String,
         ok: bool,
@@ -44,17 +66,20 @@ impl Event {
                 max,
                 reason,
             } => json!({"type":"retry","attempt":attempt,"max":max,"reason":reason}),
-            Self::ToolStart { name, title } => {
-                json!({"type":"tool_start","name":name,"title":title})
+            Self::ToolStart { call_id, name, title } => {
+                json!({"type":"tool_start","call_id":call_id,"name":name,"title":title})
             }
             Self::ToolEnd {
+                call_id,
+                status,
                 name,
                 summary,
                 ok,
                 elapsed,
                 preview,
             } => json!({
-                "type":"tool_end", "name":name, "summary":summary, "ok":ok,
+                "type":"tool_end", "call_id":call_id, "status":status.as_str(),
+                "name":name, "summary":summary, "ok":ok,
                 "elapsed_ms":elapsed.as_millis(), "preview":preview
             }),
             Self::Usage { usage, prefix_hash } => json!({"type":"usage","usage":usage.to_json(),"prefix_hash":prefix_hash}),

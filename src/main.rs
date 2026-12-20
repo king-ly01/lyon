@@ -271,6 +271,9 @@ struct Args {
     /// 验证类型
     #[arg(long, default_value = "auto", value_parser = ["auto", "game", "visual", "e2e", "code"])]
     verify: String,
+    /// 仅限 -p：引擎验证结果不是 PASS 时以状态码 1 退出
+    #[arg(long, requires = "prompt", conflicts_with = "list_models")]
+    strict_verify: bool,
     /// API 协议模式（chat 或 responses），覆盖默认或配置文件设置
     #[arg(long, value_enum)]
     api: Option<ApiMode>,
@@ -301,9 +304,9 @@ struct Args {
     /// 沙箱隔离策略：workspace-write、read-only 或 off
     #[arg(long, value_enum)]
     sandbox: Option<sandbox::SandboxPolicy>,
-    /// 单轮最大工具调用次数上限（默认 256，大任务可调高如 500）
-    #[arg(long)]
-    max_tool_calls: Option<usize>,
+    /// 单轮最大工具调用次数上限（1–2000，默认 256，预算拦截不扣执行次数）
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2000))]
+    max_tool_calls: Option<u16>,
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
     #[arg(long, requires = "prompt")]
     max_read_calls: Option<usize>,
@@ -460,6 +463,12 @@ fn runtime_json(
     let plan = policy.mode == permissions::Mode::Plan;
     let mode = if plan { Execution::Plan } else { execution };
     let sandbox = policy.effective_sandbox();
+    let sandbox_backend = sandbox.backend();
+    let sandbox_assurance = match sandbox_backend {
+        "off" => "DISABLED",
+        "unavailable" => "UNAVAILABLE",
+        _ => "PARTIAL",
+    };
     if sandbox == sandbox::SandboxPolicy::ReadOnly {
         policy.write = permissions::Level::Deny;
     }
@@ -480,6 +489,8 @@ fn runtime_json(
         "shell": shell,
         "mode": label(mode),
         "sandbox": sandbox.label(),
+        "sandbox_backend": sandbox_backend,
+        "sandbox_assurance": sandbox_assurance,
         "permissions": {
             "read": policy.read.label(), "write": policy.write.label(),
             "shell": mutable(policy.shell), "web": mutable(policy.web), "mcp": mutable(policy.mcp),
@@ -825,7 +836,7 @@ fn run() -> Result<()> {
         return runtime.block_on(batch(chat, path, jobs, workspace));
     }
     if let Some(limit) = args.max_tool_calls {
-        chat.engine = chat.engine.clone().with_max_tool_calls(limit);
+        chat.engine = chat.engine.clone().with_max_tool_calls(limit.into());
     }
     chat.engine.max_read_calls = args.max_read_calls;
     if let Some(prompt) = args.prompt {
@@ -864,7 +875,8 @@ fn run() -> Result<()> {
                 prompt,
                 Some(args.output_format),
                 fallbacks,
-                args.max_tool_calls,
+                args.max_tool_calls.map(usize::from),
+                args.strict_verify,
             ))
             .map(drop);
     }
@@ -1038,11 +1050,13 @@ async fn ask_with_fallback(
     format: Option<Output>,
     fallbacks: Vec<model::Model>,
     max_tool_calls: Option<usize>,
+    strict_verify: bool,
 ) -> Result<(String, String)> {
     let mut terminate = crate::platform::terminate()?;
     let mut chat = chat.clone();
     let mut fallbacks = fallbacks;
     let mut prompt = prompt;
+    let mut tools = ToolCounts::default();
     // The fallbacks continue this session, so it is opened here rather than inside `ask`.
     if !fallbacks.is_empty() && chat.id.is_none() && !prompt.trim().is_empty() {
         let title = prompt.chars().take(60).collect::<String>();
@@ -1058,7 +1072,9 @@ async fn ask_with_fallback(
         // A failure the next model may survive is reported by the turn that ends the run.
         let mut refused = None;
         let result = {
-            let turn = ask_turn(&chat, prompt.clone(), format, !fallbacks.is_empty(), &mut refused);
+            let turn = ask_turn(
+                &chat, prompt.clone(), format, !fallbacks.is_empty(), &mut refused, &mut tools,
+            );
             tokio::pin!(turn);
             'settled: {
                 let reason = tokio::select! {
@@ -1085,6 +1101,9 @@ async fn ask_with_fallback(
         };
         let error = match result {
             Err(error) => error,
+            Ok(_) if strict_verify && tools.verdict != "PASS" => {
+                return Err(format!("--strict-verify: {}", tools.verdict).into());
+            }
             result => return result,
         };
         let reason = model::switchable(&error.to_string()).filter(|_| !fallbacks.is_empty());
@@ -1144,10 +1163,40 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+#[derive(Default)]
+struct ToolCounts {
+    verdict: &'static str,
+    succeeded: usize,
+    failed: usize,
+    blocked: usize,
+    unknown: usize,
+}
+
+impl ToolCounts {
+    fn record(&mut self, event: &progress::Event) {
+        use progress::ToolStatus;
+        if let progress::Event::ToolEnd { call_id: Some(_), status, .. } = event {
+            match status {
+                ToolStatus::Succeeded => self.succeeded += 1,
+                ToolStatus::Failed => self.failed += 1,
+                ToolStatus::Blocked => self.blocked += 1,
+                ToolStatus::Unknown => self.unknown += 1,
+            }
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "succeeded": self.succeeded, "failed": self.failed,
+            "blocked": self.blocked, "unknown": self.unknown,
+        })
+    }
+}
+
 /// One turn on the session's model. With `can_switch`, a failure the next fallback model
 /// may survive is left for the turn that ends the run to report.
 async fn ask(chat: &Chat, prompt: String, format: Option<Output>, can_switch: bool) -> Result<(String, String)> {
-    ask_turn(chat, prompt, format, can_switch, &mut None).await
+    ask_turn(chat, prompt, format, can_switch, &mut None, &mut ToolCounts::default()).await
 }
 
 /// [`ask`] for the run that decides on a fallback: when the turn's first request is
@@ -1159,6 +1208,7 @@ async fn ask_turn(
     format: Option<Output>,
     can_switch: bool,
     refused: &mut Option<Vec<(String, String)>>,
+    tools: &mut ToolCounts,
 ) -> Result<(String, String)> {
     let started = std::time::Instant::now();
     if prompt.trim().is_empty() {
@@ -1173,12 +1223,13 @@ async fn ask_turn(
         }
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let answer = chat.engine.answer(&id, &prompt, tx);
+    let answer = chat.engine.answer_with_verdict(&id, &prompt, tx);
     // False while no request of this turn has answered: a refusal then is a startup
     // failure, the one case `-p` answers with alternatives.
     let mut progressed = false;
     let (answer, output) = tokio::join!(answer, async {
         while let Some(event) = rx.recv().await {
+            tools.record(&event);
             if matches!(
                 event,
                 progress::Event::Delta(_)
@@ -1231,8 +1282,11 @@ async fn ask_turn(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let usage = chat.engine.usage().await;
     let model_name = chat.engine.model_name();
-    let text = match answer {
-        Ok(t) => clean(&t),
+    let (text, stop_reason) = match answer {
+        Ok((t, verdict, stop_reason)) => {
+            tools.verdict = verdict;
+            (clean(&t), stop_reason)
+        }
         Err(err) => {
             let msg = err.to_string();
             let startup = !progressed
@@ -1256,6 +1310,7 @@ async fn ask_turn(
                     "type": "error",
                     "session": id,
                     "ok": false,
+                    "tools": tools.to_json(),
                     "model": model_name,
                     "elapsed_ms": elapsed_ms,
                     "usage": usage.to_json(),
@@ -1284,7 +1339,7 @@ async fn ask_turn(
         }
     };
     log::info(
-        "turn_completed",
+        if stop_reason.is_some() { "turn_incomplete" } else { "turn_completed" },
         serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "usage": usage.to_json()}),
     );
     if format == Some(Output::Text) {
@@ -1297,7 +1352,10 @@ async fn ask_turn(
             serde_json::json!({
                 "type": "result",
                 "session": id,
-                "ok": true,
+                "ok": stop_reason.is_none(),
+                "stop_reason": stop_reason,
+                "verification": tools.verdict,
+                "tools": tools.to_json(),
                 "model": model_name,
                 "elapsed_ms": elapsed_ms,
                 "usage": usage.to_json(),
@@ -1305,6 +1363,9 @@ async fn ask_turn(
                 "ts_ms": log::now_ms(),
             })
         )?;
+    }
+    if let Some(reason) = stop_reason {
+        return Err(format!("[lyon] {reason}: 本轮预算受限，任务未完成。可用 lyon -s {id} -p \"继续\" 续跑。").into());
     }
     Ok((id, text))
 }
@@ -1554,6 +1615,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_counts_accumulate_real_ends_only() {
+        use progress::{Event, ToolStatus};
+        use serde_json::json;
+        let mut counts = ToolCounts::default();
+        assert_eq!(counts.to_json(), json!({"succeeded":0,"failed":0,"blocked":0,"unknown":0}));
+        let end = |id: Option<&str>, status| Event::ToolEnd {
+            call_id: id.map(str::to_owned),
+            name: if id.is_some() { "shell" } else { "subagent" }.into(),
+            status,
+            ok: status == ToolStatus::Succeeded,
+            summary: String::new(),
+            elapsed: std::time::Duration::ZERO,
+            preview: vec![],
+        };
+        counts.record(&end(None, ToolStatus::Succeeded));
+        counts.record(&end(Some("a"), ToolStatus::Failed));
+        counts.record(&Event::Retry { attempt: 1, max: 2, reason: "retry".into() });
+        counts.record(&end(Some("b"), ToolStatus::Blocked));
+        counts.record(&end(Some("c"), ToolStatus::Unknown));
+        counts.record(&end(Some("d"), ToolStatus::Succeeded));
+        assert_eq!(counts.to_json(), json!({"succeeded":1,"failed":1,"blocked":1,"unknown":1}));
+    }
+
+    #[test]
     fn invalid_options_and_cli_credentials_are_rejected() {
         for args in [
             &["--effort", "extreme"][..],
@@ -1781,6 +1866,7 @@ mod tests {
             None,
             vec![fallback],
             None,
+            false,
         ))?;
         assert_eq!(text, "recovered");
         let first = requests.recv().unwrap();
@@ -1815,6 +1901,7 @@ mod tests {
                 None,
                 vec![fallback],
                 None,
+                false,
             ))
             .err()
             .unwrap()
@@ -1894,8 +1981,17 @@ mod tests {
         assert_eq!(info["permissions"]["write"], "deny");
         assert_eq!(info["permissions"]["shell"], "allow");
 
-        let info = report(policy, Execution::Plan);
+        let off = permissions::Permissions { sandbox: sandbox::SandboxPolicy::Off, ..policy };
+        let info = report(off, Execution::Auto);
+        assert_eq!(info["sandbox"], "off");
+        assert_eq!(info["sandbox_backend"], "off");
+        assert_eq!(info["sandbox_assurance"], "DISABLED");
+
+        let info = report(off, Execution::Plan);
         assert_eq!(info["sandbox"], "read-only");
+        let backend = sandbox::SandboxPolicy::ReadOnly.backend();
+        assert_eq!(info["sandbox_backend"], backend);
+        assert_eq!(info["sandbox_assurance"], if backend == "unavailable" { "UNAVAILABLE" } else { "PARTIAL" });
         assert_eq!(info["permissions"]["write"], "deny");
         assert_eq!(info["permissions"]["shell"], "deny");
         Ok(())

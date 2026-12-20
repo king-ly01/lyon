@@ -1084,6 +1084,21 @@ pub struct Image {
 pub struct ToolResult {
     pub text: String,
     pub images: Vec<Image>,
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    fn redacted(is_error: bool) -> Self {
+        Self {
+            text: "[redacted]".into(),
+            images: Vec::new(),
+            is_error,
+        }
+    }
+}
+
+fn is_tool_error(result: &Value) -> bool {
+    result.get("isError") == Some(&Value::Bool(true))
 }
 
 /// Standard base64 decoding to at most `IMAGE_LIMIT` bytes: the 64-letter alphabet, `=` only
@@ -1129,7 +1144,7 @@ fn content(result: &Value) -> crate::Result<ToolResult> {
     if !result.is_object() {
         return Err(invalid.into());
     }
-    let error = result.get("isError") == Some(&Value::Bool(true));
+    let is_error = is_tool_error(result);
     let mut parts = Vec::new();
     let mut images = Vec::new();
     let mut prose = false;
@@ -1161,7 +1176,7 @@ fn content(result: &Value) -> crate::Result<ToolResult> {
                         }
                     }
                 }
-                "image" if !error && images.len() < IMAGES => match image(item) {
+                "image" if !is_error && images.len() < IMAGES => match image(item) {
                     Some((mime, data)) if valid_base64(data) => {
                         parts.push(format!("[image: {mime}]"));
                         images.push(Image {
@@ -1183,10 +1198,10 @@ fn content(result: &Value) -> crate::Result<ToolResult> {
     if text.is_empty() {
         text = "(no content)".into();
     }
-    if error {
+    if is_error {
         text = format!("MCP tool error: {text}");
     }
-    Ok(ToolResult { text, images })
+    Ok(ToolResult { text, images, is_error })
 }
 
 #[cfg(test)]
@@ -1234,18 +1249,29 @@ fn tool_timeout(server: &ServerConfig, tool: &str, global: Option<u64>) -> Durat
     }
 }
 
-/// What Lyon says when a `tools/call` fails; a timeout names the tool, the wait and the knobs.
-fn call_failure(tool: &str, timeout: Duration, failure: Failure) -> String {
-    match failure {
-        Failure::TimedOut => format!(
+/// Unlike a handshake timeout, a timed-out `tools/call` may already have had side effects.
+#[derive(Debug)]
+pub(crate) struct ToolCallTimeout(String);
+
+impl ToolCallTimeout {
+    pub(crate) fn new(server: &str, tool: &str, timeout: Duration) -> Self {
+        let reason = format!(
             "tool '{tool}' timed out after {}s; to wait longer set \"tool_timeout_secs\" ({}-{}) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server",
             timeout.as_secs(),
             TOOL_TIMEOUT_RANGE.0,
             TOOL_TIMEOUT_RANGE.1,
-        ),
-        other => other.reason(),
+        );
+        Self(failure(server, &reason))
     }
 }
+
+impl std::fmt::Display for ToolCallTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolCallTimeout {}
 
 struct Server {
     config: ServerConfig,
@@ -1407,35 +1433,32 @@ impl Registry {
         }
         // A media tool may legitimately take half a minute or more, so the handshake timeout
         // does not apply here; see `tool_timeout`.
-        let timeout = tool_timeout(&self.servers[index].config, &raw, global_tool_timeout());
-        let result = self.servers[index]
+        let server = &mut self.servers[index];
+        let timeout = tool_timeout(&server.config, &raw, global_tool_timeout());
+        let result = match server
             .request(
                 "tools/call",
                 Some(json!({"name": raw, "arguments": arguments})),
                 timeout,
             )
             .await
-            .map_err(|error| {
-                failure(
-                    &self.servers[index].config.name,
-                    &call_failure(&raw, timeout, error),
-                )
-            })?;
-        let server = &self.servers[index];
+        {
+            Ok(result) => result,
+            Err(Failure::TimedOut) => {
+                return Err(ToolCallTimeout::new(&server.config.name, &raw, timeout).into());
+            }
+            Err(error) => return Err(failure(&server.config.name, &error.reason()).into()),
+        };
         let secrets = Secrets::new(&server.config, server.session.as_ref());
         if secrets.leaks(&result) {
-            return Ok(ToolResult {
-                text: "[redacted]".into(),
-                images: Vec::new(),
-            });
+            return Ok(ToolResult::redacted(is_tool_error(&result)));
         }
         let output = content(&result)?;
         if output.text.len() > MESSAGE_LIMIT {
             // The answer arrived whole, but a server that floods its result is ended like
             // one whose message could not be read.
-            let name = self.servers[index].config.name.clone();
-            self.servers[index].session = None;
-            return Err(failure(&name, "output exceeds limit").into());
+            server.session = None;
+            return Err(failure(&server.config.name, "output exceeds limit").into());
         }
         if secrets.contains_secret(&output.text)
             || output
@@ -1443,10 +1466,7 @@ impl Registry {
                 .iter()
                 .any(|image| secrets.contains_secret(&image.data))
         {
-            return Ok(ToolResult {
-                text: "[redacted]".into(),
-                images: Vec::new(),
-            });
+            return Ok(ToolResult::redacted(output.is_error));
         }
         Ok(output)
     }
@@ -1833,7 +1853,8 @@ def call(name, args):
     if name == "argv":
         return {"content": [{"type": "text", "text": " ".join(sys.argv[1:])}]}
     if name == "fail":
-        return {"content": [{"type": "text", "text": "File not found"}], "isError": True}
+        text = os.environ["TOKEN"] if args.get("leak") else "File not found"
+        return {"content": [{"type": "text", "text": text}], "isError": True}
     if name == "image":
         data = "AAAA" + os.environ.get("TOKEN", "") + "AAAA" if args.get("kind") == "leak" else "A" * 102400 if args.get("kind") == "big" else "AAAA"
         return {"content": [{"type": "image", "data": data, "mimeType": "image/png"},
@@ -2179,6 +2200,22 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn identical_model_text_can_have_distinct_mcp_outcomes() {
+        let success = content(&json!({
+            "content": [{"type": "text", "text": "MCP tool error: example"}],
+            "isError": false
+        })).unwrap();
+        let failure = content(&json!({
+            "content": [{"type": "text", "text": "example"}],
+            "isError": true
+        })).unwrap();
+        assert_eq!(success.text, "MCP tool error: example");
+        assert_eq!(success.text, failure.text);
+        assert!(!success.is_error);
+        assert!(failure.is_error);
+    }
+
+    #[test]
     fn tool_results_attach_images_within_limits() {
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         let item =
@@ -2190,10 +2227,12 @@ for line in sys.stdin:
         let plain = |text: &str| ToolResult {
             text: text.into(),
             images: Vec::new(),
+            is_error: false,
         };
         let caption = ToolResult {
             text: "[image: image/png]\ncaption".into(),
             images: vec![expected("image/png", png)],
+            is_error: false,
         };
         assert_eq!(
             content(
@@ -2211,6 +2250,7 @@ for line in sys.stdin:
             ToolResult {
                 text: "[image: image/png]\n[image: image/png]\n[image content omitted]".into(),
                 images: vec![expected("image/png", "AAAA"), expected("image/png", "AAAA")],
+                is_error: false,
             }
         );
         for data in [
@@ -2231,6 +2271,7 @@ for line in sys.stdin:
                 ToolResult {
                     text: "[image: image/png]".into(),
                     images: vec![expected("image/png", data)],
+                    is_error: false,
                 },
                 "{data:?}"
             );
@@ -2277,6 +2318,7 @@ for line in sys.stdin:
             ToolResult {
                 text: "[image: image/png]".into(),
                 images: vec![expected("image/png", &fits)],
+                is_error: false,
             },
             "exactly 4 MiB decoded is attached"
         );
@@ -2292,7 +2334,10 @@ for line in sys.stdin:
                         "isError": true})
             )
             .unwrap(),
-            plain("MCP tool error: [image content omitted]\nFile not found"),
+            ToolResult {
+                is_error: true,
+                ..plain("MCP tool error: [image content omitted]\nFile not found")
+            },
             "an error result attaches nothing"
         );
         for (given, stored) in [
@@ -2307,6 +2352,7 @@ for line in sys.stdin:
                 ToolResult {
                     text: format!("[image: {stored}]"),
                     images: vec![expected(stored, "AAAA")],
+                    is_error: false,
                 },
                 "{given:?}"
             );
@@ -2615,6 +2661,7 @@ for line in sys.stdin:
         let plain = |text: &str| ToolResult {
             text: text.into(),
             images: Vec::new(),
+            is_error: false,
         };
         let png = Image {
             mime: "image/png".into(),
@@ -2627,7 +2674,8 @@ for line in sys.stdin:
                 .unwrap(),
             ToolResult {
                 text: "[image: image/png]\ncaption".into(),
-                images: vec![png]
+                images: vec![png],
+                is_error: false,
             }
         );
         assert_eq!(
@@ -2661,7 +2709,20 @@ for line in sys.stdin:
                 .call_with_images("mcp__fixture__fail", "{}")
                 .await
                 .unwrap(),
-            plain("MCP tool error: File not found")
+            ToolResult {
+                is_error: true,
+                ..plain("MCP tool error: File not found")
+            }
+        );
+        assert_eq!(
+            registry
+                .call_with_images("mcp__fixture__fail", r#"{"leak":true}"#)
+                .await
+                .unwrap(),
+            ToolResult {
+                is_error: true,
+                ..plain("[redacted]")
+            }
         );
         assert_eq!(
             registry
@@ -2866,6 +2927,7 @@ for line in sys.stdin:
             .call("mcp__fixture__nap", r#"{"seconds": 2}"#)
             .await
             .expect_err("a two second nap cannot fit in one second");
+        assert!(error.is::<ToolCallTimeout>());
         assert_eq!(
             error.to_string(),
             "MCP server 'fixture': tool 'nap' timed out after 1s; to wait longer set \"tool_timeout_secs\" (1-3600) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server"

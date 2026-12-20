@@ -3502,13 +3502,18 @@ impl Reply {
             }
             Update::ToolEnd {
                 summary,
+                status: tool_status,
                 ok,
                 elapsed,
                 preview,
                 ..
             } => {
                 *status = crate::t!("思考中").to_owned();
-                let mark = if ok { '✓' } else { '✗' };
+                let mark = match tool_status {
+                    crate::progress::ToolStatus::Succeeded => '✓',
+                    crate::progress::ToolStatus::Unknown => '?',
+                    _ => '✗',
+                };
                 let time = if elapsed.as_secs() > 0 {
                     format!("{:.1}s", elapsed.as_secs_f64())
                 } else {

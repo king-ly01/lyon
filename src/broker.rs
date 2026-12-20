@@ -9,7 +9,7 @@
 //!   random bearer token and publishes a private descriptor under
 //!   `<data_root>/runtime/<id>.json`.
 
-use crate::{engine::Decision, platform, progress::Event};
+use crate::{engine::Decision, platform, progress::{Event, ToolStatus}};
 use axum::{
     Json, Router,
     extract::State,
@@ -97,10 +97,12 @@ impl WireEvent {
                     max,
                     reason,
                 } => json!({"type": "retry", "attempt": attempt, "max": max, "reason": reason}),
-                Event::ToolStart { name, title } => {
-                    json!({"type": "tool_start", "name": name, "title": title})
+                Event::ToolStart { call_id, name, title } => {
+                    json!({"type": "tool_start", "call_id": call_id, "name": name, "title": title})
                 }
                 Event::ToolEnd {
+                    call_id,
+                    status,
                     name,
                     summary,
                     ok,
@@ -108,6 +110,8 @@ impl WireEvent {
                     preview,
                 } => json!({
                     "type": "tool_end",
+                    "call_id": call_id,
+                    "status": status.as_str(),
                     "name": name,
                     "summary": summary,
                     "ok": ok,
@@ -168,10 +172,20 @@ impl WireEvent {
                 reason: value.get("reason")?.as_str()?.to_owned(),
             })),
             "tool_start" => Some(Self::Progress(Event::ToolStart {
+                call_id: value["call_id"].as_str().map(str::to_owned),
                 name: value.get("name")?.as_str()?.to_owned(),
                 title: value.get("title")?.as_str()?.to_owned(),
             })),
             "tool_end" => Some(Self::Progress(Event::ToolEnd {
+                call_id: value["call_id"].as_str().map(str::to_owned),
+                status: match value["status"].as_str() {
+                    Some("succeeded") => ToolStatus::Succeeded,
+                    Some("failed") => ToolStatus::Failed,
+                    Some("blocked") => ToolStatus::Blocked,
+                    None if value["ok"] == true => ToolStatus::Succeeded,
+                    None => ToolStatus::Failed,
+                    _ => ToolStatus::Unknown,
+                },
                 name: value.get("name")?.as_str()?.to_owned(),
                 summary: value.get("summary")?.as_str()?.to_owned(),
                 ok: value.get("ok")?.as_bool()?,
@@ -930,6 +944,35 @@ fn fill_os_random(_buf: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_events_keep_call_id_and_status_on_the_wire() {
+        for event in [
+            Event::ToolStart {
+                call_id: Some("call-7".into()),
+                name: "shell".into(),
+                title: "Shell".into(),
+            },
+            Event::ToolEnd {
+                call_id: Some("call-7".into()),
+                status: ToolStatus::Unknown,
+                name: "shell".into(),
+                summary: "shell timed out".into(),
+                ok: false,
+                elapsed: Duration::from_secs(1),
+                preview: vec![],
+            },
+        ] {
+            let public = event.json("s");
+            let wire = WireEvent::Progress(event);
+            assert_eq!(public["call_id"], "call-7");
+            if public["type"] == "tool_end" {
+                assert_eq!(public["status"], "unknown");
+            }
+            assert_eq!(WireEvent::from_json(&public), Some(wire.clone()));
+            assert_eq!(WireEvent::from_json(&wire.to_json()), Some(wire));
+        }
+    }
 
     fn temp_descriptor(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

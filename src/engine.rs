@@ -9,7 +9,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 
-use crate::progress::{Event, safe_line, safe_text};
+use crate::progress::{Event, ToolStatus, safe_line, safe_text};
 use crate::{
     Result,
     agents::Agent,
@@ -491,7 +491,7 @@ fn is_read_only_tool(name: &str, args: &str) -> bool {
     }
     let call = Call::parse(args);
     let command = call.text("command").unwrap_or("");
-    !shell_is_write(command) && !shell_is_test(command)
+    !shell_is_write(command) && !shell_is_test(command) && !verification::is_check_command(command)
 }
 
 /// A shell command that only builds or runs tests, so it stays allowed under the gate.
@@ -531,7 +531,7 @@ enum BudgetStage {
 
 /// `Remind` once >= 50% of the limit is used with zero writes, `Block` from 75% on.
 fn budget_stage(used: usize, limit: usize) -> Option<BudgetStage> {
-    if limit < 32 || used == 0 {
+    if limit < 4 || used == 0 {
         return None;
     }
     if used * 4 >= limit * 3 {
@@ -839,6 +839,7 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
 
 /// Outcome line, success flag and a few result lines shown when a tool ends.
 fn tool_summary(
+    mcp_is_error: bool,
     name: &str,
     call: &Call,
     output: &str,
@@ -1016,9 +1017,9 @@ fn tool_summary(
         }
         _ if name.starts_with("mcp__") => {
             parts.push(tool_title(name, call, key));
-            if let Some(error) = output.strip_prefix("MCP tool error: ") {
+            if mcp_is_error {
                 ok = false;
-                parts.push(format!("error: {}", shield(error, key)));
+                parts.push(format!("error: {}", shield(output, key)));
             } else {
                 parts.push(format!("{} chars", output.chars().count()));
             }
@@ -1035,6 +1036,29 @@ fn tool_summary(
         }
     }
     (parts.join(" · "), ok, protect(preview, key))
+}
+
+fn retry_key(name: &str, call: &Call) -> Option<(String, String)> {
+    let operation = match name {
+        "shell" => call.text("command")?.to_owned(),
+        _ if name.starts_with("mcp__") => canonicalize_value(call.0.clone()).to_string(),
+        _ => return None,
+    };
+    Some((name.to_owned(), operation))
+}
+
+fn tool_status(name: &str, allowed: bool, result: &Result<String>, ok: bool) -> ToolStatus {
+    if !allowed || (name == "ask_question" && result.is_ok() && !ok) {
+        ToolStatus::Blocked
+    } else if result.as_ref().is_err_and(|e| {
+        e.is::<crate::tools::ShellTimeout>() || e.is::<crate::mcp::ToolCallTimeout>()
+    }) {
+        ToolStatus::Unknown
+    } else if ok {
+        ToolStatus::Succeeded
+    } else {
+        ToolStatus::Failed
+    }
 }
 
 #[derive(Default)]
@@ -1646,7 +1670,7 @@ impl Engine {
     }
 
     pub fn with_max_tool_calls(mut self, limit: usize) -> Self {
-        self.max_tool_calls = limit.clamp(16, 2000);
+        self.max_tool_calls = limit.clamp(1, 2000);
         self
     }
 
@@ -1726,6 +1750,15 @@ impl Engine {
     }
 
     pub async fn answer(&self, id: &str, prompt: &str, tx: Events) -> Result<String> {
+        self.answer_with_verdict(id, prompt, tx).await.map(|(text, _, _)| text)
+    }
+
+    pub async fn answer_with_verdict(
+        &self,
+        id: &str,
+        prompt: &str,
+        tx: Events,
+    ) -> Result<(String, &'static str, Option<&'static str>)> {
         let started = Instant::now();
         // Keep the session lock and transcript alive when supervision drops the work.
         let mut messages = Vec::new();
@@ -1789,6 +1822,8 @@ impl Engine {
                 head.push(light);
                 let write = TurnWrite {
                     request: prompt.to_owned(),
+                    verdict: "UNVERIFIED",
+                    stop_reason: None,
                     defer_body: false,
                     head,
                     persisted: user + 1,
@@ -1803,7 +1838,7 @@ impl Engine {
             })
             .await;
         let Some((_guard, mut write, user, compacted)) = turn else {
-            return result.map(|_| String::new());
+            return result.map(|_| (String::new(), "UNVERIFIED", None));
         };
         // Cancellation may win right after the last model reply.
         if !self.begin_save()? {
@@ -1827,7 +1862,7 @@ impl Engine {
                     }));
                 } else {
                     self.discard_turn_checkpoint(id);
-                    return result.map(|_| String::new());
+                    return result.map(|_| (String::new(), write.verdict, write.stop_reason));
                 }
             }
         }
@@ -1849,7 +1884,8 @@ impl Engine {
         let stop_payload = json!({
             "session_id": id,
             "elapsed_ms": started.elapsed().as_millis(),
-            "ok": result.is_ok(),
+            "ok": result.is_ok() && write.stop_reason.is_none(),
+            "stop_reason": write.stop_reason,
         })
         .to_string();
         let _ = self
@@ -1878,7 +1914,7 @@ impl Engine {
         if write.defer_body {
             tx.send(Event::Delta(answer.clone())).await?;
         }
-        Ok(answer)
+        Ok((answer, write.verdict, write.stop_reason))
     }
 
     async fn supervise<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -2040,6 +2076,11 @@ impl Engine {
             }
         }
         let mut call_ids = HashSet::new();
+        let mut charged = 0usize;
+        let mut guarded = 0usize;
+        let mut budget_blocked = false;
+        let mut write_blocked = false;
+        let unknown_operations = std::sync::Mutex::new(HashSet::new());
         let mut model = self.model();
         model.effort = self.effort;
         model.cache_key = self.prompt_cache_key(session);
@@ -2408,7 +2449,7 @@ impl Engine {
                     .is_empty();
                 let mut assessment = None;
                 if let Some(gate) = &mut check {
-                    let remaining = self.max_tool_calls.saturating_sub(call_ids.len());
+                    let remaining = self.max_tool_calls.saturating_sub(charged);
                     let review = self.review_check(gate, &request, tx).await;
                     let retry = step + 2 < MAX_STEPS && gate.retry(remaining);
                     if step + 1 < MAX_STEPS && (retry || review.is_some()) {
@@ -2461,13 +2502,67 @@ impl Engine {
                     continue;
                 }
                 if let Some(gate) = &check {
+                    if let Some((_, write)) = &mut turn {
+                        write.verdict = gate.verdict();
+                    }
                     append_verification(&mut assistant, gate, Vec::new());
+                }
+                if budget_blocked && let Some((_, write)) = &mut turn {
+                    write.stop_reason = Some("budget_guard");
                 }
                 messages.push(assistant);
                 return Ok(());
             }
             let tool_limit = self.max_tool_calls.max(1);
-            if step > 0 && call_ids.len().saturating_add(calls.len()) > tool_limit {
+            if calls.len() > tool_limit.max(MAX_TOOL_CALLS) {
+                return Err("tool call limit exceeded".into());
+            }
+            let mut pending = Vec::with_capacity(calls.len());
+            for call in calls {
+                let id = call["id"].as_str().filter(|id| !id.trim().is_empty()).ok_or("missing tool call ID")?;
+                if !call_ids.insert(id.to_owned()) || call["type"] != "function" {
+                    return Err("invalid or repeated tool call".into());
+                }
+                let name = call["function"]["name"].as_str().ok_or("missing tool name")?;
+                let args = call["function"]["arguments"].as_str().ok_or("missing tool arguments")?;
+                if !definitions.iter().any(|definition| definition["function"]["name"] == name) {
+                    return Err("model requested an unadvertised tool".into());
+                }
+                pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
+            }
+            let can_act = !plan && !detached && (write || shell);
+            let guard_on = can_act && !wrote_code;
+            let reserve = check.as_ref().map_or(RESERVE_CALLS, |g| g.reserve(tool_limit).max(RESERVE_CALLS));
+            let used_before = charged;
+            // IDs include refusals for replay protection. Only admitted calls spend execution slots.
+            let mut needs_check = wrote_code && check.as_ref().is_some_and(|g| g.needs_code_check());
+            let mut refusals = Vec::with_capacity(pending.len());
+            for (_, name, args) in &pending {
+                if charged >= tool_limit || guarded > MAX_GUARD_REFUSALS { break; }
+                let read = is_read_only_tool(name, args);
+                let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
+                let left = tool_limit - charged;
+                let refusal = if read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
+                    Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请直接生成文件、运行验证或总结。"))
+                } else if !verifying && read && guard_on && budget_stage(charged, tool_limit) == Some(BudgetStage::Block) {
+                    Some(format!("[lyon guard] 已用 {charged}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即写入或验证，首次写入后恢复读取。"))
+                } else if !verifying && can_act && tool_limit >= 4 && left <= reserve && (read || reserve_refuses(name)) {
+                    Some(format!("[lyon guard] 收尾预留：最后 {reserve} 次仅允许写入、验证或清理。请完成后总结。"))
+                } else if !verifying && shell && can_act && tool_limit >= 4 && left == 1 && needs_check
+                    && name != "manage_task" {
+                    Some("[lyon guard] 最后一次已为代码验证预留，请运行测试或构建。".to_owned())
+                } else {
+                    charged += 1;
+                    read_calls += usize::from(read);
+                    needs_check |= WRITE_TOOLS.contains(&name.as_str()) && check.as_ref().is_some_and(|g| g.is_code());
+                    None
+                };
+                guarded += usize::from(refusal.is_some());
+                refusals.push(refusal);
+            }
+            if refusals.len() < pending.len() || guarded > MAX_GUARD_REFUSALS {
+                let reason = if guarded > MAX_GUARD_REFUSALS { "guard_limit" } else { "tool_limit" };
+                if let Some((_, write)) = &mut turn { write.stop_reason = Some(reason); }
                 let ledger_report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
                 // The engine cleans up itself; the wrap-up call spends no tool budget.
                 let cleanup = scratch.finish(tools.as_ref().and_then(Tools::session_tmp));
@@ -2479,7 +2574,7 @@ impl Engine {
                 let wrap_prompt = json!({
                     "role": "user",
                     "content": format!(
-                        "已达到本轮工具调用上限（{tool_limit} 次）。请停止调用工具，直接向用户做清晰收尾总结：1）已完成并落盘的文件；2）已运行的验证及结果；3）剩余未完成项与下一步建议。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
+                        "本批超过工具调用上限或拦截上限（{reason}，已执行预算 {used_before}/{tool_limit}），整批未执行。请停止调用工具，总结落盘文件、验证结果及未完成项。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
                     )
                 });
                 messages.push(wrap_prompt);
@@ -2504,6 +2599,9 @@ impl Engine {
                     tx.send(Event::Delta(format!("\n\n{}", cleanup.join("\n")))).await?;
                 }
                 if let Some(gate) = &check {
+                    if let Some((_, write)) = &mut turn {
+                        write.verdict = gate.verdict();
+                    }
                     append_verification(&mut wrap_msg, gate, cleanup);
                 } else {
                     append_report(&mut wrap_msg, &cleanup);
@@ -2511,35 +2609,6 @@ impl Engine {
                 messages.push(wrap_msg);
                 return Ok(());
             }
-            // Calls consumed before this batch; the budget guard judges each call by it.
-            let used_before = call_ids.len();
-            let mut pending = Vec::with_capacity(calls.len().min(tool_limit));
-            for call in calls {
-                if call_ids.len() >= tool_limit {
-                    return Err("tool call limit exceeded".into());
-                }
-                let id = call["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("missing tool call ID")?;
-                if !call_ids.insert(id.to_owned()) || call["type"] != "function" {
-                    return Err("invalid or repeated tool call".into());
-                }
-                let name = call["function"]["name"]
-                    .as_str()
-                    .ok_or("missing tool name")?;
-                let args = call["function"]["arguments"]
-                    .as_str()
-                    .ok_or("missing tool arguments")?;
-                if !definitions
-                    .iter()
-                    .any(|definition| definition["function"]["name"] == name)
-                {
-                    return Err("model requested an unadvertised tool".into());
-                }
-                pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
-            }
-            let can_act = !plan && !detached && (write || shell);
             let mut read_thrash_note: Option<&'static str> = None;
             let batch_has_edit = pending.iter().any(|(_, n, _)| {
                 matches!(n.as_str(), "write_file" | "edit_file" | "apply_patch")
@@ -2561,47 +2630,14 @@ impl Engine {
                     }
                 }
             }
-            // Budget guard (limit >= 32): with zero writes, remind once when a batch
-            // reaches 50%, and from 75% on answer read-only calls with a steering error
-            // instead of running them. Each call is judged by the calls used before it.
-            let hard_limit = self.max_tool_calls >= 32;
-            let guard_on = can_act && hard_limit && !wrote_code;
-            let stage = budget_stage(used_before + pending.len().saturating_sub(1), tool_limit);
-            if guard_on {
-                match stage {
-                    Some(BudgetStage::Block) => read_thrash_note = None,
-                    Some(BudgetStage::Remind) if !budget_reminded => {
-                        budget_reminded = true;
-                        read_thrash_note = Some(BUDGET_REMIND_NOTE);
-                    }
-                    _ => {}
-                }
+            if guard_on && !batch_has_edit && !budget_reminded && budget_stage(charged, tool_limit).is_some() {
+                budget_reminded = true;
+                read_thrash_note = Some(BUDGET_REMIND_NOTE);
             }
             let positions: HashMap<String, usize> = pending
                 .iter()
                 .enumerate()
                 .map(|(index, (id, _, _))| (id.clone(), index))
-                .collect();
-            let reserve = check.as_ref().map_or(RESERVE_CALLS, |g| g.reserve(tool_limit).max(RESERVE_CALLS));
-            let refusals: Vec<Option<String>> = pending
-                .iter()
-                .enumerate()
-                .map(|(index, (_, name, args))| {
-                    let used = used_before + index;
-                    let read = is_read_only_tool(name, args);
-                    if read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
-                        return Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请直接生成文件、运行验证或总结。"));
-                    }
-                    let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
-                    if !verifying && read && guard_on && budget_stage(used, tool_limit) == Some(BudgetStage::Block) {
-                        return Some(format!("[lyon guard] 已用 {used}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即写入或验证，首次写入后恢复读取。"));
-                    }
-                    if !verifying && can_act && tool_limit.saturating_sub(used) <= reserve && (read || reserve_refuses(name)) {
-                        return Some(format!("[lyon guard] 收尾预留：最后 {reserve} 次仅允许写入、验证或清理。请完成后总结。"));
-                    }
-                    read_calls += usize::from(read);
-                    None
-                })
                 .collect();
             latest = messages.len();
             if defer_body {
@@ -2659,20 +2695,30 @@ impl Engine {
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
                                  slot: &mut Value|
-                   -> Result<(bool, Vec<Value>)> {
+                   -> Result<Option<(bool, Vec<Value>)>> {
                 let call = Call::parse(&args);
                 let title = tool_title(&name, &call, key);
                 let position = positions.get(id.as_str()).copied();
-                if let Some(refusal) = position.and_then(|index| refusals[index].as_ref()) {
+                progress
+                    .send(Event::ToolStart {
+                        call_id: Some(id.clone()),
+                        name: name.clone(),
+                        title: title.clone(),
+                    })
+                    .await?;
+                // Shell and MCP run serially: an earlier call in this batch may just have timed out.
+                let operation = retry_key(&name, &call);
+                let refusal = if operation.as_ref().is_some_and(|op| unknown_operations.lock().unwrap().contains(op)) {
+                    Some("[lyon guard] 上次执行结果未知，本轮已拦截重复操作。请先核对副作用，避免重复执行。")
+                } else {
+                    position.and_then(|index| refusals[index].as_deref())
+                };
+                if let Some(refusal) = refusal {
                     *slot = json!({"role": "tool", "tool_call_id": id, "content": refusal});
                     progress
-                        .send(Event::ToolStart {
-                            name: name.clone(),
-                            title: title.clone(),
-                        })
-                        .await?;
-                    progress
                         .send(Event::ToolEnd {
+                            call_id: Some(id),
+                            status: ToolStatus::Blocked,
                             name,
                             summary: format!("{title} · {refusal}"),
                             ok: false,
@@ -2680,28 +2726,24 @@ impl Engine {
                             preview: Vec::new(),
                         })
                         .await?;
-                    return Ok((false, Vec::new()));
+                    return Ok(None);
                 }
-                progress
-                    .send(Event::ToolStart {
-                        name: name.clone(),
-                        title: title.clone(),
-                    })
-                    .await?;
                 // A pre_tool hook that fails skips the tool before any approval is asked for;
                 // post_tool hooks only see tools that actually ran, and their verdict is
                 // advisory.
                 let blocked = self.hooks.run(HookEvent::PreTool, &name, &args, key).await;
+                let screenshot = name == "browser" && call.text("action") == Some("screenshot");
                 let allowed = blocked.is_none()
                     && self
                         .authorize(session.unwrap_or_default(), &name, &args)
                         .await
-                    && (name != "browser" || call.text("action") != Some("screenshot")
+                    && (!screenshot
                         || (write && self.authorize(session.unwrap_or_default(), "write_file", &args).await));
                 let started = Instant::now();
                 let wal = if allowed
                     && let Some((session, revision)) = writer
                     && (WRITE_TOOLS.contains(&name.as_str())
+                        || screenshot
                         || matches!(
                             name.as_str(),
                             "shell"
@@ -2725,6 +2767,7 @@ impl Engine {
                     None
                 };
                 let mut images = Vec::new();
+                let mut mcp_is_error = false;
                 let result = if !allowed {
                     Ok("tool permission denied by user".into())
                 } else if name == "ask_question" {
@@ -2737,6 +2780,7 @@ impl Engine {
                         .call_with_images(&name, &args)
                         .await
                         .map(|result| {
+                            mcp_is_error = result.is_error;
                             for image in result.images {
                                 if !key.is_some_and(|k| !k.is_empty() && image.data.contains(k)) {
                                     images.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image.mime,image.data)}}));
@@ -2835,7 +2879,7 @@ impl Engine {
                         false,
                         Vec::new(),
                     ),
-                    (None, Ok(output)) if allowed => tool_summary(&name, &call, output, key),
+                    (None, Ok(output)) if allowed => tool_summary(mcp_is_error, &name, &call, output, key),
                     (None, Ok(_)) => (
                         format!("{title} · tool permission denied by user"),
                         false,
@@ -2850,6 +2894,8 @@ impl Engine {
                         Vec::new(),
                     ),
                 };
+                let status = tool_status(&name, allowed, &result, ok);
+                let ok = status == ToolStatus::Succeeded;
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
                 // The read ledger: a file read a third time unchanged earns a nudge; writes
@@ -2884,13 +2930,23 @@ impl Engine {
                 if succeeded && !reread_note.is_empty() {
                     result.push_str(&reread_note);
                 }
+                let summary = if status == ToolStatus::Unknown {
+                    if let Some(operation) = operation {
+                        unknown_operations.lock().unwrap().insert(operation);
+                    }
+                    let warning = "结果未知，请先核对副作用，避免重复执行";
+                    result.push_str(&format!("。{warning}。"));
+                    format!("{warning} · {summary}")
+                } else {
+                    summary
+                };
                 // Record before any await: a hook or blocked display can be cancelled.
                 let bytes = result.len();
                 *slot = json!({"role": "tool", "tool_call_id": id, "content": tool_content(&name,result)});
                 if let Some((revision, row)) = wal {
                     self.inner
                         .store
-                        .finish_tool(revision, row, ok, bytes)
+                        .finish_tool(revision, row, status, bytes)
                         .await?;
                 }
                 if !ok && !self.hooks.is_empty() {
@@ -2916,6 +2972,8 @@ impl Engine {
                 }
                 progress
                     .send(Event::ToolEnd {
+                        call_id: Some(id),
+                        status,
                         name,
                         summary,
                         ok,
@@ -2923,7 +2981,7 @@ impl Engine {
                         preview,
                     })
                     .await?;
-                Ok((ok, images))
+                Ok(Some((ok, images)))
             };
             let batch_signatures: Vec<(String, String)> = pending
                 .iter()
@@ -2931,7 +2989,10 @@ impl Engine {
                 .collect();
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             let mut batch_images = Vec::with_capacity(batch_signatures.len());
-            let mut record = |(ok, imgs)| {
+            let mut batch_refused = Vec::with_capacity(batch_signatures.len());
+            let mut record = |result: Option<(bool, Vec<Value>)>| {
+                batch_refused.push(result.is_none());
+                let (ok, imgs) = result.unwrap_or_default();
                 batch_ok.push(ok);
                 batch_images.push(CallImages::append(&mut attachments, imgs));
             };
@@ -3026,8 +3087,8 @@ impl Engine {
             if let Some(note) = read_thrash_note {
                 messages.push(json!({"role": "user", "content": note}));
             }
-            let remaining = tool_limit.saturating_sub(call_ids.len());
-            if can_act
+            let remaining = tool_limit - charged;
+            if can_act && tool_limit >= 4
                 && (remaining <= reserve || reserve_active(remaining, tool_limit, verified_runs))
                 && reminded.insert("reserve")
             {
@@ -3043,9 +3104,17 @@ impl Engine {
                 .zip(batch_ok.iter().copied())
                 .enumerate()
             {
-                // A call the budget guard refused to run is not a failing tool: it must not
-                // trip the repeat-abort, which would end the turn before the first write.
-                let steered_call = refusals[index].is_some();
+                // Refusals, including same-batch retries, must not trip the repeat-abort.
+                let steered_call = batch_refused[index];
+                let edit = WRITE_TOOLS.contains(&sig.0.as_str()) || sig.0 == "shell"
+                    && Call::parse(&sig.1).text("command").is_some_and(shell_is_write);
+                if refusals[index].is_some() {
+                    budget_blocked = true;
+                    write_blocked |= edit;
+                } else if ok {
+                    write_blocked &= !edit;
+                    budget_blocked = write_blocked;
+                }
                 if ok && sig.0 == "update_tasks" {
                     if let Ok(v) = serde_json::from_str::<Value>(&sig.1)
                         && let Some(arr) = v["tasks"].as_array()
@@ -3115,12 +3184,16 @@ impl Engine {
             }
         }
         let report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
+        if let Some((_, write)) = &mut turn { write.stop_reason = Some("step_limit"); }
         let mut summary = json!({"role":"assistant", "content":format!(
             "本轮已达 {MAX_STEPS} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
         )});
         append_report(&mut summary, &scratch.finish(tools.as_ref().and_then(Tools::session_tmp)));
         if let Some(gate) = &mut check {
             let _ = self.review_check(gate, &request, tx).await;
+            if let Some((_, write)) = &mut turn {
+                write.verdict = gate.verdict();
+            }
             append_report(&mut summary, &[gate.report()]);
         } else {
             tx.send(Event::Delta(summary["content"].as_str().unwrap().to_owned())).await?;
@@ -3510,6 +3583,7 @@ impl Engine {
                 let _running = self.track_agent(&title);
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
+                    call_id: None,
                     name: "subagent".into(),
                     title: format!("Subagent #{number}: {title}"),
                 })
@@ -3564,6 +3638,8 @@ impl Engine {
                     ),
                 };
                 tx.send(Event::ToolEnd {
+                    call_id: None,
+                    status: if result.is_ok() { ToolStatus::Succeeded } else { ToolStatus::Failed },
                     name: "subagent".into(),
                     summary,
                     ok: result.is_ok(),
@@ -3731,6 +3807,8 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
 /// messages up to the user prompt in their stored form, `messages[persisted..]` the
 /// rest; a checkpoint writes both and moves `persisted`.
 struct TurnWrite {
+    stop_reason: Option<&'static str>,
+    verdict: &'static str,
     request: String,
     defer_body: bool,
     head: Vec<Value>,
@@ -3877,6 +3955,7 @@ const RESERVE_TOOLS: [&str; 7] = [
 ];
 /// Calls kept in reserve for saving and verifying before the tool limit.
 const RESERVE_CALLS: usize = 2;
+const MAX_GUARD_REFUSALS: usize = 8;
 /// Directory scans (scratch directories, test lookups) stop after this long.
 const SCAN_BUDGET: Duration = Duration::from_secs(2);
 /// Directories neither scan descends into.
@@ -4410,6 +4489,58 @@ struct StreamTally {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shell_timeout_status_requires_the_typed_error() {
+        let timeout = crate::tools::ShellTimeout;
+        let same_text = Err(timeout.to_string().into());
+        assert_eq!(tool_status("shell", true, &same_text, false), ToolStatus::Failed);
+        assert_eq!(
+            tool_status("shell", true, &Err(timeout.into()), false),
+            ToolStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn mcp_timeout_status_requires_the_typed_error() {
+        let name = "mcp__fixture__nap";
+        let timeout = crate::mcp::ToolCallTimeout::new("fixture", "nap", Duration::from_secs(1));
+        let text = timeout.to_string();
+        let result = Err(timeout.into());
+        assert_eq!(tool_status(name, true, &result, false), ToolStatus::Unknown);
+        assert_eq!(tool_status(name, false, &result, false), ToolStatus::Blocked);
+        assert_eq!(tool_status(name, true, &Err(text.clone().into()), false), ToolStatus::Failed);
+        assert_eq!(tool_status(name, true, &Ok(text.clone()), false), ToolStatus::Failed);
+        assert_eq!(tool_status(name, true, &Ok(text), true), ToolStatus::Succeeded);
+    }
+
+    #[test]
+    fn retry_keys_ignore_shell_timeout_but_preserve_mcp_name_and_arguments() {
+        let key = |name: &str, args: &str| retry_key(name, &Call::parse(args)).unwrap();
+        let shell = key("shell", r#"{"command":"run","timeout_secs":1}"#);
+        assert_eq!(shell, key("shell", r#"{"command":"run"}"#));
+        assert_ne!(shell, key("shell", r#"{"command":"inspect"}"#));
+        let name = "mcp__fixture__nap";
+        let args = r#"{"items":[{"x":1,"y":2}],"timeout":5}"#;
+        let mcp = key(name, args);
+        assert_eq!(mcp, key(name, r#"{ "timeout":5, "items":[{"y":2,"x":1}] }"#));
+        assert_ne!(mcp, key("mcp__other__nap", args));
+        assert_ne!(mcp, key(name, &args.replace('5', "6")));
+        assert!(retry_key("read_file", &Call::parse("{}")).is_none());
+    }
+
+    #[test]
+    fn mcp_status_follows_is_error_even_when_text_is_ambiguous() {
+        let name = "mcp__fixture__echo";
+        let call = Call::parse("{}");
+        for (is_error, text, expected) in [
+            (false, "MCP tool error: literal text", ToolStatus::Succeeded),
+            (true, "[redacted]", ToolStatus::Failed),
+        ] {
+            let (_, ok, _) = tool_summary(is_error, name, &call, text, None);
+            assert_eq!(tool_status(name, true, &Ok(text.into()), ok), expected);
+        }
+    }
+
+    #[test]
     fn load_mcp_tools_schema_is_valid_for_responses_api() {
         let def = load_mcp_tools_definition("Load MCP tools");
         let params = &def["function"]["parameters"];
@@ -4518,9 +4649,9 @@ mod tests {
         assert_eq!(budget_stage(59, 80), Some(BudgetStage::Remind));
         assert_eq!(budget_stage(60, 80), Some(BudgetStage::Block));
         assert_eq!(budget_stage(79, 80), Some(BudgetStage::Block));
-        // Below 32 the hard limit is disabled entirely.
-        assert_eq!(budget_stage(16, 16), None);
-        assert_eq!(budget_stage(31, 31), None);
+        assert_eq!(budget_stage(8, 16), Some(BudgetStage::Remind));
+        assert_eq!(budget_stage(12, 16), Some(BudgetStage::Block));
+        assert_eq!(budget_stage(2, 3), None);
         assert_eq!(budget_stage(16, 32), Some(BudgetStage::Remind));
         assert_eq!(budget_stage(24, 32), Some(BudgetStage::Block));
         // Overflow-safe for large limits.
@@ -4546,6 +4677,8 @@ mod tests {
         assert!(!shell("pytest -q tests/"));
         assert!(!shell("npm test"));
         assert!(!shell("python3 -m pytest x"));
+        assert!(!shell("python3 -m unittest test_probe"));
+        assert!(!shell("go build ./..."));
         assert!(!shell("cat a.rs > b.rs"));
         assert!(!shell("sed -i 's/a/b/' a.rs"));
         assert!(!shell("tee log.txt"));
@@ -5399,13 +5532,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whitespace_tool_id_is_rejected_before_execution() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("blank id").await.unwrap();
+        let task = start(&fixture.writable_engine(), &id, "blank id");
+        fixture.request().await.answer(json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":" \t ","type":"function","function":{"name":"write_file",
+                "arguments":r#"{"path":"unexpected","content":"x"}"#}}
+        ]}));
+        assert!(task.await.unwrap().unwrap_err().to_string().contains("missing tool call ID"));
+        assert!(!fixture.root.join("unexpected").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unknown_shell_blocks_new_ids_in_this_batch_and_turn_only() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("retry").await.unwrap();
+        let engine = fixture.engine(1, false)
+            .with_tools(Tools::new(&fixture.root, true, true).unwrap())
+            .with_permissions(Permissions { shell: Level::Allow, write: Level::Allow, ..Permissions::default() });
+        let command = "if [ -f attempts ]; then printf x >> attempts; else printf x > attempts; sleep 10; fi";
+        let shell = |id: &str, cmd: &str, timeout: u64| json!({"id":id,"type":"function","function":{
+            "name":"shell","arguments":json!({"command":cmd,"timeout_secs":timeout}).to_string()}});
+        let batch = |calls: Vec<Value>| json!({"role":"assistant","content":null,"tool_calls":calls});
+        let task = start(&engine, &id, "retry");
+        fixture.request().await.answer(batch(vec![shell("a", command, 1), shell("b", command, 2)]));
+        fixture.request().await.answer(batch(vec![shell("c", command, 3), shell("d", "cat attempts", 2)]));
+        let request = fixture.request().await;
+        let messages = request.body["messages"].as_array().unwrap();
+        let output = |id: &str| messages.iter().find(|m| m["tool_call_id"] == id).unwrap()["content"].as_str().unwrap();
+        assert!(output("a").contains("结果未知"));
+        for call in ["b", "c"] {
+            assert!(output(call).contains("[lyon guard]") && output(call).contains("副作用"));
+        }
+        assert_eq!(serde_json::from_str::<Value>(output("d")).unwrap()["stdout"], "x");
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+
+        let task = start(&engine, &id, "again");
+        fixture.request().await.answer(batch(vec![shell("e", command, 1)]));
+        fixture.request().await.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(fixture.root.join("attempts")).unwrap(), "xx");
+    }
+
+    #[tokio::test]
     async fn budget_gate_reminds_at_half_and_blocks_reads_at_three_quarters() {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("gate").await.unwrap();
         let engine = fixture.writable_engine().with_max_tool_calls(32);
         let task = start(&engine, &id, "gate");
-        // 32 single reads, then one more call that crosses the limit and starts the wrap-up.
+        // 24 reads, eight free refusals, then the independent loop breaker.
         for index in 0..33 {
             let request = fixture.request().await;
             request.answer(json!({"role":"assistant","content":null,
@@ -5468,7 +5647,7 @@ mod tests {
         assert_eq!(texts.len(), 28, "the batch over the limit never runs");
         assert!(texts[..24].iter().all(|t| t.contains("1: text")), "{:?}", &texts[18..28]);
         assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "{:?}", &texts[24..]);
-        assert!(texts[24].contains("已用 24/32") && texts[27].contains("已用 27/32"), "{} || {}", texts[24], texts[27]);
+        assert!(texts[24..].iter().all(|t| t.contains("已用 24/32")));
         // Only the 24 reads that ran are in the ledger.
         let wrap = final_request.body["messages"].as_array().unwrap().iter()
             .filter(|m| m["role"] == "user")
@@ -6020,7 +6199,7 @@ mod tests {
     async fn generation_read_cap_applies_inside_a_batch_and_allows_writes() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("generate").await.unwrap();
-        let mut engine = fixture.writable_engine();
+        let mut engine = fixture.writable_engine().with_max_tool_calls(2);
         engine.max_read_calls = Some(1);
         std::fs::write(fixture.root.join("a"), "input").unwrap();
         let task = start(&engine, &id, "generate");
@@ -7402,7 +7581,16 @@ mod tests {
         request.answer(answer("done"));
         task.await.unwrap().unwrap();
         assert!(!marker.exists());
-        let ends = tool_ends(&events.lock().unwrap());
+        let events = events.lock().unwrap();
+        for (id, status) in [("shell-1", "blocked"), ("read-1", "succeeded")] {
+            let mut pair = events.iter().filter(|e| e["call_id"] == id);
+            assert_eq!(pair.next().unwrap()["type"], "tool_start");
+            let end = pair.next().unwrap();
+            assert_eq!(end["type"], "tool_end");
+            assert_eq!(end["status"], status);
+            assert!(pair.next().is_none());
+        }
+        let ends = tool_ends(&events);
         assert_eq!(ends.len(), 2);
         assert_eq!(
             ends[0],

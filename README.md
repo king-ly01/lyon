@@ -1,4 +1,4 @@
-# Lyon 0.25.1
+# Lyon 0.26.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -15,6 +15,12 @@ Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`i
 | `3` | **忽略此版本**。发布更新版本后再提醒。如果当前版本低于发布说明中的 `min_version: X.Y.Z`，即使已忽略，也会再次提示「包含重要修复」。 |
 
 设置 `LYON_RUST_NO_UPDATE_CHECK=1` 可关闭启动检查。`CI` 非空时以及 `-p`、`--batch`、集群模式下都不会自动检查。仍可手动运行 `/update check` 或 `/update`。
+
+## 遥测与隐私
+
+遥测默认关闭，仅在显式设置 `LYON_TELEMETRY=1` 时启用。`LYON_TELEMETRY_URL` 只指定端点，不代表同意发送；仅允许 HTTPS，拒绝 HTTP，不跟随重定向。禁用设置优先：`LYON_NO_TELEMETRY`、`DO_NOT_TRACK` 或 `CI` 中任一设为 `1`、`true` 或 `yes` 时，即使已选择加入也不发送。
+
+每日后台遥测请求的 JSON 正文仅含 `install_id`（安装标识）、`app`（`lyon`）、`version`、`os` 和 `arch`，不发送提示词、路径或密钥。启动更新检查由 `LYON_RUST_NO_UPDATE_CHECK` 单独控制。
 
 ## 编译与运行
 
@@ -65,18 +71,26 @@ cargo test --locked
 
 新会话默认保存到 `$XDG_DATA_HOME/lyon-rust/sessions.db`，未设置时使用 `~/.local/share/lyon-rust/sessions.db`。用 `--store` 或 `LYON_RUST_STORE` 指定独立数据库。`-c` 选择当前目录最近的会话，`-s ID` 选择指定会话。重用会话会将该会话的上下文发送到当前选择的模型服务。
 
-`-r` 和 `--resume` 等同于 `--session`。`-p` 默认输出文本。`json` 成功时输出一个含 `type=result`、`session`、`text` 的对象。`stream-json` 按发生顺序每行输出一个事件，每个事件都含 `session`。错误写入标准错误，进程返回非零状态。
+`-r` 和 `--resume` 等同于 `--session`。`-p` 默认输出文本。`--output-format json` 输出一个 `type=result` 对象；`--output-format stream-json` 按发生顺序每行输出一个事件，每个事件都含 `session`，最后输出 `result`。回合出错时，错误写入标准错误，进程返回非零状态。
 
-模型服务返回非 2xx 时，最多读取 8 KiB 错误体，解析 OpenAI 风格的 `{"error":{"message","code","retryable"}}`。消息去掉控制字符、折叠空白、遮盖当前密钥并截断到 200 字符，`code` 只保留由字母、数字、`_`、`.`、`-` 组成的短标记，显示为 `model HTTP 503: individual weekly quota exhausted (quota_exhausted)`；错误体无法解析时显示 `model HTTP status 503`。429、502、503、504 自动重试，最多 2 次，间隔 500 ms 和 1000 ms；`retryable` 为 `false` 时不重试。`code` 为 `quota_exhausted`、`upstream_account_restricted`、`insufficient_quota`、`insufficient_balance`、`quota_exceeded`、`billing_hard_limit_reached`，或消息含 `quota exhausted`、`quota_exceeded`、`insufficient_quota`、`insufficient quota`、`upstream_account_restricted`、`account restricted` 时，按上游配额或账号受限处理：即使状态是 429 或 503 也立即停止重试，并按当前界面语言附加「上游配额或账号受限，请用 /models 切换备用模型」提示。实时界面状态栏显示「重试中 (1/2)」，`stream-json` 发出 `retry` 事件，Ctrl+C 取消重试等待。
+两种格式的 `result.ok=true` **只表示回合完成，不表示所有工具都成功**。`result.tools` 按本回合的工具调用结果分别计数：`succeeded`（成功）、`failed`（失败）、`blocked`（被阻止）、`unknown`（结果未知）。没有工具调用时四项均为 0。遇到 `unknown`，重试前须核实实际副作用。
+
+`--strict-verify` 仅可与 `-p` 一起使用，不改变 `result.ok` 的含义。启用后，回合成功完成且 `verification=PASS` 时进程才返回 0；其他验证结果均返回 1，即使 `ok=true`。引擎未启用验证时，结果为 `UNVERIFIED`。
+
+模型服务返回非 2xx 时，最多读取 8 KiB 错误体，解析 OpenAI 风格的 `{"error":{"message","code","retryable"}}`。消息去掉控制字符、折叠空白、遮盖当前密钥并截断到 200 字符，`code` 只保留由字母、数字、`_`、`.`、`-` 组成的短标记，显示为 `model HTTP 503: individual weekly quota exhausted (quota_exhausted)`；错误体无法解析时显示 `model HTTP status 503`。
+
+`LYON_MAX_RETRIES` 控制模型请求遇到 HTTP 429、502、503、504 瞬时错误时的重试次数（不含首次请求）。取值为 `0..6` 的整数，`0` 关闭重试，未设置、无效或越界时默认为 6。`Retry-After` 支持秒数或 HTTP 日期，换算出的等待时间上限为 30 秒，实际等待取该值与本地退避时间中的较大者。实时界面状态栏显示重试进度，`stream-json` 发出 `retry` 事件，Ctrl+C 取消重试等待。
+
+上述状态下，`retryable=false` 通常会阻止重试，但 `code` 为 `upstream_rate_limit_exceeded`、`rate_limit_exceeded`、`too_many_requests` 或 `overloaded` 时仍可在预算内重试。配额、余额或账号受限的判断优先：若 `code` 或消息包含 `quota_exhausted`、`insufficient_quota`、`insufficient_balance`、`upstream_account_restricted` 等信号，即使遇到限流也立即停止重试，并提示切换备用模型。
 
 | `type` | 字段 |
 |---|---|
 | `thinking` | `text` 是模型返回的思考增量。结束时 `text` 为空，`elapsed_ms` 是本次请求到首段正文或工具调用的耗时。 |
-| `retry` | 自动重试前发出。`attempt` 从 1 开始，`max` 为 2，`reason` 是已过滤的错误摘要。 |
-| `tool_start` | `name` 是工具名，`title` 是开始时显示的摘要。 |
-| `tool_end` | `name`、`ok`、`elapsed_ms`、`summary` 和预览行数组 `preview`。 |
+| `retry` | 自动重试前发出。`attempt` 从 1 开始，`retry.max` 为 `LYON_MAX_RETRIES` 的生效值，`reason` 是已过滤的错误摘要。 |
+| `tool_start` | `call_id` 用于关联同一次调用的结束事件，`name` 是工具名，`title` 是开始时显示的摘要。 |
+| `tool_end` | `call_id` 对应开始事件。`tool_end.status` 是本次调用的结果：`succeeded`、`failed`、`blocked` 或 `unknown`。另含 `name`、`ok`、`elapsed_ms`、`summary` 和预览行数组 `preview`。 |
 | `delta` | `text` 是回复增量，可能包括调用工具前的过渡语。 |
-| `result` | `text` 只含最终回答。脚本如果只需要答案，请读取这条事件。 |
+| `result` | `ok` 表示回合是否完成，`verification` 是引擎验证结果，`tools` 汇总工具调用计数，`text` 只含最终回答。 |
 
 也可以创建 `$XDG_CONFIG_HOME/lyon-rust/profiles.json`（默认 `~/.config/lyon-rust/profiles.json`）：
 
@@ -97,6 +111,8 @@ cargo test --locked
 
 `--runtime-info` 离线显示版本、模型、配置协议 `api`、执行器与 Shell、权限策略、沙箱、验证选项和视觉实测状态。它不请求模型、不读取密钥文件、不验证认证状态，也不输出端点、目录、环境变量或原始配置。`--mode plan` 下写入、Shell、联网和 MCP 均显示为 `deny`。权限级别不是操作成功的保证；非交互运行仍需显式授权。
 
+`--runtime-info` 中，`sandbox` 是生效策略，`sandbox_backend` 是对应后端。`sandbox_assurance` 按后端分级：`off` 为 `DISABLED`（已关闭），`unavailable` 为 `UNAVAILABLE`（不可用），其余均为 `PARTIAL`（仅部分隔离），不保证完全隔离。
+
 `--list-models --probe` 只检查模型列表。加 `--vision` 改为对每个已配置的 profile 发送一张现场生成的随机六位数字 PNG（最多 4 并发，每项限时 30 秒，可能计费），不上传工作区文件。答案不写入文字提示；只有完整读对才是 `vision=verified`，仅返回 200、接受图片或自称能识图都不算通过。`json` 输出数组，`stream-json` 每行一个对象。
 
 实测记录单独保存在数据目录的 `vision_probe.json`，按配置名、模型、端点和协议的组合摘要隔离，有效期 24 小时。显式盲测始终重测。若 Responses 回退至 Chat，只记录 Chat 的识图结果。`--runtime-info` 查询 `--vision-model`（未指定则为主模型）对应的缓存。`vision_tested` 表示拿到了可判定的回答，`vision_verified` 仅在答对时为真；`mismatch` 代表回答不匹配，`timeout`、`error`、`unknown` 分别表示超时、请求失败、没有有效记录。失败不证明模型不能识图，读对数字也不保证能胜任画面评审。
@@ -113,7 +129,9 @@ cargo test --locked
 
 `lyon -p "任务"` 启动时在 stderr 打印会话 ID。中断后在同一工作区运行 `lyon -s <ID> -p "继续"`，或用 `lyon -c -p "继续"` 恢复最近会话。工具批次执行后保存检查点；中断时仍在执行的外部操作应先核对结果。`--fallback-model a,b` 或 profile 的 `"fallback":["a","b"]` 可在配额耗尽或连续连接失败时按顺序接管同一会话。
 
-`--max-tool-calls` 默认 256，范围 16–2000。可执行修改的任务在上限至少为 32 时，若尚无写入，过半提醒、到 75% 暂停只读探索；最后两次留给写入、验证和清理。`lyon --allow-write --max-read-calls 0 -p "生成 hello.txt，内容为 hello"` 可跳过只读探索；该开关不授予权限。超过 400 行的文本默认先返回大纲，可指定行号或 `full=true`。
+`--max-tool-calls` 默认 256，范围 1–2000。可执行修改的任务从 4 次预算起，尚无写入时过半提醒、到 75% 暂停只读探索；最后两次留给写入、验证和清理。代码验收中已修改且可用 Shell 时，最后一次优先留给测试或构建。预算拦截不扣执行额度，但保留调用 ID，单轮第 9 次预算拦截触发收尾。`lyon --allow-write --max-read-calls 0 -p "生成 hello.txt，内容为 hello"` 可跳过只读探索；该开关不授予权限。超过 400 行的文本默认先返回大纲，可指定行号或 `full=true`。
+
+`-p` 因工具上限、步数上限、反复拦截或预算拦截后未恢复而停止，即使生成了总结也返回非零，JSON `result.ok=false`，`stop_reason` 分别为 `tool_limit`、`step_limit`、`guard_limit`、`budget_guard`。正常用完最后一次并完成回合不是超限。业务验收仍看 `verification` 和 `--strict-verify`。
 
 流式模型请求默认最多等待 120 秒接收响应头，之后每收到一块数据就重新计时，限制的是相邻数据块之间的等待时间，不是整个请求的总时长。Kimi 等模型处理长请求时若迟迟未返回响应头，可设置 `LYON_MODEL_IDLE_SECS=300`。取值为 1–3600 的整数秒，未设置、无效或越界时使用默认值 120 秒。连接超时仍为 12 秒；此设置不影响模型列表、探测或纯思考限时。
 
@@ -196,7 +214,9 @@ cargo test --locked
 | `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
 | `off` | 显式关闭 Shell 文件系统限制。 |
 
-Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 起可限制截断文件。macOS 使用 Seatbelt，`read-only` 还禁止网络访问。Linux 和 macOS 的 `workspace-write` 不限制网络。沙箱初始化失败时，Lyon 拒绝启动命令。Windows Job Object 只能管理进程树，因此 Windows 上使用 Shell 需显式设置 `"sandbox": "off"`。
+- **Windows**：`workspace-write` 和 `read-only` 下拒绝启动受限 Shell。Job Object 只能管理进程树，不能限制文件写入。只有显式设置 `"sandbox": "off"` 且获得 Shell 权限后才能启动命令。
+- **Linux**：受限 Shell 要求 Landlock ABI >= 3，才能限制文件截断。Landlock 不可用或 ABI 过低时尝试 `bwrap`（Bubblewrap）；无法建立沙箱就拒绝启动，不会自动切换到 `off`。这两种受限模式都**不保证断网**，不要把 `read-only` 当作网络隔离。
+- **macOS**：使用 Seatbelt，`read-only` 还禁止网络访问，`workspace-write` 不限制网络。沙箱初始化失败时拒绝启动命令。
 
 `-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--yolo` 是 `--dangerously-skip-permissions` 的别名，仅本进程生效，不写入权限配置、不关闭沙箱，`--mode plan` 仍为只读。该选项把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。
 
@@ -206,6 +226,8 @@ Linux 使用 Landlock。ABI 2 起可控制跨目录重命名和链接，ABI 3 �
 | `--allow-write` | 包含读取。`write_file` 逐级创建目录并原子写入。`edit_file` 接受一组 `target` 和 `replacement` 或最多 256 项的 `edits` 数组；依次匹配，每个目标必须唯一，任一失败则整批不写入。`remember` 保存项目记忆。 |
 | `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。写入范围由 `sandbox` 单独控制。 |
 | `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
+
+`shell` 超时后，同一轮内再次请求相同命令会被拦截，即使更换调用 ID 或调整 `timeout_secs` 也不会重跑。防重不跨轮，不识别改写后的等价命令，也不会回滚超时前已产生的副作用。
 
 文件工具以工作目录描述符为根，拒绝上级目录、符号链接穿越和硬链接写入。`--add-dir PATH` 可重复，隐含 `--allow-read`。附加目录经 `openat` 和 `NOFOLLOW` 逐级打开。通过 `@别名/相对路径` 或附加目录的绝对路径访问，别名取目录名。`apply_patch` 不接受附加目录。`/add-dir PATH` 在会话中追加，`/add-dir` 列出，`/cd` 切换后附加目录保留。未知别名、`..` 穿越和别名冲突都被拒绝。普通文件读取上限 256 KiB，写入上限 1 MiB。搜索跳过 `.git`、`target` 和 `node_modules`，最多扫描 5 万项、递归 64 层。内容搜索跳过二进制和大于 1 MiB 的文件。独立批量工作区不共享项目记忆。
 
@@ -317,7 +339,9 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 
 配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。Lyon 按约 4 个 ASCII 字符或 1 个非 ASCII 字符折算 1 个 token。`--compact-bytes` 默认 196608，约为 49152 个 token，0 关闭自动压缩。单条长文本超过 32 KiB 时只保存头尾。Shell 分别裁剪标准输出和错误输出。委派结果按子任务分配约 64 KiB 总文本预算，保留数组顺序。回合内摘要失败时，Lyon 在模型请求中缩短旧工具输出，保留最近一组调用和结果并继续回答。
 
-写文件、Shell、后台任务、可写委派和 MCP 等工具执行前，Lyon 向会话库 `tool_wal` 写入 `running`，完成后记录 `ok` 或 `error`。日志只保留调用标识、工具名和参数、结果的大小。会话提交时同步清除日志。进程意外退出后，重新加载会话会写入一条恢复说明。`running` 表示结果未知，重试前需核对实际状态。
+写文件、截图（`screenshot`）、Shell、后台任务、可写委派和 MCP 等操作纳入工具预写日志（WAL）。执行前，Lyon 在会话库 `tool_wal` 中记录 `running`，随后更新调用状态。日志记录调用标识、工具名、状态以及参数和结果的大小。会话提交时同步清除日志。
+
+进程意外退出后，重新加载会话会写入恢复说明。遗留的 `running` 或 `unknown` 都表示结果无法确认，不代表操作未执行。**重试前须核实副作用**，例如检查截图文件是否已生成、文件是否已修改，或外部任务是否已经启动。
 
 `/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
 
@@ -336,7 +360,7 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 - 文件安全：Unix 以目录描述符为根，`openat` + `NOFOLLOW` 逐级打开，目录列表也经描述符读取；Windows 先 `canonicalize`，再对每一级用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并检查句柄，符号链接、junction 与其他 reparse point 一律拒绝，普通文件还要求单个硬链接（`GetFileInformationByHandle`）。Windows 上中间各级是先按路径检查再使用，检查与使用之间的间隙没有消除，不如 Unix 的描述符逐级打开严密。配置写入都是临时文件 + 原子替换。
 - 进程：Unix 下 shell、钩子、MCP 服务和 `/plugins` 在自己的进程组里运行，结束时整组结束；Windows 把每个子进程放进 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），Lyon 退出或结束任务时整棵进程树一起结束，Job Object 创建失败时退回只结束直接子进程（`kill_on_drop`）。子进程带 `CREATE_NEW_PROCESS_GROUP`，避免 Ctrl+C 直接传给它。
 - 路径显示：Windows 的 verbatim 路径在状态栏、欢迎行、`/settings`、`/permissions`、`/debug` 等处去掉系统前缀，`\\?\C:\dir` 显示为 `C:\dir`，`\\?\UNC\server\share\dir` 显示为 `\\server\share\dir`。
-- Shell：`shell` 工具与钩子在 Unix 走 `/bin/sh -c`，在 Windows 走 `cmd.exe /C`（PATH 只含 System32），命令语法按平台写。
+- Shell：`shell` 工具与钩子在 Unix 走 `/bin/sh -c`，在 Windows 走 `cmd.exe /C`（PATH 只含 System32）。Windows 上的 `shell` 工具仅在显式关闭沙箱且已获授权时可用，见 [Shell 写入范围](#shell-写入范围)。
 - `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
 - 剪贴板 `/copy`：macOS `pbcopy`，Linux `wl-copy`、`xclip`、`xsel`，Windows `clip.exe`，都没有时回退 OSC 52。
 - 配置与数据目录：Linux 遵循 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`（否则 `~/.config/lyon-rust`、`~/.local/share/lyon-rust`）；macOS 同 Linux（`HOME` 下同样路径）；Windows 为 `%APPDATA%\lyon-rust` 与 `%LOCALAPPDATA%\lyon-rust`。Windows 上的 `%APPDATA%` 等目录按用户配置文件私有，不再额外设置权限位。

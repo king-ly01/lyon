@@ -1,4 +1,11 @@
 //! Kernel policies shared by shell and background_run.
+//!
+//! A non-off policy is enforced by exactly one backend chosen per host: Landlock on
+//! kernels with ABI 3 or newer, bubblewrap where Landlock is missing or too old, Seatbelt
+//! on macOS. Windows has no backend that confines reads or writes to a directory, so
+//! every non-off policy refuses to run there and only `off` launches the plain shell.
+//! [`SandboxPolicy::backend`] names the decision [`SandboxPolicy::shell`] acts on, so a
+//! status line never reports a backend that will not be used.
 use crate::{
     Result,
     platform::{self, Dir},
@@ -18,6 +25,12 @@ pub enum SandboxPolicy {
 
 type Root<'a> = (&'a Path, &'a Dir);
 
+/// Why nothing is enforced on Windows: a restricted token drops privileges but leaves
+/// every directory the user can write reachable, so it is not directory isolation and is
+/// neither probed nor applied.
+#[cfg(windows)]
+const WINDOWS_REASON: &str = "Windows has no backend that confines reads or writes to the workspace; a restricted token is not directory isolation";
+
 impl SandboxPolicy {
     pub fn label(self) -> &'static str {
         match self {
@@ -27,36 +40,63 @@ impl SandboxPolicy {
         }
     }
 
+    /// The backend enforcing this policy on this host: `off`, `unavailable`, `seatbelt`,
+    /// `landlock` or `bwrap`. A stable name for runtime diagnostics, never a translated
+    /// string, and the same decision [`Self::shell`] makes.
+    pub fn backend(self) -> &'static str {
+        self.enforced_by().unwrap_or("unavailable")
+    }
+
     pub fn status(self) -> String {
-        if self == Self::Off {
+        let backend = match self.enforced_by() {
+            Ok(backend) => backend,
+            Err(reason) => return format!("{} ({reason})", crate::t!("{} 不可用", "sandbox")),
+        };
+        if backend == "off" {
             return "off".into();
         }
         #[cfg(target_os = "linux")]
-        return match linux::abi() {
-            Ok(Some(_)) => format!("landlock ({})", self.label()),
-            Ok(None) if linux::bwrap().is_some() => format!("bwrap ({})", self.label()),
-            Ok(None) => crate::t!("{} 不可用", "landlock/bwrap"),
-            Err(e) => format!("landlock: {e}"),
-        };
-        #[cfg(target_os = "macos")]
-        return if Path::new(SANDBOX_EXEC).is_file() {
-            format!("seatbelt ({})", self.label())
-        } else {
-            crate::t!("{} 不可用", "seatbelt")
-        };
-        #[cfg(windows)]
-        return if windows_sandbox::available() {
-            format!("windows-job-probe ({}; no fs acl)", self.label())
-        } else {
-            crate::t!("{} 不可用", "windows-restricted-token")
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        "off".into()
+        if backend == "landlock" {
+            return match linux::abi() {
+                Ok(Some(abi)) => format!("landlock ({}), ABI {abi}", self.label()),
+                _ => format!("landlock ({})", self.label()),
+            };
+        }
+        format!("{backend} ({})", self.label())
     }
 
+    /// The backend that enforces this policy, or the refusal that replaces it.
+    fn enforced_by(self) -> Result<&'static str> {
+        if self == Self::Off {
+            return Ok("off");
+        }
+        #[cfg(target_os = "linux")]
+        return Ok(linux::select().map_err(Self::refusal)?.backend());
+        #[cfg(target_os = "macos")]
+        return if Path::new(SANDBOX_EXEC).is_file() {
+            Ok("seatbelt")
+        } else {
+            Err(Self::refusal("sandbox-exec is not installed"))
+        };
+        #[cfg(windows)]
+        return Err(Self::refusal(WINDOWS_REASON));
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        Err(Self::refusal("no filesystem sandbox backend exists on this platform"))
+    }
+
+    /// The one refusal every non-off policy without a backend returns.
+    fn refusal(reason: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
+            "{} ({reason})",
+            crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。")
+        )
+        .into()
+    }
+
+    /// Whether Landlock ABI [`linux::MIN_ABI`] or newer is what enforces policies here.
     #[cfg(all(test, target_os = "linux"))]
     pub fn landlock_available() -> bool {
-        linux::abi().unwrap().is_some()
+        matches!(linux::select(), Ok(linux::Selected::Landlock(_)))
     }
 
     pub(crate) fn shell<'a>(
@@ -65,56 +105,41 @@ impl SandboxPolicy {
         root: Root<'a>,
         extra: impl Iterator<Item = Root<'a>>,
     ) -> Result<Command> {
-        if self != Self::Off {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let roots: Vec<_> = std::iter::once(root).chain(extra).collect();
-                for &(path, dir) in &roots {
-                    let current = std::fs::symlink_metadata(path)?;
-                    let pinned = dir.handle().metadata()?;
-                    if !current.is_dir()
-                        || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
-                    {
-                        return Err(crate::t!("沙箱目录已更换").into());
-                    }
-                }
-                #[cfg(target_os = "linux")]
+        if self == Self::Off {
+            let mut command = platform::shell_command(text);
+            command.current_dir(root.0);
+            return Ok(command);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let roots: Vec<_> = std::iter::once(root).chain(extra).collect();
+            for &(path, dir) in &roots {
+                let current = std::fs::symlink_metadata(path)?;
+                let pinned = dir.handle().metadata()?;
+                if !current.is_dir()
+                    || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino())
                 {
-                    let abi = linux::abi()?;
-                    if abi.is_none() && let Some(bin) = linux::bwrap() {
-                        return linux::wrapped(bin, text, self, &roots);
-                    }
-                    return linux::shell(text, self, &roots, linux::required_abi(abi)?);
+                    return Err(crate::t!("沙箱目录已更换").into());
                 }
-                #[cfg(target_os = "macos")]
+            }
+            #[cfg(target_os = "linux")]
+            return match linux::select().map_err(Self::refusal)? {
+                linux::Selected::Landlock(abi) => linux::shell(text, self, &roots, abi),
+                linux::Selected::Bwrap(bin) => linux::wrapped(bin, text, self, &roots),
+            };
+            #[cfg(target_os = "macos")]
+            {
+                self.enforced_by()?;
                 return mac_shell(text, self, &roots);
             }
-            #[cfg(windows)]
-            {
-                let _ = extra;
-                if self == Self::ReadOnly {
-                    return Err(crate::t!(
-                        "Windows 只读文件系统沙箱暂不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
-                    )
-                    .into());
-                }
-                windows_sandbox::ensure_available()?;
-                let mut command = platform::shell_command(text);
-                command.current_dir(root.0);
-                return Ok(command);
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            {
-                let _ = extra;
-                return Err(
-                    crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。").into(),
-                );
-            }
         }
-        let mut command = platform::shell_command(text);
-        command.current_dir(root.0);
-        Ok(command)
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (root, extra);
+            self.enforced_by()
+                .map(|_| unreachable!("only Off runs without a backend on this platform"))
+        }
     }
 }
 
@@ -177,12 +202,79 @@ mod linux {
         io,
         os::{
             fd::{AsRawFd, FromRawFd, OwnedFd},
-            unix::{fs::OpenOptionsExt, process::CommandExt},
+            unix::{
+                fs::{MetadataExt, OpenOptionsExt},
+                process::CommandExt,
+            },
         },
+        sync::OnceLock,
     };
 
+    /// The lowest Landlock ABI treated as complete write protection: REFER (ABI 2)
+    /// closes rename and link across directories and TRUNCATE (ABI 3) closes
+    /// truncate(2) and O_TRUNC. Below it a policy would be reported as enforced while
+    /// those writes stay open, so bubblewrap is used instead or the command refused.
+    pub(super) const MIN_ABI: u32 = 3;
+
+    const BWRAP_PATHS: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
+
+    /// What enforces a non-off policy on this kernel.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Selected {
+        Landlock(u32),
+        Bwrap(&'static str),
+    }
+
+    impl Selected {
+        pub(super) fn backend(&self) -> &'static str {
+            match self {
+                Self::Landlock(_) => "landlock",
+                Self::Bwrap(_) => "bwrap",
+            }
+        }
+    }
+
+    /// One decision for `backend()`, `status()` and `shell()`.
+    pub(super) fn select() -> std::result::Result<Selected, String> {
+        choose(abi(), bwrap)
+    }
+
+    /// Landlock when the kernel has every access the policy handles, else a bubblewrap
+    /// that can really build the namespace, else a refusal naming both gaps.
+    fn choose(
+        landlock: io::Result<Option<u32>>,
+        bwrap: impl FnOnce() -> Option<&'static str>,
+    ) -> std::result::Result<Selected, String> {
+        const NO_BWRAP: &str = ", and bubblewrap cannot build its namespace here";
+        match landlock {
+            Ok(Some(version)) if version >= MIN_ABI => Ok(Selected::Landlock(version)),
+            Ok(Some(version)) => bwrap().map(Selected::Bwrap).ok_or_else(|| {
+                format!("landlock ABI {version} < {MIN_ABI} would leave truncate and refer unconfined{NO_BWRAP}")
+            }),
+            Ok(None) => bwrap()
+                .map(Selected::Bwrap)
+                .ok_or_else(|| format!("landlock is not enabled on this kernel{NO_BWRAP}")),
+            Err(error) => bwrap()
+                .map(Selected::Bwrap)
+                .ok_or_else(|| format!("landlock: {error}{NO_BWRAP}")),
+        }
+    }
+
+    /// A bubblewrap that can build the namespace here, or None. The binary existing
+    /// proves nothing: unprivileged user namespaces may be refused (AppArmor on Ubuntu
+    /// 24.04, containers) and bwrap then exits before running anything. The probe runs
+    /// the argv a read-only shell gets, so its answer is the shell's. The answer cannot
+    /// change within a process and is made once.
     pub(super) fn bwrap() -> Option<&'static str> {
-        ["/usr/bin/bwrap", "/bin/bwrap"].into_iter().find(|p| Path::new(p).is_file())
+        static USABLE: OnceLock<Option<&'static str>> = OnceLock::new();
+        *USABLE.get_or_init(|| {
+            let bin = BWRAP_PATHS.into_iter().find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            })?;
+            let root = platform::open_absolute_dir(Path::new("/")).ok()?;
+            let mut probe = wrapped(bin, "exit 0", SandboxPolicy::ReadOnly, &[(Path::new("/"), &root)]).ok()?;
+            probe.output().ok()?.status.success().then_some(bin)
+        })
     }
 
     pub(super) fn wrapped(bin: &str, text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Command> {
@@ -222,11 +314,6 @@ mod linux {
     }
 
     const VERSION: u32 = 1;
-    pub(super) fn required_abi(abi: Option<u32>) -> Result<u32> {
-        abi.ok_or_else(|| {
-            crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。").into()
-        })
-    }
     const PATH_BENEATH: u32 = 1;
     const WRITE_FILE: u64 = 1 << 1;
     const READ_EXEC: u64 = (1 << 0) | (1 << 2) | (1 << 3);
@@ -344,98 +431,241 @@ mod linux {
         Ok(command)
     }
 
-    #[test]
-    fn filesystem_bits_by_abi() {
-        assert!(
-            required_abi(None)
-                .unwrap_err()
-                .to_string()
-                .contains("sandbox: off")
-        );
-        assert_eq!(required_abi(Some(4)).unwrap(), 4);
-        assert_eq!(
-            [1, 2, 3, 4, 5].map(handled),
-            [0x1fff, 0x3fff, 0x7fff, 0x7fff, 0x7fff]
-        );
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            path::PathBuf,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        /// A fresh directory below the system temp directory, opened the way the shell
+        /// tool opens a workspace.
+        fn temp_root(tag: &str) -> (PathBuf, Dir) {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lyon-sbx-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            let dir = platform::open_absolute_dir(&path).unwrap();
+            (path, dir)
+        }
+
+        fn run(command: &mut Command) -> (bool, String) {
+            let output = command.output().unwrap();
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            (output.status.success(), text)
+        }
+
+        #[test]
+        fn backend_by_landlock_abi_and_bwrap() {
+            let enosys = || Err(io::Error::from_raw_os_error(libc::ENOSYS));
+            let bwrap = || Some("/usr/bin/bwrap");
+            assert_eq!(choose(Ok(Some(3)), bwrap), Ok(Selected::Landlock(3)));
+            assert_eq!(choose(Ok(Some(4)), bwrap), Ok(Selected::Landlock(4)));
+            assert_eq!(choose(Ok(Some(2)), bwrap), Ok(Selected::Bwrap("/usr/bin/bwrap")));
+            assert_eq!(choose(Ok(None), bwrap), Ok(Selected::Bwrap("/usr/bin/bwrap")));
+            assert_eq!(choose(enosys(), bwrap), Ok(Selected::Bwrap("/usr/bin/bwrap")));
+            // Landlock below ABI 3, disabled or broken, with no usable bubblewrap: refused.
+            for (landlock, gap) in [
+                (Ok(Some(1u32)), "landlock ABI 1 < 3"),
+                (Ok(Some(2u32)), "landlock ABI 2 < 3"),
+                (Ok(None), "landlock is not enabled"),
+                (enosys(), "landlock: "),
+            ] {
+                let refusal = choose(landlock, || None).unwrap_err();
+                assert!(
+                    refusal.contains(gap) && refusal.contains("bubblewrap"),
+                    "{refusal}"
+                );
+            }
+            assert_eq!(
+                [1, 2, 3, 4, 5].map(handled),
+                [0x1fff, 0x3fff, 0x7fff, 0x7fff, 0x7fff]
+            );
+        }
+
+        #[test]
+        fn refusal_names_the_way_out_and_the_gap() {
+            let text = SandboxPolicy::refusal("landlock ABI 2 < 3").to_string();
+            assert!(
+                text.contains("sandbox: off") && text.contains("landlock ABI 2 < 3"),
+                "{text}"
+            );
+            assert_eq!(SandboxPolicy::Off.backend(), "off");
+            assert_eq!(SandboxPolicy::Off.status(), "off");
+        }
+
+        /// `backend()`, `status()` and `shell()` are three views of one decision.
+        #[test]
+        fn backend_status_and_shell_agree_on_this_kernel() {
+            for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
+                let (path, dir) = temp_root("agree");
+                let result = policy.shell("exit 0", (&path, &dir), std::iter::empty());
+                match policy.backend() {
+                    "landlock" | "bwrap" => assert!(result.is_ok(), "{policy:?}: {result:?}"),
+                    "unavailable" => {
+                        let error = result.err().expect("refused without a backend");
+                        assert!(error.to_string().contains("sandbox: off"), "{error}");
+                    }
+                    other => panic!("unexpected backend {other}"),
+                }
+                let status = policy.status();
+                assert!(status.contains(policy.label()), "{status}");
+                if policy.backend() == "landlock" {
+                    assert!(status.contains("ABI "), "{status}");
+                }
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+
+        /// The kernel enforces the policy for real: writes inside the workspace and
+        /// the extra roots succeed, nothing else is writable, and truncate and rename
+        /// across the boundary (the accesses ABI 3 and 2 added) are denied too.
+        #[test]
+        fn landlock_boundary_on_this_kernel() {
+            if !SandboxPolicy::landlock_available() {
+                eprintln!("skipping: Landlock ABI {MIN_ABI} does not enforce policies here");
+                return;
+            }
+            let (ws, ws_dir) = temp_root("ll-ws");
+            let (outside, _) = temp_root("ll-outside");
+            let (extra, extra_dir) = temp_root("ll-extra");
+            let shell = |policy: SandboxPolicy, text: String| {
+                let mut command = policy
+                    .shell(&text, (&ws, &ws_dir), std::iter::empty())
+                    .unwrap();
+                run(&mut command)
+            };
+            let outside_file = |name: &str| outside.join(name).display().to_string();
+
+            let (ok, output) = shell(SandboxPolicy::WorkspaceWrite, "echo ok > inside.txt".into());
+            assert!(ok, "{output}");
+            assert_eq!(std::fs::read_to_string(ws.join("inside.txt")).unwrap(), "ok\n");
+
+            let (ok, output) = shell(
+                SandboxPolicy::WorkspaceWrite,
+                format!("echo pwn > {}", outside_file("pwn.txt")),
+            );
+            assert!(!ok && output.contains("Permission denied"), "{output}");
+            assert!(!outside.join("pwn.txt").exists());
+
+            let seed = outside.join("seed.txt");
+            std::fs::write(&seed, "keep\n").unwrap();
+            let (ok, output) = shell(
+                SandboxPolicy::WorkspaceWrite,
+                format!("truncate -s 0 {}", seed.display()),
+            );
+            assert!(!ok && output.contains("Permission denied"), "{output}");
+            assert_eq!(std::fs::read_to_string(&seed).unwrap(), "keep\n");
+            let (ok, _) = shell(
+                SandboxPolicy::WorkspaceWrite,
+                format!("mv {} {}", seed.display(), ws.join("stolen.txt").display()),
+            );
+            assert!(!ok);
+            assert!(seed.exists() && !ws.join("stolen.txt").exists());
+
+            let mut command = SandboxPolicy::WorkspaceWrite
+                .shell(
+                    &format!(
+                        "echo ok > '{}'",
+                        extra.join("extra.txt").to_str().unwrap().replace('\'', "'\\''")
+                    ),
+                    (&ws, &ws_dir),
+                    Some((extra.as_path(), &extra_dir)).into_iter(),
+                )
+                .unwrap();
+            let (ok, output) = run(&mut command);
+            assert!(ok, "{output}");
+            assert!(extra.join("extra.txt").exists());
+
+            let (ok, output) = shell(SandboxPolicy::ReadOnly, "echo pwn > inside.txt".into());
+            assert!(!ok && output.contains("Permission denied"), "{output}");
+            assert_eq!(std::fs::read_to_string(ws.join("inside.txt")).unwrap(), "ok\n");
+            let (ok, output) = shell(SandboxPolicy::ReadOnly, "cat inside.txt".into());
+            assert!(ok && output.contains("ok"), "{output}");
+
+            let (ok, output) = shell(SandboxPolicy::Off, format!("echo ok > {}", outside_file("off.txt")));
+            assert!(ok, "{output}");
+            assert!(outside.join("off.txt").exists());
+
+            for path in [ws, outside, extra] {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+
+        /// With a bubblewrap that can build namespaces, the argv a kernel without
+        /// Landlock gets confines writes the same way. Skipped where user namespaces are
+        /// refused (AppArmor on Ubuntu 24.04, containers) unless LYON_RUST_REQUIRE_BWRAP
+        /// is set, which CI uses to make that gap a failure.
+        #[test]
+        fn bwrap_boundary_when_namespaces_are_allowed() {
+            let Some(bin) = bwrap() else {
+                if std::env::var_os("LYON_RUST_REQUIRE_BWRAP").is_some() {
+                    panic!("bubblewrap cannot build its namespace here and CI requires it");
+                }
+                eprintln!("skipping: no bubblewrap can build its namespace on this host");
+                return;
+            };
+            let (ws, ws_dir) = temp_root("bwrap-ws");
+            let (outside, _) = temp_root("bwrap-outside");
+            let roots = [(ws.as_path(), &ws_dir)];
+            let shell = |policy: SandboxPolicy, text: String| {
+                run(&mut wrapped(bin, &text, policy, &roots).unwrap())
+            };
+
+            let (ok, output) = shell(SandboxPolicy::WorkspaceWrite, "echo ok > inside.txt".into());
+            assert!(ok, "{output}");
+            assert!(ws.join("inside.txt").exists());
+            let (ok, _) = shell(
+                SandboxPolicy::WorkspaceWrite,
+                format!("echo pwn > {}", outside.join("pwn.txt").display()),
+            );
+            assert!(!ok);
+            assert!(!outside.join("pwn.txt").exists());
+            let (ok, _) = shell(SandboxPolicy::ReadOnly, "echo pwn > ro.txt".into());
+            assert!(!ok);
+            assert!(!ws.join("ro.txt").exists());
+
+            let _ = std::fs::remove_dir_all(ws);
+            let _ = std::fs::remove_dir_all(outside);
+        }
     }
 }
 
-#[cfg(windows)]
-mod windows_sandbox {
-    use crate::Result;
-    use std::ffi::c_void;
+/// Windows refuses every restricted policy before anything is spawned; only `off`
+/// launches the plain shell.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
 
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_DUPLICATE: u32 = 0x0002;
-    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
-    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
-    const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn OpenProcessToken(
-            process_handle: *mut c_void,
-            desired_access: u32,
-            token_handle: *mut *mut c_void,
-        ) -> i32;
-        fn CreateRestrictedToken(
-            existing_token_handle: *mut c_void,
-            flags: u32,
-            disable_sid_count: u32,
-            sids_to_disable: *const c_void,
-            delete_privilege_count: u32,
-            privileges_to_delete: *const c_void,
-            restricted_sid_count: u32,
-            sids_to_restrict: *const c_void,
-            new_token_handle: *mut *mut c_void,
-        ) -> i32;
-    }
-
-    pub(super) fn available() -> bool {
-        let mut token: *mut c_void = std::ptr::null_mut();
-        let mut restricted: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            let ok_open = OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
-                &mut token,
+    #[test]
+    fn restricted_policies_are_refused_and_off_runs() {
+        let path = std::env::temp_dir().join(format!("lyon-sbx-win-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let root = platform::open_absolute_dir(&path).unwrap();
+        for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::ReadOnly] {
+            assert_eq!(policy.backend(), "unavailable");
+            let error = policy
+                .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+                .err()
+                .expect("refused");
+            let error = error.to_string();
+            assert!(
+                error.contains("sandbox: off") && error.contains("Windows"),
+                "{error}"
             );
-            if ok_open == 0 || token.is_null() {
-                return false;
-            }
-            let ok_restrict = CreateRestrictedToken(
-                token,
-                DISABLE_MAX_PRIVILEGE,
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                &mut restricted,
-            );
-            if !restricted.is_null() {
-                CloseHandle(restricted);
-            }
-            CloseHandle(token);
-            ok_restrict != 0
+            assert!(!path.join("marker.txt").exists(), "{policy:?} started a command");
         }
-    }
-
-    pub(super) fn ensure_available() -> Result<()> {
-        if available() {
-            Ok(())
-        } else {
-            Err(crate::t!(
-                "Windows 受限令牌沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。"
-            )
-            .into())
-        }
+        let mut command = SandboxPolicy::Off
+            .shell("echo ran> marker.txt", (&path, &root), std::iter::empty())
+            .unwrap();
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read_to_string(path.join("marker.txt")).unwrap().trim(), "ran");
+        let _ = std::fs::remove_dir_all(&path);
     }
 }

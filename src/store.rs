@@ -1,6 +1,7 @@
 use crate::{
     Result,
     platform::{Dir, Refusal, refusal},
+    progress::ToolStatus,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -483,14 +484,16 @@ impl Store {
     /// Pins or unpins a session; the file is replaced atomically and a repeated call
     /// changes nothing.
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
-        let mut set = read_pinned(&self.dirfd)?;
+        let dir = self.dirfd.reopen()?;
+        let _lock = dir.lock()?;
+        let mut set = read_pinned(&dir)?;
         let changed = if pinned {
             set.insert(id.to_owned())
         } else {
             set.remove(id)
         };
         if changed {
-            write_pinned(&self.dirfd, &set)?;
+            write_pinned(&dir, &set)?;
         }
         Ok(())
     }
@@ -588,19 +591,20 @@ impl Store {
         &self,
         revision: &Revision,
         row: i64,
-        ok: bool,
+        status: ToolStatus,
         bytes: usize,
     ) -> Result<()> {
+        let status = match status {
+            ToolStatus::Succeeded => "ok",
+            ToolStatus::Failed => "error",
+            ToolStatus::Blocked | ToolStatus::Unknown => status.as_str(),
+        };
         let journal = revision.journal.clone();
         self.blocking(move |db, _| {
             let _guard = journal;
             let changed = db.execute(
                 "UPDATE tool_wal SET status=?1,result_summary=?2 WHERE rowid=?3",
-                params![
-                    if ok { "ok" } else { "error" },
-                    format!("result={bytes}B"),
-                    row
-                ],
+                params![status, format!("result={bytes}B"), row],
             )?;
             if changed != 1 {
                 return Err("session changed; reload before writing".into());
@@ -851,9 +855,7 @@ fn read_pinned(root: &Dir) -> Result<BTreeSet<String>> {
 /// Replaces `pinned.json` the way the project memory is written: a private temporary
 /// file below the store directory is renamed over the name, so a link planted there is
 /// never followed, and the next write replaces it.
-fn write_pinned(root: &Dir, pinned: &BTreeSet<String>) -> Result<()> {
-    let dir = root.reopen()?;
-    let _lock = dir.lock()?;
+fn write_pinned(dir: &Dir, pinned: &BTreeSet<String>) -> Result<()> {
     let bytes = serde_json::to_vec(&pinned.iter().collect::<Vec<_>>())?;
     if bytes.len() > PINNED_LIMIT {
         return Err("置顶的会话过多".into());
@@ -1215,9 +1217,14 @@ mod tests {
             .append(&id, 0, &[json!({"role":"user","content":"earlier"})])
             .await?;
         let (revision, _) = store.snapshot(&id).await?;
-        for (call, name, ok) in [("1", "write_file", true), ("2", "shell", false)] {
+        for (call, name, status) in [
+            ("1", "write_file", ToolStatus::Succeeded),
+            ("2", "shell", ToolStatus::Failed),
+            ("timeout", "shell", ToolStatus::Unknown),
+            ("blocked", "delegate", ToolStatus::Blocked),
+        ] {
             let row = store.start_tool(&revision, &id, call, name, 32).await?;
-            store.finish_tool(&revision, row, ok, 12).await?;
+            store.finish_tool(&revision, row, status, 12).await?;
         }
         store
             .start_tool(&revision, &id, "3", "edit_file", 20)
@@ -1231,13 +1238,19 @@ mod tests {
         let (revision, history) = reopened.snapshot(&id).await?;
         assert_eq!(history.len(), 2);
         let note = history[1]["content"].as_str().unwrap();
-        for part in ["write_file: ok", "shell: error", "edit_file: running"] {
+        for part in [
+            "write_file: ok",
+            "shell: error",
+            "shell: unknown (args=32B result=12B)",
+            "delegate: blocked",
+            "edit_file: running",
+        ] {
             assert!(note.contains(part));
         }
         assert_eq!(reopened.load(&id).await?, history);
         assert!(!pending(&reopened.db.lock().unwrap(), &id)?);
         let row = reopened.start_tool(&revision, &id, "1", "shell", 9).await?;
-        reopened.finish_tool(&revision, row, true, 20).await?;
+        reopened.finish_tool(&revision, row, ToolStatus::Unknown, 20).await?;
         reopened
             .save(
                 &id,
@@ -1352,6 +1365,32 @@ mod tests {
         let hard = temp.0.join("hard.db");
         std::fs::hard_link(temp.db(), &hard)?;
         assert!(Store::open(&hard).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_pins_from_independent_stores_preserve_all_sessions() -> Result<()> {
+        let temp = Temp::new();
+        let store = Store::open(&temp.db())?;
+        let mut writers = Vec::new();
+        let mut expected = BTreeSet::new();
+        for i in 0..8 {
+            let id = store.create(&format!("session {i}")).await?;
+            expected.insert(id.clone());
+            writers.push((Store::open(&temp.db())?, id));
+        }
+
+        let barrier = std::sync::Barrier::new(writers.len());
+        std::thread::scope(|scope| {
+            for (writer, id) in writers {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    writer.set_pinned(&id, true).unwrap();
+                });
+            }
+        });
+        assert_eq!(store.pinned()?, expected);
         Ok(())
     }
 

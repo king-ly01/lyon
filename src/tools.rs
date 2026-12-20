@@ -45,6 +45,18 @@ const GREP_PATH_BYTES: usize = 200;
 const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 const MAX_SHELL_TIMEOUT: u64 = 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub(crate) struct ShellTimeout;
+
+impl std::fmt::Display for ShellTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shell timed out")
+    }
+}
+
+impl std::error::Error for ShellTimeout {}
+
 #[cfg(windows)]
 const SHELL_PATH: &str = r"C:\Windows\System32;C:\Windows";
 
@@ -1124,7 +1136,7 @@ impl Tools {
             )
         })
         .await
-        .map_err(|_| "shell timed out")??;
+        .map_err(|_| ShellTimeout)??;
         group.disarm();
         Ok(output)
     }
@@ -4059,7 +4071,7 @@ mod tests {
         }
         let off = tools.clone().with_sandbox(SandboxPolicy::Off);
         assert!(succeeds(&off, "echo control > ../outside").await);
-        if !SandboxPolicy::landlock_available() {
+        if SandboxPolicy::WorkspaceWrite.backend() == "unavailable" {
             assert!(tools.shell_command("echo fallback > ../outside").is_err());
             return;
         }
@@ -4224,7 +4236,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(error.is::<ShellTimeout>(), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(
             call(
@@ -4278,7 +4290,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
+        assert!(error.is::<ShellTimeout>(), "{error}");
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(!root.0.join("escaped").exists());
     }
