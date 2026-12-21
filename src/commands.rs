@@ -1447,10 +1447,24 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/agents" => agents(chat, arg, crate::agents::global_dir().ok().as_deref()),
         "/permissions" if !arg.is_empty() => {
             match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["once"] => {
+                    let policy = crate::displayed_policy(settings.permissions, settings.execution);
+                    if policy.shell == crate::permissions::Level::Deny
+                        || policy.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite
+                    {
+                        return Err("/permissions once 需要可执行 Shell 的 workspace-write 模式".into());
+                    }
+                    chat.engine.prompt_next_shell(true);
+                    return Ok("下一条 Shell 或后台命令将单独询问。5 仅本次无沙箱运行，Esc 拒绝。".into());
+                }
+                ["once", "cancel"] => {
+                    chat.engine.prompt_next_shell(false);
+                    return Ok("已取消下一条命令的额外询问".into());
+                }
                 ["global", "on"] => crate::permissions::set_global_auto(true)?,
                 ["global", "off"] => crate::permissions::set_global_auto(false)?,
                 ["global"] | ["global", "status"] => (),
-                _ => return Err("/permissions global on|off|status".into()),
+                _ => return Err("/permissions once [cancel] · /permissions global on|off|status".into()),
             }
             Ok(crate::permissions::auto_label(crate::permissions::global_auto()).to_owned())
         }

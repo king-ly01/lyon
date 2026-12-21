@@ -41,7 +41,7 @@
 |36、37|`/mcps`、`/mcp`|面板或发现/列服务；`add NAME COMMAND [ARGS...]`、`remove NAME`|
 |38、39、40|`/stats`、`/usage`、`/cost`|同一轮次、字符、耗时与 token 统计；没有计费单价|
 |41|`/settings`|只显示模型和有效策略，忽略参数|
-|42|`/permissions`|彩色终端管理允许、拒绝和每次询问清单；文本显示配置路径和级别；`global [on/off/status]` 管全局自动批准|
+|42|`/permissions`|管理允许、拒绝和每次询问清单；`global [on/off/status]` 管全局自动批准；`once` 单独询问下一条命令，`once cancel` 取消额外询问|
 |43|`/update [check]` 预|无参异步安装更新，check 只查|
 |44|`/trust [status/allow/on/revoke/off]`|查询、信任或撤销当前目录|
 |45|`/pwd`|显示当前目录|

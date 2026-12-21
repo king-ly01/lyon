@@ -1,4 +1,4 @@
-# Lyon 0.28.1
+# Lyon 0.29.0
 
 Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`inline` 保留终端滚动历史。未配置模型时可以在本地预览输入。非交互环境无参数运行时输出五行标识并退出。
 
@@ -248,11 +248,15 @@ cargo test --locked
 
 ### Shell 写入范围
 
+交互主会话使用默认 `workspace-write` 时，`shell` 和 `background_run` 的审批可按 **5** 让本次命令以当前用户的系统权限执行。它可以写工作区外的文件，不会自动获得管理员身份。选择 `1`、`2` 或 `4` 不会解除沙箱。后台任务的授权仅跟随本次启动的进程树。
+
+如果已开启自动批准或记住了命令，输入 `/permissions once`，再要求执行命令。下一条可审批的 Shell 或后台命令会先显示给你确认。`/permissions once cancel` 撤销额外询问。不会自动重跑失败的命令。计划、只读、拒绝、子代理和非交互任务不提供这个选项。
+
 `/settings`、`/status` 和 `/debug` 显示当前后端和生效策略，例如 `sandbox: landlock (workspace-write)`。`shell` 和 `background_run` 共用策略。`--allow-shell` 和 `--dangerously-skip-permissions` 不关闭沙箱。项目和会话不能放宽全局显式设置的策略。
 
 | `sandbox` | Linux 和 macOS 上的写入范围 |
 |---|---|
-| `workspace-write`（默认） | 工作目录、`--add-dir` 和 `/add-dir` 注册的目录、`/tmp`（macOS 为 `/private/tmp`）及必要设备。 |
+| `workspace-write`（默认） | 工作目录、`--add-dir` 和 `/add-dir` 注册的目录及必要设备。Linux 默认使用工作区内的私有临时目录，不开放整个 `/tmp`；macOS 也允许系统临时目录。 |
 | `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
 | `off` | 显式关闭 Shell 文件系统限制。 |
 

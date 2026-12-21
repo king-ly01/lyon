@@ -555,12 +555,26 @@ pub enum Decision {
     Deny,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxChoice {
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permit {
+    Denied,
+    Normal,
+    UnsandboxedOnce,
+}
+
 pub struct Approval {
     pub name: String,
     pub summary: String,
     pub rule: Option<String>,
     pub once_only: bool,
-    pub unsandboxed: bool,
+    pub sandbox_choice: SandboxChoice,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -1170,6 +1184,7 @@ struct SessionCheckpoints {
 struct Inner {
     mcp: crate::mcp::RegistryCache,
     approval_slot: Mutex<()>,
+    prompt_next_shell: std::sync::atomic::AtomicBool,
     grants: std::sync::Mutex<HashSet<(String, String)>>,
     session_policy: std::sync::Mutex<Option<SessionPolicy>>,
     usage: Mutex<Usage>,
@@ -1232,6 +1247,7 @@ impl Engine {
             inner: Arc::new(Inner {
                 mcp: crate::mcp::RegistryCache::default(),
                 approval_slot: Mutex::new(()),
+                prompt_next_shell: Default::default(),
                 grants: std::sync::Mutex::default(),
                 session_policy: std::sync::Mutex::default(),
                 usage: Mutex::default(),
@@ -1248,7 +1264,12 @@ impl Engine {
         })
     }
 
+    pub(crate) fn prompt_next_shell(&self, enabled: bool) {
+        self.inner.prompt_next_shell.store(enabled, Ordering::Release);
+    }
+
     pub(crate) fn clear_grants(&self, session: &str) {
+        self.prompt_next_shell(false);
         self.inner
             .grants
             .lock()
@@ -1485,15 +1506,24 @@ impl Engine {
         self.check_permission(session, name, args).await.unwrap()
     }
 
+    #[cfg(test)]
     async fn check_permission(&self, session: &str, name: &str, args: &str) -> Result<bool> {
         self.check_bound_permission(session, name, args, None).await
     }
 
+    #[cfg(test)]
     async fn check_bound_permission(&self, session: &str, name: &str, args: &str, mcp_identity: Option<&str>) -> Result<bool> {
-        self.authorize_call(session, name, args, mcp_identity, false).await
+        Ok(self.authorize_call(session, name, args, mcp_identity, SandboxChoice::None).await? == Permit::Normal)
     }
 
-    async fn authorize_call(&self, session: &str, name: &str, args: &str, mcp_identity: Option<&str>, unsandboxed: bool) -> Result<bool> {
+    async fn authorize_call(
+        &self,
+        session: &str,
+        name: &str,
+        args: &str,
+        mcp_identity: Option<&str>,
+        sandbox_choice: SandboxChoice,
+    ) -> Result<Permit> {
         let permissions = self.effective_permissions((!session.is_empty()).then_some(session));
         let (level, class) = match name {
             _ if READ_TOOLS.contains(&name) => (permissions.read, "read"),
@@ -1504,12 +1534,12 @@ impl Engine {
             "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
-            _ => return Ok(true),
+            _ => return Ok(Permit::Normal),
         };
         if level == Level::Deny || (permissions.mode == Mode::Plan && class != "read")
             || (class == "write" && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
         {
-            return Ok(false);
+            return Ok(Permit::Denied);
         }
         if (WRITE_TOOLS.contains(&name) || name == "screenshot")
             && let Some(tools) = &self.tools
@@ -1527,21 +1557,26 @@ impl Engine {
         };
         let grant = (!session.is_empty()).then(|| (session.to_owned(), bound.as_deref().unwrap_or(class).to_owned()));
         // Parallel waves can now include exact asks. Re-evaluate after waiting for the UI.
+        let mut prompt_once = false;
+        let eligible = sandbox_choice != SandboxChoice::None;
         let mut slot = None;
         let (tx, force_ask) = loop {
             let policy = resolve()?;
             if policy == Some(Level::Deny) {
-                return Ok(false);
+                return Ok(Permit::Denied);
             }
-            let force_ask = unsandboxed || policy == Some(Level::Ask);
+            if eligible && slot.is_none() {
+                prompt_once = self.inner.prompt_next_shell.swap(false, Ordering::AcqRel);
+            }
+            let force_ask = sandbox_choice == SandboxChoice::Required || prompt_once || policy == Some(Level::Ask);
             if !force_ask && (level == Level::Allow || (self.accept_edits && WRITE_TOOLS.contains(&name))) {
-                return Ok(true);
+                return Ok(Permit::Normal);
             }
-            let Some(tx) = &self.approvals else { return Ok(false) };
+            let Some(tx) = &self.approvals else { return Ok(Permit::Denied) };
             if !force_ask && (policy == Some(Level::Allow)
                 || (permissions.mode != Mode::Plan && crate::permissions::global_auto())
                 || grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g))) {
-                return Ok(true);
+                return Ok(Permit::Normal);
             }
             if slot.is_some() { break (tx, force_ask); }
             slot = Some(self.inner.approval_slot.lock().await);
@@ -1571,7 +1606,7 @@ impl Engine {
                 .and_then(|raw| crate::tools::web_url(raw).ok())
             {
                 Some(url) => shield(&crate::tools::web_summary(&url), key),
-                None => return Ok(true),
+                None => return Ok(Permit::Normal),
             }
         } else {
             data[field]
@@ -1585,7 +1620,7 @@ impl Engine {
             let payload = json!({"class":class, "summary":shield(&one_line(&summary), key)});
             if let Some(reason) = self.hooks.run(HookEvent::PreApproval, name, &payload.to_string(), key).await {
                 self.notice(&format!("pre_approval blocked {name}: {reason}"));
-                return Ok(false);
+                return Ok(Permit::Denied);
             }
         }
         let rule = target.as_ref().filter(|s| !force_ask && (!mcp || bound.is_some()) && crate::progress::redact(s, key) == **s
@@ -1597,13 +1632,13 @@ impl Engine {
                 summary: crate::progress::redact(&summary, key),
                 rule: rule.cloned(),
                 once_only: force_ask,
-                unsandboxed,
+                sandbox_choice,
                 reply,
             })
             .await
             .is_err()
         {
-            return Ok(false);
+            return Ok(Permit::Denied);
         }
         let decision = rx.await;
         let current = resolve()?;
@@ -1611,8 +1646,8 @@ impl Engine {
             return Err("A deny rule was added while awaiting approval; no approval saved".into());
         }
         Ok(match decision {
-            Ok(Decision::UnsandboxedOnce) => unsandboxed,
-            Ok(Decision::Once) => !unsandboxed,
+            Ok(Decision::UnsandboxedOnce) if sandbox_choice != SandboxChoice::None => Permit::UnsandboxedOnce,
+            Ok(Decision::Once) if sandbox_choice != SandboxChoice::Required => Permit::Normal,
             Ok(Decision::Always) => {
                 let rule = rule.ok_or("Cannot persist this approval")?;
                 let chinese = matches!(crate::i18n::current(), crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw);
@@ -1621,15 +1656,15 @@ impl Engine {
                     return Err(format!("Failed to save global approval: {error}").into());
                 }
                 self.notice(if chinese { "☑ 已保存全局允许规则" } else { "☑ Global approval saved" });
-                true
+                Permit::Normal
             }
             Ok(Decision::Session) if !force_ask && current != Some(Level::Ask) => {
                 if let Some(grant) = grant {
                     self.inner.grants.lock().unwrap().insert(grant);
                 }
-                true
+                Permit::Normal
             }
-            _ => false,
+            _ => Permit::Denied,
         })
     }
 
@@ -2917,27 +2952,29 @@ impl Engine {
                 // advisory.
                 let blocked = self.hooks.run(HookEvent::PreTool, &name, &args, key).await;
                 let screenshot = name == "browser" && call.text("action") == Some("screenshot");
-                let unsandboxed = cfg!(windows) && ask && parent.is_none()
+                let sandbox_choice = if ask && parent.is_none()
                     && matches!(name.as_str(), "shell" | "background_run")
-                    && levels.effective_sandbox() == crate::sandbox::SandboxPolicy::WorkspaceWrite;
-                let mut approval = if blocked.is_none() && unsandboxed {
-                    self.authorize_call(session.unwrap_or_default(), &name, &args, None, true).await
-                } else if blocked.is_none() && name.starts_with("mcp__") {
-                    // Cache invalidation swaps the Arc, never the mapping in this turn's registry.
-                    let identity = match registry {
-                        Some(registry) => registry.lock().await.tool_identity(&name),
-                        None => None,
-                    };
-                    self.check_bound_permission(session.unwrap_or_default(), &name, &args, identity.as_deref()).await
-                } else if blocked.is_none() {
-                    self.check_permission(session.unwrap_or_default(), &name, &args).await
-                } else { Ok(false) };
-                if screenshot && matches!(approval, Ok(true)) {
+                    && levels.effective_sandbox() == crate::sandbox::SandboxPolicy::WorkspaceWrite
+                {
+                    if cfg!(windows) { SandboxChoice::Required } else { SandboxChoice::Optional }
+                } else {
+                    SandboxChoice::None
+                };
+                let mut approval = if blocked.is_some() {
+                    Ok(Permit::Denied)
+                } else {
+                    let identity = if name.starts_with("mcp__") && let Some(registry) = registry {
+                        registry.lock().await.tool_identity(&name)
+                    } else { None };
+                    self.authorize_call(session.unwrap_or_default(), &name, &args, identity.as_deref(), sandbox_choice).await
+                };
+                if screenshot && matches!(approval, Ok(Permit::Normal)) {
                     approval = if write {
-                        self.check_permission(session.unwrap_or_default(), "screenshot", &args).await
-                    } else { Ok(false) };
+                        self.authorize_call(session.unwrap_or_default(), "screenshot", &args, None, SandboxChoice::None).await
+                    } else { Ok(Permit::Denied) };
                 }
-                let allowed = matches!(approval, Ok(true));
+                let unsandboxed = matches!(approval, Ok(Permit::UnsandboxedOnce));
+                let allowed = unsandboxed || matches!(approval, Ok(Permit::Normal));
                 let denial = approval.err().map_or_else(|| "tool permission denied by user".to_string(), |e| {
                     let message = format!("permission denied: {}", shield(&one_line(&e.to_string()), key));
                     self.notice(&format!("✗ {message}"));
@@ -3103,6 +3140,15 @@ impl Engine {
                 };
                 let status = tool_status(&name, allowed, &result, ok);
                 let ok = status == ToolStatus::Succeeded;
+                let summary = if allowed && !ok && sandbox_choice == SandboxChoice::Optional && !unsandboxed
+                    && let Ok(output) = &result
+                    && ["Permission denied", "Operation not permitted", "no new privileges", "Read-only file system"]
+                        .iter().any(|reason| output.contains(reason))
+                {
+                    format!("{summary} · 可能受沙箱限制，核对副作用后用 /permissions once 审核下一条命令")
+                } else {
+                    summary
+                };
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
                 // The read ledger: a file read a third time unchanged earns a nudge; writes
@@ -6637,8 +6683,18 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let engine = engine.with_approvals(tx);
         crate::permissions::set_global_auto(true).unwrap();
+        let shell = || engine.authorize_call("s", "shell", args, None, SandboxChoice::Optional);
+        engine.prompt_next_shell(true);
+        let (single, ()) = tokio::join!(shell(), async {
+            let approval = rx.recv().await.unwrap();
+            assert_eq!(approval.sandbox_choice, SandboxChoice::Optional);
+            assert!(approval.once_only && approval.rule.is_none());
+            approval.reply.send(Decision::UnsandboxedOnce).unwrap();
+        });
+        assert!(single.unwrap() == Permit::UnsandboxedOnce);
+        assert!(shell().await.unwrap() == Permit::Normal);
         rules::change(root, Level::Ask, None, rule).unwrap();
-        for decision in [Decision::Once, Decision::Session, Decision::Always] {
+        for decision in [Decision::Once, Decision::Session, Decision::Always, Decision::UnsandboxedOnce] {
             let (result, ()) = tokio::join!(engine.check_permission("s", "shell", args), async {
                 let approval = rx.recv().await.unwrap();
                 assert!(approval.once_only && approval.rule.is_none());

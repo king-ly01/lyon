@@ -1,6 +1,7 @@
 mod connect;
 mod rule_book;
 
+use crate::engine::SandboxChoice;
 use crate::commands_catalog::{Catalog, CustomCommand};
 use crate::progress::Event as Update;
 
@@ -50,7 +51,7 @@ fn primary(name: &str) -> bool {
 fn command_description(name: &str, original: &'static str) -> &'static str {
     use rule_book::local;
     match name {
-        "/permissions" => local("允许、拒绝、每次询问 · global on/off/status", "Allow, deny, ask lists · global on/off/status"),
+        "/permissions" => local("审批下一条命令 once · global on/off/status", "Prompt next command: once · global on/off/status"),
         "/settings" => local("查看当前模型和生效权限", "Show current model and effective permissions"),
         "/cost" => local("查看用量统计，不计算金额", "Show usage statistics, not a billing estimate"),
         "/read" => local("本地预览文件：/read 路径", "Preview a local file: /read PATH"),
@@ -2380,7 +2381,7 @@ impl State {
             || self.mcp.is_some()
             || self.connect.is_some()
             || self.search.is_some();
-        let guarded = interrupted || approval.unsandboxed;
+        let guarded = interrupted || approval.sandbox_choice == SandboxChoice::Required;
         self.approval_selected = match (guarded, approval.once_only) {
             (false, _) => 0,
             (true, true) => 1,
@@ -2564,18 +2565,20 @@ impl State {
         }
         let approval = self.approval.as_ref().unwrap();
         let once_only = approval.once_only;
-        let count = if once_only { 2 } else if approval.rule.is_some() { 4 } else { 3 };
+        let offer = approval.sandbox_choice == SandboxChoice::Optional;
+        let normal = if once_only { 2 } else if approval.rule.is_some() { 4 } else { 3 };
+        let count = normal + usize::from(offer);
         let guarded = self.approval_in_grace() || !self.draft.is_empty();
         let editing = self.permissions.is_some() || self.picker.is_some()
             || self.connect.is_some() || self.mcp.is_some() || self.search.is_some();
-        if approval.unsandboxed {
+        if approval.sandbox_choice == SandboxChoice::Required {
             return match key.code {
                 KeyCode::Char('5') if !guarded && !editing => Action::Approve(crate::engine::Decision::UnsandboxedOnce),
                 KeyCode::Up | KeyCode::Down => {
                     self.approval_selected ^= 1;
                     Action::None
                 }
-                KeyCode::Enter if self.approval_selected == 0 && !self.approval_in_grace() => {
+                KeyCode::Enter if self.approval_selected == 0 && !guarded && !editing => {
                     Action::Approve(crate::engine::Decision::UnsandboxedOnce)
                 }
                 KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => Action::Approve(crate::engine::Decision::Deny),
@@ -2595,7 +2598,7 @@ impl State {
                 Action::None
             }
             KeyCode::Up | KeyCode::Down => {
-                self.approval_opened_at = None;
+                if !offer { self.approval_opened_at = None; }
                 self.approval_selected = (self.approval_selected
                     + if key.code == KeyCode::Down {
                         1
@@ -2609,6 +2612,10 @@ impl State {
                 if self.approval_in_grace() {
                     Action::None
                 } else {
+                    if offer && self.approval_selected == normal {
+                        if guarded || editing { return Action::None; }
+                        return Action::Approve(crate::engine::Decision::UnsandboxedOnce);
+                    }
                     Action::Approve(approval_decision(if once_only && self.approval_selected == 1 { 2 } else { self.approval_selected }))
                 }
             }
@@ -2619,13 +2626,16 @@ impl State {
                     Action::Approve(crate::engine::Decision::Once)
                 }
             }
-            KeyCode::Char('4') if count == 4 && !guarded && !editing => {
+            KeyCode::Char('5') if offer && !guarded && !editing => {
+                Action::Approve(crate::engine::Decision::UnsandboxedOnce)
+            }
+            KeyCode::Char('4') if normal == 4 && !guarded && !editing => {
                 Action::Approve(crate::engine::Decision::Always)
             }
             KeyCode::Char('2' | 'a' | 'A') if once_only => Action::None,
             KeyCode::Char('2') => {
                 if guarded {
-                    self.approval_opened_at = None;
+                    if !offer { self.approval_opened_at = None; }
                     self.approval_selected = 1;
                     Action::None
                 } else {
@@ -5139,7 +5149,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                                 name,
                                 summary: _,
                                 rule: _,
-                                unsandboxed: _, once_only: _,
+                                sandbox_choice: _, once_only: _,
                                 reply: tx,
                             }) = state.clear_approval()
                         {
@@ -5250,13 +5260,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         *remote_status = status.clone();
                         state.status = if busy { status } else { String::new() };
                     }
-                    crate::broker::WireEvent::ApprovalRequested { id, name, summary, rule, once_only, unsandboxed } => {
+                    crate::broker::WireEvent::ApprovalRequested { id, name, summary, rule, once_only, sandbox_choice } => {
                         *pending_approval_id = Some(id);
                         to_bottom(&mut out, &mut state)?;
                         let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
                         state.open_approval(crate::engine::Approval {
                             rule,
-                            once_only, unsandboxed,
+                            once_only, sandbox_choice,
                             name,
                             summary,
                             reply: dummy_tx,
@@ -5452,7 +5462,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     broker.publish(crate::broker::WireEvent::ApprovalRequested {
                         rule: approval.rule.clone(),
                         once_only: approval.once_only,
-                        unsandboxed: approval.unsandboxed,
+                        sandbox_choice: approval.sandbox_choice,
                         id,
                         name: approval.name.clone(),
                         summary: approval.summary.clone(),
@@ -5463,7 +5473,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     out.restore()?;
                     reply.interrupt(&mut out)?;
                     let approval = state.approval.as_ref().unwrap();
-                    let rows = approval_plain(&approval.name, &approval.summary, out.width, approval.rule.as_deref(), approval.once_only, approval.unsandboxed);
+                    let rows = approval_plain(&approval.name, &approval.summary, out.width, approval.rule.as_deref(), approval.once_only, approval.sandbox_choice);
                     for row in &rows {
                         transcript(&mut out, row)?;
                     }
@@ -5822,7 +5832,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut out,
                         &format!(
                             "> {}",
-                            { let a = state.approval.as_ref().unwrap(); approval_choices(a.name.starts_with("mcp__"), a.rule.as_deref(), a.once_only, a.unsandboxed)[state.approval_selected].0 }
+                            { let a = state.approval.as_ref().unwrap(); approval_choices(a.name.starts_with("mcp__"), a.rule.as_deref(), a.once_only, a.sandbox_choice)[state.approval_selected].0 }
                         ),
                     )?;
                 }
@@ -5917,7 +5927,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         name,
                         summary: _,
                         rule: _,
-                        unsandboxed: _, once_only: _,
+                        sandbox_choice: _, once_only: _,
                         reply,
                     }) = state.clear_approval()
                     else {
@@ -8057,15 +8067,16 @@ fn list_rows(
     execute!(out, cursor::Hide)
 }
 
-fn approval_hint(rule: Option<&str>, once_only: bool, unsandboxed: bool) -> &'static str {
-    if unsandboxed { rule_book::local("Windows 无目录隔离 · 5 仅此次无沙箱运行 · Esc 拒绝", "Windows: no isolation · 5 run once unsandboxed · Esc deny") }
+fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> &'static str {
+    if sandbox_choice == SandboxChoice::Required { rule_book::local("Windows 无目录隔离 · 5 仅此次无沙箱运行 · Esc 拒绝", "Windows: no isolation · 5 run once unsandboxed · Esc deny") }
+    else if sandbox_choice == SandboxChoice::Optional { rule_book::local("5 仅本次无沙箱运行 · 可写工作区外 · Esc 拒绝", "5 once outside sandbox · can write outside workspace · Esc deny") }
     else if once_only { rule_book::local("规则要求每次询问 · 1 允许一次 · 3/Esc 拒绝", "Ask rule · 1 once · 3/Esc deny") }
     else if rule.is_some() { rule_book::local("↑↓ 选择 · Enter 确认 · 4 全局记住此目标 · Esc 拒绝", "↑↓ select · Enter confirm · 4 remember globally · Esc deny") }
     else { crate::i18n::text(APPROVAL_HINT) }
 }
 
-fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, unsandboxed: bool) -> Vec<(&'static str, &'a str)> {
-    if unsandboxed {
+fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &'a str)> {
+    if sandbox_choice == SandboxChoice::Required {
         return vec![
             (rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"), rule_book::local("可访问工作区外文件", "Can access files outside workspace")),
             (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
@@ -8096,6 +8107,9 @@ fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, unsan
             rule_book::local("4. 始终允许（全局）", "4. Always allow globally")
         };
         choices.push((label, rule));
+    }
+    if sandbox_choice == SandboxChoice::Optional {
+        choices.push((rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"), rule_book::local("可访问工作区外文件", "Can access files outside workspace")));
     }
     choices
 }
@@ -8308,12 +8322,12 @@ fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
         &approval_head(&approval.name, &approval.summary),
         &mut state.approval_page,
         state.approval_selected,
-        approval_hint(approval.rule.as_deref(), approval.once_only, approval.unsandboxed),
+        approval_hint(approval.rule.as_deref(), approval.once_only, approval.sandbox_choice),
         safe(&state.status),
         width,
         true,
     );
-    view.actions = approval_choices(approval.name.starts_with("mcp__"), approval.rule.as_deref(), approval.once_only, approval.unsandboxed)
+    view.actions = approval_choices(approval.name.starts_with("mcp__"), approval.rule.as_deref(), approval.once_only, approval.sandbox_choice)
         .into_iter().map(|(label, note)| (label.into(),note.into())).collect();
     Some(view)
 }
@@ -8444,12 +8458,12 @@ fn question_plain_note(
 /// The approval prompt for the plain transcript: the header, the three choices
 /// and the hint, each wrapped to `width`. The whole header is printed, so the
 /// hint carries no paging suffix.
-fn approval_plain(tool: &str, summary: &str, width: usize, rule: Option<&str>, once_only: bool, unsandboxed: bool) -> Vec<String> {
+fn approval_plain(tool: &str, summary: &str, width: usize, rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<String> {
     let mut rows = wrap(&approval_head(tool, summary), width);
-    for (label, note) in approval_choices(tool.starts_with("mcp__"), rule, once_only, unsandboxed) {
+    for (label, note) in approval_choices(tool.starts_with("mcp__"), rule, once_only, sandbox_choice) {
         rows.extend(wrap(&format!("{label}  {note}"), width));
     }
-    rows.extend(wrap(approval_hint(rule, once_only, unsandboxed), width));
+    rows.extend(wrap(approval_hint(rule, once_only, sandbox_choice), width));
     rows
 }
 
@@ -12687,7 +12701,7 @@ mod tests {
         let state = State {
             approval: Some(crate::engine::Approval {
                 rule: None,
-                once_only: false, unsandboxed: false,
+                once_only: false, sandbox_choice: SandboxChoice::None,
                 name: "write_file".into(),
                 summary: "Write src/sample.rs".into(),
                 reply,
@@ -12703,7 +12717,7 @@ mod tests {
         let (mut s, _rx) = approval();
         let mut request = s.clear_approval().unwrap();
         request.once_only = true;
-        request.unsandboxed = true;
+        request.sandbox_choice = SandboxChoice::Required;
         s.open_approval(request);
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
@@ -12712,6 +12726,28 @@ mod tests {
             assert!(matches!(key(&mut s, KeyCode::Char(c)), Action::None));
         }
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::Approve(Decision::UnsandboxedOnce)));
+    }
+
+    #[test]
+    fn shell_once_never_aliases_a_missing_persistent_choice() {
+        use crate::engine::Decision;
+        let (mut s, _rx) = approval();
+        let request = s.approval.as_mut().unwrap();
+        request.name = "shell".into();
+        request.sandbox_choice = SandboxChoice::Optional;
+        assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Once)));
+        key(&mut s, KeyCode::Up);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
+        s.draft = "typing".into();
+        assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+        let mut request = s.clear_approval().unwrap();
+        request.once_only = true;
+        s.open_approval(request);
+        key(&mut s, KeyCode::Down);
+        assert!(s.approval_in_grace());
+        s.approval_opened_at = None;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
     }
 
     #[test]
@@ -12878,7 +12914,7 @@ mod tests {
         let (reply, mut long) = tokio::sync::oneshot::channel();
         s.approval = Some(crate::engine::Approval {
             rule: None,
-            once_only: false, unsandboxed: false,
+            once_only: false, sandbox_choice: SandboxChoice::None,
             name: "shell".into(),
             summary: "x".repeat(5000),
             reply,
@@ -12925,7 +12961,7 @@ mod tests {
             "需要授权：shell rm -rf / (x[2J y)",
             "control codes and line breaks cannot forge a second line"
         );
-        let wide = approval_plain("write_file", "Write src/sample.rs", 200, None, false, false);
+        let wide = approval_plain("write_file", "Write src/sample.rs", 200, None, false, SandboxChoice::None);
         assert_eq!(
             wide,
             [
@@ -12941,7 +12977,7 @@ mod tests {
             "{head} 1. 允许一次 本次放行该工具调用 2. 本会话允许同类 本会话内自动放行同类工具 3. 拒绝 拒绝本次调用 {APPROVAL_HINT}"
         );
         for width in [12, 24, 40, 47] {
-            let rows = approval_plain("write_file", "Write src/sample.rs", width, None, false, false);
+            let rows = approval_plain("write_file", "Write src/sample.rs", width, None, false, SandboxChoice::None);
             assert_eq!(
                 squashed(&rows.concat()),
                 squashed(&whole),
@@ -12984,7 +13020,7 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(
-            approval_plain("shell", &x, 10, None, false, false).join("\n"),
+            approval_plain("shell", &x, 10, None, false, SandboxChoice::None).join("\n"),
             long,
             "a summary without spaces is split by cells, every row within the width"
         );
@@ -13079,7 +13115,7 @@ mod tests {
             let (reply, _) = tokio::sync::oneshot::channel();
             crate::engine::Approval {
                 rule: None,
-                once_only: false, unsandboxed: false,
+                once_only: false, sandbox_choice: SandboxChoice::None,
                 name: "shell".into(),
                 summary: summary.into(),
                 reply,
@@ -14402,7 +14438,7 @@ mod tests {
             question_hint(false, 3, true),
             "type an answer · Enter submit · Esc back"
         );
-        let plain = approval_plain("read_file", "src/a", 80, None, false, false);
+        let plain = approval_plain("read_file", "src/a", 80, None, false, SandboxChoice::None);
         assert!(plain[0].starts_with("authorization needed:"));
         assert!(plain.iter().any(|row| row.contains("1. Allow once")));
         let rows = cheat_sheet();
@@ -14423,7 +14459,7 @@ mod tests {
         let (reply, _rx) = tokio::sync::oneshot::channel();
         s.open_approval(crate::engine::Approval {
             rule: None,
-            once_only: false, unsandboxed: false,
+            once_only: false, sandbox_choice: SandboxChoice::None,
             name: "write_file".into(),
             summary: "Write plan.md".into(),
             reply,

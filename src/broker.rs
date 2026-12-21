@@ -9,6 +9,7 @@
 //!   random bearer token and publishes a private descriptor under
 //!   `<data_root>/runtime/<id>.json`.
 
+use crate::engine::SandboxChoice;
 use crate::{engine::Decision, platform, progress::{Event, ToolStatus}};
 use axum::{
     Json, Router,
@@ -60,7 +61,7 @@ pub enum WireEvent {
         summary: String,
         rule: Option<String>,
         once_only: bool,
-        unsandboxed: bool,
+        sandbox_choice: SandboxChoice,
     },
     ApprovalResolved {
         id: u64,
@@ -130,8 +131,8 @@ impl WireEvent {
                 queued,
                 busy,
             } => json!({"type": "state", "status": status, "queued": queued, "busy": busy}),
-            Self::ApprovalRequested { id, name, summary, rule, once_only, unsandboxed } => {
-                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary, "rule":rule, "once_only":once_only, "unsandboxed":unsandboxed})
+            Self::ApprovalRequested { id, name, summary, rule, once_only, sandbox_choice } => {
+                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary, "rule":rule, "once_only":once_only, "unsandboxed":*sandbox_choice == SandboxChoice::Required, "offer_unsandboxed":*sandbox_choice == SandboxChoice::Optional})
             }
             Self::ApprovalResolved { id, decision } => {
                 json!({"type": "approval_resolved", "id": id, "decision": decision})
@@ -220,7 +221,11 @@ impl WireEvent {
                 name: value.get("name")?.as_str()?.to_owned(),
                 summary: value.get("summary")?.as_str()?.to_owned(),
                 rule: value["rule"].as_str().map(str::to_owned),
-                unsandboxed: value["unsandboxed"].as_bool().unwrap_or(false),
+                sandbox_choice: if value["unsandboxed"] == true {
+                    SandboxChoice::Required
+                } else if value["offer_unsandboxed"] == true {
+                    SandboxChoice::Optional
+                } else { SandboxChoice::None },
                 once_only: value["once_only"].as_bool().unwrap_or(false),
             }),
             "approval_resolved" => Some(Self::ApprovalResolved {
@@ -1016,7 +1021,7 @@ mod tests {
             summary: "Write a.txt".into(),
             rule: Some("write_file(a.txt)".into()),
             once_only: false,
-            unsandboxed: false,
+            sandbox_choice: SandboxChoice::None,
         });
 
         // Client B attaches mid-turn and must immediately receive the replayed state,
