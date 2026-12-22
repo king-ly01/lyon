@@ -653,7 +653,9 @@ impl Model {
         let history = base_body["messages"].as_array_mut().unwrap();
         for msg in history.iter_mut() {
             if let Some(obj) = msg.as_object_mut() {
+                obj.remove("lyon_failed");
                 obj.remove("lyon_elapsed_ms");
+                obj.remove("lyon_interruption");
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
             }
@@ -865,7 +867,9 @@ impl Model {
                 obj.remove("reasoning_content");
                 obj.remove("reasoning");
                 obj.remove("thinking");
+                obj.remove("lyon_failed");
                 obj.remove("lyon_elapsed_ms");
+                obj.remove("lyon_interruption");
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
             }

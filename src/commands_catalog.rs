@@ -252,7 +252,6 @@ pub(crate) fn unknown(input: &str, names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
 
     struct Dir(PathBuf);
     impl Dir {
@@ -392,8 +391,13 @@ mod tests {
         write(&project_dir.join("beta.md"), "项目 beta\n");
         write(&project_dir.join("gamma.md"), "项目 gamma\n");
         // Never executed: a link, a directory, a non-UTF-8 file, an oversize file and
-        // names that cannot be typed.
-        symlink(global_dir.join("alpha.md"), global_dir.join("link.md")).unwrap();
+        // names that cannot be typed. The link is made only where a test can make one.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            global_dir.join("alpha.md"),
+            global_dir.join("link.md"),
+        )
+        .unwrap();
         std::fs::create_dir(global_dir.join("dir.md")).unwrap();
         std::fs::write(global_dir.join("latin1.md"), b"a\xffb\n").unwrap();
         std::fs::write(global_dir.join("huge.md"), "x".repeat(LIMIT + 1)).unwrap();

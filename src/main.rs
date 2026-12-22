@@ -7,6 +7,9 @@ mod cluster;
 mod commands;
 mod commands_catalog;
 mod context;
+#[cfg(target_os = "linux")]
+mod detached;
+mod doctor;
 mod engine;
 mod history;
 mod hooks;
@@ -37,6 +40,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 #[derive(Clone)]
 pub struct Chat {
+    preset: Option<commands::SessionPreset>,
     settings: Settings,
     pub engine: engine::Engine,
     pub store: store::Store,
@@ -47,6 +51,7 @@ pub struct Chat {
 impl Chat {
     fn switch_session(&mut self, next: Option<String>) {
         if self.id != next {
+            self.preset = None;
             if let Some(previous) = &self.id {
                 self.engine.clear_tasks(previous);
                 if self.settings.session_policy {
@@ -230,21 +235,59 @@ fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
     flag.unwrap_or(model.effort)
 }
 
-#[derive(Parser)]
+// `exclusive` would also reject configuration supplied by the environment.
+#[derive(clap::Args)]
 #[command(
     name = "Lyon",
     version,
     about = "Lyon · Rust 终端与编程助手",
-    group = clap::ArgGroup::new("output_target").args(["prompt", "list_models", "runtime_info"]).multiple(true)
+    group = clap::ArgGroup::new("single_prompt").args(["prompt", "prompt_stdin"]).conflicts_with_all(["mode"]),
+    group = clap::ArgGroup::new("output_target").args(["prompt", "prompt_stdin", "list_models", "runtime_info", "doctor"]).multiple(true),
+    group = clap::ArgGroup::new("standalone")
+        .args(["list", "import", "batch", "runtime_info", "doctor", "list_models"])
+        .conflicts_with_all(["prompt", "prompt_stdin", "latest", "file", "mode"])
+)]
+#[cfg_attr(
+    target_os = "linux",
+    command(
+        group = clap::ArgGroup::new("detached")
+            .args(["detach", "detached_turn"])
+            .conflicts_with_all(["list", "import", "batch", "runtime_info", "doctor", "list_models", "mode"]),
+        group = clap::ArgGroup::new("run_control")
+            .args(["list_runs", "cancel_run", "follow_run"])
+            .conflicts_with_all([
+                "detach", "detached_turn", "prompt", "prompt_stdin", "session", "latest", "list", "import", "batch",
+                "runtime_info", "doctor", "list_models", "file", "output_format", "mode"
+            ])
+    )
 )]
 struct Args {
+    /// Linux：作为首个参数，脱离终端运行单轮请求，返回运行编号
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "single_prompt", conflicts_with = "output_format")]
+    detach: bool,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, requires = "single_prompt")]
+    detached_turn: bool,
+    /// Linux：列出独立运行的状态和启动时间
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    list_runs: bool,
+    /// Linux：取消指定的独立运行
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "ID")]
+    cancel_run: Option<String>,
+    /// Linux：回放并跟随独立运行的 JSONL 事件
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "ID")]
+    follow_run: Option<String>,
     #[command(subcommand)]
     cluster: Option<cluster::Cluster>,
     /// 使用 profiles.json 中的模型名称
     #[arg(long)]
     profile: Option<String>,
     /// 只读导入旧版快照，-s 可指定会话
-    #[arg(long,conflicts_with_all=["db","batch","prompt","latest","list","replay_limit"])]
+    #[arg(long, conflicts_with_all = ["db", "replay_limit"])]
     import: Option<PathBuf>,
     /// 自动压缩的上下文字节阈值，0 关闭
     #[arg(long, default_value_t = 786432)]
@@ -262,7 +305,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["session", "latest"])]
     list: bool,
     /// 按完整 ID 查看会话
-    #[arg(short, long, visible_short_alias = 'r', visible_alias = "resume")]
+    #[arg(short, long, visible_short_alias = 'r', visible_alias = "resume", conflicts_with_all = ["latest", "list", "batch", "runtime_info", "doctor", "list_models"])]
     session: Option<String>,
     /// 查看当前目录最近的主会话
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
@@ -271,13 +314,16 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     replay_limit: Option<i64>,
     /// 单轮流式对话
-    #[arg(short, long, conflicts_with_all = ["db", "list", "replay_limit", "batch"])]
+    #[arg(short, long, conflicts_with_all = ["db", "replay_limit"])]
     prompt: Option<String>,
+    /// 从标准输入读取单轮 UTF-8 消息（最多 4 MiB），避免把聊天内容放进命令行
+    #[arg(long, conflicts_with_all = ["db", "replay_limit"])]
+    prompt_stdin: bool,
     /// 随首条消息附加文本或图片（png/jpg/jpeg/webp）文件，可重复，最多 4 个；必须是工作目录内的相对路径
-    #[arg(short = 'f', long = "file", value_name = "PATH", conflicts_with_all = ["batch", "import", "list"])]
+    #[arg(short = 'f', long = "file", value_name = "PATH")]
     file: Vec<PathBuf>,
     /// 每行一个独立任务，输出 JSON Lines
-    #[arg(long, conflicts_with_all = ["db", "list", "session", "latest", "replay_limit"])]
+    #[arg(long, conflicts_with_all = ["db", "replay_limit", "session"])]
     batch: Option<PathBuf>,
     /// 在新目录下为每行任务创建独立空工作目录
     #[arg(long, requires = "batch")]
@@ -312,13 +358,13 @@ struct Args {
     #[arg(long, default_value = "auto", value_parser = ["auto", "game", "visual", "e2e", "code"])]
     verify: String,
     /// 仅限 -p：引擎验证结果不是 PASS 时以状态码 1 退出
-    #[arg(long, requires = "prompt", conflicts_with = "list_models")]
+    #[arg(long, requires = "single_prompt", conflicts_with = "list_models")]
     strict_verify: bool,
     /// API 协议模式（chat 或 responses），覆盖默认或配置文件设置
     #[arg(long, value_enum)]
     api: Option<ApiMode>,
     /// 独立会话库路径，不能使用旧版数据库
-    #[arg(long, env = "LYON_RUST_STORE", conflicts_with = "db")]
+    #[arg(long, env = "LYON_RUST_STORE")]
     store: Option<PathBuf>,
     /// 允许读取当前目录文件
     #[arg(long)]
@@ -348,11 +394,14 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2000))]
     max_tool_calls: Option<u16>,
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
-    #[arg(long, requires = "prompt")]
+    #[arg(long, requires = "single_prompt")]
     max_read_calls: Option<usize>,
     /// 离线显示版本、模型、协议、执行器、权限和视觉实测状态，不发送请求
-    #[arg(long, conflicts_with_all = ["prompt", "batch", "list_models", "import", "list", "file"])]
+    #[arg(long)]
     runtime_info: bool,
+    /// 离线检查工作区、沙箱、权限、审计存储、模型与桌面环境；有 FAIL 时在完整输出报告后以退出码 1 结束
+    #[arg(long)]
+    doctor: bool,
     /// 非交互列出所有已配置与缓存的可用模型并退出；--output-format json 输出 JSON 数组，stream-json 每行一个对象
     #[arg(long)]
     list_models: bool,
@@ -363,7 +412,7 @@ struct Args {
     #[arg(long, requires = "probe")]
     vision: bool,
     /// -p 模式下主模型配额不可用或无法连接时依次改用的模型，逗号分隔；每项为 profiles.json 中的名称、`<profile>/<model_id>` 或主模型所属配置下的 model_id
-    #[arg(long, value_name = "MODEL[,MODEL…]", requires = "prompt", conflicts_with = "batch")]
+    #[arg(long, value_name = "MODEL[,MODEL…]", requires = "single_prompt", conflicts_with = "batch")]
     fallback_model: Option<String>,
     /// 切换工作目录后再启动（与 Codex/Lyonex 的 -C 一致）
     #[arg(short = 'C', long = "cd")]
@@ -371,6 +420,61 @@ struct Args {
     /// 单轮回答、--list-models 或 --runtime-info 的输出格式
     #[arg(long, value_enum, default_value = "text", requires = "output_target")]
     output_format: Output,
+}
+
+impl clap::CommandFactory for Args {
+    fn command() -> clap::Command {
+        <Self as clap::Args>::augment_args(clap::Command::new("Lyon"))
+    }
+
+    fn command_for_update() -> clap::Command {
+        <Self as clap::Args>::augment_args_for_update(clap::Command::new("Lyon"))
+    }
+}
+
+impl clap::Parser for Args {
+    fn parse() -> Self {
+        Self::try_parse().unwrap_or_else(|error| error.exit())
+    }
+
+    fn try_parse() -> std::result::Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    fn parse_from<I, T>(itr: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Self::try_parse_from(itr).unwrap_or_else(|error| error.exit())
+    }
+
+    fn try_parse_from<I, T>(itr: I) -> std::result::Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        use clap::error::ErrorKind::ArgumentConflict;
+        let mut command = <Self as clap::CommandFactory>::command();
+        let mut matches = command.try_get_matches_from_mut(itr)?;
+        #[cfg(target_os = "linux")]
+        let run_control = matches.contains_id("run_control");
+        #[cfg(not(target_os = "linux"))]
+        let run_control = false;
+        // Run management never opens either store, even when both paths are exported.
+        if !run_control && matches.contains_id("db") && matches.contains_id("store") {
+            return Err(command.error(ArgumentConflict, "--store cannot be used with --db"));
+        }
+        // args_conflicts_with_subcommands would also reject options like -m MODEL worker.
+        if let Some(name) = matches.subcommand_name() {
+            if run_control || ["single_prompt", "standalone", "session", "latest", "mode"]
+                .iter().any(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+            {
+                return Err(command.error(ArgumentConflict, format!("the subcommand '{name}' cannot be combined with another action")));
+            }
+        }
+        <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+    }
 }
 
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
@@ -466,7 +570,9 @@ fn runtime_info(args: &Args) -> Result<()> {
         overlay.read = Some(permissions::Level::Allow);
     }
     let permissions = permissions::load(&std::env::current_dir()?.canonicalize()?, &overlay)?;
-    let mut primary = selected_model(args)?;
+    let selection = selected_model(args);
+    let model_error = selection.is_err().then(|| "profile or endpoint invalid".to_owned());
+    let mut primary = selection.unwrap_or_default();
     if let Some(name) = selected_agent(&args.agent)?.and_then(|agent| agent.model) {
         primary = Some(profiles::selection(true)?.named(&name)?);
     }
@@ -476,11 +582,28 @@ fn runtime_info(args: &Args) -> Result<()> {
     )?;
     let vision_model = options.vision.as_ref().or(primary.as_ref());
     let status = vision_model.map(vision::cached).unwrap_or(vision::Status::Unknown);
-    let info = runtime_json(primary.as_ref(), &options, permissions, args.execution, status);
-    if args.output_format == Output::Text {
+    let mut info = runtime_json(primary.as_ref(), &options, permissions, args.execution, status, Origin { cli: overlay, session: None });
+    let root = std::env::current_dir()?.canonicalize()?;
+    let store_dir = match &args.store {
+        Some(path) => root.join(path).parent().map(std::path::Path::to_owned),
+        None => platform::data_root().ok(),
+    };
+    let checks = doctor::inspect(&doctor::Subject {
+        root: &root, policy: displayed_policy(permissions, args.execution), execution: args.execution,
+        preset: None, store_dir: store_dir.as_deref(), model: primary.as_ref(), model_error,
+    });
+    info["checks"] = serde_json::to_value(&checks)?;
+    if args.output_format == Output::Text && args.doctor {
+        println!("{}", doctor::text(&checks));
+    } else if args.output_format == Output::Text {
         println!("{}", serde_json::to_string_pretty(&info)?);
     } else {
         println!("{info}");
+    }
+    // `--doctor` grades the report it has just printed in full: one failing check exits 1,
+    // a warning does not. `--runtime-info` only reports, and exits 0 whatever it found.
+    if args.doctor && doctor::failed(&checks) {
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -508,12 +631,264 @@ fn displayed_policy(policy: permissions::Permissions, execution: Execution) -> p
     policy
 }
 
+/// What [`execution_report`] may take for granted about where a policy came from,
+/// beyond what the files under the configuration root and in the workspace say.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Origin {
+    /// What the command line set.
+    pub cli: permissions::Change,
+    /// A session that replaced the policy, naming its preset when one is active;
+    /// `None` when only the files and the command line are in play.
+    pub session: Option<&'static str>,
+}
+
+/// A field of [`permissions::Permissions`] a source is reported for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Field {
+    Mode,
+    Sandbox,
+    Read,
+    Write,
+    Shell,
+    Web,
+    Mcp,
+}
+
+impl Field {
+    const ALL: [Self; 7] = [Self::Mode, Self::Sandbox, Self::Read, Self::Write, Self::Shell, Self::Web, Self::Mcp];
+
+    fn name(self) -> &'static str {
+        ["mode", "sandbox", "read", "write", "shell", "web", "mcp"][self as usize]
+    }
+}
+
+/// The layer that set each field of a displayed policy, by [`Field`]: `builtin`, `global`
+/// (permissions.json under the configuration root), `project` (the workspace's
+/// `.lyon/permissions.json`), `cli`, `plan-mode`, `read-only-sandbox`, `accept-edits`,
+/// `session`, or `unknown` where nothing can be said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sources([&'static str; 7]);
+
+impl Sources {
+    fn get(self, field: Field) -> &'static str {
+        self.0[field as usize]
+    }
+}
+
+/// How `/doctor` names a source.
+pub(crate) fn source_label(source: &str) -> &'static str {
+    match source {
+        "builtin" => "内置默认",
+        "global" => "全局 permissions.json",
+        "project" => "项目 .lyon/permissions.json",
+        "cli" => "命令行参数",
+        "plan-mode" => "plan 模式",
+        "read-only-sandbox" => "read-only 沙箱",
+        "accept-edits" => "accept-edits 模式",
+        "session" => "本会话",
+        "global-auto-approve" => "全局自动审批",
+        _ => "未知",
+    }
+}
+
+/// The global and project overlays and whether the workspace is trusted, as they read
+/// now; `None` when one of them exists but cannot be read, which leaves the sources
+/// unknown rather than guessed.
+fn layers(root: &std::path::Path) -> Option<(permissions::Change, permissions::Change, bool)> {
+    let global = permissions::global_path()
+        .ok()
+        .map(|path| permissions::read(&path))
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let project = permissions::read(&permissions::project_path(root)).ok()?;
+    let trusted = permissions::trusted(root).ok()?;
+    Some((global, project, trusted))
+}
+
+/// The source of one value: what the mode forces, else the command line, else a session
+/// whose value differs from what the files and the command line resolve to, else the
+/// file whose value this is, else the fallback (accept-edits), else the builtin default.
+/// Nothing is guessed: files that cannot be read leave the rest unknown.
+fn source<T: PartialEq + Copy>(
+    value: T,
+    forced: Option<&'static str>,
+    cli: Option<T>,
+    shown: Option<T>,
+    session: &'static str,
+    files: Option<(permissions::Change, permissions::Change)>,
+    set: impl Fn(&permissions::Change) -> Option<T>,
+    fallback: Option<&'static str>,
+) -> &'static str {
+    forced
+        .or_else(|| shown.is_some_and(|shown| shown != value).then_some(session))
+        .or_else(|| (cli == Some(value)).then_some("cli"))
+        .or_else(|| files.filter(|(_, project)| set(project) == Some(value)).map(|_| "project"))
+        .or_else(|| files.filter(|(global, _)| set(global) == Some(value)).map(|_| "global"))
+        .or(fallback)
+        .unwrap_or(if files.is_some() { "builtin" } else { "unknown" })
+}
+
+/// Where each field of the displayed `policy` comes from. The files are resolved by
+/// [`permissions::resolve_layers`] and never again here; a field the session changed is
+/// `session`, plan mode, a read-only sandbox and accept-edits are named where they
+/// decide a level, and a file is named only when its value is the displayed one.
+fn sources(policy: permissions::Permissions, root: &std::path::Path, execution: Execution, origin: &Origin) -> Sources {
+    use permissions::{Level, Mode};
+    // What the files and the command line display; without them only a forced reason or
+    // the command line can be named.
+    let (files, shown) = match layers(root) {
+        Some((global, project, trusted)) => {
+            let loaded = permissions::resolve_layers(global, project, trusted, &origin.cli);
+            (Some((global, project)), Some(displayed_policy(loaded, execution)))
+        }
+        None => (None, None),
+    };
+    let plan = policy.mode == Mode::Plan;
+    let read_only = plan || policy.effective_sandbox() == sandbox::SandboxPolicy::ReadOnly;
+    let session = origin.session.map_or("unknown", |_| "session");
+    let (cli, shown) = (&origin.cli, shown.as_ref());
+    Sources([
+        source(policy.mode, None, cli.mode, shown.map(|s| s.mode), session, files, |c| c.mode, None),
+        source(policy.effective_sandbox(), plan.then_some("plan-mode"), cli.sandbox, shown.map(|s| s.effective_sandbox()), session, files, |c| c.sandbox, None),
+        source(policy.read, None, cli.read, shown.map(|s| s.read), session, files, |c| c.read, None),
+        source(
+            policy.write,
+            if plan { Some("plan-mode") } else if read_only { Some("read-only-sandbox") } else { None },
+            cli.write,
+            shown.map(|s| s.write),
+            session,
+            files,
+            |c| c.write,
+            (execution == Execution::AcceptEdits && policy.write == Level::Allow).then_some("accept-edits"),
+        ),
+        source(policy.shell, plan.then_some("plan-mode"), cli.shell, shown.map(|s| s.shell), session, files, |c| c.shell, None),
+        source(policy.web, plan.then_some("plan-mode"), cli.web, shown.map(|s| s.web), session, files, |c| c.web, None),
+        source(policy.mcp, plan.then_some("plan-mode"), cli.mcp, shown.map(|s| s.mcp), session, files, |c| c.mcp, None),
+    ])
+}
+
+/// `(uid, euid)` of this process on Unix; Windows has no such ids to report.
+#[cfg(unix)]
+fn process_ids() -> Option<(u32, u32)> {
+    // SAFETY: both calls only read the credentials of this process.
+    Some(unsafe { (libc::getuid(), libc::geteuid()) })
+}
+
+#[cfg(not(unix))]
+fn process_ids() -> Option<(u32, u32)> {
+    None
+}
+
+/// Whether this process itself carries `NoNewPrivs`, from `/proc/self/status`: a process
+/// that has it hands it to every child, whatever Lyon's sandbox is set to.
+#[cfg(target_os = "linux")]
+fn parent_no_new_privs() -> Option<bool> {
+    parse_no_new_privs(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_no_new_privs() -> Option<bool> {
+    None
+}
+
+fn parse_no_new_privs(status: &str) -> Option<bool> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("NoNewPrivs:")?.trim().parse::<u32>().ok())
+        .map(|value| value != 0)
+}
+
+/// Whether a shell command's process will carry `NoNewPrivs` on Linux, and why: a parent
+/// that has it passes it on; the Landlock backend and the seccomp filter of
+/// `LYON_SHELL_NETWORK=deny` both require it, the latter under `sandbox: off` too.
+/// `None` when nothing here forces it and the answer is not Lyon's to give: bubblewrap
+/// decides for its own children, and an unreadable parent flag is not a `false`.
+#[cfg(target_os = "linux")]
+fn child_no_new_privs(parent: Option<bool>, backend: &str, network: &str) -> (Option<bool>, Vec<&'static str>) {
+    let mut sources = Vec::new();
+    if parent == Some(true) {
+        sources.push("inherited");
+    }
+    if backend == "landlock" {
+        sources.push("landlock");
+    }
+    if network == "deny" {
+        sources.push("network-deny");
+    }
+    match (sources.is_empty(), backend) {
+        (true, "bwrap") => (None, sources),
+        (true, _) if parent.is_none() => (None, sources),
+        (true, _) => (Some(false), sources),
+        (false, _) => (Some(true), sources),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_no_new_privs(_: Option<bool>, _: &str, _: &str) -> (Option<bool>, Vec<&'static str>) {
+    (None, Vec::new())
+}
+
+fn execution_report(policy: permissions::Permissions, root: &std::path::Path, execution: Execution, origin: Origin) -> serde_json::Value {
+    use permissions::Level;
+    let auto = permissions::global_auto();
+    let sandbox = policy.effective_sandbox();
+    let backend = sandbox.backend();
+    let network = sandbox::SandboxPolicy::network_policy();
+    let sources = sources(policy, root, execution, &origin);
+    let mut approvals = serde_json::Map::new();
+    for (name, field, level) in [
+        ("read", Field::Read, policy.read),
+        ("write", Field::Write, policy.write),
+        ("shell", Field::Shell, policy.shell),
+        ("web", Field::Web, policy.web),
+        ("mcp", Field::Mcp, policy.mcp),
+    ] {
+        let source = sources.get(field);
+        let (interactive, interactive_source) = if auto && level == Level::Ask && policy.mode != permissions::Mode::Plan {
+            ("auto-approve", "global-auto-approve")
+        } else {
+            (level.label(), source)
+        };
+        approvals.insert(
+            name.into(),
+            serde_json::json!({"policy":level.label(),"interactive":interactive,"source":source,"interactive_source":interactive_source}),
+        );
+    }
+    let home = platform::home().and_then(|p| p.canonicalize().ok());
+    let display = |key| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    let (uid, euid) = process_ids().unzip();
+    let parent = parent_no_new_privs();
+    let (child, child_sources) = child_no_new_privs(parent, backend, network);
+    serde_json::json!({
+        "workspace_is_home":home.as_deref()==Some(root),
+        "background_group_guard": cfg!(target_os = "linux").then_some(serde_json::json!({
+            "requires_no_new_privs":true, "blocked_syscalls":["setsid", "setpgid"]
+        })),
+        "global_auto_approve":auto,"approval_defaults":approvals,
+        "sources":Field::ALL.iter().map(|field| (field.name(), sources.get(*field))).collect::<std::collections::BTreeMap<_,_>>(),
+        "scope":"interactive defaults only; deny, mandatory ask, session grants and per-command checks still apply",
+        "source_legend":"the last layer that set each value: builtin, global (permissions.json under the configuration root), project (.lyon/permissions.json), cli, plan-mode, read-only-sandbox, accept-edits, session, or global-auto-approve for interactive; unknown when a file cannot be read or a session changed a value without a named reason",
+        "session_preset":origin.session.filter(|name| !name.is_empty()),
+        "sandbox":sandbox.label(),"backend":backend,"network":network,
+        "backend_error":sandbox.backend_error(),
+        "shell_preflight":sandbox.preflight().unwrap_or("no known backend blocker"),
+        "fixed_tmp_paths_may_be_blocked":backend=="landlock",
+        "process": {
+            "uid":uid, "euid":euid, "root":euid.map(|euid| euid == 0),
+            "parent_no_new_privs":parent, "child_no_new_privs":child, "child_no_new_privs_sources":child_sources,
+        },
+        "display_env_present":display("DISPLAY") || display("WAYLAND_DISPLAY"),
+    })
+}
+
 fn runtime_json(
     primary: Option<&model::Model>,
     options: &Verification,
     mut policy: permissions::Permissions,
     execution: Execution,
     status: vision::Status,
+    origin: Origin,
 ) -> serde_json::Value {
     policy = displayed_policy(policy, execution);
     let plan = policy.mode == permissions::Mode::Plan;
@@ -544,6 +919,8 @@ fn runtime_json(
         "sandbox": sandbox.label(),
         "sandbox_backend": sandbox_backend,
         "sandbox_assurance": sandbox_assurance,
+        "execution_report": execution_report(policy, &std::env::current_dir().and_then(|p| p.canonicalize()).unwrap_or_default(), execution, origin),
+        "shell_network_policy": sandbox::SandboxPolicy::network_policy(),
         "permissions": {
             "read": policy.read.label(), "write": policy.write.label(),
             "shell": mutable(policy.shell), "web": mutable(policy.web), "mcp": mutable(policy.mcp),
@@ -584,9 +961,47 @@ fn permission_cli(args: &Args) -> permissions::Change {
 }
 
 fn run() -> Result<()> {
+    #[cfg(windows)]
+    platform::drop_backup_privileges()?;
+    #[cfg(windows)]
+    platform::keep_host_pipes_private()?;
     crate::i18n::set(crate::i18n::load());
     let mut args = Args::parse();
-    if args.runtime_info {
+    #[cfg(target_os = "linux")]
+    if args.list_runs {
+        return detached::list();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(id) = &args.cancel_run {
+        return detached::cancel(id);
+    }
+    #[cfg(target_os = "linux")]
+    if args.detached_turn {
+        detached::adopt_lock()?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(id) = &args.follow_run {
+        return detached::follow(id);
+    }
+    #[cfg(target_os = "linux")]
+    if args.detach || args.detached_turn {
+        detached::check_policy(&args)?;
+    }
+    if args.prompt_stdin {
+        use std::io::Read;
+        let mut text = String::new();
+        io::stdin().take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+        if text.len() > 4 * 1024 * 1024 || text.trim().is_empty() {
+            return Err("--prompt-stdin requires a nonempty message up to 4 MiB".into());
+        }
+        args.prompt = Some(text);
+    }
+    #[cfg(target_os = "linux")]
+    if args.detach {
+        return detached::launch(&args);
+    }
+    if args.runtime_info || args.doctor {
+        args.runtime_info = true;
         return runtime_info(&args).map_err(|_| "无法读取运行配置，请检查模型、工作目录和权限设置".into());
     }
     telemetry::spawn_daily_ping();
@@ -847,6 +1262,10 @@ fn run() -> Result<()> {
     let jobs = schedule.start();
     let root = std::env::current_dir()?.canonicalize()?;
     let permissions = permissions::load(&root, &permission_cli)?;
+    #[cfg(target_os = "linux")]
+    if args.detached_turn && permissions.effective_sandbox() == sandbox::SandboxPolicy::Off {
+        return Err("detached runs cannot use an unsandboxed policy; local approval required".into());
+    }
     let execution = if permissions.mode == permissions::Mode::Plan {
         Execution::Plan
     } else {
@@ -877,6 +1296,7 @@ fn run() -> Result<()> {
     )?).map_err(|_| "验证选项已初始化")?;
     let engine = settings.engine(&store)?;
     let mut chat = Chat {
+        preset: None,
         settings,
         engine,
         store,
@@ -928,7 +1348,7 @@ fn run() -> Result<()> {
             args.api,
             args.effort,
         )?;
-        return runtime
+        let result = runtime
             .block_on(ask_with_fallback(
                 &chat,
                 prompt,
@@ -936,8 +1356,23 @@ fn run() -> Result<()> {
                 fallbacks,
                 args.max_tool_calls.map(usize::from),
                 args.strict_verify,
+                #[cfg(target_os = "linux")]
+                args.detached_turn,
+                #[cfg(not(target_os = "linux"))]
+                false,
             ))
             .map(drop);
+        #[cfg(target_os = "linux")]
+        if args.detached_turn {
+            let event = match &result {
+                Ok(()) => serde_json::json!({"type":"run_end","ok":true}),
+                Err(error) => serde_json::json!({"type":"run_end","ok":false,"message":error.to_string()}),
+            };
+            let mut out = io::stdout().lock();
+            writeln!(out, "{event}")?;
+            out.flush()?;
+        }
+        return result;
     }
     terminal::run_live(mode, color, chat)
 }
@@ -1105,12 +1540,13 @@ async fn ask_with_fallback(
     fallbacks: Vec<model::Model>,
     max_tool_calls: Option<usize>,
     strict_verify: bool,
+    detached: bool,
 ) -> Result<(String, String)> {
     let mut terminate = crate::platform::terminate()?;
     let mut chat = chat.clone();
     let mut fallbacks = fallbacks;
     let mut prompt = prompt;
-    let mut tools = ToolCounts::default();
+    let mut tools = ToolCounts { detached, ..Default::default() };
     // The fallbacks continue this session, so it is opened here rather than inside `ask`.
     if !fallbacks.is_empty() && chat.id.is_none() && !prompt.trim().is_empty() {
         let title = prompt.chars().take(60).collect::<String>();
@@ -1147,6 +1583,10 @@ async fn ask_with_fallback(
                         id = id
                     )
                 );
+                if detached && !cancelled {
+                    chat.engine.clear_tasks(id);
+                    return Err(reason.into());
+                }
                 match turn.await {
                     Err(error) if cancelled && error.to_string() == "已取消" => Err(reason.into()),
                     result => result,
@@ -1219,6 +1659,7 @@ fn clean(text: &str) -> String {
 
 #[derive(Default)]
 struct ToolCounts {
+    detached: bool,
     verdict: &'static str,
     succeeded: usize,
     failed: usize,
@@ -1245,6 +1686,28 @@ impl ToolCounts {
             "blocked": self.blocked, "unknown": self.unknown,
         })
     }
+}
+
+fn write_background_finals(
+    mut out: impl Write,
+    id: &str,
+    tasks: Vec<serde_json::Value>,
+) -> Result<()> {
+    let mut failure = None;
+    for task in tasks {
+        if task["status"] == "failed" || (task["status"] == "exited" && task["exit_code"] != 0) {
+            failure = Some("background task did not exit successfully");
+        }
+        if task["audit_written"] != true {
+            failure = Some("background task audit not written · 审计未写入");
+        }
+        writeln!(out, "{}", serde_json::json!({"type":"background_final","session":id,"task":task}))?;
+        out.flush()?;
+    }
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// One turn on the session's model. With `can_switch`, a failure the next fallback model
@@ -1277,7 +1740,9 @@ async fn ask_turn(
         }
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    let answer = chat.engine.answer_with_verdict(&id, &prompt, tx);
+    let mut engine = chat.engine.clone();
+    engine.structured_tasks = format == Some(Output::StreamJson);
+    let answer = engine.answer_with_verdict(&id, &prompt, tx);
     // False while no request of this turn has answered: a refusal then is a startup
     // failure, the one case `-p` answers with alternatives.
     let mut progressed = false;
@@ -1331,8 +1796,17 @@ async fn ask_turn(
         }
         Ok(())
     });
+    let background = if tools.detached && answer.is_ok() && output.is_ok() {
+        match tokio::time::timeout(std::time::Duration::from_secs(3600), chat.engine.drain_tasks(&id)).await {
+            Ok(tasks) => write_background_finals(io::stdout().lock(), &id, tasks),
+            Err(_) => Err("background task deadline exceeded".into()),
+        }
+    } else {
+        Ok(())
+    };
     chat.engine.clear_tasks(&id);
     output?;
+    background?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let usage = chat.engine.usage().await;
     let model_name = chat.engine.model_name();
@@ -1668,6 +2142,48 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_controls_accept_configuration_but_reject_other_actions() {
+        for control in ["--list-runs", "--cancel-run=id", "--follow-run=id"] {
+            Args::try_parse_from(["lyon", control, "--model=test", "--store=a", "--db=b"]).unwrap();
+            for other in ["-ptest", "--detach", "--doctor", "serve", "worker", "--list-runs", "--cancel-run=id", "--follow-run=id"] {
+                assert!(Args::try_parse_from(["lyon", control, other]).is_err(), "{control} {other}");
+            }
+        }
+        assert!(Args::try_parse_from(["lyon", "--store=a", "--db=b"]).is_err());
+        Args::try_parse_from(["lyon", "-m", "test", "worker"]).unwrap();
+    }
+
+    #[test]
+    fn detached_finals_propagate_output_and_audit_errors() {
+        let task = serde_json::json!({"status":"killed","audit_written":false});
+        let mut full = [0u8; 0];
+        let error = write_background_finals(&mut full[..], "session", vec![task.clone()]).unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::WriteZero);
+        let error = write_background_finals(io::sink(), "session", vec![task]).unwrap_err();
+        assert!(error.to_string().contains("审计未写入"));
+    }
+
+    #[test]
+    fn detached_background_distinguishes_intentional_stop_from_failure() {
+        for (status, code, ok) in [
+            ("killed", None, true),
+            ("exited", Some(0), true),
+            ("exited", Some(1), false),
+            ("exited", None, false),
+            ("failed", None, false),
+        ] {
+            let task = serde_json::json!({"status":status,"exit_code":code,"audit_written":true});
+            let mut out = Vec::new();
+            let result = write_background_finals(&mut out, "session", vec![task]);
+            assert_eq!(result.is_ok(), ok, "{status} {code:?}: {result:?}");
+            let event: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(event["type"], "background_final");
+            assert_eq!(event["task"]["status"], status);
+        }
+    }
+
     #[test]
     fn tool_counts_accumulate_real_ends_only() {
         use progress::{Event, ToolStatus};
@@ -1921,6 +2437,7 @@ mod tests {
             vec![fallback],
             None,
             false,
+            false,
         ))?;
         assert_eq!(text, "recovered");
         let first = requests.recv().unwrap();
@@ -1956,6 +2473,7 @@ mod tests {
                 vec![fallback],
                 None,
                 false,
+                false,
             ))
             .err()
             .unwrap()
@@ -1984,7 +2502,7 @@ mod tests {
         assert_eq!(policy.mode, permissions::Mode::Plan);
         assert_eq!(policy.effective_sandbox(), sandbox::SandboxPolicy::ReadOnly);
         let opts = Verification::resolve(None, None, "standard".into(), "auto".into(), true).unwrap();
-        let info = runtime_json(None, &opts, policy, Execution::Plan, vision::Status::Unknown);
+        let info = runtime_json(None, &opts, policy, Execution::Plan, vision::Status::Unknown, Origin::default());
         assert_eq!(info["permissions"]["read"], "allow");
         for tool in ["shell", "write", "web", "mcp"] {
             assert_eq!(info["permissions"][tool], "deny");
@@ -1998,7 +2516,7 @@ mod tests {
         assert_eq!((&*args.quality, &*args.verify), ("standard", "auto"));
         let options = Verification::resolve(None, None, args.quality, args.verify, true)?;
         let model = model::Model::without_proxy("https://example.org/private", Some("fixture-value".into()), "vision-pro")?;
-        let info = runtime_json(Some(&model), &options, permissions::Permissions::default(), Execution::Auto, vision::Status::Unknown);
+        let info = runtime_json(Some(&model), &options, permissions::Permissions::default(), Execution::Auto, vision::Status::Unknown, Origin::default());
         assert_eq!(info["model"], "vision-pro");
         assert_eq!(info["runtime"], "lyon-rust");
         assert_eq!(info["executor"], env!("CARGO_PKG_NAME"));
@@ -2020,7 +2538,7 @@ mod tests {
             ..permissions::Permissions::default()
         };
         let report = |policy, execution| {
-            runtime_json(None, &options, policy, execution, vision::Status::Unknown)
+            runtime_json(None, &options, policy, execution, vision::Status::Unknown, Origin::default())
         };
         let info = report(policy, Execution::Auto);
         assert_eq!(info.get("protocol"), Some(&serde_json::Value::Null));
@@ -2048,6 +2566,109 @@ mod tests {
         assert_eq!(info["sandbox_assurance"], if backend == "unavailable" { "UNAVAILABLE" } else { "PARTIAL" });
         assert_eq!(info["permissions"]["write"], "deny");
         assert_eq!(info["permissions"]["shell"], "deny");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_no_new_privs_follows_the_parent_the_backend_and_the_network_policy() {
+        use sandbox::SandboxPolicy;
+        // `sandbox: off` with the network denied still forces it: the seccomp filter needs it.
+        assert_eq!(child_no_new_privs(Some(false), "off", "deny"), (Some(true), vec!["network-deny"]));
+        // A parent that carries it hands it to every child, sandbox or not.
+        assert_eq!(child_no_new_privs(Some(true), "off", "default"), (Some(true), vec!["inherited"]));
+        assert_eq!(child_no_new_privs(Some(false), "landlock", "default"), (Some(true), vec!["landlock"]));
+        assert_eq!(
+            child_no_new_privs(Some(true), "landlock", "deny"),
+            (Some(true), vec!["inherited", "landlock", "network-deny"])
+        );
+        // Nothing forces it under `off`: sudo is not Lyon's to allow or refuse.
+        assert_eq!(child_no_new_privs(Some(false), "off", "default"), (Some(false), vec![]));
+        assert_eq!(child_no_new_privs(Some(false), "off", "allow"), (Some(false), vec![]));
+        // Bubblewrap decides for its own children, and an unreadable parent flag is not a `false`.
+        assert_eq!(child_no_new_privs(Some(false), "bwrap", "default"), (None, vec![]));
+        assert_eq!(child_no_new_privs(None, "off", "default"), (None, vec![]));
+        assert_eq!(child_no_new_privs(None, "bwrap", "deny"), (Some(true), vec!["network-deny"]));
+        // The report says of this process what these say.
+        let off = permissions::Permissions { sandbox: SandboxPolicy::Off, ..permissions::Permissions::default() };
+        let report = execution_report(off, std::path::Path::new("/"), Execution::Auto, Origin::default());
+        let (child, sources) = child_no_new_privs(parent_no_new_privs(), "off", SandboxPolicy::network_policy());
+        assert_eq!(report["process"]["child_no_new_privs"], serde_json::json!(child));
+        assert_eq!(report["process"]["child_no_new_privs_sources"], serde_json::json!(sources));
+        assert_eq!(report["process"]["parent_no_new_privs"], serde_json::json!(parent_no_new_privs()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_reads_this_process_privileges() {
+        // SAFETY: PR_GET_NO_NEW_PRIVS only reads the flag of this process.
+        let flag = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0usize, 0usize, 0usize, 0usize) };
+        assert_eq!(parent_no_new_privs(), Some(flag == 1), "/proc/self/status and prctl agree");
+        assert_eq!(parse_no_new_privs("Name:\tlyon\nNoNewPrivs:\t1\n"), Some(true));
+        assert_eq!(parse_no_new_privs("NoNewPrivs:\t0\n"), Some(false));
+        assert_eq!(parse_no_new_privs("Name:\tlyon\n"), None);
+        let report = execution_report(permissions::Permissions::default(), std::path::Path::new("/"), Execution::Auto, Origin::default());
+        // SAFETY: getuid and geteuid only read the credentials of this process.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        assert_eq!(report["process"]["uid"], uid as u64);
+        assert_eq!(report["process"]["euid"], euid as u64);
+        assert_eq!(report["process"]["root"], euid == 0);
+        assert_eq!(report["process"]["parent_no_new_privs"], flag == 1);
+        // Nothing is claimed about administrator privileges beyond these facts.
+        assert!(report.get("landlock_no_new_privs").is_none());
+        assert_eq!(report["process"].as_object().map(|o| o.len()), Some(6));
+    }
+
+    #[test]
+    fn sources_name_the_layer_that_set_each_default() -> Result<()> {
+        use permissions::{Change, Level, Permissions};
+        let root = std::env::temp_dir().join(format!("lyon-sources-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".lyon"))?;
+        std::fs::write(
+            permissions::project_path(&root),
+            r#"{"write":"deny","web":"allow","sandbox":"read-only"}"#,
+        )?;
+        let cli = Change { shell: Some(Level::Allow), ..Change::default() };
+        // Only the files and the command line: what the command line sets is `cli`, what no
+        // file sets is the default, and an untrusted project counts only where it tightens.
+        let shown = displayed_policy(permissions::load(&root, &cli)?, Execution::Auto);
+        let defaults = sources(shown, &root, Execution::Auto, &Origin { cli, session: None });
+        assert_eq!(defaults.get(Field::Shell), "cli");
+        assert_eq!(defaults.get(Field::Read), "builtin");
+        assert_eq!(defaults.get(Field::Write), "read-only-sandbox");
+        assert_eq!(defaults.get(Field::Web), "builtin");
+        assert_eq!(defaults.get(Field::Sandbox), "project");
+        assert_eq!(defaults.get(Field::Mode), "builtin");
+        // Plan mode decides everything it denies, whatever the files and the command line say.
+        let plan = displayed_policy(permissions::load(&root, &cli)?, Execution::Plan);
+        let planned = sources(plan, &root, Execution::Plan, &Origin { cli, session: None });
+        for field in [Field::Shell, Field::Web, Field::Mcp, Field::Write, Field::Sandbox] {
+            assert_eq!(planned.get(field), "plan-mode", "{field:?}");
+        }
+        // Accept-edits is named only where it is what allows the write.
+        std::fs::remove_file(permissions::project_path(&root))?;
+        let auto = displayed_policy(Permissions::default(), Execution::AcceptEdits);
+        let origin = Origin::default();
+        assert_eq!(sources(auto, &root, Execution::AcceptEdits, &origin).get(Field::Write), "accept-edits");
+        assert_eq!(sources(auto, &root, Execution::Auto, &origin).get(Field::Write), "unknown");
+        // A session that replaced the policy is named for what it changed, and nothing else.
+        let session = Permissions { write: Level::Allow, web: Level::Allow, sandbox: sandbox::SandboxPolicy::Off, ..Permissions::default() };
+        let origin = Origin { cli, session: Some("full-access") };
+        let sources = sources(session, &root, Execution::Auto, &origin);
+        assert_eq!(sources.get(Field::Write), "session");
+        assert_eq!(sources.get(Field::Web), "session");
+        assert_eq!(sources.get(Field::Sandbox), "session");
+        assert_eq!(sources.get(Field::Shell), "session");
+        assert_eq!(sources.get(Field::Read), "builtin");
+        // The report carries the sources next to the levels they explain.
+        let report = execution_report(session, &root, Execution::Auto, origin);
+        assert_eq!(report["sources"]["sandbox"], "session");
+        assert_eq!(report["session_preset"], "full-access");
+        assert_eq!(report["approval_defaults"]["write"]["source"], "session");
+        assert_eq!(report["approval_defaults"]["write"]["interactive_source"], "session");
+        assert_eq!(report["approval_defaults"]["read"]["source"], "builtin");
+        assert_eq!(report["approval_defaults"]["shell"]["policy"], "ask");
+        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 

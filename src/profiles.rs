@@ -233,6 +233,29 @@ pub fn remember_last(profile_name: &str, model_name: &str) -> Result<()> {
     write(&path, &config.bytes()?)
 }
 
+pub(crate) const CUSTOM: &str = "自定义";
+
+pub(crate) fn endpoint_kind(origin: &str) -> &'static str {
+    match reqwest::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_owned)).as_deref() {
+        Some("localhost" | "127.0.0.1" | "[::1]") => "本地",
+        Some("api.openai.com") => "OpenAI",
+        _ => CUSTOM,
+    }
+}
+
+pub(crate) struct Facts {
+    pub endpoint: &'static str,
+    pub credential: Option<&'static str>,
+}
+
+pub(crate) fn facts(name: &str) -> Option<Facts> {
+    let config = load().ok()?;
+    let profile = config.profiles.get(name)?;
+    Some(Facts { endpoint: endpoint_kind(&profile.base_url), credential: profile.credential.as_ref().map(|c| match c {
+        Credential::Env(_) => "key_env", Credential::File(_) => "key_file",
+    }) })
+}
+
 pub fn resolve(name: &str) -> Result<Model> {
     load()?.resolve(name, credential)
 }
@@ -1970,6 +1993,7 @@ impl Config {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn parse(value: Value) -> Result<Config> {
@@ -1982,9 +2006,13 @@ mod tests {
         root
     }
 
+    /// `bytes` at `path` with the Unix mode `mode`; Windows has no mode to set.
     fn key_file(path: &Path, bytes: &[u8], mode: u32) -> PathBuf {
         std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        #[cfg(not(unix))]
+        let _ = mode;
         path.to_path_buf()
     }
 
@@ -2113,6 +2141,9 @@ mod tests {
 
     #[test]
     fn key_file_must_be_a_private_regular_file_with_a_valid_key() {
+        // Mode bits and links exist only on Unix; where they do not, the fixtures that
+        // relied on them are left out rather than read as something else.
+        #[cfg(unix)]
         use std::os::unix::fs::symlink;
         let root = key_dir("key");
         let long = [b'k'; 4097];
@@ -2121,8 +2152,11 @@ mod tests {
             ("readonly", b"file-fixture-credential", 0o400),
             ("crlf", b"\r\nfile-fixture-credential\r\n\r\n", 0o600),
             ("limit", &long[..4096], 0o600),
+            #[cfg(unix)]
             ("group", b"secret-fixture", 0o640),
+            #[cfg(unix)]
             ("other", b"secret-fixture", 0o604),
+            #[cfg(unix)]
             ("world", b"secret-fixture", 0o666),
             ("empty", b"", 0o600),
             ("crlf-only", b"\r\n", 0o600),
@@ -2138,17 +2172,23 @@ mod tests {
             root.join("hardlink"),
         )
         .unwrap();
-        symlink(root.join("good"), root.join("symlink")).unwrap();
-        symlink(root.join("missing"), root.join("dangling")).unwrap();
-        symlink(&root, root.join("parent-link")).unwrap();
+        #[cfg(unix)]
+        {
+            symlink(root.join("good"), root.join("symlink")).unwrap();
+            symlink(root.join("missing"), root.join("dangling")).unwrap();
+            symlink(&root, root.join("parent-link")).unwrap();
+        }
         std::fs::create_dir(root.join("directory")).unwrap();
         for name in [
             "good",
             "readonly",
             "crlf",
             "limit",
+            #[cfg(unix)]
             "group",
+            #[cfg(unix)]
             "other",
+            #[cfg(unix)]
             "world",
             "empty",
             "crlf-only",
@@ -2157,8 +2197,11 @@ mod tests {
             "not-utf8",
             "too-long",
             "hardlink",
+            #[cfg(unix)]
             "symlink",
+            #[cfg(unix)]
             "dangling",
+            #[cfg(unix)]
             "parent-link/good",
             "directory",
             "missing",
@@ -3296,11 +3339,15 @@ mod tests {
                     "{key}"
                 );
                 assert_eq!(std::fs::read(key).unwrap(), b"direct-fixture-key");
-                let mode =
-                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode(Path::new(key)), 0o600);
-                assert_eq!(mode(&root.join("keys")), 0o700);
-                assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                // Only Unix has mode bits to keep private.
+                #[cfg(unix)]
+                {
+                    let mode =
+                        |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode(Path::new(key)), 0o600);
+                    assert_eq!(mode(&root.join("keys")), 0o700);
+                    assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                }
                 assert_eq!(default_name().unwrap().as_deref(), Some("openai"));
                 assert_eq!(
                     choices().unwrap(),
@@ -3579,18 +3626,23 @@ mod tests {
                 assert_eq!(std::fs::read(&key).unwrap(), b"kept-fixture-key");
             }
             "links" => {
-                use std::os::unix::fs::symlink;
                 let keys = root.join("keys");
                 std::fs::create_dir_all(&keys).unwrap();
                 let target = root.join("target");
                 std::fs::write(&target, b"original").unwrap();
+                // A symbolic link can only be made where a test may make one; a hard
+                // link can be made everywhere.
+                #[cfg(unix)]
+                let links: [fn(&Path, &Path) -> std::io::Result<()>; 2] = [
+                    |target: &Path, file: &Path| std::os::unix::fs::symlink(target, file),
+                    |target: &Path, file: &Path| std::fs::hard_link(target, file),
+                ];
+                #[cfg(not(unix))]
+                let links: [fn(&Path, &Path) -> std::io::Result<()>; 1] =
+                    [|target: &Path, file: &Path| std::fs::hard_link(target, file)];
                 for file in [keys.join("custom.key"), config.clone()] {
-                    for symbolic in [true, false] {
-                        if symbolic {
-                            symlink(&target, &file).unwrap();
-                        } else {
-                            std::fs::hard_link(&target, &file).unwrap();
-                        }
+                    for link in links {
+                        link(&target, &file).unwrap();
                         let pending = prepare(custom, "http://localhost/v1", "test-token").unwrap();
                         assert!(pending.save("model").is_err());
                         assert_eq!(std::fs::read(&target).unwrap(), b"original");
@@ -3631,10 +3683,14 @@ mod tests {
                 set_effort(None, Effort::Low).unwrap();
                 assert_eq!(contents(), json!({"effort":"low", "profiles":{}}));
                 assert_eq!(preference(), Some(Effort::Low));
-                let mode =
-                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode(&config), 0o600);
-                assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                // Only Unix has mode bits to keep private.
+                #[cfg(unix)]
+                {
+                    let mode =
+                        |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode(&config), 0o600);
+                    assert_eq!(mode(&root) & 0o077, 0o000, "config dir is private");
+                }
                 for model in ["gpt-5", "o3-mini", "manual"] {
                     prepare(openai, "", "").unwrap().save(model).unwrap();
                 }

@@ -1873,6 +1873,7 @@ mod tests {
 
     use super::*;
     use std::collections::HashSet;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     const FAKE: &str = r#"
@@ -3062,22 +3063,26 @@ for line in sys.stdin:
             "MCP configuration must be a regular file with a single link"
         );
         std::fs::remove_file(dir.join("copy.json")).unwrap();
-        std::fs::rename(&path, dir.join("real.json")).unwrap();
-        std::os::unix::fs::symlink(dir.join("real.json"), &path).unwrap();
-        assert_eq!(
-            load(Ok(path.clone())).err().unwrap().to_string(),
-            THROUGH_LINKS
-        );
-        std::fs::remove_file(&path).unwrap();
-        std::fs::rename(dir.join("real.json"), &path).unwrap();
-        std::os::unix::fs::symlink(&dir, root.join("linked")).unwrap();
-        assert_eq!(
-            load(Ok(root.join("linked/mcp.json")))
-                .err()
-                .unwrap()
-                .to_string(),
-            THROUGH_LINKS
-        );
+        // Links are made only where a test can make them.
+        #[cfg(unix)]
+        {
+            std::fs::rename(&path, dir.join("real.json")).unwrap();
+            std::os::unix::fs::symlink(dir.join("real.json"), &path).unwrap();
+            assert_eq!(
+                load(Ok(path.clone())).err().unwrap().to_string(),
+                THROUGH_LINKS
+            );
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(dir.join("real.json"), &path).unwrap();
+            std::os::unix::fs::symlink(&dir, root.join("linked")).unwrap();
+            assert_eq!(
+                load(Ok(root.join("linked/mcp.json")))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                THROUGH_LINKS
+            );
+        }
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
@@ -3102,6 +3107,8 @@ for line in sys.stdin:
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The Unix mode bits of `path`; Windows has none to read.
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -3115,6 +3122,7 @@ for line in sys.stdin:
         let root = scratch("edit");
         let xdg = root.join("xdg");
         std::fs::create_dir(&xdg).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&xdg, PermissionsExt::from_mode(0o755)).unwrap();
         let path = xdg.join("lyon-rust/mcp.json");
         let original = json!({"mcpServers": {
@@ -3124,6 +3132,7 @@ for line in sys.stdin:
         .to_string();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &original).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
 
         let refused = |result: crate::Result<()>| {
@@ -3151,6 +3160,7 @@ for line in sys.stdin:
         assert!(refused(add(&path, "new", "/bin/true", &["a\0b".into()])).contains("args"));
         assert!(refused(remove(&path, "missing")).contains("not configured"));
         assert!(refused(remove(&path, "bad name")).contains("server name"));
+        #[cfg(unix)]
         assert_eq!(
             mode(&path),
             0o644,
@@ -3180,9 +3190,12 @@ for line in sys.stdin:
             3,
             "docs, keep and remote are enabled"
         );
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
-        assert_eq!(mode(&xdg), 0o755, "the XDG root keeps its mode");
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+            assert_eq!(mode(&xdg), 0o755, "the XDG root keeps its mode");
+        }
         assert!(std::fs::read_to_string(&path).unwrap().ends_with("}\n"));
 
         for name in ["docs", "keep", "remote", "off"] {
@@ -3193,6 +3206,7 @@ for line in sys.stdin:
             "{\n  \"mcpServers\": {}\n}\n"
         );
         assert!(matches!(load(Ok(path.clone())), Ok(configs) if configs.is_empty()));
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3211,9 +3225,13 @@ for line in sys.stdin:
             std::fs::read_to_string(&path).unwrap(),
             "{\n  \"mcpServers\": {\n    \"bare\": {\n      \"command\": \"/bin/true\"\n    },\n    \"docs\": {\n      \"args\": [\n        \"--stdio\"\n      ],\n      \"command\": \"/opt/bin/docs\"\n    }\n  }\n}\n"
         );
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
-        assert_eq!(mode(&root.join("xdg")), 0o700);
+        // The file and its new directories are private to the user, on Unix.
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+            assert_eq!(mode(&root.join("xdg")), 0o700);
+        }
 
         std::fs::write(&path, "{}").unwrap();
         add(&path, "docs", "/bin/true", &[]).unwrap();
@@ -3271,26 +3289,31 @@ for line in sys.stdin:
         );
         std::fs::remove_file(dir.join("copy.json")).unwrap();
         std::fs::remove_file(&path).unwrap();
-        std::fs::write(dir.join("real.json"), "{}").unwrap();
-        std::os::unix::fs::symlink("real.json", &path).unwrap();
-        assert_eq!(
-            add(&path, "docs", "/bin/true", &[])
-                .unwrap_err()
-                .to_string(),
-            THROUGH_LINKS
-        );
-        assert_eq!(remove(&path, "x").unwrap_err().to_string(), THROUGH_LINKS);
-        std::os::unix::fs::symlink(&dir, root.join("alias")).unwrap();
-        assert_eq!(
-            add(&root.join("alias/mcp.json"), "docs", "/bin/true", &[])
-                .unwrap_err()
-                .to_string(),
-            THROUGH_LINKS
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("real.json")).unwrap(),
-            "{}"
-        );
+        // Links are made only where a test can make them; through one, nothing is
+        // rewritten, so the linked file keeps its bytes.
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("real.json"), "{}").unwrap();
+            std::os::unix::fs::symlink("real.json", &path).unwrap();
+            assert_eq!(
+                add(&path, "docs", "/bin/true", &[])
+                    .unwrap_err()
+                    .to_string(),
+                THROUGH_LINKS
+            );
+            assert_eq!(remove(&path, "x").unwrap_err().to_string(), THROUGH_LINKS);
+            std::os::unix::fs::symlink(&dir, root.join("alias")).unwrap();
+            assert_eq!(
+                add(&root.join("alias/mcp.json"), "docs", "/bin/true", &[])
+                    .unwrap_err()
+                    .to_string(),
+                THROUGH_LINKS
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("real.json")).unwrap(),
+                "{}"
+            );
+        }
         assert!(
             add(Path::new("mcp.json"), "docs", "/bin/true", &[])
                 .unwrap_err()
@@ -3389,6 +3412,7 @@ for line in sys.stdin:
         .to_string();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &original).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
         let servers = |path: &Path| saved(path)["mcpServers"].as_object().unwrap().clone();
         let before: serde_json::Map<String, Value> = servers(&path);
@@ -3407,6 +3431,7 @@ for line in sys.stdin:
             "MCP configuration must be a regular file with a single link"
         );
         std::fs::remove_file(xdg.join("copy.json")).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             mode(&path),
             0o644,
@@ -3420,6 +3445,7 @@ for line in sys.stdin:
         assert_eq!(servers(&path)["keep"]["enabled"], json!(false));
         assert_eq!(servers(&path)["keep"]["args"], json!(["-x"]));
         assert_eq!(servers(&path)["keep"]["env"], before["keep"]["env"]);
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         set_enabled(&path, "off", true).unwrap();
         assert_eq!(

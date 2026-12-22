@@ -374,7 +374,6 @@ fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
     use std::time::Instant;
 
     struct Dir(PathBuf);
@@ -510,6 +509,9 @@ mod tests {
 
     #[test]
     fn load_reads_only_plain_single_link_files() {
+        // A symbolic link can only be made where a test is allowed to make one.
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
         let dir = Dir::new("load");
         let path = dir.0.join("hooks.json");
         assert!(Hooks::load(&path).unwrap().is_empty());
@@ -540,12 +542,15 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let real = dir.0.join("real.json");
         std::fs::rename(&path, &real).unwrap();
-        symlink(&real, &path).unwrap();
-        assert_eq!(
-            Hooks::load(&path).unwrap_err().to_string(),
-            "hooks 配置必须是单链接的常规文件"
-        );
-        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            symlink(&real, &path).unwrap();
+            assert_eq!(
+                Hooks::load(&path).unwrap_err().to_string(),
+                "hooks 配置必须是单链接的常规文件"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::hard_link(&real, &path).unwrap();
         assert_eq!(
             Hooks::load(&path).unwrap_err().to_string(),
@@ -559,21 +564,27 @@ mod tests {
         );
         assert!(!through_linked_directory(&path));
         std::fs::remove_dir(&path).unwrap();
-        let linked_dir = dir.0.join("linked");
-        symlink(&dir.0, &linked_dir).unwrap();
-        assert_eq!(
-            Hooks::load(&linked_dir.join("real.json"))
-                .unwrap_err()
-                .to_string(),
-            "hooks 配置必须是单链接的常规文件"
-        );
-        // A linked directory is told apart from a linked file, so a run can go on without
-        // hooks instead of stopping; a missing directory is neither.
-        assert!(through_linked_directory(&linked_dir.join("real.json")));
+        #[cfg(unix)]
+        {
+            let linked_dir = dir.0.join("linked");
+            symlink(&dir.0, &linked_dir).unwrap();
+            assert_eq!(
+                Hooks::load(&linked_dir.join("real.json"))
+                    .unwrap_err()
+                    .to_string(),
+                "hooks 配置必须是单链接的常规文件"
+            );
+            // A linked directory is told apart from a linked file, so a run can go on without
+            // hooks instead of stopping; a missing directory is neither.
+            assert!(through_linked_directory(&linked_dir.join("real.json")));
+        }
         assert!(!through_linked_directory(&real));
-        symlink(&real, &path).unwrap();
-        assert!(!through_linked_directory(&path));
-        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            symlink(&real, &path).unwrap();
+            assert!(!through_linked_directory(&path));
+            std::fs::remove_file(&path).unwrap();
+        }
         assert!(!through_linked_directory(&dir.0.join("missing/hooks.json")));
     }
 

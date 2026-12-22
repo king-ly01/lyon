@@ -2,6 +2,7 @@ use super::{GIT_TIMEOUT, at_main_worktree, config_is_safe, hardened_git};
 use crate::Result;
 use std::{
     path::{Path, PathBuf},
+    hash::{BuildHasher, RandomState},
     time::SystemTime,
 };
 
@@ -38,8 +39,9 @@ pub(crate) fn create(root: &Path, count: usize) -> Result<Vec<Tree>> {
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
     let mut trees = Vec::new();
+    let names = RandomState::new();
     for i in 1..=count {
-        let branch = format!("lyon-{}-{run}-{i}", std::process::id());
+        let branch = format!("lyon-{run}-{}", names.hash_one(i));
         let path = temp.join(&branch);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
@@ -68,6 +70,9 @@ pub(crate) fn create(root: &Path, count: usize) -> Result<Vec<Tree>> {
 impl Tree {
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+    pub(crate) fn branch(&self) -> &str {
+        &self.branch
     }
     fn location(&self) -> &str {
         self.path

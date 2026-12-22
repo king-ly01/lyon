@@ -1,5 +1,7 @@
 mod connect;
 mod rule_book;
+#[cfg(any(windows, test))]
+mod windows_input;
 
 use crate::engine::SandboxChoice;
 use crate::commands_catalog::{Catalog, CustomCommand};
@@ -8,10 +10,12 @@ use crate::progress::Event as Update;
 use crate::render::{Density, Markdown, clip, styled};
 use crate::{Result, clean as safe, history, splash};
 use connect::{Connect, Outcome, Polled};
+#[cfg(not(windows))]
+use crossterm::event;
 use crossterm::{
     cursor,
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
@@ -118,7 +122,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (
         Command::Copy,
         "/copy",
-        "复制倒数第 N 条回复（F6；/copy N；优先系统剪贴板，否则 OSC 52）",
+        "复制完整回复原文（F6；/copy N；/copy file 保存原文）",
     ),
     (
         Command::Compact,
@@ -231,6 +235,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
         "/trust",
         "查看或修改工作区信任状态",
     ),
+    (Command::Local("/doctor"), "/doctor", "诊断审批、沙箱、工作目录和桌面环境"),
     (Command::Local("/pwd"), "/pwd", "显示当前工作目录"),
     (Command::Local("/pin"), "/pin", "置顶当前或指定会话"),
     (Command::Local("/unpin"), "/unpin", "取消置顶"),
@@ -346,6 +351,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
 struct State {
     update: StartupUpdate,
     draft: String,
+    paste_overflow: bool,
     selected: usize,
     live: bool,
     snapshot: bool,
@@ -358,6 +364,7 @@ struct State {
     history_at: Option<usize>,
     saved_draft: String,
     status: String,
+    checklist: String,
     running_agent_titles: Vec<String>,
     agent_counts: (usize, usize),
     idle: String,
@@ -1370,6 +1377,38 @@ struct PermissionPanel {
 }
 
 impl PermissionPanel {
+    fn confirm_full_access(out: &mut Screen<impl Write>) -> Result<bool> {
+        Self::confirm_local(out, "Session full-access may disable the sandbox and allow all tools. Type confirm + Enter, Esc to cancel.")
+    }
+
+    fn confirm_local(out: &mut Screen<impl Write>, prompt: &str) -> Result<bool> {
+        use std::io::IsTerminal;
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Ok(false);
+        }
+        line(out, prompt)?;
+        out.flush()?;
+        #[cfg(windows)]
+        let mut input = windows_input::Input::default();
+        #[cfg(windows)]
+        input.guard(true);
+        for expected in "confirm".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            loop {
+                #[cfg(windows)]
+                let Some(event) = input.next(1000)? else { continue };
+                #[cfg(not(windows))]
+                let event = event::read()?;
+                match event {
+                    Event::Key(key) if key.kind == KeyEventKind::Release => continue,
+                    Event::Key(key) if key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty() && key.code == expected => break,
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn open(chat: &crate::Chat) -> Self {
         Self {
             global_auto: crate::permissions::global_auto(),
@@ -1377,7 +1416,7 @@ impl PermissionPanel {
             choosing_auto: false,
             workspace: chat.settings.root.clone(),
             cli: chat.settings.permission_cli,
-            values: chat.settings.permissions,
+            values: crate::commands::panel_permissions(chat),
             edit: None,
             notice: None,
             saved: None,
@@ -1389,15 +1428,15 @@ impl PermissionPanel {
             let (off, on) = match crate::i18n::current() {
                 crate::i18n::Lang::ZhCn => (
                     "按规则询问",
-                    "所有项目及新窗口 · 保留 deny、asklist、计划模式和沙箱",
+                    "无沙箱时自动批准符合条件的命令；deny、ask、计划和网络规则仍生效",
                 ),
                 crate::i18n::Lang::ZhTw => (
                     "按規則詢問",
-                    "所有專案及新視窗自動核准 ask · 保留 deny、計畫模式和沙箱",
+                    "無沙箱時自動核准符合條件的命令；deny、ask、計畫和網路規則仍生效",
                 ),
                 _ => (
                     "Ask according to rules",
-                    "All projects and new windows · keeps deny, asklist, plan and sandbox",
+                    "Auto-approve eligible commands even when no file sandbox is available",
                 ),
             };
             return vec![("OFF".into(), off.into()), ("ON".into(), on.into())];
@@ -1435,14 +1474,14 @@ impl PermissionPanel {
             (crate::i18n::text(Scope::Global.name()).to_owned(), global),
             (
                 crate::i18n::text(Scope::Session.name()).to_owned(),
-                crate::t!("仅本次会话，不写入文件").to_owned(),
+                format!("{} · {}", crate::permissions::MODE_HINT, crate::t!("仅本次会话，不写入文件")),
             ),
             (
                 crate::permissions::auto_label(self.global_auto).to_owned(),
                 match crate::i18n::current() {
-                    crate::i18n::Lang::ZhCn => "Enter 切换 · 所有项目及新窗口 · 保留 deny、asklist 和沙箱",
-                    crate::i18n::Lang::ZhTw => "Enter 切換 · 所有專案及新視窗 · 自動核准 ask，保留 deny 和沙箱",
-                    _ => "Enter to toggle for all projects and new windows · keeps deny and sandbox",
+                    crate::i18n::Lang::ZhCn => "所有项目 · 保留可用沙箱及 deny、ask、计划和网络限制",
+                    crate::i18n::Lang::ZhTw => "所有專案 · 保留可用沙箱及 deny、ask、計畫和網路限制",
+                    _ => "All projects · deny, ask, plan, network rules and available sandboxes apply",
                 }.to_owned(),
             ),
         ]
@@ -1867,7 +1906,18 @@ const CLIPBOARD_PROGRAMS: &[&[&str]] = &[
 #[cfg(target_os = "macos")]
 const CLIPBOARD_PROGRAMS: &[&[&str]] = &[&["pbcopy"]];
 #[cfg(windows)]
-const CLIPBOARD_PROGRAMS: &[&[&str]] = &[&["clip.exe"]];
+fn copy_reply(text: &str) -> bool {
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
+    let exe = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let Some(path) = exe.to_str().filter(|_| exe.is_absolute()) else { return false };
+    let script = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; $r=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false,$true)); $s=$r.ReadToEnd(); [Windows.Forms.Clipboard]::SetText($s); if ([Windows.Forms.Clipboard]::GetText() -cne $s) {exit 1}";
+    matches!(copy_with(&[path, "-NoProfile", "-NonInteractive", "-STA", "-Command", script], text), Clip::Exited(true))
+}
+
+#[cfg(unix)]
+fn copy_reply(text: &str) -> bool {
+    local_copy(text, CLIPBOARD_PROGRAMS)
+}
 
 /// How long `/copy` waits for a clipboard program to accept the text.
 const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2296,6 +2346,10 @@ pub(super) fn sanitize_paste(text: &str, multiline: bool) -> String {
     out
 }
 
+fn paste_warning() -> &'static str {
+    rule_book::local("粘贴后将超过 64 KiB，未插入。请分段粘贴。", "Paste would exceed 64 KiB. Nothing inserted; split the text.")
+}
+
 fn command_takes_arg(command: Command) -> bool {
     matches!(
         command,
@@ -2381,11 +2435,14 @@ impl State {
             || self.mcp.is_some()
             || self.connect.is_some()
             || self.search.is_some();
-        let guarded = interrupted || approval.sandbox_choice == SandboxChoice::Required;
-        self.approval_selected = match (guarded, approval.once_only) {
-            (false, _) => 0,
-            (true, true) => 1,
-            (true, false) => 2,
+        let guarded = interrupted || approval.sandbox_choice.is_required();
+        self.approval_selected = if guarded {
+            approval_decisions(approval.once_only, approval.rule.as_deref(), approval.sandbox_choice)
+                .iter()
+                .position(|decision| *decision == crate::engine::Decision::Deny)
+                .unwrap_or(0)
+        } else {
+            0
         };
         self.approval_opened_at = guarded.then(std::time::Instant::now);
         self.approval = Some(approval);
@@ -2448,17 +2505,12 @@ impl State {
         self.history_at = None;
         let clean = sanitize_paste(text, true);
         let budget = 65_536usize.saturating_sub(self.draft.len());
-        let mut take = 0;
-        for c in clean.chars() {
-            if take + c.len_utf8() > budget {
-                break;
-            }
-            take += c.len_utf8();
+        self.paste_overflow = clean.len() > budget;
+        if self.paste_overflow {
+            return;
         }
-        if take > 0 {
-            self.draft.insert_str(self.cursor, &clean[..take]);
-            self.cursor += take;
-        }
+        self.draft.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
         self.selected = 0;
     }
 
@@ -2556,6 +2608,7 @@ impl State {
     }
 
     fn approve(&mut self, key: KeyEvent) -> Action {
+        use crate::engine::Decision;
         if key.kind == KeyEventKind::Repeat
             || key
                 .modifiers
@@ -2564,107 +2617,56 @@ impl State {
             return Action::None;
         }
         let approval = self.approval.as_ref().unwrap();
+        let sandbox = approval.sandbox_choice;
         let once_only = approval.once_only;
-        let offer = approval.sandbox_choice == SandboxChoice::Optional;
-        let normal = if once_only { 2 } else if approval.rule.is_some() { 4 } else { 3 };
-        let count = normal + usize::from(offer);
-        let guarded = self.approval_in_grace() || !self.draft.is_empty();
+        let rows = approval_decisions(once_only, approval.rule.as_deref(), sandbox);
+        let grace = self.approval_in_grace();
         let editing = self.permissions.is_some() || self.picker.is_some()
             || self.connect.is_some() || self.mcp.is_some() || self.search.is_some();
-        if approval.sandbox_choice == SandboxChoice::Required {
-            return match key.code {
-                KeyCode::Char('5') if !guarded && !editing => Action::Approve(crate::engine::Decision::UnsandboxedOnce),
-                KeyCode::Up | KeyCode::Down => {
-                    self.approval_selected ^= 1;
-                    Action::None
-                }
-                KeyCode::Enter if self.approval_selected == 0 && !guarded && !editing => {
-                    Action::Approve(crate::engine::Decision::UnsandboxedOnce)
-                }
-                KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => Action::Approve(crate::engine::Decision::Deny),
-                KeyCode::Enter if self.approval_selected == 1 => Action::Approve(crate::engine::Decision::Deny),
-                KeyCode::PageDown => { self.approval_page = self.approval_page.saturating_add(1); Action::None }
-                KeyCode::PageUp => { self.approval_page = self.approval_page.saturating_sub(1); Action::None }
-                _ => Action::None,
-            };
-        }
-        match key.code {
+        let decision = match key.code {
             KeyCode::PageDown => {
                 self.approval_page = self.approval_page.saturating_add(1);
-                Action::None
+                return Action::None;
             }
             KeyCode::PageUp => {
                 self.approval_page = self.approval_page.saturating_sub(1);
-                Action::None
+                return Action::None;
             }
             KeyCode::Up | KeyCode::Down => {
-                if !offer { self.approval_opened_at = None; }
-                self.approval_selected = (self.approval_selected
-                    + if key.code == KeyCode::Down {
-                        1
-                    } else {
-                        count - 1
-                    })
-                    % count;
-                Action::None
+                if sandbox == SandboxChoice::None {
+                    self.approval_opened_at = None;
+                }
+                let step = if key.code == KeyCode::Down { 1 } else { rows.len() - 1 };
+                self.approval_selected = (self.approval_selected + step) % rows.len();
+                return Action::None;
             }
-            KeyCode::Enter => {
-                if self.approval_in_grace() {
-                    Action::None
-                } else {
-                    if offer && self.approval_selected == normal {
-                        if guarded || editing { return Action::None; }
-                        return Action::Approve(crate::engine::Decision::UnsandboxedOnce);
+            KeyCode::Enter => rows[self.approval_selected],
+            KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc => return Action::Approve(Decision::Deny),
+            KeyCode::Char('5') => Decision::UnsandboxedOnce,
+            KeyCode::Char('6') => Decision::UnsandboxedSession,
+            KeyCode::Char('4') => Decision::Always,
+            KeyCode::Char('1' | 'y' | 'Y') => Decision::Once,
+            KeyCode::Char('2') if !grace => Decision::Session,
+            KeyCode::Char('2' | 'a' | 'A') if rows.contains(&Decision::Session) => {
+                if !grace || key.code == KeyCode::Char('2') {
+                    self.approval_selected = 1;
+                    if sandbox == SandboxChoice::None {
+                        self.approval_opened_at = None;
                     }
-                    Action::Approve(approval_decision(if once_only && self.approval_selected == 1 { 2 } else { self.approval_selected }))
                 }
+                return Action::None;
             }
-            KeyCode::Char('1') => {
-                if guarded {
-                    Action::None
-                } else {
-                    Action::Approve(crate::engine::Decision::Once)
-                }
-            }
-            KeyCode::Char('5') if offer && !guarded && !editing => {
-                Action::Approve(crate::engine::Decision::UnsandboxedOnce)
-            }
-            KeyCode::Char('4') if normal == 4 && !guarded && !editing => {
-                Action::Approve(crate::engine::Decision::Always)
-            }
-            KeyCode::Char('2' | 'a' | 'A') if once_only => Action::None,
-            KeyCode::Char('2') => {
-                if guarded {
-                    if !offer { self.approval_opened_at = None; }
-                    self.approval_selected = 1;
-                    Action::None
-                } else {
-                    Action::Approve(crate::engine::Decision::Session)
-                }
-            }
-            KeyCode::Char('3') | KeyCode::Esc => Action::Approve(crate::engine::Decision::Deny),
-            KeyCode::Char('y' | 'Y') => {
-                if guarded {
-                    Action::None
-                } else {
-                    Action::Approve(crate::engine::Decision::Once)
-                }
-            }
-            KeyCode::Char('a' | 'A') => {
-                if !guarded {
-                    self.approval_selected = 1;
-                }
-                Action::None
-            }
-            KeyCode::Char('n' | 'N') => {
-                if guarded {
-                    Action::None
-                } else {
-                    Action::Approve(crate::engine::Decision::Deny)
-                }
-            }
-            _ => Action::None,
+            _ => return Action::None,
+        };
+        if decision == Decision::Deny && sandbox.is_required() {
+            return Action::Approve(Decision::Deny);
         }
+        if grace || !rows.contains(&decision)
+            || (editing && matches!(decision, Decision::Always | Decision::UnsandboxedOnce | Decision::UnsandboxedSession))
+        {
+            return Action::None;
+        }
+        Action::Approve(decision)
     }
 
     /// The rows of the pending question in order: the numbered options (each with its
@@ -2877,6 +2879,9 @@ impl State {
         }
         if self.update.prompting() {
             return self.update.key(key);
+        }
+        if std::mem::take(&mut self.paste_overflow) && key.code == KeyCode::Enter {
+            return Action::None;
         }
         if let Some(wizard) = &mut self.connect {
             return match wizard.key(key, &mut self.selected) {
@@ -3531,6 +3536,19 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                     reply.write(out, text)?;
                     reply.finish(out)?;
                 }
+                if let Some(reason) = message["lyon_interruption"].as_str() {
+                    let label = match reason {
+                        "cancelled" => rule_book::local("已取消", "Cancelled"),
+                        "tool_limit" => rule_book::local("工具调用超过上限", "Tool call limit exceeded"),
+                        "invalid_tool_call" => rule_book::local("工具调用无效或重复", "Invalid or repeated tool call"),
+                        "unavailable_tool" => rule_book::local("模型请求了不可用的工具", "Unavailable tool requested"),
+                        "unknown" => rule_book::local("未能确定中止原因", "Interruption cause unknown"),
+                        _ => "",
+                    };
+                    if !label.is_empty() {
+                        line(out, label)?;
+                    }
+                }
                 if let Some(calls) = message["tool_calls"].as_array() {
                     for call in calls {
                         let name = call["function"]["name"].as_str().unwrap_or("tool");
@@ -3746,6 +3764,7 @@ impl Reply {
                 transcript(out,&format!("{label}{body} {}",crate::render::paint(&badge,if ok{7}else{9},out.color)))?;
                 Ok(())
             }
+            crate::progress::Event::TasksUpdated { .. } => Ok(()),
             crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
         }
     }
@@ -4378,9 +4397,10 @@ fn nth_reply(messages: &[serde_json::Value], n: usize) -> Option<&str> {
     messages
         .iter()
         .rev()
-        .filter(|m| m["role"] == "assistant")
+        .filter(|m| m["role"] == "assistant" && m.get("lyon_interruption").is_none())
+        .filter(|m| m["tool_calls"].as_array().is_none_or(Vec::is_empty))
         .filter_map(|m| m["content"].as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .nth(n.saturating_sub(1))
 }
 
@@ -4395,6 +4415,7 @@ enum Clip {
 
 /// Copies through the first program that accepts the text: exit status 0, or still
 /// running after the wait (wl-copy and xsel stay alive to serve the clipboard).
+#[cfg(unix)]
 fn local_copy(text: &str, programs: &[&[&str]]) -> bool {
     programs
         .iter()
@@ -4415,6 +4436,8 @@ fn copy_with(program: &[&str], text: &str) -> Clip {
         let mut child = match std::process::Command::new(&program[0])
             .args(&program[1..])
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
         {
             Ok(child) => child,
@@ -5072,6 +5095,8 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
 }
 
 fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
+    #[cfg(windows)]
+    let mut input = windows_input::Input::default();
     let terminate = chat
         .runtime
         .block_on(async { crate::platform::terminate() })?;
@@ -5095,7 +5120,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         execute!(out, EnableMouseCapture)?;
     }
     if let Some(id) = &chat.id {
-        show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
+        let history = chat.runtime.block_on(chat.store.load(id))?;
+        show_messages(&mut out, &history)?;
+        state.restore_checklist(chat, &history);
     }
     let mut queue = std::collections::VecDeque::new();
     let mut running: Option<Running> = None;
@@ -5122,6 +5149,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let loading = state.connect.as_ref().is_some_and(Connect::discovering)
             || state.mcp.as_ref().is_some_and(McpPanel::loading);
         let mut redraw = input_changed || loading_throttle.should_redraw(loading, now);
+        if running.is_none() && !peer.is_attached() && let Some(id) = chat.id.as_deref() {
+            while let Some(notice) = chat.engine.task_notice(id) {
+                out.restore()?;
+                progress(&mut out, &notice)?;
+                redraw = true;
+            }
+        }
         if let SessionPeer::Host {
             broker,
             pending_approval_id,
@@ -5155,7 +5189,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         {
                             *pending_approval_id = None;
                             let note = decision_note(&name, &decision);
-                            let _ = tx.send(decision);
+                            let _ = tx.attached(decision);
                             out.restore()?;
                             reply.interrupt(&mut out)?;
                             line(&mut out, &note)?;
@@ -5241,6 +5275,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         user_line(&mut out, &text)?;
                     }
                     crate::broker::WireEvent::Progress(event) => {
+                        state.task_progress(&event);
                         reply.update(&mut out, event, remote_status)?;
                     }
                     crate::broker::WireEvent::Line { text } => {
@@ -5263,13 +5298,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     crate::broker::WireEvent::ApprovalRequested { id, name, summary, rule, once_only, sandbox_choice } => {
                         *pending_approval_id = Some(id);
                         to_bottom(&mut out, &mut state)?;
+                        if sandbox_choice.is_required() {
+                            state.clear_approval();
+                            line(&mut out, &rule_book::local("请在主终端确认无沙箱运行", "Review this unsandboxed command in the host terminal"))?;
+                            continue;
+                        }
                         let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
                         state.open_approval(crate::engine::Approval {
                             rule,
-                            once_only, sandbox_choice,
+                            once_only, sandbox_choice: SandboxChoice::None,
                             name,
                             summary,
-                            reply: dummy_tx,
+                            reply: crate::engine::ApprovalReply::new(dummy_tx),
                         });
                     }
                     crate::broker::WireEvent::ApprovalResolved { id, decision } => {
@@ -5442,6 +5482,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     if let SessionPeer::Host { broker, .. } = &peer {
                         broker.publish(crate::broker::WireEvent::Progress(event.clone()));
                     }
+                    redraw |= state.task_progress(&event);
                     reply.update(&mut out, event, &mut active.status)?;
                 }
             }
@@ -5685,9 +5726,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             )
             .max(1)
         });
+        #[cfg(windows)]
+        input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
+        #[cfg(windows)]
+        let Some(event) = input.next(wait)? else {
+            continue;
+        };
+        #[cfg(not(windows))]
         if !event::poll(std::time::Duration::from_millis(wait))? {
             continue;
         }
+        #[cfg(not(windows))]
         let event = event::read()?;
         input_changed = true;
         if color && matches!(event, Event::Resize(..)) {
@@ -5999,6 +6048,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         chat.engine.clear_grants(id);
                     }
                     chat.settings.session_policy = session;
+                    chat.preset = None;
                     chat.settings.set_permissions(permissions);
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
@@ -6129,6 +6179,27 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Command::Local("/permissions") if argument.is_empty() && color => {
                     state.permissions = Some(PermissionPanel::open(chat));
                     state.selected = 0;
+                }
+                #[cfg(windows)]
+                Command::Local("/permissions") if argument.starts_with("trial ") || argument.starts_with("export ") || argument.starts_with("apply ") => {
+                    use crate::sandbox::trial::Mode;
+                    let (mode, command) = if let Some(rest) = argument.strip_prefix("export ") {
+                        let (name, cmd) = rest.trim().split_once(' ').unwrap_or(("", ""));
+                        (Mode::Export(name), cmd.trim())
+                    } else if let Some(cmd) = argument.strip_prefix("apply ") {
+                        (Mode::Apply, cmd.trim())
+                    } else { (Mode::Trial, argument[6..].trim()) };
+                    let result = if busy || peer.is_attached() {
+                        Err("Requires an idle local terminal".into())
+                    } else {
+                        crate::sandbox::trial::run(chat, command, mode, |prompt| PermissionPanel::confirm_local(&mut out, prompt))
+                    };
+                    line(&mut out, &result.unwrap_or_else(|e| format!("AppContainer: {e}")))?;
+                }
+                Command::Local("/permissions") if argument.split_whitespace().eq(["mode", "full-access"]) => {
+                    let confirmed = !busy && !peer.is_attached() && PermissionPanel::confirm_full_access(&mut out)?;
+                    let text = crate::commands::permission_mode(chat, Some("full-access"), busy, confirmed)?;
+                    line(&mut out, &text)?;
                 }
                 Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
                     let current = crate::label(chat.settings.effort);
@@ -6394,24 +6465,41 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         index: 0,
                     });
                 }
-                Command::Copy if !color => {
-                    return Err(crate::t!("纯文本模式不支持 OSC 52 复制").into());
-                }
                 Command::Copy => {
-                    let index = copy_index(&argument)?;
+                    let (mode, rest) = split(&argument);
+                    let file = mode == "file";
+                    let index = copy_index(if file { rest } else { &argument })?;
                     let id = chat
                         .id
                         .as_deref()
                         .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
-                    let text = safe(
+                    let text = sanitize_paste(
                         nth_reply(&messages, index).ok_or_else(|| crate::t!("没有可复制的回复"))?,
+                        true,
                     );
-                    if local_copy(&text, CLIPBOARD_PROGRAMS) {
+                    if text.trim().is_empty() {
+                        return Err(crate::t!("没有可复制的回复").into());
+                    }
+                    if file {
+                        let root = chat.store.directory();
+                        let dir = crate::platform::Dir::open_absolute(root)?;
+                        let name = format!("reply-{}-{}.md", std::process::id(), crate::log::now_ms());
+                        let mut output = dir.create_exclusive(&name)?;
+                        if let Err(error) = output.write_all(text.as_bytes()).and_then(|_| output.flush()) {
+                            drop(output);
+                            let _ = dir.remove(&name);
+                            return Err(error.into());
+                        }
+                        line(&mut out, &format!("已保存回复原文：{}", crate::platform::display_path(&root.join(name))))?;
+                    } else if copy_reply(&text) {
                         line(&mut out, crate::t!("已复制到系统剪贴板。"))?;
                     } else {
+                        if !color {
+                            return Err("系统剪贴板不可用，可用 /copy file 保存完整回复。".into());
+                        }
                         if text.len() > 74000 {
-                            return Err(crate::t!("回复超过终端复制上限，请选择文本复制").into());
+                            return Err("回复超过终端复制上限，可用 /copy file 保存完整回复。".into());
                         }
                         execute!(
                             out,
@@ -6579,6 +6667,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         // session or workspace: drop scheduled prompts bound to the old context.
         let next_scope = ScheduleScope::of(chat);
         if next_scope != last_scope {
+            state.checklist.clear();
+            if let Some(id) = &chat.id && let Ok(history) = chat.runtime.block_on(chat.store.load(id)) {
+                state.restore_checklist(chat, &history);
+            }
             let cancelled = schedule.cancel_outside(&next_scope);
             if cancelled > 0 {
                 line(
@@ -7440,7 +7532,11 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
         write!(out, "\r\n{}\r\n", safe(&connect.hint(&entries, at, at)))?;
     }
     let (text, _) = state.prompt();
-    if state.status.is_empty() || !text.is_empty() {
+    if state.paste_overflow {
+        let warning = clip(paste_warning(), out.width.saturating_sub(1));
+        write!(out, "\r{warning}")?;
+        out.plain_draft = warning.width();
+    } else if state.status.is_empty() || !text.is_empty() {
         let draft = text.replace('\n', "↵");
         let draft = clip(&draft, out.width.saturating_sub(3));
         write!(out, "\r› {draft}")?;
@@ -7493,7 +7589,36 @@ impl State {
         true
     }
 
+    fn restore_checklist(&mut self, chat: &crate::Chat, history: &[serde_json::Value]) {
+        if let Some(tasks) = crate::engine::latest_tasks(history) {
+            self.task_progress(&crate::engine::task_event(&tasks, chat.settings.model.key.as_deref()));
+        }
+    }
+
+    fn task_progress(&mut self, event: &crate::progress::Event) -> bool {
+        let crate::progress::Event::TasksUpdated { tasks, done } = event else { return false };
+        let total = tasks.len();
+        self.checklist = if total == 0 {
+            String::new()
+        } else if *done == total {
+            format!("[{done}/{total}] ✓")
+        } else {
+            let text = tasks.iter().find(|t| t["status"] == "in_progress")
+                .or_else(|| tasks.iter().find(|t| t["status"] == "pending"))
+                .and_then(|t| t["text"].as_str()).unwrap_or_default();
+            if text.is_empty() {
+                format!("[{done}/{total}] ⊘")
+            } else {
+                format!("[{done}/{total}] ▸ {}", safe(text).split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+        };
+        true
+    }
+
     fn input_divider(&self, width: usize, color: bool) -> String {
+        if !self.checklist.is_empty() {
+            return styled(clip(&self.checklist, width), "1", color);
+        }
         const DOT: &str = " · ";
         const SEP: &str = "  /  ";
         let total = self.running_agent_titles.len();
@@ -7697,6 +7822,8 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
         )
     } else if let Some(panel) = &state.permissions {
         (panel.hint(&entries, height, state.selected, width), "")
+    } else if state.paste_overflow {
+        (paste_warning().to_owned(), "")
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -7900,6 +8027,8 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         )
     } else if let Some(panel) = &state.permissions {
         (panel.hint(&entries, height, state.selected, width), "")
+    } else if state.paste_overflow {
+        (paste_warning().to_owned(), "")
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -8067,51 +8196,65 @@ fn list_rows(
     execute!(out, cursor::Hide)
 }
 
-fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> &'static str {
-    if sandbox_choice == SandboxChoice::Required { rule_book::local("Windows 无目录隔离 · 5 仅此次无沙箱运行 · Esc 拒绝", "Windows: no isolation · 5 run once unsandboxed · Esc deny") }
-    else if sandbox_choice == SandboxChoice::Optional { rule_book::local("5 仅本次无沙箱运行 · 可写工作区外 · Esc 拒绝", "5 once outside sandbox · can write outside workspace · Esc deny") }
-    else if once_only { rule_book::local("规则要求每次询问 · 1 允许一次 · 3/Esc 拒绝", "Ask rule · 1 once · 3/Esc deny") }
-    else if rule.is_some() { rule_book::local("↑↓ 选择 · Enter 确认 · 4 全局记住此目标 · Esc 拒绝", "↑↓ select · Enter confirm · 4 remember globally · Esc deny") }
-    else { crate::i18n::text(APPROVAL_HINT) }
+fn global_auto_sandbox_note() -> &'static str {
+    rule_book::local(
+        "（全局自动批准保留可用沙箱，仍遵守 deny、ask、计划和网络限制）",
+        " (Global auto keeps available sandboxes. Deny, ask, plan and network rules still apply.)",
+    )
+}
+
+fn approval_hint(rule: Option<&str>, once_only: bool, sandbox_choice: SandboxChoice) -> Cow<'static, str> {
+    let hint = match sandbox_choice {
+        SandboxChoice::Required { allow_session: true } => rule_book::local(
+            "↑↓ 选择 · Enter 确认 · 5 仅本次 · 6 本会话无沙箱 · Esc 拒绝",
+            "↑↓ select · Enter confirm · 5 once · 6 session · Esc deny",
+        ),
+        SandboxChoice::Required { .. } | SandboxChoice::Optional => rule_book::local(
+            "↑↓ 选择 · Enter 确认 · 5 仅本次 · Esc 拒绝",
+            "↑↓ select · Enter confirm · 5 once · Esc deny",
+        ),
+        SandboxChoice::None if once_only => rule_book::local("规则要求每次询问 · 1 允许一次 · 3/Esc 拒绝", "Ask rule · 1 once · 3/Esc deny"),
+        SandboxChoice::None if rule.is_some() => rule_book::local("↑↓ 选择 · Enter 确认 · 4 全局记住此目标 · Esc 拒绝", "↑↓ select · Enter confirm · 4 remember globally · Esc deny"),
+        SandboxChoice::None => crate::i18n::text(APPROVAL_HINT),
+    };
+    if sandbox_choice.is_required() && crate::permissions::global_auto() {
+        Cow::Owned(format!("{hint}{}", global_auto_sandbox_note()))
+    } else {
+        Cow::Borrowed(hint)
+    }
 }
 
 fn approval_choices<'a>(mcp: bool, rule: Option<&'a str>, once_only: bool, sandbox_choice: SandboxChoice) -> Vec<(&'static str, &'a str)> {
-    if sandbox_choice == SandboxChoice::Required {
-        return vec![
-            (rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"), rule_book::local("可访问工作区外文件", "Can access files outside workspace")),
-            (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
-        ];
-    }
-    let mut choices = vec![
-        (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),
-        (
-            crate::t!("2. 本会话允许同类"),
-            crate::t!("本会话内自动放行同类工具"),
+    use crate::engine::Decision::*;
+    approval_decisions(once_only, rule, sandbox_choice).into_iter().map(|decision| match decision {
+        Once => (crate::t!("1. 允许一次"), crate::t!("本次放行该工具调用")),
+        Session if mcp => {
+            let label = match crate::i18n::current() {
+                crate::i18n::Lang::ZhCn => "2. 仅允许此 MCP 工具",
+                crate::i18n::Lang::ZhTw => "2. 僅允許此 MCP 工具",
+                _ => "2. Allow this MCP tool only",
+            };
+            (label, crate::t!("仅本次会话，不写入文件"))
+        }
+        Session => (crate::t!("2. 本会话允许同类"), crate::t!("本会话内自动放行同类工具")),
+        Deny => (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
+        Always => {
+            let label = if mcp {
+                rule_book::local("4. 始终允许（全局）· 此工具所有参数", "4. Always allow globally · any arguments")
+            } else {
+                rule_book::local("4. 始终允许（全局）", "4. Always allow globally")
+            };
+            (label, rule.expect("Always requires a rule"))
+        }
+        UnsandboxedOnce => (
+            rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"),
+            rule_book::local("可访问工作区外文件", "Can access files outside workspace"),
         ),
-        (crate::t!("3. 拒绝"), crate::t!("拒绝本次调用")),
-    ];
-    if mcp {
-        let label = match crate::i18n::current() {
-            crate::i18n::Lang::ZhCn => "2. 仅允许此 MCP 工具",
-            crate::i18n::Lang::ZhTw => "2. 僅允許此 MCP 工具",
-            _ => "2. Allow this MCP tool only",
-        };
-        choices[1] = (label, crate::t!("仅本次会话，不写入文件"));
-    }
-    if once_only {
-        choices.remove(1);
-    } else if let Some(rule) = rule {
-        let label = if mcp {
-            rule_book::local("4. 始终允许（全局）· 此工具所有参数", "4. Always allow globally · any arguments")
-        } else {
-            rule_book::local("4. 始终允许（全局）", "4. Always allow globally")
-        };
-        choices.push((label, rule));
-    }
-    if sandbox_choice == SandboxChoice::Optional {
-        choices.push((rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"), rule_book::local("可访问工作区外文件", "Can access files outside workspace")));
-    }
-    choices
+        UnsandboxedSession => (
+            rule_book::local("6. 本会话无沙箱自动允许", "6. Allow unsandboxed this session"),
+            rule_book::local("本会话后续命令免逐条确认 · 仍遵守 deny/ask/plan", "Skip later prompts · deny/ask/plan still apply"),
+        ),
+    }).collect()
 }
 
 fn approval_rows(
@@ -8208,14 +8351,26 @@ fn approval_head(tool: &str, summary: &str) -> String {
     crate::t!("需要授权：{} ({})", tool, summary)
 }
 
-/// What Enter sends for the highlighted row.
-fn approval_decision(row: usize) -> crate::engine::Decision {
-    match row {
-        0 => crate::engine::Decision::Once,
-        1 => crate::engine::Decision::Session,
-        3 => crate::engine::Decision::Always,
-        _ => crate::engine::Decision::Deny,
+fn approval_decisions(once_only: bool, rule: Option<&str>, sandbox_choice: SandboxChoice) -> Vec<crate::engine::Decision> {
+    use crate::engine::Decision::*;
+    if let SandboxChoice::Required { allow_session } = sandbox_choice {
+        let mut rows = vec![UnsandboxedOnce];
+        if allow_session {
+            rows.push(UnsandboxedSession);
+        }
+        rows.push(Deny);
+        return rows;
     }
+    let mut rows = vec![Once, Session, Deny];
+    if once_only {
+        rows.remove(1);
+    } else if rule.is_some() {
+        rows.push(Always);
+    }
+    if sandbox_choice == SandboxChoice::Optional {
+        rows.push(UnsandboxedOnce);
+    }
+    rows
 }
 
 type ChoiceView = (ListView, Vec<(String, String)>);
@@ -8322,7 +8477,7 @@ fn approval_view(state: &mut State, width: usize) -> Option<ListView> {
         &approval_head(&approval.name, &approval.summary),
         &mut state.approval_page,
         state.approval_selected,
-        approval_hint(approval.rule.as_deref(), approval.once_only, approval.sandbox_choice),
+        &approval_hint(approval.rule.as_deref(), approval.once_only, approval.sandbox_choice),
         safe(&state.status),
         width,
         true,
@@ -8463,7 +8618,7 @@ fn approval_plain(tool: &str, summary: &str, width: usize, rule: Option<&str>, o
     for (label, note) in approval_choices(tool.starts_with("mcp__"), rule, once_only, sandbox_choice) {
         rows.extend(wrap(&format!("{label}  {note}"), width));
     }
-    rows.extend(wrap(approval_hint(rule, once_only, sandbox_choice), width));
+    rows.extend(wrap(&approval_hint(rule, once_only, sandbox_choice), width));
     rows
 }
 
@@ -8486,6 +8641,7 @@ fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
             crate::t!("本会话允许同类：{name}", name = name)
         }
         crate::engine::Decision::UnsandboxedOnce => rule_book::local("已允许单次无沙箱运行", "Allowed once without sandbox").to_owned(),
+        crate::engine::Decision::UnsandboxedSession => rule_book::local("已允许本会话无沙箱运行", "Allowed unsandboxed for this session").to_owned(),
         crate::engine::Decision::Always => format!("{} · {name}", rule_book::local("请求保存全局规则", "Requested global rule")),
         crate::engine::Decision::Deny => crate::t!("已拒绝：{name}", name = name),
     }
@@ -8712,6 +8868,8 @@ fn draw_rows(
 }
 
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
+    #[cfg(windows)]
+    let mut input = windows_input::Input::default();
     let guard = Terminal::enter(mode, color, false)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded=false;
@@ -8743,15 +8901,22 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         if harvest_connect(&mut out, &mut state)? {
             continue;
         }
-        if !event::poll(std::time::Duration::from_millis(
-            if state.connect.as_ref().is_some_and(Connect::discovering) {
-                8
-            } else {
-                200
-            },
-        ))? {
+        let wait = if state.connect.as_ref().is_some_and(Connect::discovering) {
+            8
+        } else {
+            200
+        };
+        #[cfg(windows)]
+        input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
+        #[cfg(windows)]
+        let Some(event) = input.next(wait)? else {
+            continue;
+        };
+        #[cfg(not(windows))]
+        if !event::poll(std::time::Duration::from_millis(wait))? {
             continue;
         }
+        #[cfg(not(windows))]
         let event = event::read()?;
         if color && matches!(event, Event::Resize(..)) {
             repaint(&mut out, &mut state)?;
@@ -8962,6 +9127,17 @@ mod tests {
     }
 
     #[test]
+    fn r43_task_divider_respects_cells_and_completion() {
+        use crate::progress::Event::TasksUpdated;
+        let mut state = State::default();
+        let tasks = vec![serde_json::json!({"status":"in_progress","text":"中文 review"})];
+        state.task_progress(&TasksUpdated { tasks, done: 0 });
+        assert_eq!(state.input_divider(12, false), "[0/1] ▸ 中文");
+        state.task_progress(&TasksUpdated { tasks: vec![serde_json::json!({"status":"completed"})], done: 1 });
+        assert_eq!(state.input_divider(30, false), "[1/1] ✓");
+    }
+
+    #[test]
     fn agent_divider_tracks_nine_running_and_clears_with_foreground_job() {
         let mut state = State::default();
         let mut titles = vec![
@@ -9162,8 +9338,8 @@ mod tests {
         assert_eq!(safe("a\x1b[2J\r\x07\u{009b}\nb\t"), "a[2J\nb\t");
         let mut state = State::default();
         state.insert(&"中".repeat(30_000));
-        assert!(state.draft.len() <= 65_536);
-        assert!(state.draft.is_char_boundary(state.draft.len()));
+        assert!(state.draft.is_empty() && state.paste_overflow);
+        assert!(matches!(key(&mut state, KeyCode::Enter), Action::None));
         let mut output = Screen::new(Vec::new(), true);
         output.width = 120;
         output.density = Density::Compact;
@@ -9567,6 +9743,7 @@ mod tests {
                 "/permissions",
                 "/update",
                 "/trust",
+                "/doctor",
                 "/pwd",
                 "/pin",
                 "/unpin",
@@ -9906,7 +10083,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 66);
+        assert_eq!(count, 67);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -10073,6 +10250,7 @@ mod tests {
     #[test]
     fn editor_file_is_private_prefilled_and_read_again_by_name() -> io::Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let file = EditorFile::create("草稿\r\n")?;
         let path = file.path();
@@ -10090,8 +10268,12 @@ mod tests {
                 && name.ends_with(".md"),
             "{name}"
         );
-        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        // Only Unix has mode bits; Windows keeps the file private by its directory.
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(std::fs::read_to_string(&path)?, "草稿\r\n");
 
         // An editor that appends: one trailing newline is dropped.
@@ -10132,17 +10314,21 @@ mod tests {
         );
         assert_eq!(text, "中".repeat(21_845));
 
-        // Nothing under the name is nothing left; so is a link planted there.
+        // Nothing under the name is nothing left; so is a link planted there, where a
+        // test may plant one.
         std::fs::remove_file(&path)?;
         assert_eq!(file.read()?, Left::Nothing);
-        let elsewhere = path.with_extension("elsewhere");
-        std::fs::write(&elsewhere, "别处")?;
-        std::os::unix::fs::symlink(&elsewhere, &path)?;
-        assert_eq!(file.read()?, Left::Nothing, "a link is not followed");
-        drop(file);
-        assert!(!path.exists(), "the name is removed, the link included");
-        assert_eq!(std::fs::read_to_string(&elsewhere)?, "别处");
-        std::fs::remove_file(&elsewhere)?;
+        #[cfg(unix)]
+        {
+            let elsewhere = path.with_extension("elsewhere");
+            std::fs::write(&elsewhere, "别处")?;
+            std::os::unix::fs::symlink(&elsewhere, &path)?;
+            assert_eq!(file.read()?, Left::Nothing, "a link is not followed");
+            drop(file);
+            assert!(!path.exists(), "the name is removed, the link included");
+            assert_eq!(std::fs::read_to_string(&elsewhere)?, "别处");
+            std::fs::remove_file(&elsewhere)?;
+        }
         Ok(())
     }
 
@@ -11028,7 +11214,7 @@ mod tests {
         );
         assert_eq!(
             (entries[2].0.as_str(), entries[2].1.as_str()),
-            ("Session", "仅本次会话，不写入文件")
+            ("Session", "/permissions mode [plan|read-only|auto|full-access|reset] · 仅本次会话，不写入文件")
         );
         let panel = s.permissions.as_ref().unwrap();
         assert_eq!(
@@ -11349,6 +11535,71 @@ mod tests {
             values
         );
         assert_eq!(loaded, crate::permissions::load(&root, &cli)?);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_panel_applies_session_sandbox_off_on_enter() -> Result<()> {
+        use crate::permissions::{Change, Permissions};
+        use crate::sandbox::SandboxPolicy;
+        if std::env::var_os("LYON_TEST_PANEL_SANDBOX_OFF").is_none() {
+            let config = permissions_root("sandbox-off-config");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("permissions_panel_applies_session_sandbox_off_on_enter")
+                .env("LYON_TEST_PANEL_SANDBOX_OFF", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let root = permissions_root("sandbox-off");
+        let mut s = permissions_state(&root, Change::default(), Permissions::default());
+        assert_eq!(
+            s.permissions.as_ref().unwrap().values.sandbox,
+            SandboxPolicy::WorkspaceWrite
+        );
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Down);
+        key(&mut s, KeyCode::Enter);
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Session));
+        assert_eq!(s.selected, 1, "the mode field is highlighted first");
+        let fields = s.permissions.as_ref().unwrap().fields();
+        assert_eq!(fields.len(), 8, "{fields:?}");
+        assert_eq!(fields[7].0, "sandbox");
+        for _ in 0..6 {
+            key(&mut s, KeyCode::Down);
+        }
+        assert_eq!(s.selected, 7, "the sandbox field");
+        key(&mut s, KeyCode::Char(' '));
+        assert_eq!(
+            s.permissions.as_ref().unwrap().values.sandbox,
+            SandboxPolicy::ReadOnly
+        );
+        key(&mut s, KeyCode::Char(' '));
+        assert_eq!(
+            s.permissions.as_ref().unwrap().values.sandbox,
+            SandboxPolicy::Off
+        );
+        let Action::Permissions(applied, notice, true) = key(&mut s, KeyCode::Enter) else {
+            panic!("Enter applies the session scope: {:?}", s.permissions.as_ref().unwrap().notice);
+        };
+        assert_eq!(applied.sandbox, SandboxPolicy::Off, "{applied:?}");
+        assert_eq!(
+            applied,
+            Permissions {
+                sandbox: SandboxPolicy::Off,
+                ..Permissions::default()
+            }
+        );
+        assert_eq!(notice, "已应用会话权限（不写入文件）");
+        assert!(s.permissions.is_none() && s.selected == 0);
+        assert!(
+            !crate::permissions::project_path(&root).exists(),
+            "Session writes nothing"
+        );
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }
@@ -11997,14 +12248,22 @@ mod tests {
             json!({"role": "assistant"}),
             json!({"role": "tool", "content": "not a reply"}),
             json!({"role": "assistant", "content": "last"}),
+            json!({"role":"assistant","content":"正在检查…","tool_calls":[{"id":"step"}]}),
+            json!({"role":"assistant","content":"工具执行后回合中止。","lyon_interruption":"cancelled"}),
+            json!({"role":"assistant","content":"  \n"}),
         ];
         assert_eq!(nth_reply(&messages, 1), Some("last"));
         assert_eq!(nth_reply(&messages, 2), Some("middle"));
         assert_eq!(nth_reply(&messages, 3), Some("first"));
         assert_eq!(nth_reply(&messages, 4), None);
         assert_eq!(nth_reply(&[], 1), None);
+        let raw = "\x1b[1m中文🙂\x1b[0m\r\n\r\n```py\n\tif x:\n    print('a  b')\n```\n| a | b |\n";
+        assert_eq!(sanitize_paste(raw,true), "中文🙂\n\n```py\n\tif x:\n    print('a  b')\n```\n| a | b |\n");
     }
 
+    /// The programs are `#!/bin/sh` scripts with an execute bit, run and killed as a
+    /// Unix process: a Windows clipboard has none of these to try.
+    #[cfg(unix)]
     #[test]
     fn local_copy_tries_each_program_in_order_and_gives_up_on_silent_ones() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -12576,6 +12835,9 @@ mod tests {
             description: String::new(),
             model: None,
             effort,
+            permissions: None,
+            max_tool_calls: None,
+            timeout_secs: None,
             prompt: "Careful.".into(),
             origin: crate::agents::Origin::Project,
         };
@@ -12695,7 +12957,7 @@ mod tests {
 
     fn approval() -> (
         State,
-        tokio::sync::oneshot::Receiver<crate::engine::Decision>,
+        tokio::sync::oneshot::Receiver<(crate::engine::Decision, &'static str)>,
     ) {
         let (reply, decision) = tokio::sync::oneshot::channel();
         let state = State {
@@ -12704,11 +12966,43 @@ mod tests {
                 once_only: false, sandbox_choice: SandboxChoice::None,
                 name: "write_file".into(),
                 summary: "Write src/sample.rs".into(),
-                reply,
+                reply: crate::engine::ApprovalReply::new(reply),
             }),
             ..State::default()
         };
         (state, decision)
+    }
+
+    fn pending(sandbox_choice: SandboxChoice) -> crate::engine::Approval {
+        let (reply, _decision) = tokio::sync::oneshot::channel();
+        crate::engine::Approval {
+            rule: None,
+            once_only: false,
+            sandbox_choice,
+            name: "shell".into(),
+            summary: "git push".into(),
+            reply: crate::engine::ApprovalReply::new(reply),
+        }
+    }
+
+    fn sandboxed(sandbox_choice: SandboxChoice) -> State {
+        let mut state = State::default();
+        state.open_approval(pending(sandbox_choice));
+        state
+    }
+
+    fn required_footer(allow_session: bool) -> &'static str {
+        if allow_session {
+            rule_book::local(
+                "↑↓ 选择 · Enter 确认 · 5 仅本次 · 6 本会话无沙箱 · Esc 拒绝",
+                "↑↓ select · Enter confirm · 5 once · 6 session · Esc deny",
+            )
+        } else {
+            rule_book::local(
+                "↑↓ 选择 · Enter 确认 · 5 仅本次 · Esc 拒绝",
+                "↑↓ select · Enter confirm · 5 once · Esc deny",
+            )
+        }
     }
 
     #[test]
@@ -12717,15 +13011,68 @@ mod tests {
         let (mut s, _rx) = approval();
         let mut request = s.clear_approval().unwrap();
         request.once_only = true;
-        request.sandbox_choice = SandboxChoice::Required;
+        request.sandbox_choice = SandboxChoice::Required { allow_session: false };
         s.open_approval(request);
+        let hint = approval_view(&mut s, 80).unwrap().hint;
+        let footer = approval_cells(&hint, 80, 2).concat().replace(' ', "");
+        for option in ["/permissionsmodefull-access", "--sandboxoff"] {
+            assert_eq!(footer.contains(option), crate::permissions::global_auto(), "{footer}");
+        }
+        assert_eq!(s.approval_selected, 1, "opens on 3. 拒绝");
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
         s.approval_opened_at = None;
-        for c in "124ya".chars() {
-            assert!(matches!(key(&mut s, KeyCode::Char(c)), Action::None));
+        for c in "1246ya".chars() {
+            assert!(matches!(key(&mut s, KeyCode::Char(c)), Action::None), "{c}");
         }
+        key(&mut s, KeyCode::Up);
+        assert_eq!(s.approval_selected, 0, "↑ wraps from Deny to 5. 无沙箱运行一次");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::Approve(Decision::UnsandboxedOnce)));
+    }
+
+    #[test]
+    fn required_hint_appends_the_global_auto_note_exactly_while_that_switch_is_on() {
+        let note = rule_book::local(
+            "（全局自动批准保留可用沙箱，仍遵守 deny、ask、计划和网络限制）",
+            " (Global auto keeps available sandboxes. Deny, ask, plan and network rules still apply.)",
+        );
+        assert_eq!(note, global_auto_sandbox_note());
+        let on = crate::permissions::global_auto();
+        for (rule, once_only) in [(None, false), (Some("rule"), false), (None, true), (Some("rule"), true)] {
+            for allow_session in [false, true] {
+                let sandbox_choice = SandboxChoice::Required { allow_session };
+                let hint = approval_hint(rule, once_only, sandbox_choice);
+                assert_eq!(hint, format!("{}{}", required_footer(allow_session), if on { note } else { "" }));
+                let rows = approval_plain("shell", "x", 80, rule, once_only, sandbox_choice);
+                assert_eq!(rows.join(" ").ends_with(note), on, "{rows:?}");
+            }
+            assert_eq!(approval_hint(rule, once_only, SandboxChoice::Optional), required_footer(false), "the optional card has no 6");
+            for other in [SandboxChoice::None, SandboxChoice::Optional] {
+                assert!(!approval_hint(rule, once_only, other).contains(note), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn required_global_auto_note_stays_visible_at_eighty_columns() {
+        let squashed = |text: &str| text.replace(' ', "");
+        for lang in [crate::i18n::Lang::ZhCn, crate::i18n::Lang::ZhTw, crate::i18n::Lang::En] {
+            let _guard = crate::i18n::scoped(lang);
+            for allow_session in [false, true] {
+                let hint = format!("{}{}", required_footer(allow_session), global_auto_sandbox_note());
+                assert!(hint.width() <= 2 * 80, "{lang:?} session={allow_session}: {} cells", hint.width());
+                for width in [80, 100, 120, 200] {
+                    let rows = approval_cells(&hint, width, 2);
+                    assert!(rows.len() <= 2 && rows.iter().all(|row| row.width() <= width), "width {width}: {rows:?}");
+                    assert_eq!(squashed(&rows.concat()), squashed(&hint), "width {width}: {rows:?}");
+                }
+                let rows = approval_cells(&hint, 40, 2);
+                let shown = rows.concat();
+                assert!(shown.starts_with("↑↓") && shown.contains("Enter") && shown.contains("5 ") && shown.contains("Esc"), "{rows:?}");
+                assert!(shown.width() <= 80 && rows.len() == 2, "{rows:?}");
+            }
+        }
     }
 
     #[test]
@@ -12740,14 +13087,269 @@ mod tests {
         key(&mut s, KeyCode::Up);
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
         s.draft = "typing".into();
-        assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::Approve(Decision::UnsandboxedOnce)), "after the grace a draft withholds nothing");
         let mut request = s.clear_approval().unwrap();
         request.once_only = true;
         s.open_approval(request);
+        assert_eq!(s.approval_selected, 1, "the draft makes the card open on Deny");
         key(&mut s, KeyCode::Down);
         assert!(s.approval_in_grace());
-        s.approval_opened_at = None;
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+        s.approval_opened_at = None;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
+    }
+
+    #[test]
+    fn required_card_opens_on_deny_and_wraps_over_its_rows() {
+        use crate::engine::Decision;
+        for (allow_session, rows) in [(false, 2), (true, 3)] {
+            let sandbox_choice = SandboxChoice::Required { allow_session };
+            let mut s = sandboxed(sandbox_choice);
+            let deny = rows - 1;
+            assert_eq!(s.approval_selected, deny, "opens on its own Deny row");
+            assert!(s.approval_in_grace());
+            let choices = approval_choices(false, None, false, sandbox_choice);
+            assert_eq!(choices.len(), rows, "{choices:?}");
+            assert_eq!(choices[0].0, rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed"));
+            assert_eq!(choices[deny].0, crate::t!("3. 拒绝"));
+            if allow_session {
+                assert_eq!(choices[1].0, rule_book::local("6. 本会话无沙箱自动允许", "6. Allow unsandboxed this session"));
+            }
+
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
+            for code in [KeyCode::Char('3'), KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
+                assert!(matches!(key(&mut s, code), Action::Approve(Decision::Deny)), "{code:?}");
+            }
+            for code in [KeyCode::Char('5'), KeyCode::Char('6')] {
+                assert!(matches!(key(&mut s, code), Action::None), "{code:?} waits for the grace");
+            }
+
+            key(&mut s, KeyCode::Down);
+            assert_eq!(s.approval_selected, 0, "↓ wraps from Deny to the first row");
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::None), "Enter on a positive row waits for the grace");
+            s.approval_selected = deny;
+            let mut expected = deny;
+            for _ in 0..rows {
+                key(&mut s, KeyCode::Down);
+                expected = (expected + 1) % rows;
+                assert_eq!(s.approval_selected, expected, "↓");
+            }
+            assert_eq!(expected, deny, "a full turn ↓ returns to Deny");
+            for _ in 0..rows {
+                key(&mut s, KeyCode::Up);
+                expected = (expected + rows - 1) % rows;
+                assert_eq!(s.approval_selected, expected, "↑");
+            }
+            assert_eq!(expected, deny, "a full turn ↑ returns to Deny");
+            assert!(s.approval_in_grace(), "↑/↓ never end the grace of a sandbox card");
+
+            s.approval_opened_at = None;
+            assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::Approve(Decision::UnsandboxedOnce)));
+            if allow_session {
+                assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::Approve(Decision::UnsandboxedSession)));
+            } else {
+                assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::None), "6 is not offered");
+            }
+            s.approval_selected = 0;
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
+            if allow_session {
+                s.approval_selected = 1;
+                assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedSession)));
+            }
+            s.approval_selected = deny;
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
+            for c in "124ya".chars() {
+                assert!(matches!(key(&mut s, KeyCode::Char(c)), Action::None), "{c} is not a key of this card");
+            }
+            assert_eq!(s.approval_selected, deny, "no other key moves the highlight");
+        }
+    }
+
+    #[test]
+    fn required_card_with_a_draft_withholds_only_during_the_grace() {
+        use crate::engine::Decision;
+        for allow_session in [false, true] {
+            let mut s = State::default();
+            s.insert("git push");
+            s.open_approval(pending(SandboxChoice::Required { allow_session }));
+            let deny = 1 + usize::from(allow_session);
+            assert_eq!(s.approval_selected, deny);
+            assert!(s.approval_in_grace());
+            key(&mut s, KeyCode::Up);
+            assert_eq!(s.approval_selected, deny - 1, "↑ moves onto the last positive row");
+            assert!(s.approval_in_grace());
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+            assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+            assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::None));
+            assert!(matches!(key(&mut s, KeyCode::Char('n')), Action::Approve(Decision::Deny)));
+            s.approval_opened_at = None;
+            assert_eq!(s.draft, "git push", "the draft is kept");
+            let expected = if allow_session { Decision::UnsandboxedSession } else { Decision::UnsandboxedOnce };
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(d) if d == expected));
+            assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::Approve(Decision::UnsandboxedOnce)));
+            if allow_session {
+                assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::Approve(Decision::UnsandboxedSession)));
+            } else {
+                assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::None));
+            }
+            key(&mut s, KeyCode::Down);
+            assert_eq!(s.approval_selected, deny);
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
+        }
+    }
+
+    #[test]
+    fn optional_card_keeps_its_grace_until_it_expires() {
+        use crate::engine::Decision;
+        let mut s = State::default();
+        s.insert("typing");
+        s.open_approval(pending(SandboxChoice::Optional));
+        assert_eq!(s.approval_selected, 2, "opens on 3. 拒绝");
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.approval_selected, 3, "↓ moves from 3. 拒绝 to 5. 无沙箱运行一次");
+        assert!(s.approval_in_grace(), "moving the highlight keeps the grace");
+        for code in [KeyCode::Enter, KeyCode::Char('5'), KeyCode::Char('1'), KeyCode::Char('y')] {
+            assert!(matches!(key(&mut s, code), Action::None), "{code:?} waits for the grace");
+        }
+        assert!(matches!(key(&mut s, KeyCode::Char('n')), Action::Approve(Decision::Deny)));
+        s.approval_opened_at = None;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::UnsandboxedOnce)));
+        for (code, expected) in [
+            (KeyCode::Char('5'), Decision::UnsandboxedOnce),
+            (KeyCode::Char('1'), Decision::Once),
+            (KeyCode::Char('2'), Decision::Session),
+            (KeyCode::Char('y'), Decision::Once),
+        ] {
+            assert!(matches!(key(&mut s, code), Action::Approve(d) if d == expected), "{code:?}");
+        }
+        s.approval_selected = 0;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Once)));
+    }
+
+    #[test]
+    fn moving_the_highlight_ends_the_grace_of_an_ordinary_card_only() {
+        for (sandbox_choice, kept) in [
+            (SandboxChoice::None, false),
+            (SandboxChoice::Optional, true),
+            (SandboxChoice::Required { allow_session: false }, true),
+            (SandboxChoice::Required { allow_session: true }, true),
+        ] {
+            let mut s = State::default();
+            s.insert("typing");
+            s.open_approval(pending(sandbox_choice));
+            assert!(s.approval_in_grace());
+            key(&mut s, KeyCode::Down);
+            assert_eq!(s.approval_in_grace(), kept, "{sandbox_choice:?}");
+        }
+    }
+
+    #[test]
+    fn a_panel_under_the_card_withholds_the_escalating_keys_only() {
+        use crate::engine::Decision;
+        for allow_session in [false, true] {
+            let mut s = State::default();
+            s.picker = Some(Picker::languages(crate::i18n::Lang::ZhCn));
+            s.open_approval(pending(SandboxChoice::Required { allow_session }));
+            s.approval_opened_at = None;
+            assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+            assert!(matches!(key(&mut s, KeyCode::Char('6')), Action::None));
+            s.approval_selected = 0;
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+            assert!(matches!(key(&mut s, KeyCode::Char('3')), Action::Approve(Decision::Deny)));
+            s.approval_selected = usize::from(allow_session) + 1;
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
+        }
+        let mut s = State::default();
+        s.picker = Some(Picker::languages(crate::i18n::Lang::ZhCn));
+        s.open_approval(crate::engine::Approval {
+            rule: Some("shell(git push)".into()),
+            ..pending(SandboxChoice::Optional)
+        });
+        s.approval_opened_at = None;
+        assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('1')), Action::Approve(Decision::Once)));
+        assert!(matches!(key(&mut s, KeyCode::Char('2')), Action::Approve(Decision::Session)));
+        s.approval_selected = 4;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None), "Enter on 5 waits for the panel");
+        s.approval_selected = 0;
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Once)));
+    }
+
+    #[test]
+    fn rows_and_decisions_line_up_for_every_card() {
+        use crate::engine::Decision;
+        let digit = |decision: &Decision| {
+            match decision {
+                Decision::Once => "1.",
+                Decision::Session => "2.",
+                Decision::Deny => "3.",
+                Decision::Always => "4.",
+                Decision::UnsandboxedOnce => "5.",
+                Decision::UnsandboxedSession => "6.",
+            }
+        };
+        for sandbox_choice in [
+            SandboxChoice::None,
+            SandboxChoice::Optional,
+            SandboxChoice::Required { allow_session: false },
+            SandboxChoice::Required { allow_session: true },
+        ] {
+            for mcp in [false, true] {
+                for rule in [None, Some("shell(git push)")] {
+                    for once_only in [false, true] {
+                        let choices = approval_choices(mcp, rule, once_only, sandbox_choice);
+                        let decisions = approval_decisions(once_only, rule, sandbox_choice);
+                        assert_eq!(choices.len(), decisions.len(), "{sandbox_choice:?} mcp={mcp} rule={rule:?} once={once_only}");
+                        for ((label, _), decision) in choices.iter().zip(&decisions) {
+                            assert!(label.starts_with(digit(decision)), "{label:?} is not the row of {decision:?}");
+                        }
+                        let mut s = State::default();
+                        s.insert("x");
+                        s.open_approval(crate::engine::Approval {
+                            rule: rule.map(str::to_owned),
+                            once_only,
+                            ..pending(sandbox_choice)
+                        });
+                        let row = s.approval_selected;
+                        assert_eq!(decisions[row], Decision::Deny, "{sandbox_choice:?} rule={rule:?} once={once_only}: a guarded card opens on its Deny row");
+                        assert!(choices[row].0.starts_with("3."));
+                        s.approval_opened_at = None;
+                        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_card_is_bilingual() {
+        use crate::engine::Decision;
+        for lang in [crate::i18n::Lang::ZhCn, crate::i18n::Lang::En] {
+            let _guard = crate::i18n::scoped(lang);
+            let mut s = sandboxed(SandboxChoice::Required { allow_session: true });
+            let view = approval_view(&mut s, 80).unwrap();
+            assert_eq!(view.actions.len(), 3);
+            assert_eq!(view.actions[0].1, rule_book::local("可访问工作区外文件", "Can access files outside workspace"));
+            assert_eq!(view.actions[1].0, rule_book::local("6. 本会话无沙箱自动允许", "6. Allow unsandboxed this session"));
+            assert_eq!(view.actions[1].1, rule_book::local("本会话后续命令免逐条确认 · 仍遵守 deny/ask/plan", "Skip later prompts · deny/ask/plan still apply"));
+            assert_eq!(view.actions[2].0, crate::t!("3. 拒绝"));
+            let note = crate::permissions::global_auto().then(global_auto_sandbox_note).unwrap_or_default();
+            assert_eq!(view.hint, format!("{}{note}", required_footer(true)));
+            assert_eq!(approval_hint(None, false, SandboxChoice::Required { allow_session: false }), format!("{}{note}", required_footer(false)));
+            assert_eq!(decision_note("shell", &Decision::UnsandboxedOnce), rule_book::local("已允许单次无沙箱运行", "Allowed once without sandbox"));
+            assert_eq!(decision_note("shell", &Decision::UnsandboxedSession), rule_book::local("已允许本会话无沙箱运行", "Allowed unsandboxed for this session"));
+            let plain = approval_plain("shell", "git push", 200, None, false, SandboxChoice::Required { allow_session: true });
+            assert_eq!(plain.len(), 5, "{plain:?}");
+            assert!(plain[1].starts_with(rule_book::local("5. 无沙箱运行一次", "5. Run once unsandboxed")));
+            assert!(plain[2].starts_with(rule_book::local("6. 本会话无沙箱自动允许", "6. Allow unsandboxed this session")));
+            assert!(plain[3].starts_with(crate::t!("3. 拒绝")));
+            let plain = approval_plain("shell", "git push", 200, None, false, SandboxChoice::Required { allow_session: false });
+            assert_eq!(plain.len(), 4, "{plain:?}");
+            assert!(plain[2].starts_with(crate::t!("3. 拒绝")));
+            assert!(plain.iter().all(|row| !row.contains('6')), "{plain:?}");
+        }
     }
 
     #[test]
@@ -12757,7 +13359,7 @@ mod tests {
         assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::None));
         s.approval.as_mut().unwrap().rule = Some("write_file(src/sample.rs)".into());
         s.draft = "pending input".into();
-        assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Char('4')), Action::Approve(Decision::Always)), "after the grace a draft withholds no shortcut");
         s.draft.clear();
         key(&mut s, KeyCode::Up);
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Always)));
@@ -12868,30 +13470,43 @@ mod tests {
             "↑ from the first row wraps to the last"
         );
 
-        // While the draft is non-empty, bare letter shortcuts do not trigger approval
-        // so normal typing cannot accidentally authorize tools (P0-02).
+        s.approval_selected = 0;
+        s.approval_opened_at = Some(std::time::Instant::now());
+        assert_eq!(s.draft, "kept");
         for code in [
             KeyCode::Char('y'),
             KeyCode::Char('Y'),
             KeyCode::Char('a'),
             KeyCode::Char('A'),
-            KeyCode::Char('n'),
-            KeyCode::Char('N'),
+            KeyCode::Char('1'),
+            KeyCode::Enter,
         ] {
             assert!(
                 matches!(key(&mut s, code), Action::None),
-                "{code:?} must be ignored while draft is non-empty"
+                "{code:?} is withheld during the grace period"
             );
         }
+        assert_eq!(s.approval_selected, 0, "'a' moves nothing during the grace period");
+        for code in [
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Char('3'),
+            KeyCode::Esc,
+        ] {
+            assert!(
+                answers(&mut s, code, &Decision::Deny),
+                "{code:?} denies during the grace period"
+            );
+        }
+        assert!(s.approval_in_grace());
         assert!(matches!(key(&mut s, KeyCode::Char('2')), Action::None));
         assert_eq!(
             s.approval_selected, 1,
-            "digit 2 highlights session-allow instead of authorizing while draft is non-empty"
+            "digit 2 highlights session-allow instead of authorizing during the grace period"
         );
+        assert!(!s.approval_in_grace(), "the move shows the card was read");
 
-        // With an empty draft, number shortcuts and y/n/Esc answer immediately, while
-        // bare 'a'/'A' only highlights session-allow and requires Enter to confirm.
-        s.draft.clear();
+        assert_eq!(s.draft, "kept", "a non-empty draft withholds nothing after the grace");
         for (code, expected) in [
             (KeyCode::Char('1'), Decision::Once),
             (KeyCode::Char('2'), Decision::Session),
@@ -12917,7 +13532,7 @@ mod tests {
             once_only: false, sandbox_choice: SandboxChoice::None,
             name: "shell".into(),
             summary: "x".repeat(5000),
-            reply,
+            reply: crate::engine::ApprovalReply::new(reply),
         });
         s.approval_page = 0;
         s.approval_selected = 2;
@@ -12942,7 +13557,7 @@ mod tests {
 
         let sent = s.approval.take().unwrap().reply;
         assert!(sent.send(Decision::Once).is_ok());
-        assert!(matches!(long.try_recv(), Ok(Decision::Once)));
+        assert!(matches!(long.try_recv(), Ok((Decision::Once, "host_terminal"))));
         let (orphan, _) = approval();
         assert!(orphan.approval.unwrap().reply.send(Decision::Once).is_err());
 
@@ -13118,7 +13733,7 @@ mod tests {
                 once_only: false, sandbox_choice: SandboxChoice::None,
                 name: "shell".into(),
                 summary: summary.into(),
-                reply,
+                reply: crate::engine::ApprovalReply::new(reply),
             }
         };
         state.status = "⠋ 3s · 调用工具".into();
@@ -14462,16 +15077,15 @@ mod tests {
             once_only: false, sandbox_choice: SandboxChoice::None,
             name: "write_file".into(),
             summary: "Write plan.md".into(),
-            reply,
+            reply: crate::engine::ApprovalReply::new(reply),
         });
         assert_eq!(
             s.approval_selected, 2,
             "interrupted draft defaults highlight to Deny"
         );
-        // During the grace period, typing 'a', 'n', 'y', or Enter must not approve.
+        assert!(s.approval_in_grace());
         for code in [
             KeyCode::Char('a'),
-            KeyCode::Char('n'),
             KeyCode::Char('y'),
             KeyCode::Char('1'),
             KeyCode::Enter,
@@ -14481,21 +15095,45 @@ mod tests {
                 "{code:?} ignored during grace period"
             );
         }
-        // Even after grace expires, non-empty draft still blocks bare letters.
+        assert_eq!(s.approval_selected, 2, "'a' moves nothing during the grace period");
+        for code in [KeyCode::Char('n'), KeyCode::Char('3'), KeyCode::Esc] {
+            assert!(
+                matches!(key(&mut s, code), Action::Approve(crate::engine::Decision::Deny)),
+                "{code:?} denies during the grace period"
+            );
+        }
+        key(&mut s, KeyCode::Down);
+        assert_eq!(s.approval_selected, 0);
+        assert!(!s.approval_in_grace());
+        assert!(matches!(
+            key(&mut s, KeyCode::Enter),
+            Action::Approve(crate::engine::Decision::Once)
+        ));
+
+        let mut s = State::default();
+        s.insert("pl");
+        s.open_approval(pending(SandboxChoice::None));
+        assert_eq!(s.approval_selected, 2);
         s.approval_opened_at = Some(
             std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap(),
         );
+        assert!(!s.approval_in_grace());
+        assert!(matches!(
+            key(&mut s, KeyCode::Char('y')),
+            Action::Approve(crate::engine::Decision::Once)
+        ));
+        assert!(matches!(
+            key(&mut s, KeyCode::Char('n')),
+            Action::Approve(crate::engine::Decision::Deny)
+        ));
         assert!(matches!(key(&mut s, KeyCode::Char('a')), Action::None));
-        assert!(matches!(key(&mut s, KeyCode::Char('y')), Action::None));
-        assert!(matches!(key(&mut s, KeyCode::Char('n')), Action::None));
-        // Arrow + Enter works explicitly.
-        key(&mut s, KeyCode::Down);
-        assert_eq!(s.approval_selected, 0);
+        assert_eq!(s.approval_selected, 1, "'a' highlights session-allow");
+        assert_eq!(s.draft, "pl", "nothing typed or deleted reaches the draft");
         assert!(matches!(
             key(&mut s, KeyCode::Enter),
-            Action::Approve(crate::engine::Decision::Once)
+            Action::Approve(crate::engine::Decision::Session)
         ));
     }
 
@@ -14744,6 +15382,7 @@ mod tests {
             hooks: crate::hooks::Hooks::default(),
         };
         let mut chat = crate::Chat {
+            preset: None,
             engine: settings.engine(&store)?,
             settings,
             store,

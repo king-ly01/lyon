@@ -65,6 +65,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             events = calls('shell', dict(command='echo ' + 'x'*260 + ' END_MARKER'), 'long-shell')
         elif prompt == 'ask-shell':
             events = calls('shell', dict(command='echo ok'), 's')
+        elif prompt == 'ask-escalated':
+            events = calls('shell', dict(command='echo first', sandbox_permissions='require_escalated',
+                                         justification='test local approval'), 'escalated')
+        elif prompt == 'check-network':
+            events = calls('shell', dict(command="python3 -c 'import socket; socket.socket()'"), 'network')
+        elif prompt == 'ask-background':
+            events = calls('background_run', dict(command='echo background'), 'background')
         elif prompt.startswith('ask-question'):
             events = calls('ask_question', dict(question='用哪个方案？', options=['方案 A：轻量', '方案 B：完整', '方案 C：延后'],
                                                 multi_select=prompt.endswith('multi')), 'q')
@@ -614,6 +621,99 @@ def check_update(binary, root, env):
     print('PASS startup update: Alternate ↓ Enter skips once, Inline 3 remembers, min_version overrides, Esc dismisses')
 
 
+def check_unsandboxed_session(binary, server, root, env):
+    s = Session(binary, root, dict(env, LYON_SHELL_NETWORK='invalid'), ('--sandbox', 'workspace-write'))
+    try:
+        s.send('', '› ')
+        s.idle(s.send('ask-escalated\r', 'ANSWER_tool-result'))
+        assert 'LYON_SHELL_NETWORK must be' in tool_result(server), tool_result(server)
+    finally:
+        s.close()
+
+    info = subprocess.check_output([binary, '--runtime-info', '--output-format', 'json'], cwd=root, env=env)
+    if json.loads(info)['sandbox_backend'] != 'unavailable':
+        s = Session(binary, root, env, ('--sandbox', 'workspace-write'))
+        try:
+            s.send('', '› ')
+            card = s.send('ask-escalated\r', '[3. 拒绝]')
+            assert '5. 无沙箱运行一次' in card and '6. 本会话' not in card, card[-1200:]
+            s.idle(s.send('\r', '已拒绝：shell'))
+        finally:
+            s.close()
+    if sys.platform != 'linux':
+        return
+
+    unavailable = dict(env, LYON_PRIVATE_TMP='invalid', LYON_SHELL_NETWORK='deny')
+
+    def audit_events(s):
+        return [json.loads(line) for path in root.glob(f'execution-audit/*-{s.proc.pid}-*.jsonl')
+                for line in path.read_text().splitlines()]
+
+    s = Session(binary, root, unavailable, ('--sandbox', 'workspace-write'))
+    try:
+        s.send('', '› ')
+        s.send('/permissions global on\r', '全局自动批准：开启')
+        out = s.idle(s.send('ask-shell\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and json.loads(tool_result(server))['stdout'] == 'ok\n', out[-800:]
+        out = s.idle(s.send('ask-background\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and json.loads(tool_result(server))['task_id'], out[-800:]
+        out = s.idle(s.send('check-network\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and 'PermissionError' in tool_result(server), tool_result(server)
+        events = audit_events(s)
+        assert not [e for e in events if e['stage'] == 'review'], events
+        auth = [e for e in events if e['stage'] == 'authorization']
+        assert [e['source'] for e in auth] == ['global_auto_unsandboxed'] * 3, auth
+        assert all(e['unsandboxed_session'] and not e['unsandboxed_once'] for e in auth), auth
+    finally:
+        s.close()
+
+    s = Session(binary, root, unavailable, ('--sandbox', 'workspace-write'))
+    try:
+        s.send('', '› ')
+        s.send('/permissions global off\r', '全局自动批准：关闭')
+        server.gates['ask-shell'] = threading.Event()
+        s.send('ask-shell\r', 'Ctrl+C 取消')
+        s.send('keepme', '\x1b[0mkeepme')
+        server.gates['ask-shell'].set()
+        card = s.send('', '[3. 拒绝]', settle=0.5)
+        assert '6. 本会话无沙箱自动允许' in card, card[-1200:]
+        out = s.idle(s.send('\x1b[A\r', '已允许本会话无沙箱运行'))
+        assert 'keepme' in out and json.loads(tool_result(server))['stdout'] == 'ok\n', out[-800:]
+        s.send('\x15')
+        out = s.idle(s.send('ask-shell\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and json.loads(tool_result(server))['stdout'] == 'ok\n', out[-800:]
+        out = s.idle(s.send('check-network\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and 'PermissionError' in tool_result(server), tool_result(server)
+        out = s.idle(s.send('ask-background\r', 'ANSWER_tool-result'))
+        assert '需要授权' not in out and json.loads(tool_result(server))['task_id'], out[-800:]
+        events = audit_events(s)
+        review, = [e for e in events if e['stage'] == 'review']
+        assert review['decision'] == 'UnsandboxedSession' and review['local_only']
+        assert review['reviewer_channel'] == 'host_terminal'
+        auth = [e for e in events if e['stage'] == 'authorization']
+        assert [e['source'] for e in auth] == ['review_unsandboxed_session'] + ['session_unsandboxed'] * 3, auth
+        assert all(e['outcome'] == 'approved_session_outside_file_sandbox' for e in auth)
+        assert all(e['unsandboxed_session'] and not e['unsandboxed_once'] for e in auth)
+
+        def deny_once_only_card():
+            card = s.send('ask-shell\r', '[3. 拒绝]')
+            assert '5. 无沙箱运行一次' in card and '6. 本会话' not in card, card[-1200:]
+            s.idle(s.send('\r', '已拒绝：shell'))
+            assert 'denied by user' in tool_result(server)
+
+        s.send('/permissions global on\r', '全局自动批准：开启')
+        s.send('/permissions once\r', '下一条 Shell')
+        deny_once_only_card()
+        rules = root / '.config/lyon-rust/permission-rules.json'
+        rules.write_text(json.dumps({'ask': ['command(echo ok)']}))
+        deny_once_only_card()
+        rules.write_text(json.dumps({'deny': ['command(echo ok)']}))
+        s.idle(s.send('ask-shell\r', 'ANSWER_tool-result'))
+        assert 'denied by policy' in tool_result(server), tool_result(server)
+    finally:
+        s.close()
+
+
 def check(binary, server):
     with tempfile.TemporaryDirectory(prefix='lyon-live-') as tmp:
         root = Path(tmp)
@@ -622,6 +722,9 @@ def check(binary, server):
             (root / path).write_text('x\n')
         env = dict(LYON_RUST_NO_UPDATE_CHECK='1', LYON_NO_TELEMETRY='1', LYON_RUST_STORE=str(root / 'store.db'), HOME=tmp, PATH='/usr/bin:/bin', LANG='C.UTF-8', TERM='xterm-256color',
                    LYON_RUST_MODEL='live-test', LYON_RUST_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1')
+        with tempfile.TemporaryDirectory(prefix='lyon-approvals-') as home:
+            check_unsandboxed_session(binary, server, Path(home),
+                                      dict(env, HOME=home, LYON_RUST_STORE=str(Path(home) / 'store.db')))
         check_alternate(binary, server, root, env)
         check_inline(binary, server, root, env)
         check_plain_narrow(binary, server, root, dict(env, NO_COLOR='1'))

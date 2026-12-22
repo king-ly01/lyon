@@ -772,10 +772,14 @@ impl Dir {
     }
 
     pub(crate) fn stage(&self, content: &[u8], mode: Option<Permissions>) -> Result<Staged<'_>> {
+        self.stage_with(mode, |file| Ok(file.write_all(content)?))
+    }
+
+    pub(crate) fn stage_with(&self, mode: Option<Permissions>, write: impl FnOnce(&mut File) -> Result<()>) -> Result<Staged<'_>> {
         let name = temporary_name();
         let mut file = self.create_exclusive(&name)?;
         let staged = Staged { dir: self, name };
-        file.write_all(content)?;
+        write(&mut file)?;
         if let Some(mode) = mode {
             file.set_permissions(mode)?;
         }
@@ -1082,6 +1086,104 @@ fn open_checked(path: &Path, directory: bool) -> Result<File> {
     Ok(file)
 }
 
+// CreateProcess can pass the caller's original pipes alongside the child's
+// redirected stdio. Detached windows would then keep the caller waiting for EOF.
+#[cfg(windows)]
+pub fn keep_host_pipes_private() -> std::io::Result<()> {
+    use std::os::windows::io::RawHandle;
+    unsafe extern "system" {
+        fn GetStdHandle(id: u32) -> RawHandle;
+        fn GetFileType(handle: RawHandle) -> u32;
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const FILE_TYPE_PIPE: u32 = 3;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for id in [-10i32, -11, -12] {
+        let handle = unsafe { GetStdHandle(id as u32) };
+        if !handle.is_null() && handle as usize != usize::MAX
+            && unsafe { GetFileType(handle) } == FILE_TYPE_PIPE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+// Directory handles require BACKUP_SEMANTICS. An elevated host can otherwise
+// pass us backup/restore privileges that override the user's file ACLs.
+#[cfg(windows)]
+pub fn drop_backup_privileges() -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    #[repr(C)]
+    struct Privilege {
+        low: u32,
+        high: i32,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct Changes {
+        count: u32,
+        privileges: [Privilege; 2],
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+        fn AdjustTokenPrivileges(token: RawHandle, all: i32, changes: *const Changes,
+            size: u32, previous: *mut Changes, returned: *mut u32) -> i32;
+    }
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
+    const SE_PRIVILEGE_REMOVED: u32 = 4;
+    const SE_BACKUP_PRIVILEGE: u32 = 17;
+    const SE_RESTORE_PRIVILEGE: u32 = 18;
+    let mut handle = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(std::ptr::without_provenance_mut(usize::MAX), TOKEN_ADJUST_PRIVILEGES, &mut handle) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let changes = Changes {
+        count: 2,
+        privileges: [SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE].map(|low| Privilege {
+            low, high: 0, attributes: SE_PRIVILEGE_REMOVED,
+        }),
+    };
+    // ERROR_NOT_ALL_ASSIGNED on success means a requested privilege was already absent.
+    if unsafe { AdjustTokenPrivileges(token.as_raw_handle(), 0, &changes, 0, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn audit_principal() -> Option<String> {
+    Some(crate::engine::short_prefix_hash(&format!("uid:{}", rustix::process::geteuid().as_raw())))
+}
+
+#[cfg(windows)]
+pub(crate) fn audit_principal() -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
+        fn GetTokenInformation(token: RawHandle, class: u32, data: RawHandle, len: u32, used: *mut u32) -> i32;
+        fn GetLengthSid(sid: RawHandle) -> u32;
+    }
+    let mut handle = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(std::ptr::without_provenance_mut(usize::MAX), 8, &mut handle) } == 0 {
+        return None;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // TokenUser returns SID_AND_ATTRIBUTES followed by the SID in the same aligned buffer.
+    let mut data = [0usize; 32];
+    let mut used = 0;
+    if unsafe { GetTokenInformation(token.as_raw_handle(), 1, data.as_mut_ptr().cast(),
+        std::mem::size_of_val(&data) as u32, &mut used) } == 0 { return None; }
+    let sid = unsafe { data.as_ptr().cast::<RawHandle>().read() };
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) };
+    Some(crate::engine::short_prefix_hash(&format!("sid:{bytes:x?}")))
+}
+
 /// A single-link regular file at the absolute `path`, reached through plain directories
 /// only. `None` when the path or the file does not exist.
 pub(crate) fn open_config(path: &Path) -> Result<Option<File>> {
@@ -1101,10 +1203,34 @@ pub fn open_absolute(path: &Path) -> Result<File> {
     open_config(path)?.ok_or_else(|| "file does not exist".into())
 }
 
+#[cfg(unix)]
+pub(crate) fn strict_private_dir(parent: &Dir, name: &str, create: bool) -> Result<Dir> {
+    let created = create && match mkdirat(parent.file(), name, Mode::RWXU) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let dir = parent.child(name)?;
+    if created {
+        fchmod(dir.file(), Mode::RWXU)?;
+    }
+    let meta = dir.file().metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return Err(format!("{name} directory must be private to the current user").into());
+    }
+    Ok(dir)
+}
+
 /// The directory at the absolute `path`, reached through plain directories only.
 pub fn open_absolute_dir(path: &Path) -> Result<Dir> {
     let (root, parts) = root_and_parts(path)?;
     descend(root, &parts, false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_absolute_dir(path: &Path) -> Result<Dir> {
+    let (root, parts) = root_and_parts(path)?;
+    descend(root, &parts, true)
 }
 
 /// The directory the file at `path` belongs in, created private to the user where it is
@@ -1493,21 +1619,49 @@ pub fn shell_command(command: &str) -> std::process::Command {
 
 /// The argument line `shell_command` hands `cmd.exe` on Windows, passed raw so the quotes
 /// inside `command` reach the shell as written. AutoRun is off, the UTF-8 code page is
-/// selected first so `dir` and the like report in UTF-8, and `command` runs in a block:
-/// its lines run in order, and control characters that would cut the line short are
-/// dropped.
+/// selected first so `dir` and the like report in UTF-8, the lines of `command` run in
+/// order joined with `&`, and control characters that would cut the line short are dropped.
+///
+/// The lines are not wrapped in a `(...)` block: inside one, every `)` outside quotes
+/// closes the block, so `echo done)` or `python -c "print(\")\")"` died with
+/// `) was unexpected at this time.` under a wrapper. Comment lines are dropped because
+/// `rem` and labels swallow the rest of the line they are on, which would hide every
+/// line joined after them.
 #[cfg(any(windows, test))]
 fn cmd_line(command: &str) -> String {
-    let block = command
+    let joined = command
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !is_comment_line(line))
         .collect::<Vec<_>>()
         .join(" & ");
-    let block: String = block
+    let joined: String = joined
         .chars()
         .filter(|c| *c == '\t' || !c.is_control())
         .collect();
-    format!("/D /S /C \"chcp 65001 >nul & ({block})\"")
+    if joined.is_empty() {
+        "/D /S /C \"chcp 65001 >nul\"".into()
+    } else {
+        format!("/D /S /C \"chcp 65001 >nul & {joined}\"")
+    }
+}
+
+/// Whether a line is nothing but a comment under cmd.exe: `rem`, `@rem`, or a label,
+/// which is how `:: note` is read. `rem` counts as a whole word only, so `remote` is a
+/// program.
+#[cfg(any(windows, test))]
+fn is_comment_line(line: &str) -> bool {
+    let line = line.trim_start();
+    let line = line.strip_prefix('@').map_or(line, str::trim_start);
+    if line.starts_with(':') {
+        return true;
+    }
+    match line.get(..3) {
+        Some(head) if head.eq_ignore_ascii_case("rem") => {
+            let rest = &line[3..];
+            rest.is_empty() || rest.starts_with(char::is_whitespace)
+        }
+        _ => false,
+    }
 }
 
 /// The program `/terminal` starts: `$SHELL`, else `/bin/sh`, on Unix; `%COMSPEC%`, else
@@ -2805,11 +2959,11 @@ mod tests {
     fn cmd_line_keeps_quotes_and_selects_the_utf8_code_page() {
         assert_eq!(
             cmd_line("curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid"),
-            "/D /S /C \"chcp 65001 >nul & (curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid)\""
+            "/D /S /C \"chcp 65001 >nul & curl -A \"Mozilla/5.0 (Windows NT 10.0)\" https://example.invalid\""
         );
         assert_eq!(
             cmd_line("dir 中文"),
-            "/D /S /C \"chcp 65001 >nul & (dir 中文)\""
+            "/D /S /C \"chcp 65001 >nul & dir 中文\""
         );
     }
 
@@ -2817,13 +2971,57 @@ mod tests {
     fn cmd_line_runs_each_line_and_drops_control_characters() {
         assert_eq!(
             cmd_line("cd \\tmp\r\n\r\ndir /b\n"),
-            "/D /S /C \"chcp 65001 >nul & (cd \\tmp & dir /b)\""
+            "/D /S /C \"chcp 65001 >nul & cd \\tmp & dir /b\""
         );
         assert_eq!(
             cmd_line("echo a\0b\x07\tc\x7f"),
-            "/D /S /C \"chcp 65001 >nul & (echo ab\tc)\""
+            "/D /S /C \"chcp 65001 >nul & echo ab\tc\""
         );
-        assert_eq!(cmd_line(" \n\t\n"), "/D /S /C \"chcp 65001 >nul & ()\"");
+        assert_eq!(cmd_line(" \n\t\n"), "/D /S /C \"chcp 65001 >nul\"");
+    }
+
+    /// Under the former `(...)` wrapper cmd.exe answered `) was unexpected at this time.`
+    /// to both lines, while plain `cmd /c` ran them; the closing parenthesis below must
+    /// stay a plain character of the command.
+    #[test]
+    fn cmd_line_does_not_wrap_the_command_in_a_block() {
+        assert_eq!(
+            cmd_line("echo done)"),
+            "/D /S /C \"chcp 65001 >nul & echo done)\""
+        );
+        assert_eq!(
+            cmd_line("python -c \"print(\\\")\\\")\""),
+            "/D /S /C \"chcp 65001 >nul & python -c \"print(\\\")\\\")\"\""
+        );
+        assert_eq!(
+            cmd_line("echo Files copied (3 of 10)\r\necho done)"),
+            "/D /S /C \"chcp 65001 >nul & echo Files copied (3 of 10) & echo done)\""
+        );
+    }
+
+    /// Once the lines are joined, `rem note & echo after` is all one comment, so a
+    /// comment line would hide every line after it; labels such as `:: note` swallow the
+    /// line the same way.
+    #[test]
+    fn cmd_line_drops_comment_lines_and_keeps_look_alikes() {
+        assert_eq!(
+            cmd_line("rem check\r\n:: note\r\n@REM note\r\n:label\r\necho after\r\n"),
+            "/D /S /C \"chcp 65001 >nul & echo after\""
+        );
+        assert_eq!(
+            cmd_line("echo before\nrem tail\n"),
+            "/D /S /C \"chcp 65001 >nul & echo before\""
+        );
+        assert_eq!(
+            cmd_line("rem only\n:: note"),
+            "/D /S /C \"chcp 65001 >nul\""
+        );
+        assert_eq!(
+            cmd_line(
+                "@ echo on\nfor %f in (a) do rem %f\necho \"rem not a comment\"\nremarkable\nremote.exe\n"
+            ),
+            "/D /S /C \"chcp 65001 >nul & @ echo on & for %f in (a) do rem %f & echo \"rem not a comment\" & remarkable & remote.exe\""
+        );
     }
 
     #[test]

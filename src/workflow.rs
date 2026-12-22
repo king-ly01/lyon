@@ -470,10 +470,10 @@ pub(crate) fn access(root: &Path, base: Level, tool: &str, args: Value) -> Resul
     if base == Level::Deny {
         return Ok(Level::Deny);
     }
-    let Some(target) = rules::target(tool, &args.to_string()) else {
-        return Ok(base);
-    };
-    Ok(rules::resolve(Some(root), &target)?.unwrap_or(base))
+    let args = args.to_string();
+    // Prefix rules apply to shell nodes by word; only the exact target is ever storable.
+    let call = rules::Call::new(tool, &args, rules::target(tool, &args));
+    Ok(call.resolve(Some(root))?.unwrap_or(base))
 }
 
 fn shell_access(root: &Path, level: Level, node: &WorkflowNode) -> Result<Level> {

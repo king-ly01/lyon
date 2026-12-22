@@ -640,8 +640,9 @@ Lyon workspace guide:
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - Inspect actual pixels with view_image (or read_file on the file) for local PNG/JPEG/WebP/GIF images. For games and visual work, launch the shipped app with production assets, exercise real player/user inputs through every relevant entry, capture fresh nonblank PNG screenshots and inspect them. Check layout, clipping, contrast, missing assets and resulting state. A test floor, direct scene construction, logs or ASCII art cannot replace this.
+- For tasks with three or more steps, plan first with update_tasks and keep it current. Never hand runnable diagnostic, build or test commands to the user. Execute permitted commands yourself and verify the real artifacts. For spilled output inspect read_tool_output around anchor_lines before retrying.
 - Work in few round-trips: send independent read_file/edit_file/write_file calls together in one turn instead of one per reply. When a path is already known, read or edit it directly; do not run list_dir or find_files first just to confirm it, skip exploratory `ls`, `python3 --version`, or `read_tasks` on an empty first turn, and do not call read_file on files already attached in the user message. Prefer edit_file over write_file for an existing file. read_file prefixes each line with `N: ` for reference only; never put that prefix into an edit target.
-- Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not retry rejected file tools; use `shell` when permitted or ask the user to attach the directory with `/add-dir <path>`.
+- Ops & external tool configuration: before modifying configs for external CLIs (e.g. Codex, OpenCode, SSH, Docker), inspect the existing config files and actual CLI behavior first—never guess provider names, base URLs, or model prefixes. Back up user configs before editing, preserve unrelated sections, and verify syntax plus real CLI checks before reporting done. If a target config lives outside the current workspace (e.g. `~/.codex`), do not bypass rejected file tools via shell; ask the user to attach the directory with `/add-dir <path>`.
 - Termination discipline: never stop with failing tests, unverified edits, or `pending`/`in_progress` items left in `update_tasks`. Conversely, if an external blocker (unreachable port, missing credential, upstream 403/503) is confirmed after 1-2 direct checks, stop immediately and report the exact blocker instead of looping.
 - Speed & minimal tokens: write clean, compact, idiomatic code with zero filler comments or verbose docstrings; keep new unit tests concise (~45-90 lines covering core paths and edge cases). For read-only reviews/audits, reply with a crisp numbered list (line, root cause, 1-3 line fix) and no essays.
 - Finish once the requested acceptance criteria have evidence. Green builds or unit tests alone do not establish runtime, end-to-end or visual success. Briefly report what changed, checks actually run and remaining gaps or blockers; never claim an unobserved pass. Never pipe test commands through `tail` or `head`.
@@ -1334,10 +1335,7 @@ fn reference(root: &Tools, mut path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        os::unix::fs::symlink,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1606,6 +1604,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn system_prompt_lists_the_workspace_root_without_following_links() {
+        use std::os::unix::fs::symlink;
         let root = Root::new();
         root.write("src/main.rs", "fn main() {}");
         root.write("docs/README.md", "# docs");
@@ -1630,7 +1629,6 @@ mod tests {
     fn system_loads_instructions_and_skill_catalog_safely() {
         let root = Root::new();
         let global = Root::new();
-        let outside = Root::new();
         assert_eq!(system_with(&root.tools(), None), guide(&root.tools()));
         let empty_with_global = system_with(&root.tools(), Some(&global.join("skills")));
         assert!(empty_with_global.starts_with(&workspace_guide()));
@@ -1660,14 +1658,21 @@ mod tests {
             "name: block\ndescription: >\n  First line\n  second line\n",
         );
         global.skill("skills", "deploy", "name: deploy\ndescription: Ship it\n");
-        symlink(outside.join("evil"), root.join(".lyon/skills/link")).unwrap();
-        outside.skill("evil", "", "name: evil\ndescription: linked skill\n");
-        symlink(
-            outside.join("evil/evil/SKILL.md"),
-            root.join(".lyon/skills/alias-SKILL.md"),
-        )
-        .unwrap();
-        symlink(&outside.0, root.join(".lyon2")).unwrap();
+        // Links are made only where a test may make them; the skills they reach are never
+        // loaded either way.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = Root::new();
+            symlink(outside.join("evil"), root.join(".lyon/skills/link")).unwrap();
+            outside.skill("evil", "", "name: evil\ndescription: linked skill\n");
+            symlink(
+                outside.join("evil/evil/SKILL.md"),
+                root.join(".lyon/skills/alias-SKILL.md"),
+            )
+            .unwrap();
+            symlink(&outside.0, root.join(".lyon2")).unwrap();
+        }
         root.skill(
             ".lyon/skills/target",
             "built",
@@ -1727,12 +1732,11 @@ mod tests {
         // Nothing read from a skipped or unsafe skill directory leaks into the prompt;
         // the root listing names only the top level, and a link to a directory is not
         // marked as one.
-        assert!(
-            out.contains(
-                "Workspace root entries: .lyon/, .lyon2, AGENTS.md, LYON.md, README.md\n"
-            ),
-            "{out}"
-        );
+        #[cfg(unix)]
+        let entries = "Workspace root entries: .lyon/, .lyon2, AGENTS.md, LYON.md, README.md\n";
+        #[cfg(not(unix))]
+        let entries = "Workspace root entries: .lyon/, AGENTS.md, LYON.md, README.md\n";
+        assert!(out.contains(entries), "{out}");
         for hidden in [
             "evil",
             "linked skill",
@@ -1771,19 +1775,29 @@ mod tests {
             )
         );
 
-        let linked = Root::new();
-        symlink(&global_dir, linked.join("skills")).unwrap();
-        let linked_out = system_with(&root.tools(), Some(&linked.join("skills")));
-        assert!(linked_out.starts_with(&workspace_guide()));
-        assert!(!linked_out.contains("deploy"));
-        assert!(linked_out.contains("- review: Review changes carefully"));
-        assert!(skills_with(&root.tools(), Some(&linked.join("skills"))).starts_with("技能 4 项"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A linked global skills directory contributes nothing.
+            let linked = Root::new();
+            symlink(&global_dir, linked.join("skills")).unwrap();
+            let linked_out = system_with(&root.tools(), Some(&linked.join("skills")));
+            assert!(linked_out.starts_with(&workspace_guide()));
+            assert!(!linked_out.contains("deploy"));
+            assert!(linked_out.contains("- review: Review changes carefully"));
+            assert!(skills_with(&root.tools(), Some(&linked.join("skills"))).starts_with("技能 4 项"));
+        }
         std::fs::remove_file(root.join("AGENTS.md")).unwrap();
-        symlink(root.join("LYON.md"), root.join("AGENTS.md")).unwrap();
-        let out = system_with(&root.tools(), None);
-        assert_eq!(out.matches("Project instructions").count(), 1, "{out}");
-        assert!(out.contains("# Rules"));
-        std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A linked instruction file is not read.
+            symlink(root.join("LYON.md"), root.join("AGENTS.md")).unwrap();
+            let out = system_with(&root.tools(), None);
+            assert_eq!(out.matches("Project instructions").count(), 1, "{out}");
+            assert!(out.contains("# Rules"));
+            std::fs::remove_file(root.join("AGENTS.md")).unwrap();
+        }
         std::fs::hard_link(root.join("LYON.md"), root.join("AGENTS.md")).unwrap();
         let out = system_with(&root.tools(), None);
         assert_eq!(out.matches("Project instructions").count(), 0, "{out}");
@@ -2059,7 +2073,8 @@ mod tests {
         root.write("big.txt", "b".repeat(ATTACHMENT_LIMIT + 1));
         root.write("edge.txt", "e".repeat(ATTACHMENT_LIMIT - 3));
         root.write("bin.dat", b"text \xff bytes");
-        symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
         root.write("src/c.txt", "c");
         std::fs::hard_link(root.join("src/c.txt"), root.join("hard.txt")).unwrap();
         std::fs::create_dir_all(root.join("dir.txt")).unwrap();
@@ -2102,18 +2117,23 @@ mod tests {
                 "(see @src/b.rs) then @missing.txt\n\n{HEADER}\n=== @src/b.rs ===\nfn b() {{}}\n[not attached: @missing.txt: file does not exist]\n"
             )
         );
-        let linked = inline(&tools, "@a.txt @link.txt");
-        assert!(
-            linked.starts_with(&format!(
-                "@a.txt @link.txt\n\n{HEADER}\n=== @a.txt ===\nalpha\n"
-            )),
-            "{linked}"
-        );
-        let note = linked.split("=== @a.txt ===\nalpha\n").nth(1).unwrap();
-        assert!(
-            note.starts_with("[not attached: @link.txt: ") && note.ends_with("(os error 40)]\n"),
-            "{note}"
-        );
+        // A link is refused with the error the platform reports for it; a missing
+        // file reads as missing instead, so the link is only made where it can be.
+        #[cfg(unix)]
+        {
+            let linked = inline(&tools, "@a.txt @link.txt");
+            assert!(
+                linked.starts_with(&format!(
+                    "@a.txt @link.txt\n\n{HEADER}\n=== @a.txt ===\nalpha\n"
+                )),
+                "{linked}"
+            );
+            let note = linked.split("=== @a.txt ===\nalpha\n").nth(1).unwrap();
+            assert!(
+                note.starts_with("[not attached: @link.txt: ") && note.ends_with("(os error 40)]\n"),
+                "{note}"
+            );
+        }
         for (path, reason) in [
             ("hard.txt", "refusing non-regular or hardlinked file"),
             ("dir.txt", "refusing non-regular or hardlinked file"),
@@ -2233,7 +2253,8 @@ mod tests {
         for invalid in ["fake.gif", "huge.jpg", "../anim.GIF"] {
             assert!(read_image(&tools, invalid).is_err());
         }
-        symlink(root.join("shot.png"), root.join("link.png")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("shot.png"), root.join("link.png")).unwrap();
         std::fs::create_dir_all(root.join("dir.png")).unwrap();
         for index in 0..5 {
             root.write(&format!("i{index}.jpeg"), JPEG);
@@ -2301,12 +2322,15 @@ mod tests {
                 "{prompt}"
             );
         }
-        let linked = message(&tools, "@shot.png @link.png", &[]);
-        let text = linked[0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("[not attached: @link.png: ") && text.ends_with("(os error 40)]\n"),
-            "{text}"
-        );
+        #[cfg(unix)]
+        {
+            let linked = message(&tools, "@shot.png @link.png", &[]);
+            let text = linked[0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("[not attached: @link.png: ") && text.ends_with("(os error 40)]\n"),
+                "{text}"
+            );
+        }
         let content = message(
             &tools,
             "@shot.png @i0.jpeg @i1.jpeg @i2.jpeg @i3.jpeg @i4.jpeg",
@@ -2395,6 +2419,8 @@ mod tests {
             ),
             "hi\n\n[attached: a.txt]\n[image: b.png]\n"
         );
+        // Only a Unix file name can hold bytes that are not UTF-8.
+        #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt as _;
             let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xff.png"));

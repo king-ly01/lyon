@@ -12,6 +12,13 @@ use crate::{
 };
 use std::{path::Path, process::Command};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod seccomp;
+#[cfg(windows)]
+pub(crate) mod trial;
+#[cfg(any(windows, test))]
+mod apply;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum SandboxPolicy {
     #[value(name = "off")]
@@ -32,6 +39,28 @@ type Root<'a> = (&'a Path, &'a Dir);
 const WINDOWS_REASON: &str = "Windows workspace isolation unavailable";
 
 impl SandboxPolicy {
+    pub(crate) fn preflight(self) -> Option<&'static str> {
+        match Self::network_policy() {
+            "invalid" => Some("LYON_SHELL_NETWORK must be deny, allow or empty"),
+            "deny" if !cfg!(any(target_os = "linux", target_os = "macos")) =>
+                Some("LYON_SHELL_NETWORK=deny: network isolation unavailable; no command executed"),
+            _ if self.backend() == "unavailable" => Some(if cfg!(windows) && self == Self::WorkspaceWrite {
+                "filesystem sandbox backend unavailable; approval cannot enable isolation. Use permitted workspace file tools or /permissions trial for a disposable Windows snapshot; no command executed"
+            } else {
+                "filesystem sandbox backend unavailable; approval cannot enable isolation. Check /doctor or use permitted workspace file tools; no command executed"
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn network_policy() -> &'static str {
+        match std::env::var("LYON_SHELL_NETWORK").as_deref().map(str::trim) {
+            Err(std::env::VarError::NotPresent) | Ok("") => "default",
+            Ok(s) if s.eq_ignore_ascii_case("allow") => "allow",
+            Ok(s) if s.eq_ignore_ascii_case("deny") => "deny",
+            _ => "invalid",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -47,10 +76,14 @@ impl SandboxPolicy {
         self.enforced_by().unwrap_or("unavailable")
     }
 
+    pub(crate) fn backend_error(self) -> Option<String> {
+        self.enforced_by().err().map(|error| error.to_string())
+    }
+
     pub fn status(self) -> String {
         let backend = match self.enforced_by() {
             Ok(backend) => backend,
-            Err(reason) => return format!("{} ({reason})", crate::t!("{} 不可用", "sandbox")),
+            Err(_) => return format!("{} · /doctor", crate::t!("{} 不可用", self.label())),
         };
         if backend == "off" {
             return "off".into();
@@ -86,11 +119,7 @@ impl SandboxPolicy {
 
     /// The one refusal every non-off policy without a backend returns.
     fn refusal(reason: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
-        format!(
-            "{} ({reason})",
-            crate::t!("沙箱不可用，拒绝执行。仅 sandbox: off 允许无沙箱运行。")
-        )
-        .into()
+        format!("{} ({reason}) · /doctor", crate::t!("{} 不可用", "sandbox")).into()
     }
 
     /// Whether Landlock ABI [`linux::MIN_ABI`] or newer is what enforces policies here.
@@ -105,9 +134,33 @@ impl SandboxPolicy {
         root: Root<'a>,
         extra: impl Iterator<Item = Root<'a>>,
     ) -> Result<Command> {
+        let deny_network = match Self::network_policy() {
+            "default" | "allow" => false,
+            "deny" => true,
+            _ => return Err("LYON_SHELL_NETWORK must be deny, allow or empty".into()),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if deny_network {
+            return Err("LYON_SHELL_NETWORK=deny: network isolation unavailable".into());
+        }
+        self.filesystem_shell(text, root, extra, deny_network)
+    }
+
+    fn filesystem_shell<'a>(self, text: &str, root: Root<'a>, extra: impl Iterator<Item = Root<'a>>, _deny_network: bool) -> Result<Command> {
         if self == Self::Off {
+            #[cfg(target_os = "macos")]
+            if _deny_network {
+                let mut command = Command::new(SANDBOX_EXEC);
+                command.current_dir(root.0).args(["-p", "(version 1)(allow default)(deny network*)"]);
+                wrapped_shell(&mut command, text);
+                return Ok(command);
+            }
             let mut command = platform::shell_command(text);
             command.current_dir(root.0);
+            #[cfg(target_os = "linux")]
+            if _deny_network {
+                return seccomp::restrict(command);
+            }
             return Ok(command);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -125,13 +178,16 @@ impl SandboxPolicy {
             }
             #[cfg(target_os = "linux")]
             return match linux::select().map_err(Self::refusal)? {
-                linux::Selected::Landlock(abi) => linux::shell(text, self, &roots, abi),
-                linux::Selected::Bwrap(bin) => linux::wrapped(bin, text, self, &roots),
+                linux::Selected::Landlock(abi) => {
+                    let command = linux::shell(text, self, &roots, abi)?;
+                    if _deny_network { seccomp::restrict(command) } else { Ok(command) }
+                }
+                linux::Selected::Bwrap(bin) => linux::wrapped(bin, text, self, &roots, _deny_network),
             };
             #[cfg(target_os = "macos")]
             {
                 self.enforced_by()?;
-                return mac_shell(text, self, &roots);
+                return mac_shell(text, self, &roots, _deny_network);
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -148,11 +204,35 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-fn only_read_only_seatbelt_denies_network() {
+fn seatbelt_descendant_network() {
+    use std::net::TcpListener;
+    let path = std::env::current_dir().unwrap();
+    let dir = Dir::open_absolute(&path).unwrap();
+    for deny in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let text = format!("echo ran; /bin/sh -c '/usr/bin/nc -z -w 2 127.0.0.1 {port}'");
+        let output = mac_shell(&text, SandboxPolicy::WorkspaceWrite, &[(&path, &dir)], deny)
+            .unwrap().output().unwrap();
+        assert_eq!(output.stdout, b"ran\n", "{output:?}");
+        assert_eq!(output.status.success(), !deny, "{output:?}");
+        listener.set_nonblocking(true).unwrap();
+        match listener.accept() {
+            Ok(_) => assert!(!deny),
+            Err(err) => assert!(deny && err.kind() == std::io::ErrorKind::WouldBlock, "{err}"),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_denies_network_for_read_only_or_explicit_deny() {
     let path = std::env::current_dir().unwrap();
     let dir = Dir::open_absolute(&path).unwrap();
     for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
-        let command = mac_shell("true", policy, &[(&path, &dir)]).unwrap();
+        let command = mac_shell("true", policy, &[(&path, &dir)], false).unwrap();
+        let denied = mac_shell("true", policy, &[(&path, &dir)], true).unwrap();
+        assert!(denied.get_args().any(|arg| arg.to_string_lossy().contains("(deny network*)")));
         assert_eq!(
             command
                 .get_args()
@@ -163,7 +243,7 @@ fn only_read_only_seatbelt_denies_network() {
 }
 
 #[cfg(target_os = "macos")]
-fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Command> {
+fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>], deny_network: bool) -> Result<Command> {
     let mut command = Command::new(SANDBOX_EXEC);
     let mut profile = String::from(
         "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\")",
@@ -178,7 +258,7 @@ fn mac_shell(text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Co
         }
     }
     profile.push(')');
-    if policy == SandboxPolicy::ReadOnly {
+    if policy == SandboxPolicy::ReadOnly || deny_network {
         profile.push_str("(deny network*)");
     }
     command.current_dir(roots[0].0).args(["-p", &profile]);
@@ -236,7 +316,19 @@ mod linux {
 
     /// One decision for `backend()`, `status()` and `shell()`.
     pub(super) fn select() -> std::result::Result<Selected, String> {
+        if private_tmp()? {
+            return bwrap().map(Selected::Bwrap).ok_or_else(||
+                "LYON_PRIVATE_TMP=1 requires bubblewrap; cannot create a private /tmp namespace".into());
+        }
         choose(abi(), bwrap)
+    }
+
+    fn private_tmp() -> std::result::Result<bool, String> {
+        match std::env::var("LYON_PRIVATE_TMP").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0" | "") => Ok(false),
+            Ok("1") => Ok(true),
+            _ => Err("LYON_PRIVATE_TMP must be 0 or 1".into()),
+        }
     }
 
     /// Landlock when the kernel has every access the policy handles, else a bubblewrap
@@ -272,15 +364,25 @@ mod linux {
                 std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
             })?;
             let root = platform::open_absolute_dir(Path::new("/")).ok()?;
-            let mut probe = wrapped(bin, "exit 0", SandboxPolicy::ReadOnly, &[(Path::new("/"), &root)]).ok()?;
+            let mut probe = wrapped(bin, "exit 0", SandboxPolicy::ReadOnly, &[(Path::new("/"), &root)], false).ok()?;
             probe.output().ok()?.status.success().then_some(bin)
         })
     }
 
-    pub(super) fn wrapped(bin: &str, text: &str, policy: SandboxPolicy, roots: &[Root<'_>]) -> Result<Command> {
+    pub(super) fn wrapped(bin: &str, text: &str, policy: SandboxPolicy, roots: &[Root<'_>], deny_network: bool) -> Result<Command> {
         let mut cmd = Command::new(bin);
+        // Register close_range before re-enabling only the pinned --bind-fd handles.
+        if deny_network {
+            cmd = seccomp::restrict(cmd)?;
+        }
         cmd.args(["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]);
         if policy == SandboxPolicy::WorkspaceWrite {
+            if private_tmp()? {
+                if roots.iter().any(|(path, _)| Path::new("/tmp").starts_with(path)) {
+                    return Err("private /tmp conflicts with a writable root covering /tmp".into());
+                }
+                cmd.args(["--tmpfs", "/tmp"]);
+            }
             for &(path, dir) in roots {
                 // Keep the validated inode pinned until bwrap consumes the descriptor.
                 let file = dir.handle().try_clone()?;
@@ -306,7 +408,7 @@ mod linux {
         let path = Path::new("/tmp");
         let dir = crate::platform::open_absolute_dir(path).unwrap();
         for mode in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
-            let cmd = wrapped("bwrap", "true", mode, &[(path, &dir)]).unwrap();
+            let cmd = wrapped("bwrap", "true", mode, &[(path, &dir)], false).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             assert!(args.iter().any(|a| *a == "--ro-bind"));
             assert_eq!(args.iter().any(|a| *a == "--bind-fd"), mode == SandboxPolicy::WorkspaceWrite);
@@ -492,7 +594,7 @@ mod linux {
         fn refusal_names_the_way_out_and_the_gap() {
             let text = SandboxPolicy::refusal("landlock ABI 2 < 3").to_string();
             assert!(
-                text.contains("sandbox: off") && text.contains("landlock ABI 2 < 3"),
+                text.contains("/doctor") && text.contains("landlock ABI 2 < 3"),
                 "{text}"
             );
             assert_eq!(SandboxPolicy::Off.backend(), "off");
@@ -509,7 +611,7 @@ mod linux {
                     "landlock" | "bwrap" => assert!(result.is_ok(), "{policy:?}: {result:?}"),
                     "unavailable" => {
                         let error = result.err().expect("refused without a backend");
-                        assert!(error.to_string().contains("sandbox: off"), "{error}");
+                        assert!(error.to_string().contains("/doctor"), "{error}");
                     }
                     other => panic!("unexpected backend {other}"),
                 }
@@ -597,10 +699,32 @@ mod linux {
             }
         }
 
-        /// With a bubblewrap that can build namespaces, the argv a kernel without
-        /// Landlock gets confines writes the same way. Skipped where user namespaces are
-        /// refused (AppArmor on Ubuntu 24.04, containers) unless LYON_RUST_REQUIRE_BWRAP
-        /// is set, which CI uses to make that gap a failure.
+        #[test]
+        fn network_deny_preserves_pinned_bwrap_directory() {
+            let (ws, dir) = temp_root("bind-fd");
+            let probe = ws.join("probe");
+            let mut file = OpenOptions::new().create_new(true).write(true).mode(0o700).open(&probe).unwrap();
+            use std::io::Write;
+            file.write_all(br#"#!/usr/bin/python3 -I
+import os, socket, sys
+args = sys.argv
+i = args.index('--bind-fd')
+assert os.path.samestat(os.fstat(int(args[i+1])), os.stat(args[i+2]))
+try: socket.socket()
+except PermissionError: pass
+else: raise AssertionError('network enabled')
+"#).unwrap();
+            drop(file);
+            for background in [false, true] {
+                let mut cmd = wrapped(probe.to_str().unwrap(), "true", SandboxPolicy::WorkspaceWrite, &[(&ws, &dir)], true).unwrap();
+                if background { seccomp::keep_task_group(&mut cmd).unwrap(); }
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            }
+            std::fs::remove_dir_all(ws).unwrap();
+        }
+
+        /// Require real namespaces when LYON_RUST_REQUIRE_BWRAP is set.
         #[test]
         fn bwrap_boundary_when_namespaces_are_allowed() {
             let Some(bin) = bwrap() else {
@@ -614,12 +738,23 @@ mod linux {
             let (outside, _) = temp_root("bwrap-outside");
             let roots = [(ws.as_path(), &ws_dir)];
             let shell = |policy: SandboxPolicy, text: String| {
-                run(&mut wrapped(bin, &text, policy, &roots).unwrap())
+                run(&mut wrapped(bin, &text, policy, &roots, false).unwrap())
             };
 
             let (ok, output) = shell(SandboxPolicy::WorkspaceWrite, "echo ok > inside.txt".into());
             assert!(ok, "{output}");
             assert!(ws.join("inside.txt").exists());
+            if private_tmp().unwrap() {
+                let lock = format!("/tmp/.lyon-X{}-lock", std::process::id());
+                assert!(!Path::new(&lock).exists());
+                let (ok, output) = shell(SandboxPolicy::WorkspaceWrite,
+                    format!("test ! -e {outside} && echo lock > {lock} && test -s {lock}", outside=outside.display()));
+                assert!(ok, "{output}");
+                assert!(!Path::new(&lock).exists());
+                assert!(shell(SandboxPolicy::WorkspaceWrite, format!("test ! -e {lock}")).0);
+            }
+            let (ok, output) = run(&mut wrapped(bin, "echo ok > offline.txt", SandboxPolicy::WorkspaceWrite, &roots, true).unwrap());
+            assert!(ok && ws.join("offline.txt").exists(), "{output}");
             let (ok, _) = shell(
                 SandboxPolicy::WorkspaceWrite,
                 format!("echo pwn > {}", outside.join("pwn.txt").display()),
@@ -655,7 +790,7 @@ mod windows_tests {
                 .expect("refused");
             let error = error.to_string();
             assert!(
-                error.contains("sandbox: off") && error.contains("Windows"),
+                error.contains("/doctor") && error.contains("Windows"),
                 "{error}"
             );
             assert!(!path.join("marker.txt").exists(), "{policy:?} started a command");

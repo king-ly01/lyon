@@ -65,7 +65,7 @@ impl Book {
                             safe(&input.text[input.cursor..])
                         ),
                     ),
-                    ("action(target)".into(), "command(git status)".into()),
+                    ("action(target)".into(), "command(git status) · command_prefix(git status)".into()),
                 ];
             }
             Some(Form::Delete(rule)) => {
@@ -304,6 +304,61 @@ mod tests {
             press(&mut book, &mut row, code);
         }
         assert_eq!(rules::list(dir, Level::Deny).unwrap(), ["command(echo 乙)"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prefix_rules_enter_through_the_editor_as_plain_words_only() {
+        use KeyCode::*;
+        let root = super::super::tests::permissions_root("book-prefix");
+        let dir = Some(root.as_path());
+        let mut book = Book::open(dir);
+        let mut row = 1;
+        let press = |book: &mut Book, row: &mut usize, code, modifiers| {
+            book.key(KeyEvent::new(code, modifiers), row, dir);
+        };
+        // The editor names both forms of a shell rule.
+        press(&mut book, &mut row, Char('a'), KeyModifiers::NONE);
+        assert!(book.rows(false).contains(&(
+            "action(target)".into(),
+            "command(git status) · command_prefix(git status)".into()
+        )));
+        // A compound prefix is refused with the reason and nothing is saved.
+        book.insert("command_prefix(git status; rm -rf /)");
+        press(&mut book, &mut row, Enter, KeyModifiers::NONE);
+        assert!(
+            book.message
+                .as_deref()
+                .is_some_and(|m| m.contains("command_prefix(words)")),
+            "{:?}",
+            book.message
+        );
+        assert!(rules::list(dir, Level::Allow).unwrap().is_empty());
+        // A plain prefix is saved in canonical form; the project is untrusted, so the
+        // allow list says so.
+        press(&mut book, &mut row, Char('u'), KeyModifiers::CONTROL);
+        book.insert("command_prefix(  git   status )");
+        press(&mut book, &mut row, Enter, KeyModifiers::NONE);
+        assert_eq!(
+            rules::list(dir, Level::Allow).unwrap(),
+            ["command_prefix(git status)"]
+        );
+        assert!(
+            book.message.as_deref().is_some_and(|m| m.contains("/trust allow")),
+            "{:?}",
+            book.message
+        );
+        assert_eq!(row, 2);
+        // The deny list takes one without the trust remark.
+        press(&mut book, &mut row, Right, KeyModifiers::NONE);
+        press(&mut book, &mut row, Char('a'), KeyModifiers::NONE);
+        book.insert("command_prefix(git push)");
+        press(&mut book, &mut row, Enter, KeyModifiers::NONE);
+        assert_eq!(
+            rules::list(dir, Level::Deny).unwrap(),
+            ["command_prefix(git push)"]
+        );
+        assert_eq!(row, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

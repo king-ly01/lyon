@@ -1031,7 +1031,245 @@ fn checklist(messages: &[Value]) -> Result<String> {
     Ok(crate::t!("暂无任务清单").into())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SessionPreset {
+    preset: crate::permissions::Preset,
+    original: crate::permissions::Permissions,
+    execution: Execution,
+    was_session: bool,
+    applied: crate::permissions::Permissions,
+}
+
+fn current_preset(chat: &Chat) -> Option<SessionPreset> {
+    chat.preset.filter(|p| chat.settings.session_policy && p.applied == chat.settings.permissions)
+}
+
+pub(crate) fn panel_permissions(chat: &Chat) -> crate::permissions::Permissions {
+    current_preset(chat).map_or(chat.settings.permissions, |p| p.original)
+}
+
+fn shell_network_status() -> String {
+    format!("LYON_SHELL_NETWORK={}", crate::sandbox::SandboxPolicy::network_policy())
+}
+
+/// The name `/permissions mode` spells a preset with, the one [`crate::label`] gives it.
+fn preset_name(preset: crate::permissions::Preset) -> &'static str {
+    use crate::permissions::Preset;
+    match preset {
+        Preset::Plan => "plan",
+        Preset::ReadOnly => "read-only",
+        Preset::Auto => "auto",
+        Preset::FullAccess => "full-access",
+        Preset::Reset => "reset",
+    }
+}
+
+/// How a reason for `NoNewPrivs` on a command is spelled.
+fn no_new_privs_reason(reason: &str) -> &'static str {
+    match reason {
+        "inherited" => "继承自本进程",
+        "landlock" => "Landlock 要求",
+        "network-deny" => "LYON_SHELL_NETWORK=deny 的 seccomp 要求，sandbox: off 时同样生效",
+        _ => "未知原因",
+    }
+}
+
+/// The privileges a command will really have, from the report: the ids of this process and
+/// whether `NoNewPrivs` reaches the command, with the reason, or what is not restricted.
+fn privileges_line(report: &Value) -> String {
+    let process = &report["process"];
+    let Some(euid) = process["euid"].as_u64() else {
+        return "进程特权：未检测（此平台不报告 uid 与 NoNewPrivs）".into();
+    };
+    let uid = process["uid"].as_u64().unwrap_or(euid);
+    let mut line = if euid == 0 {
+        format!("进程：uid {uid} · euid 0（root：命令本身就是 root，文件沙箱不改变这一点）")
+    } else if uid != euid {
+        format!("进程：uid {uid} · euid {euid}（两者不同）")
+    } else {
+        format!("进程：uid {uid} · euid {euid}")
+    };
+    match process["parent_no_new_privs"].as_bool() {
+        Some(true) => line.push_str(" · 本进程 NoNewPrivs：是（继承自启动环境，与 Lyon 沙箱设置无关）"),
+        Some(false) => line.push_str(" · 本进程 NoNewPrivs：否"),
+        None if cfg!(target_os = "linux") => line.push_str(" · 本进程 NoNewPrivs：未知（读不到 /proc/self/status）"),
+        None => line.push_str(" · 本进程 NoNewPrivs：不适用"),
+    }
+    match process["child_no_new_privs"].as_bool() {
+        Some(true) => {
+            let reasons = process["child_no_new_privs_sources"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|reason| reason.as_str()).map(no_new_privs_reason).collect::<Vec<_>>().join("、"))
+                .unwrap_or_default();
+            line.push_str(&format!(" · 命令 NoNewPrivs：是（{reasons}）→ sudo/su 无法提权"));
+        }
+        Some(false) => line.push_str(" · 命令 NoNewPrivs：否 → Lyon 未限制 sudo/su，能否提权由系统配置决定"),
+        None if cfg!(target_os = "linux") => line.push_str(" · 命令 NoNewPrivs：未知（bwrap 后端自行决定，或读不到本进程的标志；Lyon 未设置也未核实）"),
+        None => line.push_str(" · 命令 NoNewPrivs：不适用"),
+    }
+    line
+}
+
+/// What the session really runs with: each approval default and where it comes from, the
+/// sandbox, and the privileges a command will have, each read from what the process can
+/// observe rather than from what a sandbox setting is expected to do.
+fn doctor(chat: &Chat) -> Result<String> {
+    let s = &chat.settings;
+    let policy = crate::displayed_policy(s.permissions, s.execution);
+    let report = crate::execution_report(policy, &s.root, s.execution, crate::Origin {
+        cli: s.permission_cli,
+        session: s.session_policy.then(|| current_preset(chat).map_or("", |active| preset_name(active.preset))),
+    });
+    let text = |value: &Value, key: &str| value[key].as_str().unwrap_or("").to_owned();
+    let session = match report["session_preset"].as_str() {
+        Some(name) => format!("本会话（预设 {name}）"),
+        None => "本会话（/permissions 修改）".into(),
+    };
+    let explain = |source: &str| {
+        if source == "session" { session.clone() } else { crate::source_label(source).to_owned() }
+    };
+    let mut lines = vec![format!("工作目录：{} · 会话策略：{} · 全局自动审批：{}",
+        crate::platform::display_path(&s.root), s.session_policy, report["global_auto_approve"])];
+    for name in ["read", "write", "shell", "web", "mcp"] {
+        let item = &report["approval_defaults"][name];
+        let source = text(item, "source");
+        let interactive_source = text(item, "interactive_source");
+        let origin = if interactive_source == source {
+            explain(&source)
+        } else {
+            format!("{}；{}", crate::source_label(&source), crate::source_label(&interactive_source))
+        };
+        lines.push(format!("{name}：{} → {}（{origin}）", text(item, "policy"), text(item, "interactive")));
+    }
+    lines.push("交互默认值；具体拒绝、强制询问和会话授权另行判断。/permissions check shell <命令> 可预检。".into());
+    lines.push(format!("{} · {} · mode 来源：{} · sandbox 来源：{}",
+        s.sandbox_status(), shell_network_status(),
+        explain(&text(&report["sources"], "mode")), explain(&text(&report["sources"], "sandbox"))));
+    if let Some(reason) = report["backend_error"].as_str() { lines.push(reason.into()); }
+    if let Some(reason) = policy.effective_sandbox().preflight() { lines.push(reason.into()); }
+    if report["workspace_is_home"] == true { lines.push("当前工作区是整个用户主目录，建议用 /cd 切换到具体项目。".into()); }
+    lines.push(privileges_line(&report));
+    if report["background_group_guard"].is_object() {
+        lines.push("后台任务另强制 NoNewPrivs，禁止 setsid/setpgid 脱离任务组；需独立启动的应用请用前台 shell。".into());
+    }
+    if report["fixed_tmp_paths_may_be_blocked"] == true {
+        lines.push("Landlock 不开放 /tmp：命令的 TMPDIR 已指向工作区私有目录，写死 /tmp 路径的程序（如 X11 锁文件）可能受限。".into());
+    }
+    if cfg!(target_os="linux") && report["display_env_present"] == false { lines.push("当前环境未设置 DISPLAY 或 WAYLAND_DISPLAY；未验证桌面可用性。".into()); }
+    let checks = crate::doctor::inspect(&crate::doctor::Subject {
+        root: &s.root, policy, execution: s.execution,
+        preset: current_preset(chat).map(|active| preset_name(active.preset)),
+        store_dir: Some(chat.store.directory()), model: Some(&s.model), model_error: None,
+    });
+    lines.push(crate::doctor::text(&checks));
+    Ok(lines.join("\n"))
+}
+
+fn change_setting(
+    chat: &mut Chat, setting: &str, value: &str, tightening: bool,
+    apply: impl FnOnce(&mut Chat) -> Result<String>,
+) -> Result<String> {
+    let attempt = crate::engine::next_attempt();
+    let audit = |chat: &Chat, outcome: &str| chat.store.audit(&json!({
+        "time_ms": crate::log::now_ms(), "stage":"permission_change", "attempt":attempt,
+        "session":chat.id.as_deref().map(crate::engine::short_prefix_hash),
+        "setting":setting, "value":value, "outcome":outcome
+    }));
+    let missing = audit(chat, "requested").is_err();
+    if missing && !tightening {
+        return Err("execution audit unavailable; permission change blocked".into());
+    }
+    let result = apply(chat);
+    let recorded = audit(chat, if result.is_ok() { "applied" } else { "error" });
+    if missing || recorded.is_err() {
+        return result.map(|text| format!("{text}\n权限变更审计不完整，请用 /doctor 核对"));
+    }
+    result
+}
+
+pub(crate) fn permission_mode(chat: &mut Chat, requested: Option<&str>, busy: bool, confirmed: bool) -> Result<String> {
+    use crate::permissions::Preset;
+    let Some(name) = requested else { return apply_mode(chat, None, busy, confirmed) };
+    let preset = Preset::from_str(name, false).map_err(|_| crate::permissions::MODE_HINT)?;
+    let tightening = preset == Preset::Plan || (chat.settings.execution != Execution::Plan && (
+        preset == Preset::ReadOnly || (preset == Preset::Reset && current_preset(chat)
+            .is_some_and(|p| p.preset == Preset::FullAccess))
+    ));
+    change_setting(chat, "session_preset", preset_name(preset), tightening, |chat| apply_mode(chat, Some(preset), busy, confirmed))
+}
+
+fn apply_mode(chat: &mut Chat, requested: Option<crate::permissions::Preset>, busy: bool, confirmed: bool) -> Result<String> {
+    use crate::permissions::{MODE_HINT, Mode, Preset};
+    let mut active = current_preset(chat);
+    if let Some(preset) = requested {
+        if busy {
+            return Err(crate::t!("请等待队列完成后再切换").into());
+        }
+        if preset == Preset::FullAccess && !confirmed {
+            return Err("full-access requires local confirmation".into());
+        }
+        let s = &mut chat.settings;
+        let (original, execution, was_session) = active.as_ref().map_or(
+            (s.permissions, s.execution, s.session_policy),
+            |p| (p.original, p.execution, p.was_session),
+        );
+        if preset == Preset::Reset {
+            if active.is_some() {
+                let base = if was_session { original } else {
+                    crate::permissions::load(&s.root, &s.permission_cli)?
+                };
+                s.set_permissions(base);
+                s.select_execution(execution);
+                s.session_policy = was_session;
+                active = None;
+            }
+        } else {
+            let mut base = original;
+            if execution == Execution::Plan || (s.execution == Execution::Plan && s.permissions.mode != Mode::Plan) {
+                base.mode = Mode::Plan;
+            }
+            let applied = preset.policy(base, &s.root, &s.permission_cli)?;
+            if chat.id.is_none() {
+                chat.id = Some(chat.runtime.block_on(chat.store.create("Session"))?);
+            }
+            active = Some(SessionPreset {
+                preset, original, execution, was_session, applied,
+            });
+            s.session_policy = true;
+            s.set_permissions(applied);
+            s.select_execution(execution);
+        }
+        chat.preset = active;
+        chat.engine = chat.engine.clone().options(s);
+    }
+    let s = &chat.settings;
+    let p = crate::displayed_policy(s.permissions, s.execution);
+    let name = active.map_or_else(|| "default".to_owned(), |v| label(v.preset));
+    Ok(format!("Session preset={name} mode={} sandbox={} {}\nread={} write={} shell={} web={} mcp={}\n{MODE_HINT}",
+        label(s.execution), p.effective_sandbox().label(), shell_network_status(),
+        p.read.label(), p.write.label(), p.shell.label(), p.web.label(), p.mcp.label()))
+}
+
 pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
+    let change = match (name, arg) {
+        ("/trust", "allow" | "on" | "off" | "revoke") => Some(("trust", arg.to_owned(), matches!(arg, "off" | "revoke"))),
+        ("/mode", "auto" | "plan" | "accept-edits") => Some(("mode", arg.to_owned(), arg == "plan")),
+        ("/add-dir", dir) if !dir.is_empty() => Some(("workspace_directory", crate::engine::short_prefix_hash(dir), dir == "clear" || dir.starts_with("remove @"))),
+        ("/permissions", _) => match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["global", value @ ("on" | "off")] => Some(("global_auto", (*value).to_owned(), *value == "off")),
+            ["once"] => Some(("prompt_next_shell", "on".into(), false)),
+            ["once", "cancel"] => Some(("prompt_next_shell", "off".into(), true)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((setting, value, tightening)) = change {
+        return change_setting(chat, setting, &value, tightening, |chat| execute_inner(chat, name, arg, busy));
+    }
+    execute_inner(chat, name, arg, busy)
+}
+
+fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<String> {
     let name = match name {
         "/variants" => "/effort",
         "/mcp" => "/mcps",
@@ -1115,6 +1353,8 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/mcps" => mcps(chat, &crate::mcp::path()?, arg),
         "/plugin" | "/plugins" => native_plugins(chat, arg, busy),
         "/workflow" => workflow_command(chat, arg),
+        "/doctor" if !arg.is_empty() => Err("用法：/doctor".into()),
+        "/doctor" => doctor(chat),
         "/debug" if !arg.is_empty() => Err(crate::t!("用法：/debug").into()),
         "/debug" => Ok(crate::t!(
             "Lyon {} · {} {}\n进程 PID {}\n工作目录：{}\n会话：{}\n模式：{}\n不显示凭据、环境变量或原始配置。",
@@ -1278,6 +1518,15 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                 ));
             }
             Ok(out)
+        }
+        "/add-dir" if arg == "clear" || arg.starts_with("remove @") => {
+            if busy {
+                return Err("请等待当前任务结束后再移除目录".into());
+            }
+            let tools = tools(chat)?.clone().without_extra(arg.strip_prefix("remove @"))?;
+            chat.engine = chat.engine.with_workspace(tools.clone());
+            chat.settings.tools = Some(tools);
+            Ok("已更新附加目录，仅影响后续调用；已启动的进程仍保留原权限".into())
         }
         "/add-dir" => {
             // Changes no file, so it is allowed while busy and in plan mode; the engine keeps
@@ -1447,12 +1696,40 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
         "/agents" => agents(chat, arg, crate::agents::global_dir().ok().as_deref()),
         "/permissions" if !arg.is_empty() => {
             match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["check", tool @ ("shell" | "background_run"), _, ..] => {
+                    use crate::permissions::{Level, rules};
+                    let command = arg.trim_start().strip_prefix("check").and_then(|s| s.trim_start().strip_prefix(*tool))
+                        .ok_or("Missing command")?.trim_start();
+                    let args = json!({"command":command}).to_string();
+                    let call = rules::Call::new(tool, &args, rules::target(tool, &args));
+                    let policy = crate::execution_policy(settings.permissions, settings.execution);
+                    let rule = call.resolve(Some(&settings.root))?;
+                    let decision = if policy.shell == Level::Deny || policy.mode == crate::permissions::Mode::Plan || rule == Some(Level::Deny) {
+                        Level::Deny
+                    } else if rule == Some(Level::Ask) {
+                        Level::Ask
+                    } else if policy.shell == Level::Allow || rule == Some(Level::Allow) || crate::permissions::global_auto()
+                        || chat.id.as_deref().is_some_and(|id| chat.engine.shell_granted(id)) {
+                        Level::Allow
+                    } else { Level::Ask };
+                    let sandbox = policy.effective_sandbox();
+                    let preflight = sandbox.preflight().unwrap_or("no known backend blocker");
+                    return Ok(format!("{tool}: decision={} mandatory={} sandbox={} {} (not executed) · backend={} · {preflight}", decision.label(),
+                        decision == Level::Ask && rule == Some(Level::Ask), sandbox.label(), shell_network_status(), sandbox.backend()));
+                }
+                ["check", ..] => return Err("Usage: /permissions check shell|background_run <command>".into()),
+                ["mode"] => return permission_mode(chat, None, busy, false),
+                ["mode", preset] => return permission_mode(chat, Some(preset), busy, false),
+                ["mode", ..] => return Err(crate::permissions::MODE_HINT.into()),
                 ["once"] => {
                     let policy = crate::displayed_policy(settings.permissions, settings.execution);
                     if policy.shell == crate::permissions::Level::Deny
                         || policy.effective_sandbox() != crate::sandbox::SandboxPolicy::WorkspaceWrite
                     {
                         return Err("/permissions once 需要可执行 Shell 的 workspace-write 模式".into());
+                    }
+                    if let Some(reason) = crate::sandbox::SandboxPolicy::Off.preflight() {
+                        return Err(reason.into());
                     }
                     chat.engine.prompt_next_shell(true);
                     return Ok("下一条 Shell 或后台命令将单独询问。5 仅本次无沙箱运行，Esc 拒绝。".into());
@@ -1461,8 +1738,9 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                     chat.engine.prompt_next_shell(false);
                     return Ok("已取消下一条命令的额外询问".into());
                 }
-                ["global", "on"] => crate::permissions::set_global_auto(true)?,
-                ["global", "off"] => crate::permissions::set_global_auto(false)?,
+                ["global", value @ ("on" | "off")] => {
+                    crate::permissions::set_global_auto(*value == "on")?;
+                }
                 ["global"] | ["global", "status"] => (),
                 _ => return Err("/permissions once [cancel] · /permissions global on|off|status".into()),
             }
@@ -1490,6 +1768,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
                     settings.compact_bytes
                 ),
                 settings.sandbox_status(),
+                shell_network_status(),
                 crate::permissions::auto_label(crate::permissions::global_auto()).to_owned(),
             ];
             if settings.execution == Execution::Plan {
@@ -1497,6 +1776,7 @@ pub fn execute(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<Str
             }
             lines.push(crate::platform::display_path(&settings.root));
             if name == "/permissions" {
+                lines.push(crate::permissions::MODE_HINT.to_owned());
                 let present = |path: &Path| {
                     crate::i18n::text(if path.exists() { "存在" } else { "不存在" })
                 };
@@ -1882,6 +2162,7 @@ pub(crate) fn fixture_chat(
     Ok((
         rt,
         Chat {
+            preset: None,
             engine,
             settings,
             store,
@@ -1894,8 +2175,6 @@ pub(crate) fn fixture_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::fs::symlink;
 
     #[test]
     fn stats_line_reports_real_tokens_or_an_estimate() {
@@ -1998,6 +2277,9 @@ mod tests {
             description: String::new(),
             model: None,
             effort: None,
+            permissions: None,
+            max_tool_calls: None,
+            timeout_secs: None,
             prompt: "old".into(),
             origin: crate::agents::Origin::Project,
         };
@@ -2046,32 +2328,36 @@ mod tests {
         chat.settings.root = directory;
 
         // A linked file is refused the way startup refuses it; a linked directory only
-        // disables the hooks, without a failure.
-        symlink(&hooks_path, xdg.join("lyon-rust/linked.json"))?;
-        std::fs::write(
-            &hooks_path,
-            br#"{"post_tool":[{"tool":"shell","command":"false"}]}"#,
-        )?;
-        assert!(
-            reload(
-                &mut chat,
-                Some(&xdg.join("lyon-rust/linked.json")),
-                Some(&global)
-            )
-            .is_err()
-        );
-        let linked = root.join("linked-xdg");
-        symlink(&xdg, &linked)?;
-        assert_eq!(
-            reload(
-                &mut chat,
-                Some(&linked.join("lyon-rust/hooks.json")),
-                Some(&global)
-            )?,
-            2
-        );
-        assert!(chat.engine.hooks().is_empty());
-        assert_eq!(chat.engine.agent().unwrap().prompt, "Write.");
+        // disables the hooks, without a failure. Links are made only where a test can.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&hooks_path, xdg.join("lyon-rust/linked.json"))?;
+            std::fs::write(
+                &hooks_path,
+                br#"{"post_tool":[{"tool":"shell","command":"false"}]}"#,
+            )?;
+            assert!(
+                reload(
+                    &mut chat,
+                    Some(&xdg.join("lyon-rust/linked.json")),
+                    Some(&global)
+                )
+                .is_err()
+            );
+            let linked = root.join("linked-xdg");
+            symlink(&xdg, &linked)?;
+            assert_eq!(
+                reload(
+                    &mut chat,
+                    Some(&linked.join("lyon-rust/hooks.json")),
+                    Some(&global)
+                )?,
+                2
+            );
+            assert!(chat.engine.hooks().is_empty());
+            assert_eq!(chat.engine.agent().unwrap().prompt, "Write.");
+        }
 
         // An agent removed from disk leaves the active one as it was.
         std::fs::remove_file(root.join(".lyon/agents/writer.md"))?;
@@ -2079,6 +2365,44 @@ mod tests {
         assert_eq!(chat.settings.agent.as_ref().unwrap().prompt, "Write.");
         drop(rt);
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn permission_preset_command_is_session_only() -> Result<()> {
+        use crate::permissions::{Level, Mode, Permissions};
+        use crate::sandbox::SandboxPolicy;
+        let root = scratch("permission-preset")?;
+        let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
+        let run = |chat: &mut Chat, arg: &str| execute(chat, "/permissions", arg, false);
+        assert!(run(&mut chat, "mode full-access").is_err());
+        assert!(run(&mut chat, "mode full-access confirm").is_err());
+        assert!(execute(&mut chat, "/permissions", "mode auto", true).is_err());
+        assert!(chat.id.is_none());
+        assert!(run(&mut chat, "mode plan")?.contains("mode=plan sandbox=read-only"));
+        assert!(run(&mut chat, "mode read-only")?.contains("write=deny shell=deny"));
+        let auto = run(&mut chat, "mode auto")?;
+        assert!(auto.contains("sandbox=workspace-write LYON_SHELL_NETWORK="));
+        assert!(auto.contains("read=allow write=allow shell=allow web=ask mcp=ask"));
+        assert_eq!(panel_permissions(&chat), Permissions::default());
+        assert!(permission_mode(&mut chat, Some("full-access"), false, true)?.contains("sandbox=off"));
+        run(&mut chat, "mode reset")?;
+        assert_eq!(chat.settings.permissions, Permissions::default());
+        assert!(!crate::permissions::project_path(&root).exists());
+        chat.settings.permissions.shell = Level::Deny;
+        chat.settings.session_policy = true;
+        run(&mut chat, "mode plan")?;
+        run(&mut chat, "mode auto")?;
+        assert_eq!(chat.settings.permissions.shell, Level::Deny);
+        run(&mut chat, "mode reset")?;
+        assert_eq!(chat.settings.permissions.shell, Level::Deny);
+        chat.settings.permission_cli.sandbox = Some(SandboxPolicy::ReadOnly);
+        chat.settings.permission_cli.mode = Some(Mode::Plan);
+        assert!(run(&mut chat, "mode auto")?.contains("mode=plan sandbox=read-only"));
+        chat.settings.permission_cli = Default::default();
+        chat.switch_session(None);
+        assert_eq!(chat.settings.permissions, Permissions::default());
+        assert!(run(&mut chat, "mode")?.contains("preset=default"));
         Ok(())
     }
 
@@ -2109,6 +2433,7 @@ mod tests {
             hooks: crate::hooks::Hooks::default(),
         };
         let mut chat = Chat {
+            preset: None,
             engine: settings.engine(&store)?,
             settings,
             store,
@@ -2204,6 +2529,25 @@ mod tests {
             return Ok(());
         }
         let root = scratch("trust")?;
+        {
+            let blocked = scratch("audit-blocked")?;
+            let (_rt, mut chat) = fixture_chat(&blocked, &blocked.join("db"), "http://127.0.0.1:1")?;
+            std::fs::write(blocked.join("execution-audit"), "blocked")?;
+            crate::permissions::set_global_auto(true)?;
+            execute(&mut chat, "/permissions", "global off", false)?;
+            assert!(!crate::permissions::global_auto());
+            assert!(execute(&mut chat, "/permissions", "global on", false).is_err());
+            assert!(!crate::permissions::global_auto());
+            assert!(execute(&mut chat, "/trust", "on", false).is_err());
+            assert!(!trusted(&blocked)?);
+            execute(&mut chat, "/permissions", "mode plan", false)?;
+            assert!(chat.settings.execution == Execution::Plan);
+            assert!(permission_mode(&mut chat, Some("full-access"), false, true).is_err());
+            assert!(execute(&mut chat, "/mode", "auto", false).is_err());
+            assert!(chat.settings.execution == Execution::Plan);
+            drop(chat);
+            std::fs::remove_dir_all(blocked)?;
+        }
         let child = root.join("child");
         std::fs::create_dir(&child)?;
         std::fs::create_dir(root.join(".lyon"))?;
@@ -2237,6 +2581,11 @@ mod tests {
         assert!(execute(&mut chat, "/trust", "off", false).is_err());
         assert!(!trusted(&root)?);
         assert_eq!(chat.settings.permissions.shell, Level::Deny);
+        let audit = std::fs::read_dir(chat.store.directory().join("execution-audit"))?.next().unwrap()?;
+        let log = std::fs::read_to_string(audit.path())?;
+        let rows = log.lines().map(serde_json::from_str::<Value>).collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(rows.iter().any(|r| r["setting"] == "trust" && r["outcome"] == "applied"));
+        assert_eq!(rows.last().unwrap()["outcome"], "error");
         drop(chat);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2461,7 +2810,10 @@ mod tests {
             &spec,
             r#"{"nodes":[{"id":"gate","kind":"approval"},{"id":"next","depends_on":["gate"],"command":"touch marker"}]}"#,
         )?;
-        symlink(&spec, root.join("link.json"))?;
+        // A link to the spec is refused like a spec outside the directory; it is made
+        // only where a test can make one.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&spec, root.join("link.json"))?;
         for action in ["run ../spec.json", "run link.json", "resume ../run"] {
             assert!(workflow_in(&chat, action, &dir).is_err());
         }
@@ -2589,17 +2941,22 @@ mod tests {
             "已取消置顶 first",
             "unpinning without a pin"
         );
-        // An unwritable store directory fails the pin, as any I/O error would.
-        let mode = std::fs::metadata(&root)?.permissions().mode() & 0o777;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))?;
-        let denied = execute(&mut chat, "/pin", &first, false)
-            .map_err(|error| error.to_string())
-            .err();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))?;
-        assert!(
-            denied.is_some(),
-            "a pin that cannot be written fails: {denied:?}"
-        );
+        // An unwritable store directory fails the pin, as any I/O error would. Only a
+        // Unix mode bit makes a directory unwritable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&root)?.permissions().mode() & 0o777;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))?;
+            let denied = execute(&mut chat, "/pin", &first, false)
+                .map_err(|error| error.to_string())
+                .err();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))?;
+            assert!(
+                denied.is_some(),
+                "a pin that cannot be written fails: {denied:?}"
+            );
+        }
         drop(chat);
         drop(rt);
         std::fs::remove_dir_all(&root)?;
@@ -2608,9 +2965,13 @@ mod tests {
 
     #[test]
     fn editor_resolution_prefers_visual_then_editor_then_the_path() -> Result<()> {
+        // Only a Unix editor needs the execute bit; the rest of the lookup is the same.
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         let bin = scratch("editor")?;
         std::fs::create_dir(bin.join("vi-only"))?;
         std::fs::write(bin.join("vi-only/vi"), "#!/bin/sh\n")?;
+        #[cfg(unix)]
         std::fs::set_permissions(
             bin.join("vi-only/vi"),
             std::fs::Permissions::from_mode(0o755),
@@ -2618,6 +2979,7 @@ mod tests {
         std::fs::create_dir(bin.join("both"))?;
         for name in ["vi", "nano"] {
             std::fs::write(bin.join("both").join(name), "#!/bin/sh\n")?;
+            #[cfg(unix)]
             std::fs::set_permissions(
                 bin.join("both").join(name),
                 std::fs::Permissions::from_mode(0o755),
@@ -2656,13 +3018,16 @@ mod tests {
             OsStr::new(bin.join("vi-only/vi").as_os_str()),
             "a directory of the path without nano"
         );
-        let mut empty = both.clone();
-        std::fs::set_permissions(bin.join("both/vi"), std::fs::Permissions::from_mode(0o644))?;
-        assert_eq!(
-            editor_from(None, None, empty.take())?.get_program(),
-            OsStr::new(bin.join("both/nano").as_os_str()),
-            "a vi that cannot run is skipped for nano"
-        );
+        #[cfg(unix)]
+        {
+            let mut empty = both.clone();
+            std::fs::set_permissions(bin.join("both/vi"), std::fs::Permissions::from_mode(0o644))?;
+            assert_eq!(
+                editor_from(None, None, empty.take())?.get_program(),
+                OsStr::new(bin.join("both/nano").as_os_str()),
+                "a vi that cannot run is skipped for nano"
+            );
+        }
         for path in [none, None] {
             assert_eq!(
                 editor_from(None, None, path).unwrap_err().to_string(),
@@ -2935,16 +3300,21 @@ mod tests {
             "nothing outside is created"
         );
         // A link inside the repository leading out is refused before any parent is made.
-        let outside = temp.join("outside");
-        std::fs::create_dir(&outside)?;
-        symlink(&outside, root.join("link"))?;
-        assert_eq!(
-            execute(&mut chat, "/worktrees", "add escaped link/wt", false)
-                .unwrap_err()
-                .to_string(),
-            "工作树路径必须位于当前目录或工作树目录内"
-        );
-        assert!(!outside.join("wt").exists());
+        // It is made only where a test can make one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = temp.join("outside");
+            std::fs::create_dir(&outside)?;
+            symlink(&outside, root.join("link"))?;
+            assert_eq!(
+                execute(&mut chat, "/worktrees", "add escaped link/wt", false)
+                    .unwrap_err()
+                    .to_string(),
+                "工作树路径必须位于当前目录或工作树目录内"
+            );
+            assert!(!outside.join("wt").exists());
+        }
         // A branch checked out elsewhere is Git's own failure, with its first line.
         let error = execute(&mut chat, "/worktrees", "add master", false)
             .unwrap_err()
@@ -3146,7 +3516,8 @@ mod tests {
         std::fs::create_dir_all(root.join("main/sub"))?;
         std::fs::create_dir(root.join("extra"))?;
         std::fs::write(root.join("extra/notes.txt"), "notes")?;
-        symlink(root.join("extra"), root.join("link"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("extra"), root.join("link"))?;
 
         assert_eq!(
             execute(&mut chat, "/add-dir", "", false)?,
@@ -3154,6 +3525,8 @@ mod tests {
         );
         for (arg, expected) in [
             ("missing", "附加目录不存在或不是目录"),
+            // The link is only there where a test can make one.
+            #[cfg(unix)]
             ("link", "附加目录不能是符号链接"),
             (".", "目录已在工作区中"),
         ] {
@@ -3188,6 +3561,14 @@ mod tests {
         let extras = chat.engine.workspace().unwrap().extra_dirs();
         assert_eq!(extras, vec![("extra".to_owned(), root.join("extra"))]);
         assert!(chat.settings.tools.as_ref().unwrap().extra_dirs() == extras);
+        assert!(execute(&mut chat, "/add-dir", "remove @missing", false).is_err());
+        assert!(execute(&mut chat, "/add-dir", "clear", true).is_err());
+        execute(&mut chat, "/add-dir", "remove @extra", false)?;
+        assert!(chat.engine.workspace().unwrap().extra_dirs().is_empty());
+        execute(&mut chat, "/add-dir", "extra", false)?;
+        execute(&mut chat, "/add-dir", "clear", false)?;
+        assert!(chat.settings.tools.as_ref().unwrap().extra_dirs().is_empty());
+        execute(&mut chat, "/add-dir", "extra", false)?;
 
         // /cd keeps the added directory and promotes it when it becomes the main one.
         assert_eq!(
@@ -3400,10 +3781,15 @@ mod tests {
         assert_eq!(error, "MCP server 'docs' is already configured");
         let saved = std::fs::read_to_string(&path)?;
         assert!(saved.contains("\"command\": \"/bin/false\""), "{saved}");
-        assert_eq!(
-            std::fs::metadata(&path)?.permissions().mode() & 0o777,
-            0o600
-        );
+        // Only a Unix mode bit makes a file private to the user.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(
             mcps(&chat, &path, "")?,
             "MCP 1\ndocs · stdio · 按需连接",

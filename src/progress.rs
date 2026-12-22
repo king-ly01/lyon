@@ -25,6 +25,7 @@ impl ToolStatus {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    TasksUpdated { tasks: Vec<Value>, done: usize },
     Delta(String),
     Thinking(String),
     Thought(Duration),
@@ -56,6 +57,7 @@ pub enum Event {
 impl Event {
     pub fn json(&self, session: &str) -> Value {
         let mut value = match self {
+            Self::TasksUpdated { tasks, done } => json!({"type":"tasks_updated","tasks":tasks,"done":done,"total":tasks.len()}),
             Self::Delta(text) => json!({"type":"delta","text":text}),
             Self::Thinking(text) => json!({"type":"thinking","text":text}),
             Self::Thought(elapsed) => {

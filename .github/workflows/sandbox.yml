@@ -1,6 +1,6 @@
 name: Sandbox
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -10,7 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test extras/orca/lyon-acp.test.mjs
       - run: 'cargo test --locked --bin lyon-rust sandbox::'
+      - run: 'cargo test --locked --bin lyon-rust engine::background::'
+      - name: Require real Bubblewrap isolation and a private /tmp on manual validation
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          LYON_PRIVATE_TMP: '1'
+          LYON_RUST_REQUIRE_BWRAP: '1'
+        run: cargo test --locked --bin lyon-rust bwrap_boundary_when_namespaces_are_allowed -- --nocapture
 
   platform:
     strategy:
@@ -20,6 +31,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test extras/orca/lyon-acp.test.mjs
+      - run: cargo check --locked --tests
+      - run: 'cargo test --locked --bin lyon-rust terminal::windows_input::'
+      - if: runner.os == 'Windows'
+        run: cargo test --locked --bin lyon-rust shell_keeps_output_when_a_descendant_holds_the_pipe_open
+      - run: 'cargo test --locked --bin lyon-rust sandbox::'
+      - if: runner.os == 'Windows'
+        run: 'cargo test --locked --bin lyon-rust engine::background::'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'

@@ -292,12 +292,40 @@ impl Check {
             "view_image" => self.visual(),
             "read_file" => self.visual() && Call::parse(args).text("path").is_some_and(crate::context::image_path),
             "shell" => Call::parse(args).text("command").is_some_and(|c| check_command(c).is_some()),
+            "manage_task" if self.kind == Kind::Code => {
+                let call = Call::parse(args);
+                call.text("action") == Some("verify") && call.0["checks"].is_array()
+            }
             _ => false,
         }
     }
 
     pub(super) fn observe(&mut self, name: &str, args: &str, ok: bool, output: &str, image: Option<&Picture>) {
         let call = Call::parse(args);
+        if name == "manage_task"
+            && call.text("action") == Some("verify")
+            && let Ok(report) = serde_json::from_str::<Value>(output)
+            && let Some(results) = report["results"].as_array()
+            && let Some(checks) = call.0["checks"].as_array()
+        {
+            let key = format!("manage_task:{}", report["task_id"].as_str().unwrap_or("verify"));
+            if results.iter().any(|result| result["kind"].as_str().is_some_and(assertions::artifact)) {
+                if report["business_verified"] == true && report["passed"] == true {
+                    self.evidence.checks.insert(key.clone());
+                } else {
+                    self.evidence.checks.remove(&key);
+                }
+            }
+            for (check, result) in checks.iter().zip(results) {
+                let assertion = format!("{key}:{}", short_prefix_hash(&check.to_string()));
+                if result["passed"] == true {
+                    self.evidence.failures.remove(&assertion);
+                } else {
+                    self.evidence.failures.insert(assertion);
+                }
+            }
+            return;
+        }
         let cmd = call.text("command").unwrap_or_default().trim();
         let check = (name == "shell").then(|| check_command(cmd)).flatten();
         let write = WRITE_TOOLS.contains(&name) || (name == "shell" && check.is_none() && shell_is_write(cmd));

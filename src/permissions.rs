@@ -85,6 +85,60 @@ impl Mode {
     }
 }
 
+pub const MODE_HINT: &str = "/permissions mode [plan|read-only|auto|full-access|reset]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Preset {
+    Plan,
+    ReadOnly,
+    Auto,
+    FullAccess,
+    Reset,
+}
+
+impl Preset {
+    pub fn policy(self, mut base: Permissions, workspace: &Path, cli: &Change) -> Result<Permissions> {
+        if self == Self::Reset {
+            return Ok(base);
+        }
+        let global = global_change(global_path().ok())?;
+        let project = read(&project_path(workspace))?;
+        if self == Self::FullAccess && base.sandbox != SandboxPolicy::ReadOnly {
+            base.sandbox = SandboxPolicy::Off;
+        }
+        for layer in [&global, &project, cli] {
+            base = base.under_global(layer);
+        }
+        match self {
+            Self::Plan => base.mode = Mode::Plan,
+            Self::ReadOnly => {
+                base.sandbox = SandboxPolicy::ReadOnly;
+                base.write = Level::Deny;
+                base.shell = Level::Deny;
+            }
+            Self::Auto | Self::FullAccess if base.effective_sandbox() != SandboxPolicy::ReadOnly => {
+                if self == Self::Auto {
+                    base.sandbox = SandboxPolicy::WorkspaceWrite;
+                }
+                let approve = |level: &mut Level| {
+                    if *level == Level::Ask {
+                        *level = Level::Allow;
+                    }
+                };
+                approve(&mut base.read);
+                approve(&mut base.write);
+                approve(&mut base.shell);
+                if self == Self::FullAccess {
+                    approve(&mut base.web);
+                    approve(&mut base.mcp);
+                }
+            }
+            _ => (),
+        }
+        Ok(base)
+    }
+}
+
 /// The effective permissions of a session: the mode and a level per class of tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
@@ -114,12 +168,21 @@ impl Default for Permissions {
 
 impl Permissions {
     pub fn restrict(&mut self, base: Self) {
+        if base.mode == Mode::Plan {
+            self.mode = Mode::Plan;
+        }
         self.read = self.read.max(base.read);
         self.write = self.write.max(base.write);
         self.shell = self.shell.max(base.shell);
         self.web = self.web.max(base.web);
         self.mcp = self.mcp.max(base.mcp);
         self.sandbox = self.sandbox.max(base.sandbox);
+    }
+
+    pub fn cap(mut self, ceiling: &Change) -> Self {
+        let ceiling = self.apply(ceiling);
+        self.restrict(ceiling);
+        self
     }
 
     pub fn effective_sandbox(self) -> SandboxPolicy {
@@ -170,7 +233,7 @@ impl Permissions {
         }
     }
 
-    fn json(self) -> Value {
+    pub(crate) fn json(self) -> Value {
         json!({
             "mode": self.mode.label(),
             "sandbox": self.sandbox.label(),
@@ -204,7 +267,7 @@ impl Change {
 
     /// The overlay of a permissions file: an object whose known fields name a mode or a
     /// level; `null` and unknown fields set nothing.
-    fn parse(value: Value) -> Result<Self> {
+    pub(crate) fn parse(value: Value) -> Result<Self> {
         let object = value
             .as_object()
             .ok_or_else(|| crate::t!("顶层必须是对象"))?;
@@ -353,8 +416,12 @@ fn effective(
     trusted: bool,
 ) -> Result<Permissions> {
     let global = global_change(global)?;
+    Ok(resolve_layers(global, read(&project)?, trusted, cli))
+}
+
+pub(crate) fn resolve_layers(global: Change, project: Change, trusted: bool, cli: &Change) -> Permissions {
     let base = Permissions::default().apply(&global);
-    let mut levels = base.apply(&read(&project)?);
+    let mut levels = base.apply(&project);
     if trusted {
         levels = levels.under_global(&global);
     } else {
@@ -364,7 +431,7 @@ fn effective(
     if base.mode == Mode::Plan {
         levels.mode = Mode::Plan;
     }
-    Ok(levels.apply(cli))
+    levels.apply(cli)
 }
 
 fn trust_set(path: &Path) -> Result<BTreeSet<PathBuf>> {
@@ -644,6 +711,115 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn restrict_keeps_a_plan_from_either_side() {
+        let plan = Permissions {
+            mode: Mode::Plan,
+            ..Permissions::default()
+        };
+        let mut auto = Permissions::default();
+        auto.restrict(plan);
+        assert_eq!(auto.mode, Mode::Plan, "a planning base makes the result plan");
+        let mut planning = plan;
+        planning.restrict(Permissions::default());
+        assert_eq!(planning, plan, "a planning self stays plan under an auto base");
+    }
+
+    #[test]
+    fn cap_takes_the_stricter_field_and_lifts_nothing() {
+        use SandboxPolicy::*;
+        let parent = Permissions {
+            mode: Mode::Auto,
+            sandbox: Off,
+            read: Level::Allow,
+            write: Level::Ask,
+            shell: Level::Ask,
+            web: Level::Ask,
+            mcp: Level::Ask,
+        };
+        let capped = parent.cap(&Change {
+            mode: Some(Mode::Plan),
+            sandbox: Some(ReadOnly),
+            read: Some(Level::Deny),
+            write: Some(Level::Allow),
+            shell: Some(Level::Allow),
+            web: Some(Level::Deny),
+            mcp: None,
+        });
+        assert_eq!(
+            capped,
+            Permissions {
+                mode: Mode::Plan,
+                sandbox: ReadOnly,
+                read: Level::Deny,
+                write: Level::Ask,
+                shell: Level::Ask,
+                web: Level::Deny,
+                mcp: Level::Ask,
+            },
+            "the stricter of each field; an unset field and a looser ceiling change nothing"
+        );
+        assert_eq!(capped.effective_sandbox(), ReadOnly);
+        let plan = Permissions {
+            mode: Mode::Plan,
+            ..Permissions::default()
+        };
+        assert_eq!(
+            plan.cap(&Change {
+                mode: Some(Mode::Auto),
+                sandbox: Some(Off),
+                ..Change::default()
+            }),
+            plan,
+            "a plan session stays plan and read-only under an auto ceiling"
+        );
+        assert_eq!(
+            parent.cap(&Change::default()),
+            parent,
+            "an empty ceiling is no ceiling"
+        );
+        let once = parent.cap(&Change {
+            read: Some(Level::Deny),
+            ..Change::default()
+        });
+        assert_eq!(
+            once.cap(&Change {
+                read: Some(Level::Allow),
+                ..Change::default()
+            }),
+            once,
+            "caps compose: a later, looser ceiling lifts nothing"
+        );
+    }
+
+    #[test]
+    fn cap_never_loosens_a_field_under_any_ceiling() {
+        use SandboxPolicy::*;
+        for (base, ceiling, expected) in [
+            (Off, WorkspaceWrite, WorkspaceWrite),
+            (WorkspaceWrite, Off, WorkspaceWrite),
+            (ReadOnly, WorkspaceWrite, ReadOnly),
+            (Off, ReadOnly, ReadOnly),
+        ] {
+            let parent = Permissions { sandbox: base, ..Default::default() };
+            assert_eq!(parent.cap(&Change { sandbox: Some(ceiling), ..Default::default() }).sandbox, expected);
+        }
+        for level in [Level::Allow, Level::Ask, Level::Deny] {
+            let parent = Permissions {
+                read: level, write: level, shell: level, web: level, mcp: level, ..Default::default()
+            };
+            for cap in [Level::Allow, Level::Ask, Level::Deny] {
+                let ceiling = Change {
+                    read: Some(cap), write: Some(cap), shell: Some(cap), web: Some(cap), mcp: Some(cap),
+                    ..Default::default()
+                };
+                let p = parent.cap(&ceiling);
+                assert_eq!([p.read, p.write, p.shell, p.web, p.mcp], [level.max(cap); 5]);
+                assert_eq!(p.cap(&ceiling), p);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn trust_file_refuses_links_invalid_and_oversize_data() -> Result<()> {
@@ -661,6 +837,25 @@ mod tests {
             " ".repeat(LIMIT) + "[]",
         ] {
             assert!(trust_set(&file(&dir.0.join("invalid"), data)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn permission_preset_respects_configured_floors() -> Result<()> {
+        let dir = Dir::new("preset");
+        let cli = Change { sandbox: Some(SandboxPolicy::Off), shell: Some(Level::Allow), ..Default::default() };
+        for preset in [Preset::FullAccess, Preset::Auto] {
+            file(&project_path(&dir.0), r#"{"sandbox":"workspace-write","shell":"deny"}"#);
+            let p = preset.policy(Permissions::default(), &dir.0, &cli)?;
+            assert_eq!(p.shell, Level::Deny);
+            assert_eq!(p.effective_sandbox(), SandboxPolicy::WorkspaceWrite);
+            for policy in [r#"{"mode":"plan"}"#, r#"{"sandbox":"read-only"}"#] {
+                file(&project_path(&dir.0), policy);
+                let p = preset.policy(Permissions::default(), &dir.0, &cli)?;
+                assert_eq!(p.effective_sandbox(), SandboxPolicy::ReadOnly);
+                assert_ne!(p.shell, Level::Allow);
+            }
         }
         Ok(())
     }

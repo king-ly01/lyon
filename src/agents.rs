@@ -1,9 +1,11 @@
 use crate::{
     Effort, Result,
+    permissions::Change,
     platform::{self, Dir},
     tools,
 };
 use clap::ValueEnum;
+use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -12,6 +14,8 @@ use std::{
 const LIMIT: usize = 16 * 1024;
 const FILES: usize = 512;
 const NAME_LIMIT: usize = 64;
+const MAX_TOOL_CALLS: u64 = 256;
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 3600;
 const SOURCES: &str = "~/.config/lyon-rust/agents/*.md 或 .lyon/agents/*.md";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +34,9 @@ pub struct Agent {
     pub effort: Option<Effort>,
     pub prompt: String,
     pub origin: Origin,
+    pub permissions: Option<Change>,
+    pub max_tool_calls: Option<usize>,
+    pub timeout_secs: Option<u64>,
 }
 
 pub fn global_dir() -> Result<PathBuf> {
@@ -89,8 +96,9 @@ fn collect(dir: &Dir, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
 }
 
 /// Parses `stem` (the file name without `.md`) and the file text. `None` for an unknown
-/// frontmatter key, a line without `key: value`, an effort that does not parse, or a name
-/// outside `[A-Za-z][A-Za-z0-9_-]{0,63}`; such a file is skipped rather than failing the listing.
+/// frontmatter key, a line without `key: value`, an effort, permission level or budget
+/// that does not parse, a repeated limit, or a name outside
+/// `[A-Za-z][A-Za-z0-9_-]{0,63}`; such a file is skipped rather than failing the listing.
 pub fn parse(stem: &str, text: &str) -> Option<Agent> {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
@@ -107,7 +115,11 @@ pub fn parse(stem: &str, text: &str) -> Option<Agent> {
         effort: None,
         prompt: body.trim().to_owned(),
         origin: Origin::Project,
+        permissions: None,
+        max_tool_calls: None,
+        timeout_secs: None,
     };
+    let mut limits = Map::new();
     for line in fields {
         if line.trim().is_empty() {
             continue;
@@ -120,10 +132,32 @@ pub fn parse(stem: &str, text: &str) -> Option<Agent> {
             "description" => agent.description = printable(value),
             "model" => agent.model = (!value.is_empty()).then(|| printable(value)),
             "effort" => agent.effort = Some(Effort::from_str(value, false).ok()?),
+            "max_tool_calls" if agent.max_tool_calls.is_none() => {
+                agent.max_tool_calls = Some(budget(value, MAX_TOOL_CALLS)? as usize);
+            }
+            "timeout_secs" if agent.timeout_secs.is_none() => {
+                agent.timeout_secs = Some(budget(value, MAX_TIMEOUT_SECS)?);
+            }
+            "mode" | "sandbox" | "read" | "write" | "shell" => {
+                if limits.insert(key.to_owned(), Value::String(value.to_owned())).is_some() {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
+    if !limits.is_empty() {
+        agent.permissions = Some(Change::parse(Value::Object(limits)).ok()?);
+    }
     valid_name(&agent.name).then_some(agent)
+}
+
+fn budget(value: &str, max: u64) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = value.parse::<u64>().ok()?;
+    (1..=max).contains(&number).then_some(number)
 }
 
 /// The text without control characters, so a listing stays on one line.
@@ -142,7 +176,7 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -203,7 +237,6 @@ pub fn describe(list: &[Agent], current: Option<&str>, agents: usize, jobs: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
 
     struct Dir(PathBuf);
     impl Dir {
@@ -232,6 +265,11 @@ mod tests {
         assert_eq!(plain.prompt, "You review code.\nBe strict.");
         assert_eq!((plain.model, plain.effort), (None, None));
         assert_eq!(plain.origin, Origin::Project);
+        assert_eq!(
+            (plain.permissions, plain.max_tool_calls, plain.timeout_secs),
+            (None, None, None),
+            "a file without limits grants none"
+        );
         let full = parse(
             "ignored",
             "---\r\ndescription: 审查代码\r\nmodel: gpt-5\r\neffort: high\r\nname: reviewer\r\n\r\n---\r\n---\r\nBody keeps --- lines\r\n",
@@ -278,6 +316,34 @@ mod tests {
             ("reviewer", "---\neffort: HIGH\n---\nbody"),
             ("reviewer", "---\neffort:\n---\nbody"),
             ("reviewer", "---\nno colon line\n---\nbody"),
+            ("reviewer", "---\nmode: yolo\n---\nbody"),
+            ("reviewer", "---\nmode:\n---\nbody"),
+            ("reviewer", "---\nsandbox: disabled\n---\nbody"),
+            ("reviewer", "---\nsandbox: ReadOnly\n---\nbody"),
+            ("reviewer", "---\nread: maybe\n---\nbody"),
+            ("reviewer", "---\nread: Allow\n---\nbody"),
+            ("reviewer", "---\nshell:\n---\nbody"),
+            ("reviewer", "---\nwrite: allow\nwrite: deny\n---\nbody"),
+            ("reviewer", "---\nread: deny\nread: deny\n---\nbody"),
+            ("reviewer", "---\nweb: allow\n---\nbody"),
+            ("reviewer", "---\nmcp: deny\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 0\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 1\nmax_tool_calls: 8\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 257\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: -1\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: +1\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 1.5\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 1e2\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 1 0\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: 99999999999999999999\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls: many\n---\nbody"),
+            ("reviewer", "---\nmax_tool_calls:\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs: 0\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs: 5\ntimeout_secs: 15\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs: 3601\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs: 900s\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs: -60\n---\nbody"),
+            ("reviewer", "---\ntimeout_secs:\n---\nbody"),
             (
                 "reviewer",
                 "---\nname: reviewer\nbody without a closing marker",
@@ -300,6 +366,63 @@ mod tests {
     }
 
     #[test]
+    fn parse_reads_the_limits_of_a_delegated_run() {
+        use crate::permissions::{Level, Mode};
+        let limited = parse(
+            "ignored",
+            "---\nname: planner\ndescription: plans\nmode: plan\nsandbox: read-only\nread: allow\nwrite: deny\nshell: deny\nmax_tool_calls: 16\ntimeout_secs: 600\n---\nPlan it.\n",
+        )
+        .unwrap();
+        assert_eq!(limited.name, "planner");
+        assert_eq!(limited.description, "plans");
+        assert_eq!(limited.prompt, "Plan it.");
+        assert_eq!(
+            limited.permissions,
+            Some(Change {
+                mode: Some(Mode::Plan),
+                sandbox: Some(crate::sandbox::SandboxPolicy::ReadOnly),
+                read: Some(Level::Allow),
+                write: Some(Level::Deny),
+                shell: Some(Level::Deny),
+                web: None,
+                mcp: None,
+            })
+        );
+        assert_eq!((limited.max_tool_calls, limited.timeout_secs), (Some(16), Some(600)));
+        let quoted = parse(
+            "stem",
+            "---\nread: 'ask'\nmax_tool_calls: \"256\"\ntimeout_secs: '3600'\n---\np",
+        )
+        .unwrap();
+        assert_eq!(
+            quoted.permissions,
+            Some(Change {
+                read: Some(Level::Ask),
+                ..Change::default()
+            })
+        );
+        assert_eq!(
+            (quoted.max_tool_calls, quoted.timeout_secs),
+            (Some(256), Some(3600)),
+            "the bounds are inclusive and a quoted value is a value"
+        );
+        let least = parse("stem", "---\nshell: deny\nmax_tool_calls: 1\ntimeout_secs: 1\n---\np").unwrap();
+        assert_eq!(
+            least.permissions,
+            Some(Change {
+                shell: Some(Level::Deny),
+                ..Change::default()
+            })
+        );
+        assert_eq!((least.max_tool_calls, least.timeout_secs), (Some(1), Some(1)));
+        assert_eq!(
+            parse("stem", "---\nmax_tool_calls: 8\n---\np").unwrap().permissions,
+            None,
+            "a budget alone caps no permission"
+        );
+    }
+
+    #[test]
     fn load_sorts_merges_and_skips_unsafe_entries() {
         let dir = Dir::new("load");
         let global = dir.0.join("global");
@@ -317,9 +440,17 @@ mod tests {
         .unwrap();
         std::fs::write(global.join("notes.txt"), "ignored").unwrap();
         std::fs::write(global.join("bad.md"), "---\nskills: yes\n---\n").unwrap();
+        std::fs::write(global.join("over.md"), "---\nmax_tool_calls: 999\n---\n").unwrap();
+        std::fs::write(
+            global.join("limited.md"),
+            "---\ndescription: capped\nmode: plan\nread: deny\nmax_tool_calls: 4\ntimeout_secs: 30\n---\nL",
+        )
+        .unwrap();
         std::fs::write(global.join("big.md"), "x".repeat(LIMIT + 1)).unwrap();
         std::fs::write(global.join("bin.md"), b"\xff\xfe\x00").unwrap();
-        symlink(global.join("alpha.md"), global.join("link.md")).unwrap();
+        // A symbolic link cannot be made everywhere; where it can, it is never read.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(global.join("alpha.md"), global.join("link.md")).unwrap();
         std::fs::create_dir(global.join("folder.md")).unwrap();
         let work = dir.0.join("work");
         let project = work.join(".lyon/agents");
@@ -338,7 +469,7 @@ mod tests {
         let project_dir = root.open_dir(".lyon/agents").ok();
         let list = load(Some(&global), project_dir.as_ref()).unwrap();
         let names: Vec<&str> = list.iter().map(|agent| agent.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "both", "gamma", "zeta"]);
+        assert_eq!(names, ["alpha", "both", "gamma", "limited", "zeta"]);
         assert_eq!(list[0].origin, Origin::Global);
         assert_eq!(list[0].description, "global alpha");
         assert_eq!(list[0].prompt, "A");
@@ -348,26 +479,44 @@ mod tests {
         assert_eq!(list[2].origin, Origin::Project);
         assert_eq!(list[2].model.as_deref(), Some("gpt-5"));
         assert_eq!(list[2].effort, Some(Effort::Max));
-        assert_eq!(list[3].prompt, "global zeta");
+        assert_eq!(
+            (list[3].origin, list[3].max_tool_calls, list[3].timeout_secs),
+            (Origin::Global, Some(4), Some(30)),
+            "a global file with limits loads with them; the over-budget one is skipped"
+        );
+        assert_eq!(
+            list[3].permissions,
+            Some(Change {
+                mode: Some(crate::permissions::Mode::Plan),
+                read: Some(crate::permissions::Level::Deny),
+                ..Change::default()
+            })
+        );
+        assert_eq!(list[4].prompt, "global zeta");
         assert!(load(None, None).unwrap().is_empty());
         assert_eq!(
             load(Some(&global), None).unwrap().len(),
-            3,
+            4,
             "global only, no project directory"
         );
         assert!(load(Some(&dir.0.join("missing")), None).unwrap().is_empty());
-        let linked = dir.0.join("linked");
-        symlink(&global, &linked).unwrap();
-        assert!(
-            load(Some(&linked), None).unwrap().is_empty(),
-            "a symlinked source contributes nothing"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked = dir.0.join("linked");
+            symlink(&global, &linked).unwrap();
+            assert!(
+                load(Some(&linked), None).unwrap().is_empty(),
+                "a symlinked source contributes nothing"
+            );
+        }
         assert_eq!(
             describe(&list, Some("both"), 4, 2),
-            "自定义 Agent 4 · 当前 both\
+            "自定义 Agent 5 · 当前 both\
              \n  alpha     global alpha  继承 effort  继承模型  全局\
              \n● both      project both  继承 effort  继承模型  项目\
              \n  gamma     effort max  模型 gpt-5  项目\
+             \n  limited   capped  继承 effort  继承模型  全局\
              \n  zeta      继承 effort  继承模型  全局\
              \n子任务上限 4 · 共享并发上限 2"
         );
@@ -375,6 +524,6 @@ mod tests {
             describe(&[], None, 0, 4),
             "未找到自定义 Agent（~/.config/lyon-rust/agents/*.md 或 .lyon/agents/*.md）\n子任务上限 0 · 共享并发上限 4"
         );
-        assert!(describe(&list, None, 0, 4).starts_with("自定义 Agent 4 · 当前 无\n  alpha"));
+        assert!(describe(&list, None, 0, 4).starts_with("自定义 Agent 5 · 当前 无\n  alpha"));
     }
 }

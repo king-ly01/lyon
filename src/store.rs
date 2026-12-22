@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+mod outputs;
+pub(crate) use outputs::redact_output;
+
 const APPLICATION_ID: i64 = 0x4c594f4e;
 /// The pinned session ids, a JSON array kept next to the store file.
 const PINNED: &str = "pinned.json";
@@ -89,6 +92,7 @@ pub(crate) struct ImportedSession {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Connection>>,
+    audit: Arc<Mutex<Option<std::fs::File>>>,
     cwd: Arc<String>,
     /// An open handle to the store directory, the only way `pinned.json` and the
     /// project memory are reached: by name below this directory, never through a link.
@@ -252,6 +256,7 @@ impl Store {
             dirfd: Arc::new(Dir::open_absolute(&directory)?),
             directory: Arc::new(directory),
             db: Arc::new(Mutex::new(db)),
+            audit: Arc::default(),
             cwd: Arc::new(cwd.to_owned()),
         })
     }
@@ -259,6 +264,32 @@ impl Store {
     /// The directory the store file lives in, where `/worktrees` puts its worktrees.
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub(crate) fn audit(&self, event: &Value) -> Result<()> {
+        use std::io::Write;
+        static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let mut event = event.clone();
+        event["host_principal_hash"] = serde_json::json!(HOST.get_or_init(crate::platform::audit_principal));
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        let mut writer = self.audit.lock().map_err(|_| "audit writer unavailable")?;
+        if writer.is_none() {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            #[cfg(unix)]
+            let dir = crate::platform::strict_private_dir(&self.dirfd, "execution-audit", true)?;
+            #[cfg(windows)]
+            let dir = self.dirfd.child_or_create("execution-audit")?;
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("{}-{}-{seq}.jsonl", crate::log::now_ms(), std::process::id());
+            *writer = Some(dir.create_exclusive(name)?);
+        }
+        let file = writer.as_mut().unwrap();
+        if let Err(error) = file.write_all(&line).and_then(|_| file.sync_data()) {
+            *writer = None;
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     pub fn in_directory(&self, path: &Path) -> Result<Self> {
@@ -936,6 +967,82 @@ mod tests {
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
+    #[test]
+    fn r43_output_boundaries_redaction_anchors_and_pages() -> Result<()> {
+        let tmp = Temp::new();
+        let store = Store::open(&tmp.db())?;
+        for text in ["x".repeat(16384), "ok\n".repeat(200)] {
+            assert_eq!(store.summarize_output("a", &text), text);
+        }
+        let mut text = "head\n".repeat(90);
+        text.push_str("fatal: Bearer secret123\nfatal: Bearer secret123\n");
+        for i in 0..30 { text.push_str(&format!("error: {i}\n")); }
+        text.push_str("-----BEGIN PRIVATE KEY-----\nsecret123\n-----END PRIVATE KEY-----\n");
+        text.push_str(&"tail\n".repeat(100));
+        let summary = store.summarize_output("a", &text);
+        let meta: Value = serde_json::from_str(summary.lines().last().unwrap())?;
+        assert_eq!(meta["anchor_lines"].as_array().unwrap().len(), 24);
+        assert_eq!(meta["anchor_lines"][1], 93);
+        assert!(!summary.contains("secret123"));
+        let file = tmp.0.join("tool-outputs/a/out-1.log");
+        assert!(!std::fs::read_to_string(&file)?.contains("secret123"));
+        let args = r#"{"output_id":"out-1","offset_line":91,"limit_lines":1}"#;
+        let page = store.read_tool_output("a", args)?;
+        assert!(page.starts_with("L91: fatal: Bearer [REDACTED]\n") && page.contains("offset_line=92"));
+        assert!(store.read_tool_output("b", args).is_err());
+        for id in ["../a/out-1", "", "out-1.log", "/tmp/log"] {
+            assert!(store.read_tool_output("a", &json!({"output_id":id}).to_string()).is_err());
+        }
+        let huge = "文".repeat(1_400_000);
+        let summary = store.summarize_output("a", &huge);
+        assert!(summary.contains("\"truncated\":true"));
+        assert!(tmp.0.join("tool-outputs/a/out-2.log").metadata()?.len() <= 4*1024*1024);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_outputs_refuse_unsafe_storage_and_links_without_repairs() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let tmp = Temp::new();
+        let store = Store::open(&tmp.db())?;
+        let root = tmp.0.join("tool-outputs");
+        let dir = root.join("a");
+        let file = dir.join("out-1.log");
+        let args = r#"{"output_id":"out-1"}"#;
+        let text = "line\n".repeat(201);
+        assert!(store.summarize_output("a", &text).contains("\"spilled\":true"));
+        assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
+        for path in [&root, &dir] {
+            assert_eq!(path.metadata()?.mode() & 0o7777, 0o700);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            assert!(store.summarize_output("a", &text).contains("\"spill_unavailable\":true"));
+            assert!(store.read_tool_output("a", args).is_err());
+            assert_eq!(path.metadata()?.mode() & 0o7777, 0o755);
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let other = tmp.0.join("other");
+        std::fs::hard_link(&file, &other)?;
+        assert!(store.read_tool_output("a", args).is_err());
+        std::fs::remove_file(&file)?;
+        symlink(&other, &file)?;
+        assert!(store.read_tool_output("a", args).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn audit_creates_private_directory_and_refuses_existing_public_one() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = Temp::new();
+        let path = tmp.0.join("execution-audit");
+        Store::open(&tmp.db())?.audit(&json!({"stage":"test"}))?;
+        assert_eq!(path.metadata()?.mode() & 0o7777, 0o700);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        let store = Store::open(&tmp.db())?;
+        assert!(store.audit(&json!({"stage":"test"})).is_err());
+        assert_eq!(path.metadata()?.mode() & 0o7777, 0o755);
+        Ok(())
+    }
     impl Temp {
         fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

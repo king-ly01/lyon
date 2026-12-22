@@ -93,6 +93,7 @@ impl WireEvent {
         match self {
             Self::Prompt { text } => json!({"type": "prompt", "text": text}),
             Self::Progress(ev) => match ev {
+                Event::TasksUpdated { tasks, done } => json!({"type":"tasks_updated","tasks":tasks,"done":done,"total":tasks.len()}),
                 Event::Delta(text) => json!({"type": "delta", "text": text}),
                 Event::Thinking(text) => json!({"type": "thinking", "text": text}),
                 Event::Thought(d) => json!({"type": "thought", "elapsed_ms": d.as_millis() as u64}),
@@ -132,7 +133,7 @@ impl WireEvent {
                 busy,
             } => json!({"type": "state", "status": status, "queued": queued, "busy": busy}),
             Self::ApprovalRequested { id, name, summary, rule, once_only, sandbox_choice } => {
-                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary, "rule":rule, "once_only":once_only, "unsandboxed":*sandbox_choice == SandboxChoice::Required, "offer_unsandboxed":*sandbox_choice == SandboxChoice::Optional})
+                json!({"type": "approval_requested", "id": id, "name": name, "summary": summary, "rule":rule, "once_only":once_only, "unsandboxed":sandbox_choice.is_required(), "offer_unsandboxed":*sandbox_choice == SandboxChoice::Optional})
             }
             Self::ApprovalResolved { id, decision } => {
                 json!({"type": "approval_resolved", "id": id, "decision": decision})
@@ -161,6 +162,10 @@ impl WireEvent {
             "prompt" => Some(Self::Prompt {
                 text: value.get("text")?.as_str()?.to_owned(),
             }),
+            "tasks_updated" => Some(Self::Progress(Event::TasksUpdated {
+                tasks: value["tasks"].as_array()?.clone(),
+                done: value["done"].as_u64()? as usize,
+            })),
             "delta" => Some(Self::Progress(Event::Delta(
                 value.get("text")?.as_str()?.to_owned(),
             ))),
@@ -222,7 +227,7 @@ impl WireEvent {
                 summary: value.get("summary")?.as_str()?.to_owned(),
                 rule: value["rule"].as_str().map(str::to_owned),
                 sandbox_choice: if value["unsandboxed"] == true {
-                    SandboxChoice::Required
+                    SandboxChoice::Required { allow_session: false }
                 } else if value["offer_unsandboxed"] == true {
                     SandboxChoice::Optional
                 } else { SandboxChoice::None },
@@ -554,7 +559,7 @@ impl SessionClient {
 
     pub fn approve(&self, id: u64, decision: Decision) {
         let label = match decision {
-            Decision::UnsandboxedOnce => "unsandboxed_once",
+            Decision::UnsandboxedOnce | Decision::UnsandboxedSession => return,
             Decision::Once => "once",
             Decision::Session => "session",
             Decision::Always => "always",
@@ -794,7 +799,7 @@ async fn approve_handler(
         return StatusCode::BAD_REQUEST;
     };
     let decision = match body.get("decision").and_then(Value::as_str) {
-        Some("unsandboxed_once") => Decision::UnsandboxedOnce,
+        Some("unsandboxed_once" | "unsandboxed_session") => return StatusCode::FORBIDDEN,
         Some("once") => Decision::Once,
         Some("session") => Decision::Session,
         Some("always") => Decision::Always,
@@ -982,6 +987,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unsandboxed_review_reaches_attached_terminals_without_the_session_offer() {
+        let review = |sandbox_choice| WireEvent::ApprovalRequested {
+            id: 3,
+            name: "shell".into(),
+            summary: "lyon session probe".into(),
+            rule: None,
+            once_only: true,
+            sandbox_choice,
+        };
+        let host_only = review(SandboxChoice::Required { allow_session: true });
+        assert_eq!(host_only.to_json()["unsandboxed"], true);
+        assert_eq!(WireEvent::from_json(&host_only.to_json()), Some(review(SandboxChoice::Required { allow_session: false })));
+        for kept in [SandboxChoice::Required { allow_session: false }, SandboxChoice::Optional, SandboxChoice::None] {
+            let event = review(kept);
+            assert_eq!(WireEvent::from_json(&event.to_json()), Some(event));
+        }
+    }
+
     fn temp_descriptor(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lyon-broker-{tag}-{}-{}",
@@ -1068,6 +1092,15 @@ mod tests {
         );
 
         // Client B submits a prompt, approves, and cancels -> Host receives all 3 commands.
+        for decision in ["unsandboxed_once", "unsandboxed_session"] {
+            let response = rt.block_on(client_b.client.post(format!("{}/approve", client_b.base_url))
+                .bearer_auth(&client_b.token)
+                .json(&json!({"id":aid,"decision":decision}))
+                .send()).unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        client_b.approve(aid, Decision::UnsandboxedOnce);
+        client_b.approve(aid, Decision::UnsandboxedSession);
         client_b.submit("from client b".into());
         client_b.approve(aid, Decision::Always);
         client_b.cancel();
@@ -1088,6 +1121,7 @@ mod tests {
             decision: Decision::Always
         }));
         assert!(cmds.contains(&RemoteCommand::Cancel));
+        assert!(!cmds.iter().any(|cmd| matches!(cmd, RemoteCommand::Approve { decision: Decision::UnsandboxedOnce | Decision::UnsandboxedSession, .. })), "{cmds:?}");
 
         // Dropping host notifies clients and removes descriptor.
         drop(host);

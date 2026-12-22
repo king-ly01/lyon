@@ -479,6 +479,14 @@ pub(super) fn closest_passages(
     let mut cut = false;
     for (rank, &(score, start)) in chosen.iter().enumerate() {
         let end = (start + target.len()).min(lines.len());
+        if rank == 0 {
+            let first = first_number + start;
+            let last = first_number + end - 1;
+            let preview = crate::store::redact_output(lines[start]);
+            out.push_str(&format!("hint: closest match near lines {first}-{last}; re-read lines {}-{} before retrying; preview: {}\n",
+                first.saturating_sub(7).max(1), (last + 7).min(first_number + lines.len() - 1),
+                &preview[..preview.floor_char_boundary(preview.len().min(120))]));
+        }
         let heading = format!(
             "candidate {}: lines {}-{}, line similarity {:.2}\n",
             rank + 1,
@@ -518,6 +526,13 @@ pub(super) fn closest_passages(
 }
 
 impl Tools {
+    pub(crate) fn patch_targets(patch: &str) -> impl Iterator<Item = &str> {
+        patch.lines().filter_map(|line| {
+            let ("*** Add File" | "*** Update File" | "*** Delete File", path) = line.split_once(": ")? else { return None };
+            Some(path)
+        })
+    }
+
     fn plan_patch<'a>(&self, patch: &'a str) -> Result<Vec<Change<'a>>> {
         if patch.len() > WRITE_LIMIT || patch.contains('\0') {
             return Err("invalid or oversized patch".into());

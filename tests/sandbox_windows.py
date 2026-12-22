@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
@@ -16,7 +17,7 @@ class Chat(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append(body)
         if len(self.server.requests) == 1:
-            shell = dict(name='shell', arguments=json.dumps({'command': 'echo ran>marker'}))
+            shell = dict(name='shell', arguments=json.dumps({'command': self.server.command}))
             delta = dict(tool_calls=[dict(index=0, id='fixture', type='function', function=shell)])
             reason = 'tool_calls'
         else:
@@ -38,12 +39,14 @@ def run(binary, root, base_url, *args):
     workspace = root / 'workspace'
     workspace.mkdir()
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), OPENAI_API_KEY='fake',
-               NO_PROXY='127.0.0.1')
+               LOCALAPPDATA=str(home), APPDATA=str(home), XDG_CONFIG_HOME=str(home),
+               LYON_RUST_NO_UPDATE_CHECK='1', NO_PROXY='127.0.0.1')
     return subprocess.check_output([binary, '-m', 'mock', '--base-url', base_url, *args],
                                    cwd=workspace, env=env, stdin=subprocess.DEVNULL, timeout=30)
 
 
 def check_shell(binary, root, server, policy):
+    server.command = 'echo ran>marker'
     server.requests = []
     run(binary, root, f'http://127.0.0.1:{server.server_port}/v1', '--allow-shell',
         '--api', 'chat', '-p', 'fixture', '--sandbox', policy)
@@ -57,6 +60,33 @@ def check_shell(binary, root, server, policy):
     else:
         assert not marker.exists(), policy
         assert replies[0].startswith('tool error (shell)'), (policy, replies)
+
+
+def check_inherited_pipes(binary, root, server):
+    # A GUI child may hold stdout and stderr open well beyond the launcher lifetime.
+    script = root / 'child.py'
+    script.write_text('''from pathlib import Path
+import os
+import time
+for _ in range(150):
+    if Path("released").exists():
+        marker = Path("survived").absolute()
+        os.chdir(os.environ["SYSTEMROOT"])
+        marker.touch()
+        break
+    time.sleep(.05)
+''')
+    server.command = f'start "" /b "{sys.executable}" -I "{script}"'
+    server.requests = []
+    run(binary, root / 'pipes', f'http://127.0.0.1:{server.server_port}/v1', '--allow-shell',
+        '--api', 'chat', '-p', 'fixture', '--sandbox', 'off')
+    workspace = root / 'pipes' / 'workspace'
+    (workspace / 'released').touch()
+    for _ in range(60):
+        if (workspace / 'survived').exists():
+            return
+        time.sleep(.05)
+    raise AssertionError('child did not survive Lyon shutdown with inherited pipes')
 
 
 def main():
@@ -75,6 +105,7 @@ def main():
                 try:
                     for policy in ('workspace-write', 'read-only', 'off'):
                         check_shell(binary, root / policy, server, policy)
+                    check_inherited_pipes(binary, root, server)
                 finally:
                     server.shutdown()
                     thread.join()

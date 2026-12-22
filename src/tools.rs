@@ -29,6 +29,7 @@ use {
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const FILE_LIMIT: usize = 256 * 1024;
+const SPILL_LIMIT: usize = 4 * 1024 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
 const SCAN_LIMIT: usize = 50_000;
 const DEPTH_LIMIT: usize = 64;
@@ -43,6 +44,8 @@ const GREP_FILE_SUMMARY: usize = 20;
 const GREP_PATH_BYTES: usize = 200;
 /// Room left for the summary appended to a truncated grep.
 const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
+/// Entries named as examples when the system kept a search from reading some of them.
+const UNREADABLE_EXAMPLES: usize = 3;
 const MAX_SHELL_TIMEOUT: u64 = 60;
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -135,6 +138,7 @@ pub struct Tools {
     /// The session the temporary directory below the workspace is named for; `with_session`
     /// sets it, otherwise the id is this process's own.
     session: String,
+    spill_capture: bool,
     session_tmp: Arc<std::sync::OnceLock<Option<SessionTmp>>>,
 }
 
@@ -253,6 +257,7 @@ impl Tools {
         let skills_roots = open_skills_roots(crate::context::global_skill_dirs());
         let session = format!("p{}-{}", std::process::id(), platform::serial());
         Ok(Self {
+            spill_capture: false,
             session_tmp: Arc::default(),
             root: Arc::new(dir),
             root_path,
@@ -273,6 +278,7 @@ impl Tools {
     /// Call before the first shell command.
     pub fn with_session(mut self, session: &str) -> Self {
         self.session = session.to_owned();
+        self.spill_capture = true;
         self.session_tmp = Arc::default();
         self
     }
@@ -319,6 +325,17 @@ impl Tools {
             path,
             dir,
         });
+        Ok(self)
+    }
+
+    pub(crate) fn without_extra(mut self, alias: Option<&str>) -> crate::Result<Self> {
+        if let Some(alias) = alias {
+            let index = self.extra.iter().position(|dir| dir.alias == alias)
+                .ok_or("未找到附加目录别名")?;
+            self.extra.remove(index);
+        } else {
+            self.extra.clear();
+        }
         Ok(self)
     }
 
@@ -373,7 +390,11 @@ impl Tools {
         let mut specs = vec![
             (
                 "read_file",
-                "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file.",
+                if self.spill_capture {
+                    "Read a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
+                } else {
+                    "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file."
+                },
                 json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"}}),
                 json!(["path"]),
             ),
@@ -778,10 +799,10 @@ impl Tools {
                 let whole = start.is_none()
                     && end.is_none()
                     && !args["full"].as_bool().unwrap_or(false);
-                let text = if whole {
+                let text = if whole && !self.spill_capture {
                     read_whole(file)?
                 } else {
-                    numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX))?
+                    numbered_lines(file, start.unwrap_or(1), end.unwrap_or(u64::MAX), self.spill_capture)?
                 };
                 Ok((text, Vec::new()))
             }
@@ -872,6 +893,8 @@ impl Tools {
     }
 
     fn find_files(&self, pattern: &str) -> crate::Result<String> {
+        // Keep the JSON list intact through the engine's history clipping step.
+        const LIMIT: usize = crate::engine::TOOL_BYTES;
         if pattern.len() > 4096 {
             return Err("pattern too long".into());
         }
@@ -885,13 +908,32 @@ impl Tools {
             &mut budget,
             &mut |budget, path, _| {
                 if pattern.matches(path) {
-                    budget.charge(path.len() + 3)?;
-                    paths.push(path.to_owned());
+                    let size = serde_json::to_string(path)?.len() + 1;
+                    if budget.bytes + size + 2 > LIMIT {
+                        budget.list_full = true;
+                    } else {
+                        budget.bytes += size;
+                        paths.push(path.to_owned());
+                    }
                 }
                 Ok(())
             },
         )?;
-        json_list(&mut paths)
+        let mut notes = budget.notes("use list_dir to look inside one directory");
+        if !notes.is_empty() && budget.bytes + 3 + notes.len() > LIMIT {
+            budget.list_full = true;
+            notes = budget.notes("use list_dir to look inside one directory");
+            while budget.bytes + 3 + notes.len() > LIMIT {
+                let Some(path) = paths.pop() else { break };
+                budget.bytes -= serde_json::to_string(&path)?.len() + 1;
+            }
+        }
+        let mut list = json_list(&mut paths)?;
+        if !notes.is_empty() {
+            list.push('\n');
+            list.push_str(&notes);
+        }
+        Ok(list)
     }
 
     fn grep_search(
@@ -941,43 +983,45 @@ impl Tools {
             };
             let mut found = Vec::new();
             let mut count = 0usize;
-            let keep = !bytes_full && results.len() < GREP_MAX_FILES;
+            let keep = !bytes_full && (self.spill_capture || results.len() < GREP_MAX_FILES);
             for (index, line) in text.lines().enumerate() {
                 if !matcher.is_match(line) {
                     continue;
                 }
                 if let Some(re) = &declaration {
                     let hits = if re.is_match(line) { &mut declarations } else { &mut references };
-                    if hits.len() == 40 {
+                    if bytes_full || (!self.spill_capture && hits.len() == 40) {
                         omitted += 1;
                         continue;
                     }
-                    let end = line.floor_char_boundary(line.len().min(320));
+                    let end = if self.spill_capture { line.len() } else { line.floor_char_boundary(line.len().min(320)) };
                     let excerpt = &line[..end];
                     let suffix = if end < line.len() { "…" } else { "" };
                     let hit = format!("{path}:{}: {excerpt}{suffix}", index + 1);
-                    if budget.bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
+                    if !self.spill_capture && budget.bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
                         omitted += 1;
                         continue;
                     }
                     budget.bytes += hit.len() + 1;
+                    bytes_full |= self.spill_capture && budget.bytes > SPILL_LIMIT;
                     hits.push(hit);
                     continue;
                 }
                 total += 1;
                 count += 1;
-                if !keep || kept_lines >= GREP_MAX_LINES {
+                if !keep || bytes_full || (!self.spill_capture && kept_lines >= GREP_MAX_LINES) {
                     continue;
                 }
                 // `end` is the byte offset right after 300 characters, so the cut keeps whole chars.
-                let end = line.char_indices().nth(GREP_LINE_CHARS).map_or(line.len(), |(i, _)| i);
+                let end = if self.spill_capture { line.len() } else { line.char_indices().nth(GREP_LINE_CHARS).map_or(line.len(), |(i, _)| i) };
                 let suffix = if end < line.len() { "…" } else { "" };
                 let hit = format!("{path}:{}: {}{suffix}", index + 1, &line[..end]);
-                if kept_bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
+                if !self.spill_capture && kept_bytes + hit.len() + 1 > OUTPUT_LIMIT - GREP_FOOTER_RESERVE {
                     bytes_full = true;
                     continue;
                 }
                 kept_bytes += hit.len() + 1;
+                bytes_full |= self.spill_capture && kept_bytes > SPILL_LIMIT;
                 kept_lines += 1;
                 found.push(hit);
             }
@@ -990,8 +1034,22 @@ impl Tools {
             None => walk(&self.root.reopen()?, "", 0, &mut budget, &mut visit)?,
             Some(path) => {
                 let (_, parts, prefix) = self.locate(path, true)?;
-                if parts.iter().any(|part| SKIPPED_NAMES.contains(part)) {
-                    return Ok("No matches.".into());
+                if let Some(skipped) = parts
+                    .iter()
+                    .copied()
+                    .find(|part| SKIPPED_NAMES.contains(part))
+                {
+                    // Policy, not a miss: say so, rather than report a search that found
+                    // nothing when nothing was searched.
+                    let end = path
+                        .char_indices()
+                        .nth(GREP_PATH_BYTES)
+                        .map_or(path.len(), |(i, _)| i);
+                    let suffix = if end < path.len() { "…" } else { "" };
+                    return Ok(format!(
+                        "Not searching \"{}{suffix}\": the search never enters {skipped}.",
+                        &path[..end]
+                    ));
                 }
                 let (dir, name) = self.parent(path, false, true)?;
                 let relative = parts.join("/");
@@ -1055,8 +1113,13 @@ impl Tools {
                 WRITE_LIMIT / (1024 * 1024)
             ));
         }
+        // What the walk could not see is said here too, so "No matches." means the whole
+        // tree was searched.
+        output.push_str(&budget.notes("pass \"path\" to search one directory"));
         Ok(if output.is_empty() {
             "No matches.".to_owned()
+        } else if self.spill_capture {
+            output
         } else {
             fit_output(output)
         })
@@ -1127,6 +1190,7 @@ impl Tools {
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         #[cfg(windows)]
         let (exited, exit) = tokio::sync::watch::channel(());
+        let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         let (stdout, stderr, status) = tokio::time::timeout(timeout, async {
             let wait = async {
                 let status = child.wait().await?;
@@ -1141,11 +1205,11 @@ impl Tools {
             };
             #[cfg(windows)]
             let pipes = (
-                drain_bounded_read(stdout, exit.clone()),
-                drain_bounded_read(stderr, exit),
+                drain_bounded_read(limit, File::from(stdout.into_owned_handle()?), exit.clone()),
+                drain_bounded_read(limit, File::from(stderr.into_owned_handle()?), exit),
             );
             #[cfg(unix)]
-            let pipes = (drain_bounded_read(stdout), drain_bounded_read(stderr));
+            let pipes = (drain_bounded_read(limit, stdout), drain_bounded_read(limit, stderr));
             tokio::try_join!(pipes.0, pipes.1, wait)
         })
         .await
@@ -1153,7 +1217,13 @@ impl Tools {
         if status.success() {
             group.disarm()?;
         }
-        Ok(json!({"status": status.code(), "stdout": stdout, "stderr": stderr}).to_string())
+        let mut value = json!({"status": status.code(), "stdout": stdout.text, "stderr": stderr.text});
+        if self.spill_capture && (stdout.bytes > limit || stderr.bytes > limit) {
+            let sep = stdout.bytes > 0 && !stdout.newline && stderr.bytes > 0;
+            value["capture_bytes"] = json!(stdout.bytes + stderr.bytes + usize::from(sep));
+            value["capture_lines"] = json!(stdout.lines + stderr.lines);
+        }
+        Ok(value.to_string())
     }
 }
 
@@ -1163,6 +1233,32 @@ fn not_visited(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool 
     platform::refusal(error).is_some()
 }
 
+/// Whether the system, not the search's own rules, kept an entry from being read: a
+/// permission or sharing refusal on a directory or file. Links, vanished entries and
+/// anything but a single-link regular file are policy and never count as this; they are
+/// skipped silently, while these are counted and reported with the result.
+#[cfg(unix)]
+fn inaccessible(error: &Errno) -> bool {
+    matches!(*error, Errno::ACCESS | Errno::PERM)
+}
+
+#[cfg(windows)]
+fn inaccessible(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION: a protected directory, or a file
+    // another process holds open (the profile tree's registry hives, for one).
+    matches!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error),
+        Some(5 | 32)
+    )
+}
+
+/// Visits every single-link regular file below `dir` in directory order. Links, the
+/// [`SKIPPED_NAMES`] and anything irregular are passed over without a word: that is the
+/// search's policy. What the system itself refuses to let the walk read, and the entry
+/// bound ending the walk early, are recorded in `budget` so the caller can report a
+/// partial result; only a failure of neither kind ends the walk with an error.
 fn walk(
     dir: &Dir,
     prefix: &str,
@@ -1173,7 +1269,17 @@ fn walk(
     if depth > DEPTH_LIMIT {
         return Err("search exceeds depth limit".into());
     }
-    for name in dir.entry_names()? {
+    let names = match dir.entry_names() {
+        Err(error) if depth > 0 && error.kind() == io::ErrorKind::PermissionDenied => {
+            budget.could_not_read(prefix);
+            return Ok(());
+        }
+        result => result?,
+    };
+    for name in names {
+        if budget.stopped {
+            return Ok(());
+        }
         let Some(name) = name.to_str() else {
             continue;
         };
@@ -1182,7 +1288,8 @@ fn walk(
         }
         budget.entries += 1;
         if budget.entries > SCAN_LIMIT {
-            return Err("search exceeds entry limit".into());
+            budget.stopped = true;
+            return Ok(());
         }
         let relative = format!("{prefix}{name}");
         #[cfg(unix)]
@@ -1198,6 +1305,10 @@ fn walk(
                 let fd = match openat(dir.file(), name, file_flags(), Mode::empty()) {
                     Ok(fd) => fd,
                     Err(error) if is_link_or_gone(&error) => continue,
+                    Err(error) if inaccessible(&error) => {
+                        budget.could_not_read(&relative);
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 };
                 let file = File::from(fd);
@@ -1207,6 +1318,7 @@ fn walk(
                 }
             }
             Err(error) if is_link_or_gone(&error) => (),
+            Err(error) if inaccessible(&error) => budget.could_not_read(&relative),
             Err(error) => return Err(error.into()),
         }
         #[cfg(windows)]
@@ -1222,9 +1334,11 @@ fn walk(
                 Ok(Some((file, _))) => visit(&mut *budget, &relative, &file)?,
                 Ok(None) => (),
                 Err(error) if not_visited(error.as_ref()) => (),
+                Err(error) if inaccessible(error.as_ref()) => budget.could_not_read(&relative),
                 Err(error) => return Err(error),
             },
             Err(error) if platform::refusal(error.as_ref()).is_some() => (),
+            Err(error) if inaccessible(error.as_ref()) => budget.could_not_read(&relative),
             Err(error) => return Err(error),
         }
     }
@@ -1294,19 +1408,54 @@ fn same(query: char, path: char, sensitive: bool) -> bool {
     query == path || !sensitive && query.to_lowercase().eq(path.to_lowercase())
 }
 
+/// What a search used up and what kept it from seeing the whole tree, so a partial
+/// result says so instead of passing for a complete one.
 #[derive(Default)]
 struct Budget {
     entries: usize,
     bytes: usize,
+    /// The entry bound stopped the walk where it was; nothing past that point was seen.
+    stopped: bool,
+    list_full: bool,
+    /// Entries the system, not the search's own rules, would not let the walk read: how
+    /// many, and the first few to name as examples.
+    unreadable: usize,
+    examples: Vec<String>,
 }
 
 impl Budget {
-    fn charge(&mut self, bytes: usize) -> crate::Result<()> {
-        self.bytes += bytes;
-        if self.bytes > OUTPUT_LIMIT {
-            return Err("search output exceeds limit".into());
+    fn could_not_read(&mut self, path: &str) {
+        self.unreadable += 1;
+        if self.examples.len() < UNREADABLE_EXAMPLES {
+            self.examples.push(path.chars().take(GREP_PATH_BYTES).map(|c| if c.is_control() { ' ' } else { c }).collect());
         }
-        Ok(())
+    }
+
+    /// The lines that follow the result of a search that could not see everything, each
+    /// ending in a newline; empty when the walk covered the whole tree. `narrow` says how
+    /// to search less of it.
+    fn notes(&self, narrow: &str) -> String {
+        let mut notes = String::new();
+        if self.list_full {
+            notes.push_str("[listing exceeds output limit; partial results, narrow the pattern]\n");
+        }
+        if self.stopped {
+            notes.push_str(&format!(
+                "[search stopped at the {SCAN_LIMIT}-entry limit; this result is partial, {narrow}]\n"
+            ));
+        }
+        if self.unreadable > 0 {
+            let examples = if self.examples.is_empty() {
+                String::new()
+            } else {
+                format!(" (for example {})", self.examples.join(", "))
+            };
+            notes.push_str(&format!(
+                "[skipped {} entries the system would not let the search read{examples}; results under them are missing]\n",
+                self.unreadable
+            ));
+        }
+        notes
     }
 }
 
@@ -1432,7 +1581,7 @@ pub(crate) fn read_up_to(file: &File, limit: usize) -> io::Result<(Vec<u8>, bool
     Ok((bytes, over))
 }
 
-fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
+fn numbered_lines(file: File, start: u64, end: u64, spill: bool) -> crate::Result<String> {
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(file);
     let mut output = Vec::new();
@@ -1452,7 +1601,11 @@ fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
             if at_start {
                 write!(output, "{number}: ")?;
             }
-            if output.len() + length > FILE_LIMIT {
+            if spill && output.len() + length > SPILL_LIMIT {
+                output.extend_from_slice(&chunk[..length]);
+                return Ok(String::from_utf8_lossy(&output).into_owned());
+            }
+            if !spill && output.len() + length > FILE_LIMIT {
                 return Err("file exceeds output limit".into());
             }
             output.extend_from_slice(&chunk[..length]);
@@ -1466,7 +1619,7 @@ fn numbered_lines(file: File, start: u64, end: u64) -> crate::Result<String> {
     if !at_start && !output.is_empty() {
         output.push(b'\n');
     }
-    if output.len() > FILE_LIMIT {
+    if !spill && output.len() > FILE_LIMIT {
         return Err("file exceeds output limit".into());
     }
     Ok(String::from_utf8(output)?)
@@ -1519,7 +1672,7 @@ fn read_whole(mut file: File) -> crate::Result<String> {
     };
     if total <= OUTLINE_LINES {
         file.rewind()?;
-        return numbered_lines(file, 1, u64::MAX);
+        return numbered_lines(file, 1, u64::MAX, false);
     }
     let mut out = format!(
         "File has {at_least}{total} lines (over {OUTLINE_LINES}): showing lines 1-{OUTLINE_HEAD} and {listed} declaration/heading lines. Read the part you need with start_line/end_line, or pass full=true for the whole file.\n",
@@ -1850,15 +2003,49 @@ pub(crate) async fn bounded_read(
     Ok(bytes)
 }
 
+// Tokio's Windows pipe reads use blocking threads. Dropping an in-flight read
+// still leaves runtime shutdown waiting for the last inherited writer to exit.
+#[cfg(windows)]
+async fn read_pipe(reader: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    unsafe extern "system" {
+        fn PeekNamedPipe(pipe: RawHandle, data: *mut u8, size: u32, read: *mut u32,
+            available: *mut u32, left: *mut u32) -> i32;
+    }
+    loop {
+        let mut available = 0;
+        let null = std::ptr::null_mut();
+        if unsafe { PeekNamedPipe(reader.as_raw_handle(), std::ptr::null_mut(), 0, null, &mut available, null) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::BrokenPipe { Ok(0) } else { Err(error) };
+        }
+        if available > 0 {
+            let count = buf.len().min(available as usize);
+            tokio::task::consume_budget().await;
+            return std::io::Read::read(reader, &mut buf[..count]);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct PipeCapture {
+    text: String,
+    bytes: usize,
+    lines: usize,
+    newline: bool,
+}
+
 /// Drains until EOF or the Windows post-exit cutoff so the shell never blocks on a full pipe.
-/// Up to `OUTPUT_LIMIT` bytes are returned verbatim; beyond that, the
-/// first and last `OUTPUT_LIMIT / 2` bytes are kept with a truncation notice in between.
 async fn drain_bounded_read(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+    #[cfg(unix)] mut reader: impl tokio::io::AsyncRead + Unpin,
+    #[cfg(windows)] mut reader: File,
     #[cfg(windows)] mut exit: tokio::sync::watch::Receiver<()>,
-) -> crate::Result<String> {
-    const HEAD_KEEP: usize = OUTPUT_LIMIT / 2;
-    const TAIL_KEEP: usize = OUTPUT_LIMIT - HEAD_KEEP;
+) -> crate::Result<PipeCapture> {
+    let head_keep = if limit == OUTPUT_LIMIT { limit / 2 } else { limit - 64 * 1024 };
+    let mut lines = 0;
+    let mut newline = false;
+    let tail_keep = limit - head_keep;
 
     let mut head = Vec::new();
     let mut tail = VecDeque::new();
@@ -1877,7 +2064,7 @@ async fn drain_bounded_read(
         let n = tokio::select! {
             biased;
             _ = &mut cutoff => break,
-            read = reader.read(&mut buf) => read?,
+            read = read_pipe(&mut reader, &mut buf) => read?,
         };
         #[cfg(unix)]
         let n = reader.read(&mut buf).await?;
@@ -1886,27 +2073,30 @@ async fn drain_bounded_read(
         }
         total = total.saturating_add(n);
         let chunk = &buf[..n];
+        lines += chunk.iter().filter(|&&b| b == b'\n').count();
+        newline = chunk.last() == Some(&b'\n');
         if !truncated {
-            if head.len() + n <= OUTPUT_LIMIT {
+            if head.len() + n <= limit {
                 head.extend_from_slice(chunk);
                 continue;
             }
             truncated = true;
-            if head.len() > HEAD_KEEP {
-                let overflow = head.split_off(HEAD_KEEP);
-                append_tail(&mut tail, &overflow, TAIL_KEEP);
+            if head.len() > head_keep {
+                let overflow = head.split_off(head_keep);
+                append_tail(&mut tail, &overflow, tail_keep);
             }
-            let head_need = HEAD_KEEP.saturating_sub(head.len());
+            let head_need = head_keep.saturating_sub(head.len());
             let (to_head, to_tail) = chunk.split_at(head_need.min(n));
             head.extend_from_slice(to_head);
-            append_tail(&mut tail, to_tail, TAIL_KEEP);
-        } else {
-            append_tail(&mut tail, chunk, TAIL_KEEP);
+            append_tail(&mut tail, to_tail, tail_keep);
+        } else if tail_keep != 0 {
+            append_tail(&mut tail, chunk, tail_keep);
         }
     }
 
+    let capture = |text| PipeCapture { text, bytes: total, lines: lines + usize::from(total > 0 && !newline), newline };
     if !truncated {
-        return Ok(decode_shell_bytes(&head));
+        return Ok(capture(decode_shell_bytes(&head)));
     }
     let omitted = total.saturating_sub(head.len() + tail.len());
     let mut out = decode_shell_bytes(&head);
@@ -1914,25 +2104,26 @@ async fn drain_bounded_read(
         "\n... [output truncated: {omitted} bytes omitted; total {total} bytes] ...\n"
     ));
     out.push_str(&decode_shell_bytes(tail.make_contiguous()));
-    Ok(out)
+    Ok(capture(out))
 }
 
 #[cfg(all(test, windows))]
 #[tokio::test]
 async fn shell_keeps_output_when_a_descendant_holds_the_pipe_open() {
-    use tokio::io::AsyncWriteExt;
-    let (mut writer, reader) = tokio::io::duplex(64);
+    use std::os::windows::io::OwnedHandle;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let reader = File::from(OwnedHandle::from(reader));
     let (exited, exit) = tokio::sync::watch::channel(());
-    writer.write_all(b"launched").await.unwrap();
+    std::io::Write::write_all(&mut writer, b"launched").unwrap();
     drop(exited);
-    let output = tokio::time::timeout(Duration::from_secs(2), drain_bounded_read(reader, exit))
+    let output = tokio::time::timeout(Duration::from_secs(2), drain_bounded_read(OUTPUT_LIMIT, reader, exit))
         .await
         .expect("still waiting for the descendant to close the pipe")
         .unwrap();
-    assert_eq!(output, "launched");
+    assert_eq!(output.text, "launched");
 }
 
-fn decode_shell_bytes(bytes: &[u8]) -> String {
+pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
@@ -3822,13 +4013,15 @@ mod tests {
             std::fs::create_dir_all(root.0.join("nested").join(dir)).unwrap();
             let path = format!("nested/{dir}/skip.txt");
             std::fs::write(root.0.join(&path), "excluded").unwrap();
+            // The search's own policy names the tree it never enters instead of
+            // answering "No matches." for a search that did not happen.
             assert_eq!(
                 grep(
                     &root.tools(false, false),
                     json!({"query":"excluded","path":path})
                 )
                 .await,
-                "No matches."
+                format!("Not searching \"{path}\": the search never enters {dir}.")
             );
         }
         tree(&root);
@@ -4044,10 +4237,12 @@ mod tests {
         for index in 0..1500 {
             std::fs::write(root.0.join(format!("f{index:04}{}", "x".repeat(48))), "").unwrap();
         }
-        let error = call(&tools, "find_files", json!({"pattern":"f"}))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("limit"), "{error}");
+        let partial = find(&tools, "f").await;
+        assert!(partial.len() <= crate::engine::TOOL_BYTES);
+        let (list, notes) = partial.split_once('\n').unwrap();
+        let paths: Vec<String> = serde_json::from_str(list).unwrap();
+        assert!((1..1500).contains(&paths.len()));
+        assert!(notes.contains("listing exceeds output limit") && !notes.contains("search stopped"));
         assert_eq!(
             find(&tools, "f0001").await,
             json!([format!("f0001{}", "x".repeat(48))]).to_string()
@@ -4080,6 +4275,124 @@ mod tests {
             let error = call(&tools, name, args).await.unwrap_err();
             assert!(error.to_string().contains("depth"), "{name}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn searches_report_a_stopped_walk_instead_of_failing() {
+        let root = Root::new();
+        // Just over the entry bound; a handful of names carry the find pattern, and
+        // every file carries the grep query, so both tools hit wherever the directory
+        // order put the files.
+        for index in 0..SCAN_LIMIT + 20 {
+            let hit = index % 10_000 == 0;
+            let name = format!("{}{index:05}{}", if hit { "hit" } else { "f" }, ".txt");
+            std::fs::write(root.0.join(name), "needle\n").unwrap();
+        }
+        let tools = root.tools(false, false);
+        // The walk stops at the bound, delivers what it saw and records why.
+        let (mut visited, mut budget) = (0usize, Budget::default());
+        walk(
+            &open_absolute_dir(&root.0).unwrap(),
+            "",
+            0,
+            &mut budget,
+            &mut |_, _, _| {
+                visited += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(budget.stopped, "the bound must stop the walk");
+        assert_eq!(budget.entries, SCAN_LIMIT + 1);
+        assert_eq!(visited, SCAN_LIMIT);
+        assert_eq!(
+            budget.notes("x"),
+            format!("[search stopped at the {SCAN_LIMIT}-entry limit; this result is partial, x]\n")
+        );
+        // Neither tool fails with the bare limit any more; each answers with what was
+        // found and says the answer is partial.
+        let found = call(&tools, "find_files", json!({"pattern":"hit"})).await.unwrap();
+        let broad = call(&tools, "find_files", json!({"pattern":"*"})).await.unwrap();
+        assert!(broad.len() <= crate::engine::TOOL_BYTES && broad.contains("listing exceeds output limit") && broad.contains("search stopped"));
+        let kept: Vec<String> = serde_json::from_str(broad.lines().next().unwrap()).unwrap();
+        assert!(!kept.is_empty());
+        let (list, note) = found.split_once("\n[").expect("list then note");
+        let files: Vec<String> = serde_json::from_str(list).unwrap();
+        assert!((1..=6).contains(&files.len()), "{found}");
+        assert!(files.iter().all(|file| file.starts_with("hit")), "{found}");
+        assert!(
+            note.starts_with(&format!(
+                "search stopped at the {SCAN_LIMIT}-entry limit; this result is partial, use list_dir"
+            )),
+            "{found}"
+        );
+        let hits = grep(&tools, json!({"query":"needle"})).await;
+        assert!(
+            hits.contains(&format!("showing {GREP_MAX_FILES} of ")) && hits.contains(" omitted]"),
+            "{hits}"
+        );
+        assert!(
+            hits.ends_with(&format!(
+                "[search stopped at the {SCAN_LIMIT}-entry limit; this result is partial, pass \"path\" to search one directory]\n"
+            )),
+            "{hits}"
+        );
+        assert!(hits.len() <= OUTPUT_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn searches_report_what_the_system_keeps_from_them() {
+        if rustix::process::geteuid().is_root() {
+            // Root reads everything; there is no refusal to report.
+            return;
+        }
+        let root = Root::new();
+        let (locked, hidden) = (root.0.join("d/locked"), root.0.join("d/hidden.txt"));
+        std::fs::create_dir_all(&locked).unwrap();
+        for (path, text) in [
+            (locked.join("secret.txt"), "needle secret\n"),
+            (hidden.clone(), "needle hidden\n"),
+            (root.0.join("d/open.txt"), "needle open\n"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&hidden, PermissionsExt::from_mode(0o000)).unwrap();
+        let tools = root.tools(false, false);
+        let note = "[skipped 2 entries the system would not let the search read (for example d/";
+        // Neither tool fails, nothing unread is revealed, and the result says what was
+        // missed: the system's refusal, unlike the search's own skips, is reported.
+        let found = find(&tools, "**").await;
+        assert!(
+            found.starts_with(&format!("[\"d/open.txt\"]\n{note}")),
+            "{found}"
+        );
+        assert!(
+            found.contains("d/hidden.txt") && found.contains("d/locked"),
+            "{found}"
+        );
+        assert!(found.ends_with("; results under them are missing]\n"), "{found}");
+        let hits = grep(&tools, json!({"query":"needle"})).await;
+        assert!(hits.starts_with("d/open.txt:1: needle open\n"), "{hits}");
+        assert!(hits.contains(note) && !hits.contains("secret"), "{hits}");
+        assert!(
+            hits.lines().all(|line| !line.starts_with("d/hidden.txt:")),
+            "{hits}"
+        );
+        // With nothing found, the note alone is the answer: "No matches." is kept for
+        // a walk that saw the whole tree.
+        let miss = grep(&tools, json!({"query":"nothing"})).await;
+        assert!(miss.starts_with(note) && !miss.contains("No matches"), "{miss}");
+        let none = find(&tools, "nothing").await;
+        assert!(none.starts_with(&format!("[]\n{note}")), "{none}");
+        // Naming the locked directory is an error, as it always was.
+        assert!(
+            call(&tools, "grep_search", json!({"query":"needle","path":"d/locked"}))
+                .await
+                .is_err()
+        );
+        std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&hidden, PermissionsExt::from_mode(0o644)).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -5537,7 +5850,7 @@ mod tests {
 fn no_match(content: &str, index: usize, target: &str, first: Option<usize>) -> String {
     let found = if first.is_none() { "0" } else { "at least 2" };
     let first_line = target.lines().next().unwrap_or("");
-    let snippet: String = first_line.chars().take(60).collect();
+    let snippet: String = crate::store::redact_output(first_line).chars().take(60).collect();
     let message = format!(
         "edit {}: target {snippet:?} found {found} times, expected exactly 1",
         index + 1
@@ -5572,7 +5885,7 @@ fn no_match(content: &str, index: usize, target: &str, first: Option<usize>) -> 
     let lines: Vec<&str> = content.lines().collect();
     let wanted: Vec<&str> = target.lines().collect();
     match patch::closest_passages(&lines, 1, &wanted) {
-        Some(passages) => format!("{message}; closest passages:\n{passages}"),
+        Some(passages) => format!("{message}; closest passages:\n{}", crate::store::redact_output(&passages)),
         None => format!("{message}; no similar passage found, call read_file for the lines you mean"),
     }
 }
@@ -5606,9 +5919,10 @@ fn edit_lines(
     if let Some(target) = target
         && !target.lines().eq(range.lines())
     {
-        let shown: String = range.chars().take(80).collect();
+        let shown: String = crate::store::redact_output(range).chars().take(80).collect();
+        let hint = no_match(content, 0, target, None);
         return Err(format!(
-            "edit_file: lines {start}-{end} do not match target; the range holds {shown:?}"
+            "edit_file: lines {start}-{end} do not match target; the range holds {shown:?}; {hint}"
         )
         .into());
     }
