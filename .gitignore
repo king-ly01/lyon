@@ -8,3 +8,6 @@ pinned.json
 keys/
 .env
 .env.*
+
+__pycache__/
+*.pyc
