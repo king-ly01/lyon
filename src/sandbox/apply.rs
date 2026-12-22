@@ -513,6 +513,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(&root).unwrap();
             fs::write(root.join("old"), b"original").unwrap();
             fs::write(root.join("remove"), b"deleted").unwrap();
             Self(root)

@@ -1231,12 +1231,13 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(read(&dir, "b")["next"], 3);
         tasks.clear("a");
         tasks.clear("b");
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn failed_reservation_prevents_execution() {
-        let (tasks, dir, _store) = persisted("reserve");
+        let (tasks, dir, store) = persisted("reserve");
         let tools = Tools::new(&dir, true, true).unwrap()
             .with_sandbox(crate::sandbox::SandboxPolicy::Off);
         tasks.list("a").unwrap();
@@ -1248,6 +1249,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(run(&tasks, "a", "echo ok").await, "task-1");
         tasks.clear("a");
         drop(tools);
+        drop((tasks, store));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1265,6 +1267,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(run(&second, "a", "true").await, "task-2");
         second.clear("a");
         second.clear("b");
+        drop((first, second, store));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1305,12 +1308,13 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert!(!text.contains(LONG), "{text}");
         assert!(!text.contains("pid"), "{text}");
         tasks.clear("a");
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn records_never_hold_the_command_or_the_output() {
-        let (tasks, dir, _store) = persisted("secrets");
+        let (tasks, dir, store) = persisted("secrets");
         #[cfg(unix)]
         let command = "echo TOKEN=abc123; sleep 30";
         #[cfg(windows)]
@@ -1357,6 +1361,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert!(!dir.join("escape.json").exists());
         tasks.clear("a");
         tasks.clear("b");
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1369,6 +1374,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(saved["tasks"][0]["status"], "killed");
         assert!(saved["tasks"][0]["finished_at"].as_u64().is_some());
         // Reading it back keeps it killed: a deliberate end is not a lost task.
+        drop(tasks);
         let tasks = Arc::new(Tasks::persisting(&store));
         let result = status(&tasks, "a", &id).await;
         assert_eq!(result["status"], "killed");
@@ -1378,12 +1384,13 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
             1
         );
         tasks.clear("a");
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn invalid_records_cannot_reset_or_overwrite_history() {
-        let (tasks, dir, _store) = persisted("foreign");
+        let (tasks, dir, store) = persisted("foreign");
         let records = dir.join("background");
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(records.join("junk.json"), "{not json").unwrap();
@@ -1423,6 +1430,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         for session in ["junk", "version", "mixed"] {
             tasks.clear(session);
         }
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1432,7 +1440,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
     #[cfg(unix)]
     #[tokio::test]
     async fn the_exit_the_monitor_saw_is_audited_once_by_hash_with_its_real_code() {
-        let (tasks, dir, _store) = persisted("audit-exit");
+        let (tasks, dir, store) = persisted("audit-exit");
         let id = run(&tasks, "a", "echo TOKEN=abc123; exit 7").await;
         // The wait returns only once the task settled, audit and record included.
         let result = manage(&tasks, "a", "wait", &id, None).await.unwrap();
@@ -1469,7 +1477,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert!(notice.contains("exit=7") && !notice.contains("审计未写入"), "{notice}");
         tasks.clear("a");
         assert_eq!(finals(&dir).len(), 1, "a finished task cleared is not an end");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1531,7 +1539,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
     #[cfg(unix)]
     #[tokio::test]
     async fn kill_and_clear_are_audited_once_as_killed_with_no_exit_code() {
-        let (tasks, dir, _store) = persisted("audit-kill");
+        let (tasks, dir, store) = persisted("audit-kill");
         let killed = run(&tasks, "a", "sleep 30").await;
         manage(&tasks, "a", "kill", &killed, None).await.unwrap();
         assert_eq!(finals(&dir).len(), 1, "kill is durable before the monitor runs");
@@ -1570,7 +1578,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         }
         assert!(!audit_text(&dir).contains("sleep 30"));
         tasks.clear("a");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1609,7 +1617,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(status(&tasks, "a", &id).await["status"], "interrupted");
         assert_eq!(finals(&dir).len(), 1, "{:?}", finals(&dir));
         tasks.clear("a");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1617,7 +1625,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
     /// same, by hash: the execution was real, and its name is nobody's to read.
     #[tokio::test]
     async fn a_session_without_a_record_is_audited_by_hash_all_the_same() {
-        let (tasks, dir, _store) = persisted("audit-odd");
+        let (tasks, dir, store) = persisted("audit-odd");
         let session = "../escape secret-session";
         let id = run(&tasks, session, "true").await;
         let result = manage(&tasks, session, "wait", &id, None).await.unwrap();
@@ -1629,14 +1637,14 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(events[0]["session"], crate::engine::short_prefix_hash(session));
         let text = audit_text(&dir);
         assert!(!text.contains("escape") && !text.contains("secret"), "{text}");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_kill_audit_keeps_the_end_and_says_so_once() {
-        let (tasks, dir, _store) = persisted("audit-kill-refused");
+        let (tasks, dir, store) = persisted("audit-kill-refused");
         std::fs::write(dir.join("execution-audit"), "not a directory").unwrap();
         let id = run(&tasks, "a", "sleep 30").await;
         let killed = manage(&tasks, "a", "kill", &id, None).await.unwrap();
@@ -1664,7 +1672,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(done[0]["audit_written"], false, "{done:?}");
         assert!(tasks.clear("a").is_empty());
         assert!(finals(&dir).is_empty(), "a refused audit was written after all");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1724,7 +1732,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert!(tasks.take_notice("a").is_none(), "a refused recovery audit was asked for again");
         assert!(finals(&dir).is_empty());
         tasks.clear("a");
-        drop(tasks);
+        drop((tasks, store));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
