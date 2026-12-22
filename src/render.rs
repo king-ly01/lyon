@@ -76,7 +76,7 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  }else{
  for (a,b) in edge.iter().zip(["AI Coding Agent".into(),model,middle(&path,26),mode,String::new()]){row(a,&format!("     {b}"),false)}
  }
- row("","",false);if !sigil{row("","   /model  选择模型     /resume  恢复会话",true)}
+ row("","",false);if !sigil{row("",&format!("   /model  {}     /resume  {}", crate::t!("选择模型"), crate::t!("恢复会话")),true)}
  }
  out+&rail(&format!("╰{}╯\n","─".repeat(n-2)))
 }
@@ -227,6 +227,17 @@ fn inline(out:&mut String,body:&str,color:bool){
 #[cfg(test)]
 mod tests{
 use super::*;
+#[test]fn banner_localizes_command_hints(){
+use crate::i18n::{self,Lang};
+let text={
+let _guard=i18n::scoped(Lang::En);
+banner(80,false,false,false,"/tmp","m","auto")
+};
+assert_eq!(i18n::current(),Lang::ZhCn);
+assert!(text.contains("/model  select a model"));
+assert!(text.contains("/resume  resume session"));
+assert!(!text.contains("选择模型")&&!text.contains("恢复会话"));
+}
 #[test]fn incremental_markdown(){
 let s="# 中文列已对齐\n## 宽度计算\n```rust\nfn cells() { // 中文\n  let x = 42;\n}\n```\n## 回归测试\n| 样本 | 字节数 | 显示列 | 结果 |\n|---|---:|---:|---|\n| Lyon | 4 | 4 | ✓ 通过 |\n| 中文 | 6 | 4 | ✓ 通过 |\n### 验收步骤\n> [!TIP]\n> 使用 /density compact";
 let mut a=Markdown::default();let mut b=Markdown::default();
