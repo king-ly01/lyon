@@ -717,10 +717,27 @@ impl Model {
             if let Some(key) = &self.key {
                 request = request.bearer_auth(key);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| send_error(error, self.idle_read_timeout))?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let retryable = error.is_timeout() || error.is_connect() || error.is_request();
+                    let text = send_error(error, self.idle_read_timeout);
+                    if retryable && attempt < retry_limit {
+                        slots.clear();
+                        tx.send(Event::Retry {
+                            attempt: attempt + 1,
+                            max: retry_limit,
+                            reason: text,
+                        })
+                        .await
+                        .map_err(|_| "model output receiver closed")?;
+                        tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(text.into());
+                }
+            };
             let status = response.status();
             if status.is_success() {
                 if fell_back {
@@ -963,7 +980,7 @@ fn parse_idle_timeout(value: Option<&str>) -> Duration {
     let secs = value
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| (1..=3600).contains(n))
-        .unwrap_or(120);
+        .unwrap_or(300);
     Duration::from_secs(secs)
 }
 
@@ -1455,31 +1472,31 @@ mod tests {
     #[test]
     fn streaming_idle_timeout_accepts_only_seconds_in_range() {
         for (value, secs) in [
-            (None, 120),
-            (Some(""), 120),
-            (Some("invalid"), 120),
-            (Some("-1"), 120),
-            (Some("0"), 120),
+            (None, 300),
+            (Some(""), 300),
+            (Some("invalid"), 300),
+            (Some("-1"), 300),
+            (Some("0"), 300),
             (Some("1"), 1),
-            (Some(" 300 "), 300),
+            (Some(" 123 "), 123),
             (Some("3600"), 3600),
-            (Some("3601"), 120),
-            (Some("18446744073709551616"), 120),
+            (Some("3601"), 300),
+            (Some("18446744073709551616"), 300),
         ] {
             assert_eq!(parse_idle_timeout(value), Duration::from_secs(secs), "{value:?}");
         }
     }
 
     #[tokio::test]
-    async fn send_timeout_waiting_for_headers_is_safe_and_switchable() {
+    async fn header_timeout_exhausts_retries_and_is_safe_and_switchable() {
         // TCP connects, but the listener never sends response headers.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/private-path", listener.local_addr().unwrap());
         let mut model = Model::without_proxy(&base, Some("secret-key".into()), "test").unwrap();
         model.idle_read_timeout = Duration::from_secs(1);
         model.client = build_streaming_client(&model.url, true, true, model.idle_read_timeout).unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let error = tokio::time::timeout(Duration::from_secs(5), model.complete(&[], &[], &tx))
+        let (tx, mut rx) = tokio::sync::mpsc::channel(RETRY_LIMIT + 1);
+        let error = tokio::time::timeout(Duration::from_secs(12), model.complete(&[], &[], &tx))
             .await
             .unwrap()
             .unwrap_err()
@@ -1488,6 +1505,11 @@ mod tests {
             error,
             "model request failed: timeout waiting for response headers (1s; try increasing LYON_MODEL_IDLE_SECS)"
         );
+        for attempt in 1..=RETRY_LIMIT {
+            assert_eq!(rx.try_recv().unwrap(), Event::Retry {
+                attempt, max: RETRY_LIMIT, reason: error.clone(),
+            });
+        }
         assert_eq!(switchable(&error), Some(Switch::Unavailable));
     }
 
@@ -1496,7 +1518,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/private-path", listener.local_addr().unwrap());
         drop(listener);
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = tokio::sync::mpsc::channel(RETRY_LIMIT + 1);
         for (key, expected) in [("secret-key", CONNECT_FAILED), ("invalid\nkey", REQUEST_FAILED)] {
             let model = Model::without_proxy(&base, Some(key.into()), "test").unwrap();
             let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
@@ -2374,6 +2396,10 @@ mod tests {
                 request.extend_from_slice(&data);
                 seen.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.send(String::from_utf8(request).unwrap());
+                if status == "stall" {
+                    let _ = socket.read(&mut byte); // Wait for the client to time out and close.
+                    continue;
+                }
                 let _ = write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2542,6 +2568,25 @@ mod tests {
             request.recv().unwrap();
             handle.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn header_timeout_retries_then_recovers() {
+        let ok = format!("{}data: [DONE]\n\n", event(json!({"content":"ok"}), json!("stop")));
+        let (base, _, count, handle) = server_sequence(vec![
+            ("stall", vec![]),
+            ("200 OK", ok.into_bytes()),
+        ]);
+        let mut model = Model::without_proxy(&base, None, "test").unwrap();
+        model.idle_read_timeout = Duration::from_secs(1);
+        model.client = build_streaming_client(&model.url, false, true, model.idle_read_timeout).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let message = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(message["content"], "ok");
+        assert!(matches!(rx.try_recv(), Ok(Event::Retry { attempt: 1, max: RETRY_LIMIT, reason })
+            if reason.starts_with(HEADER_TIMEOUT)));
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

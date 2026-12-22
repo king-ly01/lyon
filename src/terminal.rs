@@ -8,7 +8,7 @@ use crate::commands_catalog::{Catalog, CustomCommand};
 use crate::progress::Event as Update;
 
 use crate::render::{Density, Markdown, clip, styled};
-use crate::{Result, clean as safe, history, splash};
+use crate::{Result, clean as safe, history};
 use connect::{Connect, Outcome, Polled};
 #[cfg(not(windows))]
 use crossterm::event;
@@ -3529,8 +3529,11 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                     )?;
                     reply.finish(out)?;
                 }
+                // The marker of a turn cancelled before any reply is said by the rule
+                // below; the body stays out of the transcript.
                 if let Some(text) = message["content"].as_str()
                     && !text.is_empty()
+                    && !(message["lyon_interruption"] == "cancelled" && text == "[已取消]")
                 {
                     let mut reply = Reply::default();
                     reply.write(out, text)?;
@@ -3870,6 +3873,10 @@ fn cancel_for_session_switch<W: Write>(
     Ok(())
 }
 
+/// Parks a running turn for a session switch, or cancels it when it cannot be parked (a
+/// remote turn, or no session of its own to park under). `Some(notice)` comes back when
+/// the turn went on in the background: the line to show on the new page, so the user
+/// knows where the old session went and how to return to it.
 #[allow(clippy::too_many_arguments)]
 fn park_for_session_switch<W: Write>(
     out: &mut Screen<W>,
@@ -3880,9 +3887,10 @@ fn park_for_session_switch<W: Write>(
     reply: &mut Reply,
     state: &mut State,
     peer: &mut SessionPeer,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if peer.remote_busy() {
-        return cancel_for_session_switch(out, chat, running, queue, reply, state, peer);
+        cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
+        return Ok(None);
     }
     if let (Some(old_id), Some(active)) = (chat.id.clone(), running.take()) {
         reply.finish(out)?;
@@ -3911,16 +3919,14 @@ fn park_for_session_switch<W: Write>(
                 notified_wait: false,
             },
         );
-        line(
-            out,
-            &format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）"),
-        )?;
-        return Ok(());
+        return Ok(Some(format!(
+            "原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）"
+        )));
     }
     if running.is_some() || !queue.is_empty() {
         cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn poll_background_runs<W: Write>(
@@ -4027,10 +4033,17 @@ fn resume_session<W: Write>(
         return Ok(());
     }
     let messages = chat.runtime.block_on(chat.store.load(&id))?;
-    if running.is_some() || !queue.is_empty() || peer.remote_busy() {
-        park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?;
-    }
+    // The load succeeded: from here on the switch happens. A running turn is parked
+    // under the session it belongs to, while that is still the current one.
+    let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
+        park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
+    } else {
+        None
+    };
+    chat.switch_session(Some(id.clone()));
+    reset_session_page(out, state, chat)?;
     show_messages(out, &messages)?;
+    state.restore_checklist(chat, &messages);
     if let Some(bg) = background_runs.remove(&id) {
         *running = Some(bg.running);
         *queue = bg.queue;
@@ -4045,7 +4058,86 @@ fn resume_session<W: Write>(
     } else {
         line(out, &crate::t!("已恢复：{}", safe(&id)))?;
     }
-    chat.switch_session(Some(id));
+    if let Some(notice) = parked {
+        line(out, &notice)?;
+    }
+    Ok(())
+}
+
+/// `/fork`: the committed snapshot of the current session is copied into a new one
+/// first, so nothing is parked unless the fork exists; a running turn is then parked
+/// under the session it belongs to, while that is still the current one, and the page
+/// opens on the fork with its history replayed.
+#[allow(clippy::too_many_arguments)]
+fn fork_session<W: Write>(
+    out: &mut Screen<W>,
+    chat: &mut crate::Chat,
+    argument: &str,
+    running: &mut Option<Running>,
+    queue: &mut std::collections::VecDeque<Job>,
+    background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
+    reply: &mut Reply,
+    state: &mut State,
+    peer: &mut SessionPeer,
+) -> Result<()> {
+    let source = chat
+        .id
+        .clone()
+        .ok_or_else(|| crate::t!("尚无当前会话"))?;
+    let forked = chat.runtime.block_on(chat.store.fork(
+        &source,
+        if argument.is_empty() {
+            crate::t!("会话分支")
+        } else {
+            argument
+        },
+    ))?;
+    let replay = chat.runtime.block_on(chat.store.load(&forked))?;
+    let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
+        park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
+    } else {
+        None
+    };
+    chat.switch_session(Some(forked.clone()));
+    reset_session_page(out, state, chat)?;
+    show_messages(out, &replay)?;
+    state.restore_checklist(chat, &replay);
+    line(out, &crate::t!("已分叉会话：{new}", new = safe(&forked)))?;
+    if let Some(notice) = parked {
+        line(out, &notice)?;
+    }
+    Ok(())
+}
+
+/// `/new`: the session exists before anything is parked, so a failed create leaves a
+/// running turn exactly where it is; it is then parked under the session it belongs to
+/// and the page opens on the new session.
+#[allow(clippy::too_many_arguments)]
+fn new_session<W: Write>(
+    out: &mut Screen<W>,
+    chat: &mut crate::Chat,
+    argument: &str,
+    running: &mut Option<Running>,
+    queue: &mut std::collections::VecDeque<Job>,
+    background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
+    reply: &mut Reply,
+    state: &mut State,
+    peer: &mut SessionPeer,
+) -> Result<()> {
+    let id = chat
+        .runtime
+        .block_on(chat.store.create(&session_title(argument)))?;
+    let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
+        park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
+    } else {
+        None
+    };
+    chat.switch_session(Some(id.clone()));
+    reset_session_page(out, state, chat)?;
+    line(out, &crate::t!("新会话：{}", safe(&id)))?;
+    if let Some(notice) = parked {
+        line(out, &notice)?;
+    }
     Ok(())
 }
 
@@ -4669,10 +4761,37 @@ fn language_command_with(
 fn brand(out:&mut Screen<impl Write>,state:&State,chat:Option<&crate::Chat>)->io::Result<()>{
  if out.density==Density::Plain{return Ok(())}
  let path=crate::platform::display_path(&crate::directory(chat));
- let model=chat.map_or_else(||"/connect".to_owned(),|c|c.engine.model().name);
- let mode=chat.map_or_else(String::new,|c|crate::permissions(&c.settings));
- let b=crate::render::banner(out.width,state.theme==Theme::Sigil,out.density==Density::Compact,out.color,&path,&model,&mode);
- transcript(out,&b)
+ let model=chat.map_or_else(||crate::t!("未连接模型 · /connect 选择").to_owned(),|c|c.engine.model().name);
+ let mode=chat.map_or_else(||"mode: auto · chat only".into(),|c|crate::permissions(&c.settings));
+ let sigil=state.theme==Theme::Sigil;
+ let compact=out.density==Density::Compact;
+ let b=crate::render::banner(out.width,sigil,compact,out.color,&path,&model,&mode);
+ // The banner's rows join the transcript whole, from the start of a row, so a repaint
+ // at another width can find them and draw the frame again.
+ let fresh=out.lines.back().is_none_or(|line|line.ends_with('\n'));
+ let lines=b.lines().count();
+ transcript(out,&b)?;
+ out.banner=(out.color&&fresh&&out.lines.len()>=lines).then(||BannerMark{start:out.base+out.lines.len()-lines,lines,width:out.width,sigil,compact,path,model,mode});
+ Ok(())
+}
+/// The clean page a session switch leaves: no scroll, no checklist, nothing held and no
+/// stale status or agent rows. In the alternate screen the transcript starts over on a
+/// banner drawn for the page at the current width, so nothing of the previous session
+/// stays above it; inline and plain modes keep the scrollback the terminal owns.
+fn reset_session_page(out:&mut Screen<impl Write>,state:&mut State,chat:&crate::Chat)->io::Result<()>{
+ state.scroll=None;
+ state.checklist.clear();
+ state.status.clear();
+ state.running_agent_titles.clear();
+ state.agent_counts=(0,0);
+ out.held=false;
+ if out.color&&!out.inline{
+  out.forget();
+  execute!(out,Clear(ClearType::All),cursor::MoveTo(0,0))?;
+  queue!(out,cursor::SavePosition)?;
+  brand(out,state,Some(chat))?;
+ }
+ Ok(())
 }
 fn density_command(out:&mut Screen<impl Write>,state:&mut State,arg:&str)->Result<()>{
  out.density=match arg.trim(){
@@ -5030,10 +5149,15 @@ async fn manual_update_check() -> Result<String> {
     }
 }
 
+/// Connects `model`, remembers it for its profile and shows the notice. While a turn is
+/// running, the notice also says the running turn finishes on the model it started with
+/// and the new one applies from the next message: the job holds its own engine, and the
+/// replacement is what the next send uses.
 fn connect_and_remember(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
     model: crate::model::Model,
+    running: bool,
 ) -> Result<()> {
     let remembered = model
         .profile
@@ -5049,6 +5173,12 @@ fn connect_and_remember(
         )?;
     }
     line(out, &message)?;
+    if running {
+        line(
+            out,
+            &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"),
+        )?;
+    }
     Ok(())
 }
 
@@ -5105,9 +5235,6 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded = chat.settings.thinking;
     out.inline = mode == Mode::Inline;
-    let mut banner = Vec::new();
-    splash(&mut banner, color, Some(chat))?;
-    transcript(&mut out, &String::from_utf8(banner)?)?;
     let mut state = State {
         live: true,
         update: StartupUpdate::Checking(chat.runtime.spawn(crate::update::startup_check())),
@@ -5116,6 +5243,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         catalog: Catalog::load(&chat.settings.root, chat.settings.tools.as_ref()),
         ..State::default()
     };
+    // The banner opens the page through `brand`, so it is drawn for the width the
+    // screen knows and a later repaint at another width can draw it again.
+    brand(&mut out, &state, Some(chat))?;
     if state.scrollable && mouse_enabled() {
         execute!(out, EnableMouseCapture)?;
     }
@@ -5568,11 +5698,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             let status = active.status_label(queue.len());
             if state.status != status {
                 redraw = true;
-                if let SessionPeer::Host { broker, .. } = &peer {
+                if !done && let SessionPeer::Host { broker, .. } = &peer {
                     broker.publish(crate::broker::WireEvent::State {
                         status: status.clone(),
                         queued: queue.len(),
-                        busy: !done,
+                        busy: true,
                     });
                 }
             }
@@ -5681,6 +5811,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let counts = running.as_ref().map(|active| active.job.agent_counts()).unwrap_or_default();
         redraw |= counts != state.agent_counts;
         state.agent_counts = counts;
+        // Windows Terminal's font zoom (Ctrl+Scroll, Ctrl+Plus/Minus) changes the grid
+        // without a resize event, so the size is asked every tick: a changed grid
+        // repaints at once, the banner and the transcript with it, and the input row
+        // follows on this pass.
+        if let Ok((cols, rows)) = terminal::size()
+            && grid_changed(&out, cols, rows)
+        {
+            resized(&mut out, &mut state, cols, rows, color)?;
+            redraw = true;
+        }
         if redraw {
             if running.is_none() {
                 let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
@@ -5739,29 +5879,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         #[cfg(not(windows))]
         let event = event::read()?;
         input_changed = true;
-        if color && matches!(event, Event::Resize(..)) {
-            state.scroll = None;
-            out.held = false;
-            repaint(&mut out, &mut state)?;
-        } else if let Event::Resize(cols, rows) = event {
-            let width = usize::from(cols.max(1));
-            // plain_draft counts display cells; a full last row is not another wrap.
-            let wrapped = out.plain_draft.saturating_sub(1) / width;
-            if width < out.width && wrapped > 0 {
-                queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
-                for _ in 0..wrapped.min(usize::from(rows.saturating_sub(1))) {
-                    queue!(
-                        out,
-                        cursor::MoveUp(1),
-                        cursor::MoveToColumn(0),
-                        Clear(ClearType::CurrentLine)
-                    )?;
-                }
-                out.plain_draft = 0;
-            } else {
-                out.restore()?;
+        if let Event::Resize(cols, rows) = event {
+            // The event may carry a grid the poll above already repainted, or one the
+            // poll catches on the next pass: only a grid the screen has not drawn for
+            // does anything, so neither path repaints twice.
+            if grid_changed(&out, cols, rows) {
+                resized(&mut out, &mut state, cols, rows, color)?;
             }
-            out.width = width;
         }
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
@@ -6068,7 +6192,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             if let Action::Connect = action {
                 let model = finish_connect(&mut state)?;
-                return connect_and_remember(&mut out, chat, model);
+                return connect_and_remember(&mut out, chat, model, running.is_some());
             }
             let (command, argument) = match action {
                 Action::Run(command) => (Some(command), String::new()),
@@ -6324,6 +6448,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         failure(&mut out, &error.to_string())?;
                     }
                 }
+                Command::Local("/fork") => {
+                    fork_session(
+                        &mut out,
+                        chat,
+                        &argument,
+                        &mut running,
+                        &mut queue,
+                        &mut background_runs,
+                        &mut reply,
+                        &mut state,
+                        &mut peer,
+                    )?;
+                }
                 Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,Some(chat))?;}},
                 Command::Local(name) => {extra(&mut out, chat, name, &argument, busy)?;if name=="/thinking"{out.expanded=chat.settings.thinking;}},
                 Command::Timeline => {
@@ -6362,7 +6499,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Connect | Command::Models => {
                     if let Some(model) = profile_argument(&mut out, &argument, chat.engine.model().profile.as_deref())? {
-                        connect_and_remember(&mut out, chat, model)?;
+                        connect_and_remember(&mut out, chat, model, running.is_some())?;
                     }
                 }
                 Command::Help if color && argument.is_empty() => {
@@ -6375,7 +6512,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Clear => {
                     if color && mode == Mode::Alternate {
-                        out.lines.clear();
+                        out.forget();
                         execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                         queue!(out, cursor::SavePosition)?;
                     } else {
@@ -6395,23 +6532,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     }
                 }
                 Command::New => {
-                    if running.is_some() || !queue.is_empty() || peer.remote_busy() {
-                        park_for_session_switch(
-                            &mut out,
-                            chat,
-                            &mut running,
-                            &mut queue,
-                            &mut background_runs,
-                            &mut reply,
-                            &mut state,
-                            &mut peer,
-                        )?;
-                    }
-                    let id = chat
-                        .runtime
-                        .block_on(chat.store.create(&session_title(&argument)))?;
-                    line(&mut out, &crate::t!("新会话：{}", safe(&id)))?;
-                    chat.switch_session(Some(id));
+                    new_session(
+                        &mut out,
+                        chat,
+                        &argument,
+                        &mut running,
+                        &mut queue,
+                        &mut background_runs,
+                        &mut reply,
+                        &mut state,
+                        &mut peer,
+                    )?;
                 }
                 Command::Resume if argument.is_empty() => {
                     let sessions = chat.runtime.block_on(chat.store.list())?;
@@ -7173,6 +7304,21 @@ fn failure(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     transcript(out, &styled(&format!("✗ {}", safe(text)), "31", out.color))
 }
 
+/// The banner's place in the cached transcript and what it showed: `start` is the
+/// absolute index of its first row (see [`Screen::base`]), `lines` how many rows it took
+/// at `width`, and the rest what it was drawn from, so a repaint at another width draws
+/// it again in place instead of replaying rows framed for the old one.
+struct BannerMark {
+    start: usize,
+    lines: usize,
+    width: usize,
+    sigil: bool,
+    compact: bool,
+    path: String,
+    model: String,
+    mode: String,
+}
+
 struct Screen<W> {
     density: Density,
     expanded: bool,
@@ -7186,8 +7332,15 @@ struct Screen<W> {
     inline_midline: bool,
     inline_row: u16,
     lines: std::collections::VecDeque<String>,
+    /// The absolute index of `lines.front()`; every row the deque evicts moves it on,
+    /// so a banner's `start` keeps pointing at its first row or falls before the deque.
+    base: usize,
+    /// The newest banner on the page, while the deque still holds all of its rows.
+    banner: Option<BannerMark>,
     column: usize,
     width: usize,
+    /// The terminal's rows, from the same snapshot as `width` and refreshed with it.
+    rows: u16,
     plain_draft: usize,
     held: bool,
     dirty: bool,
@@ -7204,6 +7357,7 @@ impl<W: Write> Write for Screen<W> {
 
 impl<W: Write> Screen<W> {
     fn new(writer: W, color: bool) -> Self {
+        let (columns, rows) = terminal::size().unwrap_or((80, 24));
         Self {
             writer,
             density: Density::Rich,
@@ -7217,8 +7371,11 @@ impl<W: Write> Screen<W> {
             inline_midline: false,
             inline_row: 0,
             lines: Default::default(),
+            base: 0,
+            banner: None,
             column: 0,
-            width: usize::from(terminal::size().map_or(80, |s| s.0.max(1))),
+            width: usize::from(columns.max(1)),
+            rows: rows.max(1),
             plain_draft: 0,
             held: false,
             dirty: false,
@@ -7230,9 +7387,7 @@ impl<W: Write> Screen<W> {
         let (rows_added, new_col) = measure(text, self.width, self.column, |_| {});
         self.column = new_col;
         if self.inline {
-            let max_row = terminal::size()
-                .map_or(24, |s| s.1.max(1))
-                .saturating_sub(1);
+            let max_row = self.rows.saturating_sub(1);
             let added = u16::try_from(rows_added + usize::from(wrap)).unwrap_or(max_row);
             self.inline_row = self.inline_row.saturating_add(added).min(max_row);
         }
@@ -7244,6 +7399,7 @@ impl<W: Write> Screen<W> {
                 self.lines.back_mut().unwrap().push_str(part);
                 if self.lines.len() > 512 {
                     self.lines.pop_front();
+                    self.base += 1;
                     self.dirty = true;
                 }
             }
@@ -7332,6 +7488,55 @@ impl<W: Write> Screen<W> {
         }
         Ok(())
     }
+
+    /// Forgets the cached transcript and the banner's place in it: the next repaint has
+    /// nothing of the old page to replay.
+    fn forget(&mut self) {
+        self.lines.clear();
+        self.base = 0;
+        self.banner = None;
+        self.column = 0;
+        self.dirty = false;
+    }
+
+    /// Draws the cached banner again for `width`, its rows replaced in place by the new
+    /// frame's; the rows after it keep their place. A banner the deque has evicted, in
+    /// whole or in part, is left as it is: it is off the page anyway.
+    fn reflow_banner(&mut self, width: usize) {
+        let Some(mut mark) = self.banner.take() else {
+            return;
+        };
+        if mark.width == width {
+            self.banner = Some(mark);
+            return;
+        }
+        let Some(offset) = mark.start.checked_sub(self.base) else {
+            return;
+        };
+        let Some(end) = offset.checked_add(mark.lines) else {
+            return;
+        };
+        if end > self.lines.len() {
+            return;
+        }
+        let text = crate::render::banner(
+            width,
+            mark.sigil,
+            mark.compact,
+            self.color,
+            &mark.path,
+            &mark.model,
+            &mark.mode,
+        );
+        let fresh: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+        self.lines.drain(offset..end);
+        for (index, line) in fresh.iter().enumerate() {
+            self.lines.insert(offset + index, line.clone());
+        }
+        mark.lines = fresh.len();
+        mark.width = width;
+        self.banner = Some(mark);
+    }
 }
 
 fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
@@ -7384,6 +7589,7 @@ fn measure(
 
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     let (columns, rows) = terminal::size().unwrap_or((80, 24));
+    out.rows = rows.max(1);
     if out.inline {
         let width = usize::from(columns.max(1));
         close_menu(out, state)?;
@@ -7396,6 +7602,11 @@ fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
     let mut remaining = usize::from(rows.saturating_sub(FOOTER + 1));
     let width = usize::from(columns.max(1));
+    // The banner was framed for the width it was drawn at: draw it again for this one
+    // before the rows go out, so the replayed page fits the terminal.
+    if width != out.width {
+        out.reflow_banner(width);
+    }
     let mut first = out.lines.len();
     out.column = 0;
     out.width = width;
@@ -7433,6 +7644,50 @@ fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
             .write_all(line.replace('\n', "\r\n").as_bytes())?;
     }
     out.save()
+}
+
+/// A changed grid, from a resize event or the size poll that catches a font zoom without
+/// one: the alternate screen is repainted from the cached transcript at the new width,
+/// the banner drawn again to fit; the inline frame is re-anchored by the same repaint;
+/// a plain draft that wrapped is erased so it wraps anew at the new edge.
+fn resized(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    cols: u16,
+    rows: u16,
+    color: bool,
+) -> io::Result<()> {
+    let width = usize::from(cols.max(1));
+    out.rows = rows.max(1);
+    state.scroll = None;
+    if color {
+        out.held = false;
+        return repaint(out, state);
+    }
+    // plain_draft counts display cells; a full last row is not another wrap.
+    let wrapped = out.plain_draft.saturating_sub(1) / width;
+    if width < out.width && wrapped > 0 {
+        queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+        for _ in 0..wrapped.min(usize::from(rows.saturating_sub(1))) {
+            queue!(
+                out,
+                cursor::MoveUp(1),
+                cursor::MoveToColumn(0),
+                Clear(ClearType::CurrentLine)
+            )?;
+        }
+        out.plain_draft = 0;
+    } else {
+        out.restore()?;
+    }
+    out.width = width;
+    Ok(())
+}
+
+/// Whether the grid differs from what the screen last drew for: what the per-tick size
+/// poll and a resize event both ask before doing anything.
+fn grid_changed(out: &Screen<impl Write>, cols: u16, rows: u16) -> bool {
+    usize::from(cols.max(1)) != out.width || rows.max(1) != out.rows
 }
 
 fn reserve_prompt(out: &mut impl Write) -> io::Result<()> {
@@ -8874,9 +9129,6 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded=false;
     out.inline = mode == Mode::Inline;
-    let mut banner = Vec::new();
-    splash(&mut banner, color, None)?;
-    transcript(&mut out, &String::from_utf8(banner)?)?;
     let mut state = State {
         snapshot: db.is_some(),
         idle: crate::idle_label(None),
@@ -8889,6 +9141,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         },
         ..State::default()
     };
+    // Like the live loop, the page opens on a banner the screen can draw again at
+    // another width.
+    brand(&mut out, &state, None)?;
     let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
     loop {
         if let Some(rt) = &discovery_runtime
@@ -8896,6 +9151,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         {
             out.restore()?;
             update_result(&mut out, result)?;
+        }
+        // The grid is asked every tick: a font zoom changes it without a resize event.
+        if let Ok((cols, rows)) = terminal::size()
+            && grid_changed(&out, cols, rows)
+        {
+            resized(&mut out, &mut state, cols, rows, color)?;
         }
         draw_input_row(&mut out, &mut state)?;
         if harvest_connect(&mut out, &mut state)? {
@@ -8918,8 +9179,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         }
         #[cfg(not(windows))]
         let event = event::read()?;
-        if color && matches!(event, Event::Resize(..)) {
-            repaint(&mut out, &mut state)?;
+        if let Event::Resize(cols, rows) = event
+            && grid_changed(&out, cols, rows)
+        {
+            resized(&mut out, &mut state, cols, rows, color)?;
         }
         let action = match event {
             Event::Key(key) => state.key(key),
@@ -15526,5 +15789,364 @@ mod tests {
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    /// A chat whose current session `a` holds `history`, with a turn in flight on it:
+    /// the model's connection is accepted and held until `stop` is dropped, so the turn
+    /// runs for as long as a test needs it to.
+    struct BusyFixture {
+        rt: tokio::runtime::Runtime,
+        root: std::path::PathBuf,
+        chat: crate::Chat,
+        a: String,
+        running: Option<Running>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::mpsc::Sender<()>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    impl BusyFixture {
+        fn new(history: &[serde_json::Value]) -> Result<Self> {
+            let rt = crate::runtime()?;
+            let root = std::env::temp_dir().join(format!(
+                "lyon-busy-fixture-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root)?;
+            let store = crate::store::Store::open(&root.join("sessions.db"))?;
+            let a = rt.block_on(store.create("Session A"))?;
+            let (expected, _) = rt.block_on(store.snapshot(&a))?;
+            rt.block_on(store.save(&a, expected, history))?;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+            let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                if let Ok((_stream, _)) = listener.accept() {
+                    let _ = accepted_tx.send(());
+                    let _ = stop_rx.recv();
+                }
+            });
+            let settings = crate::Settings {
+                api_override: None,
+                local: true,
+                permissions: crate::permissions::Permissions::default(),
+                session_policy: false,
+                permission_cli: crate::permissions::Change::default(),
+                root: root.clone(),
+                tools: Some(crate::tools::Tools::new(&root, false, false)?),
+                jobs: 2,
+                schedule: crate::scheduler::Policy::fixed(2),
+                compact_bytes: 1024,
+                agents: 0,
+                files: Vec::new(),
+                effort: crate::Effort::None,
+                execution: crate::Execution::Auto,
+                thinking: true,
+                model: crate::model::Model::new(&format!("http://{addr}/v1"), None, "fixture")?,
+                agent: None,
+                hooks: crate::hooks::Hooks::default(),
+            };
+            let chat = crate::Chat {
+                preset: None,
+                engine: settings.engine(&store)?,
+                settings,
+                store,
+                id: Some(a.clone()),
+                runtime: rt.handle().clone(),
+            };
+            let control = chat.engine.clone().cancellable_job();
+            let (event_tx, events) = tokio::sync::mpsc::channel(16);
+            event_tx
+                .try_send(Update::Delta("STALE_OLD_TURN_EVENT".to_owned()))
+                .unwrap();
+            let (_notice_tx, notices) = tokio::sync::mpsc::channel(8);
+            let (_approval_tx, approvals) = tokio::sync::mpsc::channel(8);
+            let (_question_tx, questions) = tokio::sync::mpsc::channel(8);
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = std::sync::Arc::clone(&cancelled);
+            let task = rt.spawn({
+                let engine = control.clone();
+                let sid = a.clone();
+                async move {
+                    let res = engine.turn(&sid, "slow task", event_tx).await;
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    res.map_err(|e| e.to_string())
+                }
+            });
+            accepted_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("the turn should connect and stay in flight");
+            let running = Some(Running {
+                task,
+                events,
+                job: control,
+                notices,
+                approvals,
+                questions,
+                started: std::time::Instant::now(),
+                status: "思考中".to_owned(),
+            });
+            Ok(Self {
+                rt,
+                root,
+                chat,
+                a,
+                running,
+                cancelled,
+                stop,
+                server,
+            })
+        }
+
+        fn queue(&self) -> std::collections::VecDeque<Job> {
+            std::collections::VecDeque::from([Job::Turn {
+                id: self.a.clone(),
+                prompt: "queued for A".to_owned(),
+            }])
+        }
+
+        fn finish(mut self) {
+            if let Some(running) = self.running.take() {
+                let _ = running.job.try_cancel();
+                drop(running);
+            }
+            let _ = self.stop.send(());
+            let _ = self.server.join();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn r46_new_and_fork_park_a_running_turn_and_reset_the_page() -> Result<()> {
+        let mut f = BusyFixture::new(&[
+            serde_json::json!({"role": "user", "content": "hello from A"}),
+            serde_json::json!({"role": "assistant", "content": "reply from A"}),
+        ])?;
+        let a = f.a.clone();
+        let mut running = f.running.take();
+        let mut queue = f.queue();
+        let mut background_runs = std::collections::HashMap::new();
+        let mut reply = Reply::default();
+        let mut state = State {
+            status: "思考中".to_owned(),
+            scroll: Some(3),
+            checklist: "☐ stale task".to_owned(),
+            ..State::default()
+        };
+        let mut peer = SessionPeer::None;
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 76;
+        for text in ["STALE ROW 1", "STALE ROW 2"] {
+            transcript(&mut out, text)?;
+        }
+        let short: String = a.chars().take(8).collect();
+
+        // `/new` while busy: the session exists, the turn and its queue are parked
+        // under the old one, the page opens on the new session's banner alone, and
+        // the notices follow it.
+        new_session(
+            &mut out,
+            &mut f.chat,
+            "fresh",
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        let fresh = f.chat.id.clone().unwrap();
+        assert_ne!(fresh, a);
+        assert!(f.rt.block_on(f.chat.store.load(&fresh))?.is_empty());
+        assert!(running.is_none() && queue.is_empty());
+        assert!(background_runs.contains_key(&a));
+        assert!(!f.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.scroll.is_none() && state.status.is_empty() && state.checklist.is_empty());
+        assert!(!out.held && out.column == 0);
+        let mark = out.banner.as_ref().expect("the new page opens on a banner");
+        assert_eq!((mark.start, mark.width), (0, 76));
+        assert!(
+            !out.lines.iter().any(|row| row.contains("STALE ROW")),
+            "{:?}",
+            out.lines
+        );
+        let rendered = String::from_utf8(out.writer.clone())?;
+        assert!(rendered.contains("\x1b[2J"), "the alternate screen is cleared: {rendered:?}");
+        assert!(rendered.contains(&crate::t!("新会话：{}", safe(&fresh))), "{rendered:?}");
+        assert!(
+            rendered.contains(&format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains("STALE_OLD_TURN_EVENT"), "{rendered:?}");
+
+        // `/fork` of the fresh, idle session replays nothing and parks nothing.
+        out.writer.clear();
+        fork_session(
+            &mut out,
+            &mut f.chat,
+            "branch of fresh",
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        let branch = f.chat.id.clone().unwrap();
+        assert_ne!(branch, fresh);
+        assert!(f.rt.block_on(f.chat.store.load(&branch))?.is_empty());
+        assert_eq!(background_runs.len(), 1, "an idle fork parks nothing");
+        let rendered = String::from_utf8(out.writer.clone())?;
+        assert!(rendered.contains(&crate::t!("已分叉会话：{}", safe(&branch))), "{rendered:?}");
+        assert!(!rendered.contains("转入后台"), "{rendered:?}");
+
+        // Back on A, the parked turn and its queue are re-attached.
+        resume_session(
+            &mut out,
+            &mut f.chat,
+            a.clone(),
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        assert!(running.is_some() && queue.len() == 1 && background_runs.is_empty());
+
+        // `/fork` while busy: the committed snapshot of A is copied, the turn is parked
+        // under A while A is still current, and the fork's page replays that snapshot.
+        out.writer.clear();
+        fork_session(
+            &mut out,
+            &mut f.chat,
+            "",
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )?;
+        let forked = f.chat.id.clone().unwrap();
+        assert_ne!(forked, a);
+        assert_eq!(f.chat.id.as_deref(), Some(forked.as_str()));
+        let copied = f.rt.block_on(f.chat.store.load(&forked))?;
+        assert_eq!(copied.len(), 2, "{copied:?}");
+        assert_eq!(copied[1]["content"], "reply from A");
+        let title = f.rt.block_on(f.chat.store.list())?.into_iter().find(|(id, _)| id == &forked).unwrap().1;
+        assert_eq!(title, crate::t!("会话分支"));
+        assert!(running.is_none() && queue.is_empty());
+        assert!(background_runs.contains_key(&a));
+        assert!(!f.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        let mark = out.banner.as_ref().unwrap();
+        assert_eq!((mark.start, mark.width), (0, 76));
+        let rendered = String::from_utf8(out.writer.clone())?;
+        assert!(rendered.contains("reply from A"), "{rendered:?}");
+        assert!(rendered.contains(&crate::t!("已分叉会话：{}", safe(&forked))), "{rendered:?}");
+        assert!(
+            rendered.contains(&format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains("STALE_OLD_TURN_EVENT"), "{rendered:?}");
+        assert!(!rendered.contains("STALE ROW"), "{rendered:?}");
+
+        // Without a current session there is nothing to fork, and nothing changes.
+        f.chat.id = None;
+        let error = fork_session(
+            &mut out,
+            &mut f.chat,
+            "",
+            &mut running,
+            &mut queue,
+            &mut background_runs,
+            &mut reply,
+            &mut state,
+            &mut peer,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), crate::t!("尚无当前会话"));
+        assert!(f.chat.id.is_none() && background_runs.contains_key(&a));
+
+        f.running = running;
+        f.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn r46_banner_reflows_in_place_when_the_grid_changes() {
+        let state = State::default();
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 76;
+        brand(&mut out, &state, None).unwrap();
+        {
+            let mark = out.banner.as_ref().unwrap();
+            assert_eq!((mark.start, mark.lines, mark.width), (0, 10, 76));
+        }
+        for text in ["L01", "L02"] {
+            transcript(&mut out, text).unwrap();
+        }
+        assert_eq!(out.lines.len(), 12);
+        assert!(!grid_changed(&out, u16::try_from(out.width).unwrap(), out.rows));
+        assert!(grid_changed(&out, 160, out.rows), "a wider grid");
+        assert!(grid_changed(&out, u16::try_from(out.width).unwrap(), 50), "a taller grid");
+        assert!(grid_changed(&out, 0, 0), "a zero grid counts as one by one");
+
+        // A wider grid draws the frame again in place; the rows after it keep theirs.
+        out.reflow_banner(160);
+        let mark = out.banner.as_ref().unwrap();
+        assert_eq!((mark.start, mark.lines, mark.width), (0, 10, 160));
+        assert_eq!(out.lines.len(), 12);
+        let fresh = crate::render::banner(160, false, false, true, &mark.path, &mark.model, &mark.mode);
+        for (row, expected) in out.lines.iter().zip(fresh.split_inclusive('\n')) {
+            assert_eq!(row, expected);
+            assert_eq!(line_rows(row, 160).0, 1, "{row:?}");
+        }
+        assert_eq!(out.lines.back().map(String::as_str), Some("L02\n"));
+        // The same width again leaves everything as it is.
+        let before = out.lines.iter().cloned().collect::<Vec<_>>();
+        out.reflow_banner(160);
+        assert_eq!(out.lines.iter().cloned().collect::<Vec<_>>(), before);
+        // A narrower grid draws the frame narrower as well.
+        out.reflow_banner(80);
+        let mark = out.banner.as_ref().unwrap();
+        assert_eq!(mark.width, 80);
+        let fresh = crate::render::banner(80, false, false, true, &mark.path, &mark.model, &mark.mode);
+        for (row, expected) in out.lines.iter().zip(fresh.split_inclusive('\n')) {
+            assert_eq!(row, expected);
+            assert_eq!(line_rows(row, 80).0, 1, "{row:?}");
+        }
+        assert_eq!(out.lines.len(), 12);
+
+        // A banner the deque has evicted is not resurrected: the mark goes with it.
+        out.forget();
+        assert!(out.banner.is_none() && out.lines.is_empty() && out.base == 0);
+        brand(&mut out, &state, None).unwrap();
+        for index in 0..520 {
+            out.append(&format!("{index}\n")).unwrap();
+        }
+        assert!(out.banner.is_some(), "the mark waits for the reflow");
+        out.reflow_banner(120);
+        assert!(out.banner.is_none());
+        assert_eq!(out.lines.len(), 512);
+        assert_eq!(out.lines.front().map(String::as_str), Some("8\n"));
+
+        // A banner appended mid-row (not at a row start) has no mark to reflow.
+        let mut plain = Screen::new(Vec::new(), true);
+        plain.width = 76;
+        plain.append("tail without newline").unwrap();
+        brand(&mut plain, &state, None).unwrap();
+        assert!(plain.banner.is_none());
+        // A plain screen keeps no transcript to reflow.
+        let mut colorless = Screen::new(Vec::new(), false);
+        colorless.width = 76;
+        brand(&mut colorless, &state, None).unwrap();
+        assert!(colorless.banner.is_none() && colorless.lines.is_empty());
+        assert!(String::from_utf8(colorless.writer).unwrap().lines().count() >= 9);
     }
 }

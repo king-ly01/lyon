@@ -40,7 +40,9 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  if width<24{return format!("{}\n",clip("LYON",width))}
  if width<40{return format!("LYON  {}\n",middle(&path,width-6))}
  let mini=width<76||compact;
- let n=if mini{40}else{76};
+ // The frame follows the terminal: two columns short of its edge, so the wide banner
+ // fills a 160-column window as it does an 80-column one.
+ let n=if mini{40}else{width.saturating_sub(2)};
  let title=if mini{if sigil{"◥ ◤  L Y O N".into()}else{"╱╱ LYON".into()}}else{format!("Lyon {} / {}",env!("CARGO_PKG_VERSION"),if sigil{"SIGIL"}else{"EDGE"})};
  let rail=|s:&str|paint(s,0,color);
  let mut out=format!("{}{}{}\n",rail("╭─ "),paint(&title,3,color),rail(&format!(" {}╮","─".repeat(n-5-title.width()))));
@@ -78,7 +80,9 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  }
  row("","",false);if !sigil{row("",&format!("   /model  {}     /resume  {}", crate::t!("选择模型"), crate::t!("恢复会话")),true)}
  }
- out+&rail(&format!("╰{}╯\n","─".repeat(n-2)))
+ // The closing rail ends the banner with its reset ahead of the newline, so the text
+ // ends on a row boundary in color as it does without it.
+ out+&rail(&format!("╰{}╯","─".repeat(n-2)))+"\n"
 }
 
 fn highlight(s:&str,lang:&str,color:bool)->String{
@@ -101,7 +105,9 @@ fn highlight(s:&str,lang:&str,color:bool)->String{
  }
  out+&s[pos..]
 }
-pub fn cols(w:usize)->usize{match w{120.. =>104,96.. =>92,_=>w.saturating_sub(1)}}
+/// The columns markdown has at terminal width `w`: two short of the edge, so a
+/// block's frame never touches the margin and a 160-column window wraps at 158.
+ pub fn cols(w:usize)->usize{w.saturating_sub(2).max(1)}
 #[derive(Default)]
 pub struct Markdown{
  pending:String,streamed_line:bool,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
@@ -259,10 +265,23 @@ assert_eq!(m.push("**ok**\x1b[2J\u{9b}\r\x07",true,76),"**ok**[2J");
 }
 #[test]fn narrow_rules(){
 assert_eq!(clip("中a",1),"");assert_eq!(clip("e\u{301}a",1),"e\u{301}");
-for w in [20,24,40,56,75,76,96,120]{for sigil in [false,true]{
+// The text column follows the edge, never under one, and the wide banner fills
+// every width from the smallest wide one to the largest window.
+assert_eq!((cols(0),cols(1),cols(2),cols(96),cols(120),cols(240)),(1,1,1,94,118,238));
+for w in [20,24,40,56,75,76,96,120,160,240]{for sigil in [false,true]{
 let b=banner(w,sigil,false,false,&"中文".repeat(50),"model","auto");if w==40||w==76{println!("{b}")}
 assert_eq!(b.lines().count(),if w<40{1}else if w<76{4}else if sigil{9}else{10});
-for l in b.lines(){if w>=40{assert_eq!(l.width(),if w<76{40}else{76},"{l}")}else{assert!(l.width()<=w)}}
+for l in b.lines(){if w>=40{assert_eq!(l.width(),if w<76{40}else{w-2},"{l}")}else{assert!(l.width()<=w)}}
 }}
+// A compact banner keeps its 40-column frame at any width.
+for w in [76,120,240]{for l in banner(w,false,true,false,"/tmp","model","auto").lines(){assert_eq!(l.width(),40)}}
+// Every locale's command hints fit the smallest wide banner unclipped.
+for lang in crate::i18n::ALL{
+let _guard=crate::i18n::scoped(lang);
+let b=banner(76,false,false,false,"/tmp","model","auto");
+let hints=b.lines().rev().nth(1).unwrap();
+assert!(hints.contains("/model")&&hints.contains("/resume"),"{lang:?}: {hints}");
+assert!(hints.contains(crate::t!("选择模型"))&&hints.contains(crate::t!("恢复会话")),"{lang:?}: {hints}");
+}
 }
 }

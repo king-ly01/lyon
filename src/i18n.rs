@@ -283,6 +283,18 @@ pub fn load() -> Lang {
     path().map_or(Lang::ZhCn, |path| load_from(&path))
 }
 
+/// The language the process starts in: `LYON_LANG` when it names a language
+/// (`ja`, `en`, a native name), otherwise the saved preference. The override
+/// lasts for this run only, so `/language` still switches and persists as usual.
+pub fn startup() -> Lang {
+    env_override(std::env::var("LYON_LANG").ok().as_deref(), load())
+}
+
+/// The value of `LYON_LANG` wins over `saved` when it parses as a language.
+fn env_override(text: Option<&str>, saved: Lang) -> Lang {
+    text.and_then(Lang::parse).unwrap_or(saved)
+}
+
 /// The language at `path`, falling back to `ZhCn` for any missing or unusable file.
 fn load_from(path: &Path) -> Lang {
     read_language(path).unwrap_or(Lang::ZhCn)
@@ -504,6 +516,17 @@ mod tests {
         std::fs::write(&file, "xx\n").unwrap();
         assert_eq!(load_from(&file), Lang::ZhCn, "an unknown code is Chinese");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyon_lang_overrides_the_saved_language_for_this_run_only() {
+        assert_eq!(env_override(Some("ja"), Lang::Fr), Lang::Ja);
+        assert_eq!(env_override(Some(" ZH_tw "), Lang::Fr), Lang::ZhTw);
+        assert_eq!(env_override(Some("English"), Lang::Fr), Lang::En);
+        // Unset, empty and unknown codes keep the saved preference.
+        assert_eq!(env_override(None, Lang::Fr), Lang::Fr);
+        assert_eq!(env_override(Some(""), Lang::Fr), Lang::Fr);
+        assert_eq!(env_override(Some("zh"), Lang::Fr), Lang::Fr);
     }
 
     #[test]

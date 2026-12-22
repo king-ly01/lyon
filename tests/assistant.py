@@ -326,7 +326,10 @@ def check(binary, server, mode):
             send('/export out/chat.md\r', '已导出')
             text = (root / 'out/chat.md').read_text()
             assert 'ANSWER_queued' in text and 'ANSWER_probe' in text
-            assert all(x not in text for x in ['aside', 'blocking', 'discarded', 'PRIVATE_COMPACTION'])
+            # A turn cancelled before any reply keeps its prompt beside the marker; a side
+            # question, a queued prompt that never ran and the compaction summary stay out.
+            assert all(x not in text for x in ['aside', 'discarded', 'PRIVATE_COMPACTION'])
+            assert '## user\n\nblocking\n\n## assistant\n\n[已取消]' in text, text
             send('/cd other\r', '工作目录：')
             send('/read note\r', 'NEW_ROOT')
             out = send('read-probe\r', None)

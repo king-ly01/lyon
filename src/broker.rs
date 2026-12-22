@@ -395,6 +395,8 @@ impl SessionHost {
                 }
                 WireEvent::TurnDone => {
                     snap.busy = false;
+                    snap.status.clear();
+                    snap.queued = 0;
                     snap.pending_approval = None;
                     snap.pending_question = None;
                     snap.turn_events.clear();
@@ -1014,6 +1016,26 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join("sess1.json")
+    }
+
+    #[test]
+    fn turn_done_clears_state_for_new_event_subscribers() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        let desc = temp_descriptor("turn-done");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        host.publish(WireEvent::State {
+            status: "⠼ 104s · 回复中".into(), queued: 1, busy: true,
+        });
+        host.publish(WireEvent::TurnDone);
+        let mut client = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let event = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), client.rx.recv()).await.unwrap()
+        });
+        assert!(matches!(event, Some(WireEvent::State { ref status, queued: 0, busy: false })
+            if status.is_empty()), "{event:?}");
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
     }
 
     #[test]

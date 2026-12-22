@@ -521,6 +521,10 @@ pub(super) const FR: &[Row] = &[
     ("已允许一次：{name}", "autorisé une fois : {name}"),
     ("已关闭终端标题。", "titre du terminal désactivé."),
     ("已关闭自定义 Agent", "Agent personnalisé désactivé"),
+    (
+        "已分叉会话：{new}",
+        "session dérivée : {new}",
+    ),
     ("已分叉：{new}", "session dérivée : {new}"),
     (
         "已切换主题 {}，提示符和菜单高亮随之变化。",
@@ -529,6 +533,10 @@ pub(super) const FR: &[Row] = &[
     (
         "已切换到自定义 Agent：{}{}{}",
         "Agent personnalisé activé : {}{}{}",
+    ),
+    (
+        "已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。",
+        "Modèle changé. La tâche en cours se terminera sans risque. Le nouveau modèle s'applique à partir du prochain message. Appuyez sur Ctrl+C pour annuler la tâche en cours.",
     ),
     ("已切换模式：{}", "mode basculé : {}"),
     (

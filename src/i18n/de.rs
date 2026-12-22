@@ -530,6 +530,10 @@ pub(super) const DE: &[Row] = &[
         "已关闭自定义 Agent",
         "Benutzerdefinierter Agent deaktiviert",
     ),
+    (
+        "已分叉会话：{new}",
+        "Sitzung verzweigt: {new}",
+    ),
     ("已分叉：{new}", "Abgezweigt: {new}"),
     (
         "已切换主题 {}，提示符和菜单高亮随之变化。",
@@ -538,6 +542,10 @@ pub(super) const DE: &[Row] = &[
     (
         "已切换到自定义 Agent：{}{}{}",
         "Zu benutzerdefiniertem Agent gewechselt: {}{}{}",
+    ),
+    (
+        "已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。",
+        "Modell gewechselt. Die aktuelle Aufgabe wird sicher abgeschlossen. Das neue Modell gilt ab der nächsten Nachricht. Strg+C bricht die aktuelle Aufgabe ab.",
     ),
     ("已切换模式：{}", "Modus gewechselt: {}"),
     (

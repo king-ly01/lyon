@@ -84,7 +84,9 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     run('-p', 'authenticated loopback bypass')
     assert server.requests.pop()[0] == 'Bearer fixture-credential'
     key_file = profile.pop('key_file')
+    env['LYON_MAX_RETRIES'] = '0'  # The proxy deliberately refuses connections.
     run('-p', 'proxy control', ok=False)
+    del env['LYON_MAX_RETRIES']
     assert not server.requests
     profile['key_file'] = key_file
     profile['no_proxy'] = True

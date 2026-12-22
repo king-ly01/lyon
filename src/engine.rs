@@ -1953,7 +1953,7 @@ impl Engine {
     }
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
-        let mut messages = vec![self.user_message(prompt, &[], "").0];
+        let mut messages = vec![self.user_message(prompt, &[]).0];
         self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
             .await
     }
@@ -1977,24 +1977,16 @@ impl Engine {
     }
 
     /// The user message for the model and the lighter text that is stored for it. The
-    /// notes of earlier sessions, when any, go ahead of a new session's prompt.
-    fn user_message(&self, prompt: &str, files: &[String], notes: &str) -> (Value, String) {
+    /// prompt alone, with its attachments: the workspace notes are never added here, so
+    /// a new session sees nothing of the earlier ones unless the user asks for it.
+    fn user_message(&self, prompt: &str, files: &[String]) -> (Value, String) {
         match &self.local {
             None => (json!({"role":"user","content":prompt}), prompt.to_owned()),
             Some(local) => {
                 let (content, stored) = crate::context::compose(&local.root, prompt, files);
-                let (content, stored) = crate::context::with_notes(content, stored, notes);
                 (json!({"role":"user","content":content}), stored)
             }
         }
-    }
-
-    /// The facts earlier sessions confirmed, for the first message of a session only:
-    /// ahead of the prompt, so the cached system prefix stays as it was.
-    fn recent_notes(&self) -> String {
-        self.local
-            .as_ref()
-            .map_or_else(String::new, |local| crate::context::load_notes(local.root.root_path()))
     }
 
     pub fn cancellable_job(&self) -> Self {
@@ -2195,8 +2187,7 @@ impl Engine {
                         Ok(s) => s,
                         Err(_) => {
                             self.notice(crate::t!("对话压缩完成"));
-                            let history = self.inner.store.load(id).await.unwrap_or(snapshot_for_fallback);
-                            local_compact_fallback(&history)
+                            local_compact_fallback(&snapshot_for_fallback)
                         }
                     };
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
@@ -2210,10 +2201,7 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                // A new session opens on what earlier ones confirmed; later turns and a
-                // resumed session already carry that block in their history.
-                let notes = if expected.count == 0 { self.recent_notes() } else { String::new() };
-                let (content, stored) = self.user_message(prompt, &files, &notes);
+                let (content, stored) = self.user_message(prompt, &files);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 // The prompt is stored in its light form from the first checkpoint on.
@@ -2266,7 +2254,17 @@ impl Engine {
                 });
             }
             if messages.len() == user + 1 {
-                if !compacted && is_model_err {
+                // Nothing of the model arrived: the user's prompt stays in the history
+                // with a marker saying why the turn stopped, so a reopened session keeps
+                // the request it never saw answered. A cancelled turn before any reply
+                // leaves `[已取消]`; a failed request names the failure.
+                if !compacted && err_text == "已取消" {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": "[已取消]",
+                        "lyon_interruption": "cancelled"
+                    }));
+                } else if !compacted && is_model_err {
                     messages.push(json!({
                         "role": "assistant",
                         "content": format!("[请求失败：{err_text}]")
@@ -2308,8 +2306,9 @@ impl Engine {
                 self.inner.model.key.as_deref(),
             )
             .await;
-        // Keep the facts of the final report for the next session, however the turn ended
-        // (finished, out of tool calls or interrupted); nothing came of a turn without one.
+        // Keep the facts of the final report in the workspace notes, however the turn
+        // ended (finished, out of tool calls or interrupted); nothing came of a turn
+        // without one. The file is the user's record; no prompt is built from it.
         if let Some(local) = &self.local {
             let last = messages.last().unwrap();
             if let Some(text) = last["content"].as_str().filter(|_| last["role"] == "assistant") {
@@ -2789,11 +2788,7 @@ impl Engine {
                     }
                     (thought, thought_ms)
                 });
-                let pruned_history = if step >= 2 {
-                    prune_stale_tool_outputs_if_large(history, 256 * 1024)
-                } else {
-                    None
-                };
+                let pruned_history = prune_stale_tool_outputs_if_large(history);
                 let effective_history = pruned_history.as_deref().unwrap_or(history);
                 // When tests cannot be executed, request a contract check in the
                 // next normal model call. Keep this out of the stored transcript.
@@ -3052,7 +3047,7 @@ impl Engine {
                     )
                 });
                 messages.push(wrap_prompt);
-                let wrap_history = prune_stale_tool_outputs_if_large(&messages, 256 * 1024);
+                let wrap_history = prune_stale_tool_outputs_if_large(&messages);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
                 let wrap = if defer_body {
                     verified_wrap_up(&model, wrap_eff, tx).await
@@ -4184,14 +4179,14 @@ impl Engine {
                 _ => crate::Effort::Low,
             };
             let completion = tokio::time::timeout(
-                Duration::from_secs(45),
+                Duration::from_secs(120),
                 model.complete_with_usage(&messages, &[], &sink),
             );
             tokio::pin!(completion);
             loop {
                 tokio::select! {
                     result = &mut completion => {
-                        break result.map_err(|_| "compaction timed out (45s)")??;
+                        break result.map_err(|_| "compaction timed out (120s)")??;
                     }
                     // Every event is taken: a branch that ignores the ordinary ones stops
                     // being polled, and a stream longer than the channel would stall the
@@ -4723,20 +4718,18 @@ fn compact_shell_output(text: &str, budget: usize) -> Option<String> {
     }
 }
 
-fn prepare_for_summary(messages: &mut [Value]) {
-    for msg in messages.iter_mut() {
-        if msg["role"] == "tool"
-            && let Some(text) = msg["content"].as_str()
-            && text.len() > 8192
-        {
-            if let Some(short) = compact_shell_output(text, 7900) {
-                msg["content"] = json!(short);
-                continue;
+fn prepare_for_summary(messages: &mut Vec<Value>) {
+    // Leave room for the summarizer instruction appended by summary_with_session.
+    const LIMIT: usize = 128 * 1024 - 1024;
+    let mut tools = 0;
+    for msg in messages.iter_mut().rev() {
+        if msg["role"] == "tool" {
+            tools += 1;
+            let limit = if tools <= 6 { 4096 } else { 1024 };
+            if let Some(text) = msg["content"].as_str().filter(|s| s.len() > limit) {
+                let short = compact_shell_output(text, limit);
+                msg["content"] = json!(clip(short.as_deref().unwrap_or(text), limit));
             }
-            let head = &text[..text.floor_char_boundary(4000)];
-            let tail_start = text.floor_char_boundary(text.len().saturating_sub(4000));
-            let tail = &text[tail_start..];
-            msg["content"] = json!(format!("{head}\n...[truncated]...\n{tail}"));
         }
         if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
@@ -4748,35 +4741,98 @@ fn prepare_for_summary(messages: &mut [Value]) {
             }
         }
     }
+    let goal = messages.iter().position(|m| m["role"] == "user");
+    let tail = messages.len().saturating_sub(10);
+    let mut size = messages.iter().map(|m| m.to_string().len() + 1).sum::<usize>() + 2;
+    for (i, msg) in messages.iter_mut().take(tail).enumerate().skip(1) {
+        if size <= LIMIT {
+            return;
+        }
+        if Some(i) == goal || msg["role"] == "system" {
+            continue;
+        }
+        if let Some(text) = msg["content"].as_str().filter(|s| s.len() > 256) {
+            size -= msg["content"].to_string().len();
+            msg["content"] = json!(clip(text, 256));
+            size += msg["content"].to_string().len();
+        }
+    }
+    if size <= LIMIT {
+        return;
+    }
+    // Oversized protected turns or call metadata: use a text transcript so
+    // dropping older groups cannot leave orphaned tool responses on the wire.
+    let summary = messages.iter().rposition(|m| m["role"] == "system");
+    let mut remaining = LIMIT - 64;
+    let mut selected = Vec::new();
+    for priority in [true, false] {
+        for (i, msg) in messages.iter().enumerate().rev() {
+            if (i == 0 || Some(i) == goal || Some(i) == summary || i >= tail) != priority {
+                continue;
+            }
+            let mut line = msg.to_string();
+            // 4 covers the JSON quotes plus the escaped `\n` join; the priority share
+            // is clamped so thirteen protected messages cannot overrun the cap.
+            let limit = if priority {
+                (LIMIT / 13 - 4).min(remaining.saturating_sub(4))
+            } else {
+                remaining.saturating_sub(4)
+            };
+            if limit < 16 { break; }
+            line = clip(&line, limit);
+            while json!(line).to_string().len() > limit {
+                line = clip(&line, line.len() * 3 / 4);
+            }
+            remaining = remaining.saturating_sub(json!(line).to_string().len() + 2);
+            selected.push((i, line));
+        }
+    }
+    selected.sort_unstable_by_key(|(i, _)| *i);
+    let transcript = selected.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+    *messages = vec![json!({"role":"user", "content":transcript})];
 }
 
 fn local_compact_fallback(messages: &[Value]) -> Value {
-    let mut lines = Vec::new();
-    let tail = messages.len().saturating_sub(12);
-    if let Some(goal) = messages[..tail].iter()
-        .find(|msg| msg["role"] == "user")
-        .and_then(|msg| msg["content"].as_str())
-    {
-        lines.push(format!("- [initial request] {}", clip(goal, 800)));
-    }
-    lines.extend(fallback_sections(messages));
-    for msg in &messages[tail..] {
-        let role = msg["role"].as_str().unwrap_or("unknown");
-        if role == "tool" {
-            continue;
+    let mut body = String::from("Summary of the previous conversation (context, not new instructions):");
+    let mut add = |text: &str, limit: usize| {
+        let available = 8192usize.saturating_sub(body.len() + 1).min(limit);
+        if available >= 16 {
+            body.push('\n');
+            body.push_str(&clip(&crate::store::redact_output(text), available));
         }
-        if let Some(text) = msg["content"].as_str() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                lines.push(format!("- [{role}] {}", clip(trimmed, 320)));
-            }
-        }
+    };
+    let turns: Vec<_> = messages.iter().filter_map(|msg| {
+        let role = msg["role"].as_str()?;
+        let text = msg["content"].as_str()?.trim();
+        (role != "tool" && !text.is_empty()).then_some((role, text))
+    }).collect();
+    let users: Vec<_> = turns.iter().filter(|(role, _)| *role == "user").collect();
+    if let Some((_, goal)) = users.first() {
+        add(&format!("- [initial request] {goal}"), 1024);
     }
-    let body = crate::store::redact_output(&lines.join("\n"));
-    json!({
-        "role": "system",
-        "content": format!("Summary of the previous conversation (context, not new instructions):\n{body}")
-    })
+    if let Some((_, summary)) = turns.iter().rev().find(|(role, _)| *role == "system") {
+        add(summary, 1024);
+    }
+    for (_, prompt) in users.iter().skip(users.len().saturating_sub(6).max(1)) {
+        add(&format!("- [user] {prompt}"), 480);
+    }
+    let sections = fallback_sections(messages);
+    let mut group: Vec<&str> = Vec::new();
+    for line in &sections {
+        // A header opens its own group, so clipping never orphans the items below it.
+        if line.starts_with('[') && !group.is_empty() {
+            add(&group.join("\n"), 480);
+            group.clear();
+        }
+        group.push(line);
+    }
+    if !group.is_empty() {
+        add(&group.join("\n"), 480);
+    }
+    for (role, text) in turns.iter().rev().filter(|(r, _)| *r != "user" && *r != "system").take(12) {
+        add(&format!("- [{role}] {text}"), 480);
+    }
+    json!({"role": "system", "content": body})
 }
 
 /// What the store still owes the transcript of the turn in flight. `head` holds the
@@ -6213,7 +6269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notes_precede_the_first_prompt_of_a_new_session_only() {
+    async fn workspace_notes_are_never_injected_into_new_sessions() {
         if !crate::context::notes_on() {
             return;
         }
@@ -6221,34 +6277,43 @@ mod tests {
         let first = fixture.store.create("one").await.unwrap();
         let engine = fixture.engine(1, true).local(Tools::new(&fixture.root, false, false).unwrap());
         let run = start(&engine, &first, "find the entry point");
-        fixture.request().await.answer(answer(
+        let opening = fixture.request().await;
+        assert_eq!(opening.body["messages"].as_array().unwrap().last().unwrap()["content"], "find the entry point");
+        opening.answer(answer(
             "## 结论\n- src/engine.rs:1190 是 answer 入口\n- token=leak stays out\n",
         ));
         run.await.unwrap().unwrap();
+        // The facts still reach the notes file: the user can read them, and nothing
+        // reads them into a prompt any more.
         let notes = std::fs::read_to_string(fixture.root.join(".lyon/notes.md")).unwrap();
         assert!(notes.contains("- src/engine.rs:1190 是 answer 入口"));
         assert!(notes.contains(&format!("session {first}")) && !notes.contains("leak"), "{notes}");
         assert_eq!(std::fs::read_to_string(fixture.root.join(".lyon/.gitignore")).unwrap(), "*\n");
 
+        // A new session in the same workspace opens on its prompt alone.
         let second = fixture.store.create("two").await.unwrap();
         let run = start(&engine, &second, "continue");
         let request = fixture.request().await;
         let messages = request.body["messages"].as_array().unwrap();
         let opening = messages.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap();
-        assert!(opening.starts_with("<lyon-notes>\n前几轮已确认的事实"), "{opening}");
-        assert!(opening.contains("src/engine.rs:1190") && opening.ends_with("\n\ncontinue"), "{opening}");
-        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 1);
+        assert_eq!(opening, "continue");
+        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 0);
+        assert!(!request.body.to_string().contains("src/engine.rs:1190"));
         request.answer(answer("second turn"));
         run.await.unwrap().unwrap();
 
         let run = start(&engine, &second, "and now");
         let request = fixture.request().await;
         let messages = request.body["messages"].as_array().unwrap();
-        assert_eq!(messages.iter().filter(|m| m.to_string().contains("<lyon-notes>")).count(), 1);
+        assert_eq!(messages.iter().filter(|m| m.to_string().contains("<lyon-notes>")).count(), 0);
         assert_eq!(messages.last().unwrap()["content"], "and now");
-        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 1);
+        assert_eq!(request.body.to_string().matches("<lyon-notes>").count(), 0);
+        assert!(!request.body.to_string().contains("src/engine.rs:1190"));
         request.answer(answer("done"));
         run.await.unwrap().unwrap();
+        let history = fixture.store.load(&second).await.unwrap();
+        assert!(!history.iter().any(|m| m.to_string().contains("<lyon-notes>")), "{history:?}");
+        assert!(!history.iter().any(|m| m.to_string().contains("src/engine.rs:1190")), "{history:?}");
     }
 
     #[tokio::test]
@@ -8115,8 +8180,6 @@ mod tests {
         task.await.unwrap().unwrap();
 
         // `-f`: the file rides on the first turn only, with a lightweight stored text.
-        // The earlier turns left their notes in the workspace; this part is about images.
-        let _ = std::fs::remove_dir_all(fixture.root.join(".lyon"));
         let other = fixture.store.create("files").await.unwrap();
         let fresh = fixture
             .engine(1, true)
@@ -8453,7 +8516,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_pending_approval_invalidates_reply_and_leaves_no_turn() {
+    async fn cancelling_pending_approval_keeps_the_prompt_with_a_cancelled_marker() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("cancel ask").await.unwrap();
         let (tx, mut rx) = mpsc::channel(1);
@@ -8472,12 +8535,52 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(approval.reply.send(Decision::Session).is_err());
         assert!(!fixture.root.join("cancelled").exists());
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        // The tool call never ran, so it is gone; the prompt stays with the marker that
+        // says the turn was cancelled before any reply, exactly two messages.
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[0]["role"], "user");
+        assert_eq!(saved[0]["content"], "run");
+        assert_eq!(saved[1]["role"], "assistant");
+        assert_eq!(saved[1]["content"], "[已取消]");
+        assert_eq!(saved[1]["lyon_interruption"], "cancelled");
         let file = std::fs::read_dir(fixture.root.join("execution-audit")).unwrap().next().unwrap().unwrap();
         let log = std::fs::read_to_string(file.path()).unwrap();
         let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
         assert_eq!(last["outcome"], "interrupted");
         assert_eq!(last["source"], "before_authorization");
+        // A reopened session shows the prompt and the marker, and the model sees the
+        // metadata field stripped like every other `lyon_*` key.
+        let reopened = fixture.engine(1, true);
+        let next = start(&reopened, &id, "and now");
+        let request = fixture.request().await;
+        let history = request.body["messages"].as_array().unwrap();
+        let turns: Vec<&Value> = history.iter().filter(|m| m["role"] != "system").collect();
+        assert_eq!(turns.len(), 3, "{history:?}");
+        assert_eq!(turns[0]["content"], "run");
+        assert_eq!(turns[1]["content"], "[已取消]");
+        assert!(history.iter().all(|m| m.get("lyon_interruption").is_none()));
+        assert_eq!(turns[2]["content"], "and now");
+        request.answer(answer("done"));
+        next.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_the_first_response_is_pending_keeps_the_prompt() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("slow").await.unwrap();
+        let engine = fixture.engine(1, true).cancellable_job();
+        let task = start(&engine, &id, "waiting for the model");
+        let pending = fixture.request().await;
+        assert!(engine.try_cancel());
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "已取消");
+        drop(pending);
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[0]["content"], "waiting for the model");
+        assert_eq!(saved[1]["content"], "[已取消]");
+        assert_eq!(saved[1]["lyon_interruption"], "cancelled");
+        assert!(saved[1]["lyon_elapsed_ms"].as_u64().is_some());
     }
 
     #[tokio::test]
@@ -9125,15 +9228,102 @@ mod tests {
         assert_eq!(fixture.store.load(&id).await.unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn step_zero_prunes_only_stale_tool_outputs() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("prune").await.unwrap();
+        let mut history = vec![json!({"role":"user","content":"inspect"})];
+        for i in 0..10 {
+            let key = i.to_string();
+            history.push(call_as(&key, "read_file", json!({"path":"large"})));
+            history.push(json!({"role":"tool","tool_call_id":key,"content":"z".repeat(10000)}));
+        }
+        fixture.store.append(&id, 0, &history).await.unwrap();
+        let task = start(&fixture.engine(1, true), &id, "continue");
+        let request = fixture.request().await;
+        let tools: Vec<_> = request.body["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tools.len(), 10);
+        assert!(tools[..2].iter().all(|m| m["content"].as_str().unwrap().len() < 2048));
+        assert!(tools[2..].iter().all(|m| m["content"] == history[2]["content"]));
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        assert_eq!(fixture.store.load(&id).await.unwrap()[2]["content"], history[2]["content"]);
+    }
+
+    #[test]
+    fn summary_budget_keeps_goal_and_tail() {
+        let mut messages = vec![json!({"role":"system","content":"prior"}),
+            json!({"role":"user","content":"original goal"})];
+        messages.extend(vec![answer(&"界".repeat(4000)); 50]);
+        messages.extend(vec![json!({"role":"tool","content":"x".repeat(9000)}); 8]);
+        messages.push(answer("latest"));
+        prepare_for_summary(&mut messages);
+        assert!(serde_json::to_vec(&messages).unwrap().len() <= 128 * 1024);
+        assert_eq!(messages[1]["content"], "original goal");
+        assert_eq!(messages.last().unwrap()["content"], "latest");
+        assert!(messages[52]["content"].as_str().unwrap().len() <= 1024);
+        assert!(messages[59]["content"].as_str().unwrap().len() <= 4096);
+    }
+
+    #[test]
+    fn summary_transcript_keeps_thirteen_priority_messages_inside_the_cap() {
+        // Index 0, the goal, the latest system summary and the ten newest turns are
+        // the thirteen protected slots.
+        let transcript = |system: String, user: String, tail: String| {
+            let mut messages = vec![
+                json!({"role":"system","content":system}),
+                json!({"role":"user","content":user}),
+            ];
+            messages.extend(vec![answer("step"); 17]);
+            messages.push(json!({"role":"system","content":system}));
+            messages.extend((0..10).map(|_| answer(&tail)));
+            prepare_for_summary(&mut messages);
+            assert_eq!(messages.len(), 1, "expected a single transcript message");
+            assert!(serde_json::to_vec(&messages).unwrap().len() <= 128 * 1024);
+        };
+        let giant = "g".repeat(24 * 1024);
+        transcript(giant.clone(), giant.clone(), giant);
+        // Serialized to exactly the old per-message share (LIMIT / 13 - 2 = 10041
+        // bytes), thirteen of which used to subtract past zero.
+        let fit = |role: &str| {
+            let bare = json!(json!({"role": role, "content": ""}).to_string()).to_string().len();
+            "g".repeat(10041 - bare)
+        };
+        transcript(fit("system"), fit("user"), fit("assistant"));
+    }
+
     #[test]
     fn fallback_remembers_first_request_and_only_open_tasks() {
         let mut history = vec![json!({"role":"user","content":"preserve contract"}),
             call_as("a", "update_tasks", json!({"tasks":[{"text":"verify call sites","status":"pending"},{"text":"finished step","status":"completed"}]})),
             json!({"role":"tool","tool_call_id":"a","content":"Task checklist updated."})];
-        history.extend(vec![json!({"role":"assistant","content":"progress"});16]);
+        history.push(json!({"role":"user","content":"recent goal"}));
+        history.extend(vec![answer(&"界".repeat(500)); 16]);
+        let fallback = local_compact_fallback(&history);
+        let body = fallback["content"].as_str().unwrap();
+        assert!(body.len() <= 8192 && body.contains("recent goal") && body.contains("[last_error]"));
         let summary = local_compact_fallback(&history).to_string();
         assert!(summary.contains("preserve contract") && summary.contains("verify call sites"));
         assert!(!summary.contains("finished step"));
+    }
+
+    #[test]
+    fn fallback_keeps_each_section_header_with_its_own_items() {
+        let tasks = (0..12)
+            .map(|i| json!({"text": format!("task {i} {}", "x".repeat(48)), "status": "pending"}))
+            .collect::<Vec<_>>();
+        let mut history = vec![
+            json!({"role":"user","content":"preserve contract"}),
+            call_as("a", "update_tasks", json!({"tasks": tasks})),
+            json!({"role":"tool","tool_call_id":"a","content":"Task checklist updated."}),
+            call_as("b", "write_file", json!({"path":"src/lib.rs","content":"fn main() {}"})),
+            json!({"role":"tool","tool_call_id":"b","content":"File written successfully."}),
+        ];
+        history.push(json!({"role":"user","content":"recent goal"}));
+        let body = local_compact_fallback(&history)["content"].as_str().unwrap().to_owned();
+        assert!(body.contains("[open_tasks]\n- ☐ task 0") && body.contains("task 11"));
+        assert!(body.contains("[modified_files]\nsrc/lib.rs\n[last_error]"), "{body}");
     }
 
     #[test]
@@ -9141,8 +9331,8 @@ mod tests {
         let original = json!({"status":7,"stdout":"测试".repeat(3000),"stderr":"failed: bad state"});
         let history = vec![
             json!({"role":"tool","content":original.to_string()}),
-            json!({"role":"assistant","content":"a"}),
-            json!({"role":"assistant","content":"b"}),
+            json!({"role":"tool","content":"a"}),
+            json!({"role":"tool","content":"b"}),
         ];
         let window = prune_stale_tool_outputs(&history).unwrap();
         let compact: Value = serde_json::from_str(window[0]["content"].as_str().unwrap()).unwrap();
@@ -9920,12 +10110,12 @@ mod tests {
 /// Non-destructive token-saving pruner for multi-step loops: keeps the most recent 2
 /// assistant/tool exchanges verbatim and compacts older oversized tool outputs (>2048B)
 /// into head+tail previews so long coding sessions don't snowball prompt tokens.
-fn prune_stale_tool_outputs_if_large(history: &[Value], min_bytes: usize) -> Option<Vec<Value>> {
+fn prune_stale_tool_outputs_if_large(history: &[Value]) -> Option<Vec<Value>> {
     let total_bytes: usize = history
         .iter()
         .map(|m| m["content"].as_str().map_or(0, str::len))
         .sum();
-    if total_bytes < min_bytes {
+    if total_bytes < 96 * 1024 {
         return None;
     }
     prune_stale_tool_outputs_with_keep(history, 8)
@@ -9940,12 +10130,12 @@ fn prune_stale_tool_outputs_with_keep(history: &[Value], keep_recent: usize) -> 
     const PRUNE_THRESHOLD: usize = 2048;
     const HEAD_BYTES: usize = 700;
     const TAIL_BYTES: usize = 300;
-    let mut assistant_seen = 0usize;
+    let mut tools_seen = 0usize;
     let mut cutoff = 0usize;
     for (i, m) in history.iter().enumerate().rev() {
-        if m["role"] == "assistant" {
-            assistant_seen += 1;
-            if assistant_seen == keep_recent {
+        if m["role"] == "tool" {
+            tools_seen += 1;
+            if tools_seen == keep_recent {
                 cutoff = i;
                 break;
             }

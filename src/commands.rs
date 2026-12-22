@@ -1276,10 +1276,11 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
         other => other,
     };
     // `/effort` and `/thinking` only shape the next turn, so they stay open while a
-    // queue runs; the rest switches the session itself and waits for it to drain.
+    // queue runs; the rest switches the session itself and waits for it to drain. `/fork`
+    // is not among them: the terminal forks the committed snapshot and parks the turn.
     if busy
         && ((name == "/trust" && !matches!(arg, "" | "status"))
-            || matches!(name, "/undo" | "/redo" | "/fork")
+            || matches!(name, "/undo" | "/redo")
             || (!arg.is_empty()
                 && matches!(
                     name,

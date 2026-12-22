@@ -494,6 +494,10 @@ pub(super) const EN: &[Row] = &[
     ("已允许一次：{name}", "allowed once: {name}"),
     ("已关闭终端标题。", "terminal title off."),
     ("已关闭自定义 Agent", "custom Agent off"),
+    (
+        "已分叉会话：{new}",
+        "forked session: {new}",
+    ),
     ("已分叉：{new}", "forked: {new}"),
     (
         "已切换主题 {}，提示符和菜单高亮随之变化。",
@@ -502,6 +506,10 @@ pub(super) const EN: &[Row] = &[
     (
         "已切换到自定义 Agent：{}{}{}",
         "switched to custom Agent: {}{}{}",
+    ),
+    (
+        "已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。",
+        "Model switched. The current turn will finish safely. The new model applies to your next message. Press Ctrl+C to cancel the current turn.",
     ),
     ("已切换模式：{}", "switched mode: {}"),
     (

@@ -290,7 +290,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["db", "replay_limit"])]
     import: Option<PathBuf>,
     /// 自动压缩的上下文字节阈值，0 关闭
-    #[arg(long, default_value_t = 786432)]
+    #[arg(long, default_value_t = 262144)]
     compact_bytes: usize,
     /// 允许模型并发委派的子任务数，0 关闭
     #[arg(long,value_parser=clap::value_parser!(u16).range(0..=2048))]
@@ -965,7 +965,7 @@ fn run() -> Result<()> {
     platform::drop_backup_privileges()?;
     #[cfg(windows)]
     platform::keep_host_pipes_private()?;
-    crate::i18n::set(crate::i18n::load());
+    crate::i18n::set(crate::i18n::startup());
     let mut args = Args::parse();
     #[cfg(target_os = "linux")]
     if args.list_runs {
@@ -2104,24 +2104,6 @@ fn permissions(s: &Settings) -> String {
     )
 }
 
-fn splash(out: &mut impl Write, color: bool, chat: Option<&Chat>) -> io::Result<()> {
-    let width = if io::stdout().is_terminal() {
-        crossterm::terminal::size().map_or(80, |s| usize::from(s.0))
-    } else {
-        usize::MAX
-    };
-    let model = chat.map_or_else(
-        || crate::t!("未连接模型 · /connect 选择").to_owned(),
-        |c| c.engine.model().name,
-    );
-    let mode = chat.map_or_else(
-        || "mode: auto · chat only".into(),
-        |c| permissions(&c.settings),
-    );
-    let path = platform::display_path(&directory(chat));
-    out.write_all(render::banner(width, false, false, color, &path, &model, &mode).as_bytes())
-}
-
 fn main() {
     if let Ok(exe) = std::env::current_exe() {
         update::cleanup(&exe);
@@ -2675,6 +2657,8 @@ mod tests {
     #[test]
     fn permission_flags_fold_into_the_cli_overlay() {
         let empty = Args::try_parse_from(["Lyon"]).unwrap();
+        assert_eq!(empty.compact_bytes, 262144);
+        assert_eq!(Args::try_parse_from(["Lyon", "--compact-bytes=0"]).unwrap().compact_bytes, 0);
         assert!(permission_cli(&empty).is_empty());
         let args =
             Args::try_parse_from(["Lyon", "--allow-web", "--mode", "plan", "--effort", "low"])
