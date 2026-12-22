@@ -477,13 +477,23 @@ pub(crate) fn newer(a: Version, b: Version) -> bool {
 
 /// The release asset for the platform this build runs on.
 pub(crate) fn asset_name() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("lyon-linux-x86_64.tar.gz"),
-        ("linux", "aarch64") => Ok("lyon-linux-arm64.tar.gz"),
-        ("macos", "aarch64") => Ok("lyon-macos-arm64.tar.gz"),
-        ("macos", "x86_64") => Ok("lyon-macos-x86_64.tar.gz"),
-        ("windows", "x86_64") => Ok("lyon-windows-x86_64.zip"),
-        (os, arch) => Err(crate::i18n::render(
+    let env = if cfg!(target_env = "musl") { "musl" } else { "gnu" };
+    asset_name_for(std::env::consts::OS, std::env::consts::ARCH, env)
+}
+
+/// The release asset for `os`/`arch`/`env`. Linux splits by libc: a pure-static
+/// musl build updates itself from the musl archive and never from a glibc one,
+/// which would not run where it was installed. `env` is ignored elsewhere.
+pub(crate) fn asset_name_for(os: &str, arch: &str, env: &str) -> Result<&'static str> {
+    match (os, arch, env) {
+        ("linux", "x86_64", "musl") => Ok("lyon-linux-x86_64-musl.tar.gz"),
+        ("linux", "aarch64", "musl") => Ok("lyon-linux-arm64-musl.tar.gz"),
+        ("linux", "x86_64", _) => Ok("lyon-linux-x86_64.tar.gz"),
+        ("linux", "aarch64", _) => Ok("lyon-linux-arm64.tar.gz"),
+        ("macos", "aarch64", _) => Ok("lyon-macos-arm64.tar.gz"),
+        ("macos", "x86_64", _) => Ok("lyon-macos-x86_64.tar.gz"),
+        ("windows", "x86_64", _) => Ok("lyon-windows-x86_64.zip"),
+        (os, arch, _) => Err(crate::i18n::render(
             "当前平台不支持自动更新：{os}/{arch}",
             &[],
             &[("os", &os), ("arch", &arch)],
@@ -1109,7 +1119,11 @@ mod tests {
 
     #[test]
     fn asset_name_matches_the_platform() {
-        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")) {
+            "lyon-linux-x86_64-musl.tar.gz"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64", target_env = "musl")) {
+            "lyon-linux-arm64-musl.tar.gz"
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             "lyon-linux-x86_64.tar.gz"
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             "lyon-linux-arm64.tar.gz"
@@ -1123,6 +1137,37 @@ mod tests {
             panic!("no asset for this platform")
         };
         assert_eq!(asset_name().unwrap(), expected);
+    }
+
+    #[test]
+    fn musl_builds_update_from_their_own_pure_static_archive() {
+        // A musl build must never pick the glibc archive: it would not run there.
+        assert_eq!(
+            asset_name_for("linux", "x86_64", "musl").unwrap(),
+            "lyon-linux-x86_64-musl.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("linux", "aarch64", "musl").unwrap(),
+            "lyon-linux-arm64-musl.tar.gz"
+        );
+        // glibc builds keep the plain names, and other systems ignore the libc.
+        assert_eq!(
+            asset_name_for("linux", "x86_64", "gnu").unwrap(),
+            "lyon-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("linux", "aarch64", "gnu").unwrap(),
+            "lyon-linux-arm64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("macos", "aarch64", "").unwrap(),
+            "lyon-macos-arm64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("windows", "x86_64", "msvc").unwrap(),
+            "lyon-windows-x86_64.zip"
+        );
+        assert!(asset_name_for("linux", "arm", "musl").is_err());
     }
 
     #[test]

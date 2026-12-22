@@ -19,7 +19,7 @@
 **Windows · PowerShell 5.1+ / pwsh**
 
 ```powershell
-irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
 ```
 
 **Linux · macOS**
@@ -29,6 +29,15 @@ curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
 ```
 
 安装器从 [GitHub Releases](https://github.com/king-ly01/lyon/releases) 下载并核对 `SHA256SUMS`。Windows 安装到 `%USERPROFILE%\.local\bin` 并更新用户 PATH；Linux 和 macOS 安装到 `~/.local/bin`，如有提示请将该目录加入 PATH。
+
+**HarmonyOS PC · Linux musl（Alpine 等纯静态环境）**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
+# 或手动指定：... | LYON_LIBC=musl sh
+```
+
+Linux 每个架构提供 glibc 与纯静态 musl 两种发布包。安装器自动识别 musl：`uname -s` 为 `HarmonyOS` / `OpenHarmony` / `OHOS`、`ldd` 报告 musl，或系统只有 `/lib/ld-musl-*.so.1` 而无 glibc 加载器时，选择不依赖 glibc 的 `lyon-linux-<arch>-musl.tar.gz`；`LYON_LIBC=gnu` 可强制使用 glibc 版本。
 
 <details>
 <summary>镜像、代理、指定版本与源码构建</summary>
@@ -193,7 +202,7 @@ lyon --doctor
 | --- | --- |
 | `/connect` · `/models` | 添加连接、切换模型 |
 | `/doctor` · `/status` | 检查环境、查看当前状态 |
-| `/permissions` · `/permissions once` | 管理规则、要求下次可审批命令先询问 |
+| `/permissions` · `/permissions once` | 管理规则、要求下一次工具调用先询问 |
 | `/copy` · `/copy 2` | 复制最近或上一条回复 |
 | `/update check` · `/update` | 检查版本、安装更新 |
 | `/help /` | 浏览命令与别名 |

@@ -82,8 +82,14 @@ pub(super) fn summarize_result(store: &Store, session: &str, name: &str, raw: &s
     summary
 }
 
+/// The headers [`fallback_sections`] opens its sections with. A reader groups by these
+/// alone: anything else that starts with `[` is an item, such as a path that begins with
+/// a bracketed identifier, and is not mistaken for a header that opens a group.
+pub(super) const FALLBACK_HEADERS: [&str; 4] =
+    ["[open_tasks]", "[modified_files]", "[last_error]", "[spilled_outputs]"];
+
 pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
-    let mut lines = vec!["[open_tasks]".to_owned()];
+    let mut lines = vec![FALLBACK_HEADERS[0].to_owned()];
     if let Some(tasks) = latest_tasks(messages)
         && let Some(items) = tasks.as_array()
     {
@@ -170,11 +176,11 @@ pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
             }
         }
     }
-    lines.push("[modified_files]".into());
+    lines.push(FALLBACK_HEADERS[1].into());
     lines.extend(paths);
-    lines.push("[last_error]".into());
+    lines.push(FALLBACK_HEADERS[2].into());
     lines.push(error);
-    lines.push("[spilled_outputs]".into());
+    lines.push(FALLBACK_HEADERS[3].into());
     lines.extend(spills.into_values());
     lines
 }

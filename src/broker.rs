@@ -12,9 +12,10 @@
 use crate::engine::SandboxChoice;
 use crate::{engine::Decision, platform, progress::{Event, ToolStatus}};
 use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    Json, RequestExt, Router,
+    body::to_bytes,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
     routing::{get, post},
 };
@@ -766,14 +767,38 @@ fn async_stream_events(
     })
 }
 
-async fn prompt_handler(
-    State(state): State<Arc<BrokerState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED;
+/// The JSON body of a POST to the host. The bearer token is checked before anything else,
+/// so a request without one is refused whatever it carries, rather than answered about its
+/// content type or its JSON first as the `Json` extractor would. With the token, the
+/// statuses are the ones that extractor gives: 415 without a JSON content type, 400 for a
+/// body that is not JSON, 413 over the body limit.
+async fn json_body(state: &BrokerState, request: Request) -> Result<Value, StatusCode> {
+    if !authorized(request.headers(), &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
+    let json = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let essence = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            essence == "application/json"
+                || (essence.starts_with("application/") && essence.ends_with("+json"))
+        });
+    if !json {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    // The limit is the router's own, applied as the `Json` extractor would apply it.
+    let body = request.into_limited_body();
+    let body = to_bytes(body, usize::MAX).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn prompt_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    let body = match json_body(&state, request).await {
+        Ok(body) => body,
+        Err(status) => return status,
+    };
     let Some(text) = body.get("text").and_then(Value::as_str) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -789,14 +814,11 @@ async fn prompt_handler(
     StatusCode::ACCEPTED
 }
 
-async fn approve_handler(
-    State(state): State<Arc<BrokerState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED;
-    }
+async fn approve_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    let body = match json_body(&state, request).await {
+        Ok(body) => body,
+        Err(status) => return status,
+    };
     let Some(id) = body.get("id").and_then(Value::as_u64) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -814,14 +836,11 @@ async fn approve_handler(
 
 /// Receives an attached terminal's answer: the chosen option or free text, or `null`
 /// for a cancelled question.
-async fn question_handler(
-    State(state): State<Arc<BrokerState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED;
-    }
+async fn question_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
+    let body = match json_body(&state, request).await {
+        Ok(body) => body,
+        Err(status) => return status,
+    };
     let Some(id) = body.get("id").and_then(Value::as_u64) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -1180,6 +1199,33 @@ mod tests {
         })
     }
 
+    /// Posts `body` to the host's `path` with `content_type` (or none), as a terminal
+    /// holding `token` (or without one), and returns the status.
+    fn post_raw(
+        rt: &tokio::runtime::Handle,
+        addr: &str,
+        token: Option<&str>,
+        path: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> StatusCode {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CMD_TIMEOUT)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut request = client.post(format!("http://{addr}{path}")).body(body.to_owned());
+            if let Some(content_type) = content_type {
+                request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+            }
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            request.send().await.unwrap().status()
+        })
+    }
+
     /// Reads `client` until `done` accepts what was read, or two seconds pass.
     fn collect_until(
         client: &mut SessionClient,
@@ -1303,6 +1349,60 @@ mod tests {
         }
         assert!(!question(&c_events), "{c_events:?}");
 
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    #[test]
+    fn a_post_without_the_token_is_unauthorized_whatever_it_carries() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("auth-first");
+        let mut host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let (addr, token) = read_descriptor(&desc, "sess1").unwrap();
+        let bodies = [
+            (None, "{\"text\":\"hi\"}"),
+            (Some("text/plain"), "{\"text\":\"hi\"}"),
+            (Some("application/json"), "{\"text\":"),
+            (Some("application/json"), "[]"),
+        ];
+        // Not the parser's answer but the gate's, on every route that takes a body.
+        for path in ["/prompt", "/approve", "/question", "/v1/question"] {
+            for (content_type, body) in bodies {
+                assert_eq!(
+                    post_raw(rt.handle(), &addr, None, path, content_type, body),
+                    StatusCode::UNAUTHORIZED,
+                    "{path} {content_type:?} {body}"
+                );
+            }
+        }
+        // With the token, the same bodies get the parser's answer.
+        for ((content_type, body), expected) in bodies.iter().zip([
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+        ]) {
+            assert_eq!(
+                post_raw(rt.handle(), &addr, Some(&token), "/prompt", *content_type, body),
+                expected,
+                "{content_type:?} {body}"
+            );
+        }
+        assert_eq!(
+            post_raw(rt.handle(), &addr, Some(&token), "/prompt", Some("application/json"), "{\"text\":\"hi\"}"),
+            StatusCode::ACCEPTED
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        // Nothing but the one well-formed, authorized prompt reached the host.
+        let commands = std::iter::from_fn(|| host.try_recv()).collect::<Vec<_>>();
+        assert!(
+            matches!(&commands[..], [RemoteCommand::Submit { prompt }] if prompt == "hi"),
+            "{commands:?}"
+        );
         drop(host);
         let _ = std::fs::remove_dir_all(desc.parent().unwrap());
     }

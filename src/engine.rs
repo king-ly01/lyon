@@ -4,7 +4,7 @@ mod delegation;
 mod subagent_record;
 mod verification;
 mod turn_feedback;
-use turn_feedback::{FailureStreak, command_handoff, fallback_sections, read_output_definition, summarize_result};
+use turn_feedback::{FailureStreak, FALLBACK_HEADERS, command_handoff, fallback_sections, read_output_definition, summarize_result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -1723,6 +1723,11 @@ impl Engine {
         // Parallel waves can now include exact asks. Re-evaluate after waiting for the UI.
         let mut prompt_once = false;
         let eligible = sandbox_choice != SandboxChoice::None;
+        // `/permissions once` covers the next call that is not a plain read, whichever tool
+        // it is: a write that global approval would let through is still the call the user
+        // meant to see first. Child agents share the flag but have nobody to ask, so they
+        // leave it for the terminal that set it.
+        let once_covered = class != "read" && self.approvals.is_some();
         let mut slot = None;
         let shell_blocked = || {
             let current = self.effective_permissions(session_id);
@@ -1733,7 +1738,7 @@ impl Engine {
             if policy == Some(Level::Deny) || (eligible && slot.is_some() && shell_blocked()) {
                 return Ok(Permit::PolicyDenied);
             }
-            if eligible && slot.is_none() {
+            if once_covered && slot.is_none() {
                 prompt_once = self.inner.prompt_next_shell.swap(false, Ordering::AcqRel);
             }
             let allow_session = matches!(sandbox_choice, SandboxChoice::Required { allow_session: true })
@@ -2161,8 +2166,9 @@ impl Engine {
                 let (expected, history) = self.inner.store.snapshot(id).await?;
                 messages = history;
                 let mut start = messages.len();
-                // Placeholders are new messages of this turn, so they follow `start`.
-                repair_dangling_calls(&mut messages);
+                // Placeholders closing a dangling tail are new messages of this turn, so they
+                // follow `start`; the ones woven in before a WAL recovery note precede it.
+                start += repair_dangling_calls(&mut messages);
                 if expected.count == 0 {
                     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string()).unwrap_or_default();
                     let payload = json!({"session_id": id, "cwd": cwd}).to_string();
@@ -2257,22 +2263,31 @@ impl Engine {
                 // Nothing of the model arrived: the user's prompt stays in the history
                 // with a marker saying why the turn stopped, so a reopened session keeps
                 // the request it never saw answered. A cancelled turn before any reply
-                // leaves `[已取消]`; a failed request names the failure.
-                if !compacted && err_text == "已取消" {
-                    messages.push(json!({
+                // leaves `[已取消]`, after an auto-compaction as well; a failed request
+                // names the failure, unless it followed one, in which case the session
+                // stays as it was.
+                let marker = if err_text == "已取消" {
+                    json!({
                         "role": "assistant",
                         "content": "[已取消]",
                         "lyon_interruption": "cancelled"
-                    }));
+                    })
                 } else if !compacted && is_model_err {
-                    messages.push(json!({
+                    json!({
                         "role": "assistant",
                         "content": format!("[请求失败：{err_text}]")
-                    }));
+                    })
                 } else {
                     self.discard_turn_checkpoint(id);
                     return result.map(|_| (String::new(), write.verdict, write.stop_reason));
+                };
+                if compacted {
+                    // The prompt alone is new to the store, not the summary before it: the
+                    // turn that would have carried the summary there never got a reply.
+                    let prompt = write.head.pop().expect("the prompt follows the summary");
+                    write.head = vec![prompt];
                 }
+                messages.push(marker);
             }
         }
         messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
@@ -2591,6 +2606,9 @@ impl Engine {
         model.progress = parent.is_none().then_some(self.thinking);
         let key = self.routed.as_deref().unwrap_or(&self.inner.model).key.as_deref();
         let mut attachments = Vec::<Value>::new();
+        // Images inspected with view_image/read_file stay in view for the whole turn, labelled
+        // by path, so comparing two never means re-opening one (which the read guard refuses).
+        let mut inspected = InspectedImages::default();
         let user = messages.len() - 1;
         let request = turn.as_ref().map(|(_, w)| w.request.clone()).unwrap_or_default();
         let mut check = if plan || detached { None } else { self.verification.start(&request) };
@@ -2735,13 +2753,25 @@ impl Engine {
             let mut assistant = {
                 let history = window.as_deref().unwrap_or(messages);
                 let mut attached;
-                let has_images = !attachments.is_empty();
+                let has_images = !attachments.is_empty() || !inspected.is_empty();
                 let history = if !has_images {
                     history
                 } else {
+                    // Ephemeral model slice only: neither part is ever written to the store.
                     attached = history.to_vec();
-                    attached
-                        .push(json!({"role":"user","content":std::mem::take(&mut attachments)}));
+                    // The ring already carries the images inspected by this batch; the rest
+                    // (MCP output) ride once.
+                    let mut fresh = std::mem::take(&mut attachments);
+                    if !inspected.is_empty() {
+                        let retained = inspected.urls().into_iter().collect::<HashSet<_>>();
+                        fresh.retain(|part| !retained.contains(part["image_url"]["url"].as_str().unwrap_or_default()));
+                    }
+                    if !fresh.is_empty() {
+                        attached.push(json!({"role":"user","content":fresh}));
+                    }
+                    if let Some(message) = inspected.message() {
+                        attached.push(message);
+                    }
                     &attached
                 };
                 let (tee_tx, mut tee_rx) = mpsc::channel::<Event>(32);
@@ -2872,7 +2902,8 @@ impl Engine {
                     }
                 }
                 if has_images {
-                    let images = crate::context::image_urls(history.last().unwrap());
+                    let mut images = crate::context::image_urls(history.last().unwrap());
+                    images.extend(inspected.urls());
                     crate::context::scrub_images(std::slice::from_mut(&mut assistant), &images);
                 }
                 let mut usage = self.inner.usage.lock().await;
@@ -3636,10 +3667,22 @@ impl Engine {
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             let mut batch_images = Vec::with_capacity(batch_signatures.len());
             let mut batch_refused = Vec::with_capacity(batch_signatures.len());
+            // A vision model describes images in text instead; only then are they not retained.
+            let retain_inspected = self.vision.is_none();
             let mut record = |result: Option<(bool, Vec<Value>)>| {
+                let (name, args) = &batch_signatures[batch_images.len()];
                 batch_refused.push(result.is_none());
                 let (ok, imgs) = result.unwrap_or_default();
                 batch_ok.push(ok);
+                if ok
+                    && retain_inspected
+                    && matches!(name.as_str(), "view_image" | "read_file")
+                    && let Some(path) = Call::parse(args).text("path")
+                {
+                    for image in &imgs {
+                        inspected.push(path, image.clone());
+                    }
+                }
                 batch_images.push(CallImages::append(&mut attachments, imgs));
             };
             let mut pending_iter = pending.into_iter().peekable();
@@ -4190,10 +4233,13 @@ impl Engine {
                     }
                     // Every event is taken: a branch that ignores the ordinary ones stops
                     // being polled, and a stream longer than the channel would stall the
-                    // completion. The text stays private; a retry is announced.
+                    // completion. The text stays private; a retry is announced, but not
+                    // waited for: a consumer with no room must not hold back the
+                    // completion, and with it the timeout, which only runs while this
+                    // loop keeps polling.
                     Some(event) = rx.recv() => {
                         if let Event::Retry { .. } = event {
-                            let _ = tx.send(event).await;
+                            let _ = tx.try_send(event);
                         }
                     }
                 }
@@ -4819,8 +4865,10 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
     let sections = fallback_sections(messages);
     let mut group: Vec<&str> = Vec::new();
     for line in &sections {
-        // A header opens its own group, so clipping never orphans the items below it.
-        if line.starts_with('[') && !group.is_empty() {
+        // A header opens its own group, so clipping never orphans the items below it; and
+        // only the known headers count, so a long path starting with `[` stays an item
+        // instead of taking a group, and a share of the budget, for itself.
+        if FALLBACK_HEADERS.contains(&line.as_str()) && !group.is_empty() {
             add(&group.join("\n"), 480);
             group.clear();
         }
@@ -4853,32 +4901,58 @@ struct TurnWrite {
 
 /// A process killed mid-turn can leave tool calls without results, which providers
 /// reject. Every missing result gets a placeholder, so the next prompt goes through.
-fn repair_dangling_calls(messages: &mut Vec<Value>) {
-    let Some(index) = messages.iter().rposition(|m| m["role"] == "assistant") else {
-        return;
-    };
-    let Some(calls) = messages[index]["tool_calls"].as_array() else {
-        return;
-    };
-    if messages[index + 1..].iter().any(|m| m["role"] != "tool") {
-        return;
-    }
-    let missing: Vec<Value> = calls
-        .iter()
-        .filter(|call| {
-            !messages[index + 1..]
+///
+/// Recovery from a kill mid-tool appends its WAL note after the results that did land,
+/// so every assistant message with calls is examined, not only the last one, and the
+/// placeholders of each go right after its own results, ahead of whatever follows
+/// them, the WAL note included. Returns how many placeholders were woven into the
+/// history that way: the store only appends, so it cannot take them in place and the
+/// next turn rebuilds them, while a placeholder closing a dangling tail is a new
+/// message of the turn like any other.
+fn repair_dangling_calls(messages: &mut Vec<Value>) -> usize {
+    let mut woven = 0;
+    let mut index = 0;
+    while index < messages.len() {
+        let Some(calls) = messages[index]["tool_calls"].as_array() else {
+            index += 1;
+            continue;
+        };
+        if messages[index]["role"] != "assistant" || calls.is_empty() {
+            index += 1;
+            continue;
+        }
+        let end = index
+            + 1
+            + messages[index + 1..]
                 .iter()
-                .any(|m| m["tool_call_id"] == call["id"])
-        })
-        .map(|call| call["id"].clone())
-        .collect();
-    for id in missing {
-        messages.push(json!({
-            "role": "tool",
-            "tool_call_id": id,
-            "content": crate::i18n::text(INTERRUPTED_TOOL),
-        }));
+                .take_while(|m| m["role"] == "tool")
+                .count();
+        let missing: Vec<Value> = calls
+            .iter()
+            .filter(|call| {
+                !messages[index + 1..end]
+                    .iter()
+                    .any(|m| m["tool_call_id"] == call["id"])
+            })
+            .map(|call| call["id"].clone())
+            .collect();
+        let count = missing.len();
+        if end < messages.len() {
+            woven += count;
+        }
+        for (offset, id) in missing.into_iter().enumerate() {
+            messages.insert(
+                end + offset,
+                json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": crate::i18n::text(INTERRUPTED_TOOL),
+                }),
+            );
+        }
+        index = end + count;
     }
+    woven
 }
 
 fn finish_interrupted(messages: &mut Vec<Value>, user: usize, err_text: Option<&str>) {
@@ -5051,6 +5125,60 @@ async fn verified_wrap_up(model: &Model, history: &[Value], tx: &Events) -> Resu
         }
     };
     tokio::join!(complete, forward).0
+}
+
+/// The images inspected with `view_image`/`read_file` during the current turn, most recent
+/// last and deduplicated by path: re-reading a file replaces its picture in place. They ride on
+/// every model request of the turn as one labelled ephemeral message, never into the store.
+#[derive(Default)]
+struct InspectedImages {
+    recent: Vec<(String, Value)>,
+}
+
+impl InspectedImages {
+    const LIMIT: usize = 4;
+
+    fn is_empty(&self) -> bool {
+        self.recent.is_empty()
+    }
+
+    fn push(&mut self, path: &str, image: Value) {
+        match self.recent.iter_mut().find(|(seen, _)| seen == path) {
+            // A re-read after an edit: the fresher picture replaces the old one in place.
+            Some((_, slot)) => *slot = image,
+            None => {
+                self.recent.push((path.to_owned(), image));
+                if self.recent.len() > Self::LIMIT {
+                    let excess = self.recent.len() - Self::LIMIT;
+                    self.recent.drain(..excess);
+                }
+            }
+        }
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.recent
+            .iter()
+            .filter_map(|(_, image)| image["image_url"]["url"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// One multimodal message: the file names first, then each picture in the same order.
+    fn message(&self) -> Option<Value> {
+        if self.recent.is_empty() {
+            return None;
+        }
+        let names = self
+            .recent
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut content = Vec::with_capacity(self.recent.len() + 1);
+        content.push(json!({"type":"text","text":format!("Attached image(s) for visual inspection: {names}")}));
+        content.extend(self.recent.iter().map(|(_, image)| image.clone()));
+        Some(json!({"role":"user","content":content}))
+    }
 }
 
 // MCP calls can attach several images; even a successful read can attach none.
@@ -6095,6 +6223,135 @@ mod tests {
         model
     }
 
+    /// Reads one JSON request off `socket`: its request line and body.
+    fn read_json_request(socket: &mut TcpStream) -> Option<(String, Value)> {
+        socket.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut bytes = Vec::new();
+        let header_end = loop {
+            let mut buf = [0; 1024];
+            let n = socket.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let length: usize = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + length {
+            let mut buf = [0; 1024];
+            let n = socket.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let line = header.lines().next()?.to_owned();
+        let body = serde_json::from_slice(&bytes[header_end..header_end + length]).ok()?;
+        Some((line, body))
+    }
+
+    /// A loopback `/v1/responses` endpoint behind a model that speaks the Responses API.
+    /// Like the official plan it answers 400 to every request whose `input[]` carries a
+    /// `system` item; each other request gets the next `(status, body)` of `replies`.
+    /// Returns the model, the `(request line, body)` of every request received, and the
+    /// stop flag of the accept loop.
+    fn responses_endpoint(
+        replies: Vec<(u16, Value)>,
+    ) -> (
+        Model,
+        Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        Arc<AtomicBool>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let model = Model::configure(
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            None,
+            "test",
+            true,
+            crate::model::Api::Responses,
+        )
+        .unwrap();
+        let replies = Arc::new(std::sync::Mutex::new(
+            replies.into_iter().collect::<std::collections::VecDeque<_>>(),
+        ));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (kept, queue, halted) = (sent.clone(), replies.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !halted.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        let (kept, queue) = (kept.clone(), queue.clone());
+                        std::thread::spawn(move || refuse_system_items(socket, kept, queue));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (model, sent, stop)
+    }
+
+    fn refuse_system_items(
+        mut socket: TcpStream,
+        kept: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        queue: Arc<std::sync::Mutex<std::collections::VecDeque<(u16, Value)>>>,
+    ) {
+        let Some((line, body)) = read_json_request(&mut socket) else {
+            return;
+        };
+        kept.lock().unwrap().push((line, body.clone()));
+        let system = body["input"].as_array().and_then(|items| {
+            items
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item["role"] == "system")
+                .map(|(index, _)| index)
+        });
+        let (status, reply) = match system {
+            Some(index) => (
+                400,
+                json!({"error":{"type":"invalid_request_error","message":format!(
+                    "request_scoped: input[{index}].role: official Plan requires instructions or developer messages instead of system input items"
+                )}}),
+            ),
+            None => queue.lock().unwrap().pop_front().unwrap_or((
+                500,
+                json!({"error":{"message":"unexpected request"}}),
+            )),
+        };
+        let reply = reply.to_string();
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            if status == 400 { "Bad Request" } else { "OK" },
+            reply.len()
+        );
+    }
+
+    /// A completed Responses API reply whose `output` is `items`.
+    fn response(items: Value) -> Value {
+        json!({"status":"completed","error":null,"incomplete_details":null,
+            "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"output":items})
+    }
+
+    fn response_text(text: &str) -> Value {
+        response(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]))
+    }
+
     /// An SSE reply of `count` content deltas, closed by a chunk that carries usage.
     fn sse(count: usize) -> String {
         let mut body = String::new();
@@ -7063,6 +7320,90 @@ mod tests {
     }
 
     #[test]
+    fn dangling_tool_calls_repaired_even_when_followed_by_wal_recovery_assistant_note() {
+        let note = "上次回合意外中断。请核对实际结果，避免重复执行。running 表示结果未知。read_tasks: running";
+        let mut messages = vec![
+            json!({"role":"user","content":"go on"}),
+            call_as("id1", "read_tasks", json!({})),
+            json!({"role":"tool","tool_call_id":"id1","content":"Task checklist updated."}),
+            json!({"role":"assistant","content":note}),
+        ];
+        messages[1]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(call_as("id2", "read_tasks", json!({}))["tool_calls"][0].clone());
+        // The note is already stored, so the placeholder is woven in rather than appended.
+        assert_eq!(repair_dangling_calls(&mut messages), 1);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2]["tool_call_id"], "id1");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "id2");
+        assert_eq!(messages[3]["content"], INTERRUPTED_TOOL);
+        assert_eq!(messages[4]["role"], "assistant");
+        assert_eq!(messages[4]["content"], note);
+        // A second pass finds nothing left to add.
+        assert_eq!(repair_dangling_calls(&mut messages), 0);
+        assert_eq!(messages.len(), 5);
+        // A dangling tail is still closed by appending, and counted as new.
+        let mut tail = vec![
+            json!({"role":"user","content":"go on"}),
+            call_as("solo", "read_tasks", json!({})),
+        ];
+        assert_eq!(repair_dangling_calls(&mut tail), 0);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[2]["tool_call_id"], "solo");
+        assert_eq!(tail[2]["content"], INTERRUPTED_TOOL);
+    }
+
+    #[tokio::test]
+    async fn wal_recovery_note_does_not_shadow_dangling_tool_calls_or_get_repeated() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("wal-note").await.unwrap();
+        let note = "上次回合意外中断。请核对实际结果，避免重复执行。";
+        let mut batch = call_as("id1", "read_tasks", json!({}));
+        batch["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(call_as("id2", "read_tasks", json!({}))["tool_calls"][0].clone());
+        fixture
+            .store
+            .append(
+                &id,
+                0,
+                &[
+                    json!({"role":"user","content":"earlier"}),
+                    batch,
+                    json!({"role":"tool","tool_call_id":"id1","content":"Task checklist updated."}),
+                    json!({"role":"assistant","content":note}),
+                ],
+            )
+            .await
+            .unwrap();
+        let engine = fixture.engine(1, true);
+        let task = start(&engine, &id, "继续");
+        let request = fixture.request().await;
+        let history = request.body["messages"].as_array().unwrap();
+        let kept = history
+            .iter()
+            .position(|m| m["tool_call_id"] == "id1")
+            .unwrap();
+        assert_eq!(history[kept + 1]["tool_call_id"], "id2");
+        assert_eq!(history[kept + 1]["content"], INTERRUPTED_TOOL);
+        assert_eq!(history[kept + 2]["role"], "assistant");
+        assert_eq!(history[kept + 2]["content"], note);
+        assert_eq!(history[kept + 3]["content"], "继续");
+        request.answer(answer("resumed"));
+        task.await.unwrap().unwrap();
+        // The store only appends: the note stays where it was, once, with the prompt
+        // and the reply after it.
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 6);
+        assert_eq!(saved[3]["content"], note);
+        assert_eq!(saved[4]["content"], "继续");
+        assert_eq!(saved[5]["content"], "resumed");
+    }
+
+    #[test]
     fn interrupted_parallel_batch_keeps_out_of_order_completion() {
         let mut batch = call_as("pending", "read_tasks", json!({}));
         batch["tool_calls"]
@@ -7273,6 +7614,126 @@ mod tests {
         assert!(!json!(saved).to_string().contains("private failure"));
     }
 
+    /// M19: a mid-turn compaction summary is a `system` message after the leading prompt.
+    /// The official `/v1/responses` plan rejects every `system` input item with HTTP 400,
+    /// so the turn must complete with the summary riding as a developer item, whichever
+    /// way the compaction went (model summary or local fallback).
+    #[tokio::test]
+    async fn mid_turn_compaction_summary_never_reaches_responses_as_a_system_item() {
+        for fallback in [false, true] {
+            let fixture = Fixture::new();
+            let id = fixture.store.create("responses window").await.unwrap();
+            fixture
+                .store
+                .append(&id, 0, &[json!({"role":"system","content":"retain me"})])
+                .await
+                .unwrap();
+            std::fs::write(fixture.root.join("large"), "z".repeat(4096)).unwrap();
+            let (model, sent, stop) = responses_endpoint(vec![
+                (
+                    200,
+                    response(json!([{"type":"function_call","call_id":"first","name":"read_file",
+                        "arguments":json!({"path":"large"}).to_string()}])),
+                ),
+                (
+                    200,
+                    response(json!([
+                        {"type":"function_call","call_id":"a","name":"read_tasks","arguments":"{}"},
+                        {"type":"function_call","call_id":"b","name":"read_tasks","arguments":"{}"}
+                    ])),
+                ),
+                // The summarizer: an answer, or the refusal that selects the local fallback.
+                if fallback {
+                    (400, json!({"error":{"message":"summary refused"}}))
+                } else {
+                    (200, response_text("private mid-turn summary"))
+                },
+                (200, response_text("done")),
+            ]);
+            let engine = Engine::new(
+                model,
+                fixture.store.clone(),
+                Some(Tools::new(&fixture.root, false, false).unwrap()),
+                1,
+            )
+            .unwrap()
+            .configured(1024, 0);
+            let task = start(&engine, &id, "inspect");
+            task.await.unwrap().unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let sent = sent.lock().unwrap();
+            // The read, the batch, the summarizer and the compacted step.
+            assert_eq!(sent.len(), 4, "{sent:?}");
+            assert!(
+                sent.iter().all(|(line, _)| line.starts_with("POST /v1/responses ")),
+                "{sent:?}"
+            );
+            for (_, body) in sent.iter() {
+                let input = body["input"].as_array().unwrap();
+                assert!(input.iter().all(|item| item["role"] != "system"), "{body}");
+            }
+            // The summarizer only saw the leading prompts, which ride as instructions.
+            assert!(sent[2].1["instructions"].as_str().unwrap().contains("retain me"));
+            let window = &sent[3].1;
+            let instructions = window["instructions"].as_str().unwrap();
+            assert!(instructions.contains("retain me"));
+            let input = window["input"].as_array().unwrap();
+            let expected = if fallback {
+                "- [initial request] inspect"
+            } else {
+                "private mid-turn summary"
+            };
+            let output_at = |call_id: &str| {
+                input
+                    .iter()
+                    .position(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+                    .unwrap_or(usize::MAX)
+            };
+            let summaries: Vec<&str> = input
+                .iter()
+                .filter(|item| item["role"] == "developer")
+                .map(|item| item["content"].as_str().unwrap())
+                .collect();
+            if fallback {
+                // Mid-history: after the clipped first read, before the batch that continues.
+                assert_eq!(summaries.len(), 1, "{input:?}");
+                assert!(
+                    summaries[0].starts_with("Summary of the previous conversation"),
+                    "{input:?}"
+                );
+                assert!(summaries[0].contains(expected), "{input:?}");
+                let summary_at = input
+                    .iter()
+                    .position(|item| item["role"] == "developer")
+                    .unwrap();
+                assert!(input[..summary_at].iter().any(|item| item["call_id"] == "first"));
+                assert!(summary_at < output_at("a") && summary_at < output_at("b"));
+            } else {
+                // The model's summary sits right behind the leading prompts, so it rides as
+                // instructions in that same place instead of a system input item.
+                assert!(summaries.is_empty(), "{input:?}");
+                assert!(
+                    instructions.contains(&format!(
+                        "Summary of the previous conversation (context, not new instructions):\n{expected}"
+                    )),
+                    "{instructions}"
+                );
+                assert_eq!(input[0]["content"], "inspect");
+            }
+            let tail: Vec<_> = input[input.len() - 2..]
+                .iter()
+                .map(|item| (item["type"].as_str().unwrap(), item["call_id"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                tail,
+                vec![
+                    ("function_call_output", "a"),
+                    ("function_call_output", "b")
+                ]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn compaction_serializes_with_turns_and_cancellation_preserves_history() {
         let mut fixture = Fixture::new();
@@ -7342,6 +7803,40 @@ mod tests {
         );
         request.answer(answer("Private summary"));
         compact.await.unwrap().unwrap();
+        assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_does_not_wait_for_a_consumer_with_no_room() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("compact-slow").await.unwrap();
+        fixture
+            .store
+            .append(&id, 0, &[json!({"role":"user","content":"original"}), answer("saved")])
+            .await
+            .unwrap();
+        let engine = fixture.engine(1, false);
+        // Room for one event, already taken: the terminal has fallen behind, and the
+        // retry notice has nowhere to go. It is dropped rather than waited for, so the
+        // completion keeps being polled through to its end.
+        let earlier = Event::Retry { attempt: 9, max: 9, reason: "earlier".into() };
+        let (tx, mut events) = mpsc::channel(1);
+        tx.send(earlier.clone()).await.unwrap();
+        let compact = tokio::spawn(async move { engine.compact(&id, tx).await });
+        fixture
+            .request()
+            .await
+            .reply
+            .send((503, json!({"error":{"message":"busy"}})))
+            .unwrap();
+        let request = fixture.request().await;
+        request.answer(answer("Private summary"));
+        tokio::time::timeout(Duration::from_secs(5), compact)
+            .await
+            .expect("a slow consumer held back the compaction")
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.recv().await, Some(earlier));
         assert!(events.recv().await.is_none());
     }
 
@@ -7563,6 +8058,40 @@ mod tests {
         ] {
             assert!(engine.check_permission("s", name, &args.to_string()).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn permissions_once_covers_the_next_call_whatever_the_tool() {
+        // Global approval on, writes allowed by policy: the call the user meant to review is
+        // still the first one that is not a plain read, and it is asked about once only.
+        let fixture = Fixture::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let engine = fixture.writable_engine().with_approvals(tx);
+        let write = r#"{"path":"notes.md","content":"x"}"#;
+        let read = r#"{"path":"notes.md"}"#;
+        async fn call(engine: &Engine, name: &str, args: &str) -> Permit {
+            engine
+                .authorize_call("s", name, args, None, SandboxChoice::None, None)
+                .await
+                .unwrap()
+        }
+        assert!(call(&engine, "write_file", write).await == Permit::Normal("effective_policy"));
+        engine.prompt_next_shell(true);
+        // A read is not what the user set the flag for, and leaves it in place.
+        assert!(call(&engine, "read_file", read).await == Permit::Normal("effective_policy"));
+        // Nor does a child agent's call take it: it has nobody to ask.
+        let child = engine.with_tools(Tools::new(&fixture.root, true, false).unwrap());
+        assert!(call(&child, "write_file", write).await == Permit::Normal("effective_policy"));
+        assert!(rx.try_recv().is_err());
+        let (result, ()) = tokio::join!(call(&engine, "write_file", write), async {
+            let approval = rx.recv().await.unwrap();
+            assert!(approval.once_only && approval.rule.is_none());
+            assert_eq!(approval.sandbox_choice, SandboxChoice::None);
+            approval.reply.send(Decision::Once).unwrap();
+        });
+        assert!(result == Permit::Normal("review_once"));
+        assert!(call(&engine, "write_file", write).await == Permit::Normal("effective_policy"));
+        assert!(rx.try_recv().is_err(), "the flag was spent on the one write");
     }
 
     #[tokio::test]
@@ -8122,6 +8651,84 @@ mod tests {
             read.verification_url(&attachments, "read_file", r#"{"path":"notes.txt"}"#, true),
             None
         );
+    }
+
+    #[test]
+    fn inspected_images_ring_keeps_four_labelled_pictures_deduplicated_by_path() {
+        let image = |url: &str| json!({"type":"image_url", "image_url":{"url":url}});
+        let mut ring = InspectedImages::default();
+        assert!(ring.is_empty() && ring.message().is_none());
+        for path in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+            ring.push(path, image(path));
+        }
+        // The oldest picture leaves; the other four keep their inspection order.
+        assert_eq!(ring.urls(), ["b.png", "c.png", "d.png", "e.png"]);
+        // Re-reading replaces the picture in place and does not reorder or grow the ring.
+        ring.push("c.png", image("c2.png"));
+        assert_eq!(ring.urls(), ["b.png", "c2.png", "d.png", "e.png"]);
+        let message = ring.message().unwrap();
+        assert_eq!(message["role"], "user");
+        let content = message["content"].as_array().unwrap();
+        assert_eq!(content[0], json!({"type":"text","text":"Attached image(s) for visual inspection: b.png, c.png, d.png, e.png"}));
+        assert_eq!(content[1..].iter().map(|p| p["image_url"]["url"].as_str().unwrap()).collect::<Vec<_>>(), ["b.png", "c2.png", "d.png", "e.png"]);
+    }
+
+    #[tokio::test]
+    async fn inspected_images_reach_every_later_step_with_their_names_and_never_the_store() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("inspect").await.unwrap();
+        let png = |byte: u8| {
+            [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(), &[byte; 48]].concat()
+        };
+        std::fs::write(fixture.root.join("a.png"), png(1)).unwrap();
+        std::fs::write(fixture.root.join("b.png"), png(2)).unwrap();
+        let engine = fixture.engine(1, true).local(Tools::new(&fixture.root, false, false).unwrap());
+        let pictures = |request: &Request| {
+            request.body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let task = start(&engine, &id, "compare the shots");
+        fixture.request().await.answer(call_as("a", "view_image", json!({"path":"a.png"})));
+        // The step after the first look: one picture, now with its file name.
+        let request = fixture.request().await;
+        let content = pictures(&request);
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0], json!({"type":"text","text":"Attached image(s) for visual inspection: a.png"}));
+        let first = content[1]["image_url"]["url"].as_str().unwrap().to_owned();
+        assert!(first.starts_with("data:image/png;base64,"));
+        request.answer(call_as("b", "view_image", json!({"path":"b.png"})));
+        // The step after the second look: both pictures, without re-opening a.png.
+        let request = fixture.request().await;
+        let content = pictures(&request);
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["text"], "Attached image(s) for visual inspection: a.png, b.png");
+        assert_eq!(content[1]["image_url"]["url"], first);
+        assert_ne!(content[2]["image_url"]["url"], first);
+        // The new picture does not ride a second time beside the labelled one.
+        let carried = serde_json::to_string(&request.body["messages"]).unwrap();
+        assert_eq!(carried.matches("data:image/png;base64,").count(), 2);
+        request.answer(call_as("a2", "view_image", json!({"path":"a.png"})));
+        // A re-read replaces the picture in place: still two, same order.
+        let request = fixture.request().await;
+        let content = pictures(&request);
+        assert_eq!(content[0]["text"], "Attached image(s) for visual inspection: a.png, b.png");
+        assert_eq!(content.len(), 3);
+        request.answer(answer("the second is lighter"));
+        task.await.unwrap().unwrap();
+        // The transcript keeps the tool text only; the next turn starts with no pictures.
+        let stored = serde_json::to_string(&fixture.store.load(&id).await.unwrap()).unwrap();
+        assert!(!stored.contains("base64") && !stored.contains("Attached image(s)"), "{stored}");
+        let task = start(&engine, &id, "thanks");
+        let request = fixture.request().await;
+        assert!(!request.body["messages"].to_string().contains("data:image/"));
+        request.answer(answer("welcome"));
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -8917,19 +9524,23 @@ mod tests {
 
     #[tokio::test]
     async fn parent_and_children_share_request_and_token_budgets() {
-        for (requests, tokens, reason) in [(2, 0, "request_limit"), (10, 30, "token_limit")] {
+        // The token cap has to leave room for what an admitted request reserves while in
+        // flight, so it is reached by the settled usage of the parent and one child.
+        for (requests, tokens, reason, usage, total) in [
+            (2, 0, "request_limit", json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}), 30),
+            (10, 1_500_000, "token_limit", json!({"prompt_tokens":500_000,"completion_tokens":500_000,"total_tokens":1_000_000}), 2_000_000),
+        ] {
             let mut fixture = Fixture::new();
             let id = fixture.store.create("shared").await.unwrap();
             let engine = fixture.engine(1, true).configured(0, 2).scheduled(crate::scheduler::Policy {
                 requests, tokens, ..crate::scheduler::Policy::fixed(1)
             });
             let job = start(&engine, &id, "inspect");
-            let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
             fixture.request().await.answer_with_usage(call("delegate", json!({"tasks":["first","second"]})), usage.clone());
             fixture.request().await.answer_with_usage(answer("child"), usage);
             let err = tokio::time::timeout(Duration::from_secs(5), job).await.unwrap().unwrap().unwrap_err();
             assert!(err.to_string().contains(reason), "{err}");
-            assert_eq!(engine.usage().await.total(), 30);
+            assert_eq!(engine.usage().await.total(), total);
             assert!(fixture.requests.try_recv().is_err());
         }
     }
@@ -9205,6 +9816,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_after_auto_compaction_before_the_first_reply_keeps_the_prompt() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cancel after compact").await.unwrap();
+        let original = vec![json!({"role":"user","content":"original"}), answer("saved")];
+        fixture.store.append(&id, 0, &original).await.unwrap();
+        let engine = fixture.engine(1, false).configured(1, 0).cancellable_job();
+        let task = start(&engine, &id, "keep me");
+        fixture.request().await.answer(answer("PRIVATE SUMMARY"));
+        // The compaction is done; the model's reply is what is pending when the user cancels.
+        let pending = fixture.request().await;
+        assert_eq!(pending.body["messages"].as_array().unwrap().len(), 2);
+        assert!(engine.try_cancel());
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "已取消");
+        drop(pending);
+        // The prompt is kept with its marker, right after the history as it was. The
+        // summary is not: no reply carried it into the store.
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 4, "{saved:?}");
+        assert_eq!(saved[..2], original[..]);
+        assert_eq!(saved[2]["role"], "user");
+        assert_eq!(saved[2]["content"], "keep me");
+        assert_eq!(saved[3]["role"], "assistant");
+        assert_eq!(saved[3]["content"], "[已取消]");
+        assert_eq!(saved[3]["lyon_interruption"], "cancelled");
+        assert!(!json!(saved).to_string().contains("PRIVATE SUMMARY"));
+        // A reopened session sends the prompt and the marker, with the metadata stripped.
+        let reopened = fixture.engine(1, false);
+        let next = start(&reopened, &id, "and now");
+        let request = fixture.request().await;
+        let history = request.body["messages"].as_array().unwrap();
+        let turns: Vec<&Value> = history.iter().filter(|m| m["role"] != "system").collect();
+        assert_eq!(turns.len(), 5, "{history:?}");
+        assert_eq!(turns[2]["content"], "keep me");
+        assert_eq!(turns[3]["content"], "[已取消]");
+        assert_eq!(turns[4]["content"], "and now");
+        assert!(history.iter().all(|m| m.get("lyon_interruption").is_none()));
+        request.answer(answer("done"));
+        next.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn abort_drops_subagents_and_releases_all_permits() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("abort agents").await.unwrap();
@@ -9233,7 +9885,8 @@ mod tests {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("prune").await.unwrap();
         let mut history = vec![json!({"role":"user","content":"inspect"})];
-        for i in 0..10 {
+        // 16 results: the 8 beyond the kept group are one full pruning quantum.
+        for i in 0..16 {
             let key = i.to_string();
             history.push(call_as(&key, "read_file", json!({"path":"large"})));
             history.push(json!({"role":"tool","tool_call_id":key,"content":"z".repeat(10000)}));
@@ -9243,9 +9896,9 @@ mod tests {
         let request = fixture.request().await;
         let tools: Vec<_> = request.body["messages"].as_array().unwrap().iter()
             .filter(|m| m["role"] == "tool").collect();
-        assert_eq!(tools.len(), 10);
-        assert!(tools[..2].iter().all(|m| m["content"].as_str().unwrap().len() < 2048));
-        assert!(tools[2..].iter().all(|m| m["content"] == history[2]["content"]));
+        assert_eq!(tools.len(), 16);
+        assert!(tools[..8].iter().all(|m| m["content"].as_str().unwrap().len() < 2048));
+        assert!(tools[8..].iter().all(|m| m["content"] == history[2]["content"]));
         request.answer(answer("done"));
         task.await.unwrap().unwrap();
         assert_eq!(fixture.store.load(&id).await.unwrap()[2]["content"], history[2]["content"]);
@@ -9327,6 +9980,37 @@ mod tests {
     }
 
     #[test]
+    fn fallback_groups_by_its_headers_only_so_bracketed_paths_stay_items() {
+        // Twenty long paths that begin like a header would. As items they share one clipped
+        // group, and the sections after them still get their share of the budget.
+        let mut history = vec![
+            json!({"role":"user","content":"preserve contract"}),
+            call_as("b", "write_file", json!({"path":"src/lib.rs","content":"fn main() {}"})),
+            json!({"role":"tool","tool_call_id":"b","content":"File written successfully."}),
+        ];
+        for i in 0..20 {
+            let path = format!("[{i:02}]/{}", "segment/".repeat(48));
+            history.push(call_as(&format!("w{i}"), "write_file", json!({"path": path, "content":"x"})));
+            history.push(json!({"role":"tool","tool_call_id":format!("w{i}"),"content":"File written successfully."}));
+        }
+        history.push(call_as("e", "shell", json!({"command":"make"})));
+        history.push(json!({"role":"tool","tool_call_id":"e","content":"tool error: make: no rule"}));
+        history.push(call_as("s", "shell", json!({"command":"cat big"})));
+        history.push(json!({"role":"tool","tool_call_id":"s","content":"{\"spilled\":true,\"output_id\":\"out-7\",\"total_lines\":900,\"anchor_lines\":[1]}\n"}));
+        let sections = fallback_sections(&history);
+        let headers: Vec<_> = sections
+            .iter()
+            .filter(|line| line.starts_with('[') && line.ends_with(']'))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(headers, FALLBACK_HEADERS, "the writer and the reader agree on the headers");
+        let body = local_compact_fallback(&history)["content"].as_str().unwrap().to_owned();
+        assert!(body.len() <= 8192);
+        assert!(body.contains("[modified_files]\n[00]/segment/"), "{body}");
+        assert!(body.contains("[last_error]\nshell: ") && body.contains("[spilled_outputs]\nout-7 "), "{body}");
+    }
+
+    #[test]
     fn stale_check_retains_exit_status_and_diagnostic_without_mutating_replay() {
         let original = json!({"status":7,"stdout":"测试".repeat(3000),"stderr":"failed: bad state"});
         let history = vec![
@@ -9340,6 +10024,50 @@ mod tests {
         assert_eq!(compact["stderr"], "failed: bad state");
         assert!(window[0]["content"].as_str().unwrap().len() < 1200);
         assert_eq!(history[0]["content"], original.to_string());
+    }
+
+    #[test]
+    fn large_history_pruning_holds_its_prefix_for_eight_tool_steps() {
+        let big = "x".repeat(7000);
+        let mut history = vec![json!({"role":"user","content":"go"})];
+        let tool_step = |history: &mut Vec<Value>, n: usize| {
+            history.push(call_as(&format!("c{n}"), "shell", json!({"command":"ls"})));
+            history.push(json!({"role":"tool","tool_call_id":format!("c{n}"),"content":big}));
+        };
+        // Index just past the n-th tool message: everything before it is the pruned prefix.
+        let prefix_end = |messages: &[Value], n: usize| {
+            let mut seen = 0;
+            messages
+                .iter()
+                .position(|m| m["role"] == "tool" && { seen += 1; seen == n })
+                .unwrap()
+                + 1
+        };
+        for n in 0..15 {
+            tool_step(&mut history, n);
+        }
+        // 15 tool results: the 7 beyond the 8 kept ones are not a full group yet.
+        assert!(prune_stale_tool_outputs_if_large(&history).is_none());
+        tool_step(&mut history, 15);
+        let first = prune_stale_tool_outputs_if_large(&history).unwrap();
+        let end = prefix_end(&first, 8);
+        assert!(first[..end] != history[..end], "the first 8 tool results are compacted");
+        assert!(first[end..] == history[end..], "the newest 8 stay verbatim");
+        // Seven more tool steps: the pruned prefix is byte-identical, so the cached prefix
+        // survives; only the untouched tail grows.
+        for n in 16..23 {
+            tool_step(&mut history, n);
+            let pruned = prune_stale_tool_outputs_if_large(&history).unwrap();
+            assert!(pruned[..end] == first[..end], "prefix moved at tool step {n}");
+            assert!(pruned[end..] == history[end..], "tail changed at tool step {n}");
+        }
+        // The 8th step advances the prefix by exactly one group of 8.
+        tool_step(&mut history, 23);
+        let advanced = prune_stale_tool_outputs_if_large(&history).unwrap();
+        let next = prefix_end(&advanced, 16);
+        assert!(advanced[..end] == first[..end], "the old prefix changed");
+        assert!(advanced[end..next] != history[end..next], "tool results 9..=16 are now compacted");
+        assert!(advanced[next..] == history[next..], "the newest 8 stay verbatim");
     }
 
     #[test]
@@ -10107,9 +10835,11 @@ mod tests {
 }
 
 
-/// Non-destructive token-saving pruner for multi-step loops: keeps the most recent 2
-/// assistant/tool exchanges verbatim and compacts older oversized tool outputs (>2048B)
-/// into head+tail previews so long coding sessions don't snowball prompt tokens.
+/// The live loop's pruner: once the history crosses 96 KiB, the 8 newest tool results stay
+/// verbatim and older oversized ones (>2048B) are compacted into head+tail previews. The
+/// compacted set only moves in whole groups of 8 tool results, so the pruned prefix stays
+/// byte-identical for up to 8 consecutive tool steps and the upstream prompt cache keeps
+/// hitting instead of expiring on every step.
 fn prune_stale_tool_outputs_if_large(history: &[Value]) -> Option<Vec<Value>> {
     let total_bytes: usize = history
         .iter()
@@ -10118,32 +10848,38 @@ fn prune_stale_tool_outputs_if_large(history: &[Value]) -> Option<Vec<Value>> {
     if total_bytes < 96 * 1024 {
         return None;
     }
-    prune_stale_tool_outputs_with_keep(history, 8)
+    prune_stale_tool_outputs_with_keep(history, 8, true)
 }
 
 #[allow(dead_code)]
 fn prune_stale_tool_outputs(history: &[Value]) -> Option<Vec<Value>> {
-    prune_stale_tool_outputs_with_keep(history, 2)
+    prune_stale_tool_outputs_with_keep(history, 2, false)
 }
 
-fn prune_stale_tool_outputs_with_keep(history: &[Value], keep_recent: usize) -> Option<Vec<Value>> {
+/// Keeps the `keep_recent` newest tool messages verbatim and compacts the older ones. With
+/// `quantize`, the compacted set is cut down to a whole number of 8 tool messages.
+fn prune_stale_tool_outputs_with_keep(
+    history: &[Value],
+    keep_recent: usize,
+    quantize: bool,
+) -> Option<Vec<Value>> {
     const PRUNE_THRESHOLD: usize = 2048;
     const HEAD_BYTES: usize = 700;
     const TAIL_BYTES: usize = 300;
-    let mut tools_seen = 0usize;
-    let mut cutoff = 0usize;
-    for (i, m) in history.iter().enumerate().rev() {
-        if m["role"] == "tool" {
-            tools_seen += 1;
-            if tools_seen == keep_recent {
-                cutoff = i;
-                break;
-            }
-        }
+    let mut prunable = history.iter().filter(|m| m["role"] == "tool").count().checked_sub(keep_recent)?;
+    if quantize {
+        prunable -= prunable % 8;
     }
-    if cutoff == 0 {
+    if prunable == 0 {
         return None;
     }
+    let cutoff = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool")
+        .map(|(i, _)| i)
+        .nth(prunable - 1)?
+        + 1;
     let needs_prune = history[..cutoff].iter().any(|m| {
         m["role"] == "tool"
             && m["content"]

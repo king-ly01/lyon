@@ -5,7 +5,7 @@ set -eu
 die() { printf 'lyon: %s\n' "$*" >&2; exit 1; }
 
 download() {
-    curl -q -gfsSL --proto "$proto" --proto-redir '=https' -o "$tmp/$1" "$url/$1"
+    curl -q -gfsSL --proto "$proto" --proto-redir '=https' --tlsv1.2 -o "$tmp/$1" "$url/$1"
 }
 
 cleanup() {
@@ -14,8 +14,11 @@ cleanup() {
 }
 
 install_lyon() {
+    harmony=
     case $(uname -s) in
         Linux) os=linux ;;
+        # HarmonyOS PC shares the Linux kernel and ABI; its libc is musl.
+        HarmonyOS|OpenHarmony|OHOS) os=linux; harmony=1 ;;
         Darwin) os=macos ;;
         *) die 'Unsupported OS' ;;
     esac
@@ -24,7 +27,24 @@ install_lyon() {
         aarch64|arm64) arch=arm64 ;;
         *) die 'Unsupported architecture' ;;
     esac
-    asset=lyon-$os-$arch.tar.gz
+    # Linux ships two archives per architecture: glibc and pure-static musl for
+    # Alpine and HarmonyOS PC. LYON_LIBC=musl|gnu forces one; otherwise detect.
+    libc=
+    if [ "$os" = linux ]; then
+        case ${LYON_LIBC:-} in
+            musl) libc=musl ;;
+            gnu) ;;
+            '')
+                if [ -n "$harmony" ] \
+                    || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; } \
+                    || { ls /lib/ld-musl-*.so.1 >/dev/null 2>&1 && ! ls /lib*/ld-linux-* >/dev/null 2>&1; }
+                then
+                    libc=musl
+                fi ;;
+            *) die 'LYON_LIBC must be musl or gnu' ;;
+        esac
+    fi
+    asset=lyon-$os-$arch${libc:+-musl}.tar.gz
     version=${LYON_VERSION:-latest}
     base=${LYON_BASE_URL:-${LYON_MIRROR:-https://github.com/king-ly01/lyon}}
     dir=${LYON_INSTALL_DIR:-$HOME/.local/bin}

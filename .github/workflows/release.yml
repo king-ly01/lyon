@@ -27,6 +27,17 @@ jobs:
             asset: lyon-linux-arm64
             archive: tar
             binary: lyon-rust
+          # Pure-static builds for Alpine, Nix and HarmonyOS PC: no glibc at runtime.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: lyon-linux-x86_64-musl
+            archive: tar
+            binary: lyon-rust
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: lyon-linux-arm64-musl
+            archive: tar
+            binary: lyon-rust
           - os: macos-15
             target: aarch64-apple-darwin
             asset: lyon-macos-arm64
@@ -50,6 +61,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # musl-tools ships `musl-gcc` for the runner's own architecture; crt-static
+      # makes the result a pure-static binary with no libc dependency at runtime.
+      - name: Pure-static musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC=musl-gcc" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: The binary reports the tagged version

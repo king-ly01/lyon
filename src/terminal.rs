@@ -55,7 +55,7 @@ fn primary(name: &str) -> bool {
 fn command_description(name: &str, original: &'static str) -> &'static str {
     use rule_book::local;
     match name {
-        "/permissions" => local("审批下一条命令 once · global on/off/status", "Prompt next command: once · global on/off/status"),
+        "/permissions" => local("审批下一条工具调用 once · global on/off/status", "Prompt next tool call: once · global on/off/status"),
         "/settings" => local("查看当前模型和生效权限", "Show current model and effective permissions"),
         "/cost" => local("查看用量统计，不计算金额", "Show usage statistics, not a billing estimate"),
         "/read" => local("本地预览文件：/read 路径", "Preview a local file: /read PATH"),
@@ -4750,10 +4750,23 @@ fn language_command_with(
         return Err(crate::t!("未知语言：{code}", code = code).into());
     };
     let label = lang.label();
+    // The confirmation speaks the language the user was reading when they typed
+    // the command, not the one just chosen: the rest of the interface follows on
+    // the next start, so a notice in the new language could be unreadable here.
+    let prev = crate::i18n::current();
+    let notice = crate::i18n::render_in(
+        prev,
+        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
+        &[],
+        &[("label", &label)],
+    );
     let saved = commit(lang);
-    line(out, &crate::t!("已切换界面语言：{label}", label = label))?;
+    line(out, &notice)?;
     if let Err(error) = saved {
-        failure(out, &crate::t!("语言保存失败：{error}", error = error))?;
+        failure(
+            out,
+            &crate::i18n::render_in(prev, "语言保存失败：{error}", &[], &[("error", &error)]),
+        )?;
     }
     Ok(())
 }
@@ -15248,7 +15261,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ja\n");
         let text = String::from_utf8(out.writer.clone()).unwrap();
         assert!(
-            text.contains("interface language switched to: ja · 日本語 (Japanese)"),
+            text.contains(
+                "UI language switched to: ja · 日本語 (Japanese). Restart Lyon to apply across the full UI."
+            ),
             "{text:?}"
         );
 
@@ -15273,10 +15288,69 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(out.writer.clone()).unwrap();
         assert!(
-            text.contains("interface language switched to: en"),
+            text.contains("UI language switched to: en"),
             "{text:?}"
         );
         assert!(text.contains("failed to save the language:"), "{text:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_command_confirms_in_the_previous_language_and_asks_for_a_restart() {
+        let root = std::env::temp_dir().join(format!("lyon-terminal-lang-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("language");
+        let mut state = State::default();
+
+        // en -> zh-CN: the commit flips the interface to zh-CN and saves it, yet the
+        // notice is English, the language the user was reading, and asks for a restart.
+        let mut committed = None;
+        let mut out = Screen::new(Vec::new(), false);
+        let mut reading = Some(crate::i18n::scoped(crate::i18n::Lang::En));
+        let mut switched = None;
+        language_command_with(&mut out, &mut state, "zh-CN", true, |lang| {
+            committed = Some(lang);
+            // What the real commit does: the interface flips before the closure returns,
+            // so the notice can only be English if the language was captured before it.
+            drop(reading.take());
+            switched = Some(crate::i18n::scoped(lang));
+            crate::platform::atomic_config(&file, format!("{}\n", lang.code()).as_bytes())
+        })
+        .unwrap();
+        assert_eq!(committed, Some(crate::i18n::Lang::ZhCn));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zh-CN\n");
+        assert_eq!(crate::i18n::current(), crate::i18n::Lang::ZhCn);
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            text.contains(
+                "UI language switched to: zh-CN · 简体中文 (Simplified Chinese). Restart Lyon to apply across the full UI."
+            ),
+            "{text:?}"
+        );
+        assert!(!text.contains("已切换界面语言"), "{text:?}");
+        drop(switched.take());
+
+        // zh-CN -> ja: the notice is Simplified Chinese, the previous language.
+        let mut out = Screen::new(Vec::new(), false);
+        let mut reading = Some(crate::i18n::scoped(crate::i18n::Lang::ZhCn));
+        language_command_with(&mut out, &mut state, "ja", true, |lang| {
+            committed = Some(lang);
+            drop(reading.take());
+            switched = Some(crate::i18n::scoped(lang));
+            crate::platform::atomic_config(&file, format!("{}\n", lang.code()).as_bytes())
+        })
+        .unwrap();
+        assert_eq!(committed, Some(crate::i18n::Lang::Ja));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ja\n");
+        assert_eq!(crate::i18n::current(), crate::i18n::Lang::Ja);
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            text.contains("已切换界面语言：ja · 日本語 (Japanese)。重启 Lyon 后全部界面生效。"),
+            "{text:?}"
+        );
+        assert!(!text.contains("インターフェース言語"), "{text:?}");
+        drop(switched.take());
         let _ = std::fs::remove_dir_all(&root);
     }
 

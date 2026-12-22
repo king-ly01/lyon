@@ -226,6 +226,15 @@ struct Target<'a> {
     descent: Vec<std::fs::File>,
 }
 
+/// A directory made for a change: the handle to its parent it was made through, and on
+/// Windows its full path, which tells what pins hold it and its ancestors in place.
+struct Created<'a> {
+    parent: Dir,
+    name: &'a str,
+    #[cfg(windows)]
+    path: std::path::PathBuf,
+}
+
 impl<'a> Target<'a> {
     fn open(root: &Path, tools: &Tools, change: &'a Change<'a>) -> Result<Self> {
         let path = &change.op.path;
@@ -286,7 +295,7 @@ impl<'a> Target<'a> {
         })
     }
 
-    fn create_missing(targets: &mut [Self], created: &mut Vec<(Dir, &'a str)>) -> Result<()> {
+    fn create_missing(targets: &mut [Self], created: &mut Vec<Created<'a>>) -> Result<()> {
         let mut steps = Vec::new();
         for (index, target) in targets.iter_mut().enumerate() {
             let depth = target.change.op.path.matches('/').count() - target.missing.len();
@@ -304,7 +313,9 @@ impl<'a> Target<'a> {
                 {
                     let parent = target.dir.reopen()?;
                     target.dir.mkdir(segment)?;
-                    created.push((parent, segment));
+                    #[cfg(windows)]
+                    let path = target.path.join(segment);
+                    created.push(Created { parent, name: segment, #[cfg(windows)] path });
                     target.dir.child(segment)?
                 }
                 Err(error) => return Err(error),
@@ -432,6 +443,32 @@ fn commit(
     Ok(())
 }
 
+/// Takes the directories made for a change back out, deepest first, through the handles
+/// they were made from, and returns what could not be removed. On Windows a directory's
+/// own pin goes just before its removal while every ancestor's stays until then: the
+/// parent is still held against being replaced under the handle the removal goes
+/// through, so a junction put in its place cannot send the removal outside the workspace.
+fn take_back(created: &[Created<'_>], targets: &mut [Target<'_>]) -> String {
+    #[cfg(not(windows))]
+    let _ = targets;
+    let mut detail = String::new();
+    for created in created.iter().rev() {
+        #[cfg(windows)]
+        {
+            let above = created.path.ancestors().count().saturating_sub(1);
+            for target in targets.iter_mut() {
+                if target.path.starts_with(&created.path) {
+                    target.descent.truncate(above);
+                }
+            }
+        }
+        if let Err(e) = created.parent.rmdir(created.name) {
+            detail.push_str(&format!("; rollback directory {}: {e}", created.name));
+        }
+    }
+    detail
+}
+
 pub(super) fn run<'a>(
     bytes: &'a [u8],
     root: &Path,
@@ -468,17 +505,7 @@ pub(super) fn run<'a>(
     let prepared = Target::create_missing(&mut targets, &mut created);
     let result = prepared.and_then(|()| commit(&targets, originals));
     if let Err(error) = result {
-        // Windows denies removal while the new directories are pinned.
-        #[cfg(windows)]
-        for target in &mut targets {
-            target.descent.clear();
-        }
-        let mut detail = String::new();
-        for (dir, name) in created.into_iter().rev() {
-            if let Err(e) = dir.rmdir(name) {
-                detail.push_str(&format!("; rollback directory {name}: {e}"));
-            }
-        }
+        let detail = take_back(&created, &mut targets);
         let error = if detail.is_empty() {
             error
         } else {
@@ -640,6 +667,55 @@ mod tests {
         assert!(result.is_err());
         assert!(!ws.0.join("added").exists());
         assert_eq!(fs::read(ws.0.join("external/blocked"))?, b"host");
+        Ok(())
+    }
+
+    /// `keep`, `keep/new` and `keep/new/deep` as `create_missing` would have recorded them.
+    fn made(base: &Path) -> Result<Vec<Created<'static>>> {
+        let root = platform::open_absolute_dir(base)?;
+        let keep = root.child("keep")?;
+        let new = keep.child("new")?;
+        Ok(vec![
+            Created { parent: root, name: "keep", #[cfg(windows)] path: base.join("keep") },
+            Created { parent: keep, name: "new", #[cfg(windows)] path: base.join("keep/new") },
+            Created { parent: new, name: "deep", #[cfg(windows)] path: base.join("keep/new/deep") },
+        ])
+    }
+
+    #[test]
+    fn take_back_removes_made_directories_deepest_first_and_reports_what_stays() -> Result<()> {
+        let ws = Workspace::new();
+        fs::create_dir_all(ws.0.join("keep/new/deep"))?;
+        let mut targets = Vec::new();
+        // Something left inside `deep` keeps it, and with it everything above it.
+        fs::write(ws.0.join("keep/new/deep/left"), b"external")?;
+        let detail = take_back(&made(&ws.0)?, &mut targets);
+        for name in ["deep", "new", "keep"] {
+            assert!(detail.contains(&format!("; rollback directory {name}: ")), "{detail}");
+        }
+        assert_eq!(fs::read(ws.0.join("keep/new/deep/left"))?, b"external");
+        // With it gone, the same rollback takes all three back out: deepest first, since
+        // any other order would leave `keep` behind with `new` still inside it.
+        fs::remove_file(ws.0.join("keep/new/deep/left"))?;
+        assert_eq!(take_back(&made(&ws.0)?, &mut targets), "");
+        assert!(!ws.0.join("keep").exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_is_held_by_its_own_pin_not_by_the_pins_on_its_ancestors() -> Result<()> {
+        // What `take_back` relies on: letting go of a directory's pin alone, under the pins
+        // on everything above it, allows exactly that directory to go.
+        let ws = Workspace::new();
+        fs::create_dir_all(ws.0.join("a/b"))?;
+        let mut pins = super::super::trial::pin_workspace(&ws.0.join("a/b"))?;
+        assert!(fs::remove_dir(ws.0.join("a/b")).is_err());
+        pins.truncate(pins.len() - 1);
+        fs::remove_dir(ws.0.join("a/b"))?;
+        assert!(fs::remove_dir(ws.0.join("a")).is_err());
+        pins.truncate(pins.len() - 1);
+        fs::remove_dir(ws.0.join("a"))?;
         Ok(())
     }
 

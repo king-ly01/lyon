@@ -503,7 +503,14 @@ mod tests {
         write!(lock, "{}", json!({"pid":12345,"started_at":42,"prompt":"secret"}))?;
         assert_eq!(list_at(&root)?, json!([{"run_id":ID,"status":"running","started_at":42}]));
         drop(lock);
-        assert_eq!(list_at(&root)?, json!([{"run_id":ID,"status":"ended","started_at":42}]));
+        // A fork in another test thread can keep a copy of the closed descriptor until its exec.
+        let mut rows = Value::Null;
+        for _ in 0..100 {
+            rows = list_at(&root)?;
+            if rows[0]["status"] == "ended" { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rows, json!([{"run_id":ID,"status":"ended","started_at":42}]));
         assert_eq!(cancel_at(&root, ID)?, "already_ended");
         assert!(cancel_at(&root, &ID.to_uppercase()).is_err());
         std::fs::set_permissions(root.join("runs"), std::fs::Permissions::from_mode(0o755))?;

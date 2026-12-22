@@ -59,7 +59,7 @@ cargo test --locked
 ./target/release/lyon-rust inline
 ```
 
-从 Releases 获取：五个归档 `lyon-linux-arm64.tar.gz`、`lyon-linux-x86_64.tar.gz`、`lyon-macos-arm64.tar.gz`、`lyon-macos-x86_64.tar.gz`、`lyon-windows-x86_64.zip`（内含 `lyon.exe`），以及合并的 `SHA256SUMS`，用 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）校验。tag `v*` 或手动触发 `.github/workflows/release.yml` 构建。
+从 Releases 获取：七个归档 `lyon-linux-arm64.tar.gz`、`lyon-linux-arm64-musl.tar.gz`、`lyon-linux-x86_64.tar.gz`、`lyon-linux-x86_64-musl.tar.gz`、`lyon-macos-arm64.tar.gz`、`lyon-macos-x86_64.tar.gz`、`lyon-windows-x86_64.zip`（内含 `lyon.exe`；`-musl` 为 Alpine、HarmonyOS PC 等纯静态环境的 Linux 构建），以及合并的 `SHA256SUMS`，用 `sha256sum -c SHA256SUMS`（macOS 用 `shasum -a 256 -c SHA256SUMS`）校验。tag `v*` 或手动触发 `.github/workflows/release.yml` 构建。
 
 从源码构建：Linux/macOS 执行 `cargo build --release --locked`，产物为 `./target/release/lyon-rust`；Windows PowerShell 执行同一命令，产物为 `.\target\release\lyon-rust.exe`。macOS 需要 Xcode 命令行工具，Windows 需要 MSVC Build Tools（依赖里的 `ring` 编译 C 代码）。Linux 上交叉检查其他平台：`rustup target add x86_64-pc-windows-gnu` 后 `cargo check --target x86_64-pc-windows-gnu`；在 Mac 上 `cargo check --target x86_64-apple-darwin`。
 
@@ -299,7 +299,7 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 
 启动前设置 `LYON_SHELL_NETWORK=deny` 可限制命令及其子进程，即便选择 `5` 或 `off` 也保留此限制。Linux x86-64、ARM64 用 seccomp 阻止新建套接字和连接本机 Unix 域服务，保留内部 `socketpair`。启动时用 `close_range(CLOEXEC)` 隔离额外描述符；标准输入输出或错误流为套接字时拒绝启动。文件、管道等仍可与其他进程交换数据。macOS 使用 Seatbelt。无法实施时拒绝启动。留空或 `allow` 沿用原策略。`--runtime-info` 中 `shell_network_policy` 表示请求的策略。此选项不控制模型或 Web 工具。
 
-如果已开启自动批准或记住了命令，输入 `/permissions once`，再要求执行命令。下一条可审批的 Shell 或后台命令会先显示给你确认。`/permissions once cancel` 撤销额外询问。不会自动重跑失败的命令。计划、只读、拒绝、子代理和非交互任务不提供这个选项。
+如果已开启自动批准或记住了命令，输入 `/permissions once`，再要求执行命令。下一次工具调用——无论是 Shell、后台命令还是文件写入——都会先显示给你确认，即使全局自动批准已开启；确认一次后该标记即消耗。`/permissions once cancel` 撤销额外询问。不会自动重跑失败的命令。计划、只读、拒绝、子代理和非交互任务不提供这个选项。
 
 `/settings`、`/status` 和 `/debug` 显示当前后端和生效策略，例如 `sandbox: landlock (workspace-write)`。`shell` 和 `background_run` 共用策略。`--allow-shell` 和 `--dangerously-skip-permissions` 不关闭沙箱。项目和会话不能放宽全局显式设置的策略。
 
@@ -321,7 +321,7 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 |---|---|
 | `--allow-read` | `read_file` 读取 UTF-8 文本，可用 `start_line`、`end_line` 指定从 1 开始的闭区间。`list_dir` 列目录。`find_files` 用 `pattern` 匹配 glob 或子串。`grep_search` 按 `query` 搜索，可传 `path` 和 `case_insensitive`。`recall_memory` 查询项目记忆。 |
 | `--allow-write` | 包含读取。`write_file` 逐级创建目录并原子写入。`edit_file` 接受一组 `target` 和 `replacement` 或最多 256 项的 `edits` 数组；依次匹配，每个目标必须唯一，任一失败则整批不写入。`remember` 保存项目记忆。 |
-| `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 60 秒，默认 10 秒。写入范围由 `sandbox` 单独控制。 |
+| `--allow-shell` | 包含读取。`shell` 以当前用户身份运行命令，环境仅设置 PATH。`timeout_secs` 范围 1 至 300 秒，默认 30 秒。写入范围由 `sandbox` 单独控制。 |
 | `--allow-web` | 包含读取。`web_fetch` 抓取公网 HTTPS 页面，`url` 必填，`max_chars` 范围 1000 至 32768，默认 8000。只接受 `https`，拒绝带用户名或密码的地址，以及回环、私网、共享地址、链路本地、组播、未指定、保留与文档网段，IPv6 只接受 2000::/3 内的全球单播，IPv4 映射、兼容与 6to4 形式按内嵌的 IPv4 判定，NAT64 和其余特殊用途网段一并拒绝）。DNS 解析结果经校验后固定到本次连接，不跟随重定向，不使用宿主代理。连接与总时限均为 15 秒，响应体最多 512 KiB，只接受文本类 Content-Type。HTML 去除注释、`script`、`style` 和其余标签，折叠空白，过滤控制字符。 |
 
 `shell` 超时后，同一轮内再次请求相同命令会被拦截，即使更换调用 ID 或调整 `timeout_secs` 也不会重跑。防重不跨轮，不识别改写后的等价命令，也不会回滚超时前已产生的副作用。

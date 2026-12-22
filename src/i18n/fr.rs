@@ -540,8 +540,8 @@ pub(super) const FR: &[Row] = &[
     ),
     ("已切换模式：{}", "mode basculé : {}"),
     (
-        "已切换界面语言：{label}",
-        "langue de l'interface changée : {label}",
+        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
+        "Langue de l'interface changée : {label}. Redémarrez Lyon pour l'appliquer à toute l'interface.",
     ),
     (
         "已创建工作树 {}（/open {} 切换目录）",

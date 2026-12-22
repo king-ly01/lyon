@@ -92,7 +92,7 @@ pub(crate) struct ImportedSession {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Connection>>,
-    audit: Arc<Mutex<Option<std::fs::File>>>,
+    audit: Arc<Mutex<Option<(std::fs::File, String)>>>,
     cwd: Arc<String>,
     /// An open handle to the store directory, the only way `pinned.json` and the
     /// project memory are reached: by name below this directory, never through a link.
@@ -274,17 +274,25 @@ impl Store {
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
         let mut writer = self.audit.lock().map_err(|_| "audit writer unavailable")?;
-        if writer.is_none() {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            #[cfg(unix)]
-            let dir = crate::platform::strict_private_dir(&self.dirfd, "execution-audit", true)?;
-            #[cfg(windows)]
-            let dir = self.dirfd.child_or_create("execution-audit")?;
-            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let name = format!("{}-{}-{seq}.jsonl", crate::log::now_ms(), std::process::id());
-            *writer = Some(dir.create_exclusive(name)?);
-        }
-        let file = writer.as_mut().unwrap();
+        // Checked before every write, not only the first: an open descriptor alone would
+        // keep recording after the directory was opened up, or the file unlinked, replaced
+        // or made readable by others, and what is appended is as sensitive as what came
+        // before. A failure here refuses the write; the caller refuses the action.
+        #[cfg(unix)]
+        let dir = crate::platform::strict_private_dir(&self.dirfd, "execution-audit", writer.is_none())?;
+        #[cfg(windows)]
+        let dir = self.dirfd.child_or_create("execution-audit")?;
+        let (file, name) = match writer.as_mut() {
+            Some(opened) => opened,
+            None => {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let name = format!("{}-{}-{seq}.jsonl", crate::log::now_ms(), std::process::id());
+                *writer = Some((dir.create_exclusive(&name)?, name));
+                writer.as_mut().unwrap()
+            }
+        };
+        crate::platform::same_private_file(&dir, name, file)?;
         if let Err(error) = file.write_all(&line).and_then(|_| file.sync_data()) {
             *writer = None;
             return Err(error.into());
@@ -976,6 +984,9 @@ mod tests {
         }
         let mut text = "head\n".repeat(90);
         text.push_str("fatal: Bearer secret123\nfatal: Bearer secret123\n");
+        // A quoted value runs past its first space: the whole of it goes, in the summary
+        // and in the spilled copy alike.
+        text.push_str("error: password=\"alpha beta gamma\"\n");
         for i in 0..30 { text.push_str(&format!("error: {i}\n")); }
         text.push_str("-----BEGIN PRIVATE KEY-----\nsecret123\n-----END PRIVATE KEY-----\n");
         text.push_str(&"tail\n".repeat(100));
@@ -984,8 +995,11 @@ mod tests {
         assert_eq!(meta["anchor_lines"].as_array().unwrap().len(), 24);
         assert_eq!(meta["anchor_lines"][1], 93);
         assert!(!summary.contains("secret123"));
+        assert!(summary.contains("password=\"[REDACTED]\""), "{summary}");
+        assert!(!summary.contains("beta gamma"), "{summary}");
         let file = tmp.0.join("tool-outputs/a/out-1.log");
         assert!(!std::fs::read_to_string(&file)?.contains("secret123"));
+        assert!(!std::fs::read_to_string(&file)?.contains("beta gamma"));
         let args = r#"{"output_id":"out-1","offset_line":91,"limit_lines":1}"#;
         let page = store.read_tool_output("a", args)?;
         assert!(page.starts_with("L91: fatal: Bearer [REDACTED]\n") && page.contains("offset_line=92"));
@@ -1041,6 +1055,42 @@ mod tests {
         let store = Store::open(&tmp.db())?;
         assert!(store.audit(&json!({"stage":"test"})).is_err());
         assert_eq!(path.metadata()?.mode() & 0o7777, 0o755);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn audit_rechecks_its_directory_and_file_before_every_write() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Temp::new();
+        let dir = tmp.0.join("execution-audit");
+        let store = Store::open(&tmp.db())?;
+        store.audit(&json!({"stage":1}))?;
+        let file = std::fs::read_dir(&dir)?.next().unwrap()?.path();
+        assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        store.audit(&json!({"stage":2}))?;
+        assert_eq!(std::fs::read_to_string(&file)?.lines().count(), 2);
+        // The file opened up: the write is refused and nothing is appended; closed again,
+        // the same file continues, as nothing was written through the open descriptor.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+        assert!(store.audit(&json!({"stage":3})).is_err());
+        assert_eq!(std::fs::read_to_string(&file)?.lines().count(), 2);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        store.audit(&json!({"stage":4}))?;
+        // The directory opened up: refused for the same reason.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        assert!(store.audit(&json!({"stage":5})).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        assert_eq!(std::fs::read_to_string(&file)?.lines().count(), 3);
+        // Moved away, or replaced under its name: refused as well, rather than appending
+        // where nobody would find it or to a file somebody else put there.
+        let moved = tmp.0.join("moved.jsonl");
+        std::fs::rename(&file, &moved)?;
+        assert!(store.audit(&json!({"stage":6})).is_err());
+        std::fs::write(&file, b"")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        assert!(store.audit(&json!({"stage":7})).is_err());
+        assert_eq!(std::fs::read_to_string(&file)?, "");
+        assert_eq!(std::fs::read_to_string(&moved)?.lines().count(), 3);
         Ok(())
     }
     impl Temp {

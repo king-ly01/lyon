@@ -58,7 +58,11 @@ pub(super) fn convert(
             Some("system") if input.is_empty() => {
                 instructions.push(content.as_str().ok_or("invalid system instructions")?);
             }
+            // A system message that is not the leading prompt (a mid-turn compaction
+            // summary) rides as a developer item: the official plan rejects every
+            // system input item with HTTP 400.
             Some(role @ ("system" | "developer" | "user")) if content.is_string() => {
+                let role = if role == "system" { "developer" } else { role };
                 input.push(json!({"role":role,"content":content}));
             }
             _ => return Err("invalid model input".into()),

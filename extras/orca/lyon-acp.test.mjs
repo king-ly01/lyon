@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, linkSync, chmodSync, statSync, symlinkSync, renameSync, copyFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, linkSync, chmodSync, statSync, symlinkSync, renameSync, copyFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -368,3 +368,34 @@ wait`)
   await delay(800)
   for (const file of ['term', 'pipe']) assert.equal(existsSync(join(cwd, file)), false)
 })
+
+test('a backend that leaves processes behind gets them stopped, in its group or not', unix, async t => {
+  // Each backend writes its result, records the PID of a sleeper it leaves behind, and
+  // exits: the sleeper holds the pipes, ignores SIGTERM, or sits in a session of its own.
+  const own = spawnSync('setsid', ['true']).status === 0
+  const { start, cwd } = fixture(t, `
+input=$(cat)
+case "$input" in
+  ignore) trap '' TERM; sleep 30 & echo $! > "$input";;
+  other) setsid sleep 30 & echo $! > "$input";;
+  *) sleep 30 & echo $! > "$input";;
+esac
+echo '{"type":"result","session":"saved","ok":true}'`)
+  for (const mode of ['plain', 'ignore', ...(own ? ['other'] : [])]) {
+    const client = await start()
+    const id = await client.open()
+    const { result, error } = await client.prompt(id, mode)
+    assert.ifError(error)
+    assert.equal(result.stopReason, 'end_turn', `${mode}: the pipes a sleeper holds must not hold the turn`)
+    const pid = Number(readFileSync(join(cwd, mode), 'utf8'))
+    for (let i = 0; i < 40 && alive(pid); i++) await delay(50)
+    assert.equal(alive(pid), false, `${mode}: the sleeper outlived the backend`)
+  }
+})
+
+function alive(pid) {
+  try { process.kill(pid, 0) }
+  catch (err) { return err.code === 'EPERM' }
+  try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z' }
+  catch { return true }
+}

@@ -19,7 +19,7 @@
 **Windows · PowerShell 5.1+ / pwsh**
 
 ```powershell
-irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
 ```
 
 **Linux · macOS**
@@ -29,6 +29,15 @@ curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
 ```
 
 The installers check downloads from [GitHub Releases](https://github.com/king-ly01/lyon/releases) against `SHA256SUMS`. Windows installs to `%USERPROFILE%\.local\bin` and updates your user PATH. On Linux and macOS, add `~/.local/bin` to PATH if prompted.
+
+**HarmonyOS PC · Linux musl (Alpine and other pure-static systems)**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
+# Or force it: ... | LYON_LIBC=musl sh
+```
+
+Each Linux architecture ships a glibc build and a pure-static musl build. The installer detects musl automatically: when `uname -s` reports `HarmonyOS` / `OpenHarmony` / `OHOS`, `ldd` reports musl, or the system has `/lib/ld-musl-*.so.1` and no glibc loader, it selects `lyon-linux-<arch>-musl.tar.gz`, which has no glibc dependency. Set `LYON_LIBC=gnu` to force the glibc build.
 
 <details>
 <summary>Mirrors, proxies, pinned versions and source builds</summary>
@@ -193,7 +202,7 @@ lyon --doctor
 | --- | --- |
 | `/connect` · `/models` | Add a connection or switch models |
 | `/doctor` · `/status` | Check the environment or inspect current state |
-| `/permissions` · `/permissions once` | Manage rules or prompt for the next eligible command |
+| `/permissions` · `/permissions once` | Manage rules or prompt for the next tool call |
 | `/copy` · `/copy 2` | Copy the latest or previous reply |
 | `/update check` · `/update` | Check for or install an update |
 | `/help /` | Browse commands and aliases |

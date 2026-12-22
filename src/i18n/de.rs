@@ -549,8 +549,8 @@ pub(super) const DE: &[Row] = &[
     ),
     ("已切换模式：{}", "Modus gewechselt: {}"),
     (
-        "已切换界面语言：{label}",
-        "Oberflächensprache gewechselt zu: {label}",
+        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
+        "Oberflächensprache gewechselt zu: {label}. Starte Lyon neu, um sie auf die gesamte Oberfläche anzuwenden.",
     ),
     (
         "已创建工作树 {}（/open {} 切换目录）",

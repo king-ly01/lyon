@@ -242,22 +242,76 @@ pub struct Spend {
     pub reads: usize,
     pub requests: usize,
     pub tokens: u64,
+    /// What the requests still in flight reserved against the token cap.
+    pub in_flight: u64,
 }
 
 #[derive(Clone)]
 pub struct Budget(pub Policy, pub Arc<Mutex<Spend>>);
 
 impl Budget {
-    pub fn request(&self) -> Result<()> {
+    /// Admits one request against the shared limits. The request is counted, and its
+    /// `estimate` is reserved against the token cap together with everything spent and
+    /// everything other requests still in flight reserved: requests that run at the
+    /// same time cannot each pass a check none of the others has reached yet, and a
+    /// request that is never answered does not spend the cap. What the provider
+    /// reports later replaces the estimate through [`Reservation::settle`].
+    pub fn request(&self, estimate: u64) -> Result<Reservation> {
         let mut spend = self.1.lock().unwrap();
         if spend.requests >= self.0.requests {
             return Err("shared request_limit reached".into());
         }
-        if self.0.tokens > 0 && spend.tokens >= self.0.tokens {
+        if self.0.tokens > 0
+            && spend
+                .tokens
+                .saturating_add(spend.in_flight)
+                .saturating_add(estimate)
+                > self.0.tokens
+        {
             return Err("shared token_limit reached".into());
         }
         spend.requests += 1;
-        Ok(())
+        spend.in_flight += estimate;
+        Ok(Reservation {
+            budget: self.clone(),
+            estimate,
+            held: true,
+        })
+    }
+}
+
+/// One admitted request's hold on the shared token budget. It is settled with the
+/// usage the provider reported; dropped without settling, as on a failed attempt, it
+/// only gives the estimate back.
+pub struct Reservation {
+    budget: Budget,
+    estimate: u64,
+    held: bool,
+}
+
+impl Reservation {
+    /// Records `usage` tokens as spent and releases the estimate.
+    pub fn settle(mut self, usage: u64) {
+        let mut spend = self.budget.1.lock().unwrap();
+        if self.held {
+            self.held = false;
+            spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+        }
+        spend.tokens = spend.tokens.saturating_add(usage);
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            let mut spend = self.budget.1.lock().unwrap();
+            spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -291,5 +345,47 @@ mod tests {
         gate.state.lock().unwrap().cooldown = None;
         gate.success();
         assert_eq!(gate.limit(), 2);
+    }
+
+    #[test]
+    fn in_flight_estimates_count_against_the_token_cap_until_settled() {
+        let budget = Budget(Policy { tokens: 1000, ..Policy::default() }, Arc::default());
+        let admitted = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| budget.request(400)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap().ok())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(admitted.len(), 2, "a third estimate would pass the cap");
+        let refused = budget.request(400).err().unwrap().to_string();
+        assert!(refused.contains("token_limit"), "{refused}");
+        {
+            let spend = budget.1.lock().unwrap();
+            assert_eq!(spend.requests, 2, "a refused request is not counted");
+            assert_eq!(spend.in_flight, 800);
+            assert_eq!(spend.tokens, 0, "nothing is spent before a reply");
+        }
+        // A failed attempt gives its estimate back without spending anything.
+        let mut held = admitted;
+        drop(held.pop());
+        assert_eq!(budget.1.lock().unwrap().in_flight, 400);
+        let last = budget.request(400).ok().unwrap();
+        last.settle(400);
+        held.remove(0).settle(400);
+        {
+            let spend = budget.1.lock().unwrap();
+            assert_eq!(spend.in_flight, 0);
+            assert_eq!(spend.tokens, 800, "the reported usage replaces the estimate");
+            assert_eq!(spend.requests, 3);
+        }
+        assert!(
+            budget.request(400).is_err(),
+            "800 spent leaves room for less than one estimate"
+        );
+        let spend = budget.1.lock().unwrap();
+        assert_eq!((spend.in_flight, spend.tokens, spend.requests), (0, 800, 3));
     }
 }

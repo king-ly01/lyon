@@ -543,8 +543,8 @@ pub(super) const ES: &[Row] = &[
     ),
     ("已切换模式：{}", "modo cambiado: {}"),
     (
-        "已切换界面语言：{label}",
-        "idioma de la interfaz cambiado a: {label}",
+        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
+        "Idioma de la interfaz cambiado a: {label}. Reinicia Lyon para aplicarlo a toda la interfaz.",
     ),
     (
         "已创建工作树 {}（/open {} 切换目录）",

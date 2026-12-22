@@ -35,6 +35,8 @@ fn middle(s:&str,n:usize)->String{
  format!("{a}…{}",&s[start..])
 }
 pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&str,mode:&str)->String{
+ // No terminal is this wide, and an unbounded one would overflow the frame's capacity.
+ let width=width.min(1024);
  let clean=|s:&str|crate::clean(s).replace(['\t','\n']," ");
  let (path,model,mode)=(clean(path),clean(model),clean(mode));
  if width<24{return format!("{}\n",clip("LYON",width))}
@@ -243,6 +245,10 @@ assert_eq!(i18n::current(),Lang::ZhCn);
 assert!(text.contains("/model  select a model"));
 assert!(text.contains("/resume  resume session"));
 assert!(!text.contains("选择模型")&&!text.contains("恢复会话"));
+}
+#[test]fn banner_survives_an_absurd_width(){
+ // An unbounded width used to overflow the frame's capacity.
+ for sigil in [false,true]{let b=banner(usize::MAX,sigil,false,false,"/tmp","model","auto");assert_eq!(b.lines().count(),if sigil{9}else{10});for l in b.lines(){assert_eq!(l.width(),1022,"{l}")}}
 }
 #[test]fn incremental_markdown(){
 let s="# 中文列已对齐\n## 宽度计算\n```rust\nfn cells() { // 中文\n  let x = 42;\n}\n```\n## 回归测试\n| 样本 | 字节数 | 显示列 | 结果 |\n|---|---:|---:|---|\n| Lyon | 4 | 4 | ✓ 通过 |\n| 中文 | 6 | 4 | ✓ 通过 |\n### 验收步骤\n> [!TIP]\n> 使用 /density compact";

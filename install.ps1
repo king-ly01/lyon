@@ -1,4 +1,4 @@
-# irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
+# [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
 & {
     $ErrorActionPreference = 'Stop'
     $version = if ($env:LYON_VERSION) { $env:LYON_VERSION } else { 'latest' }
@@ -6,10 +6,14 @@
     $installDir = if ($env:LYON_INSTALL_DIR) { $env:LYON_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($installDir)
     if ($installDir.Contains(';')) { throw 'Install directory cannot contain a semicolon' }
+    # HTTPS anywhere, or plain HTTP to this machine only; a host, and nothing before it.
+    function Test-SafeUri([uri]$candidate) {
+        $candidate.IsAbsoluteUri -and $candidate.Host -and !$candidate.UserInfo -and
+            ($candidate.Scheme -eq 'https' -or ($candidate.Scheme -eq 'http' -and $candidate.Host -in 'localhost', '127.0.0.1'))
+    }
     $asset = 'lyon-windows-x86_64.zip'
     $uri = [uri]$base
-    if (!$uri.IsAbsoluteUri -or !$uri.Host -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or
-        ($uri.Scheme -ne 'https' -and !($uri.Scheme -eq 'http' -and $uri.Host -in 'localhost','127.0.0.1'))) {
+    if (!(Test-SafeUri $uri) -or $uri.Query -or $uri.Fragment) {
         throw 'Use HTTPS or a local HTTP server on localhost or 127.0.0.1.'
     }
     if ($version -notmatch '\A[a-zA-Z0-9._+-]+\z' -or $version -in '.', '..') { throw 'Invalid release tag' }
@@ -36,7 +40,8 @@
                     if ([int]$response.StatusCode -in 301,302,303,307,308) {
                         if ($null -eq $response.Headers.Location) { throw 'Invalid download redirect' }
                         $source = [uri]::new($source, $response.Headers.Location)
-                        if ($i -ge 5 -or $source.Scheme -ne 'https') { throw 'Invalid download redirect' }
+                        # Every hop meets the same rule as the base; a CDN's signed query is fine.
+                        if ($i -ge 5 -or !(Test-SafeUri $source)) { throw 'Invalid download redirect' }
                         continue
                     }
                     $response.EnsureSuccessStatusCode() | Out-Null

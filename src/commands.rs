@@ -1733,7 +1733,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                         return Err(reason.into());
                     }
                     chat.engine.prompt_next_shell(true);
-                    return Ok("下一条 Shell 或后台命令将单独询问。5 仅本次无沙箱运行，Esc 拒绝。".into());
+                    return Ok("下一条 Shell、后台命令或其他非只读工具调用将单独询问。5 仅本次无沙箱运行，Esc 拒绝。".into());
                 }
                 ["once", "cancel"] => {
                     chat.engine.prompt_next_shell(false);

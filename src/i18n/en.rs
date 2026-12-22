@@ -513,8 +513,8 @@ pub(super) const EN: &[Row] = &[
     ),
     ("已切换模式：{}", "switched mode: {}"),
     (
-        "已切换界面语言：{label}",
-        "interface language switched to: {label}",
+        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
+        "UI language switched to: {label}. Restart Lyon to apply across the full UI.",
     ),
     (
         "已创建工作树 {}（/open {} 切换目录）",

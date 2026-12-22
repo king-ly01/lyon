@@ -205,6 +205,17 @@ pub fn render(source: &str, positional: &[&dyn Display], named: &[(&str, &dyn Di
     fill(text(source), positional, named)
 }
 
+/// [`render`] in an explicit language rather than the current one, for a message
+/// that must speak the language the user was reading before a `/language` switch.
+pub fn render_in(
+    lang: Lang,
+    source: &str,
+    positional: &[&dyn Display],
+    named: &[(&str, &dyn Display)],
+) -> String {
+    fill(lookup(lang, source), positional, named)
+}
+
 /// The filling half of [`render`], kept separate so it is testable without a
 /// translation table.
 fn fill(template: &str, positional: &[&dyn Display], named: &[(&str, &dyn Display)]) -> String {

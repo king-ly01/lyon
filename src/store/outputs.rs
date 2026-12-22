@@ -85,11 +85,6 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
             "[REDACTED]",
         ),
-        // A value named as a credential: `OPENAI_API_KEY=`, `"password":` and the like.
-        (
-            r#"(?im)((?:^|[^A-Za-z0-9])(?:api[_-]?key|key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|auth[_-]?key|token|secret|password|passwd|authorization)\b["']?[ \t]*[:=][ \t]*["']?)[^\s"',;}\]]+"#,
-            "${1}[REDACTED]",
-        ),
         // A password inside a URL.
         (
             r"(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+(@)",
@@ -99,6 +94,18 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .into_iter()
     .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
     .collect()
+});
+
+/// A value named as a credential, and what follows its `:` or `=`: `OPENAI_API_KEY=`,
+/// `"password":` and the like. A quoted value goes whole, spaces and all, up to its closing
+/// quote on the same line, or to the end of the line when it is never closed; a bracketed
+/// one, an already blanked `[REDACTED]` for one, up to its bracket; a bare one up to its
+/// first space or delimiter.
+static NAMED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?im)((?:^|[^A-Za-z0-9])(?:api[_-]?key|key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|auth[_-]?key|token|secret|password|passwd|authorization)\b["']?[ \t]*[:=][ \t]*)(?:"[^"\n]*"|'[^'\n]*'|\[[^\]\n]*\]|["'][^\n]*|[^\s"',;}\]]+)"#,
+    )
+    .unwrap()
 });
 
 /// `text` with credentials blanked: bearer and basic credentials, the keys of the
@@ -112,7 +119,29 @@ pub(crate) fn redact_output(text: &str) -> String {
             text = pattern.replace_all(&text, *replacement).into_owned();
         }
     }
+    // Last, so that what the patterns above took whole, the token after `Authorization:
+    // Bearer` for one, is not cut down to its first word with the rest left in place.
+    if NAMED_SECRET.is_match(&text) {
+        text = NAMED_SECRET.replace_all(&text, blank_named).into_owned();
+    }
     text
+}
+
+/// A named credential with its value blanked; a value that was quoted keeps its quotes.
+fn blank_named(caps: &regex::Captures<'_>) -> String {
+    let whole = caps.get(0).unwrap();
+    let text = whole.as_str();
+    let value = &text[caps.get(1).unwrap().len()..];
+    // `Authorization: Bearer` names a scheme, not a credential: the token after it was
+    // taken whole by an earlier pattern, and the scheme stays to say what went there.
+    if ["bearer", "basic", "token"].iter().any(|scheme| value.eq_ignore_ascii_case(scheme)) {
+        return text.to_owned();
+    }
+    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'');
+    match quote.filter(|c| value.len() > 1 && value.ends_with(*c)) {
+        Some(quote) => format!("{}{quote}{REDACTED}{quote}", &text[..whole.len() - value.len()]),
+        None => format!("{}{REDACTED}", &text[..whole.len() - value.len()]),
+    }
 }
 
 /// A private key block with every line of its body blanked, line for line.
@@ -564,4 +593,34 @@ fn read(store: &Store, session: &str, args: &str) -> Result<String> {
     };
     let _ = writeln!(out, "{footer}");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_output;
+
+    #[test]
+    fn a_quoted_credential_is_blanked_whole_and_redaction_stays_idempotent() {
+        for (raw, clean) in [
+            // The value runs past its first space: all of it goes, quotes and all.
+            (r#"password="alpha beta gamma""#, r#"password="[REDACTED]""#),
+            ("password='alpha beta gamma'", "password='[REDACTED]'"),
+            (r#"{"password": "alpha beta gamma", "user": "me"}"#, r#"{"password": "[REDACTED]", "user": "me"}"#),
+            (r#"api_key="sk-abcdefghijklmnopqrstuvwxyz0123""#, r#"api_key="[REDACTED]""#),
+            // Never closed on its line: to the end of that line, and no further.
+            ("password=\"alpha beta\nuser=me\n", "password=[REDACTED]\nuser=me\n"),
+            // Bare values stop where they always did; what the earlier patterns took whole
+            // is not cut down to its first word, and the scheme before it stays.
+            ("password=alpha beta", "password=[REDACTED] beta"),
+            ("Authorization: Bearer abc.def-123", "Authorization: Bearer [REDACTED]"),
+            ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [REDACTED]"),
+            ("token=eyJabcdefghijklmnop.abcdefgh.ijklmnop", "token=[REDACTED]"),
+            ("user=me", "user=me"),
+        ] {
+            let redacted = redact_output(raw);
+            assert_eq!(redacted, clean, "{raw}");
+            assert_eq!(redacted.lines().count(), raw.lines().count(), "{raw}");
+            assert_eq!(redact_output(&redacted), redacted, "{raw}: a second pass changes nothing");
+        }
+    }
 }

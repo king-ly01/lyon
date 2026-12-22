@@ -1203,6 +1203,43 @@ pub fn open_absolute(path: &Path) -> Result<File> {
     open_config(path)?.ok_or_else(|| "file does not exist".into())
 }
 
+/// What identifies a file on its volume: device and inode on Unix, volume serial and file
+/// index on Windows. Two handles name the same file exactly when these agree.
+pub(crate) fn file_key(file: &File) -> Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(raw::lock_key(file)?)
+    }
+}
+
+/// `name` below `dir` must still be the file `opened` refers to: reached again without
+/// following a link, a regular file with its single name, private to its owner on Unix,
+/// and the same file on its volume. Anything else is an error, so a log that was opened
+/// up, unlinked or replaced since it was opened is not appended to any further.
+pub(crate) fn same_private_file(dir: &Dir, name: &str, opened: &File) -> Result<()> {
+    let (current, mode) = dir
+        .open_file(name)?
+        .ok_or_else(|| format!("{name} was removed since it was opened"))?;
+    if file_key(&current)? != file_key(opened)? {
+        return Err(format!("{name} was replaced since it was opened").into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if mode.mode() & 0o777 != 0o600 {
+            return Err(format!("{name} must be private to the current user").into());
+        }
+    }
+    #[cfg(windows)]
+    let _ = mode;
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn strict_private_dir(parent: &Dir, name: &str, create: bool) -> Result<Dir> {
     let created = create && match mkdirat(parent.file(), name, Mode::RWXU) {

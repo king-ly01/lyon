@@ -318,6 +318,10 @@ const REQUEST_FAILED: &str = "model request failed";
 const CONNECT_FAILED: &str = "model request failed: connection failed (check network, proxy or TLS)";
 const CONNECT_TIMEOUT: &str = "model request failed: connection timed out";
 const HEADER_TIMEOUT: &str = "model request failed: timeout waiting for response headers";
+const STREAM_TIMEOUT: &str = "model request failed: timeout waiting for the first model delta";
+/// What a request may answer before its reply counts against the token cap; with a third
+/// of the request body it is what an admitted request reserves while in flight.
+const OUTPUT_RESERVE: u64 = 8192;
 
 fn send_error(error: reqwest::Error, idle: Duration) -> String {
     // Never format the transport error: it can include the request URL.
@@ -339,6 +343,7 @@ fn send_error(error: reqwest::Error, idle: Duration) -> String {
 pub(crate) fn switchable(text: &str) -> Option<Switch> {
     if matches!(text, REQUEST_FAILED | CONNECT_FAILED | CONNECT_TIMEOUT)
         || text.starts_with(HEADER_TIMEOUT)
+        || text.starts_with(STREAM_TIMEOUT)
     {
         return Some(Switch::Unavailable);
     }
@@ -381,6 +386,32 @@ impl fmt::Display for Status {
 }
 
 impl std::error::Error for Status {}
+
+/// The response ended before the model produced anything, so another attempt can still
+/// succeed without repeating output. `text` is what the turn ends with if every attempt
+/// ends this way; a timeout adds the idle setting to it.
+#[derive(Clone, Copy, Debug)]
+struct FirstDelta {
+    text: &'static str,
+    timeout: bool,
+}
+
+impl fmt::Display for FirstDelta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.text)
+    }
+}
+
+impl std::error::Error for FirstDelta {}
+
+/// A body that ended with nothing decoded: worth another attempt, and reported as a
+/// truncated stream if they all end this way.
+fn truncated_before_output() -> FirstDelta {
+    FirstDelta {
+        text: "truncated model stream",
+        timeout: false,
+    }
+}
 
 #[derive(Clone)]
 pub struct Model {
@@ -637,11 +668,7 @@ impl Model {
     ) -> Result<(Value, Usage)> {
         let mut slots = Vec::with_capacity(2);
         let result = self.stream_attempts(messages, tools, tx, hint, &mut slots).await;
-        if let Ok((_, usage)) = &result {
-            if let Some(budget) = &self.budget {
-                let mut spend = budget.1.lock().unwrap();
-                spend.tokens = spend.tokens.saturating_add(usage.total());
-            }
+        if result.is_ok() {
             if let Some(gate) = &self.admission { gate.success(); }
             if let Some(gate) = &self.provider { gate.success(); }
         }
@@ -708,10 +735,17 @@ impl Model {
         let mut requested;
         let mut attempt = 0;
         let mut fell_back = false;
-        let response = loop {
+        loop {
             if let Some(gate) = &self.provider { slots.push(gate.acquire().await); }
             if let Some(gate) = &self.admission { slots.push(gate.acquire().await); }
-            if let Some(budget) = &self.budget { budget.request()?; }
+            // The reservation lives until this attempt is answered: a failure gives the
+            // estimate back, a reply replaces it with the usage the provider reported.
+            let estimate = serde_json::to_vec(&body)?.len() as u64 / 3 + OUTPUT_RESERVE;
+            let reservation = self
+                .budget
+                .as_ref()
+                .map(|budget| budget.request(estimate))
+                .transpose()?;
             requested = std::time::Instant::now();
             let mut request = self.client.post(url.clone()).json(&body);
             if let Some(key) = &self.key {
@@ -744,7 +778,44 @@ impl Model {
                     self.api_fallback
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                break response;
+                // The body is read here, inside the retry loop: a 200 whose stream fails or
+                // ends before the model produced anything is worth another attempt, exactly
+                // like a request that never got its headers.
+                let result = self.read_response(response, api, key, requested, tx).await;
+                let first = result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<FirstDelta>())
+                    .copied();
+                let Some(first) = first else {
+                    let (message, usage) = result?;
+                    if let Some(reservation) = reservation {
+                        reservation.settle(usage.total());
+                    }
+                    return Ok((message, usage));
+                };
+                let text = if first.timeout {
+                    format!(
+                        "{STREAM_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)",
+                        self.idle_read_timeout.as_secs()
+                    )
+                } else {
+                    first.text.to_owned()
+                };
+                slots.clear();
+                if attempt < retry_limit {
+                    tx.send(Event::Retry {
+                        attempt: attempt + 1,
+                        max: retry_limit,
+                        reason: text,
+                    })
+                    .await
+                    .map_err(|_| "model output receiver closed")?;
+                    tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(text.into());
             }
             slots.clear();
             if status.as_u16() == 429 && let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) { gate.throttled(); }
@@ -781,7 +852,20 @@ impl Model {
                 continue;
             }
             return Err(text.into());
-        };
+        }
+    }
+
+    /// Reads a successful response to the end. A body that fails or ends before the
+    /// model produced anything is a [`FirstDelta`] error the caller may try again; every
+    /// other failure is final.
+    async fn read_response(
+        &self,
+        response: Response,
+        api: Api,
+        key: Option<&str>,
+        requested: std::time::Instant,
+        tx: &Sender<Event>,
+    ) -> Result<(Value, Usage)> {
         let is_json = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -806,7 +890,25 @@ impl Model {
             ..Decoder::default()
         };
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| "model response interrupted")?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    if decoder.emitted {
+                        return Err("model response interrupted".into());
+                    }
+                    // Never formatted: the transport error can include the request URL.
+                    let timeout = error.is_timeout();
+                    return Err(FirstDelta {
+                        text: if timeout {
+                            STREAM_TIMEOUT
+                        } else {
+                            "model response interrupted"
+                        },
+                        timeout,
+                    }
+                    .into());
+                }
+            };
             total = total
                 .checked_add(chunk.len())
                 .ok_or("model response too large")?;
@@ -852,11 +954,18 @@ impl Model {
                 }
             }
             if decoder.done {
+                if decoder.truncated() && !decoder.emitted {
+                    return Err(truncated_before_output().into());
+                }
                 let usage = decoder.usage.unwrap_or_default();
                 return decoder.finish().map(|message| (message, usage));
             }
         }
         if is_json {
+            if buffer.is_empty() {
+                // A 200 that closed without a body: nothing arrived to accept or reject.
+                return Err(truncated_before_output().into());
+            }
             let value: Value =
                 serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
             if api == Api::Responses {
@@ -899,6 +1008,9 @@ impl Model {
                 decoder.line(&buffer, tx).await?;
             }
             decoder.event(tx).await?;
+            if decoder.truncated() && !decoder.emitted {
+                return Err(truncated_before_output().into());
+            }
             let usage = decoder.usage.unwrap_or_default();
             decoder.finish().map(|message| (message, usage))
         }
@@ -1198,13 +1310,22 @@ struct Decoder<'a> {
     finished: bool,
     done: bool,
     started: bool,
+    /// Whether any output went out for this response; until then a failure can be
+    /// retried without repeating what the user already saw.
+    emitted: bool,
 }
 
 impl Decoder<'_> {
+    /// The stream ended without a `[DONE]` or a finish reason.
+    fn truncated(&self) -> bool {
+        !self.done || !self.finished
+    }
+
     async fn progress(&mut self, delta: &Value, end: bool, tx: &Sender<Event>) -> Result<()> {
         if let Some(thought) = &mut self.thought
             && let Some(part) = reasoning(delta)
         {
+            self.emitted = true;
             thought.push(part, self.credential, tx).await?;
         }
         if end && let Some(thought) = self.thought.take() {
@@ -1317,7 +1438,11 @@ impl Decoder<'_> {
                 self.text(text, tx).await?;
             }
             if let Some(calls) = delta.get("tool_calls") {
-                for part in calls.as_array().ok_or("invalid streamed tool calls")? {
+                let calls = calls.as_array().ok_or("invalid streamed tool calls")?;
+                if !calls.is_empty() {
+                    self.emitted = true;
+                }
+                for part in calls {
                     let index = part["index"]
                         .as_u64()
                         .filter(|i| *i < 128)
@@ -1353,6 +1478,7 @@ impl Decoder<'_> {
 
     async fn text(&mut self, text: &str, tx: &Sender<Event>) -> Result<()> {
         self.content.push_str(text);
+        self.emitted = true;
         if let Some(key) = self.credential.filter(|s| !s.is_empty()) {
             self.pending_text.extend(
                 text.chars()
@@ -1372,7 +1498,7 @@ impl Decoder<'_> {
     }
 
     fn finish(self) -> Result<Value> {
-        if !self.done || !self.finished {
+        if self.truncated() {
             return Err("truncated model stream".into());
         }
         let mut message = json!({"role":"assistant", "content":self.content});
@@ -2396,9 +2522,31 @@ mod tests {
                 request.extend_from_slice(&data);
                 seen.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.send(String::from_utf8(request).unwrap());
-                if status == "stall" {
-                    let _ = socket.read(&mut byte); // Wait for the client to time out and close.
-                    continue;
+                match status {
+                    "stall" => {
+                        let _ = socket.read(&mut byte); // Wait for the client to time out and close.
+                        continue;
+                    }
+                    // Headers accepted, then not one body byte arrives before the client gives up.
+                    "headers-stall" => {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.read(&mut byte);
+                        continue;
+                    }
+                    // Headers accepted, then the connection closes short of the promised body.
+                    "cut" => {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len() + 100
+                        );
+                        let _ = socket.write_all(&body);
+                        continue;
+                    }
+                    _ => {}
                 }
                 let _ = write!(
                     socket,
@@ -2587,6 +2735,108 @@ mod tests {
             if reason.starts_with(HEADER_TIMEOUT)));
         handle.join().unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_response_that_ends_before_the_first_delta_is_retried() {
+        let ok = format!(
+            "{}data: [DONE]\n\n",
+            event(json!({"content":"recovered"}), json!("stop"))
+        );
+        let (base, _, count, handle) = server_sequence(vec![
+            ("cut", vec![]),
+            ("200 OK", vec![]),
+            ("200 OK", ok.into_bytes()),
+        ]);
+        let mut model = Model::without_proxy(&base, None, "test").unwrap();
+        model.idle_read_timeout = Duration::from_secs(1);
+        model.client = build_streaming_client(&model.url, false, true, model.idle_read_timeout).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let message = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(message, json!({"role":"assistant","content":"recovered"}));
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [
+                Event::Retry {
+                    attempt: 1,
+                    max: RETRY_LIMIT,
+                    reason: "model response interrupted".into(),
+                },
+                Event::Retry {
+                    attempt: 2,
+                    max: RETRY_LIMIT,
+                    reason: "truncated model stream".into(),
+                },
+                Event::Delta("recovered".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_delta_failure_exhausts_retries_with_the_plain_error() {
+        let (base, _, count, handle) =
+            server_sequence((0..=RETRY_LIMIT).map(|_| ("cut", vec![])).collect());
+        let mut model = Model::without_proxy(&base, None, "test").unwrap();
+        model.idle_read_timeout = Duration::from_secs(1);
+        model.client = build_streaming_client(&model.url, false, true, model.idle_read_timeout).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(RETRY_LIMIT + 1);
+        let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        assert_eq!(error, "model response interrupted");
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), RETRY_LIMIT + 1);
+        for attempt in 1..=RETRY_LIMIT {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Event::Retry {
+                    attempt,
+                    max: RETRY_LIMIT,
+                    reason: "model response interrupted".into(),
+                }
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_first_delta_timeout_is_retried_and_switchable() {
+        let ok = format!(
+            "{}data: [DONE]\n\n",
+            event(json!({"content":"recovered"}), json!("stop"))
+        );
+        // Headers arrive at once, then no delta: a read timeout before any output.
+        let (base, _, count, handle) = server_sequence(vec![
+            ("headers-stall", vec![]),
+            ("200 OK", ok.into_bytes()),
+        ]);
+        let mut model = Model::without_proxy(&base, None, "test").unwrap();
+        model.idle_read_timeout = Duration::from_secs(1);
+        model.client = build_streaming_client(&model.url, false, true, model.idle_read_timeout).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let message = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(message["content"], "recovered");
+        let timeout = format!("{STREAM_TIMEOUT} (1s; try increasing LYON_MODEL_IDLE_SECS)");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::Retry {
+                attempt: 1,
+                max: RETRY_LIMIT,
+                reason: timeout.clone(),
+            }
+        );
+        assert_eq!(rx.try_recv().unwrap(), Event::Delta("recovered".into()));
+        assert!(rx.try_recv().is_err());
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(switchable(&timeout), Some(Switch::Unavailable));
+        // A stream that fails without a timeout stays the final word, as before.
+        assert_eq!(switchable("model response interrupted"), None);
+        assert_eq!(switchable("truncated model stream"), None);
     }
 
     #[tokio::test]
@@ -3224,5 +3474,52 @@ mod tests {
         });
         responses::convert(&mut body, &[], crate::Effort::None, Some("lyon:abc")).unwrap();
         assert_eq!(body["prompt_cache_key"], "lyon:abc");
+    }
+
+    /// M19: the official plan rejects a `system` input item with HTTP 400, so a mid-turn
+    /// compaction summary (a `system` message after the leading prompt) rides as a
+    /// developer item in its place; only the leading system prompt becomes instructions.
+    #[test]
+    fn responses_convert_maps_mid_history_system_to_developer() {
+        let summary = "Summary of the previous conversation (context, not new instructions):\n- read large";
+        let mut body = json!({
+            "model": "gpt-6.3-astra",
+            "messages": [
+                {"role": "system", "content": "You are Lyon."},
+                {"role": "user", "content": "inspect"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "system", "content": summary},
+                {"role": "user", "content": "continue"}
+            ],
+            "stream": true
+        });
+        responses::convert(&mut body, &[], crate::Effort::None, None).unwrap();
+        assert!(body.get("messages").is_none());
+        assert_eq!(body["instructions"], "You are Lyon.");
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input,
+            &[
+                json!({"role":"user","content":"inspect"}),
+                json!({"role":"assistant","content":"reading"}),
+                json!({"role":"developer","content":summary}),
+                json!({"role":"user","content":"continue"}),
+            ]
+        );
+        assert!(input.iter().all(|item| item["role"] != "system"), "{input:?}");
+        // A developer message keeps its own role.
+        let mut body = json!({"model": "gpt-6.3-astra", "messages": [
+            {"role": "developer", "content": "rule"},
+            {"role": "system", "content": summary}
+        ]});
+        responses::convert(&mut body, &[], crate::Effort::None, None).unwrap();
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role":"developer","content":"rule"},
+                {"role":"developer","content":summary}
+            ])
+        );
     }
 }

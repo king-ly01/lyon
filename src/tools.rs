@@ -46,8 +46,8 @@ const GREP_PATH_BYTES: usize = 200;
 const GREP_FOOTER_RESERVE: usize = OUTPUT_LIMIT / 8;
 /// Entries named as examples when the system kept a search from reading some of them.
 const UNREADABLE_EXAMPLES: usize = 3;
-const MAX_SHELL_TIMEOUT: u64 = 60;
-const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SHELL_TIMEOUT: u64 = 300;
+const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct ShellTimeout;
@@ -467,14 +467,14 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 60 (default 10) and bounded output.{}",
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300 (default 30) and bounded output.{}",
             platform::shell_note()
         );
         if self.shell {
             specs.push((
                 "shell",
                 &shell_description,
-                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60}}),
+                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30}}),
                 json!(["command"]),
             ));
         }
@@ -1780,14 +1780,14 @@ impl Kind {
         }
     }
 
-    fn expect(self) -> &'static str {
+    fn expect(self) -> String {
         match self {
-            Kind::Text => "a string",
-            Kind::Flag => "a boolean",
-            Kind::Line => "a positive integer",
-            Kind::Timeout => "an integer from 1 to 60",
-            Kind::Chars => "an integer from 1000 to 32768",
-            Kind::Edits => "a non-empty array of {target, replacement} objects",
+            Kind::Text => "a string".into(),
+            Kind::Flag => "a boolean".into(),
+            Kind::Line => "a positive integer".into(),
+            Kind::Timeout => format!("an integer from 1 to {MAX_SHELL_TIMEOUT}"),
+            Kind::Chars => "an integer from 1000 to 32768".into(),
+            Kind::Edits => "a non-empty array of {target, replacement} objects".into(),
         }
     }
 }
@@ -4574,7 +4574,7 @@ mod tests {
         let tools = root.tools(false, true);
         for args in [
             json!({"command":"true","timeout_secs":0}),
-            json!({"command":"true","timeout_secs":61}),
+            json!({"command":"true","timeout_secs":301}),
             json!({"command":"true","timeout_secs":-1}),
             json!({"command":"true","timeout_secs":2.5}),
             json!({"command":"true","timeout_secs":"5"}),
@@ -4582,6 +4582,11 @@ mod tests {
             let error = call(&tools, "shell", args.clone()).await.unwrap_err();
             assert!(
                 error.to_string().contains("timeout_secs"),
+                "{args}: {error}"
+            );
+            // The hint names the bound that was enforced, not an older one.
+            assert!(
+                error.to_string().contains(&format!("1 to {MAX_SHELL_TIMEOUT}")),
                 "{args}: {error}"
             );
         }
@@ -4599,7 +4604,7 @@ mod tests {
             call(
                 &tools,
                 "shell",
-                json!({"command":"printf ok","timeout_secs":60})
+                json!({"command":"printf ok","timeout_secs":300})
             )
             .await
             .unwrap(),
@@ -4643,12 +4648,12 @@ mod tests {
         let error = call(
             &tools,
             "shell",
-            json!({"command":"(sleep 11; printf leaked > escaped) & wait"}),
+            json!({"command":"(sleep 2; printf leaked > escaped) & wait","timeout_secs":1}),
         )
         .await
         .unwrap_err();
         assert!(error.is::<ShellTimeout>(), "{error}");
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(Duration::from_millis(1400)).await;
         assert!(!root.0.join("escaped").exists());
     }
 
