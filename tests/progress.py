@@ -149,7 +149,7 @@ def run(root, server):
         tm('send-keys', text, 'Enter')
 
     try:
-        tm('new-session', '-d', '-x', '85', '-y', '38', shlex.join(args))
+        tm('new-session', '-d', '-x', '85', '-y', '38', shlex.join([*args, 'alternate']))
         wait('就绪')
         # Tool frames and thinking rails here are the classic layout.
         send('/copy-mode off')

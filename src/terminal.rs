@@ -31,8 +31,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
 pub enum Mode {
-    #[default]
     Alternate,
+    #[default]
     Inline,
 }
 
@@ -5461,9 +5461,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // The banner opens the page through `brand`, so it is drawn for the width the
     // screen knows and a later repaint at another width can draw it again.
     brand(&mut out, &state, Some(chat))?;
-    if state.scrollable {
-        if mouse_enabled(out.copy_mode) { execute!(out, EnableMouseCapture)?; }
-        else { execute!(out, DisableMouseCapture)?; }
+    if state.scrollable && mouse_enabled(out.copy_mode) {
+        enable_mouse_capture(&mut out)?;
     }
     if let Some(id) = &chat.id {
         let history = chat.runtime.block_on(chat.store.load(id))?;
@@ -6825,8 +6824,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let before = out.copy_mode;
                     let status = copy_mode(&mut out.copy_mode, &argument);
                     if state.scrollable && before != out.copy_mode {
-                        if mouse_enabled(out.copy_mode) { execute!(out, EnableMouseCapture)?; }
-                        else { execute!(out, DisableMouseCapture)?; }
+                        if mouse_enabled(out.copy_mode) { enable_mouse_capture(&mut out)?; }
+                        else { disable_mouse_capture(&mut out)?; }
                     }
                     line(&mut out, status)?;
                 }
@@ -7172,7 +7171,8 @@ impl Terminal {
             if self.paste_active.replace(false) {
                 let _ = execute!(stdout, DisableBracketedPaste);
             }
-            execute!(stdout, DisableMouseCapture, cursor::Show)?;
+            disable_mouse_capture(&mut stdout)?;
+            execute!(stdout, cursor::Show)?;
             if self.mode == Mode::Alternate {
                 execute!(stdout, LeaveAlternateScreen)?;
             }
@@ -7190,7 +7190,7 @@ impl Terminal {
             terminal::enable_raw_mode()?;
             self.setup()?;
             if state.scrollable && mouse_enabled(out.copy_mode) {
-                execute!(io::stdout(), EnableMouseCapture)?;
+                enable_mouse_capture(&mut io::stdout())?;
             }
             if self.color {
                 repaint(out, state)?;
@@ -7220,7 +7220,8 @@ impl Drop for Terminal {
         if self.paste_active.replace(false) {
             let _ = execute!(out, DisableBracketedPaste);
         }
-        let _ = execute!(out, DisableMouseCapture, cursor::Show);
+        let _ = disable_mouse_capture(&mut out);
+        let _ = execute!(out, cursor::Show);
         if self.mode == Mode::Alternate {
             let _ = execute!(out, LeaveAlternateScreen);
         }
@@ -7894,8 +7895,41 @@ fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     out.save()
 }
 
+static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn mouse_enabled(mode: CopyMode) -> bool {
     std::env::var_os("LYON_RUST_MOUSE").map_or(mode == CopyMode::Classic, |v| v != "0")
+}
+
+/// On Windows, `crossterm::event::DisableMouseCapture` fails with
+/// `"Initial console modes not set"` if `EnableMouseCapture` was never called
+/// in this process. Tracking activation keeps startup, `/copy-mode`, suspend,
+/// and exit safe across Windows consoles while preserving Unix behavior.
+fn enable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
+    execute!(out, EnableMouseCapture)?;
+    MOUSE_CAPTURE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+fn disable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
+    if MOUSE_CAPTURE_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = execute!(out, DisableMouseCapture);
+    }
+    Ok(())
+}
+
+fn queue_enable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
+    queue!(out, EnableMouseCapture)?;
+    MOUSE_CAPTURE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+fn queue_disable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
+    if MOUSE_CAPTURE_ACTIVE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = queue!(out, DisableMouseCapture);
+    }
+    Ok(())
 }
 
 fn measure(
@@ -7949,7 +7983,7 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
     out.evicted_rows = 0;
     out.dirty = false;
     if state.menu_rows != 0 && mouse_enabled(out.copy_mode) && !state.scrollable {
-        queue!(out, DisableMouseCapture)?;
+        queue_disable_mouse_capture(out)?;
     }
     state.menu_rows = 0;
     state.prompt_top = None;
@@ -8095,7 +8129,7 @@ fn page_size(rows: u16) -> usize {
 fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.menu_rows != 0 {
         if mouse_enabled(out.copy_mode) && !state.scrollable {
-            queue!(out, DisableMouseCapture)?;
+            queue_disable_mouse_capture(out)?;
         }
         if out.inline {
             out.restore()?;
@@ -8389,7 +8423,7 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
         close_menu(out, state)?;
         if height > 0 {
             if mouse_enabled(out.copy_mode) {
-                queue!(out, EnableMouseCapture)?;
+                queue_enable_mouse_capture(out)?;
             }
             // Make room below the saved transcript cursor without overwriting native scrollback.
             queue!(out, cursor::RestorePosition)?;
@@ -8582,9 +8616,9 @@ fn draw_input_row_inline(
     let end = (start + size).min(entries.len());
     let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
     if height > 0 && state.menu_rows == 0 && mouse_enabled(out.copy_mode) {
-        queue!(out, EnableMouseCapture)?;
+        queue_enable_mouse_capture(out)?;
     } else if height == 0 && state.menu_rows != 0 && mouse_enabled(out.copy_mode) {
-        queue!(out, DisableMouseCapture)?;
+        queue_disable_mouse_capture(out)?;
     }
     state.menu_rows = height;
     queue!(out, cursor::Hide)?;
@@ -16962,5 +16996,28 @@ mod tests {
         brand(&mut colorless, &state, None).unwrap();
         assert!(colorless.banner.is_none() && colorless.lines.is_empty());
         assert!(String::from_utf8(colorless.writer).unwrap().lines().count() >= 9);
+    }
+
+    #[test]
+    fn disable_mouse_capture_is_noop_until_enabled() {
+        MOUSE_CAPTURE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut buf = Vec::new();
+        disable_mouse_capture(&mut buf).unwrap();
+        assert!(buf.is_empty(), "must not issue DisableMouseCapture before EnableMouseCapture");
+        queue_disable_mouse_capture(&mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        enable_mouse_capture(&mut buf).unwrap();
+        assert!(MOUSE_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!buf.is_empty());
+
+        buf.clear();
+        disable_mouse_capture(&mut buf).unwrap();
+        assert!(!MOUSE_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!buf.is_empty());
+
+        buf.clear();
+        disable_mouse_capture(&mut buf).unwrap();
+        assert!(buf.is_empty(), "second disable must be a no-op");
     }
 }

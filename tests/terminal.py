@@ -131,12 +131,12 @@ def check(mode):
             drain()
             assert termios.tcgetattr(slave) == before
             assert b"\x1b[?2004l" in output and b"\x1b[?25h" in output
-            if mode:
+            if mode == ["alternate"]:
+                assert b"\x1b[?1049h" in output and b"\x1b[?1049l" in output
+            else:
                 assert b"\x1b[?1049h" not in output
                 assert b"\x1b[2J" not in output
                 assert b"\x1b[3J" not in output
-            else:
-                assert b"\x1b[?1049h" in output and b"\x1b[?1049l" in output
         finally:
             if process.poll() is None:
                 process.kill()
@@ -147,6 +147,7 @@ def check(mode):
 
 check([])
 check(["inline"])
+check(["alternate"])
 
 with tempfile.TemporaryDirectory() as directory:
     master, slave = pty.openpty()

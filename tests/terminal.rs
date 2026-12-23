@@ -17,7 +17,7 @@ fn real_terminal_modes() {
 
 #[test]
 fn non_tty_keeps_five_line_splash() {
-    for args in [vec![], vec!["inline"]] {
+    for args in [vec![], vec!["inline"], vec!["alternate"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_lyon-rust"))
             .args(args)
             .output()

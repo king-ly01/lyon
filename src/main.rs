@@ -409,7 +409,7 @@ struct Args {
     /// 允许模型并发委派的子任务数，0 关闭
     #[arg(long,value_parser=clap::value_parser!(u16).range(0..=2048))]
     agents: Option<u16>,
-    /// 使用原生滚动历史，不进入备用屏幕
+    /// 默认 inline（原生滚动条/滚轮翻页/Ctrl+滚轮缩放）；传 alternate 进入备用全屏
     #[arg(value_enum)]
     mode: Option<terminal::Mode>,
     /// 指定 Lyon SQLite 数据库副本

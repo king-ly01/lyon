@@ -200,7 +200,7 @@ def tool_result(server):
 
 
 def check_alternate(binary, server, root, env):
-    s = Session(binary, root, env)
+    s = Session(binary, root, env, mode=('alternate',))
     try:
         first = s.send('', '› ')
         assert '\x1b[?1049h' in first and 'EDGE' in first, first[:400]
@@ -479,7 +479,7 @@ def check_alternate(binary, server, root, env):
 
 
 def check_inline(binary, server, root, env):
-    s = Session(binary, root, env, mode=('inline',))
+    s = Session(binary, root, env)
     try:
         first = s.send('', '› ')
         assert '\x1b[?1049h' not in first and b'\x1b[?1000h' not in s.raw, 'inline keeps native scrolling'
