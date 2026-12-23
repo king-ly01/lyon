@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const binary = process.argv[2]
-if (!binary || !isAbsolute(binary)) throw Error('Expected an absolute Lyon or Lyonex executable path')
+if (!binary || !isAbsolute(binary)) throw Error('Expected an absolute Lyon or Lyon Business executable path')
 const options = process.argv.slice(3)
 const flags = new Set()
 while (['--allow-read', '--legacy-argv'].includes(options[0])) flags.add(options.shift())
@@ -122,7 +122,12 @@ function alive(pid) {
 
 function signal(pid, name) {
   try { process.kill(pid, name) }
-  catch (err) { if (err.code !== 'ESRCH') throw err }
+  // ESRCH: already gone. EPERM: nothing here that is ours to signal, which is
+  // also what a group whose members have all exited says on macOS until they are
+  // reaped (XNU's killpg1 walks past zombies and reports the empty walk as EPERM),
+  // the state a backend is in while its last lines are read. Either way there is
+  // nothing left to stop, and no error may replace the turn's own outcome.
+  catch (err) { if (err.code !== 'ESRCH' && err.code !== 'EPERM') throw err }
 }
 
 // Every process below `pid` right now, whatever process group it is in.
@@ -150,21 +155,54 @@ function descendants(pid) {
   return found
 }
 
+function selfFds() {
+  const fds = new Set()
+  try {
+    for (const fd of readdirSync('/proc/self/fd')) {
+      try { fds.add(readlinkSync(`/proc/self/fd/${fd}`)) } catch { /* gone */ }
+    }
+  } catch { /* no /proc */ }
+  return fds
+}
+
+function ancestors(pid) {
+  const seen = new Set([pid])
+  let cur = pid
+  while (cur > 1) {
+    try {
+      const stat = readFileSync(`/proc/${cur}/stat`, 'utf8')
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1])
+      if (!(ppid > 0) || seen.has(ppid)) break
+      seen.add(ppid)
+      cur = ppid
+    } catch { break }
+  }
+  return seen
+}
+
+function captureStdioSockets(child, ownFds) {
+  try {
+    for (const fd of ['0', '1', '2']) {
+      try {
+        const link = readlinkSync(`/proc/${child.pid}/fd/${fd}`)
+        if (/^(?:socket|pipe):\[\d+\]$/.test(link) && !ownFds.has(link)) child.sockets.add(link)
+      } catch { /* fd closed or gone */ }
+    }
+  } catch { /* no /proc, or gone already */ }
+}
+
 // Remembered while the backend runs, so a daemon that closed its pipes is still found;
 // the backend's own ends of its stdio sockets are read at once, while it is certain to
 // exist: whoever holds one is a descendant, whatever group or session it moved to.
 function watch(child) {
   child.descendants = new Set()
   child.sockets = new Set()
-  try {
-    for (const fd of readdirSync(`/proc/${child.pid}/fd`)) {
-      const link = readlinkSync(`/proc/${child.pid}/fd/${fd}`)
-      if (/^(?:socket|pipe):\[\d+\]$/.test(link)) child.sockets.add(link)
-    }
-  } catch { /* no /proc, or gone already */ }
+  const ownFds = selfFds()
+  captureStdioSockets(child, ownFds)
   if (windows) return
   child.watch = setInterval(() => {
     if (child.exitCode !== null || child.signalCode !== null) return clearInterval(child.watch)
+    if (!child.sockets.size) captureStdioSockets(child, ownFds)
     child.descendants = descendants(child.pid)
   }, 250)
   child.watch.unref()
@@ -175,10 +213,12 @@ function watch(child) {
 function tree(child) {
   const found = new Set(child.descendants)
   if (!child.sockets.size) return found
+  const skip = ancestors(process.pid)
+  skip.add(child.pid)
   try {
     for (const name of readdirSync('/proc')) {
       const pid = Number(name)
-      if (!(pid > 0) || pid === process.pid || pid === child.pid) continue
+      if (!(pid > 0) || skip.has(pid)) continue
       try {
         for (const fd of readdirSync(`/proc/${name}/fd`)) {
           if (child.sockets.has(readlinkSync(`/proc/${name}/fd/${fd}`))) {
