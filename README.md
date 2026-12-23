@@ -40,6 +40,20 @@ npm i -g @king-ly01/lyon --registry=https://registry.npmmirror.com
 
 `@king-ly01/lyon` 是启动器，按平台通过 `optionalDependencies` 拉取对应二进制包（`linux-x64`、`linux-x64-musl`、`linux-arm64`、`linux-arm64-musl`、`darwin-arm64`、`darwin-x64`、`win32-x64`），无需 Node 之外的语言运行时。
 
+**中国大陆免梯子直连安装（Gitee 镜像，¥0 免费、免登录 Gitee）**
+
+当仓库配置好 `GITEE_DIST_REPO` 与 `GITEE_TOKEN` Secrets 后，每次发布会自动将全平台安装包、`SHA256SUMS` 与不到 1 KB 的引导脚本同步至 Gitee 公开镜像库，国内装有 `git` 的电脑无需梯子、无需登录 Gitee 即可一行安装：
+
+```powershell
+# Windows PowerShell 5.1+ / pwsh
+irm https://gitee.com/<你的Gitee用户名>/lyon-dist/raw/main/get.ps1 | iex
+```
+
+```sh
+# Linux / macOS / HarmonyOS PC
+curl -fsSL https://gitee.com/<你的Gitee用户名>/lyon-dist/raw/main/get.sh | sh
+```
+
 **中国大陆免梯子直连安装（阿里云 OSS 镜像）**
 
 当仓库配置好 `ALIYUN_OSS_*` Secrets 后，每次发布会自动将全平台安装包、`SHA256SUMS` 与内置镜像地址的 `install.sh` / `install.ps1` 同步至阿里云 OSS，无需 Node 或代理即可一行安装：

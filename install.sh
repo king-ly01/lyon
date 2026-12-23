@@ -119,7 +119,38 @@ install_lyon() {
 install_from_file() {
     file=$1
     if [ -d "$file" ]; then
-        file=$(ls "$file"/lyon-*.zip "$file"/lyon-*.tar.gz "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)
+        _harmony=
+        case $(uname -s) in
+            Linux) _os=linux ;;
+            HarmonyOS|OpenHarmony|OHOS) _os=linux; _harmony=1 ;;
+            Darwin) _os=macos ;;
+            *) _os= ;;
+        esac
+        case $(uname -m) in
+            x86_64|amd64) _arch=x86_64 ;;
+            aarch64|arm64) _arch=arm64 ;;
+            *) _arch= ;;
+        esac
+        _libc=
+        if [ "$_os" = linux ]; then
+            case ${LYON_LIBC:-} in
+                musl) _libc=musl ;;
+                gnu) ;;
+                '')
+                    if [ -n "$_harmony" ] \
+                        || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; } \
+                        || { ls /lib/ld-musl-*.so.1 >/dev/null 2>&1 && ! ls /lib*/ld-linux-* >/dev/null 2>&1; }
+                    then
+                        _libc=musl
+                    fi ;;
+            esac
+        fi
+        _preferred="$file/lyon-$_os-$_arch${_libc:+-musl}.tar.gz"
+        if [ -n "$_os" ] && [ -n "$_arch" ] && [ -f "$_preferred" ]; then
+            file=$_preferred
+        else
+            file=$(ls "$file"/lyon-*.zip "$file"/lyon-*.tar.gz "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)
+        fi
     fi
     [ -f "$file" ] || die "No such file: $1"
     [ ! -L "$file" ] || die 'Refusing a symbolic link'

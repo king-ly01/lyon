@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (e.g. v0.31.0) to re-sync to npm/npmmirror & Aliyun OSS without rebuilding; leave empty to run full build"
+        description: "Existing release tag (e.g. v0.31.0) to re-sync to npm/npmmirror, Gitee & Aliyun OSS without rebuilding; leave empty to run full build"
         required: false
         default: ""
 
@@ -278,7 +278,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -304,3 +304,37 @@ jobs:
           gh release download "$TAG" -D dist/npm --pattern '*.tgz' || true
           node --test scripts/sync-aliyun-oss.test.mjs
           node scripts/sync-aliyun-oss.mjs dist "$TAG"
+
+  gitee-dist:
+    name: Sync China Gitee mirror (lyon-dist)
+    needs: [release]
+    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sync release assets & zero-login installers to Gitee (when secrets are configured)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          GITEE_DIST_REPO: ${{ secrets.GITEE_DIST_REPO }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_BRANCH: ${{ secrets.GITEE_BRANCH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_DIST_REPO:-}" ] || [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_DIST_REPO / GITEE_TOKEN not configured; skipping Gitee China mirror sync."
+            exit 0
+          fi
+          mkdir -p dist
+          gh release download "$TAG" -D dist --pattern 'lyon-*.tar.gz' --pattern 'lyon-*.zip' --pattern 'SHA256SUMS'
+          cd dist && sha256sum -c SHA256SUMS && cd ..
+          node --test scripts/sync-gitee-dist.test.mjs
+          node scripts/sync-gitee-dist.mjs dist "$TAG"
