@@ -15,8 +15,7 @@ pub(crate) const SERVICE: &str = "bedrock";
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const TERMINATOR: &str = "aws4_request";
 const CREDENTIAL_LIMIT: usize = 8192;
-const MISSING_PAIR: &str =
-    "sigv4 needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment";
+const MISSING_PAIR: &str = "sigv4 needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment";
 
 thread_local! {
     /// A test's stand-in for the process environment of this thread, consulted
@@ -42,9 +41,7 @@ pub(crate) struct Ambient;
 
 #[cfg(test)]
 impl Drop for Ambient {
-    fn drop(&mut self) {
-        AMBIENT.with(|slot| *slot.borrow_mut() = None);
-    }
+    fn drop(&mut self) { AMBIENT.with(|slot| *slot.borrow_mut() = None); }
 }
 
 /// Answers `lookup` for the ambient variables of this thread while the guard lives.
@@ -66,10 +63,7 @@ pub(crate) struct Credentials {
 impl Credentials {
     pub(crate) fn new(access: &str, secret: &str, session: Option<&str>) -> Result<Self> {
         let check = |name: &str, value: &str| -> Result<()> {
-            if value.is_empty()
-                || value.len() > CREDENTIAL_LIMIT
-                || value.chars().any(char::is_control)
-            {
+            if value.is_empty() || value.len() > CREDENTIAL_LIMIT || value.chars().any(char::is_control) {
                 return Err(format!("invalid {name}").into());
             }
             Ok(())
@@ -83,19 +77,13 @@ impl Credentials {
             }
             _ => None,
         };
-        Ok(Self {
-            access: access.to_owned(),
-            secret: secret.to_owned(),
-            session,
-        })
+        Ok(Self { access: access.to_owned(), secret: secret.to_owned(), session })
     }
 
     /// The ambient pair of one attempt: `AWS_ACCESS_KEY_ID` and
     /// `AWS_SECRET_ACCESS_KEY`, plus a nonblank `AWS_SESSION_TOKEN` when one is
     /// set. A blank variable counts as absent; a half pair is refused.
-    pub(crate) fn from_env() -> Result<Self> {
-        Self::from_lookup(ambient)
-    }
+    pub(crate) fn from_env() -> Result<Self> { Self::from_lookup(ambient) }
 
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let read = |name: &str| {
@@ -115,9 +103,7 @@ impl Credentials {
     /// Every value that must never reach a public surface: the access id, the
     /// secret and the session token.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.access.as_str())
-            .chain(std::iter::once(self.secret.as_str()))
-            .chain(self.session.as_deref())
+        std::iter::once(self.access.as_str()).chain(std::iter::once(self.secret.as_str())).chain(self.session.as_deref())
     }
 }
 
@@ -153,15 +139,10 @@ pub(crate) fn sign(
     if !wire::valid_region(region) {
         return Err("an AWS region like us-east-1 is required to sign".into());
     }
-    let seconds = now
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "the system clock is before the Unix epoch")?
-        .as_secs();
+    let seconds = now.duration_since(UNIX_EPOCH).map_err(|_| "the system clock is before the Unix epoch")?.as_secs();
     let (date, amz_date) = timestamp(seconds);
     let payload_hash = hex(&Sha256::digest(payload));
-    let mut names = ["content-type", "host", "x-amz-content-sha256", "x-amz-date"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut names = ["content-type", "host", "x-amz-content-sha256", "x-amz-date"].map(str::to_owned).to_vec();
     let mut canonical = String::with_capacity(512);
     canonical.push_str(method);
     canonical.push('\n');
@@ -195,10 +176,8 @@ pub(crate) fn sign(
     let string_to_sign = format!("{ALGORITHM}\n{amz_date}\n{scope}\n{canonical_hash}");
     let key = signing_key(&credentials.secret, &date, region);
     let signature = hex(&hmac(&key, string_to_sign.as_bytes()));
-    let authorization = format!(
-        "{ALGORITHM} Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
-        credentials.access
-    );
+    let authorization =
+        format!("{ALGORITHM} Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}", credentials.access);
     let mut headers = header::HeaderMap::new();
     let value = |text: &str, sensitive: bool| -> Result<header::HeaderValue> {
         let mut value = header::HeaderValue::from_str(text).map_err(|_| wire::InvalidHeader)?;
@@ -242,13 +221,9 @@ fn canonical_uri(url: &Url) -> String {
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
             out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
+        } else { out.push_str(&format!("%{byte:02X}")); }
     }
-    if out.is_empty() {
-        out.push('/');
-    }
+    if out.is_empty() { out.push('/'); }
     out
 }
 
@@ -266,19 +241,12 @@ fn signing_key(secret: &str, date: &str, region: &str) -> Hash {
 /// RFC 2104 HMAC-SHA256 with the 64-byte block: a key longer than the block is
 /// hashed first, then zero-padded; the inner and outer pads are 0x36 and 0x5c.
 fn hmac(key: &[u8], data: &[u8]) -> Hash {
-    let key: Vec<u8> = if key.len() > 64 {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
+    let key: Vec<u8> = if key.len() > 64 { Sha256::digest(key).to_vec() } else { key.to_vec() };
     let mut block = [0u8; 64];
     block[..key.len()].copy_from_slice(&key);
     let inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).collect();
     let outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).collect();
-    let digest = Sha256::new()
-        .chain_update(&inner)
-        .chain_update(data)
-        .finalize();
+    let digest = Sha256::new().chain_update(&inner).chain_update(data).finalize();
     Sha256::new().chain_update(&outer).chain_update(digest).finalize()
 }
 
@@ -308,9 +276,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
+    for byte in bytes { out.push_str(&format!("{byte:02x}")); }
     out
 }
 

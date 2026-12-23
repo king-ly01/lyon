@@ -23,7 +23,7 @@ const ATTACHMENT_LIMIT: usize = 16 * 1024;
 const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const NO_DESCRIPTION: &str = "(no description)";
 const SKILL_DIR: &str = ".lyon/skills";
-const PROJECT_SKILL_DIRS: [&str; 2] = [SKILL_DIR, ".agents/skills"];
+const PROJECT_SKILL_DIRS: [&str; 4] = [SKILL_DIR, ".agents/skills", ".codex/skills", ".claude/skills"];
 /// How many top-level entries of the workspace root the system prompt names at most.
 const ROOT_ENTRIES: usize = 24;
 /// The budget of that listing in bytes, so a wide root costs no more than a few
@@ -597,19 +597,15 @@ fn global_skills() -> Option<PathBuf> {
 }
 
 /// Global skill directories in priority order: Lyon's own global directory first, then
-/// `~/.agents/skills`, `~/.codex/skills`, and `~/.claude/skills`.
+/// the same read-only discovery roots as a project, then installed plugins.
 pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(lyon) = global_skills() {
         dirs.push(lyon);
     }
     if let Some(home) = platform::home() {
-        for (parent, child) in [
-            (".agents", "skills"),
-            (".codex", "skills"),
-            (".claude", "skills"),
-        ] {
-            let path = home.join(parent).join(child);
+        for rel in PROJECT_SKILL_DIRS {
+            let path = home.join(rel);
             if !dirs.contains(&path) {
                 dirs.push(path);
             }
@@ -2664,6 +2660,18 @@ mod tests {
         );
         assert!(workspace_guide().ends_with(&platform_line), "{platform_line}");
         assert!(out.contains(&format!("{WORKSPACE_GUIDE}{platform_line}")));
+    }
+
+    #[test]
+    fn project_skills_discover_all_community_roots() {
+        let root = Root::new();
+        for name in ["lyon", "agents", "claude", "codex"] {
+            root.write(&format!(".{name}/skills/{name}/SKILL.md"), "local skill");
+        }
+        let index = skills_with_dirs(&root.tools(), &[]);
+        for name in ["lyon", "agents", "claude", "codex"] {
+            assert!(index.contains(&format!(".{name}/skills/{name}/SKILL.md")), "{index}");
+        }
     }
 
     #[test]

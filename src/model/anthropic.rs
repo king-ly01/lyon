@@ -22,9 +22,7 @@ const CALL_LIMIT: usize = 256;
 /// is refused rather than raised.
 pub(crate) fn max_tokens(options: &Options, effort: Effort) -> Result<u32> {
     let configured = options.max_tokens;
-    if effort == Effort::None {
-        return Ok(configured.unwrap_or(DEFAULT_MAX_TOKENS));
-    }
+    if effort == Effort::None { return Ok(configured.unwrap_or(DEFAULT_MAX_TOKENS)); }
     let budget = wire::thinking_budget(effort);
     match configured {
         Some(value) if value <= budget => Err("max_tokens must exceed the thinking budget".into()),
@@ -43,8 +41,7 @@ pub(super) fn encode(
     options: &Options,
     source: &str,
 ) -> Result<Value> {
-    let mut body =
-        json!({"model": model, "stream": true, "max_tokens": max_tokens(options, effort)?});
+    let mut body = json!({"model": model, "stream": true, "max_tokens": max_tokens(options, effort)?});
     let mut system = Vec::new();
     if let Some(Group::Prefix(prefix)) = groups.first() {
         system.extend(prefix.iter().map(|text| json!({"type":"text","text":text})));
@@ -57,14 +54,11 @@ pub(super) fn encode(
             if let Some(description) = tool.get("description") {
                 block["description"] = description.clone();
             }
-            block["input_schema"] = tool
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({"type":"object"}));
+            block["input_schema"] = tool.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object"}));
             block
         })
         .collect();
-    let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<history::Turn> = Vec::new();
     let cache = options.prompt_cache == Some(true);
     for group in groups {
         match group {
@@ -74,13 +68,7 @@ pub(super) fn encode(
                 vec![json!({"type":"text","text":format!("{CONTEXT_UPDATE}{text}")})],
             )),
             Group::User(parts) => turns.push(("user", user_blocks(parts)?)),
-            Group::Assistant {
-                text,
-                calls,
-                native,
-                results,
-                updates,
-            } => {
+            Group::Assistant { text, calls, native, results, updates } => {
                 let parts = history::same_source(native.as_ref(), Api::Anthropic, source)
                     .filter(|parts| history::replay_matches(parts, text, calls));
                 let mut blocks = Vec::new();
@@ -97,17 +85,11 @@ pub(super) fn encode(
                         }
                     }
                     None => {
-                        if !text.is_empty() {
-                            blocks.push(json!({"type":"text","text":text}));
-                        }
-                        for call in calls {
-                            blocks.push(tool_use(call)?);
-                        }
+                        if !text.is_empty() { blocks.push(json!({"type":"text","text":text})); }
+                        for call in calls { blocks.push(tool_use(call)?); }
                     }
                 }
-                if !blocks.is_empty() {
-                    turns.push(("assistant", blocks));
-                }
+                if !blocks.is_empty() { turns.push(("assistant", blocks)); }
                 if !calls.is_empty() {
                     let mut results_blocks = results
                         .iter()
@@ -116,9 +98,8 @@ pub(super) fn encode(
                                 "content":result.output,"is_error":result.failed})
                         })
                         .collect::<Vec<_>>();
-                    results_blocks.extend(updates.iter().map(
-                        |text| json!({"type":"text","text":format!("{CONTEXT_UPDATE}{text}")}),
-                    ));
+                    results_blocks
+                        .extend(updates.iter().map(|text| json!({"type":"text","text":format!("{CONTEXT_UPDATE}{text}")})));
                     turns.push(("user", results_blocks));
                 } else if !updates.is_empty() {
                     turns.push(("user", updates.iter().map(|text| json!({"type":"text","text":format!("{CONTEXT_UPDATE}{text}")})).collect()));
@@ -126,26 +107,8 @@ pub(super) fn encode(
             }
         }
     }
-    let mut merged: Vec<(&'static str, Vec<Value>)> = Vec::new();
-    for (role, blocks) in turns {
-        let blocks: Vec<Value> = blocks
-            .into_iter()
-            .filter(|b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.is_empty()))
-            .collect();
-        if blocks.is_empty() {
-            continue;
-        }
-        match merged.last_mut() {
-            Some((last_role, last_blocks)) if *last_role == role => last_blocks.extend(blocks),
-            _ => merged.push((role, blocks)),
-        }
-    }
-    if merged.first().is_some_and(|(role, _)| *role == "assistant") {
-        merged.insert(0, ("user", vec![json!({"type":"text","text":CONTINUED})]));
-    }
-    if merged.is_empty() {
-        return Err("empty inference history".into());
-    }
+    let mut merged = history::merge_turns(turns,
+        |b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.is_empty()), || json!({"type":"text","text":CONTINUED}))?;
     if cache {
         if let Some(last) = system.last_mut() {
             last["cache_control"] = json!({"type":"ephemeral"});
@@ -159,21 +122,13 @@ pub(super) fn encode(
             block["cache_control"] = json!({"type":"ephemeral"});
         }
     }
-    if !system.is_empty() {
-        body["system"] = Value::Array(system);
-    }
-    if !tool_blocks.is_empty() {
-        body["tools"] = Value::Array(tool_blocks);
-    }
+    if !system.is_empty() { body["system"] = Value::Array(system); }
+    if !tool_blocks.is_empty() { body["tools"] = Value::Array(tool_blocks); }
     if effort != Effort::None {
         body["thinking"] = json!({"type":"enabled","budget_tokens":wire::thinking_budget(effort)});
     }
-    body["messages"] = Value::Array(
-        merged
-            .into_iter()
-            .map(|(role, blocks)| json!({"role": role, "content": blocks}))
-            .collect(),
-    );
+    body["messages"] =
+        Value::Array(merged.into_iter().map(|(role, blocks)| json!({"role": role, "content": blocks})).collect());
     Ok(body)
 }
 
@@ -194,17 +149,9 @@ fn user_blocks(parts: &[Part]) -> Result<Vec<Value>> {
 
 enum Block {
     Text(String),
-    Thinking {
-        thinking: String,
-        signature: String,
-    },
+    Thinking { thinking: String, signature: String },
     Redacted(String),
-    Tool {
-        id: String,
-        name: String,
-        input: String,
-        initial: Value,
-    },
+    Tool { id: String, name: String, input: String, initial: Value },
 }
 
 /// One Anthropic stream's state: indexed blocks opened and closed once, usage
@@ -213,7 +160,7 @@ pub(super) struct State<'a> {
     pub out: Out<'a>,
     blocks: BTreeMap<usize, Block>,
     open: Option<usize>,
-    usage: BTreeMap<&'static str, u64>,
+    usage: wire::Counters<4>,
     started: bool,
     stop: Option<String>,
     stopped: bool,
@@ -226,7 +173,7 @@ impl<'a> State<'a> {
             out: Out::new(secrets, progress, requested),
             blocks: BTreeMap::new(),
             open: None,
-            usage: BTreeMap::new(),
+            usage: Default::default(),
             started: false,
             stop: None,
             stopped: false,
@@ -235,12 +182,7 @@ impl<'a> State<'a> {
     }
 
     /// One SSE event; `Some` once `message_stop` closed a complete reply.
-    pub(super) async fn event(
-        &mut self,
-        name: Option<&str>,
-        value: &Value,
-        tx: &Sender<Event>,
-    ) -> Result<Option<Reply>> {
+    pub(super) async fn event(&mut self, name: Option<&str>, value: &Value, tx: &Sender<Event>) -> Result<Option<Reply>> {
         let kind = value["type"].as_str().or(name).unwrap_or("");
         if let Some(declared) = name.filter(|n| *n != "error")
             && value["type"].as_str().is_some_and(|t| t != declared)
@@ -251,19 +193,15 @@ impl<'a> State<'a> {
             "error" => return Err(self.error(value)),
             "ping" => Ok(None),
             "message_start" => {
-                if self.started || self.stopped {
-                    return Err("invalid model stream sequence".into());
-                }
+                if self.started || self.stopped { return Err("invalid model stream sequence".into()); }
                 self.started = true;
-                self.merge_usage(&value["message"]["usage"])?;
+                self.merge_usage(&value["message"]["usage"]);
                 Ok(None)
             }
             "content_block_start" => {
-                self.require_started()?;
-                if self.stopped {
-                    return Err("data after model stream end".into());
-                }
-                let index = self.index(value)?;
+                wire::require_started(self.started)?;
+                if self.stopped { return Err("data after model stream end".into()); }
+                let index = wire::block_index(&value["index"], BLOCK_LIMIT)?;
                 if self.blocks.contains_key(&index) || self.open.is_some() {
                     return Err("invalid model stream sequence".into());
                 }
@@ -272,9 +210,7 @@ impl<'a> State<'a> {
                 self.blocks.insert(
                     index,
                     match kind {
-                        Some("text") => {
-                            Block::Text(block["text"].as_str().unwrap_or("").to_owned())
-                        }
+                        Some("text") => { Block::Text(block["text"].as_str().unwrap_or("").to_owned()) }
                         Some("thinking") => Block::Thinking {
                             thinking: block["thinking"].as_str().unwrap_or("").to_owned(),
                             signature: block["signature"].as_str().unwrap_or("").to_owned(),
@@ -284,23 +220,14 @@ impl<'a> State<'a> {
                         }
                         Some("tool_use") => Block::Tool {
                             id: block["id"].as_str().ok_or("invalid tool call")?.to_owned(),
-                            name: block["name"]
-                                .as_str()
-                                .ok_or("invalid tool call")?
-                                .to_owned(),
+                            name: block["name"].as_str().ok_or("invalid tool call")?.to_owned(),
                             input: String::new(),
-                            initial: block
-                                .get("input")
-                                .filter(|v| v.is_object())
-                                .cloned()
-                                .unwrap_or_else(|| json!({})),
+                            initial: block.get("input").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
                         },
                         _ => return Err("invalid model stream block".into()),
                     },
                 );
-                if matches!(kind, Some("text" | "tool_use")) {
-                    self.out.end_thought(tx).await?;
-                }
+                if matches!(kind, Some("text" | "tool_use")) { self.out.end_thought(tx).await?; }
                 if let Block::Text(text) = &self.blocks[&index]
                     && !text.is_empty()
                 {
@@ -311,27 +238,22 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "content_block_delta" => {
-                self.require_started()?;
-                let index = self.index(value)?;
+                wire::require_started(self.started)?;
+                let index = wire::block_index(&value["index"], BLOCK_LIMIT)?;
                 if self.open != Some(index) {
                     return Err("model stream delta before block start".into());
                 }
                 let delta = &value["delta"];
                 let kind = delta["type"].as_str().ok_or("invalid model stream delta")?;
                 {
-                    let block = self
-                        .blocks
-                        .get(&index)
-                        .ok_or("invalid model stream sequence")?;
+                    let block = self.blocks.get(&index).ok_or("invalid model stream sequence")?;
                     let compatible = matches!(
                         (block, kind),
                         (Block::Text(_), "text_delta")
                             | (Block::Thinking { .. }, "thinking_delta" | "signature_delta")
                             | (Block::Tool { .. }, "input_json_delta")
                     );
-                    if !compatible {
-                        return Err("invalid model stream delta".into());
-                    }
+                    if !compatible { return Err("invalid model stream delta".into()); }
                     if let Block::Tool { initial, .. } = block
                         && kind == "input_json_delta"
                         && initial.as_object().is_some_and(|o| !o.is_empty())
@@ -341,39 +263,27 @@ impl<'a> State<'a> {
                 }
                 match kind {
                     "text_delta" => {
-                        let piece = delta["text"]
-                            .as_str()
-                            .ok_or("invalid model stream text")?
-                            .to_owned();
+                        let piece = delta["text"].as_str().ok_or("invalid model stream text")?.to_owned();
                         self.out.text(&piece, tx).await?;
                         if let Some(Block::Text(text)) = self.blocks.get_mut(&index) {
                             text.push_str(&piece);
                         }
                     }
                     "thinking_delta" => {
-                        let piece = delta["thinking"]
-                            .as_str()
-                            .ok_or("invalid model stream thinking")?
-                            .to_owned();
-                        if let Some(Block::Thinking { thinking, .. }) = self.blocks.get_mut(&index)
-                        {
+                        let piece = delta["thinking"].as_str().ok_or("invalid model stream thinking")?.to_owned();
+                        if let Some(Block::Thinking { thinking, .. }) = self.blocks.get_mut(&index) {
                             thinking.push_str(&piece);
                         }
                         self.out.thinking(&piece, tx).await?;
                     }
                     "signature_delta" => {
-                        let piece = delta["signature"]
-                            .as_str()
-                            .ok_or("invalid model stream signature")?;
-                        if let Some(Block::Thinking { signature, .. }) = self.blocks.get_mut(&index)
-                        {
+                        let piece = delta["signature"].as_str().ok_or("invalid model stream signature")?;
+                        if let Some(Block::Thinking { signature, .. }) = self.blocks.get_mut(&index) {
                             signature.push_str(piece);
                         }
                     }
                     _ => {
-                        let piece = delta["partial_json"]
-                            .as_str()
-                            .ok_or("invalid tool call arguments")?;
+                        let piece = delta["partial_json"].as_str().ok_or("invalid tool call arguments")?;
                         if let Some(Block::Tool { input, .. }) = self.blocks.get_mut(&index) {
                             input.push_str(piece);
                         }
@@ -382,7 +292,7 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "content_block_stop" => {
-                let index = self.index(value)?;
+                let index = wire::block_index(&value["index"], BLOCK_LIMIT)?;
                 if self.open.take() != Some(index) {
                     return Err("invalid model stream sequence".into());
                 }
@@ -394,18 +304,18 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "message_delta" => {
-                self.require_started()?;
+                wire::require_started(self.started)?;
                 if self.open.is_some() || self.stopped {
                     return Err("invalid model stream sequence".into());
                 }
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                     self.stop = Some(reason.to_owned());
                 }
-                self.merge_usage(&value["usage"])?;
+                self.merge_usage(&value["usage"]);
                 Ok(None)
             }
             "message_stop" => {
-                self.require_started()?;
+                wire::require_started(self.started)?;
                 if self.open.is_some() || self.stopped {
                     return Err("invalid model stream sequence".into());
                 }
@@ -418,22 +328,18 @@ impl<'a> State<'a> {
 
     /// A whole JSON message feeds the same blocks and checks as the stream would.
     pub(super) async fn whole(&mut self, value: &Value, tx: &Sender<Event>) -> Result<Reply> {
-        if value.get("error").is_some_and(|e| !e.is_null())
-            || value["type"].as_str() == Some("error")
-        {
+        if value.get("error").is_some_and(|e| !e.is_null()) || value["type"].as_str() == Some("error") {
             return Err(self.error(value));
         }
         if value["role"].as_str() != Some("assistant") || !value["content"].is_array() {
             return Err("invalid model response".into());
         }
         self.started = true;
-        self.merge_usage(&value["usage"])?;
+        self.merge_usage(&value["usage"]);
         self.stop = value["stop_reason"].as_str().map(str::to_owned);
         let blocks = value["content"].as_array().unwrap().clone();
         for (index, block) in blocks.iter().enumerate() {
-            if index >= BLOCK_LIMIT {
-                return Err("too many model stream blocks".into());
-            }
+            if index >= BLOCK_LIMIT { return Err("too many model stream blocks".into()); }
             match block["type"].as_str() {
                 Some("text") => {
                     let text = block["text"].as_str().ok_or("invalid model response")?;
@@ -444,20 +350,12 @@ impl<'a> State<'a> {
                     let thinking = block["thinking"].as_str().unwrap_or("");
                     let signature = block["signature"].as_str().unwrap_or("");
                     self.out.thinking(thinking, tx).await?;
-                    self.blocks.insert(
-                        index,
-                        Block::Thinking {
-                            thinking: thinking.to_owned(),
-                            signature: signature.to_owned(),
-                        },
-                    );
+                    self.blocks
+                        .insert(index, Block::Thinking { thinking: thinking.to_owned(), signature: signature.to_owned() });
                 }
                 Some("redacted_thinking") => {
                     self.out.emitted = true;
-                    self.blocks.insert(
-                        index,
-                        Block::Redacted(block["data"].as_str().unwrap_or("").to_owned()),
-                    );
+                    self.blocks.insert(index, Block::Redacted(block["data"].as_str().unwrap_or("").to_owned()));
                 }
                 Some("tool_use") => {
                     self.out.end_thought(tx).await?;
@@ -467,10 +365,7 @@ impl<'a> State<'a> {
                         index,
                         Block::Tool {
                             id: block["id"].as_str().ok_or("invalid tool call")?.to_owned(),
-                            name: block["name"]
-                                .as_str()
-                                .ok_or("invalid tool call")?
-                                .to_owned(),
+                            name: block["name"].as_str().ok_or("invalid tool call")?.to_owned(),
                             input: input.to_string(),
                             initial: Value::Null,
                         },
@@ -484,31 +379,8 @@ impl<'a> State<'a> {
     }
 
     pub(super) async fn finish(&mut self, tx: &Sender<Event>) -> Result<Reply> {
-        if !self.stopped {
-            return Err("truncated model stream".into());
-        }
-        let (text, calls, parts) = self.assemble()?;
-        match (self.stop.as_deref(), calls.is_empty()) {
-            (Some("end_turn" | "stop_sequence"), true) => (),
-            (Some("tool_use"), false) => (),
-            _ => return Err("model response incomplete or rejected".into()),
-        }
-        if text.is_empty() && calls.is_empty() {
-            return Err("empty model response".into());
-        }
-        self.out.end_thought(tx).await?;
-        self.out.flush(tx).await?;
-        let mut message = json!({"role":"assistant","content":text});
-        if !calls.is_empty() {
-            message["tool_calls"] = Value::Array(calls);
-        }
-        self.secrets.reject(&message)?;
-        self.out.emitted = true;
-        Ok(Reply {
-            message,
-            usage: self.usage(),
-            parts,
-        })
+        if !self.stopped { return Err("truncated model stream".into()); }
+        self.out.finish_blocks(tx, self.stop.as_deref(), self.assemble()?, self.usage()).await
     }
 
     fn assemble(&self) -> Result<(String, Vec<Value>, Vec<Value>)> {
@@ -516,27 +388,19 @@ impl<'a> State<'a> {
         let mut calls = Vec::new();
         let mut parts = Vec::new();
         for (index, block) in &self.blocks {
-            if *index >= BLOCK_LIMIT {
-                return Err("too many model stream blocks".into());
-            }
+            if *index >= BLOCK_LIMIT { return Err("too many model stream blocks".into()); }
             match block {
                 Block::Text(piece) => {
                     text.push_str(piece);
                     parts.push(json!({"kind":"text","text":piece}));
                 }
-                Block::Thinking {
-                    thinking,
-                    signature,
-                } => {
+                Block::Thinking { thinking, signature } => {
                     if signature.is_empty() {
                         return Err("model thinking block without signature".into());
                     }
-                    parts
-                        .push(json!({"kind":"thinking","thinking":thinking,"signature":signature}));
+                    parts.push(json!({"kind":"thinking","thinking":thinking,"signature":signature}));
                 }
-                Block::Redacted(data) => {
-                    parts.push(json!({"kind":"redacted_thinking","data":data}))
-                }
+                Block::Redacted(data) => { parts.push(json!({"kind":"redacted_thinking","data":data})) }
                 Block::Tool {
                     id,
                     name,
@@ -553,74 +417,30 @@ impl<'a> State<'a> {
                         .filter(Value::is_object)
                         .ok_or("invalid tool call arguments")?;
                     self.out.secrets.reject(&parsed)?;
-                    if calls.len() >= CALL_LIMIT {
-                        return Err("too many tool calls".into());
-                    }
+                    if calls.len() >= CALL_LIMIT { return Err("too many tool calls".into()); }
                     calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}));
                     parts.push(json!({"kind":"call","id":id}));
                 }
             }
         }
-        let signed = parts
-            .iter()
-            .any(|p| matches!(p["kind"].as_str(), Some("thinking" | "redacted_thinking")));
+        let signed = parts.iter().any(|p| matches!(p["kind"].as_str(), Some("thinking" | "redacted_thinking")));
         Ok((text, calls, if signed { parts } else { Vec::new() }))
     }
 
-    fn index(&self, value: &Value) -> Result<usize> {
-        value["index"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n < BLOCK_LIMIT)
-            .ok_or_else(|| "invalid model stream index".into())
-    }
-
-    fn require_started(&self) -> Result<()> {
-        if !self.started {
-            return Err("model stream data before message start".into());
-        }
-        Ok(())
-    }
-
-    /// Usage merges by replacement: a field only changes when a report carries it.
-    fn merge_usage(&mut self, usage: &Value) -> Result<()> {
-        for field in [
-            "input_tokens",
-            "output_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-        ] {
-            if let Some(n) = usage[field].as_u64() {
-                self.usage.insert(field, n);
-            }
-        }
-        Ok(())
+    fn merge_usage(&mut self, usage: &Value) {
+        self.usage.merge(usage, ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]);
     }
 
     fn usage(&self) -> super::Usage {
-        let get = |field: &str| self.usage.get(field).copied().unwrap_or(0);
-        let prompt = get("input_tokens")
-            .saturating_add(get("cache_creation_input_tokens"))
-            .saturating_add(get("cache_read_input_tokens"));
-        super::Usage {
-            prompt,
-            completion: get("output_tokens"),
-            total: 0,
-            cached: get("cache_read_input_tokens"),
-            reasoning: 0,
-        }
+        let [input, completion, created, cached] = self.usage.values();
+        let prompt = input.saturating_add(created).saturating_add(cached);
+        super::Usage { prompt, completion, cached, total: 0, reasoning: 0 }
     }
 
     fn error(&self, value: &Value) -> Failure {
         let message = wire::error_message(self.secrets, value, &["/error/message", "/message"]);
         let code = wire::error_code(value, &["/error/type", "/type"]);
-        match (message, code) {
-            (Some(message), Some(code)) => format!("model stream error ({code}): {message}").into(),
-            (Some(message), None) => format!("model stream error: {message}").into(),
-            (None, Some(code)) => format!("model stream error ({code})").into(),
-            (None, None) => "model stream error".to_owned(),
-        }
-        .into()
+        wire::stream_error(message, code)
     }
 }
 
@@ -629,10 +449,7 @@ impl<'a> State<'a> {
 pub(super) fn list_ids(body: &[u8]) -> Result<(Vec<String>, Option<String>)> {
     let invalid = || -> Failure { "invalid model list response".into() };
     let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
-    let data = value
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(invalid)?;
+    let data = value.get("data").and_then(Value::as_array).ok_or_else(invalid)?;
     let mut ids = Vec::new();
     for model in data.iter().take(1024) {
         if let Some(id) = model.get("id").and_then(Value::as_str)

@@ -11,9 +11,7 @@ use serde_json::json;
 pub(super) fn body(api: Api, body: &Value) -> Value {
     let mut body = body.clone();
     if api == Api::Azure {
-        if let Some(object) = body.as_object_mut() {
-            object.remove("model");
-        }
+        if let Some(object) = body.as_object_mut() { object.remove("model"); }
     }
     body
 }
@@ -21,14 +19,7 @@ pub(super) fn body(api: Api, body: &Value) -> Value {
 /// Azure's nested error code, when the OpenAI-shaped `error.code` is missing:
 /// `error.innererror.code`, an allowlisted token.
 pub(crate) fn inner_code(value: &Value) -> Option<String> {
-    wire::error_code(
-        value,
-        &[
-            "/error/innererror/code",
-            "/error/innererror/content_filter_result",
-            "/innererror/code",
-        ],
-    )
+    wire::error_code(value, &["/error/innererror/code", "/error/innererror/content_filter_result", "/innererror/code"])
 }
 
 #[cfg(test)]

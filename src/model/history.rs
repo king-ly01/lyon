@@ -11,6 +11,25 @@ pub(super) const CONTEXT_UPDATE: &str = "[Context update]\n";
 pub(super) const CONTINUED: &str = "[Conversation continued]";
 pub(super) const PRIOR_EXCHANGE: &str = "[Prior tool exchange]\n";
 
+pub(super) type Turn = (&'static str, Vec<Value>);
+
+/// Coalesce adjacent roles, starting with a user turn even after compaction.
+pub(super) fn merge_turns(turns: Vec<Turn>, keep: fn(&Value) -> bool, continued: fn() -> Value) -> Result<Vec<Turn>> {
+    let mut merged: Vec<Turn> = Vec::new();
+    for (role, mut blocks) in turns {
+        blocks.retain(keep);
+        if blocks.is_empty() { continue; }
+        match merged.last_mut() {
+            Some((last, items)) if *last == role => items.extend(blocks),
+            _ => merged.push((role, blocks)),
+        }
+    }
+    if merged.first().ok_or("empty inference history")?.0 != "user" {
+        merged.insert(0, ("user", vec![continued()]));
+    }
+    Ok(merged)
+}
+
 /// A tool call as the engine recorded it: the canonical id and name, the arguments
 /// as the JSON string the model produced, and the id the provider really returned
 /// when it did not match what we persist.
@@ -54,13 +73,7 @@ pub(super) enum Group {
     User(Vec<Part>),
     /// An assistant reply, its calls, the results in call order, and the context
     /// updates that arrived between those results (deferred until after them).
-    Assistant {
-        text: String,
-        calls: Vec<Call>,
-        native: Option<Value>,
-        results: Vec<ToolResult>,
-        updates: Vec<String>,
-    },
+    Assistant { text: String, calls: Vec<Call>, native: Option<Value>, results: Vec<ToolResult>, updates: Vec<String> },
 }
 
 /// Parses the augmented history, refusing what a strict provider would misread:
@@ -76,19 +89,13 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
         let role = message["role"].as_str().ok_or("invalid model input")?;
         match role {
             "system" | "developer" => {
-                let text = message["content"]
-                    .as_str()
-                    .ok_or("invalid system instructions")?;
+                let text = message["content"].as_str().ok_or("invalid system instructions")?;
                 if role == "system" && prefix_open {
                     prefix.push(text.to_owned());
-                } else {
-                    push_update(&mut groups, &mut pending, text)?;
-                }
+                } else { push_update(&mut groups, &mut pending, text)?; }
             }
             "user" => {
-                if pending.is_some() {
-                    return Err("tool results missing before the next turn".into());
-                }
+                if pending.is_some() { return Err("tool results missing before the next turn".into()); }
                 prefix_open = false;
                 let content = &message["content"];
                 let parts = match content {
@@ -115,9 +122,7 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
                 groups.push(Group::User(parts));
             }
             "assistant" => {
-                if pending.is_some() {
-                    return Err("tool results missing before the next turn".into());
-                }
+                if pending.is_some() { return Err("tool results missing before the next turn".into()); }
                 prefix_open = false;
                 validate_message(message, None)?;
                 let text = match &message["content"] {
@@ -128,61 +133,32 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
                 let mut calls = Vec::new();
                 if let Some(list) = message.get("tool_calls") {
                     for call in list.as_array().ok_or("invalid tool calls")? {
-                        let id = call["id"]
-                            .as_str()
-                            .filter(|id| !id.is_empty())
-                            .ok_or("invalid tool call")?;
+                        let id = call["id"].as_str().filter(|id| !id.is_empty()).ok_or("invalid tool call")?;
                         if !ids.insert(id.to_owned()) {
                             return Err("duplicate tool call id in history".into());
                         }
-                        let name = call["function"]["name"]
-                            .as_str()
-                            .filter(|n| !n.is_empty())
-                            .ok_or("invalid tool call")?;
-                        let arguments = call["function"]["arguments"]
-                            .as_str()
-                            .ok_or("invalid tool call")?;
+                        let name = call["function"]["name"].as_str().filter(|n| !n.is_empty()).ok_or("invalid tool call")?;
+                        let arguments = call["function"]["arguments"].as_str().ok_or("invalid tool call")?;
                         if !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object()) {
                             return Err("invalid tool call arguments".into());
                         }
-                        calls.push(Call {
-                            id: id.to_owned(),
-                            name: name.to_owned(),
-                            arguments: arguments.to_owned(),
-                        });
+                        calls.push(Call { id: id.to_owned(), name: name.to_owned(), arguments: arguments.to_owned() });
                     }
                 }
-                let native = message
-                    .get("lyon_native")
-                    .filter(|v| v.is_object())
-                    .cloned();
+                let native = message.get("lyon_native").filter(|v| v.is_object()).cloned();
                 let exchange = !calls.is_empty();
                 let at = groups.len();
-                groups.push(Group::Assistant {
-                    text,
-                    calls,
-                    native,
-                    results: Vec::new(),
-                    updates: Vec::new(),
-                });
+                groups.push(Group::Assistant { text, calls, native, results: Vec::new(), updates: Vec::new() });
                 pending = exchange.then_some(at);
             }
             "tool" => {
-                let id = message["tool_call_id"]
-                    .as_str()
-                    .ok_or("missing tool call id")?;
+                let id = message["tool_call_id"].as_str().ok_or("missing tool call id")?;
                 let output = message["content"].as_str().ok_or("invalid tool output")?;
                 let failed = message["lyon_failed"].as_bool().unwrap_or(false);
                 let Some(at) = pending else {
                     return Err("tool result without a tool call".into());
                 };
-                let Group::Assistant {
-                    calls,
-                    results,
-                    updates: _,
-                    ..
-                } = &mut groups[at]
-                else {
+                let Group::Assistant { calls, results, updates: _, .. } = &mut groups[at] else {
                     return Err("tool result without a tool call".into());
                 };
                 let Some(call) = calls.iter().position(|c| c.id == id) else {
@@ -191,42 +167,25 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
                 if results.iter().any(|r| r.call == call) {
                     return Err("duplicate tool result".into());
                 }
-                results.push(ToolResult {
-                    call,
-                    output: output.to_owned(),
-                    failed,
-                });
+                results.push(ToolResult { call, output: output.to_owned(), failed });
                 results.sort_by_key(|r| r.call);
-                if results.len() == calls.len() {
-                    pending = None;
-                }
+                if results.len() == calls.len() { pending = None; }
             }
             _ => return Err("invalid model input".into()),
         }
     }
-    if pending.is_some() {
-        return Err("tool results missing before the next turn".into());
-    }
+    if pending.is_some() { return Err("tool results missing before the next turn".into()); }
     // Instructions alone are not a request: every native protocol needs a turn.
-    if groups.is_empty() {
-        return Err("empty inference history".into());
-    }
+    if groups.is_empty() { return Err("empty inference history".into()); }
     let mut out = Vec::with_capacity(groups.len() + 1);
-    if !prefix.is_empty() {
-        out.push(Group::Prefix(prefix));
-    }
+    if !prefix.is_empty() { out.push(Group::Prefix(prefix)); }
     out.extend(groups);
-    if out.is_empty() {
-        return Err("empty inference history".into());
-    }
+    if out.is_empty() { return Err("empty inference history".into()); }
     Ok(out)
 }
 
 pub(super) fn call_index(calls: &[Call], id: &str) -> Result<usize> {
-    calls
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or_else(|| "invalid native history".into())
+    calls.iter().position(|c| c.id == id).ok_or_else(|| "invalid native history".into())
 }
 
 /// A late system text waits behind outstanding results.
@@ -236,9 +195,7 @@ fn push_update(groups: &mut Vec<Group>, pending: &mut Option<usize>, text: &str)
             return Err("invalid model input".into());
         };
         updates.push(text.to_owned());
-    } else {
-        groups.push(Group::Update(text.to_owned()));
-    }
+    } else { groups.push(Group::Update(text.to_owned())); }
     Ok(())
 }
 
@@ -247,10 +204,7 @@ fn push_update(groups: &mut Vec<Group>, pending: &mut Option<usize>, text: &str)
 /// limit. A remote URL is refused, never fetched.
 pub(super) fn image(uri: &str) -> Result<Image> {
     let invalid = || -> super::wire::Failure { "invalid image data".into() };
-    let (media, data) = uri
-        .strip_prefix("data:image/")
-        .and_then(|rest| rest.split_once(";base64,"))
-        .ok_or_else(invalid)?;
+    let (media, data) = uri.strip_prefix("data:image/").and_then(|rest| rest.split_once(";base64,")).ok_or_else(invalid)?;
     let media = match media {
         "png" => "image/png",
         "jpeg" | "jpg" => "image/jpeg",
@@ -258,17 +212,11 @@ pub(super) fn image(uri: &str) -> Result<Image> {
         "webp" => "image/webp",
         _ => return Err(invalid()),
     };
-    if data.is_empty()
-        || data.len() > IMAGE_LIMIT * 4 / 3 + 8
-        || data.bytes().any(|b| b.is_ascii_whitespace())
-    {
+    if data.is_empty() || data.len() > IMAGE_LIMIT * 4 / 3 + 8 || data.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(invalid());
     }
     let bytes = crate::browser::base64_decode(data).map_err(|_| invalid())?;
-    if bytes.is_empty()
-        || bytes.len() > IMAGE_LIMIT
-        || crate::browser::base64_encode(&bytes) != data
-    {
+    if bytes.is_empty() || bytes.len() > IMAGE_LIMIT || crate::browser::base64_encode(&bytes) != data {
         return Err(invalid());
     }
     let magic = match media {
@@ -277,29 +225,14 @@ pub(super) fn image(uri: &str) -> Result<Image> {
         "image/gif" => bytes.starts_with(b"GIF8"),
         _ => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
     };
-    if !magic {
-        return Err(invalid());
-    }
-    Ok(Image {
-        media,
-        data: data.to_owned(),
-    })
+    if !magic { return Err(invalid()); }
+    Ok(Image { media, data: data.to_owned() })
 }
 
 /// The provider did not return a call id: `call_<api>_<assistant>_<call>`, suffixed
 /// `_1`, `_2`… while the id is taken anywhere in the history or this reply.
-pub(super) fn synthetic_id(
-    api: Api,
-    assistant: usize,
-    call: usize,
-    used: &mut HashSet<String>,
-) -> String {
-    let base = format!(
-        "call_{}_{}_{}",
-        api.label().replace('-', "_"),
-        assistant,
-        call
-    );
+pub(super) fn synthetic_id(api: Api, assistant: usize, call: usize, used: &mut HashSet<String>) -> String {
+    let base = format!("call_{}_{}_{}", api.label().replace('-', "_"), assistant, call);
     let mut id = base.clone();
     let mut suffix = 1;
     while used.contains(&id) {
@@ -313,15 +246,9 @@ pub(super) fn synthetic_id(
 /// The replay envelope of `native` when it is version 1, written by this protocol
 /// and bound to exactly this source; `None` for anything else, which a projection
 /// treats as foreign and replays without signatures.
-pub(super) fn same_source<'a>(
-    native: Option<&'a Value>,
-    api: Api,
-    source: &str,
-) -> Option<&'a Vec<Value>> {
+pub(super) fn same_source<'a>(native: Option<&'a Value>, api: Api, source: &str) -> Option<&'a Vec<Value>> {
     let native = native?;
-    if native["v"] != 1 || native["api"] != api.label() || native["source"] != source {
-        return None;
-    }
+    if native["v"] != 1 || native["api"] != api.label() || native["source"] != source { return None; }
     native["parts"].as_array()
 }
 
@@ -329,19 +256,10 @@ pub(super) fn same_source<'a>(
 /// text concatenation equals the visible text and the call references name the
 /// canonical calls in order.
 pub(super) fn replay_matches(parts: &[Value], text: &str, calls: &[Call]) -> bool {
-    let joined: String = parts
-        .iter()
-        .filter(|part| part["kind"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect();
-    if joined != text {
-        return false;
-    }
-    let ids: Vec<&str> = parts
-        .iter()
-        .filter(|part| part["kind"] == "call")
-        .filter_map(|part| part["id"].as_str())
-        .collect();
+    let joined: String =
+        parts.iter().filter(|part| part["kind"] == "text").filter_map(|part| part["text"].as_str()).collect();
+    if joined != text { return false; }
+    let ids: Vec<&str> = parts.iter().filter(|part| part["kind"] == "call").filter_map(|part| part["id"].as_str()).collect();
     ids.len() == calls.len() && ids.iter().zip(calls).all(|(id, call)| *id == call.id)
 }
 
@@ -369,14 +287,9 @@ pub(super) fn prior_exchange(calls: &[Call], results: &[ToolResult]) -> String {
 pub(super) fn tools(tools: &[Value]) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(tools.len());
     for tool in tools {
-        if tool["type"] != "function" {
-            return Err("invalid function tool".into());
-        }
+        if tool["type"] != "function" { return Err("invalid function tool".into()); }
         let function = &tool["function"];
-        let name = function["name"]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .ok_or("invalid function tool")?;
+        let name = function["name"].as_str().filter(|n| !n.is_empty()).ok_or("invalid function tool")?;
         let mut flat = json!({"name": name});
         if let Some(description) = function["description"].as_str().filter(|d| !d.is_empty()) {
             flat["description"] = json!(description);
@@ -410,25 +323,14 @@ impl Ids {
             .filter_map(|c| c["id"].as_str())
             .map(str::to_owned)
             .collect();
-        Self {
-            api,
-            assistant,
-            used,
-        }
+        Self { api, assistant, used }
     }
 
     /// A real id is kept; otherwise a synthetic one is allocated for `call`.
-    pub(super) fn resolve(
-        &mut self,
-        call: usize,
-        upstream: Option<&str>,
-    ) -> (String, Option<String>) {
+    pub(super) fn resolve(&mut self, call: usize, upstream: Option<&str>) -> (String, Option<String>) {
         match upstream.filter(|id| !id.is_empty()) {
             Some(id) => (id.to_owned(), Some(id.to_owned())),
-            None => (
-                synthetic_id(self.api, self.assistant, call, &mut self.used),
-                None,
-            ),
+            None => (synthetic_id(self.api, self.assistant, call, &mut self.used), None),
         }
     }
 }

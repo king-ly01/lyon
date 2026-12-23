@@ -1,12 +1,7 @@
 use super::*;
 
 /// Only the wire format changes. History, persisted messages and the tool loop stay in chat form.
-pub(super) fn convert(
-    body: &mut Value,
-    tools: &[Value],
-    effort: crate::Effort,
-    cache_key: Option<&str>,
-) -> Result<()> {
+pub(super) fn convert(body: &mut Value, tools: &[Value], effort: crate::Effort, cache_key: Option<&str>) -> Result<()> {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     let messages = body.as_object_mut().unwrap().remove("messages").unwrap();
@@ -21,9 +16,7 @@ pub(super) fn convert(
         prefix_open &= role == Some("system");
         match role {
             Some("tool") => {
-                let id = message["tool_call_id"]
-                    .as_str()
-                    .ok_or("missing tool call id")?;
+                let id = message["tool_call_id"].as_str().ok_or("missing tool call id")?;
                 let output = content.as_str().ok_or("invalid tool output")?;
                 input.push(json!({"type":"function_call_output","call_id":id,"output":output}));
             }
@@ -76,13 +69,9 @@ pub(super) fn convert(
         }
     }
     body["input"] = Value::Array(input);
-    if !instructions.is_empty() {
-        body["instructions"] = json!(instructions.join("\n\n"));
-    }
+    if !instructions.is_empty() { body["instructions"] = json!(instructions.join("\n\n")); }
     body["store"] = json!(false);
-    if let Some(key) = cache_key.filter(|k| !k.is_empty()) {
-        body["prompt_cache_key"] = json!(key);
-    }
+    if let Some(key) = cache_key.filter(|k| !k.is_empty()) { body["prompt_cache_key"] = json!(key); }
     if effort != crate::Effort::None {
         body["reasoning"] = json!({"effort":crate::label(effort),"summary":"auto"});
     }
@@ -95,9 +84,7 @@ pub(super) fn convert(
             }
             function["type"] = json!("function");
             // Responses otherwise makes optional parameters required.
-            if function.get("strict").is_none() {
-                function["strict"] = json!(false);
-            }
+            if function.get("strict").is_none() { function["strict"] = json!(false); }
             flat.push(function);
         }
         body["tools"] = Value::Array(flat);
@@ -108,20 +95,12 @@ pub(super) fn convert(
 fn index(value: &Value, field: &str) -> Result<usize> {
     match value.get(field) {
         None => Ok(0),
-        Some(i) => i
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| "invalid response index".into()),
+        Some(i) => i.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| "invalid response index".into()),
     }
 }
 
 impl Decoder<'_> {
-    pub(super) async fn response_event(
-        &mut self,
-        name: &str,
-        event: &Value,
-        tx: &Sender<Event>,
-    ) -> Result<()> {
+    pub(super) async fn response_event(&mut self, name: &str, event: &Value, tx: &Sender<Event>) -> Result<()> {
         if !event.is_object() || !event["error"].is_null() {
             return Err("model returned an error".into());
         }
@@ -131,37 +110,24 @@ impl Decoder<'_> {
             "response.output_text.delta" | "response.output_text.done" => {
                 let delta = kind.ends_with(".delta");
                 let text = &event[if delta { "delta" } else { "text" }];
-                self.response_text(output, index(event, "content_index")?, text, delta, tx)
-                    .await?;
+                self.response_text(output, index(event, "content_index")?, text, delta, tx).await?;
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.progress(&json!({"reasoning":event["delta"]}), false, tx)
-                    .await?;
+                self.progress(&json!({"reasoning":event["delta"]}), false, tx).await?;
             }
             "response.output_item.added" | "response.output_item.done" => {
-                if kind.ends_with(".done") {
-                    check_status(&event["item"])?;
-                }
+                if kind.ends_with(".done") { check_status(&event["item"])?; }
                 self.item(output, &event["item"], tx).await?;
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                let call = self
-                    .calls
-                    .get_mut(&output)
-                    .ok_or("missing response function call")?;
+                let call = self.calls.get_mut(&output).ok_or("missing response function call")?;
                 let arguments = &mut call["function"]["arguments"];
                 if kind.ends_with(".delta") {
                     let Value::String(text) = arguments else {
                         return Err("invalid function arguments".into());
                     };
-                    text.push_str(
-                        event["delta"]
-                            .as_str()
-                            .ok_or("invalid function arguments")?,
-                    );
-                } else {
-                    complete_arguments(arguments, &event["arguments"])?;
-                }
+                    text.push_str(event["delta"].as_str().ok_or("invalid function arguments")?);
+                } else { complete_arguments(arguments, &event["arguments"])?; }
             }
             "response.completed" => self.completed(&event["response"], tx).await?,
             "error"
@@ -170,9 +136,7 @@ impl Decoder<'_> {
             | "response.cancelled"
             | "response.refusal.delta"
             | "response.refusal.done"
-            | "" => {
-                return Err("model response incomplete or rejected".into());
-            }
+            | "" => { return Err("model response incomplete or rejected".into()); }
             _ => (), // lifecycle events, annotations, and other non-output metadata
         }
         Ok(())
@@ -191,14 +155,10 @@ impl Decoder<'_> {
         let end = self.content.len();
         let range = self.text_parts.entry((output, part)).or_insert(end..end);
         if !delta {
-            text = text
-                .strip_prefix(&self.content[range.clone()])
-                .ok_or("inconsistent response text")?;
+            text = text.strip_prefix(&self.content[range.clone()]).ok_or("inconsistent response text")?;
         }
         if !text.is_empty() {
-            if range.end != end {
-                return Err("out of order response text".into());
-            }
+            if range.end != end { return Err("out of order response text".into()); }
             range.end += text.len();
             self.progress(&Value::Null, true, tx).await?;
             self.text(text, tx).await?;
@@ -212,17 +172,11 @@ impl Decoder<'_> {
                 if item.get("role").is_some_and(|role| role != "assistant") {
                     return Err("invalid assistant role".into());
                 }
-                for (i, part) in item["content"]
-                    .as_array()
-                    .ok_or("invalid response content")?
-                    .iter()
-                    .enumerate()
-                {
+                for (i, part) in item["content"].as_array().ok_or("invalid response content")?.iter().enumerate() {
                     if part["type"] != "output_text" {
                         return Err("unsupported or rejected response".into());
                     }
-                    self.response_text(output, i, &part["text"], false, tx)
-                        .await?;
+                    self.response_text(output, i, &part["text"], false, tx).await?;
                 }
             }
             Some("function_call") => {
@@ -259,12 +213,7 @@ impl Decoder<'_> {
             }
         }
         if let Some(output) = response.get("output") {
-            for (i, item) in output
-                .as_array()
-                .ok_or("invalid response output")?
-                .iter()
-                .enumerate()
-            {
+            for (i, item) in output.as_array().ok_or("invalid response output")?.iter().enumerate() {
                 check_status(item)?;
                 self.item(i, item, tx).await?;
             }

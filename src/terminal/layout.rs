@@ -4,7 +4,7 @@ pub(super) fn measure(text: &str, width: usize, mut col: usize, mut wrap: impl F
     let mut height = 0;
     let mut offset = 0;
     let width = width.max(1);
-    if text.as_bytes().iter().all(|b| (b' '..=b'~').contains(b)) {
+    if text.as_bytes().iter().all(|b| b.wrapping_sub(b' ') < 95) {
         while col + text.len() - offset > width && offset < text.len() {
             offset += width.saturating_sub(col);
             wrap(offset);
@@ -123,6 +123,20 @@ pub(super) fn plain_line(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 pub(super) fn strip_ansi_line(s: &str) -> String {
     plain_line(s).into_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn ascii_fast_path_matches_cell_scan_at_wrap_boundaries() {
+    for byte in 0..=127u8 {
+        let line = format!("ab{} xyz", byte as char);
+        for width in [1, 3, 7] {
+            let (mut fast, mut cells) = (Vec::new(), Vec::new());
+            assert_eq!(measure(&line, width, 1, |i| fast.push(i)),
+                       measure_cells(&line, width, 1, |i| cells.push(i)));
+            assert_eq!(fast, cells, "byte {byte}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -23,8 +23,7 @@ pub(crate) const MAX_TOKENS_LIMIT: u32 = 1_048_576;
 pub(crate) const NUM_CTX_LIMIT: u32 = 2_147_483_647;
 const KEEP_ALIVE_LIMIT: usize = 32;
 const LIST_PAGES: usize = 8;
-pub(crate) const UNSUPPORTED_LIST: &str =
-    "model list is not supported for this protocol; enter the model ID";
+pub(crate) const UNSUPPORTED_LIST: &str = "model list is not supported for this protocol; enter the model ID";
 /// What the Bedrock Converse Stream answers with.
 pub(super) const EVENT_STREAM: &str = "application/vnd.amazon.eventstream";
 /// Where ambient AWS credentials (the environment's bearer token or SigV4 pair)
@@ -115,10 +114,7 @@ impl Options {
         {
             return Err("region must look like us-east-1".into());
         }
-        if self
-            .max_tokens
-            .is_some_and(|n| n == 0 || n > MAX_TOKENS_LIMIT)
-        {
+        if self.max_tokens.is_some_and(|n| n == 0 || n > MAX_TOKENS_LIMIT) {
             return Err("max_tokens must be between 1 and 1048576".into());
         }
         if self.num_ctx.is_some_and(|n| n == 0 || n > NUM_CTX_LIMIT) {
@@ -151,15 +147,10 @@ impl Options {
             && auth != AuthMode::Auto
             && !auth.compatible(api)
         {
-            return Err(
-                "profile auth mode does not apply to this protocol; configure a separate profile"
-                    .into(),
-            );
+            return Err("profile auth mode does not apply to this protocol; configure a separate profile".into());
         }
         for field in Field::ALL {
-            if !Self::uses(api, field) {
-                self.clear(field);
-            }
+            if !Self::uses(api, field) { self.clear(field); }
         }
         self.validate()?;
         Ok(self)
@@ -261,15 +252,8 @@ impl Field {
         }
     }
 
-    const ALL: [Field; 7] = [
-        Field::Version,
-        Field::Auth,
-        Field::Region,
-        Field::MaxTokens,
-        Field::PromptCache,
-        Field::NumCtx,
-        Field::KeepAlive,
-    ];
+    const ALL: [Field; 7] =
+        [Field::Version, Field::Auth, Field::Region, Field::MaxTokens, Field::PromptCache, Field::NumCtx, Field::KeepAlive];
 }
 
 /// A real calendar date `YYYY-MM-DD`, optionally `-preview`; nothing else.
@@ -280,9 +264,7 @@ pub(crate) fn valid_api_version(text: &str) -> bool {
         || bytes.iter().enumerate().any(|(i, b)| {
             if matches!(i, 4 | 7) {
                 *b != b'-'
-            } else {
-                !b.is_ascii_digit()
-            }
+            } else { !b.is_ascii_digit() }
         })
     {
         return false;
@@ -303,9 +285,7 @@ pub(crate) fn valid_api_version(text: &str) -> bool {
 /// An AWS region id: lowercase letters/digits joined by `-`, ending in a number.
 pub(crate) fn valid_region(text: &str) -> bool {
     let mut parts = text.split('-');
-    let first_ok = parts
-        .next()
-        .is_some_and(|p| (2..=20).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()));
+    let first_ok = parts.next().is_some_and(|p| (2..=20).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()));
     let rest: Vec<&str> = parts.collect();
     first_ok
         && !rest.is_empty()
@@ -321,16 +301,10 @@ pub(crate) fn valid_region(text: &str) -> bool {
 
 /// Ollama `keep_alive`: `0`, `-1`, or a positive integer with `s`, `m` or `h`.
 pub(crate) fn valid_keep_alive(text: &str) -> bool {
-    if text == "0" || text == "-1" {
-        return true;
-    }
-    if text.len() > KEEP_ALIVE_LIMIT || text.is_empty() {
-        return false;
-    }
+    if text == "0" || text == "-1" { return true; }
+    if text.len() > KEEP_ALIVE_LIMIT || text.is_empty() { return false; }
     let unit = text.as_bytes()[text.len() - 1];
-    if !matches!(unit, b's' | b'm' | b'h') {
-        return false;
-    }
+    if !matches!(unit, b's' | b'm' | b'h') { return false; }
     let number = &text[..text.len() - 1];
     !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
@@ -358,14 +332,7 @@ pub(crate) struct Route {
 
 impl Route {
     fn new(api: Api, url: Url, framing: Framing, auth: AuthMode, options: &Options) -> Self {
-        Self {
-            api,
-            url,
-            framing,
-            auth,
-            version: options.api_version.clone(),
-            region: options.region.clone(),
-        }
+        Self { api, url, framing, auth, version: options.api_version.clone(), region: options.region.clone() }
     }
 
     /// The headers of one attempt. Credential values are marked sensitive so no
@@ -380,19 +347,12 @@ impl Route {
             value.set_sensitive(sensitive);
             Ok(value)
         };
-        if !self.api.legacy_codec() {
-            headers.insert(header::ACCEPT, value(self.accept(), false)?);
-        }
+        if !self.api.legacy_codec() { headers.insert(header::ACCEPT, value(self.accept(), false)?); }
         headers.insert(header::CONTENT_TYPE, value(JSON, false)?);
         if self.api == Api::Anthropic {
-            headers.insert(
-                "anthropic-version",
-                value(super::anthropic::VERSION, false)?,
-            );
+            headers.insert("anthropic-version", value(super::anthropic::VERSION, false)?);
         }
-        let present = key
-            .filter(|k| !k.is_empty())
-            .filter(|_| self.auth != AuthMode::Sigv4);
+        let present = key.filter(|k| !k.is_empty()).filter(|_| self.auth != AuthMode::Sigv4);
         if let Some(key) = present {
             let (name, text) = match (self.api, self.auth) {
                 (Api::Anthropic, AuthMode::Bearer) => ("Authorization", format!("Bearer {key}")),
@@ -429,44 +389,30 @@ pub(crate) struct Secrets {
 impl Secrets {
     pub(crate) fn new(key: Option<&str>) -> Self {
         let mut secrets = Self::default();
-        if let Some(key) = key {
-            secrets.add(key);
-        }
+        if let Some(key) = key { secrets.add(key); }
         secrets
     }
 
     /// Adds a secret unless it is empty or already known; the JSON-escaped and
     /// percent-encoded spellings go in with it.
     pub(crate) fn add(&mut self, secret: &str) {
-        if secret.is_empty() || self.items.iter().any(|known| known == secret) {
-            return;
-        }
+        if secret.is_empty() || self.items.iter().any(|known| known == secret) { return; }
         self.items.push(secret.to_owned());
         let escaped = serde_json::to_string(secret).unwrap_or_default();
         if escaped.len() > 2 {
             let inner = escaped[1..escaped.len() - 1].to_owned();
-            if !self.items.contains(&inner) {
-                self.items.push(inner);
-            }
+            if !self.items.contains(&inner) { self.items.push(inner); }
         }
         let encoded = percent_encode(secret);
-        if !self.items.contains(&encoded) {
-            self.items.push(encoded.clone());
-        }
+        if !self.items.contains(&encoded) { self.items.push(encoded.clone()); }
         let lower = encoded.to_ascii_lowercase();
-        if lower != encoded && !self.items.contains(&lower) {
-            self.items.push(lower);
-        }
+        if lower != encoded && !self.items.contains(&lower) { self.items.push(lower); }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
+    pub(crate) fn is_empty(&self) -> bool { self.items.is_empty() }
 
     pub(crate) fn contains(&self, text: &str) -> bool {
-        self.items
-            .iter()
-            .any(|secret| text.contains(secret.as_str()))
+        self.items.iter().any(|secret| text.contains(secret.as_str()))
     }
 
     /// Whether `text` carries a secret, also once its control characters are dropped.
@@ -489,26 +435,18 @@ impl Secrets {
 
     /// Fails when any string of `value`, keys included, carries a secret.
     pub(crate) fn reject(&self, value: &Value) -> Result<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
+        if self.is_empty() { return Ok(()); }
         match value {
-            Value::String(text) if self.reflected(text) => {
-                Err("model returned a credential".into())
-            }
+            Value::String(text) if self.reflected(text) => { Err("model returned a credential".into()) }
             Value::Object(fields) => {
                 for (name, field) in fields {
-                    if self.contains(name) {
-                        return Err("model returned a credential".into());
-                    }
+                    if self.contains(name) { return Err("model returned a credential".into()); }
                     self.reject(field)?;
                 }
                 Ok(())
             }
             Value::Array(items) => {
-                for item in items {
-                    self.reject(item)?;
-                }
+                for item in items { self.reject(item)?; }
                 Ok(())
             }
             _ => Ok(()),
@@ -528,28 +466,17 @@ impl Secrets {
 /// native protocol that needs a key has one, a remote Ollama is authenticated over
 /// TLS, SigV4 never travels with a bound API key, Bearer Bedrock has a key or the
 /// ambient token, and ambient AWS credentials travel only to the official runtime.
-pub(crate) fn check_access(
-    api: Api,
-    root: &Url,
-    options: &Options,
-    key: Option<&str>,
-) -> Result<()> {
+pub(crate) fn check_access(api: Api, root: &Url, options: &Options, key: Option<&str>) -> Result<()> {
     if api == Api::Ollama && key.is_none_or(|k| k.is_empty()) {
         if !is_loopback(root) {
-            return Err(
-                "a remote Ollama endpoint requires an API key; configure a profile credential"
-                    .into(),
-            );
+            return Err("a remote Ollama endpoint requires an API key; configure a profile credential".into());
         }
     }
     match (api, resolve_auth_with(api, options, key)) {
         // SigV4 signs with the ambient AWS credentials: a key would be refused.
         (Api::Bedrock, AuthMode::Sigv4) => {
             if key.is_some_and(|k| !k.is_empty()) {
-                return Err(
-                    "sigv4 does not take an API key; remove the profile credential or choose auth bearer"
-                        .into(),
-                );
+                return Err("sigv4 does not take an API key; remove the profile credential or choose auth bearer".into());
             }
             // A custom endpoint takes the ambient pair only when the profile says
             // so explicitly, with the region it signs in.
@@ -562,12 +489,8 @@ pub(crate) fn check_access(
         }
         // Bearer Bedrock is the mode that presents a key, or the ambient token.
         (Api::Bedrock, AuthMode::Bearer) if key.is_none_or(|k| k.is_empty()) => {
-            if bearer_token().is_none() {
-                return Err(super::MISSING_CREDENTIAL.into());
-            }
-            if !runtime_host(root) && !is_loopback(root) {
-                return Err(AMBIENT_ORIGIN.into());
-            }
+            if bearer_token().is_none() { return Err(super::MISSING_CREDENTIAL.into()); }
+            if !runtime_host(root) && !is_loopback(root) { return Err(AMBIENT_ORIGIN.into()); }
         }
         _ => (),
     }
@@ -577,9 +500,7 @@ pub(crate) fn check_access(
 /// The ambient bearer token of the Bedrock runtime, `AWS_BEARER_TOKEN_BEDROCK`;
 /// blank counts as absent.
 pub(crate) fn bearer_token() -> Option<String> {
-    super::sigv4::ambient("AWS_BEARER_TOKEN_BEDROCK")
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty())
+    super::sigv4::ambient("AWS_BEARER_TOKEN_BEDROCK").map(|token| token.trim().to_owned()).filter(|token| !token.is_empty())
 }
 
 /// Whether `root` is an official Bedrock runtime host, `bedrock-runtime.<region>
@@ -633,9 +554,7 @@ pub(crate) fn percent_encode(text: &str) -> String {
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
+        } else { out.push_str(&format!("%{byte:02X}")); }
     }
     out
 }
@@ -681,10 +600,7 @@ impl Api {
 
     /// Whether the legacy Chat/Responses reader handles this protocol's stream.
     pub(crate) fn legacy_codec(self) -> bool {
-        matches!(
-            self,
-            Self::Chat | Self::Responses | Self::Azure | Self::AzureResponses
-        )
+        matches!(self, Self::Chat | Self::Responses | Self::Azure | Self::AzureResponses)
     }
 
     /// Whether the protocol has a model listing worth asking for.
@@ -694,10 +610,7 @@ impl Api {
 
     /// Whether the protocol refuses to run without a credential.
     pub(crate) fn requires_key(self) -> bool {
-        matches!(
-            self,
-            Self::Anthropic | Self::Gemini | Self::Azure | Self::AzureResponses
-        )
+        matches!(self, Self::Anthropic | Self::Gemini | Self::Azure | Self::AzureResponses)
     }
 
     /// The protocol an endpoint speaks when nothing pins it: compatibility paths
@@ -705,42 +618,23 @@ impl Api {
     /// Responses model families, else Chat. A model name never selects a native
     /// protocol.
     pub(crate) fn detect(base: &Url, model: &str) -> Self {
-        let host = base
-            .host_str()
-            .unwrap_or_default()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let host = base.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
         let labels: Vec<&str> = host.split('.').collect();
         let path = base.path().trim_end_matches('/');
         let family = || {
-            if responses_family(model) {
-                Self::Responses
-            } else {
-                Self::Chat
-            }
+            if responses_family(model) { Self::Responses } else { Self::Chat }
         };
         // Explicit OpenAI-compatibility paths stay compatible.
-        if path == "/v1beta/openai" || path.starts_with("/v1beta/openai/") {
-            return family();
-        }
-        if is_loopback(base)
-            && base.port() == Some(11434)
-            && (path == "/v1" || path.starts_with("/v1/"))
-        {
+        if path == "/v1beta/openai" || path.starts_with("/v1beta/openai/") { return family(); }
+        if is_loopback(base) && base.port() == Some(11434) && (path == "/v1" || path.starts_with("/v1/")) {
             return family();
         }
         let azure = labels.len() >= 3
             && labels[labels.len() - 2..] == ["azure", "com"]
-            && matches!(
-                labels[labels.len() - 3],
-                "openai" | "cognitiveservices" | "ai"
-            )
-            && (labels[labels.len() - 3] != "ai"
-                || labels.len() >= 4 && labels[labels.len() - 4] == "services");
+            && matches!(labels[labels.len() - 3], "openai" | "cognitiveservices" | "ai")
+            && (labels[labels.len() - 3] != "ai" || labels.len() >= 4 && labels[labels.len() - 4] == "services");
         if azure {
-            if path == "/openai/v1" || path.starts_with("/openai/v1/") {
-                return family();
-            }
+            if path == "/openai/v1" || path.starts_with("/openai/v1/") { return family(); }
             return if path.ends_with("/chat/completions") || path.contains("/deployments/") {
                 Self::Azure
             } else if path.ends_with("/responses") || responses_family(model) {
@@ -749,24 +643,16 @@ impl Api {
                 Self::Azure
             };
         }
-        if host == "api.anthropic.com" {
-            return Self::Anthropic;
-        }
-        if host == "generativelanguage.googleapis.com" {
-            return Self::Gemini;
-        }
+        if host == "api.anthropic.com" { return Self::Anthropic; }
+        if host == "generativelanguage.googleapis.com" { return Self::Gemini; }
         let tail = labels.len();
         if labels.first() == Some(&"bedrock-runtime")
             && tail >= 4
-            && (labels[tail - 2..] == ["amazonaws", "com"]
-                || labels[tail - 3..] == ["amazonaws", "com", "cn"])
+            && (labels[tail - 2..] == ["amazonaws", "com"] || labels[tail - 3..] == ["amazonaws", "com", "cn"])
         {
             return Self::Bedrock;
         }
-        if is_loopback(base)
-            && base.port() == Some(11434)
-            && matches!(path, "" | "/api" | "/api/chat" | "/api/tags")
-        {
+        if is_loopback(base) && base.port() == Some(11434) && matches!(path, "" | "/api" | "/api/chat" | "/api/tags") {
             return Self::Ollama;
         }
         family()
@@ -775,30 +661,20 @@ impl Api {
 
 fn is_loopback(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     })
 }
 
 /// The OpenAI model families that speak Responses by default.
 pub(crate) fn responses_family(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    ["gpt-5", "gpt-6", "o3", "o4", "codex"]
-        .iter()
-        .any(|family| model.contains(family))
+    super::detect_capabilities(Api::Chat, model).prefer_responses
 }
 
 /// Whether a path segment names an API version (`v1`, `v1beta`, `v2alpha`).
 fn versioned(segment: &str) -> bool {
     let digits = segment.strip_prefix('v').unwrap_or("");
     let digits_len = digits.chars().take_while(char::is_ascii_digit).count();
-    digits_len > 0
-        && digits[digits_len..]
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    digits_len > 0 && digits[digits_len..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// Parses `input` once, before any suffix is removed, and refuses everything but a
@@ -816,9 +692,7 @@ fn parse_base(input: &str) -> Result<Url> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || url
-            .path_segments()
-            .is_some_and(|mut segments| segments.any(|s| matches!(s, "." | ".." | "%2e" | "%2E")))
+        || url.path_segments().is_some_and(|mut segments| segments.any(|s| matches!(s, "." | ".." | "%2e" | "%2E")))
     {
         return Err("invalid model configuration".into());
     }
@@ -838,12 +712,7 @@ pub(crate) fn root(api: Api, base: &str) -> Result<Url> {
     let mut url = parse_base(base)?;
     let path = url.path().trim_end_matches('/').to_owned();
     let strip = |suffixes: &[&str]| -> String {
-        suffixes
-            .iter()
-            .find_map(|suffix| path.strip_suffix(suffix))
-            .unwrap_or(&path)
-            .trim_end_matches('/')
-            .to_owned()
+        suffixes.iter().find_map(|suffix| path.strip_suffix(suffix)).unwrap_or(&path).trim_end_matches('/').to_owned()
     };
     let path = match api {
         Api::Chat | Api::Responses => strip(&["/chat/completions", "/responses", "/models"]),
@@ -854,17 +723,8 @@ pub(crate) fn root(api: Api, base: &str) -> Result<Url> {
         Api::Gemini => {
             // `/models`, and the copied `/models/{id}:streamGenerateContent` routes.
             let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            if segments
-                .last()
-                .is_some_and(|last| last.contains(":generateContent"))
-            {
-                segments.pop();
-            }
-            let path = if segments.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", segments.join("/"))
-            };
+            if segments.last().is_some_and(|last| last.contains(":generateContent")) { segments.pop(); }
+            let path = if segments.is_empty() { String::new() } else { format!("/{}", segments.join("/")) };
             let path = path.strip_suffix("/models").unwrap_or(&path).to_owned();
             append_version(&path, "/v1beta")
         }
@@ -875,27 +735,17 @@ pub(crate) fn root(api: Api, base: &str) -> Result<Url> {
             let n = segments.len();
             if n >= 3 && segments[n - 3] == "model" && segments[n - 1] == "converse-stream" {
                 segments[..n - 3].join("/")
-            } else {
-                path.clone()
-            }
+            } else { path.clone() }
         }
     };
-    let path = if path.is_empty() {
-        "/".to_owned()
-    } else {
-        path
-    };
+    let path = if path.is_empty() { "/".to_owned() } else { path };
     url.set_path(&path);
     Ok(url)
 }
 
 fn append_version(path: &str, version: &str) -> String {
     let last = path.rsplit('/').next().unwrap_or("");
-    if versioned(last) {
-        path.to_owned()
-    } else {
-        format!("{path}{version}")
-    }
+    if versioned(last) { path.to_owned() } else { format!("{path}{version}") }
 }
 
 /// Azure roots fold to the prefix before `/openai`; an explicit v1 root keeps its
@@ -920,9 +770,7 @@ pub(crate) fn check_model_id(api: Api, model: &str) -> Result<()> {
     let trimmed = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     if model.trim().is_empty()
         || matches!(trimmed, "." | "..")
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '%' | '?' | '#' | '\\'))
+        || trimmed.chars().any(|c| c.is_control() || matches!(c, '%' | '?' | '#' | '\\'))
         || (matches!(api, Api::Gemini | Api::Azure | Api::AzureResponses) && trimmed.contains('/'))
         || (api == Api::Gemini && model.starts_with("models/models/"))
         || trimmed.len() > 1024
@@ -963,32 +811,18 @@ pub(crate) fn attempt_headers(
     key: Option<&str>,
     secrets: &mut Secrets,
 ) -> Result<header::HeaderMap> {
-    if route.api != Api::Bedrock {
-        return route.headers(key);
-    }
+    if route.api != Api::Bedrock { return route.headers(key); }
     if route.auth == AuthMode::Sigv4 {
         let credentials = super::sigv4::Credentials::from_env()?;
         let region = signing_region(url, route.region.as_deref())?;
-        let signed = super::sigv4::sign(
-            "POST",
-            url,
-            body,
-            &region,
-            &credentials,
-            std::time::SystemTime::now(),
-        )?;
-        for secret in credentials.secrets() {
-            secrets.add(secret);
-        }
+        let signed = super::sigv4::sign("POST", url, body, &region, &credentials, std::time::SystemTime::now())?;
+        for secret in credentials.secrets() { secrets.add(secret); }
         secrets.add(&signed.signature);
         let mut headers = route.headers(None)?;
         headers.extend(signed.headers);
         return Ok(headers);
     }
-    let bearer = key
-        .filter(|k| !k.is_empty())
-        .map(str::to_owned)
-        .or_else(bearer_token);
+    let bearer = key.filter(|k| !k.is_empty()).map(str::to_owned).or_else(bearer_token);
     let Some(token) = bearer.as_deref().filter(|t| !t.is_empty()) else {
         return Err(super::MISSING_CREDENTIAL.into());
     };
@@ -998,11 +832,7 @@ pub(crate) fn attempt_headers(
 
 /// The regional Bedrock root: the partition follows the region's `cn-` prefix.
 pub(crate) fn bedrock_root(region: &str) -> String {
-    let partition = if region.starts_with("cn-") {
-        "com.cn"
-    } else {
-        "com"
-    };
+    let partition = if region.starts_with("cn-") { "com.cn" } else { "com" };
     format!("https://bedrock-runtime.{region}.amazonaws.{partition}")
 }
 
@@ -1026,31 +856,16 @@ pub(crate) fn resolve_auth(api: Api, options: &Options) -> AuthMode {
 }
 
 /// Where an inference request for `api` goes at `root`, speaking to `model`.
-pub(crate) fn route(
-    api: Api,
-    root: &Url,
-    model: &str,
-    options: &Options,
-    key: Option<&str>,
-) -> Result<Route> {
+pub(crate) fn route(api: Api, root: &Url, model: &str, options: &Options, key: Option<&str>) -> Result<Route> {
     options.validate()?;
     check_model_id(api, model)?;
     let auth = resolve_auth_with(api, options, key);
     Ok(match api {
-        Api::Chat => Route::new(
-            api,
-            join(root, "chat/completions"),
-            Framing::Sse,
-            auth,
-            options,
-        ),
+        Api::Chat => Route::new(api, join(root, "chat/completions"), Framing::Sse, auth, options),
         Api::Responses => Route::new(api, join(root, "responses"), Framing::Sse, auth, options),
         Api::Anthropic => Route::new(api, join(root, "messages"), Framing::Sse, auth, options),
         Api::Gemini => {
-            let mut url = join(
-                root,
-                &format!("models/{}:streamGenerateContent", model_segment(model)),
-            );
+            let mut url = join(root, &format!("models/{}:streamGenerateContent", model_segment(model)));
             url.query_pairs_mut().append_pair("alt", "sse");
             Route::new(api, url, Framing::Sse, auth, options)
         }
@@ -1058,34 +873,22 @@ pub(crate) fn route(
             let prefix = root.path().trim_end_matches('/');
             let prefix = prefix.strip_suffix("/openai/v1").unwrap_or(prefix);
             let mut url = root.clone();
-            url.set_path(&format!(
-                "{prefix}/openai/deployments/{}/chat/completions",
-                model_segment(model)
-            ));
-            url.query_pairs_mut()
-                .append_pair("api-version", options.azure_version(api));
+            url.set_path(&format!("{prefix}/openai/deployments/{}/chat/completions", model_segment(model)));
+            url.query_pairs_mut().append_pair("api-version", options.azure_version(api));
             Route::new(api, url, Framing::Sse, auth, options)
         }
         Api::AzureResponses => {
             let prefix = root.path().trim_end_matches('/');
-            let suffix = if prefix.ends_with("/openai/v1") {
-                "/responses"
-            } else {
-                "/openai/responses"
-            };
+            let suffix = if prefix.ends_with("/openai/v1") { "/responses" } else { "/openai/responses" };
             let mut url = root.clone();
             url.set_path(&format!("{prefix}{suffix}"));
-            url.query_pairs_mut()
-                .append_pair("api-version", options.azure_version(api));
+            url.query_pairs_mut().append_pair("api-version", options.azure_version(api));
             Route::new(api, url, Framing::Sse, auth, options)
         }
         Api::Ollama => Route::new(api, join(root, "api/chat"), Framing::Ndjson, auth, options),
         Api::Bedrock => Route::new(
             api,
-            join(
-                root,
-                &format!("model/{}/converse-stream", model_segment(model)),
-            ),
+            join(root, &format!("model/{}/converse-stream", model_segment(model))),
             Framing::EventStream,
             auth,
             options,
@@ -1105,14 +908,8 @@ pub(crate) fn models_route(api: Api, root: &Url) -> Option<Url> {
 /// The root as the replay source sees it: lowercase scheme and host, the effective
 /// port, and the case-sensitive path.
 pub(crate) fn normalized_root(root: &Url) -> String {
-    let mut out = format!(
-        "{}://{}",
-        root.scheme(),
-        root.host_str().unwrap_or_default()
-    );
-    if let Some(port) = root.port() {
-        out.push_str(&format!(":{port}"));
-    }
+    let mut out = format!("{}://{}", root.scheme(), root.host_str().unwrap_or_default());
+    if let Some(port) = root.port() { out.push_str(&format!(":{port}")); }
     out.push_str(root.path().trim_end_matches('/'));
     out
 }
@@ -1128,14 +925,7 @@ pub(crate) fn credential_scope(key: Option<&str>) -> String {
 
 /// The identity a native replay is bound to: a SHA-256 over the NUL-separated api,
 /// normalized root, model, version, region, profile, auth mode and credential scope.
-pub(crate) fn native_source(
-    api: Api,
-    root: &Url,
-    model: &str,
-    route: &Route,
-    profile: &str,
-    key: Option<&str>,
-) -> String {
+pub(crate) fn native_source(api: Api, root: &Url, model: &str, route: &Route, profile: &str, key: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let parts = [
         api.label().to_owned(),
@@ -1149,9 +939,7 @@ pub(crate) fn native_source(
     ];
     let mut hash = Sha256::new();
     for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            hash.update([0]);
-        }
+        if i > 0 { hash.update([0]); }
         hash.update(part.as_bytes());
     }
     format!("{:x}", hash.finalize())
@@ -1175,9 +963,7 @@ pub(crate) fn list_scope(api: Api, root: &Url, options: &Options, key: Option<&s
 /// per blank-delimited event, and the final buffered event at EOF.
 #[derive(Default)]
 pub(super) struct Sse {
-    line: Vec<u8>,
-    started: bool,
-    pending_cr: bool,
+    lines: StreamLines,
     event: Option<String>,
     data: Vec<String>,
     size: usize,
@@ -1186,64 +972,31 @@ pub(super) struct Sse {
 impl Sse {
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Vec<(Option<String>, String)>> {
         let mut out = Vec::new();
-        let mut rest = chunk;
-        if !self.started {
-            self.started = true;
-            rest = rest.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(rest);
-        }
-        if self.pending_cr {
-            self.pending_cr = false;
-            if let Some(after) = rest.strip_prefix(b"\n") {
-                rest = after;
-            }
-        }
-        while let Some(at) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
-            let (piece, tail) = rest.split_at(at);
-            self.line.extend_from_slice(piece);
-            let line = std::mem::take(&mut self.line);
-            if let Some(event) = self.line(&line)? {
-                out.push(event);
-            }
-            rest = &tail[1..];
-            if tail[0] == b'\r' {
-                if let Some(after) = rest.strip_prefix(b"\n") {
-                    rest = after;
-                } else if rest.is_empty() {
-                    self.pending_cr = true;
-                }
-            }
-        }
-        self.line.extend_from_slice(rest);
-        if self.line.len() > EVENT_LIMIT {
-            return Err("model stream event too large".into());
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let result = lines.feed(chunk, "model stream event too large", |line| {
+            if let Some(event) = self.line(&line)? { out.push(event); }
+            Ok(())
+        });
+        self.lines = lines;
+        result?;
         Ok(out)
     }
 
     pub(super) fn finish(&mut self) -> Result<Option<(Option<String>, String)>> {
-        if !self.line.is_empty() {
-            let line = std::mem::take(&mut self.line);
-            self.line(&line)?;
-        }
+        if let Some(line) = self.lines.finish() { self.line(&line)?; }
         self.take_event()
     }
 
     fn line(&mut self, bytes: &[u8]) -> Result<Option<(Option<String>, String)>> {
         let text = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in model stream")?;
-        if text.is_empty() {
-            return self.take_event();
-        }
-        if text.starts_with(':') {
-            return Ok(None);
-        }
+        if text.is_empty() { return self.take_event(); }
+        if text.starts_with(':') { return Ok(None); }
         let (field, value) = text.split_once(':').unwrap_or((text, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => {
                 self.size = self.size.saturating_add(value.len());
-                if self.size > EVENT_LIMIT {
-                    return Err("model stream event too large".into());
-                }
+                if self.size > EVENT_LIMIT { return Err("model stream event too large".into()); }
                 self.data.push(value.to_owned());
             }
             "event" => self.event = Some(value.to_owned()),
@@ -1266,15 +1019,30 @@ impl Sse {
 /// Newline-delimited JSON splitter: blank lines skipped, CRLF allowed, and the final
 /// unterminated line returned at EOF.
 #[derive(Default)]
-pub(super) struct Ndjson {
+pub(super) struct Ndjson(StreamLines);
+
+impl Ndjson {
+    pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.0.feed(chunk, "model stream record too large", |line| {
+            if !line.is_empty() { out.push(line); }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub(super) fn finish(&mut self) -> Option<Vec<u8>> { self.0.finish() }
+}
+
+#[derive(Default)]
+struct StreamLines {
     line: Vec<u8>,
     started: bool,
     pending_cr: bool,
 }
 
-impl Ndjson {
-    pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let mut out = Vec::new();
+impl StreamLines {
+    fn feed(&mut self, chunk: &[u8], overflow: &'static str, mut emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
         let mut rest = chunk;
         if !self.started {
             self.started = true;
@@ -1282,39 +1050,54 @@ impl Ndjson {
         }
         if self.pending_cr {
             self.pending_cr = false;
-            if let Some(after) = rest.strip_prefix(b"\n") {
-                rest = after;
-            }
+            if let Some(after) = rest.strip_prefix(b"\n") { rest = after; }
         }
         while let Some(at) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
             let (piece, tail) = rest.split_at(at);
             self.line.extend_from_slice(piece);
             let line = std::mem::take(&mut self.line);
-            if !line.is_empty() {
-                out.push(line);
-            }
+            emit(line)?;
             rest = &tail[1..];
             if tail[0] == b'\r' {
                 if let Some(after) = rest.strip_prefix(b"\n") {
                     rest = after;
-                } else if rest.is_empty() {
-                    self.pending_cr = true;
-                }
+                } else if rest.is_empty() { self.pending_cr = true; }
             }
         }
         self.line.extend_from_slice(rest);
-        if self.line.len() > EVENT_LIMIT {
-            return Err("model stream record too large".into());
-        }
-        Ok(out)
+        if self.line.len() > EVENT_LIMIT { return Err(overflow.into()); }
+        Ok(())
     }
 
     pub(super) fn finish(&mut self) -> Option<Vec<u8>> {
-        if self.line.is_empty() {
-            return None;
-        }
+        if self.line.is_empty() { return None; }
         Some(std::mem::take(&mut self.line))
     }
+}
+
+/// Partial usage reports replace only the counters they actually carry.
+pub(super) struct Counters<const N: usize>([u64; N]);
+
+impl<const N: usize> Default for Counters<N> { fn default() -> Self { Self([0; N]) } }
+
+impl<const N: usize> Counters<N> {
+    pub(super) fn merge(&mut self, usage: &Value, fields: [&str; N]) {
+        for (slot, field) in self.0.iter_mut().zip(fields) {
+            if let Some(n) = usage.get(field).and_then(Value::as_u64) { *slot = n; }
+        }
+    }
+
+    pub(super) fn values(&self) -> [u64; N] { self.0 }
+}
+
+pub(super) fn block_index(value: &Value, limit: usize) -> Result<usize> {
+    value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n < limit)
+        .ok_or_else(|| "invalid model stream index".into())
+}
+
+pub(super) fn require_started(started: bool) -> Result<()> {
+    if !started { return Err("model stream data before message start".into()); }
+    Ok(())
 }
 
 /// What an adapter may send while decoding: public text (held back far enough that
@@ -1343,19 +1126,12 @@ impl<'a> Out<'a> {
     /// Public text: kept whole on the message, released to the UI minus the tail
     /// that could be the start of a secret. The first public text ends thinking.
     pub(super) async fn text(&mut self, text: &str, tx: &Sender<Event>) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
+        if text.is_empty() { return Ok(()); }
         self.end_thought(tx).await?;
         self.content.push_str(text);
         self.emitted = true;
-        self.pending.extend(
-            text.chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
-        );
-        if self.secrets.reflected(&self.pending) {
-            return Err("model returned a credential".into());
-        }
+        self.pending.extend(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')));
+        if self.secrets.reflected(&self.pending) { return Err("model returned a credential".into()); }
         let keep = self.secrets.safe_prefix(&self.pending);
         let (head, tail) = self.pending.split_at(keep);
         super::send_text(tx, head).await?;
@@ -1367,9 +1143,7 @@ impl<'a> Out<'a> {
     /// Thinking progress: display only, held to the literal check and to the same
     /// tail hold-back as public text, so no secret completes across two parts.
     pub(super) async fn thinking(&mut self, part: &str, tx: &Sender<Event>) -> Result<()> {
-        if part.is_empty() {
-            return Ok(());
-        }
+        if part.is_empty() { return Ok(()); }
         // Hidden thinking is still checked: a credential in it fails the reply.
         self.thought_pending.push_str(part);
         if self.secrets.reflected(&self.thought_pending) {
@@ -1392,9 +1166,7 @@ impl<'a> Out<'a> {
     pub(super) async fn end_thought(&mut self, tx: &Sender<Event>) -> Result<()> {
         if let Some(mut thought) = self.thought.take() {
             let tail = std::mem::take(&mut self.thought_pending);
-            if self.secrets.reflected(&tail) {
-                return Err("model returned a credential".into());
-            }
+            if self.secrets.reflected(&tail) { return Err("model returned a credential".into()); }
             let key = self.secrets.items.first().map(String::as_str);
             thought.push(&tail, key, tx).await?;
             thought.finish(tx).await?;
@@ -1403,10 +1175,26 @@ impl<'a> Out<'a> {
     }
 
     /// Releases the held tail once the stream is known to be complete.
-    pub(super) async fn flush(&mut self, tx: &Sender<Event>) -> Result<()> {
-        if self.secrets.reflected(&self.content) {
-            return Err("model returned a credential".into());
+    /// Messages and Converse share stop reasons and assistant history shape.
+    pub(super) async fn finish_blocks(
+        &mut self, tx: &Sender<Event>, stop: Option<&str>, (text, calls, parts): (String, Vec<Value>, Vec<Value>), usage: Usage,
+    ) -> Result<Reply> {
+        match (stop, calls.is_empty()) {
+            (Some("end_turn" | "stop_sequence"), true) | (Some("tool_use"), false) => (),
+            _ => return Err("model response incomplete or rejected".into()),
         }
+        if text.is_empty() && calls.is_empty() { return Err("empty model response".into()); }
+        self.end_thought(tx).await?;
+        self.flush(tx).await?;
+        let mut message = json!({"role":"assistant", "content":text});
+        if !calls.is_empty() { message["tool_calls"] = Value::Array(calls); }
+        self.secrets.reject(&message)?;
+        self.emitted = true;
+        Ok(Reply { message, usage, parts })
+    }
+
+    pub(super) async fn flush(&mut self, tx: &Sender<Event>) -> Result<()> {
+        if self.secrets.reflected(&self.content) { return Err("model returned a credential".into()); }
         let pending = std::mem::take(&mut self.pending);
         super::send_text(tx, &pending).await
     }
@@ -1451,12 +1239,8 @@ pub(super) async fn read_native(
             Ok(chunk) => chunk,
             Err(error) => return interrupted(state.emitted(), error.is_timeout()),
         };
-        total = total
-            .checked_add(chunk.len())
-            .ok_or("model response too large")?;
-        if total > LIMIT {
-            return Err("model response too large".into());
-        }
+        total = total.checked_add(chunk.len()).ok_or("model response too large")?;
+        if total > LIMIT { return Err("model response too large".into()); }
         if whole_json {
             body.extend_from_slice(&chunk);
             continue;
@@ -1471,9 +1255,7 @@ pub(super) async fn read_native(
             }
             Framing::Ndjson => {
                 for line in ndjson.push(&chunk)? {
-                    if let Some(reply) = state.record(&line, tx).await? {
-                        return Ok(reply);
-                    }
+                    if let Some(reply) = state.record(&line, tx).await? { return Ok(reply); }
                 }
             }
             Framing::EventStream => {
@@ -1481,9 +1263,7 @@ pub(super) async fn read_native(
                 for frame in events.push(&chunk).map_err(|e| precommit(emitted, e))? {
                     match state.frame(frame, tx).await {
                         Ok(reply) => {
-                            if let Some(reply) = reply {
-                                return Ok(reply);
-                            }
+                            if let Some(reply) = reply { return Ok(reply); }
                         }
                         // A retryable exception before any output is a first-delta
                         // fault, so the retry loop may try the same route again.
@@ -1494,11 +1274,8 @@ pub(super) async fn read_native(
         }
     }
     if whole_json {
-        if body.is_empty() {
-            return Err(truncated_before_output().into());
-        }
-        let value: Value =
-            serde_json::from_slice(&body).map_err(|_| "invalid model JSON response")?;
+        if body.is_empty() { return Err(truncated_before_output().into()); }
+        let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid model JSON response")?;
         return state.whole(&value, tx).await;
     }
     match route.framing {
@@ -1508,22 +1285,15 @@ pub(super) async fn read_native(
             }
         }
         Framing::Ndjson => {
-            if let Some(line) = ndjson.finish() {
-                state.record(&line, tx).await?;
-            }
+            if let Some(line) = ndjson.finish() { state.record(&line, tx).await?; }
         }
-        Framing::EventStream => {
-            events.finish().map_err(|e| precommit(state.emitted(), e))?;
-        }
+        Framing::EventStream => { events.finish().map_err(|e| precommit(state.emitted(), e))?; }
     }
     state.finish(tx).await
 }
 
 fn truncated_before_output() -> FirstDelta {
-    FirstDelta {
-        text: "truncated model stream".to_owned(),
-        timeout: false,
-    }
+    FirstDelta { text: "truncated model stream".to_owned(), timeout: false }
 }
 
 /// A retryable in-stream exception that arrived before any output is worth
@@ -1531,26 +1301,16 @@ fn truncated_before_output() -> FirstDelta {
 /// framing fault, the error stays final.
 fn precommit(emitted: bool, error: Failure) -> Failure {
     match error.downcast_ref::<super::eventstream::Fault>() {
-        Some(fault) if fault.retryable && !emitted => FirstDelta {
-            text: fault.text.clone(),
-            timeout: false,
-        }
-        .into(),
+        Some(fault) if fault.retryable && !emitted => FirstDelta { text: fault.text.clone(), timeout: false }.into(),
         _ => error,
     }
 }
 
 fn interrupted(emitted: bool, timeout: bool) -> crate::Result<Reply> {
-    if emitted {
-        return Err("model response interrupted".into());
-    }
+    if emitted { return Err("model response interrupted".into()); }
     // Never formatted: the transport error can include the request URL.
     Err(FirstDelta {
-        text: if timeout {
-            super::STREAM_TIMEOUT.to_owned()
-        } else {
-            "model response interrupted".to_owned()
-        },
+        text: if timeout { super::STREAM_TIMEOUT.to_owned() } else { "model response interrupted".to_owned() },
         timeout,
     }
     .into())
@@ -1566,13 +1326,7 @@ enum Native<'a> {
 }
 
 impl<'a> Native<'a> {
-    fn new(
-        api: Api,
-        secrets: &'a Secrets,
-        ids: super::history::Ids,
-        progress: Option<bool>,
-        requested: Instant,
-    ) -> Self {
+    fn new(api: Api, secrets: &'a Secrets, ids: super::history::Ids, progress: Option<bool>, requested: Instant) -> Self {
         match api {
             Api::Anthropic => {
                 Self::Anthropic(super::anthropic::State::new(secrets, progress, requested))
@@ -1583,9 +1337,7 @@ impl<'a> Native<'a> {
             Api::Ollama => {
                 Self::Ollama(super::ollama::State::new(secrets, ids, progress, requested))
             }
-            Api::Bedrock => {
-                Self::Bedrock(super::bedrock::State::new(secrets, progress, requested))
-            }
+            Api::Bedrock => { Self::Bedrock(super::bedrock::State::new(secrets, progress, requested)) }
             // The OpenAI codecs never reach this reader.
             Api::Chat | Api::Responses | Api::Azure | Api::AzureResponses => {
                 unreachable!("native reader on an OpenAI codec")
@@ -1602,12 +1354,7 @@ impl<'a> Native<'a> {
         }
     }
 
-    async fn event(
-        &mut self,
-        name: Option<&str>,
-        data: &str,
-        tx: &Sender<Event>,
-    ) -> Result<Option<Reply>> {
+    async fn event(&mut self, name: Option<&str>, data: &str, tx: &Sender<Event>) -> Result<Option<Reply>> {
         let value: Value = serde_json::from_str(data).map_err(|_| "invalid model stream JSON")?;
         match self {
             Self::Anthropic(state) => state.event(name, &value, tx).await,
@@ -1619,10 +1366,8 @@ impl<'a> Native<'a> {
     async fn record(&mut self, line: &[u8], tx: &Sender<Event>) -> Result<Option<Reply>> {
         match self {
             Self::Ollama(state) => {
-                let text =
-                    std::str::from_utf8(line).map_err(|_| "invalid UTF-8 in model stream")?;
-                let value: Value =
-                    serde_json::from_str(text).map_err(|_| "invalid model stream JSON")?;
+                let text = std::str::from_utf8(line).map_err(|_| "invalid UTF-8 in model stream")?;
+                let value: Value = serde_json::from_str(text).map_err(|_| "invalid model stream JSON")?;
                 state.record(&value, tx).await
             }
             Self::Anthropic(_) | Self::Gemini(_) | Self::Bedrock(_) => {
@@ -1632,11 +1377,7 @@ impl<'a> Native<'a> {
     }
 
     /// One verified event stream frame; the reply comes from `finish` at EOF.
-    async fn frame(
-        &mut self,
-        frame: super::eventstream::Frame,
-        tx: &Sender<Event>,
-    ) -> Result<Option<Reply>> {
+    async fn frame(&mut self, frame: super::eventstream::Frame, tx: &Sender<Event>) -> Result<Option<Reply>> {
         match self {
             Self::Bedrock(state) => state.event(frame, tx).await,
             Self::Anthropic(_) | Self::Gemini(_) | Self::Ollama(_) => {
@@ -1683,9 +1424,7 @@ pub(super) fn media_type(response: &Response) -> String {
 pub(crate) const LIST_PAGE_LIMIT: usize = LIST_PAGES;
 
 /// A listing id: printable, bounded, and cleared of control and bidi characters.
-pub(crate) fn safe_list_id(id: &str) -> bool {
-    super::safe_id(id)
-}
+pub(crate) fn safe_list_id(id: &str) -> bool { super::safe_id(id) }
 
 /// The thinking token budget an effort level asks for, where a protocol takes one.
 pub(crate) fn thinking_budget(effort: crate::Effort) -> u32 {
@@ -1699,9 +1438,7 @@ pub(crate) fn thinking_budget(effort: crate::Effort) -> u32 {
 }
 
 /// Whether an effort level is a request for thinking at all.
-pub(crate) fn thinking_on(effort: crate::Effort) -> bool {
-    effort != crate::Effort::None
-}
+pub(crate) fn thinking_on(effort: crate::Effort) -> bool { effort != crate::Effort::None }
 
 const ENVELOPE_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -1709,11 +1446,7 @@ const ENVELOPE_LIMIT: usize = 8 * 1024 * 1024;
 /// parts in provider order. Bounded at 8 MiB; signed data is never truncated.
 pub(crate) fn envelope(api: Api, source: &str, parts: &[Value]) -> Result<Value> {
     let envelope = json!({"v": 1, "api": api.label(), "source": source, "parts": parts});
-    if serde_json::to_vec(&envelope)
-        .map_err(|_| "invalid native history")?
-        .len()
-        > ENVELOPE_LIMIT
-    {
+    if serde_json::to_vec(&envelope).map_err(|_| "invalid native history")?.len() > ENVELOPE_LIMIT {
         return Err("native replay envelope too large".into());
     }
     Ok(envelope)
@@ -1726,9 +1459,7 @@ const ERROR_CODE: usize = 64;
 /// control-free, at most 200 characters, and dropped when it still looks like a
 /// credential or a URL with userinfo. Never the raw body.
 pub(super) fn error_message(secrets: &Secrets, value: &Value, pointers: &[&str]) -> Option<String> {
-    let raw = pointers
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_str))?;
+    let raw = pointers.iter().find_map(|pointer| value.pointer(pointer).and_then(Value::as_str))?;
     let clean = secrets.redact(raw);
     let mut clean: String = clean.chars().filter(|c| !c.is_control()).collect();
     clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1758,10 +1489,17 @@ pub(super) fn error_code(value: &Value, pointers: &[&str]) -> Option<String> {
         .filter(|code| {
             !code.is_empty()
                 && code.len() <= ERROR_CODE
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                && code.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         })
+}
+
+pub(super) fn stream_error(message: Option<String>, code: Option<String>) -> Failure {
+    match (message, code) {
+        (Some(message), Some(code)) => format!("model stream error ({code}): {message}"),
+        (Some(message), None) => format!("model stream error: {message}"),
+        (None, Some(code)) => format!("model stream error ({code})"),
+        (None, None) => "model stream error".to_owned(),
+    }.into()
 }
 
 /// The text with the value after a credential-carrying header or parameter name
@@ -1781,36 +1519,22 @@ pub(crate) fn redact_fields(text: &str) -> String {
     let mut rest = text;
     loop {
         let lower = rest.to_ascii_lowercase();
-        let Some((at, name)) = NAMES
-            .iter()
-            .filter_map(|name| lower.find(name).map(|at| (at, *name)))
-            .min_by_key(|(at, _)| *at)
+        let Some((at, name)) =
+            NAMES.iter().filter_map(|name| lower.find(name).map(|at| (at, *name))).min_by_key(|(at, _)| *at)
         else {
             break;
         };
         let after = at + name.len();
         out.push_str(&rest[..after]);
         let tail = &rest[after..];
-        let sep = tail
-            .bytes()
-            .take_while(|b| matches!(b, b':' | b'=' | b' '))
-            .count();
+        let sep = tail.bytes().take_while(|b| matches!(b, b':' | b'=' | b' ')).count();
         out.push_str(&tail[..sep]);
         let value = &tail[sep..];
-        let scheme = if value
-            .get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("bearer "))
-        {
-            7
-        } else {
-            0
-        };
+        let scheme = if value.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("bearer ")) { 7 } else { 0 };
         out.push_str(&value[..scheme]);
         let value = &value[scheme..];
         let end = value.find(char::is_whitespace).unwrap_or(value.len());
-        if end > 0 {
-            out.push_str("[redacted]");
-        }
+        if end > 0 { out.push_str("[redacted]"); }
         rest = &value[end..];
     }
     out.push_str(rest);

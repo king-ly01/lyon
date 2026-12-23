@@ -122,12 +122,7 @@ impl Profile {
             None => None,
             Some(source) => Some(source.read(credential).ok().filter(|k| valid_credential(k))?),
         };
-        scope(
-            self.api_for(&self.model),
-            &self.base_url,
-            key.as_deref(),
-            &self.options,
-        )
+        scope(self.api_for(&self.model), &self.base_url, key.as_deref(), &self.options)
     }
 
     /// The protocol of `model` on this endpoint: the pinned one, else what the base
@@ -143,18 +138,11 @@ impl Profile {
 /// codecs, a native scope over api, root, version, region, auth and credential for the
 /// others; `None` where the protocol needs a key the profile does not have.
 fn scope(api: Api, base: &str, key: Option<&str>, options: &Options) -> Option<String> {
-    if api.legacy_codec() {
-        return Some(cache_scope(base, key));
-    }
-    if api.requires_key() && key.is_none() {
-        return None;
-    }
+    if api.legacy_codec() { return Some(cache_scope(base, key)); }
+    if api.requires_key() && key.is_none() { return None; }
     let root = wire::root(api, base).ok()?;
     let options = options.clone().retain(api).ok()?;
-    Some(format!(
-        "native-{}",
-        wire::list_scope(api, &root, &options, key)
-    ))
+    Some(format!("native-{}", wire::list_scope(api, &root, &options, key)))
 }
 
 /// Whether a saved profile pins its protocol explicitly, so no ambient selector
@@ -192,9 +180,7 @@ fn parse_options(fields: &Map<String, Value>, api: Option<Api>) -> Result<Option
             options.api_version = Some(text.clone())
         }
         Some(_) => {
-            return Err(
-                "profile api_version must be a date like 2024-10-21, optionally -preview".into(),
-            );
+            return Err("profile api_version must be a date like 2024-10-21, optionally -preview".into());
         }
     }
     match fields.get("auth") {
@@ -210,9 +196,7 @@ fn parse_options(fields: &Map<String, Value>, api: Option<Api>) -> Result<Option
     }
     match fields.get("region") {
         None => (),
-        Some(Value::String(text)) if wire::valid_region(text) => {
-            options.region = Some(text.clone())
-        }
+        Some(Value::String(text)) if wire::valid_region(text) => { options.region = Some(text.clone()) }
         Some(_) => return Err("profile region must be an AWS region like us-east-1".into()),
     }
     let bounded = |value: &Value, limit: u32| {
@@ -250,37 +234,25 @@ fn parse_options(fields: &Map<String, Value>, api: Option<Api>) -> Result<Option
             options.keep_alive = Some(text.clone())
         }
         Some(_) => {
-            return Err(
-                "profile keep_alive must be 0, -1, or a positive number with s, m or h".into(),
-            );
+            return Err("profile keep_alive must be 0, -1, or a positive number with s, m or h".into());
         }
     }
-    if let Some(api) = api {
-        options.check_compatible(api)?;
-    }
+    if let Some(api) = api { options.check_compatible(api)?; }
     Ok(options)
 }
 
 /// The saved spelling of a profile's protocol tuning; absent fields stay absent.
 fn put_options(fields: &mut Map<String, Value>, options: &Options) {
-    if let Some(version) = &options.api_version {
-        fields.insert("api_version".into(), json!(version));
-    }
-    if let Some(auth) = options.auth {
-        fields.insert("auth".into(), json!(auth.label()));
-    }
-    if let Some(region) = &options.region {
-        fields.insert("region".into(), json!(region));
-    }
+    if let Some(version) = &options.api_version { fields.insert("api_version".into(), json!(version)); }
+    if let Some(auth) = options.auth { fields.insert("auth".into(), json!(auth.label())); }
+    if let Some(region) = &options.region { fields.insert("region".into(), json!(region)); }
     if let Some(max_tokens) = options.max_tokens {
         fields.insert("max_tokens".into(), json!(max_tokens));
     }
     if let Some(prompt_cache) = options.prompt_cache {
         fields.insert("prompt_cache".into(), json!(prompt_cache));
     }
-    if let Some(num_ctx) = options.num_ctx {
-        fields.insert("num_ctx".into(), json!(num_ctx));
-    }
+    if let Some(num_ctx) = options.num_ctx { fields.insert("num_ctx".into(), json!(num_ctx)); }
     if let Some(keep_alive) = &options.keep_alive {
         fields.insert("keep_alive".into(), json!(keep_alive));
     }
@@ -304,17 +276,11 @@ pub(crate) struct Config {
 }
 
 #[cfg(test)]
-fn names() -> Result<Vec<String>> {
-    Ok(availability()?.into_iter().map(|(name, _)| name).collect())
-}
+fn names() -> Result<Vec<String>> { Ok(availability()?.into_iter().map(|(name, _)| name).collect()) }
 
 #[cfg(test)]
 pub fn availability() -> Result<Vec<(String, bool)>> {
-    Ok(load()?
-        .profiles
-        .iter()
-        .map(|(name, profile)| (name.clone(), ready(profile)))
-        .collect())
+    Ok(load()?.profiles.iter().map(|(name, profile)| (name.clone(), ready(profile))).collect())
 }
 
 pub fn choices() -> Result<Vec<(String, String)>> {
@@ -324,14 +290,8 @@ pub fn choices() -> Result<Vec<(String, String)>> {
         .iter()
         .map(|(name, profile)| {
             let mut detail = format!("{} · {}", profile.model, host(&profile.base_url));
-            if config.default.as_deref() == Some(name.as_str()) {
-                detail.push_str(" · [默认]");
-            }
-            detail.push_str(if ready(profile) {
-                " · ✓ 可连接"
-            } else {
-                " · ✗ 不可用"
-            });
+            if config.default.as_deref() == Some(name.as_str()) { detail.push_str(" · [默认]"); }
+            detail.push_str(if ready(profile) { " · ✓ 可连接" } else { " · ✗ 不可用" });
             (name.clone(), detail)
         })
         .collect())
@@ -356,9 +316,7 @@ fn host(base: &str) -> String {
     }
 }
 
-pub fn default_name() -> Result<Option<String>> {
-    Ok(load()?.default)
-}
+pub fn default_name() -> Result<Option<String>> { Ok(load()?.default) }
 
 /// Persists the last model switched to so the next launch restores it automatically.
 pub fn remember_last(profile_name: &str, model_name: &str) -> Result<()> {
@@ -400,9 +358,7 @@ pub(crate) fn facts(name: &str) -> Option<Facts> {
     }) })
 }
 
-pub fn resolve(name: &str) -> Result<Model> {
-    load()?.resolve(name, credential)
-}
+pub fn resolve(name: &str) -> Result<Model> { load()?.resolve(name, credential) }
 
 pub fn resolve_spec(spec: &str, current: Option<&str>) -> Result<Model> {
     load()?.route(spec, current, &load_model_cache())
@@ -413,17 +369,13 @@ pub(crate) fn selection(metadata_only: bool) -> Result<Config> {
     let mut config = load()?;
     if metadata_only {
         config.metadata_only = true;
-        for profile in config.profiles.values_mut() {
-            profile.credential = None;
-        }
+        for profile in config.profiles.values_mut() { profile.credential = None; }
     }
     Ok(config)
 }
 
 impl Config {
-    pub(crate) fn named(&self, name: &str) -> Result<Model> {
-        self.resolve(name, credential)
-    }
+    pub(crate) fn named(&self, name: &str) -> Result<Model> { self.resolve(name, credential) }
 
     /// Resolves the startup model: prefers the last model the user switched to (if its
     /// profile still exists), falling back to the explicit `default` profile.
@@ -432,17 +384,11 @@ impl Config {
             && self.profiles.contains_key(profile)
         {
             return match &self.last_model {
-                Some(model_id) => self
-                    .resolve_with_model(profile, model_id, credential)
-                    .map(Some),
+                Some(model_id) => self.resolve_with_model(profile, model_id, credential).map(Some),
                 None => self.resolve(profile, credential).map(Some),
             };
         }
-        self
-            .default
-            .as_deref()
-            .map(|name| self.resolve(name, credential))
-            .transpose()
+        self.default.as_deref().map(|name| self.resolve(name, credential)).transpose()
     }
 
     pub(crate) fn selected(&self, name: &str, id: Option<&str>) -> Result<Model> {
@@ -462,9 +408,7 @@ impl Config {
             && self.profiles.contains_key(name) {
             return self.resolve_with_model(name, id, credential);
         }
-        if self.profiles.contains_key(spec) {
-            return self.named(spec);
-        }
+        if self.profiles.contains_key(spec) { return self.named(spec); }
         let current = current.or(self.last_profile.as_deref())
             .filter(|name| self.profiles.contains_key(*name)).or(self.default.as_deref());
         let mut matches = BTreeMap::new();
@@ -493,28 +437,20 @@ impl Config {
         if let Some((name, id)) = spec.split_once('/') && self.profiles.contains_key(name) {
             return self.resolve_with_model(name, id, credential);
         }
-        if let Some(name) = current {
-            return self.resolve_with_model(name, spec, credential);
-        }
+        if let Some(name) = current { return self.resolve_with_model(name, spec, credential); }
         self.named(spec)
     }
 }
 
 /// The models a profile names as its fallbacks, each on the profile's own endpoint and
 /// key, in order; none for a profile that is not configured.
-pub fn fallbacks(profile: &str) -> Result<Vec<Model>> {
-    load()?.fallbacks(profile)
-}
+pub fn fallbacks(profile: &str) -> Result<Vec<Model>> { load()?.fallbacks(profile) }
 
 /// Resolves one `--fallback-model` entry for the model it backs up. A profile name or
 /// `<profile>/<model_id>` reads as `-m` reads it; a bare model id stays beside the main
 /// model, on its profile when it has one, otherwise as `endpoint` builds it (the main
 /// model's own address and key), so the fallback shares the provider.
-pub fn resolve_fallback(
-    primary: &Model,
-    spec: &str,
-    endpoint: impl FnOnce() -> Result<Model>,
-) -> Result<Model> {
+pub fn resolve_fallback(primary: &Model, spec: &str, endpoint: impl FnOnce() -> Result<Model>) -> Result<Model> {
     let config = load()?;
     match config.fallback_beside(primary, spec, endpoint) {
         Some(model) => model,
@@ -553,12 +489,8 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         .or(config.default.as_deref());
     let mut seen_models = std::collections::HashSet::new();
     let mut rep_by_endpoint: BTreeMap<String, (&str, &Profile)> = BTreeMap::new();
-    let distinct_hosts: std::collections::BTreeSet<String> = config
-        .profiles
-        .values()
-        .map(|p| host(&p.base_url))
-        .filter(|h| !h.is_empty())
-        .collect();
+    let distinct_hosts: std::collections::BTreeSet<String> =
+        config.profiles.values().map(|p| host(&p.base_url)).filter(|h| !h.is_empty()).collect();
     let multi_host = distinct_hosts.len() > 1;
     for (name, profile) in &config.profiles {
         let host_label = host(&profile.base_url);
@@ -568,15 +500,9 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         if !profile.model.is_empty() && profile.model != *name {
             parts.push(format!("→ {}", profile.model));
         }
-        if multi_host && !host_label.is_empty() {
-            parts.push(host_label.clone());
-        }
-        if config.default.as_deref() == Some(name.as_str()) {
-            parts.push("[默认]".to_owned());
-        }
-        if !is_ready {
-            parts.push("✗ 不可用".to_owned());
-        }
+        if multi_host && !host_label.is_empty() { parts.push(host_label.clone()); }
+        if config.default.as_deref() == Some(name.as_str()) { parts.push("[默认]".to_owned()); }
+        if !is_ready { parts.push("✗ 不可用".to_owned()); }
         let detail = parts.join(" · ");
         out.push(ModelChoice {
             key: name.clone(),
@@ -601,18 +527,12 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         };
         let host_label = host(&profile.base_url);
         let detail = if multi_host {
-            if multi_endpoint {
-                format!("{host_label} · {profile_name}")
-            } else {
-                host_label.clone()
-            }
+            if multi_endpoint { format!("{host_label} · {profile_name}") } else { host_label.clone() }
         } else {
             String::new()
         };
         for model_id in &entry.models {
-            if seen_models.contains(&(endpoint.clone(), model_id.clone())) {
-                continue;
-            }
+            if seen_models.contains(&(endpoint.clone(), model_id.clone())) { continue; }
             out.push(ModelChoice {
                 key: format!("{profile_name}/{model_id}"),
                 profile: profile_name.into(),
@@ -629,16 +549,8 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         && config.last_profile.as_deref() == Some(name)
         && !out.iter().any(|row| row.profile == name && row.model == id)
     {
-        let host_label = config
-            .profiles
-            .get(name)
-            .map(|p| host(&p.base_url))
-            .unwrap_or_default();
-        let detail = if multi_host && !host_label.is_empty() {
-            host_label.clone()
-        } else {
-            String::new()
-        };
+        let host_label = config.profiles.get(name).map(|p| host(&p.base_url)).unwrap_or_default();
+        let detail = if multi_host && !host_label.is_empty() { host_label.clone() } else { String::new() };
         out.push(ModelChoice {
             key: format!("{name}/{id}"),
             profile: name.into(),
@@ -659,9 +571,7 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         row.default = config.default.as_ref() == Some(&row.profile) && row.model == profile.model;
         let last = config.last_model.as_deref().filter(|_| config.last_profile.as_ref() == Some(&row.profile));
         row.current = active == Some(&row.profile) && row.model == last.unwrap_or(&profile.model);
-        if row.key.contains('/') && ids.contains(&row.key) {
-            row.key.insert(0, '@');
-        }
+        if row.key.contains('/') && ids.contains(&row.key) { row.key.insert(0, '@'); }
     }
     out
 }
@@ -690,8 +600,7 @@ pub fn cache_needs_refresh() -> bool {
 /// previously cached models. Returns `(refreshed_endpoints, total_cached_models)`.
 pub async fn refresh_cached_models() -> Result<(usize, usize)> {
     let config = load()?;
-    let mut targets: BTreeMap<String, (String, Option<String>, bool, Api, Options)> =
-        BTreeMap::new();
+    let mut targets: BTreeMap<String, (String, Option<String>, bool, Api, Options)> = BTreeMap::new();
     for profile in config.profiles.values() {
         let key = match &profile.credential {
             None => None,
@@ -705,35 +614,20 @@ pub async fn refresh_cached_models() -> Result<(usize, usize)> {
         let Some(endpoint) = scope(api, &profile.base_url, key.as_deref(), &profile.options) else {
             continue;
         };
-        targets.insert(
-            endpoint,
-            (
-                profile.base_url.clone(),
-                key,
-                profile.no_proxy,
-                api,
-                profile.options.clone(),
-            ),
-        );
+        targets.insert(endpoint, (profile.base_url.clone(), key, profile.no_proxy, api, profile.options.clone()));
     }
     let mut refreshed = 0usize;
     for (endpoint, (base_url, key, no_proxy, api, options)) in &targets {
-        if let Ok((models, adopted)) =
-            Model::discover_with(*api, base_url, key.as_deref(), *no_proxy, options).await
+        if let Ok((models, adopted)) = Model::discover_with(*api, base_url, key.as_deref(), *no_proxy, options).await
             && !models.is_empty()
         {
-            let v1 = api.legacy_codec()
-                && adopted == format!("{}/v1", crate::model::normalize_base(base_url));
+            let v1 = api.legacy_codec() && adopted == format!("{}/v1", crate::model::normalize_base(base_url));
             save_cached_models(endpoint, &models, v1)?;
             refreshed += 1;
         }
     }
     let cache = load_model_cache();
-    let total: usize = targets
-        .keys()
-        .filter_map(|endpoint| cache.get(endpoint))
-        .map(|entry| entry.models.len())
-        .sum();
+    let total: usize = targets.keys().filter_map(|endpoint| cache.get(endpoint)).map(|entry| entry.models.len()).sum();
     Ok((refreshed, total))
 }
 
@@ -746,12 +640,7 @@ struct EndpointCache {
 
 type ModelCache = BTreeMap<String, EndpointCache>;
 
-pub(crate) fn now_secs() -> u64 {
-    std::time::UNIX_EPOCH
-        .elapsed()
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+pub(crate) fn now_secs() -> u64 { std::time::UNIX_EPOCH.elapsed().map(|d| d.as_secs()).unwrap_or(0) }
 
 pub(crate) fn discovered_v1(base: &str, key: Option<&str>) -> bool {
     load_model_cache().get(&cache_scope(base, key)).is_some_and(|e| e.v1)
@@ -766,18 +655,14 @@ fn cache_scope(base: &str, key: Option<&str>) -> String {
     }
 }
 
-fn normalize_endpoint_key(base_url: &str) -> String {
-    base_url.trim().trim_end_matches('/').to_owned()
-}
+fn normalize_endpoint_key(base_url: &str) -> String { base_url.trim().trim_end_matches('/').to_owned() }
 
 fn model_cache_path() -> Result<PathBuf> {
     config_path().map(|path| path.with_file_name(MODEL_CACHE_FILE))
 }
 
 fn load_model_cache() -> ModelCache {
-    model_cache_path()
-        .map(|path| load_model_cache_at(&path))
-        .unwrap_or_default()
+    model_cache_path().map(|path| load_model_cache_at(&path)).unwrap_or_default()
 }
 
 fn load_model_cache_at(path: &Path) -> ModelCache {
@@ -785,12 +670,7 @@ fn load_model_cache_at(path: &Path) -> ModelCache {
         return ModelCache::new();
     };
     let mut bytes = Vec::new();
-    if file
-        .take(MODEL_CACHE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MODEL_CACHE_LIMIT
-    {
+    if file.take(MODEL_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MODEL_CACHE_LIMIT {
         return ModelCache::new();
     }
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -839,13 +719,9 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String], v1:
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned)
         .collect();
-    if clean.is_empty() {
-        return Ok(());
-    }
+    if clean.is_empty() { return Ok(()); }
     let key = normalize_endpoint_key(base_url);
-    if key.is_empty() {
-        return Ok(());
-    }
+    if key.is_empty() { return Ok(()); }
     let _lock = platform::config_lock(path)?;
     let mut cache = load_model_cache_at(path);
     let entry = cache.entry(key).or_default();
@@ -870,20 +746,14 @@ fn save_cached_models_at(path: &Path, base_url: &str, discovered: &[String], v1:
     platform::atomic_config(path, &bytes)
 }
 
-pub fn set_default(name: &str) -> Result<()> {
-    edit(name, Config::set_default)
-}
+pub fn set_default(name: &str) -> Result<()> { edit(name, Config::set_default) }
 
-pub fn remove(name: &str) -> Result<()> {
-    edit(name, Config::remove)
-}
+pub fn remove(name: &str) -> Result<()> { edit(name, Config::remove) }
 
 /// The effort saved for the profile a session is connected through, or the preference
 /// of every session without one when `profile` is `None`.
 pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
-    if let Some(name) = profile {
-        return edit(name, |config, name| config.set_effort(name, effort));
-    }
+    if let Some(name) = profile { return edit(name, |config, name| config.set_effort(name, effort)); }
     // The preference is the one setting saved into a configuration that does not exist
     // yet; the lock creates its directory privately and the write stays `0600`.
     edit_config(&config_path()?, |config| {
@@ -894,18 +764,11 @@ pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
 
 /// The effort a session starts with when neither its profile nor the command line names
 /// one; `None` when nothing is saved or the configuration cannot be read.
-pub fn preference() -> Option<Effort> {
-    load().ok()?.effort
-}
+pub fn preference() -> Option<Effort> { load().ok()?.effort }
 
 /// Whether a model is asked to reason by default: the reasoning families in its ID.
 pub(crate) fn reasoning_model(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "r1", "qwq", "thinking",
-    ]
-    .iter()
-    .any(|family| name.contains(family))
+    crate::model::detect_capabilities(Api::Chat, name).supports_reasoning
 }
 
 /// Variables a configured `env` may never set: the ones the shell, hook and MCP spawn
@@ -956,9 +819,7 @@ pub fn set_env_profile(name: Option<&str>, workspace: &Path) {
     *EXTRA_ENV.write().unwrap() = env;
 }
 
-pub fn extra_env() -> ChildEnv {
-    EXTRA_ENV.read().unwrap().clone()
-}
+pub fn extra_env() -> ChildEnv { EXTRA_ENV.read().unwrap().clone() }
 
 fn resolve_child_env(active: Option<&str>, workspace: Option<&Path>) -> ChildEnv {
     let Ok(config) = load() else { return Vec::new() };
@@ -993,17 +854,10 @@ fn child_env(
         .filter(|(name, _)| !reserved_env(name, &secrets))
         .map(|(name, value)| (name, expand_value(&value, workspace, home)))
         .collect();
-    let tmpdir = profile
-        .and_then(|profile| profile.tmpdir.as_deref())
-        .or(config.tmpdir.as_deref());
-    if let Some(dir) = tmpdir
-        .and_then(|raw| expand_path(raw, workspace, home))
-        .filter(|dir| writable_dir(dir))
-    {
+    let tmpdir = profile.and_then(|profile| profile.tmpdir.as_deref()).or(config.tmpdir.as_deref());
+    if let Some(dir) = tmpdir.and_then(|raw| expand_path(raw, workspace, home)).filter(|dir| writable_dir(dir)) {
         let dir = dir.to_string_lossy().into_owned();
-        out.extend(
-            ["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_owned(), dir.clone())),
-        );
+        out.extend(["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_owned(), dir.clone())));
     }
     out
 }
@@ -1016,9 +870,7 @@ fn reserved_env(name: &str, secrets: &[&str]) -> bool {
 }
 
 fn expand_value(raw: &str, workspace: Option<&Path>, home: Option<&Path>) -> String {
-    expand_path(raw, workspace, home)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| raw.to_owned())
+    expand_path(raw, workspace, home).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| raw.to_owned())
 }
 
 /// `~` to the home directory and a leading `{workspace}` to the workspace root, then
@@ -1036,24 +888,14 @@ fn expand_path(raw: &str, workspace: Option<&Path>, home: Option<&Path>) -> Opti
             }
         },
     };
-    Some(if rest.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rest)
-    })
+    Some(if rest.is_empty() { root.to_path_buf() } else { root.join(rest) })
 }
 
 /// Creates the directory when missing and reports whether a file can be created in it.
 fn writable_dir(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
+    if std::fs::create_dir_all(dir).is_err() { return false; }
     let probe = dir.join(format!(".lyon-tmpdir-{}-{}", std::process::id(), platform::serial()));
-    let writable = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .is_ok();
+    let writable = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
     if writable { let _ = std::fs::remove_file(&probe); }
     writable
 }
@@ -1090,14 +932,7 @@ impl ProbeStatus {
     }
 
     fn parse(value: &str) -> Option<Self> {
-        match value {
-            "ok" => Some(Self::Ok),
-            "quota" => Some(Self::Quota),
-            "auth" => Some(Self::Auth),
-            "timeout" => Some(Self::Timeout),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
+        [Self::Ok, Self::Quota, Self::Auth, Self::Timeout, Self::Other].into_iter().find(|status| status.as_str() == value)
     }
 }
 
@@ -1117,20 +952,10 @@ impl ProbeResult {
     /// happened.
     pub fn line(&self) -> String {
         let mut detail = Vec::new();
-        if let Some(http) = self.http {
-            detail.push(format!("HTTP {http}"));
-        }
-        if !self.detail.is_empty() {
-            detail.push(self.detail.clone());
-        }
+        if let Some(http) = self.http { detail.push(format!("HTTP {http}")); }
+        if !self.detail.is_empty() { detail.push(self.detail.clone()); }
         detail.push(format!("{}ms", self.elapsed_ms));
-        format!(
-            "{}\t{}\t{}\t{}",
-            self.profile,
-            self.model,
-            self.status.label(),
-            detail.join(" · ")
-        )
+        format!("{}\t{}\t{}\t{}", self.profile, self.model, self.status.label(), detail.join(" · "))
     }
 
     pub fn to_json(&self) -> Value {
@@ -1150,22 +975,11 @@ impl ProbeResult {
 /// credential refusals. 401/403 are authentication failures, 402/429 and every quota
 /// wording a spent quota; anything else keeps its HTTP code.
 pub fn classify_error(message: &str) -> (ProbeStatus, Option<u16>) {
-    let http = [
-        "model list HTTP status ",
-        "model HTTP status ",
-        "model HTTP ",
-    ]
-    .iter()
-    .find_map(|prefix| {
+    let http = ["model list HTTP status ", "model HTTP status ", "model HTTP "].iter().find_map(|prefix| {
         message
             .match_indices(prefix)
             .find_map(|(at, _)| {
-                message[at + prefix.len()..]
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u16>()
-                    .ok()
+                message[at + prefix.len()..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u16>().ok()
             })
             .filter(|code| (100..=599).contains(code))
     });
@@ -1252,9 +1066,7 @@ pub(crate) async fn probe_vision() -> Result<Vec<Value>> {
         rows.push(row);
         records.extend(updates);
     }
-    if !records.is_empty() && vision::save(&records).is_err() {
-        eprintln!("Lyon: 无法保存视觉探测结果");
-    }
+    if !records.is_empty() && vision::save(&records).is_err() { eprintln!("Lyon: 无法保存视觉探测结果"); }
     Ok(rows)
 }
 
@@ -1282,11 +1094,8 @@ pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
         let no_proxy = profile.no_proxy;
         let api = profile.api_for(&model);
         let options = profile.options.clone();
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|error| format!("model probe semaphore closed: {error}"))?;
+        let permit =
+            semaphore.clone().acquire_owned().await.map_err(|error| format!("model probe semaphore closed: {error}"))?;
         tasks.spawn(async move {
             let _permit = permit;
             let started = Instant::now();
@@ -1336,18 +1145,9 @@ async fn probe_endpoint(
     // A protocol without a listing is never asked: no control-plane or OpenAI call
     // stands in for it.
     if !api.listable() {
-        return (
-            ProbeStatus::Other,
-            None,
-            crate::t!("此协议不支持模型列表，请手动填写模型 ID").to_owned(),
-        );
+        return (ProbeStatus::Other, None, crate::t!("此协议不支持模型列表，请手动填写模型 ID").to_owned());
     }
-    match tokio::time::timeout(
-        PROBE_TIMEOUT,
-        Model::discover_with(api, base, key, no_proxy, options),
-    )
-    .await
-    {
+    match tokio::time::timeout(PROBE_TIMEOUT, Model::discover_with(api, base, key, no_proxy, options)).await {
         Ok(Ok((models, _))) => {
             if models.iter().any(|id| id == model) {
                 (ProbeStatus::Ok, None, format!("{} models listed", models.len()))
@@ -1360,17 +1160,11 @@ async fn probe_endpoint(
             let (status, http) = classify_error(&detail);
             (status, http, detail)
         }
-        Err(_) => (
-            ProbeStatus::Timeout,
-            None,
-            format!("probe timeout ({}s)", PROBE_TIMEOUT.as_secs()),
-        ),
+        Err(_) => (ProbeStatus::Timeout, None, format!("probe timeout ({}s)", PROBE_TIMEOUT.as_secs())),
     }
 }
 
-fn probe_cache_path() -> Result<PathBuf> {
-    platform::data_root().map(|dir| dir.join(PROBE_CACHE_FILE))
-}
+fn probe_cache_path() -> Result<PathBuf> { platform::data_root().map(|dir| dir.join(PROBE_CACHE_FILE)) }
 
 /// Replaces the probe cache with one run's results.
 pub fn save_probe_results(results: &[ProbeResult]) -> Result<()> {
@@ -1415,9 +1209,7 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
         return cache;
     };
     let mut bytes = Vec::new();
-    if file.take(PROBE_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err()
-        || bytes.len() as u64 > PROBE_CACHE_LIMIT
-    {
+    if file.take(PROBE_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > PROBE_CACHE_LIMIT {
         return cache;
     }
     let Ok(Value::Object(records)) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1436,15 +1228,7 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
             continue;
         };
         if valid_name(&name) {
-            cache.insert(
-                name.clone(),
-                ProbeRecord {
-                    target: target.into(),
-                    model: model.into(),
-                    status,
-                    probed_at,
-                },
-            );
+            cache.insert(name.clone(), ProbeRecord { target: target.into(), model: model.into(), status, probed_at });
         }
     }
     cache
@@ -1453,20 +1237,12 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
 /// The ready profiles whose most recent probe was ok for the model they now name,
 /// within the cache's 24 hours, the default profile first; `exclude` is left out.
 pub fn fresh_probe_ok(exclude: &str) -> Vec<(String, String)> {
-    let cache = probe_cache_path()
-        .ok()
-        .map(|path| load_probe_cache_at(&path))
-        .unwrap_or_default();
+    let cache = probe_cache_path().ok().map(|path| load_probe_cache_at(&path)).unwrap_or_default();
     let config = load().unwrap_or_default();
     fresh_probe_ok_from(&config, &cache, now_secs(), exclude)
 }
 
-fn fresh_probe_ok_from(
-    config: &Config,
-    cache: &ProbeCache,
-    now: u64,
-    exclude: &str,
-) -> Vec<(String, String)> {
+fn fresh_probe_ok_from(config: &Config, cache: &ProbeCache, now: u64, exclude: &str) -> Vec<(String, String)> {
     let mut fresh: Vec<(String, String)> = config
         .profiles
         .iter()
@@ -1488,13 +1264,9 @@ fn fresh_probe_ok_from(
 }
 
 fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Result<()> {
-    if !valid_name(name) {
-        return Err("invalid profile name".into());
-    }
+    if !valid_name(name) { return Err("invalid profile name".into()); }
     let path = config_path()?;
-    if platform::open_config(&path)?.is_none() {
-        return Err("profile not found".into());
-    }
+    if platform::open_config(&path)?.is_none() { return Err("profile not found".into()); }
     edit_config(&path, |config| change(config, name))
 }
 
@@ -1509,13 +1281,7 @@ fn edit_config(path: &Path, change: impl FnOnce(&mut Config) -> Result<()>) -> R
 /// start from. The wizard itself always goes through `prepare_native`.
 #[cfg(test)]
 pub fn prepare(provider: &'static Provider, base: &str, input: &str) -> Result<Pending> {
-    prepare_native(
-        provider,
-        base,
-        input,
-        provider.api.unwrap_or(Api::Chat),
-        Options::default(),
-    )
+    prepare_native(provider, base, input, provider.api.unwrap_or(Api::Chat), Options::default())
 }
 
 /// `prepare` with the credential resolver the tests control.
@@ -1526,26 +1292,13 @@ fn prepare_with(
     input: &str,
     credential: impl Fn(&str) -> Result<String>,
 ) -> Result<Pending> {
-    prepare_with_options(
-        provider,
-        base,
-        input,
-        credential,
-        provider.api,
-        Options::default(),
-    )
+    prepare_with_options(provider, base, input, credential, provider.api, Options::default())
 }
 
 /// `prepare` with the protocol the wizard settled on and the tuning it collected: a
 /// native preset pins its protocol, `custom-native` pins the chosen one, and a preset
 /// that stays auto saves nothing, whatever the address looks like.
-pub fn prepare_native(
-    provider: &'static Provider,
-    base: &str,
-    input: &str,
-    api: Api,
-    options: Options,
-) -> Result<Pending> {
+pub fn prepare_native(provider: &'static Provider, base: &str, input: &str, api: Api, options: Options) -> Result<Pending> {
     let pinned = (provider.api.is_some() || provider.id == "custom-native").then_some(api);
     prepare_with_options(provider, base, input, credential, pinned, options)
 }
@@ -1562,24 +1315,12 @@ fn prepare_with_options(
     let api = pinned.unwrap_or(Api::Chat);
     let options = options.retain(api)?;
     // The placeholder key checks the route; SigV4 never carries one.
-    let placeholder = (wire::AuthMode::Sigv4 != wire::resolve_auth(api, &options))
-        .then(|| "validation".to_owned());
-    Model::configure_with(
-        &base_url,
-        placeholder,
-        "validation",
-        false,
-        api,
-        options.clone(),
-    )?;
+    let placeholder = (wire::AuthMode::Sigv4 != wire::resolve_auth(api, &options)).then(|| "validation".to_owned());
+    Model::configure_with(&base_url, placeholder, "validation", false, api, options.clone())?;
     let input = input.trim();
     // SigV4 signs with the ambient AWS credentials: a saved key is never lent to it.
     let secret = if input.is_empty() {
-        if wire::resolve_auth(api, &options) == wire::AuthMode::Sigv4 {
-            None
-        } else {
-            reusable(provider, &base_url)?
-        }
+        if wire::resolve_auth(api, &options) == wire::AuthMode::Sigv4 { None } else { reusable(provider, &base_url)? }
     } else if let Some(name) = input.strip_prefix('$') {
         if !valid_env(name) {
             return Err("key input must be a literal key or $ENVIRONMENT_VARIABLE_NAME".into());
@@ -1598,14 +1339,7 @@ fn prepare_with_options(
     if let Some(key) = secret.as_ref().map(|_| "validation".to_owned())
         && options.auth != Some(wire::AuthMode::Sigv4)
     {
-        Model::configure_with(
-            &base_url,
-            Some(key),
-            "validation",
-            false,
-            api,
-            options.clone(),
-        )?;
+        Model::configure_with(&base_url, Some(key), "validation", false, api, options.clone())?;
     }
     Ok(Pending {
         provider,
@@ -1643,9 +1377,7 @@ fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
         if !same_family
             || profile.base_url.trim_end_matches('/') != base_url
             || !(name == provider.id
-                || name
-                    .strip_prefix(provider.id)
-                    .is_some_and(|tail| tail.starts_with('-'))
+                || name.strip_prefix(provider.id).is_some_and(|tail| tail.starts_with('-'))
                 || base_url == provider.base_url)
         {
             return None;
@@ -1675,29 +1407,19 @@ impl Pending {
             Some(Secret::Key(key)) => Some(key.as_str()),
             Some(Secret::Reference(source)) => {
                 reference = source.read(credential)?;
-                if !valid_credential(&reference) {
-                    return Err("invalid profile credential".into());
-                }
+                if !valid_credential(&reference) { return Err("invalid profile credential".into()); }
                 Some(reference.as_str())
             }
         };
-        let (models, base) = Model::discover_with(
-            self.api(),
-            &self.base_url,
-            key,
-            self.provider.no_proxy,
-            &self.options,
-        )
-        .await?;
+        let (models, base) =
+            Model::discover_with(self.api(), &self.base_url, key, self.provider.no_proxy, &self.options).await?;
         self.base_url = base;
         self.discovered = models.clone();
         Ok(models)
     }
 
     /// The endpoint the profile will be saved with.
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
+    pub fn base_url(&self) -> &str { &self.base_url }
 
     pub fn save(self, model: &str) -> Result<Model> {
         let model = model.trim();
@@ -1738,13 +1460,9 @@ impl Pending {
                 options: self.options.clone().retain(self.api.unwrap_or(Api::Chat))?,
             },
         );
-        if config.default.is_none() {
-            config.default = Some(name.clone());
-        }
+        if config.default.is_none() { config.default = Some(name.clone()); }
         let bytes = config.bytes()?;
-        if let Some((file, key)) = new_key {
-            store_key(&file, key.as_bytes())?;
-        }
+        if let Some((file, key)) = new_key { store_key(&file, key.as_bytes())?; }
         let resolved = config.resolve(&name, credential)?;
         write(&path, &bytes)?;
         drop(_lock);
@@ -1761,18 +1479,12 @@ fn key_path(config: &Path, provider: &Provider, entries: &Config) -> Result<Path
     let mut suffix = 1;
     loop {
         let id = provider.id;
-        let filename = if suffix == 1 {
-            format!("{id}.key")
-        } else {
-            format!("{id}-{suffix}.key")
-        };
+        let filename = if suffix == 1 { format!("{id}.key") } else { format!("{id}-{suffix}.key") };
         let path = directory.join(filename);
         let referenced = entries.profiles.values().any(
             |p| matches!(&p.credential, Some(Credential::File(file)) if Path::new(file) == path),
         );
-        if platform::open_config(&path)?.is_none() && !referenced {
-            return Ok(path);
-        }
+        if platform::open_config(&path)?.is_none() && !referenced { return Ok(path); }
         suffix += 1;
     }
 }
@@ -1780,9 +1492,7 @@ fn key_path(config: &Path, provider: &Provider, entries: &Config) -> Result<Path
 fn store_key(path: &Path, key: &[u8]) -> Result<()> {
     platform::atomic_config(path, key).map_err(|_| "could not store the profile key")?;
     let stored = file_credential(path.to_str().ok_or("key path must be UTF-8")?)?;
-    if stored.as_bytes() != key {
-        return Err("stored profile key did not read back".into());
-    }
+    if stored.as_bytes() != key { return Err("stored profile key did not read back".into()); }
     Ok(())
 }
 
@@ -1790,37 +1500,26 @@ pub(crate) fn config_path() -> Result<PathBuf> {
     platform::config_root().map(|root| root.join("profiles.json"))
 }
 
-fn load() -> Result<Config> {
-    read(&config_path()?)
-}
+fn load() -> Result<Config> { read(&config_path()?) }
 
 fn read(path: &Path) -> Result<Config> {
-    let Some(file) =
-        platform::open_config(path).map_err(|_| "could not read profiles configuration")?
-    else {
+    let Some(file) = platform::open_config(path).map_err(|_| "could not read profiles configuration")? else {
         return Ok(Config::default());
     };
     let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "could not read profiles configuration")?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("profiles configuration exceeds 1 MiB".into());
-    }
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| "could not read profiles configuration")?;
+    if bytes.len() > 1024 * 1024 { return Err("profiles configuration exceeds 1 MiB".into()); }
     Config::parse(&bytes)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    platform::atomic_config(path, bytes)
-        .map_err(|_| "could not write profiles configuration".into())
+    platform::atomic_config(path, bytes).map_err(|_| "could not write profiles configuration".into())
 }
 
 fn object<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>> {
     let object = value.as_object().ok_or("invalid profiles configuration")?;
     if object.keys().any(|key| !fields.contains(&key.as_str())) {
-        return Err(
-            "unsupported profiles configuration field; store credentials in key_env or key_file only".into(),
-        );
+        return Err("unsupported profiles configuration field; store credentials in key_env or key_file only".into());
     }
     Ok(object)
 }
@@ -1828,17 +1527,13 @@ fn object<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
         && name.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 fn valid_env(name: &str) -> bool {
     let mut chars = name.bytes();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
@@ -1863,10 +1558,7 @@ fn parse_tmpdir(value: &Value, field: &str) -> Result<String> {
         {
             Ok(path.to_owned())
         }
-        Some(_) => Err(format!(
-            "{field} must be an absolute directory or start with ~/ or {{workspace}}"
-        )
-        .into()),
+        Some(_) => Err(format!("{field} must be an absolute directory or start with ~/ or {{workspace}}").into()),
         None => Err(format!("{field} must be a string").into()),
     }
 }
@@ -1883,27 +1575,16 @@ fn parse_env(value: &Value, field: &str) -> Result<BTreeMap<String, String>> {
             return Err(format!("{field} keys must be environment variable names").into());
         }
         let Some(value) = value.as_str().filter(|v| !v.chars().any(char::is_control)) else {
-            return Err(format!(
-                "{field}.{name} must be a string without control characters"
-            )
-            .into());
+            return Err(format!("{field}.{name} must be a string without control characters").into());
         };
         env.insert(name.clone(), value.to_owned());
     }
     Ok(env)
 }
 
-fn put_env_fields(
-    fields: &mut Map<String, Value>,
-    env: &BTreeMap<String, String>,
-    tmpdir: Option<&str>,
-) {
-    if !env.is_empty() {
-        fields.insert("env".into(), json!(env));
-    }
-    if let Some(tmpdir) = tmpdir {
-        fields.insert("tmpdir".into(), json!(tmpdir));
-    }
+fn put_env_fields(fields: &mut Map<String, Value>, env: &BTreeMap<String, String>, tmpdir: Option<&str>) {
+    if !env.is_empty() { fields.insert("env".into(), json!(env)); }
+    if let Some(tmpdir) = tmpdir { fields.insert("tmpdir".into(), json!(tmpdir)); }
 }
 
 fn credential(key: &str) -> Result<String> {
@@ -1920,24 +1601,19 @@ fn file_credential(value: &str) -> Result<String> {
         }
         None => PathBuf::from(value),
     };
-    let file = platform::open_absolute(&path).map_err(
-        |_| "profile key_file must be an existing readable regular file with a single hard link",
-    )?;
+    let file = platform::open_absolute(&path)
+        .map_err(|_| "profile key_file must be an existing readable regular file with a single hard link")?;
     // Only Unix has mode bits for group and others; a Windows profile relies on the ACLs
     // of the user's own directories.
     #[cfg(unix)]
     {
-        let metadata = file
-            .metadata()
-            .map_err(|_| "could not inspect profile key_file")?;
+        let metadata = file.metadata().map_err(|_| "could not inspect profile key_file")?;
         if metadata.mode() & 0o77 != 0 {
             return Err("profile key_file must not be accessible by group or others".into());
         }
     }
     let mut bytes = Vec::new();
-    file.take(KEY_FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "could not read profile key_file")?;
+    file.take(KEY_FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(|_| "could not read profile key_file")?;
     if bytes.len() as u64 > KEY_FILE_LIMIT {
         return Err("profile key_file must not exceed 4096 bytes".into());
     }
@@ -1955,35 +1631,21 @@ impl Credential {
 }
 
 fn valid_credential(key: &str) -> bool {
-    !key.trim().is_empty()
-        && reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).is_ok()
+    !key.trim().is_empty() && reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).is_ok()
 }
 
 impl Config {
     fn bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec(&self.to_value())?;
         bytes.push(b'\n');
-        if bytes.len() > 1024 * 1024 {
-            return Err("profiles configuration exceeds 1 MiB".into());
-        }
+        if bytes.len() > 1024 * 1024 { return Err("profiles configuration exceeds 1 MiB".into()); }
         Ok(bytes)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let value: Value = serde_json::from_slice(bytes)
-            .map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
-        let root = object(
-            &value,
-            &[
-                "default",
-                "last_profile",
-                "last_model",
-                "effort",
-                "profiles",
-                "env",
-                "tmpdir",
-            ],
-        )?;
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
+        let root = object(&value, &["default", "last_profile", "last_model", "effort", "profiles", "env", "tmpdir"])?;
         let env = match root.get("env") {
             None => BTreeMap::new(),
             Some(value) => parse_env(value, "env")?,
@@ -2008,10 +1670,7 @@ impl Config {
             None => None,
             Some(value) => Some(parse_effort(value, "effort")?),
         };
-        let entries = root
-            .get("profiles")
-            .and_then(Value::as_object)
-            .ok_or("profiles must be an object")?;
+        let entries = root.get("profiles").and_then(Value::as_object).ok_or("profiles must be an object")?;
         let mut profiles = BTreeMap::new();
         for (name, value) in entries {
             if !valid_name(name) {
@@ -2045,14 +1704,8 @@ impl Config {
                 Some(_) => return Err(API_LABELS.into()),
             };
             let options = parse_options(&fields, api)?;
-            let base_url = fields
-                .get("base_url")
-                .and_then(Value::as_str)
-                .ok_or("profile base_url must be a string")?;
-            let model = fields
-                .get("model")
-                .and_then(Value::as_str)
-                .ok_or("profile model must be a string")?;
+            let base_url = fields.get("base_url").and_then(Value::as_str).ok_or("profile base_url must be a string")?;
+            let model = fields.get("model").and_then(Value::as_str).ok_or("profile model must be a string")?;
             let key_env = match fields.get("key_env") {
                 None => None,
                 Some(Value::String(key)) if valid_env(key) => Some(key.clone()),
@@ -2151,57 +1804,36 @@ impl Config {
             Some(Value::String(name)) if profiles.contains_key(name) => Some(name.clone()),
             Some(_) => return Err("default must name a configured profile".into()),
         };
-        Ok(Self {
-            metadata_only: false,
-            default,
-            last_profile,
-            last_model,
-            effort,
-            profiles,
-            env,
-            tmpdir,
-        })
+        Ok(Self { metadata_only: false, default, last_profile, last_model, effort, profiles, env, tmpdir })
     }
 
     fn to_value(&self) -> Value {
         let mut root = Map::new();
-        if let Some(default) = &self.default {
-            root.insert("default".into(), json!(default));
-        }
+        if let Some(default) = &self.default { root.insert("default".into(), json!(default)); }
         if let Some(last_profile) = &self.last_profile {
             root.insert("last_profile".into(), json!(last_profile));
         }
         if let Some(last_model) = &self.last_model {
             root.insert("last_model".into(), json!(last_model));
         }
-        if let Some(effort) = self.effort {
-            root.insert("effort".into(), json!(crate::label(effort)));
-        }
+        if let Some(effort) = self.effort { root.insert("effort".into(), json!(crate::label(effort))); }
         put_env_fields(&mut root, &self.env, self.tmpdir.as_deref());
         let mut profiles = Map::new();
         for (name, profile) in &self.profiles {
             let mut fields = Map::new();
             fields.insert("base_url".into(), json!(profile.base_url));
             fields.insert("model".into(), json!(profile.model));
-            if let Some(api) = profile.api {
-                fields.insert("api".into(), json!(api.label()));
-            }
+            if let Some(api) = profile.api { fields.insert("api".into(), json!(api.label())); }
             put_options(&mut fields, &profile.options);
             if let Some(effort) = profile.effort {
                 fields.insert("effort".into(), json!(crate::label(effort)));
             }
             match &profile.credential {
-                Some(Credential::Env(name)) => {
-                    fields.insert("key_env".into(), json!(name));
-                }
-                Some(Credential::File(path)) => {
-                    fields.insert("key_file".into(), json!(path));
-                }
+                Some(Credential::Env(name)) => { fields.insert("key_env".into(), json!(name)); }
+                Some(Credential::File(path)) => { fields.insert("key_file".into(), json!(path)); }
                 None => (),
             }
-            if profile.no_proxy {
-                fields.insert("no_proxy".into(), json!(true));
-            }
+            if profile.no_proxy { fields.insert("no_proxy".into(), json!(true)); }
             if !profile.fallback.is_empty() {
                 fields.insert("fallback".into(), json!(profile.fallback));
             }
@@ -2223,9 +1855,7 @@ impl Config {
     }
 
     fn set_default(&mut self, name: &str) -> Result<()> {
-        if !self.profiles.contains_key(name) {
-            return Err("profile not found".into());
-        }
+        if !self.profiles.contains_key(name) { return Err("profile not found".into()); }
         self.default = Some(name.to_owned());
         self.last_profile = None;
         self.last_model = None;
@@ -2233,12 +1863,8 @@ impl Config {
     }
 
     fn remove(&mut self, name: &str) -> Result<()> {
-        if self.profiles.remove(name).is_none() {
-            return Err("profile not found".into());
-        }
-        if self.default.as_deref() == Some(name) {
-            self.default = None;
-        }
+        if self.profiles.remove(name).is_none() { return Err("profile not found".into()); }
+        if self.default.as_deref() == Some(name) { self.default = None; }
         if self.last_profile.as_deref() == Some(name) {
             self.last_profile = None;
             self.last_model = None;
@@ -2247,18 +1873,11 @@ impl Config {
     }
 
     fn set_effort(&mut self, name: &str, effort: Effort) -> Result<()> {
-        self.profiles
-            .get_mut(name)
-            .ok_or("profile not found")?
-            .effort = Some(effort);
+        self.profiles.get_mut(name).ok_or("profile not found")?.effort = Some(effort);
         Ok(())
     }
 
-    fn resolve(
-        &self,
-        name: &str,
-        credential: impl FnOnce(&str) -> Result<String>,
-    ) -> Result<Model> {
+    fn resolve(&self, name: &str, credential: impl FnOnce(&str) -> Result<String>) -> Result<Model> {
         self.resolve_inner(name, None, credential)
     }
 
@@ -2277,11 +1896,7 @@ impl Config {
 
     fn fallbacks(&self, profile: &str) -> Result<Vec<Model>> {
         match self.profiles.get(profile) {
-            Some(saved) => saved
-                .fallback
-                .iter()
-                .map(|spec| self.resolve_with_model(profile, spec, credential))
-                .collect(),
+            Some(saved) => saved.fallback.iter().map(|spec| self.resolve_with_model(profile, spec, credential)).collect(),
             None => Ok(Vec::new()),
         }
     }
@@ -2301,9 +1916,7 @@ impl Config {
                 let names_member = spec.strip_prefix('@').unwrap_or(spec)
                     .split_once('/')
                     .is_some_and(|(name, _)| self.profiles.contains_key(name));
-                if names_profile || names_member {
-                    return None;
-                }
+                if names_profile || names_member { return None; }
                 self.resolve_with_model(profile, spec, credential)
             }
             None => endpoint(),
@@ -2316,15 +1929,9 @@ impl Config {
         model_override: Option<&str>,
         credential: impl FnOnce(&str) -> Result<String>,
     ) -> Result<Model> {
-        if !valid_name(name) {
-            return Err("invalid profile name".into());
-        }
+        if !valid_name(name) { return Err("invalid profile name".into()); }
         let profile = self.profiles.get(name).ok_or("profile not found")?;
-        let key = profile
-            .credential
-            .as_ref()
-            .map(|source| source.read(credential))
-            .transpose()?;
+        let key = profile.credential.as_ref().map(|source| source.read(credential)).transpose()?;
         if let Some(key) = &key
             && !valid_credential(key)
         {
@@ -2343,16 +1950,13 @@ impl Config {
         {
             base.push_str("/v1");
         }
-        let mut model =
-            Model::configure_with(&base, key, chosen_model, profile.no_proxy, api, options)?;
+        let mut model = Model::configure_with(&base, key, chosen_model, profile.no_proxy, api, options)?;
         model.profile = Some(name.to_owned());
         // The profile's own effort, else the preference, else what the model asks for.
         model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
             if reasoning_model(chosen_model) {
                 Effort::High
-            } else {
-                Effort::None
-            }
+            } else { Effort::None }
         });
         Ok(model)
     }

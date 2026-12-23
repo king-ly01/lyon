@@ -109,6 +109,7 @@ pub(super) struct Client {
     url: Url,
     headers: HeaderMap,
     query_values: Vec<(String, bool)>,
+    pub(super) saw_sse: bool,
 }
 
 impl Client {
@@ -142,6 +143,7 @@ impl Client {
             url: config.url.clone(),
             headers,
             query_values,
+            saw_sse: false,
         })
     }
 
@@ -211,7 +213,7 @@ pub(super) struct Messages {
 }
 
 impl Messages {
-    pub(super) fn new(response: Response, limit: usize) -> Result<Self, &'static str> {
+    pub(super) fn new(response: Response, limit: usize, client: &mut Client) -> Result<Self, &'static str> {
         let mime = response
             .headers()
             .get(CONTENT_TYPE)
@@ -220,6 +222,7 @@ impl Messages {
             .ok_or(BROKEN)?
             .trim();
         let sse = mime.eq_ignore_ascii_case("text/event-stream");
+        client.saw_sse |= sse;
         if !sse && !mime.eq_ignore_ascii_case("application/json") {
             return Err(BROKEN);
         }
@@ -424,6 +427,9 @@ mod tests {
             .unwrap();
         assert_eq!(output.text, "hello12\n[image: image/png]");
         assert_eq!(output.images[0].data, "AAAA");
+        let report = crate::mcp::doctor(config("mcp").as_bytes(), &registry).unwrap();
+        assert!(report.contains("HTTP/sse") && report.contains("✓ OK") && report.contains("mcp__remote__echo"));
+        assert!(!report.contains("fixture-"));
         for secret in [
             env!("CARGO_PKG_NAME"),
             "fixture-key",
@@ -440,6 +446,9 @@ mod tests {
         }
         for (path, reason) in [("redirect", BROKEN), ("large", "output exceeds limit")] {
             let failed = Registry::discover_config(config(path).as_bytes()).await;
+            let report = crate::mcp::doctor(config(path).as_bytes(), &failed).unwrap();
+            assert!(report.contains("HTTP") && report.contains("URL") && report.contains("✗ tools/list: 0"));
+            assert!(!report.contains("fixture-"));
             assert_eq!(
                 failed.failures(),
                 [format!("MCP server 'remote': {reason}")]

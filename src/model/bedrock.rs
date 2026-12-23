@@ -23,15 +23,11 @@ const NOVA: &str = "amazon.nova";
 /// Whether the model is Claude, which takes extended thinking through
 /// `additionalModelRequestFields` and the Anthropic `maxTokens` policy; an
 /// inference profile ARN names it the same way.
-pub(super) fn claude(model: &str) -> bool {
-    model.to_ascii_lowercase().contains(CLAUDE)
-}
+pub(super) fn claude(model: &str) -> bool { model.to_ascii_lowercase().contains(CLAUDE) }
 
 /// Whether the model family takes `toolResult.status`: Claude and Nova. The
 /// others get a failed output prefixed `Error: ` once and no status.
-fn status_model(model: &str) -> bool {
-    claude(model) || model.to_ascii_lowercase().contains(NOVA)
-}
+fn status_model(model: &str) -> bool { claude(model) || model.to_ascii_lowercase().contains(NOVA) }
 
 fn tool_use(call: &Call) -> Result<Value> {
     Ok(json!({"toolUse": {"toolUseId": call.id, "name": call.name,
@@ -96,28 +92,16 @@ pub(super) fn encode(
         })
         .collect();
     let with_status = status_model(model);
-    let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<history::Turn> = Vec::new();
     for group in groups {
         match group {
             Group::Prefix(_) => (),
-            Group::Update(text) => turns.push((
-                "user",
-                vec![json!({"text": format!("{CONTEXT_UPDATE}{text}")})],
-            )),
+            Group::Update(text) => turns.push(("user", vec![json!({"text": format!("{CONTEXT_UPDATE}{text}")})])),
             Group::User(parts) => {
-                let blocks = parts
-                    .iter()
-                    .map(user_block)
-                    .collect::<Result<Vec<_>>>()?;
+                let blocks = parts.iter().map(user_block).collect::<Result<Vec<_>>>()?;
                 turns.push(("user", blocks));
             }
-            Group::Assistant {
-                text,
-                calls,
-                native,
-                results,
-                updates,
-            } => {
+            Group::Assistant { text, calls, native, results, updates } => {
                 let parts = history::same_source(native.as_ref(), Api::Bedrock, source)
                     .filter(|parts| history::replay_matches(parts, text, calls));
                 let mut blocks = Vec::new();
@@ -127,9 +111,7 @@ pub(super) fn encode(
                             match part["kind"].as_str() {
                                 Some("reasoning") => {
                                     let mut reasoning = json!({"text": part["text"]});
-                                    if let Some(signature) =
-                                        part["signature"].as_str().filter(|s| !s.is_empty())
-                                    {
+                                    if let Some(signature) = part["signature"].as_str().filter(|s| !s.is_empty()) {
                                         reasoning["signature"] = json!(signature);
                                     }
                                     blocks.push(json!({"reasoningContent": {"reasoningText": reasoning}}));
@@ -139,10 +121,7 @@ pub(super) fn encode(
                                 ),
                                 Some("text") => blocks.push(json!({"text": part["text"]})),
                                 Some("call") => {
-                                    let index = history::call_index(
-                                        calls,
-                                        part["id"].as_str().unwrap_or_default(),
-                                    )?;
+                                    let index = history::call_index(calls, part["id"].as_str().unwrap_or_default())?;
                                     blocks.push(tool_use(&calls[index])?);
                                 }
                                 _ => (),
@@ -150,24 +129,17 @@ pub(super) fn encode(
                         }
                     }
                     None => {
-                        if !text.is_empty() {
-                            blocks.push(json!({"text": text}));
-                        }
-                        for call in calls {
-                            blocks.push(tool_use(call)?);
-                        }
+                        if !text.is_empty() { blocks.push(json!({"text": text})); }
+                        for call in calls { blocks.push(tool_use(call)?); }
                     }
                 }
-                if !blocks.is_empty() {
-                    turns.push(("assistant", blocks));
-                }
+                if !blocks.is_empty() { turns.push(("assistant", blocks)); }
                 if !calls.is_empty() {
                     let mut results_blocks: Vec<Value> = results
                         .iter()
                         .map(|result| {
                             let text = result.output.as_str();
-                            let text = if result.failed && !with_status && !text.starts_with("Error: ")
-                            {
+                            let text = if result.failed && !with_status && !text.starts_with("Error: ") {
                                 format!("Error: {text}")
                             } else {
                                 text.to_owned()
@@ -175,78 +147,37 @@ pub(super) fn encode(
                             let mut block = json!({"toolResult": {"toolUseId": calls[result.call].id,
                                 "content": [{"text": text}]}});
                             if with_status {
-                                block["toolResult"]["status"] =
-                                    json!(if result.failed { "error" } else { "success" });
+                                block["toolResult"]["status"] = json!(if result.failed { "error" } else { "success" });
                             }
                             block
                         })
                         .collect();
-                    results_blocks.extend(
-                        updates
-                            .iter()
-                            .map(|text| json!({"text": format!("{CONTEXT_UPDATE}{text}")})),
-                    );
+                    results_blocks.extend(updates.iter().map(|text| json!({"text": format!("{CONTEXT_UPDATE}{text}")})));
                     turns.push(("user", results_blocks));
                 } else if !updates.is_empty() {
                     turns.push((
                         "user",
-                        updates
-                            .iter()
-                            .map(|text| json!({"text": format!("{CONTEXT_UPDATE}{text}")}))
-                            .collect(),
+                        updates.iter().map(|text| json!({"text": format!("{CONTEXT_UPDATE}{text}")})).collect(),
                     ));
                 }
             }
         }
     }
-    let mut merged: Vec<(&'static str, Vec<Value>)> = Vec::new();
-    for (role, blocks) in turns {
-        let blocks: Vec<Value> = blocks
-            .into_iter()
-            .filter(|b| b.get("text").is_none_or(|t| t.as_str().is_some_and(|t| !t.is_empty())))
-            .collect();
-        if blocks.is_empty() {
-            continue;
-        }
-        match merged.last_mut() {
-            Some((last_role, last_blocks)) if *last_role == role => last_blocks.extend(blocks),
-            _ => merged.push((role, blocks)),
-        }
-    }
-    if merged.first().is_some_and(|(role, _)| *role == "assistant") {
-        merged.insert(0, ("user", vec![json!({"text": CONTINUED})]));
-    }
-    if merged.is_empty() {
-        return Err("empty inference history".into());
-    }
+    let mut merged = history::merge_turns(turns,
+        |b| b.get("text").is_none_or(|t| t.as_str().is_some_and(|t| !t.is_empty())), || json!({"text": CONTINUED}))?;
     if options.prompt_cache == Some(true) {
         let point = json!({"cachePoint": {"type": "default"}});
         if !system.is_empty() {
             system.push(point);
-        } else if let Some(blocks) = merged
-            .iter_mut()
-            .find(|(role, _)| *role == "user")
-            .map(|(_, blocks)| blocks)
-        {
-            let at = blocks
-                .iter()
-                .position(|b| b.get("text").is_some())
-                .map_or(0, |at| at + 1);
+        } else if let Some(blocks) = merged.iter_mut().find(|(role, _)| *role == "user").map(|(_, blocks)| blocks) {
+            let at = blocks.iter().position(|b| b.get("text").is_some()).map_or(0, |at| at + 1);
             blocks.insert(at, point);
         }
     }
-    if !system.is_empty() {
-        body["system"] = Value::Array(system);
-    }
-    if !specs.is_empty() {
-        body["toolConfig"] = json!({"tools": specs});
-    }
-    body["messages"] = Value::Array(
-        merged
-            .into_iter()
-            .map(|(role, blocks)| json!({"role": role, "content": blocks}))
-            .collect(),
-    );
+    if !system.is_empty() { body["system"] = Value::Array(system); }
+    if !specs.is_empty() { body["toolConfig"] = json!({"tools": specs}); }
+    body["messages"] =
+        Value::Array(merged.into_iter().map(|(role, blocks)| json!({"role": role, "content": blocks})).collect());
     Ok(body)
 }
 
@@ -276,7 +207,7 @@ pub(super) struct State<'a> {
     /// The block a `contentBlockStart` opened and no `contentBlockStop` closed.
     open: Option<usize>,
     closed: BTreeMap<usize, ()>,
-    usage: BTreeMap<&'static str, u64>,
+    usage: wire::Counters<5>,
     started: bool,
     stop: Option<String>,
     stopped: bool,
@@ -290,7 +221,7 @@ impl<'a> State<'a> {
             blocks: BTreeMap::new(),
             open: None,
             closed: BTreeMap::new(),
-            usage: BTreeMap::new(),
+            usage: Default::default(),
             started: false,
             stop: None,
             stopped: false,
@@ -304,27 +235,18 @@ impl<'a> State<'a> {
     pub(super) async fn event(&mut self, frame: Frame, tx: &Sender<Event>) -> Result<Option<Reply>> {
         match frame.kind {
             Kind::Exception => {
-                let message =
-                    wire::error_message(self.secrets, &frame.payload, &["/message"]);
-                return Err(self.exception(
-                    frame.name.as_deref().unwrap_or("exception"),
-                    message.as_deref(),
-                ));
+                let message = wire::error_message(self.secrets, &frame.payload, &["/message"]);
+                return Err(self.exception(frame.name.as_deref().unwrap_or("exception"), message.as_deref()));
             }
             Kind::Error => {
-                return Err(self.exception(
-                    frame.name.as_deref().unwrap_or("error"),
-                    frame.message.as_deref(),
-                ));
+                return Err(self.exception(frame.name.as_deref().unwrap_or("error"), frame.message.as_deref()));
             }
             Kind::Event => (),
         }
         let value = &frame.payload;
         match frame.name.as_deref().unwrap_or_default() {
             "messageStart" => {
-                if self.started || self.stopped {
-                    return Err("invalid model stream sequence".into());
-                }
+                if self.started || self.stopped { return Err("invalid model stream sequence".into()); }
                 if value["message"]["role"].as_str().is_some_and(|role| role != "assistant") {
                     return Err("invalid model stream start".into());
                 }
@@ -333,11 +255,11 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "contentBlockStart" => {
-                self.require_started()?;
+                wire::require_started(self.started)?;
                 if self.stopped || self.open.is_some() {
                     return Err("invalid model stream sequence".into());
                 }
-                let index = self.index(value)?;
+                let index = wire::block_index(&value["contentBlockIndex"], BLOCK_LIMIT)?;
                 if self.blocks.contains_key(&index) {
                     return Err("invalid model stream sequence".into());
                 }
@@ -353,18 +275,14 @@ impl<'a> State<'a> {
                 };
                 let tool = matches!(block, Block::Tool { .. });
                 self.blocks.insert(index, block);
-                if tool {
-                    self.out.end_thought(tx).await?;
-                }
+                if tool { self.out.end_thought(tx).await?; }
                 self.open = Some(index);
                 Ok(None)
             }
             "contentBlockDelta" => {
-                self.require_started()?;
-                if self.stopped {
-                    return Err("data after model stream end".into());
-                }
-                let index = self.index(value)?;
+                wire::require_started(self.started)?;
+                if self.stopped { return Err("data after model stream end".into()); }
+                let index = wire::block_index(&value["contentBlockIndex"], BLOCK_LIMIT)?;
                 // A delta may open its block implicitly (no start, or an empty
                 // `{}` start); it may never reopen one a stop has closed.
                 if self.closed.contains_key(&index) {
@@ -378,10 +296,7 @@ impl<'a> State<'a> {
                         buffer.push_str(text);
                     }
                 } else if let Some(piece) = delta["toolUse"]["input"].as_str() {
-                    let block = self
-                        .blocks
-                        .get_mut(&index)
-                        .ok_or("invalid model stream sequence")?;
+                    let block = self.blocks.get_mut(&index).ok_or("invalid model stream sequence")?;
                     match block {
                         Block::Tool { input, .. } if self.open == Some(index) => {
                             input.push_str(piece)
@@ -391,10 +306,7 @@ impl<'a> State<'a> {
                     }
                 } else if let Some(reasoning) = delta.get("reasoningContent") {
                     if let Some(text) = reasoning["text"].as_str() {
-                        self.block(index, || Block::Reasoning {
-                            text: String::new(),
-                            signature: String::new(),
-                        })?;
+                        self.block(index, || Block::Reasoning { text: String::new(), signature: String::new() })?;
                         self.out.thinking(text, tx).await?;
                         if let Some(Block::Reasoning { text: buffer, .. }) = self.blocks.get_mut(&index) {
                             buffer.push_str(text);
@@ -411,27 +323,17 @@ impl<'a> State<'a> {
                         let bytes = crate::browser::base64_decode(fragment)
                             .map_err(|_| "invalid model stream redacted content")?;
                         let block = self.block(index, || Block::Redacted(Vec::new()))?;
-                        if let Block::Redacted(buffer) = block {
-                            buffer.extend_from_slice(&bytes);
-                        }
-                    } else {
-                        return Err("invalid model stream delta".into());
-                    }
-                } else {
-                    return Err("invalid model stream delta".into());
-                }
+                        if let Block::Redacted(buffer) = block { buffer.extend_from_slice(&bytes); }
+                    } else { return Err("invalid model stream delta".into()); }
+                } else { return Err("invalid model stream delta".into()); }
                 Ok(None)
             }
             "contentBlockStop" => {
-                self.require_started()?;
-                if self.stopped {
-                    return Err("data after model stream end".into());
-                }
-                let index = self.index(value)?;
+                wire::require_started(self.started)?;
+                if self.stopped { return Err("data after model stream end".into()); }
+                let index = wire::block_index(&value["contentBlockIndex"], BLOCK_LIMIT)?;
                 let explicit = self.open == Some(index);
-                if explicit {
-                    self.open = None;
-                }
+                if explicit { self.open = None; }
                 let Some(block) = self.blocks.get_mut(&index) else {
                     return Err("invalid model stream sequence".into());
                 };
@@ -450,7 +352,7 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "messageStop" => {
-                self.require_started()?;
+                wire::require_started(self.started)?;
                 if self.open.is_some() || self.stopped {
                     return Err("invalid model stream sequence".into());
                 }
@@ -463,9 +365,7 @@ impl<'a> State<'a> {
                 Ok(None)
             }
             "metadata" => {
-                if !self.stopped {
-                    return Err("invalid model stream sequence".into());
-                }
+                if !self.stopped { return Err("invalid model stream sequence".into()); }
                 self.merge_usage(&value["usage"]);
                 Ok(None)
             }
@@ -478,31 +378,8 @@ impl<'a> State<'a> {
     /// The reply at a clean EOF: the stop must have arrived, every explicitly
     /// started block closed, and the stop reason and the calls agree.
     pub(super) async fn finish(&mut self, tx: &Sender<Event>) -> Result<Reply> {
-        if !self.stopped {
-            return Err("truncated model stream".into());
-        }
-        let (text, calls, parts) = self.assemble()?;
-        match (self.stop.as_deref(), calls.is_empty()) {
-            (Some("end_turn" | "stop_sequence"), true) => (),
-            (Some("tool_use"), false) => (),
-            _ => return Err("model response incomplete or rejected".into()),
-        }
-        if text.is_empty() && calls.is_empty() {
-            return Err("empty model response".into());
-        }
-        self.out.end_thought(tx).await?;
-        self.out.flush(tx).await?;
-        let mut message = json!({"role": "assistant", "content": text});
-        if !calls.is_empty() {
-            message["tool_calls"] = Value::Array(calls);
-        }
-        self.secrets.reject(&message)?;
-        self.out.emitted = true;
-        Ok(Reply {
-            message,
-            usage: self.usage(),
-            parts,
-        })
+        if !self.stopped { return Err("truncated model stream".into()); }
+        self.out.finish_blocks(tx, self.stop.as_deref(), self.assemble()?, self.usage()).await
     }
 
     fn assemble(&self) -> Result<(String, Vec<Value>, Vec<Value>)> {
@@ -528,9 +405,7 @@ impl<'a> State<'a> {
                         .filter(Value::is_object)
                         .ok_or("invalid tool call arguments")?;
                     self.out.secrets.reject(&parsed)?;
-                    if calls.len() >= CALL_LIMIT {
-                        return Err("too many tool calls".into());
-                    }
+                    if calls.len() >= CALL_LIMIT { return Err("too many tool calls".into()); }
                     calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input}}));
                     parts.push(json!({"kind": "call", "id": id}));
                 }
@@ -538,19 +413,13 @@ impl<'a> State<'a> {
             }
             let _ = index;
         }
-        let signed = parts
-            .iter()
-            .any(|p| matches!(p["kind"].as_str(), Some("reasoning" | "redacted")));
+        let signed = parts.iter().any(|p| matches!(p["kind"].as_str(), Some("reasoning" | "redacted")));
         Ok((text, calls, if signed { parts } else { Vec::new() }))
     }
 
     /// The block at `index` for a delta, opened implicitly by the first one;
     /// a block of another kind at the same index is a mixed block, refused.
-    fn block(
-        &mut self,
-        index: usize,
-        prototype: impl FnOnce() -> Block,
-    ) -> Result<&mut Block> {
+    fn block(&mut self, index: usize, prototype: impl FnOnce() -> Block) -> Result<&mut Block> {
         if self.open.is_some_and(|open| open != index) {
             return Err("invalid model stream sequence".into());
         }
@@ -565,77 +434,32 @@ impl<'a> State<'a> {
         };
         let prototype = prototype();
         match self.blocks.entry(index) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(prototype);
-            }
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(prototype); }
             std::collections::btree_map::Entry::Occupied(mut entry) => match entry.get() {
-                Block::Pending => {
-                    entry.insert(prototype);
-                }
+                Block::Pending => { entry.insert(prototype); }
                 block if same(block, &prototype) => (),
-                Block::Tool { .. } => {
-                    return Err("invalid model stream sequence".into());
-                }
+                Block::Tool { .. } => { return Err("invalid model stream sequence".into()); }
                 _ => return Err("invalid model stream delta".into()),
             },
         }
         Ok(self.blocks.get_mut(&index).expect("inserted above"))
     }
 
-    fn index(&self, value: &Value) -> Result<usize> {
-        value["contentBlockIndex"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n < BLOCK_LIMIT)
-            .ok_or_else(|| "invalid model stream index".into())
-    }
-
-    fn require_started(&self) -> Result<()> {
-        if !self.started {
-            return Err("model stream data before message start".into());
-        }
-        Ok(())
-    }
-
-    /// Usage merges by replacement: a field only changes when a report carries it.
     fn merge_usage(&mut self, usage: &Value) {
-        for field in [
-            "inputTokens",
-            "outputTokens",
-            "totalTokens",
-            "cacheReadInputTokens",
-            "cacheWriteInputTokens",
-        ] {
-            if let Some(n) = usage[field].as_u64() {
-                self.usage.insert(field, n);
-            }
-        }
+        self.usage.merge(usage, ["inputTokens", "outputTokens", "totalTokens", "cacheReadInputTokens", "cacheWriteInputTokens"]);
     }
 
     /// `inputTokens` excludes the cached tokens unless `totalTokens` says it
     /// already counts them: then the inclusive figure stays as it is.
     fn usage(&self) -> Usage {
-        let get = |field: &str| self.usage.get(field).copied().unwrap_or(0);
-        let (input, output, total) = (
-            get("inputTokens"),
-            get("outputTokens"),
-            get("totalTokens"),
-        );
-        let cache = get("cacheReadInputTokens").saturating_add(get("cacheWriteInputTokens"));
-        let prompt = if cache > 0 && total == input.saturating_add(output) {
-            input
-        } else {
-            input.saturating_add(cache)
-        };
+        let [input, output, total, cached, written] = self.usage.values();
+        let cache = cached.saturating_add(written);
+        let prompt = if cache > 0 && total == input.saturating_add(output) { input } else { input.saturating_add(cache) };
         Usage {
             prompt,
             completion: output,
-            total: if total > 0 {
-                total
-            } else {
-                prompt.saturating_add(output)
-            },
-            cached: get("cacheReadInputTokens"),
+            total: if total > 0 { total } else { prompt.saturating_add(output) },
+            cached,
             reasoning: 0,
         }
     }
@@ -646,11 +470,7 @@ impl<'a> State<'a> {
             Some(message) => format!("model stream error ({code}): {message}"),
             None => format!("model stream error ({code})"),
         };
-        Fault {
-            text,
-            retryable: super::eventstream::retryable(&code),
-        }
-        .into()
+        Fault { text, retryable: super::eventstream::retryable(&code) }.into()
     }
 }
 

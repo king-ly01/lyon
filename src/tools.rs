@@ -5843,6 +5843,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn community_skill_files_cannot_be_created_or_overwritten() {
+        let (workspace, home) = (Root::new(), Root::new());
+        let dirs: Vec<_> = [".lyon", ".agents", ".claude", ".codex"].map(|dir| home.0.join(dir).join("skills")).into();
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.join("demo")).unwrap();
+            std::fs::write(dir.join("demo/SKILL.md"), "original").unwrap();
+        }
+        let tools = workspace.tools(true, false).with_skills_roots(dirs.clone());
+        for dir in dirs {
+            let path = dir.join("demo/SKILL.md");
+            assert!(call(&tools, "read_file", json!({"path": path})).await.unwrap().contains("original"));
+            for file in [&path, &dir.join("demo/new")] {
+                assert!(call(&tools, "write_file", json!({"path":file, "content":"x"})).await.is_err());
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+            assert!(!dir.join("demo/new").exists());
+        }
+    }
+
+    #[tokio::test]
     async fn read_file_allows_multiple_global_skills_roots_readonly() {
         let root = Root::new();
         let codex = Root::new();

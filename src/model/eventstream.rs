@@ -30,20 +30,12 @@ pub(crate) struct Fault {
 }
 
 impl fmt::Display for Fault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.text) }
 }
 
 impl std::error::Error for Fault {}
 
-fn framing(text: &str) -> Failure {
-    Fault {
-        text: text.to_owned(),
-        retryable: false,
-    }
-    .into()
-}
+fn framing(text: &str) -> Failure { Fault { text: text.to_owned(), retryable: false }.into() }
 
 /// Whether an AWS exception code names a condition another attempt may pass:
 /// throttling, a model still loading, the service unavailable or failing
@@ -51,11 +43,7 @@ fn framing(text: &str) -> Failure {
 /// after the last `#` of a `com.amazon.coral.service#ThrottlingException` shape.
 pub(crate) fn retryable(code: &str) -> bool {
     matches!(
-        code.rsplit('#')
-            .next()
-            .unwrap_or(code)
-            .to_ascii_lowercase()
-            .as_str(),
+        code.rsplit('#').next().unwrap_or(code).to_ascii_lowercase().as_str(),
         "throttlingexception"
             | "modelnotreadyexception"
             | "serviceunavailableexception"
@@ -96,9 +84,7 @@ impl EventStream {
     /// Feeds one body chunk; every frame it completes is verified and returned
     /// in order. A fault fails the stream: nothing of that frame is parsed.
     pub(super) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>> {
-        if self.failed {
-            return Err(framing("model stream corrupted"));
-        }
+        if self.failed { return Err(framing("model stream corrupted")); }
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
         while let Some(frame) = self.take() {
@@ -115,43 +101,28 @@ impl EventStream {
 
     /// At EOF: nothing may remain undecoded, so a partial frame is a truncation.
     pub(super) fn finish(&self) -> Result<()> {
-        if self.failed {
-            return Err(framing("model stream corrupted"));
-        }
-        if self.buffer.is_empty() {
-            Ok(())
-        } else {
-            Err(framing("truncated model stream"))
-        }
+        if self.failed { return Err(framing("model stream corrupted")); }
+        if self.buffer.is_empty() { Ok(()) } else { Err(framing("truncated model stream")) }
     }
 
     fn take(&mut self) -> Option<Result<Frame>> {
         let buffer = &self.buffer;
-        if buffer.len() < PRELUDE {
-            return None;
-        }
+        if buffer.len() < PRELUDE { return None; }
         let total = be32(&buffer[0..4]) as usize;
         let headers_len = be32(&buffer[4..8]) as usize;
         let prelude_crc = be32(&buffer[8..12]);
         if !(PRELUDE..=FRAME_LIMIT).contains(&total) {
             return Some(Err(framing("model stream frame out of bounds")));
         }
-        if headers_len == 0 {
-            return Some(Err(framing("model stream frame without headers")));
-        }
+        if headers_len == 0 { return Some(Err(framing("model stream frame without headers"))); }
         if headers_len > HEADERS_LIMIT.min(total - PRELUDE) {
             return Some(Err(framing("model stream headers too large")));
         }
         // Payload = total - prelude (12, CRC included) - headers - message CRC (4).
-        if total
-            .checked_sub(FRAME_MIN + headers_len)
-            .is_none()
-        {
+        if total.checked_sub(FRAME_MIN + headers_len).is_none() {
             return Some(Err(framing("model stream frame out of bounds")));
         }
-        if buffer.len() < total {
-            return None;
-        }
+        if buffer.len() < total { return None; }
         let rest = self.buffer.split_off(total);
         let frame = std::mem::replace(&mut self.buffer, rest);
         let mut crc = Crc::new();
@@ -170,9 +141,7 @@ impl EventStream {
     }
 }
 
-fn be32(bytes: &[u8]) -> u32 {
-    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
+fn be32(bytes: &[u8]) -> u32 { u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) }
 
 /// The routing headers, each seen at most once.
 #[derive(Default)]
@@ -203,9 +172,7 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    fn byte(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
+    fn byte(&mut self) -> Result<u8> { Ok(self.take(1)?[0]) }
 }
 
 /// Parses the headers strictly inside their declared length: a nonzero name
@@ -213,15 +180,10 @@ impl<'a> Cursor<'a> {
 /// Routing headers must be strings and may appear once; the others are skipped.
 fn decode(headers: &[u8], payload: &[u8]) -> Result<Frame> {
     let mut routing = Routing::default();
-    let mut cursor = Cursor {
-        bytes: headers,
-        at: 0,
-    };
+    let mut cursor = Cursor { bytes: headers, at: 0 };
     while cursor.at < headers.len() {
         let name_len = cursor.byte()? as usize;
-        if name_len == 0 {
-            return Err(framing("malformed model stream headers"));
-        }
+        if name_len == 0 { return Err(framing("malformed model stream headers")); }
         let name = std::str::from_utf8(cursor.take(name_len)?)
             .map_err(|_| framing("invalid UTF-8 in model stream headers"))?;
         // 0 true, 1 false, 2 byte, 3 short, 4 int, 5 long, 6 byte array,
@@ -239,8 +201,7 @@ fn decode(headers: &[u8], payload: &[u8]) -> Result<Frame> {
                 let low = cursor.byte()? as usize;
                 let value = cursor.take(high << 8 | low)?.to_vec();
                 if kind == 7 {
-                    std::str::from_utf8(&value)
-                        .map_err(|_| framing("invalid UTF-8 in model stream headers"))?;
+                    std::str::from_utf8(&value).map_err(|_| framing("invalid UTF-8 in model stream headers"))?;
                 }
                 (kind == 7).then_some(value)
             }
@@ -256,16 +217,11 @@ fn decode(headers: &[u8], payload: &[u8]) -> Result<Frame> {
                 "error-message" => &mut routing.error_message,
                 _ => return Err(framing("malformed model stream headers")),
             };
-            if slot.is_some() {
-                return Err(framing("duplicate model stream header"));
-            }
+            if slot.is_some() { return Err(framing("duplicate model stream header")); }
             let Some(text) = text else {
                 return Err(framing("malformed model stream headers"));
             };
-            *slot = Some(
-                String::from_utf8(text)
-                    .map_err(|_| framing("invalid UTF-8 in model stream headers"))?,
-            );
+            *slot = Some(String::from_utf8(text).map_err(|_| framing("invalid UTF-8 in model stream headers"))?);
         }
     }
     let kind = match routing.message_type.as_deref() {
@@ -292,34 +248,15 @@ fn decode(headers: &[u8], payload: &[u8]) -> Result<Frame> {
             if routing.event_type.as_deref().is_none_or(str::is_empty) {
                 return Err(framing("model stream event without event type"));
             }
-            Ok(Frame {
-                kind,
-                name: routing.event_type,
-                message: None,
-                payload,
-            })
+            Ok(Frame { kind, name: routing.event_type, message: None, payload })
         }
         Kind::Exception => {
-            if routing
-                .exception_type
-                .as_deref()
-                .is_none_or(str::is_empty)
-            {
+            if routing.exception_type.as_deref().is_none_or(str::is_empty) {
                 return Err(framing("model stream exception without type"));
             }
-            Ok(Frame {
-                kind,
-                name: routing.exception_type,
-                message: None,
-                payload,
-            })
+            Ok(Frame { kind, name: routing.exception_type, message: None, payload })
         }
-        Kind::Error => Ok(Frame {
-            kind,
-            name: routing.error_code,
-            message: routing.error_message,
-            payload,
-        }),
+        Kind::Error => Ok(Frame { kind, name: routing.error_code, message: routing.error_message, payload }),
     }
 }
 

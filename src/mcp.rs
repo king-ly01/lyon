@@ -524,7 +524,35 @@ fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> 
 }
 
 pub(crate) fn describe(data: &[u8], registry: Option<&Registry>) -> crate::Result<String> {
-    let rows = rows(data, registry)?;
+    render_rows(rows(data, registry)?, registry)
+}
+
+pub(crate) fn doctor(data: &[u8], registry: &Registry) -> crate::Result<String> {
+    let mut report = rows(data, Some(registry))?;
+    for row in &mut report {
+        if row.enabled != Some(true) { continue; }
+        let server = registry.servers.iter().find(|s| s.config.name == row.name);
+        let status = &mut row.status;
+        if let Some(server) = server {
+            if let Some(Session { connection: Connection::Http(client), .. }) = &server.session
+                && client.saw_sse {
+                *status = status.replacen("HTTP", "HTTP/sse", 1);
+            }
+            status.push_str(" · ✓ OK");
+            if row.tools.is_empty() { status.push_str(" · tools/list: 0"); }
+        } else {
+            let hint = if status.starts_with("HTTP") {
+                crate::t!("检查 URL、网络和认证环境变量")
+            } else {
+                crate::t!("检查命令、参数和 PATH")
+            };
+            status.push_str(&format!(" · ✗ tools/list: 0 · {hint} → /mcp doctor"));
+        }
+    }
+    render_rows(report, Some(registry))
+}
+
+fn render_rows(rows: Vec<McpRow>, registry: Option<&Registry>) -> crate::Result<String> {
     let mut lines = rows
         .iter()
         .map(|row| format!("{} · {}", row.name, row.status))
@@ -823,7 +851,7 @@ impl Session {
                 None
             }
             Connection::Http(remote) => {
-                Some(http::Messages::new(remote.post(&message).await?, limit)?)
+                Some(http::Messages::new(remote.post(&message).await?, limit, remote)?)
             }
         };
         let mut remaining = limit;
@@ -3342,6 +3370,10 @@ for line in sys.stdin:
             ["MCP server 'broken': could not be started (NotFound)"]
         );
         let data = std::fs::read(&path).unwrap();
+        let health = doctor(&data, &registry).unwrap();
+        assert!(health.contains("bare · stdio · 未提供工具 · ✓ OK · tools/list: 0"));
+        assert!(health.contains("✗ tools/list: 0") && health.contains("PATH"));
+        assert!(!health.contains("secret-fixture"));
         let text = describe(&data, Some(&registry)).unwrap();
         assert_eq!(
             text,

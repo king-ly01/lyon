@@ -15,6 +15,8 @@ use tokio::sync::mpsc::Sender;
 mod anthropic;
 mod azure;
 mod bedrock;
+mod capabilities;
+pub(crate) use capabilities::{ModelCapabilities, detect_capabilities};
 mod eventstream;
 mod gemini;
 mod history;
@@ -99,14 +101,8 @@ impl Usage {
             .or_else(|| value["output_tokens_details"]["reasoning_tokens"].as_u64())
             .unwrap_or(0);
         Some(Self {
-            prompt: value["prompt_tokens"]
-                .as_u64()
-                .or_else(|| value["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: value["completion_tokens"]
-                .as_u64()
-                .or_else(|| value["output_tokens"].as_u64())
-                .unwrap_or(0),
+            prompt: value["prompt_tokens"].as_u64().or_else(|| value["input_tokens"].as_u64()).unwrap_or(0),
+            completion: value["completion_tokens"].as_u64().or_else(|| value["output_tokens"].as_u64()).unwrap_or(0),
             total: value["total_tokens"].as_u64().unwrap_or(0),
             cached,
             reasoning,
@@ -115,24 +111,15 @@ impl Usage {
 
     /// The reported total, or the sum of the parts when the provider omitted it.
     pub fn total(&self) -> u64 {
-        if self.total != 0 {
-            self.total
-        } else {
-            self.prompt.saturating_add(self.completion)
-        }
+        if self.total != 0 { self.total } else { self.prompt.saturating_add(self.completion) }
     }
 
-    pub fn is_zero(&self) -> bool {
-        self.prompt == 0 && self.completion == 0 && self.total == 0
-    }
+    pub fn is_zero(&self) -> bool { self.prompt == 0 && self.completion == 0 && self.total == 0 }
 
     pub fn to_json(self) -> Value {
         let uncached = self.prompt.saturating_sub(self.cached);
-        let hit_pct = if self.prompt > 0 {
-            ((self.cached as f64) * 1000.0 / (self.prompt as f64)).round() / 10.0
-        } else {
-            0.0
-        };
+        let hit_pct =
+            if self.prompt > 0 { ((self.cached as f64) * 1000.0 / (self.prompt as f64)).round() / 10.0 } else { 0.0 };
         json!({
             "prompt_tokens": self.prompt,
             "cached_tokens": self.cached,
@@ -170,12 +157,7 @@ impl HttpError {
     /// (after the last `#`) or the `x-amzn-errortype` header, also when the body is
     /// not JSON; anything else yields neither message nor code.
     fn parse(status: u16, error_type: Option<&str>, body: &[u8]) -> Self {
-        let mut error = Self {
-            status,
-            message: None,
-            code: None,
-            retryable: None,
-        };
+        let mut error = Self { status, message: None, code: None, retryable: None };
         let header = error_type.map(aws_code).filter(|code| !code.is_empty());
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
             error.code = header;
@@ -184,10 +166,7 @@ impl HttpError {
         match value.get("error") {
             Some(Value::String(text)) => error.message = Some(text.clone()),
             Some(Value::Object(fields)) => {
-                error.message = fields
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                error.message = fields.get("message").and_then(Value::as_str).map(str::to_owned);
                 error.code = match fields.get("code") {
                     Some(Value::String(code)) => Some(code.clone()),
                     Some(Value::Number(code)) => Some(code.to_string()),
@@ -206,11 +185,7 @@ impl HttpError {
             }
             _ => {
                 // The AWS shape: a top-level message, the type wherever it is named.
-                error.code = value
-                    .get("__type")
-                    .and_then(Value::as_str)
-                    .map(aws_code)
-                    .or(header);
+                error.code = value.get("__type").and_then(Value::as_str).map(aws_code).or(header);
                 error.message = value.get("message").and_then(Value::as_str).map(str::to_owned);
             }
         }
@@ -235,9 +210,7 @@ impl HttpError {
                 let raw = secrets.redact(&crate::progress::redact(message, key));
                 let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
                 clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-                if let Some(folded) = folded.as_deref() {
-                    clean = clean.replace(folded, "[redacted]");
-                }
+                if let Some(folded) = folded.as_deref() { clean = clean.replace(folded, "[redacted]"); }
                 clean
             })
             // Judged on the whole text, before it is shortened: a credential that would be
@@ -255,15 +228,11 @@ impl HttpError {
         let code = self.code.as_deref().filter(|code| {
             !code.is_empty()
                 && code.len() <= ERROR_CODE
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                && code.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
                 && !crate::progress::credential_bearing(code, key)
         });
         let text = match (message, code) {
-            (Some(message), Some(code)) => {
-                format!("model HTTP {}: {message} ({code})", self.status)
-            }
+            (Some(message), Some(code)) => { format!("model HTTP {}: {message} ({code})", self.status) }
             (Some(message), None) => format!("model HTTP {}: {message}", self.status),
             (None, Some(code)) => format!("model HTTP {}: {code}", self.status),
             (None, None) => format!("model HTTP status {}", self.status),
@@ -276,16 +245,13 @@ impl HttpError {
                 "{}；上游配额或账号受限，请用 /models 切换备用模型"
             };
             crate::i18n::render(hint, &[&text], &[])
-        } else {
-            text
-        }
+        } else { text }
     }
 
     /// A non-transient quota or account refusal from the upstream: the same key is
     /// final even when it arrives with 429 or 503, so retrying only delays the reply.
     fn quota_restricted(&self) -> bool {
-        self.code.as_deref().is_some_and(quota_signal)
-            || self.message.as_deref().is_some_and(quota_signal)
+        self.code.as_deref().is_some_and(quota_signal) || self.message.as_deref().is_some_and(quota_signal)
     }
 
     /// Whether another attempt of the same request can succeed: the rate-limiting and
@@ -305,12 +271,9 @@ impl HttpError {
                     | "RESOURCE_EXHAUSTED"
             )
         );
-        let aws = self
-            .code
-            .as_deref()
-            .is_some_and(eventstream::retryable);
-        let by_status = matches!(self.status, 429 | 502 | 503 | 504 | 529)
-            && (self.retryable != Some(false) || rate_limited);
+        let aws = self.code.as_deref().is_some_and(eventstream::retryable);
+        let by_status =
+            matches!(self.status, 429 | 502 | 503 | 504 | 529) && (self.retryable != Some(false) || rate_limited);
         (aws || by_status) && !self.quota_restricted()
     }
 }
@@ -353,9 +316,7 @@ pub(crate) fn set_print_mode(print: bool) {
     PRINT_MODE.store(print, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn print_mode() -> bool {
-    PRINT_MODE.load(std::sync::atomic::Ordering::Relaxed)
-}
+fn print_mode() -> bool { PRINT_MODE.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// Why a failed turn may move on to the next fallback model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,10 +342,7 @@ fn send_error(error: reqwest::Error, idle: Duration) -> String {
     match (error.is_connect(), error.is_timeout()) {
         (true, true) => CONNECT_TIMEOUT.to_owned(),
         (true, false) => CONNECT_FAILED.to_owned(),
-        (false, true) => format!(
-            "{HEADER_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)",
-            idle.as_secs()
-        ),
+        (false, true) => format!("{HEADER_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)", idle.as_secs()),
         (false, false) => REQUEST_FAILED.to_owned(),
     }
 }
@@ -450,9 +408,7 @@ pub(crate) struct FirstDelta {
 }
 
 impl fmt::Display for FirstDelta {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.text) }
 }
 
 impl std::error::Error for FirstDelta {}
@@ -460,10 +416,7 @@ impl std::error::Error for FirstDelta {}
 /// A body that ended with nothing decoded: worth another attempt, and reported as a
 /// truncated stream if they all end this way.
 fn truncated_before_output() -> FirstDelta {
-    FirstDelta {
-        text: "truncated model stream".to_owned(),
-        timeout: false,
-    }
+    FirstDelta { text: "truncated model stream".to_owned(), timeout: false }
 }
 
 #[derive(Clone)]
@@ -496,54 +449,11 @@ pub struct Model {
     pub(crate) plan: bool,
 }
 
-/// Estimates the real context window (in tokens) of a model from its identifier
-/// so UI gauges reflect actual window capacity instead of byte heuristics.
-pub(crate) fn model_context_window(name: &str) -> u64 {
-    let n = name.trim().to_ascii_lowercase();
-    if n.contains("gemini-3")
-        || n.contains("gemini-2.5")
-        || n.contains("gemini-2.0")
-        || n.contains("gemini-1.5")
-        || n.contains("gpt-4.1")
-        || n.contains("qwen3-coder")
-    {
-        1_000_000
-    } else if n.contains("gpt-6")
-        || n.contains("astra")
-        || n.contains("gpt-5")
-    {
-        400_000
-    } else if n.contains("claude-")
-        || n.contains("o3")
-        || n.contains("o4-")
-        || n.contains("o1")
-        || n.contains("glm-5")
-        || n.contains("kimi-k2")
-    {
-        200_000
-    } else if n.contains("deepseek")
-        || n.contains("gpt-4o")
-        || n.contains("gpt-4-turbo")
-        || n.contains("glm-4")
-        || n.contains("qwen")
-        || n.contains("llama-3")
-        || n.contains("mistral")
-    {
-        128_000
-    } else if n.contains("gpt-4") {
-        128_000
-    } else {
-        128_000
-    }
-}
-
 /// A native protocol that refuses to run without a credential was configured without one.
 const MISSING_CREDENTIAL: &str = "this model protocol requires an API key";
 
 impl Model {
-    pub(crate) fn diagnostic_name(&self) -> String {
-        diagnostic_id(&self.name, self.key.as_deref())
-    }
+    pub(crate) fn diagnostic_name(&self) -> String { diagnostic_id(&self.name, self.key.as_deref()) }
 
     pub(crate) fn diagnostic_profile(&self) -> String {
         diagnostic_id(self.profile.as_deref().unwrap_or_default(), self.key.as_deref())
@@ -553,13 +463,9 @@ impl Model {
     /// answered 404/405. Only Responses has that fallback; a native protocol or an
     /// Azure route never changes codec behind the user's back.
     pub(crate) fn effective_api(&self) -> Api {
-        if self.api == Api::Responses
-            && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.api == Api::Responses && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed) {
             Api::Chat
-        } else {
-            self.api
-        }
+        } else { self.api }
     }
 
     /// Whether switching reasoning effort on this model preserves the provider's
@@ -569,63 +475,44 @@ impl Model {
         matches!(self.effective_api(), Api::Responses | Api::AzureResponses)
     }
 
-    /// Real context window capacity (in tokens) for this model, preferring any
-    /// profile-configured `num_ctx` before matching known model capacities.
-    pub(crate) fn context_window(&self) -> u64 {
-        if let Some(n) = self.options.num_ctx {
-            return u64::from(n);
-        }
-        model_context_window(&self.name)
+    pub(crate) fn capabilities(&self) -> ModelCapabilities {
+        let mut caps = detect_capabilities(self.api, &self.name);
+        if let Some(n) = self.options.num_ctx { caps.context_window = u64::from(n); }
+        caps
     }
+
+    pub(crate) fn context_window(&self) -> u64 { self.capabilities().context_window }
 
     pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
         self.url == other.url && self.api == other.api && self.effective_api() == other.effective_api()
     }
 
-    pub(crate) fn origin(&self) -> String {
-        self.url.origin().ascii_serialization()
-    }
+    pub(crate) fn origin(&self) -> String { self.url.origin().ascii_serialization() }
 
     /// The version the route asks for (Azure), as configured or defaulted.
-    pub(crate) fn api_version(&self) -> Option<String> {
-        self.options.api_version.clone()
-    }
+    pub(crate) fn api_version(&self) -> Option<String> { self.options.api_version.clone() }
 
     /// The region the route is bound to (Bedrock).
-    pub(crate) fn region(&self) -> Option<String> {
-        self.options.region.clone()
-    }
+    pub(crate) fn region(&self) -> Option<String> { self.options.region.clone() }
 
-    pub(crate) fn options(&self) -> &Options {
-        &self.options
-    }
+    pub(crate) fn options(&self) -> &Options { &self.options }
 
     /// The protocol the given base and model speak when nothing pins one.
     pub(crate) fn auto_api(&self) -> Api {
-        reqwest::Url::parse(&self.given)
-            .map(|url| Api::detect(&url, &self.name))
-            .unwrap_or(Api::Chat)
+        reqwest::Url::parse(&self.given).map(|url| Api::detect(&url, &self.name)).unwrap_or(Api::Chat)
     }
 
     /// How the route authenticates, as the runtime reports it.
     pub(crate) fn auth_mode(&self) -> &'static str {
-        self.route(self.api)
-            .map(|route| route.auth.label())
-            .unwrap_or("auto")
+        self.route(self.api).map(|route| route.auth.label()).unwrap_or("auto")
     }
 
     pub(crate) fn override_base(&self, base: &str) -> Result<Self> {
         if self.key.is_some() && wire::root(self.api, base)?.origin() != self.url.origin() {
             return Err("cannot send a profile credential to a different origin; configure a separate profile".into());
         }
-        let mut replacement = Self::configure_with(
-            base,
-            self.key.clone(),
-            &self.name,
-            false,
-            self.api,
-            self.options.clone(),
-        )?;
+        let mut replacement =
+            Self::configure_with(base, self.key.clone(), &self.name, false, self.api, self.options.clone())?;
         replacement.effort = self.effort;
         replacement.profile = self.profile.clone();
         Ok(replacement)
@@ -639,9 +526,7 @@ impl Model {
     /// the protocol does not use are dropped; a route that cannot be built is an error
     /// and leaves the model unchanged.
     pub(crate) fn set_api(&mut self, api: Api) -> Result<()> {
-        if self.api == api {
-            return Ok(());
-        }
+        if self.api == api { return Ok(()); }
         let replacement = self.reconfigure(api, self.options.clone())?;
         *self = replacement;
         Ok(())
@@ -650,14 +535,7 @@ impl Model {
     /// The same model, profile and credential speaking `api` with `options`: what a
     /// protocol switch or a re-resolved profile is built from.
     pub(crate) fn reconfigure(&self, api: Api, options: Options) -> Result<Self> {
-        let mut model = Self::configure_with(
-            self.base.as_str(),
-            self.key.clone(),
-            &self.name,
-            self.no_proxy,
-            api,
-            options,
-        )?;
+        let mut model = Self::configure_with(self.base.as_str(), self.key.clone(), &self.name, self.no_proxy, api, options)?;
         model.profile = self.profile.clone();
         model.project = self.project.clone();
         model.cache_key = self.cache_key.clone();
@@ -677,13 +555,7 @@ impl Model {
         Self::configure(base, key, name, true, Api::Chat)
     }
 
-    pub(crate) fn configure(
-        base: &str,
-        key: Option<String>,
-        name: &str,
-        no_proxy: bool,
-        api: Api,
-    ) -> Result<Self> {
+    pub(crate) fn configure(base: &str, key: Option<String>, name: &str, no_proxy: bool, api: Api) -> Result<Self> {
         Self::configure_with(base, key, name, no_proxy, api, Options::default())
     }
 
@@ -698,9 +570,7 @@ impl Model {
         api: Api,
         options: Options,
     ) -> Result<Self> {
-        if name.trim().is_empty() {
-            return Err("invalid model configuration".into());
-        }
+        if name.trim().is_empty() { return Err("invalid model configuration".into()); }
         let options = options.retain(api)?;
         let root = wire::root(api, base)?;
         // Bedrock always carries a credential: a bound key, the ambient bearer
@@ -708,8 +578,7 @@ impl Model {
         require_tls(&root, key.is_some() || api == Api::Bedrock)?;
         wire::check_access(api, &root, &options, key.as_deref())?;
         let url = wire::route(api, &root, name, &options, key.as_deref())?.url;
-        let idle_read_timeout =
-            parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
+        let idle_read_timeout = parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
         let client = build_streaming_client(&url, key.is_some(), no_proxy, idle_read_timeout)?;
         Ok(Self {
             api,
@@ -753,20 +622,14 @@ impl Model {
     }
 
     pub async fn list_models(base: &str, key: Option<&str>, no_proxy: bool) -> Result<Vec<String>> {
-        Self::discover_models(base, key, no_proxy)
-            .await
-            .map(|(models, _)| models)
+        Self::discover_models(base, key, no_proxy).await.map(|(models, _)| models)
     }
 
     /// The models of the endpoint and the base they belong to. A base without a path
     /// (`https://host`) whose `/models` answers 404 is asked again at `/v1/models`, and
     /// `<base>/v1` is then the base returned; every other base is returned as given. When
     /// the second request fails as well, the error is the first answer's.
-    pub async fn discover_models(
-        base: &str,
-        key: Option<&str>,
-        no_proxy: bool,
-    ) -> Result<(Vec<String>, String)> {
+    pub async fn discover_models(base: &str, key: Option<&str>, no_proxy: bool) -> Result<(Vec<String>, String)> {
         Self::discover_with(Api::Chat, base, key, no_proxy, &Options::default()).await
     }
 
@@ -782,9 +645,7 @@ impl Model {
     ) -> Result<(Vec<String>, String)> {
         // A protocol without a listing says so before anything is checked or sent:
         // Azure and Bedrock models are entered by hand.
-        if !api.listable() {
-            return Err(wire::UNSUPPORTED_LIST.into());
-        }
+        if !api.listable() { return Err(wire::UNSUPPORTED_LIST.into()); }
         if !api.legacy_codec() {
             return Self::discover_native(api, base, key, no_proxy, options).await;
         }
@@ -798,15 +659,10 @@ impl Model {
             Err(first) => first,
         };
         let bare = url.path() == "/" && matches!(first.downcast_ref::<Status>(), Some(Status(404)));
-        if !bare {
-            return Err(first);
-        }
+        if !bare { return Err(first); }
         let mut v1 = url.clone();
         v1.set_path("/v1");
-        Self::get_models(&client, models_url(&v1), key)
-            .await
-            .map(|models| (models, format!("{base}/v1")))
-            .or(Err(first))
+        Self::get_models(&client, models_url(&v1), key).await.map(|models| (models, format!("{base}/v1"))).or(Err(first))
     }
 
     /// Walks a native listing page by page: the protocol's headers on every request,
@@ -822,11 +678,8 @@ impl Model {
         let options = options.clone().retain(api)?;
         let root = wire::root(api, base)?;
         require_tls(&root, key.is_some() || api == Api::Bedrock)?;
-        if api.requires_key() && key.is_none() {
-            return Err(MISSING_CREDENTIAL.into());
-        }
-        let mut url =
-            wire::models_route(api, &root).ok_or_else(|| wire::UNSUPPORTED_LIST.to_owned())?;
+        if api.requires_key() && key.is_none() { return Err(MISSING_CREDENTIAL.into()); }
+        let mut url = wire::models_route(api, &root).ok_or_else(|| wire::UNSUPPORTED_LIST.to_owned())?;
         let route = wire::route(api, &root, "models", &options, key.as_deref())?;
         let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
         let mut ids: Vec<String> = Vec::new();
@@ -840,27 +693,19 @@ impl Model {
                 _ => return Err(wire::UNSUPPORTED_LIST.into()),
             };
             for id in page {
-                if ids.len() >= 512 {
-                    break;
-                }
-                if key.is_none_or(|secret| !id.contains(secret)) && !ids.contains(&id) {
-                    ids.push(id);
-                }
+                if ids.len() >= 512 { break; }
+                if key.is_none_or(|secret| !id.contains(secret)) && !ids.contains(&id) { ids.push(id); }
             }
             match (api, next) {
                 (Api::Anthropic, Some(last)) => {
                     url.query_pairs_mut().clear().append_pair("after_id", &last);
                 }
                 (Api::Gemini, Some(token)) => {
-                    url.query_pairs_mut()
-                        .clear()
-                        .append_pair("pageToken", &token);
+                    url.query_pairs_mut().clear().append_pair("pageToken", &token);
                 }
                 (_, _) => break,
             }
-            if ids.len() >= 512 {
-                break;
-            }
+            if ids.len() >= 512 { break; }
         }
         ids.sort();
         Ok((ids, wire::normalized_root(&root)))
@@ -877,25 +722,15 @@ impl Model {
     ) -> Result<Vec<u8>> {
         // A listing is a JSON document whatever the inference route streams.
         let mut headers = route.headers(key)?;
-        headers.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static(wire::JSON),
-        );
-        let response = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
-                } else {
-                    "model list request failed".to_owned()
-                }
-            })?;
-        if !response.status().is_success() {
-            return Err(Status(response.status().as_u16()).into());
-        }
+        headers.insert(reqwest::header::ACCEPT, reqwest::header::HeaderValue::from_static(wire::JSON));
+        let response = client.get(url).headers(headers).send().await.map_err(|error| {
+            if error.is_timeout() {
+                format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
+            } else {
+                "model list request failed".to_owned()
+            }
+        })?;
+        if !response.status().is_success() { return Err(Status(response.status().as_u16()).into()); }
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -920,9 +755,7 @@ impl Model {
     /// that is not 2xx is [`Status`].
     async fn get_models(client: &Client, url: Url, key: Option<&str>) -> Result<Vec<String>> {
         let mut request = client.get(url);
-        if let Some(key) = key {
-            request = request.bearer_auth(key);
-        }
+        if let Some(key) = key { request = request.bearer_auth(key); }
         let response = request.send().await.map_err(|error| {
             if error.is_timeout() {
                 format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
@@ -930,9 +763,7 @@ impl Model {
                 "model list request failed".to_owned()
             }
         })?;
-        if !response.status().is_success() {
-            return Err(Status(response.status().as_u16()).into());
-        }
+        if !response.status().is_success() { return Err(Status(response.status().as_u16()).into()); }
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -948,8 +779,7 @@ impl Model {
             }
             body.extend_from_slice(&chunk);
         }
-        let value: Value =
-            serde_json::from_slice(&body).map_err(|_| "invalid model list response")?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid model list response")?;
         if let Some(err_val) = value.get("error").filter(|v| !v.is_null()) {
             let msg = err_val
                 .get("message")
@@ -965,9 +795,7 @@ impl Model {
                 None => Err("model returned an error".into()),
             };
         }
-        let data = value["data"]
-            .as_array()
-            .ok_or("invalid model list response")?;
+        let data = value["data"].as_array().ok_or("invalid model list response")?;
         let mut ids: Vec<String> = data
             .iter()
             .filter_map(|item| item["id"].as_str())
@@ -979,15 +807,8 @@ impl Model {
         Ok(ids)
     }
 
-    pub async fn complete(
-        &self,
-        messages: &[Value],
-        tools: &[Value],
-        tx: &Sender<Event>,
-    ) -> Result<Value> {
-        self.complete_with_usage(messages, tools, tx)
-            .await
-            .map(|(message, _)| message)
+    pub async fn complete(&self, messages: &[Value], tools: &[Value], tx: &Sender<Event>) -> Result<Value> {
+        self.complete_with_usage(messages, tools, tx).await.map(|(message, _)| message)
     }
 
     /// `complete`, also reporting the token usage the provider returned (zero when none).
@@ -996,9 +817,7 @@ impl Model {
         messages: &[Value],
         tools: &[Value],
         tx: &Sender<Event>,
-    ) -> Result<(Value, Usage)> {
-        self.complete_with_hint(messages, tools, tx, None).await
-    }
+    ) -> Result<(Value, Usage)> { self.complete_with_hint(messages, tools, tx, None).await }
 
     /// Shared transport for normal turns and the isolated image probe.
     pub(crate) async fn complete_with_hint(
@@ -1031,14 +850,10 @@ impl Model {
                 obj.remove("lyon_interruption");
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
-                if legacy {
-                    obj.remove("lyon_native");
-                }
+                if legacy { obj.remove("lyon_native"); }
             }
         }
-        if let Some(content) = hint {
-            history.push(json!({"role":"user", "content":content}));
-        }
+        if let Some(content) = hint { history.push(json!({"role":"user", "content":content})); }
         if !self.project.is_empty() {
             history.insert(0, json!({"role":"system", "content":self.project}));
         }
@@ -1046,9 +861,7 @@ impl Model {
             history.insert(0,json!({"role":"system", "content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
         let key = self.key.as_deref();
-        if self.api.requires_key() && key.is_none() {
-            return Err(MISSING_CREDENTIAL.into());
-        }
+        if self.api.requires_key() && key.is_none() { return Err(MISSING_CREDENTIAL.into()); }
         // Every secret the attempts carry: the key, plus the Bearer token or the
         // SigV4 credentials of each attempt as they are resolved.
         let mut secrets = wire::Secrets::new(key);
@@ -1083,9 +896,7 @@ impl Model {
                     if self.effort != crate::Effort::None {
                         body["reasoning_effort"] = json!(crate::label(self.effort));
                     }
-                    if !tools.is_empty() {
-                        body["tools"] = json!(tools);
-                    }
+                    if !tools.is_empty() { body["tools"] = json!(tools); }
                     Ok(azure::body(api, &body))
                 }
                 Api::Responses | Api::AzureResponses => {
@@ -1098,55 +909,19 @@ impl Model {
         // A native protocol projects the augmented history once; the projection is
         // rebuilt from that same history for every attempt and after any switch.
         let native_body = |api: Api, body: &Value| -> Result<Value> {
-            let groups =
-                history::canonical(body["messages"].as_array().ok_or("invalid model input")?)?;
-            let probe_tokens = body
-                .get("max_tokens")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok());
+            let groups = history::canonical(body["messages"].as_array().ok_or("invalid model input")?)?;
+            let probe_tokens = body.get("max_tokens").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             match api {
-                Api::Anthropic => anthropic::encode(
-                    &self.name,
-                    &groups,
-                    tools,
-                    self.effort,
-                    &self.options,
-                    &source,
-                ),
-                Api::Gemini => gemini::encode(
-                    &self.name,
-                    &groups,
-                    tools,
-                    self.effort,
-                    &self.options,
-                    &source,
-                ),
-                Api::Ollama => ollama::encode(
-                    &self.name,
-                    &groups,
-                    tools,
-                    self.effort,
-                    &self.options,
-                    probe_tokens,
-                ),
-                Api::Bedrock => bedrock::encode(
-                    &self.name,
-                    &groups,
-                    tools,
-                    self.effort,
-                    &self.options,
-                    &source,
-                ),
+                Api::Anthropic => anthropic::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
+                Api::Gemini => gemini::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
+                Api::Ollama => ollama::encode(&self.name, &groups, tools, self.effort, &self.options, probe_tokens),
+                Api::Bedrock => bedrock::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
                 _ => unreachable!("native body on an OpenAI codec"),
             }
         };
         let ids = history::Ids::new(api, history);
         let mut fallback_base = (api == Api::Responses).then(|| base_body.clone());
-        let mut body = if legacy {
-            build_body(api, base_body)?
-        } else {
-            native_body(api, &base_body)?
-        };
+        let mut body = if legacy { build_body(api, base_body)? } else { native_body(api, &base_body)? };
         let retry_limit = parse_max_retries(std::env::var("LYON_MAX_RETRIES").ok().as_deref());
         let mut requested;
         let mut attempt = 0;
@@ -1158,23 +933,14 @@ impl Model {
             // estimate back, a reply replaces it with the usage the provider reported.
             let bytes = serde_json::to_vec(&body)?;
             let estimate = bytes.len() as u64 / 3 + OUTPUT_RESERVE;
-            let reservation = self
-                .budget
-                .as_ref()
-                .map(|budget| budget.request(estimate))
-                .transpose()?;
+            let reservation = self.budget.as_ref().map(|budget| budget.request(estimate)).transpose()?;
             requested = std::time::Instant::now();
             // A key that is not a header value never leaves: the request fails as
             // unsent, the way the legacy codecs always did. A credential fault of
             // its own (a missing AWS pair, a region) is reported as what it is.
-            let headers = wire::attempt_headers(&route, &url, &bytes, key, &mut secrets)
-                .map_err(|error| {
-                    if error.is::<wire::InvalidHeader>() {
-                        REQUEST_FAILED.to_owned()
-                    } else {
-                        error.to_string()
-                    }
-                })?;
+            let headers = wire::attempt_headers(&route, &url, &bytes, key, &mut secrets).map_err(|error| {
+                if error.is::<wire::InvalidHeader>() { REQUEST_FAILED.to_owned() } else { error.to_string() }
+            })?;
             let request = self.client.post(url.clone()).headers(headers).body(bytes);
             let response = match request.send().await {
                 Ok(response) => response,
@@ -1183,13 +949,9 @@ impl Model {
                     let text = send_error(error, self.idle_read_timeout);
                     if retryable && attempt < retry_limit {
                         slots.clear();
-                        tx.send(Event::Retry {
-                            attempt: attempt + 1,
-                            max: retry_limit,
-                            reason: text,
-                        })
-                        .await
-                        .map_err(|_| "model output receiver closed")?;
+                        tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text })
+                            .await
+                            .map_err(|_| "model output receiver closed")?;
                         tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
                         attempt += 1;
                         continue;
@@ -1199,28 +961,16 @@ impl Model {
             };
             let status = response.status();
             if status.is_success() {
-                if fell_back {
-                    self.api_fallback
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                if fell_back { self.api_fallback.store(true, std::sync::atomic::Ordering::Relaxed); }
                 // The body is read here, inside the retry loop: a 200 whose stream fails or
                 // ends before the model produced anything is worth another attempt, exactly
                 // like a request that never got its headers.
                 let result = if legacy {
-                    self.read_response(response, api.codec(), key, requested, tx)
-                        .await
+                    self.read_response(response, api.codec(), key, requested, tx).await
                 } else {
                     async {
-                        let reply = wire::read_native(
-                            response,
-                            &route,
-                            &secrets,
-                            ids.clone(),
-                            self.progress,
-                            requested,
-                            tx,
-                        )
-                        .await?;
+                        let reply =
+                            wire::read_native(response, &route, &secrets, ids.clone(), self.progress, requested, tx).await?;
                         let mut message = reply.message;
                         if !reply.parts.is_empty() {
                             message["lyon_native"] = wire::envelope(api, &source, &reply.parts)?;
@@ -1229,35 +979,22 @@ impl Model {
                     }
                     .await
                 };
-                let first = result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.downcast_ref::<FirstDelta>())
-                    .cloned();
+                let first = result.as_ref().err().and_then(|error| error.downcast_ref::<FirstDelta>()).cloned();
                 let Some(first) = first else {
                     let (message, usage) = result?;
-                    if let Some(reservation) = reservation {
-                        reservation.settle(usage.total());
-                    }
+                    if let Some(reservation) = reservation { reservation.settle(usage.total()); }
                     return Ok((message, usage));
                 };
                 let text = if first.timeout {
-                    format!(
-                        "{STREAM_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)",
-                        self.idle_read_timeout.as_secs()
-                    )
+                    format!("{STREAM_TIMEOUT} ({}s; try increasing LYON_MODEL_IDLE_SECS)", self.idle_read_timeout.as_secs())
                 } else {
                     first.text.to_owned()
                 };
                 slots.clear();
                 if attempt < retry_limit {
-                    tx.send(Event::Retry {
-                        attempt: attempt + 1,
-                        max: retry_limit,
-                        reason: text,
-                    })
-                    .await
-                    .map_err(|_| "model output receiver closed")?;
+                    tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text })
+                        .await
+                        .map_err(|_| "model output receiver closed")?;
                     tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
                     attempt += 1;
                     continue;
@@ -1285,25 +1022,14 @@ impl Model {
                 continue;
             }
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            let error_type = response
-                .headers()
-                .get("x-amzn-errortype")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let error = HttpError::parse(
-                status.as_u16(),
-                error_type.as_deref(),
-                &error_body(response).await,
-            );
+            let error_type =
+                response.headers().get("x-amzn-errortype").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &error_body(response).await);
             let text = error.text(key, &secrets);
             if error.transient() && attempt < retry_limit {
-                tx.send(Event::Retry {
-                    attempt: attempt + 1,
-                    max: retry_limit,
-                    reason: text.clone(),
-                })
-                .await
-                .map_err(|_| "model output receiver closed")?;
+                tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text.clone() })
+                    .await
+                    .map_err(|_| "model output receiver closed")?;
                 let wait = retry_delay(
                     retry_after.as_ref().and_then(|v| v.to_str().ok()),
                     SystemTime::now(),
@@ -1346,37 +1072,25 @@ impl Model {
         let mut decoder = Decoder {
             api,
             credential: key,
-            thought: self
-                .progress
-                .map(|visible| Thought::new(visible, requested)),
+            thought: self.progress.map(|visible| Thought::new(visible, requested)),
             ..Decoder::default()
         };
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => {
-                    if decoder.emitted {
-                        return Err("model response interrupted".into());
-                    }
+                    if decoder.emitted { return Err("model response interrupted".into()); }
                     // Never formatted: the transport error can include the request URL.
                     let timeout = error.is_timeout();
                     return Err(FirstDelta {
-                        text: if timeout {
-                            STREAM_TIMEOUT.to_owned()
-                        } else {
-                            "model response interrupted".to_owned()
-                        },
+                        text: if timeout { STREAM_TIMEOUT.to_owned() } else { "model response interrupted".to_owned() },
                         timeout,
                     }
                     .into());
                 }
             };
-            total = total
-                .checked_add(chunk.len())
-                .ok_or("model response too large")?;
-            if total > LIMIT {
-                return Err("model response too large".into());
-            }
+            total = total.checked_add(chunk.len()).ok_or("model response too large")?;
+            if total > LIMIT { return Err("model response too large".into()); }
             if is_json {
                 buffer.extend_from_slice(&chunk);
                 continue;
@@ -1384,9 +1098,7 @@ impl Model {
             let mut rest = chunk.as_ref();
             if pending_cr {
                 pending_cr = false;
-                if let Some(after_lf) = rest.strip_prefix(b"\n") {
-                    rest = after_lf;
-                }
+                if let Some(after_lf) = rest.strip_prefix(b"\n") { rest = after_lf; }
             }
             while !rest.is_empty() {
                 match rest.iter().position(|&byte| byte == b'\n' || byte == b'\r') {
@@ -1404,9 +1116,7 @@ impl Model {
                         if sep == b'\r' {
                             if let Some(after_lf) = rest.strip_prefix(b"\n") {
                                 rest = after_lf;
-                            } else if rest.is_empty() {
-                                pending_cr = true;
-                            }
+                            } else if rest.is_empty() { pending_cr = true; }
                         }
                     }
                     None => {
@@ -1428,8 +1138,7 @@ impl Model {
                 // A 200 that closed without a body: nothing arrived to accept or reject.
                 return Err(truncated_before_output().into());
             }
-            let value: Value =
-                serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
+            let value: Value = serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
             if api == Api::Responses {
                 decoder.completed(&value, tx).await?;
                 let usage = decoder.usage.unwrap_or_default();
@@ -1439,16 +1148,10 @@ impl Model {
                 return Err("model returned an error".into());
             }
             let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
-            let choice = value
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .ok_or("missing model choice")?;
+            let choice =
+                value.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or("missing model choice")?;
             valid_finish(choice.get("finish_reason"))?;
-            let mut message = choice
-                .get("message")
-                .ok_or("missing assistant message")?
-                .clone();
+            let mut message = choice.get("message").ok_or("missing assistant message")?.clone();
             validate_message(&message, key)?;
             decoder.progress(&message, true, tx).await?;
             if let Some(obj) = message.as_object_mut() {
@@ -1461,18 +1164,12 @@ impl Model {
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
             }
-            if let Some(text) = message["content"].as_str() {
-                send_text(tx, text).await?;
-            }
+            if let Some(text) = message["content"].as_str() { send_text(tx, text).await?; }
             Ok((message, usage))
         } else {
-            if !buffer.is_empty() {
-                decoder.line(&buffer, tx).await?;
-            }
+            if !buffer.is_empty() { decoder.line(&buffer, tx).await?; }
             decoder.event(tx).await?;
-            if decoder.truncated() && !decoder.emitted {
-                return Err(truncated_before_output().into());
-            }
+            if decoder.truncated() && !decoder.emitted { return Err(truncated_before_output().into()); }
             let usage = decoder.usage.unwrap_or_default();
             decoder.finish().map(|message| (message, usage))
         }
@@ -1501,9 +1198,7 @@ fn models_url(base: &Url) -> Url {
 
 fn endpoint(base: &str) -> Result<Url> {
     let base = normalize_base(base);
-    if base.chars().any(char::is_control) {
-        return Err("invalid model base URL".into());
-    }
+    if base.chars().any(char::is_control) { return Err("invalid model base URL".into()); }
     let url = Url::parse(&base).map_err(|_| "invalid model base URL")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -1521,11 +1216,7 @@ fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
     if authenticated
         && url.scheme() != "https"
         && !url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
+            host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
         })
     {
         return Err("authenticated remote model endpoints require HTTPS".into());
@@ -1534,36 +1225,23 @@ fn require_tls(url: &Url, authenticated: bool) -> Result<()> {
 }
 
 fn parse_max_retries(value: Option<&str>) -> usize {
-    value
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n <= RETRY_LIMIT)
-        .unwrap_or(RETRY_LIMIT)
+    value.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n <= RETRY_LIMIT).unwrap_or(RETRY_LIMIT)
 }
 
 fn retry_delay(value: Option<&str>, now: SystemTime, backoff: Duration) -> Duration {
     let hint = value.map(str::trim).and_then(|s| {
-        if let Ok(secs) = s.parse::<u64>() {
-            return Some(Duration::from_secs(secs));
-        }
+        if let Ok(secs) = s.parse::<u64>() { return Some(Duration::from_secs(secs)); }
         httpdate::parse_http_date(s).ok()?.duration_since(now).ok()
     });
     backoff.max(hint.unwrap_or_default().min(Duration::from_secs(30)))
 }
 
 fn parse_idle_timeout(value: Option<&str>) -> Duration {
-    let secs = value
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|n| (1..=3600).contains(n))
-        .unwrap_or(300);
+    let secs = value.and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| (1..=3600).contains(n)).unwrap_or(300);
     Duration::from_secs(secs)
 }
 
-fn build_streaming_client(
-    url: &Url,
-    authenticated: bool,
-    no_proxy: bool,
-    idle_read_timeout: Duration,
-) -> Result<Client> {
+fn build_streaming_client(url: &Url, authenticated: bool, no_proxy: bool, idle_read_timeout: Duration) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .tcp_nodelay(true)
@@ -1572,20 +1250,11 @@ fn build_streaming_client(
         .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(idle_read_timeout);
-    if no_proxy || (authenticated && url.scheme() == "http") {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|_| "could not initialize model client".into())
+    if no_proxy || (authenticated && url.scheme() == "http") { builder = builder.no_proxy(); }
+    builder.build().map_err(|_| "could not initialize model client".into())
 }
 
-fn build_client(
-    url: &Url,
-    authenticated: bool,
-    no_proxy: bool,
-    timeout: Duration,
-) -> Result<Client> {
+fn build_client(url: &Url, authenticated: bool, no_proxy: bool, timeout: Duration) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .tcp_nodelay(true)
@@ -1594,12 +1263,8 @@ fn build_client(
         .pool_max_idle_per_host(8)
         .connect_timeout(Duration::from_secs(20))
         .timeout(timeout);
-    if no_proxy || (authenticated && url.scheme() == "http") {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|_| "could not initialize model client".into())
+    if no_proxy || (authenticated && url.scheme() == "http") { builder = builder.no_proxy(); }
+    builder.build().map_err(|_| "could not initialize model client".into())
 }
 
 /// Bind probe evidence to the request target without writing URLs or keys to disk.
@@ -1660,14 +1325,9 @@ pub(crate) fn safe_prefix(text: &str, key: &str) -> usize {
 }
 
 async fn send_text(tx: &Sender<Event>, text: &str) -> Result<()> {
-    let safe: String = text
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
+    let safe: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
     if !safe.is_empty() {
-        tx.send(Event::Delta(safe))
-            .await
-            .map_err(|_| "model output receiver closed")?;
+        tx.send(Event::Delta(safe)).await.map_err(|_| "model output receiver closed")?;
     }
     Ok(())
 }
@@ -1681,9 +1341,7 @@ fn valid_finish(reason: Option<&Value>) -> Result<()> {
 
 fn validate_message(message: &Value, credential: Option<&str>) -> Result<()> {
     reject_echo(message, credential)?;
-    if message["role"] != "assistant" {
-        return Err("invalid assistant role".into());
-    }
+    if message["role"] != "assistant" { return Err("invalid assistant role".into()); }
     if !message["content"].is_null() && !message["content"].is_string() {
         return Err("invalid assistant content".into());
     }
@@ -1714,9 +1372,7 @@ fn sanitize_stream_error(msg: &str, credential: Option<&str>) -> String {
     }
     if clean.len() > 240 {
         let mut end = 240;
-        while !clean.is_char_boundary(end) {
-            end -= 1;
-        }
+        while !clean.is_char_boundary(end) { end -= 1; }
         clean.truncate(end);
         clean.push_str("...");
     }
@@ -1731,26 +1387,18 @@ fn reject_echo(value: &Value, credential: Option<&str>) -> Result<()> {
         Value::String(text)
             if text.contains(key)
                 || (text.chars().any(char::is_control)
-                    && text
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect::<String>()
-                        .contains(key)) =>
+                    && text.chars().filter(|c| !c.is_control()).collect::<String>().contains(key)) =>
         {
             return Err("model returned a credential".into());
         }
         Value::Object(fields) => {
             for (name, field) in fields {
-                if name.contains(key) {
-                    return Err("model returned a credential".into());
-                }
+                if name.contains(key) { return Err("model returned a credential".into()); }
                 reject_echo(field, credential)?;
             }
         }
         Value::Array(items) => {
-            for item in items {
-                reject_echo(item, credential)?;
-            }
+            for item in items { reject_echo(item, credential)?; }
         }
         _ => (),
     }
@@ -1779,9 +1427,7 @@ struct Decoder<'a> {
 
 impl Decoder<'_> {
     /// The stream ended without a `[DONE]` or a finish reason.
-    fn truncated(&self) -> bool {
-        !self.done || !self.finished
-    }
+    fn truncated(&self) -> bool { !self.done || !self.finished }
 
     async fn progress(&mut self, delta: &Value, end: bool, tx: &Sender<Event>) -> Result<()> {
         if let Some(thought) = &mut self.thought
@@ -1790,9 +1436,7 @@ impl Decoder<'_> {
             self.emitted = true;
             thought.push(part, self.credential, tx).await?;
         }
-        if end && let Some(thought) = self.thought.take() {
-            thought.finish(tx).await?;
-        }
+        if end && let Some(thought) = self.thought.take() { thought.finish(tx).await?; }
         Ok(())
     }
 
@@ -1803,23 +1447,14 @@ impl Decoder<'_> {
         } else {
             bytes
         };
-        let line = std::str::from_utf8(bytes)
-            .map_err(|_| "invalid UTF-8 in model stream")?
-            .trim_end_matches('\r');
-        if line.is_empty() {
-            return self.event(tx).await;
-        }
+        let line = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in model stream")?.trim_end_matches('\r');
+        if line.is_empty() { return self.event(tx).await; }
         if let Some(data) = line.strip_prefix("data:") {
-            if !self.data.is_empty() {
-                self.data.push('\n');
-            }
+            if !self.data.is_empty() { self.data.push('\n'); }
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
         } else if let Some(name) = line.strip_prefix("event:") {
             let name = name.trim();
-            if self.api == Api::Responses
-                || name == "error"
-                || matches!(name, "response.failed" | "response.incomplete")
-            {
+            if self.api == Api::Responses || name == "error" || matches!(name, "response.failed" | "response.incomplete") {
                 self.event_name = name.to_owned();
             }
         }
@@ -1848,24 +1483,16 @@ impl Decoder<'_> {
                 None => Err("model stream error".into()),
             };
         }
-        if self.data.is_empty() {
-            return Ok(());
-        }
+        if self.data.is_empty() { return Ok(()); }
         let data = std::mem::take(&mut self.data);
-        if self.api == Api::Responses && data == "[DONE]" && self.finished {
-            return Ok(());
-        }
-        if self.done {
-            return Err("data after model stream end".into());
-        }
+        if self.api == Api::Responses && data == "[DONE]" && self.finished { return Ok(()); }
+        if self.done { return Err("data after model stream end".into()); }
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
         }
         let value: Value = serde_json::from_str(&data).map_err(|_| "invalid model stream JSON")?;
-        if self.api == Api::Responses {
-            return self.response_event(&name, &value, tx).await;
-        }
+        if self.api == Api::Responses { return self.response_event(&name, &value, tx).await; }
         if let Some(usage) = Usage::from_value(&value["usage"]) {
             self.usage = Some(usage); // the final numbers arrive in the last chunk
         }
@@ -1877,9 +1504,7 @@ impl Decoder<'_> {
             if choice["index"].as_u64() != Some(0) {
                 return Err("unexpected model choice index".into());
             }
-            if self.finished {
-                return Err("model data after finish reason".into());
-            }
+            if self.finished { return Err("model data after finish reason".into()); }
             let delta = choice.get("delta").ok_or("missing model delta")?;
             reject_echo(delta, self.credential)?;
             let end = delta["content"].as_str().is_some_and(|s| {
@@ -1901,9 +1526,7 @@ impl Decoder<'_> {
             }
             if let Some(calls) = delta.get("tool_calls") {
                 let calls = calls.as_array().ok_or("invalid streamed tool calls")?;
-                if !calls.is_empty() {
-                    self.emitted = true;
-                }
+                if !calls.is_empty() { self.emitted = true; }
                 for part in calls {
                     let index = part["index"]
                         .as_u64()
@@ -1917,14 +1540,9 @@ impl Decoder<'_> {
                     }
                     append(&mut call["id"], part.get("id"))?;
                     if let Some(function) = part.get("function") {
-                        if !function.is_object() {
-                            return Err("invalid tool function".into());
-                        }
+                        if !function.is_object() { return Err("invalid tool function".into()); }
                         append(&mut call["function"]["name"], function.get("name"))?;
-                        append(
-                            &mut call["function"]["arguments"],
-                            function.get("arguments"),
-                        )?;
+                        append(&mut call["function"]["arguments"], function.get("arguments"))?;
                     }
                 }
             }
@@ -1942,27 +1560,18 @@ impl Decoder<'_> {
         self.content.push_str(text);
         self.emitted = true;
         if let Some(key) = self.credential.filter(|s| !s.is_empty()) {
-            self.pending_text.extend(
-                text.chars()
-                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
-            );
+            self.pending_text.extend(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')));
             let pending = &mut self.pending_text;
-            if pending.contains(key) {
-                return Err("model returned a credential".into());
-            }
+            if pending.contains(key) { return Err("model returned a credential".into()); }
             let keep = safe_prefix(pending, key);
             send_text(tx, &pending[..keep]).await?;
             pending.drain(..keep);
-        } else {
-            send_text(tx, text).await?;
-        }
+        } else { send_text(tx, text).await?; }
         Ok(())
     }
 
     fn finish(self) -> Result<Value> {
-        if self.truncated() {
-            return Err("truncated model stream".into());
-        }
+        if self.truncated() { return Err("truncated model stream".into()); }
         let mut message = json!({"role":"assistant", "content":self.content});
         if !self.calls.is_empty() {
             if self.api == Api::Chat && self.calls.keys().copied().ne(0..self.calls.len()) {
@@ -1980,9 +1589,7 @@ fn append(target: &mut Value, fragment: Option<&Value>) -> Result<()> {
         let fragment = fragment.as_str().ok_or("invalid tool fragment")?;
         if let Value::String(text) = target {
             text.push_str(fragment);
-        } else {
-            *target = Value::String(fragment.to_owned());
-        }
+        } else { *target = Value::String(fragment.to_owned()); }
     }
     Ok(())
 }

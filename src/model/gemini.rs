@@ -10,7 +10,7 @@ use super::{
 use crate::Effort;
 use crate::progress::Event;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, time::Instant};
+use std::time::Instant;
 use tokio::sync::mpsc::Sender;
 
 const CALL_LIMIT: usize = 256;
@@ -34,14 +34,8 @@ pub(super) fn encode(
 ) -> Result<Value> {
     let mut body = json!({});
     if let Some(Group::Prefix(prefix)) = groups.first() {
-        let parts: Vec<Value> = prefix
-            .iter()
-            .filter(|text| !text.is_empty())
-            .map(|text| json!({"text": text}))
-            .collect();
-        if !parts.is_empty() {
-            body["systemInstruction"] = json!({"parts": parts});
-        }
+        let parts: Vec<Value> = prefix.iter().filter(|text| !text.is_empty()).map(|text| json!({"text": text})).collect();
+        if !parts.is_empty() { body["systemInstruction"] = json!({"parts": parts}); }
     }
     let declarations: Vec<Value> = history::tools(tools)?
         .into_iter()
@@ -54,9 +48,7 @@ pub(super) fn encode(
                 None => (),
                 Some(parameters) => {
                     let schema = sanitize_schema(parameters)?;
-                    if schema
-                        .get("properties")
-                        .is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty()))
+                    if schema.get("properties").is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty()))
                         || schema.get("required").is_some_and(Value::is_array)
                     {
                         flat["parameters"] = schema;
@@ -66,13 +58,9 @@ pub(super) fn encode(
             Ok(flat)
         })
         .collect::<Result<Vec<_>>>()?;
-    if !declarations.is_empty() {
-        body["tools"] = json!([{ "functionDeclarations": declarations }]);
-    }
+    if !declarations.is_empty() { body["tools"] = json!([{ "functionDeclarations": declarations }]); }
     let mut config = json!({"candidateCount": 1});
-    if let Some(max) = options.max_tokens {
-        config["maxOutputTokens"] = json!(max);
-    }
+    if let Some(max) = options.max_tokens { config["maxOutputTokens"] = json!(max); }
     if wire::thinking_on(effort) {
         config["thinkingConfig"] = if strict_signer(model) {
             json!({"includeThoughts": true, "thinkingLevel": if matches!(effort, Effort::High | Effort::Max) { "HIGH" } else { "LOW" }})
@@ -83,19 +71,13 @@ pub(super) fn encode(
     body["generationConfig"] = config;
 
     let strict = strict_signer(model);
-    let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<history::Turn> = Vec::new();
     for group in groups {
         match group {
             Group::Prefix(_) => (),
             Group::Update(text) => turns.push(update_turn(text)),
             Group::User(parts) => turns.push(("user", user_parts(parts)?)),
-            Group::Assistant {
-                text,
-                calls,
-                native,
-                results,
-                updates,
-            } => {
+            Group::Assistant { text, calls, native, results, updates } => {
                 let replay = history::same_source(native.as_ref(), Api::Gemini, source)
                     .filter(|parts| history::replay_matches(parts, text, calls))
                     .filter(|parts| {
@@ -111,9 +93,8 @@ pub(super) fn encode(
                     Some(parts) => {
                         let mut blocks: Vec<Value> = Vec::new();
                         for part in parts {
-                            let signature = part
-                                .get("thoughtSignature")
-                                .filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
+                            let signature =
+                                part.get("thoughtSignature").filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
                             match part["kind"].as_str() {
                                 Some("text") => {
                                     let mut block = json!({"text": part["text"]});
@@ -129,12 +110,9 @@ pub(super) fn encode(
                                     }
                                 }
                                 Some("call") => {
-                                    let call = &calls
-                                        [history::call_index(calls, part["id"].as_str().unwrap_or(""))?];
+                                    let call = &calls[history::call_index(calls, part["id"].as_str().unwrap_or(""))?];
                                     let mut function = json!({"name": call.name, "args": serde_json::from_str::<Value>(&call.arguments).unwrap_or(json!({}))});
-                                    if let Some(upstream) =
-                                        part["upstream_id"].as_str().filter(|id| !id.is_empty())
-                                    {
+                                    if let Some(upstream) = part["upstream_id"].as_str().filter(|id| !id.is_empty()) {
                                         function["id"] = json!(upstream);
                                     }
                                     let mut block = json!({"functionCall": function});
@@ -146,33 +124,22 @@ pub(super) fn encode(
                                 _ => (),
                             }
                         }
-                        if !blocks.is_empty() {
-                            turns.push(("model", blocks));
-                        }
+                        if !blocks.is_empty() { turns.push(("model", blocks)); }
                         if !calls.is_empty() {
                             turns.push(("user", responses(calls, results, parts, updates_parts)));
                         }
                     }
                     None => {
                         let mut blocks = Vec::new();
-                        if !text.is_empty() {
-                            blocks.push(json!({"text": text}));
-                        }
+                        if !text.is_empty() { blocks.push(json!({"text": text})); }
                         if calls.is_empty() {
-                            if !blocks.is_empty() {
-                                turns.push(("model", blocks));
-                            }
-                            if !updates_parts.is_empty() {
-                                turns.push(("user", updates_parts));
-                            }
+                            if !blocks.is_empty() { turns.push(("model", blocks)); }
+                            if !updates_parts.is_empty() { turns.push(("user", updates_parts)); }
                         } else if strict {
                             // A strict signer refuses unsigned tool history: the
                             // completed exchange collapses to inert text.
-                            if !blocks.is_empty() {
-                                turns.push(("model", blocks));
-                            }
-                            let mut inert =
-                                vec![json!({"text": history::prior_exchange(calls, results)})];
+                            if !blocks.is_empty() { turns.push(("model", blocks)); }
+                            let mut inert = vec![json!({"text": history::prior_exchange(calls, results)})];
                             inert.extend(updates_parts);
                             turns.push(("user", inert));
                         } else {
@@ -181,49 +148,22 @@ pub(super) fn encode(
                             }
                             turns.push(("model", blocks));
                             let unsigned: Vec<Value> = Vec::new();
-                            turns.push((
-                                "user",
-                                responses(calls, results, &unsigned, updates_parts),
-                            ));
+                            turns.push(("user", responses(calls, results, &unsigned, updates_parts)));
                         }
                     }
                 }
             }
         }
     }
-    let mut merged: Vec<(&'static str, Vec<Value>)> = Vec::new();
-    for (role, blocks) in turns {
-        if blocks.is_empty() {
-            continue;
-        }
-        match merged.last_mut() {
-            Some((last_role, last_blocks)) if *last_role == role => last_blocks.extend(blocks),
-            _ => merged.push((role, blocks)),
-        }
-    }
-    if merged.first().is_some_and(|(role, _)| *role == "model") {
-        merged.insert(0, ("user", vec![json!({"text": CONTINUED})]));
-    }
-    if merged.is_empty() {
-        return Err("empty inference history".into());
-    }
-    body["contents"] = Value::Array(
-        merged
-            .into_iter()
-            .map(|(role, blocks)| json!({"role": role, "parts": blocks}))
-            .collect(),
-    );
+    let merged = history::merge_turns(turns, |_| true, || json!({"text": CONTINUED}))?;
+    body["contents"] =
+        Value::Array(merged.into_iter().map(|(role, blocks)| json!({"role": role, "parts": blocks})).collect());
     Ok(body)
 }
 
 /// The user turn after a tool exchange: function responses first, grouped in call
 /// order, then the context updates that arrived while the results came in.
-fn responses(
-    calls: &[Call],
-    results: &[ToolResult],
-    parts: &[Value],
-    updates: Vec<Value>,
-) -> Vec<Value> {
+fn responses(calls: &[Call], results: &[ToolResult], parts: &[Value], updates: Vec<Value>) -> Vec<Value> {
     let mut blocks: Vec<Value> = results
         .iter()
         .map(|result| {
@@ -238,9 +178,7 @@ fn responses(
             } else {
                 json!({"output": result.output})
             }});
-            if let Some(upstream) = upstream {
-                response["id"] = json!(upstream);
-            }
+            if let Some(upstream) = upstream { response["id"] = json!(upstream); }
             json!({"functionResponse": response})
         })
         .collect();
@@ -249,26 +187,18 @@ fn responses(
 }
 
 fn update_turn(text: &str) -> (&'static str, Vec<Value>) {
-    (
-        "user",
-        vec![json!({"text": format!("{CONTEXT_UPDATE}{text}")})],
-    )
+    ("user", vec![json!({"text": format!("{CONTEXT_UPDATE}{text}")})])
 }
 
 /// Whether a replayed call still names the canonical call's function and arguments.
 fn call_matches(calls: &[Call], part: &Value) -> bool {
-    calls
-        .iter()
-        .find(|c| c.id == part["id"])
-        .is_some_and(|call| {
-            let Some(args) = part["args"].as_object() else {
-                return false;
-            };
-            call.name == part["name"]
-                && serde_json::from_str::<Value>(&call.arguments)
-                    .ok()
-                    .is_some_and(|v| v.as_object() == Some(args))
-        })
+    calls.iter().find(|c| c.id == part["id"]).is_some_and(|call| {
+        let Some(args) = part["args"].as_object() else {
+            return false;
+        };
+        call.name == part["name"]
+            && serde_json::from_str::<Value>(&call.arguments).ok().is_some_and(|v| v.as_object() == Some(args))
+    })
 }
 
 fn user_parts(parts: &[Part]) -> Result<Vec<Value>> {
@@ -288,14 +218,9 @@ fn user_parts(parts: &[Part]) -> Result<Vec<Value>> {
 /// dropped. The root must be an object.
 pub(crate) fn sanitize_schema(schema: &Value) -> Result<Value> {
     let root = schema.as_object().ok_or_else(schema_error)?;
-    let mut expander = Expander {
-        root,
-        stack: Vec::new(),
-    };
+    let mut expander = Expander { root, stack: Vec::new() };
     let out = expander.node(schema, 0)?;
-    if out["type"] != "OBJECT" {
-        return Err(schema_error());
-    }
+    if out["type"] != "OBJECT" { return Err(schema_error()); }
     Ok(out)
 }
 
@@ -323,65 +248,45 @@ impl<'a> Expander<'a> {
             })
             .ok_or_else(schema_error)?;
         let name = name.replace("~1", "/").replace("~0", "~");
-        root.get(kind)
-            .and_then(|defs| defs.get(&name))
-            .ok_or_else(schema_error)
+        root.get(kind).and_then(|defs| defs.get(&name)).ok_or_else(schema_error)
     }
 
     fn node(&mut self, value: &Value, depth: usize) -> Result<Value> {
-        if depth > SCHEMA_DEPTH {
-            return Err(schema_error());
-        }
+        if depth > SCHEMA_DEPTH { return Err(schema_error()); }
         let object = value.as_object().ok_or_else(schema_error)?;
         if let Some(Value::String(reference)) = object.get("$ref") {
             let resolved = Self::resolve(self.root, reference)?;
-            if self.stack.iter().any(|seen| seen == reference) {
-                return Err(schema_error());
-            }
+            if self.stack.iter().any(|seen| seen == reference) { return Err(schema_error()); }
             self.stack.push(reference.clone());
             let out = self.node(resolved, depth + 1);
             self.stack.pop();
             return out;
         }
-        let compositions: Vec<&str> = ["allOf", "anyOf", "oneOf", "not"]
-            .into_iter()
-            .filter(|key| object.contains_key(*key))
-            .collect();
-        if compositions.len() > 1 {
-            return Err(schema_error());
-        }
+        let compositions: Vec<&str> =
+            ["allOf", "anyOf", "oneOf", "not"].into_iter().filter(|key| object.contains_key(*key)).collect();
+        if compositions.len() > 1 { return Err(schema_error()); }
         let mut nullable = false;
         if let Some(key) = compositions.first().copied() {
             let alternatives = object[key].as_array().ok_or_else(schema_error)?;
-            if matches!(key, "allOf" | "not") {
-                return Err(schema_error());
-            }
+            if matches!(key, "allOf" | "not") { return Err(schema_error()); }
             let mut real: Vec<&Value> = Vec::new();
             for alternative in alternatives {
                 if is_null(alternative) {
                     nullable = true;
-                } else {
-                    real.push(alternative);
-                }
+                } else { real.push(alternative); }
             }
             // `oneOf` is only ever the nullable pair with one real alternative.
-            if key == "oneOf" && real.len() != 1 {
-                return Err(schema_error());
-            }
+            if key == "oneOf" && real.len() != 1 { return Err(schema_error()); }
             return match real.as_slice() {
                 [] => Err(schema_error()),
                 [single] => {
                     let mut out = self.node(single, depth + 1)?;
-                    if nullable && !out["type"].is_null() {
-                        out["nullable"] = json!(true);
-                    }
+                    if nullable && !out["type"].is_null() { out["nullable"] = json!(true); }
                     Ok(out)
                 }
                 _ => {
                     let mut list = Vec::new();
-                    for alternative in real {
-                        list.push(self.node(alternative, depth + 1)?);
-                    }
+                    for alternative in real { list.push(self.node(alternative, depth + 1)?); }
                     Ok(json!({"anyOf": list}))
                 }
             };
@@ -401,18 +306,12 @@ impl<'a> Expander<'a> {
                     vec!["OBJECT".to_owned()]
                 } else if object.contains_key("items") {
                     vec!["ARRAY".to_owned()]
-                } else {
-                    vec!["STRING".to_owned()]
-                }
+                } else { vec!["STRING".to_owned()] }
             }
             Some(_) => return Err(schema_error()),
         };
         nullable |= types.iter().any(|t| t == "NULL");
-        let non_null: Vec<&str> = types
-            .iter()
-            .map(String::as_str)
-            .filter(|t| *t != "NULL")
-            .collect();
+        let non_null: Vec<&str> = types.iter().map(String::as_str).filter(|t| *t != "NULL").collect();
         if non_null.is_empty() || non_null.iter().any(|t| !TYPES.contains(t)) {
             return Err(schema_error());
         }
@@ -436,19 +335,11 @@ impl<'a> Expander<'a> {
         match kind {
             "OBJECT" => {
                 let mut out_properties = Map::new();
-                for (name, property) in object
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                {
+                for (name, property) in object.get("properties").and_then(Value::as_object).into_iter().flatten() {
                     out_properties.insert(name.clone(), self.node(property, depth + 1)?);
                 }
                 if !out_properties.is_empty() {
-                    out.insert(
-                        "properties".to_owned(),
-                        Value::Object(out_properties.clone()),
-                    );
+                    out.insert("properties".to_owned(), Value::Object(out_properties.clone()));
                 }
                 if let Some(required) = object.get("required").and_then(Value::as_array) {
                     let mut kept: Vec<&str> = Vec::new();
@@ -457,9 +348,7 @@ impl<'a> Expander<'a> {
                             kept.push(name);
                         }
                     }
-                    if !kept.is_empty() {
-                        out.insert("required".to_owned(), json!(kept));
-                    }
+                    if !kept.is_empty() { out.insert("required".to_owned(), json!(kept)); }
                 }
             }
             "ARRAY" => {
@@ -469,17 +358,13 @@ impl<'a> Expander<'a> {
             }
             _ => (),
         }
-        if nullable {
-            out.insert("nullable".to_owned(), json!(true));
-        }
+        if nullable { out.insert("nullable".to_owned(), json!(true)); }
         Ok(Value::Object(out))
     }
 }
 
 fn is_null(value: &Value) -> bool {
-    value["type"]
-        .as_str()
-        .is_some_and(|t| t.eq_ignore_ascii_case("null"))
+    value["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("null"))
 }
 
 const PART_LIMIT: usize = 1024;
@@ -495,18 +380,13 @@ pub(super) struct State<'a> {
     calls: Vec<Value>,
     /// Every id this reply allocated or kept, so a repeated upstream id is refused.
     allocated: Vec<String>,
-    usage: BTreeMap<&'static str, u64>,
+    usage: wire::Counters<5>,
     stopped: bool,
     secrets: &'a Secrets,
 }
 
 impl<'a> State<'a> {
-    pub(super) fn new(
-        secrets: &'a Secrets,
-        ids: Ids,
-        progress: Option<bool>,
-        requested: Instant,
-    ) -> Self {
+    pub(super) fn new(secrets: &'a Secrets, ids: Ids, progress: Option<bool>, requested: Instant) -> Self {
         Self {
             out: Out::new(secrets, progress, requested),
             ids,
@@ -514,7 +394,7 @@ impl<'a> State<'a> {
             text: String::new(),
             calls: Vec::new(),
             allocated: Vec::new(),
-            usage: BTreeMap::new(),
+            usage: Default::default(),
             stopped: false,
             secrets,
         }
@@ -522,11 +402,7 @@ impl<'a> State<'a> {
 
     /// One SSE chunk. Never terminal on its own: usage metadata may follow STOP, so
     /// the reply is assembled at the clean end of the stream.
-    pub(super) async fn event(
-        &mut self,
-        value: &Value,
-        tx: &Sender<Event>,
-    ) -> Result<Option<Reply>> {
+    pub(super) async fn event(&mut self, value: &Value, tx: &Sender<Event>) -> Result<Option<Reply>> {
         self.chunk(value, tx).await?;
         Ok(None)
     }
@@ -534,45 +410,29 @@ impl<'a> State<'a> {
     /// A whole JSON response: one chunk that must carry its own STOP.
     pub(super) async fn whole(&mut self, value: &Value, tx: &Sender<Event>) -> Result<Reply> {
         self.chunk(value, tx).await?;
-        if !self.stopped {
-            return Err("model response incomplete or rejected".into());
-        }
+        if !self.stopped { return Err("model response incomplete or rejected".into()); }
         self.finish(tx).await
     }
 
     pub(super) async fn finish(&mut self, tx: &Sender<Event>) -> Result<Reply> {
-        if !self.stopped {
-            return Err("truncated model stream".into());
-        }
-        if self.text.is_empty() && self.calls.is_empty() {
-            return Err("empty model response".into());
-        }
+        if !self.stopped { return Err("truncated model stream".into()); }
+        if self.text.is_empty() && self.calls.is_empty() { return Err("empty model response".into()); }
         self.out.end_thought(tx).await?;
         self.out.flush(tx).await?;
         // The reply is the engine's canonical assistant turn whatever the wire calls it.
         let mut message = json!({"role": "assistant", "content": self.text});
-        if !self.calls.is_empty() {
-            message["tool_calls"] = Value::Array(self.calls.clone());
-        }
+        if !self.calls.is_empty() { message["tool_calls"] = Value::Array(self.calls.clone()); }
         self.secrets.reject(&message)?;
         self.out.emitted = true;
-        Ok(Reply {
-            message,
-            usage: self.usage(),
-            parts: std::mem::take(&mut self.parts),
-        })
+        Ok(Reply { message, usage: self.usage(), parts: std::mem::take(&mut self.parts) })
     }
 
     async fn chunk(&mut self, value: &Value, tx: &Sender<Event>) -> Result<()> {
         if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
             return Err(self.error(error));
         }
-        if let Some(reason) = value
-            .pointer("/promptFeedback/blockReason")
-            .and_then(Value::as_str)
-        {
-            let code = wire::error_code(&json!({"code": reason}), &["/code"])
-                .unwrap_or_else(|| "UNKNOWN".to_owned());
+        if let Some(reason) = value.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+            let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
             return Err(format!("model response blocked ({code})").into());
         }
         if let Some(usage) = value.get("usageMetadata").filter(|u| u.is_object()) {
@@ -591,24 +451,14 @@ impl<'a> State<'a> {
             // Metadata-only chunks and other candidates carry nothing to show.
             return Ok(());
         };
-        if let Some(parts) = candidate
-            .pointer("/content/parts")
-            .and_then(Value::as_array)
-        {
-            if self.stopped && !parts.is_empty() {
-                return Err("data after model stream end".into());
-            }
-            for part in parts {
-                self.part(part, tx).await?;
-            }
+        if let Some(parts) = candidate.pointer("/content/parts").and_then(Value::as_array) {
+            if self.stopped && !parts.is_empty() { return Err("data after model stream end".into()); }
+            for part in parts { self.part(part, tx).await?; }
         }
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
-            if self.stopped {
-                return Err("data after model stream end".into());
-            }
+            if self.stopped { return Err("data after model stream end".into()); }
             if reason != "STOP" {
-                let code = wire::error_code(&json!({"code": reason}), &["/code"])
-                    .unwrap_or_else(|| "UNKNOWN".to_owned());
+                let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
                 return Err(format!("model response stopped ({code})").into());
             }
             self.stopped = true;
@@ -620,41 +470,27 @@ impl<'a> State<'a> {
     /// function call is one complete structured call. Signatures are kept beside
     /// every kind, exactly as they arrived.
     async fn part(&mut self, part: &Value, tx: &Sender<Event>) -> Result<()> {
-        if self.parts.len() >= PART_LIMIT {
-            return Err("too many model stream parts".into());
-        }
-        let signature = part
-            .get("thoughtSignature")
-            .filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
+        if self.parts.len() >= PART_LIMIT { return Err("too many model stream parts".into()); }
+        let signature = part.get("thoughtSignature").filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
         if let Some(call) = part.get("functionCall").filter(|c| c.is_object()) {
             self.out.end_thought(tx).await?;
             self.out.emitted = true;
-            let name = call["name"]
-                .as_str()
-                .filter(|n| !n.is_empty())
-                .ok_or("invalid tool call")?;
+            let name = call["name"].as_str().filter(|n| !n.is_empty()).ok_or("invalid tool call")?;
             let args = match call.get("args") {
                 None | Some(Value::Null) => json!({}),
                 Some(args) if args.is_object() => args.clone(),
                 Some(_) => return Err("invalid tool call arguments".into()),
             };
             self.secrets.reject(&args)?;
-            if self.calls.len() >= CALL_LIMIT {
-                return Err("too many tool calls".into());
-            }
-            let (id, upstream) = self.ids.resolve(
-                self.calls.len(),
-                call["id"].as_str().filter(|id| !id.is_empty()),
-            );
+            if self.calls.len() >= CALL_LIMIT { return Err("too many tool calls".into()); }
+            let (id, upstream) = self.ids.resolve(self.calls.len(), call["id"].as_str().filter(|id| !id.is_empty()));
             if self.allocated.iter().any(|known| known == &id) {
                 return Err("invalid tool call".into());
             }
             self.allocated.push(id.clone());
             self.calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": serde_json::to_string(&args)?}}));
             let mut replay = json!({"kind": "call", "id": id, "upstream_id": upstream, "name": name, "args": args});
-            if let Some(signature) = signature {
-                replay["thoughtSignature"] = signature.clone();
-            }
+            if let Some(signature) = signature { replay["thoughtSignature"] = signature.clone(); }
             self.parts.push(replay);
             return Ok(());
         }
@@ -669,37 +505,18 @@ impl<'a> State<'a> {
             self.text.push_str(text);
             json!({"kind": "text", "text": text})
         };
-        if let Some(signature) = signature {
-            replay["thoughtSignature"] = signature.clone();
-        }
+        if let Some(signature) = signature { replay["thoughtSignature"] = signature.clone(); }
         self.parts.push(replay);
         Ok(())
     }
 
-    /// Usage merges by replacement: a field only changes when a report carries it.
     fn merge_usage(&mut self, usage: &Value) {
-        for field in [
-            "promptTokenCount",
-            "candidatesTokenCount",
-            "thoughtsTokenCount",
-            "cachedContentTokenCount",
-            "totalTokenCount",
-        ] {
-            if let Some(n) = usage[field].as_u64() {
-                self.usage.insert(field, n);
-            }
-        }
+        self.usage.merge(usage, ["promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "cachedContentTokenCount", "totalTokenCount"]);
     }
 
     fn usage(&self) -> super::Usage {
-        let get = |field: &str| self.usage.get(field).copied().unwrap_or(0);
-        super::Usage {
-            prompt: get("promptTokenCount"),
-            completion: get("candidatesTokenCount").saturating_add(get("thoughtsTokenCount")),
-            total: get("totalTokenCount"),
-            cached: get("cachedContentTokenCount"),
-            reasoning: get("thoughtsTokenCount"),
-        }
+        let [prompt, output, reasoning, cached, total] = self.usage.values();
+        super::Usage { prompt, completion: output.saturating_add(reasoning), total, cached, reasoning }
     }
 
     fn error(&self, value: &Value) -> Failure {
@@ -710,13 +527,7 @@ impl<'a> State<'a> {
             _ => wire::error_message(self.secrets, value, &["/message", "/status"]),
         };
         let code = wire::error_code(value, &["/status", "/code"]);
-        match (message, code) {
-            (Some(message), Some(code)) => format!("model stream error ({code}): {message}"),
-            (Some(message), None) => format!("model stream error: {message}"),
-            (None, Some(code)) => format!("model stream error ({code})"),
-            (None, None) => "model stream error".to_owned(),
-        }
-        .into()
+        wire::stream_error(message, code)
     }
 }
 
@@ -725,10 +536,7 @@ impl<'a> State<'a> {
 pub(super) fn list_ids(body: &[u8]) -> Result<(Vec<String>, Option<String>)> {
     let invalid = || -> Failure { "invalid model list response".into() };
     let value: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
-    let models = value
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(invalid)?;
+    let models = value.get("models").and_then(Value::as_array).ok_or_else(invalid)?;
     let mut ids = Vec::new();
     for model in models.iter().take(1024) {
         let generates = model

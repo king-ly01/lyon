@@ -67,14 +67,12 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("/language", &["/lang"]),
 ];
 
-fn primary(name: &str) -> bool {
-    !ALIASES.iter().any(|(_, aliases)| aliases.contains(&name))
-}
+fn primary(name: &str) -> bool { !ALIASES.iter().any(|(_, aliases)| aliases.contains(&name)) }
 
 fn command_description(name: &str, original: &'static str) -> &'static str {
     use rule_book::local;
     match name {
-        "/permissions" => local("审批下一条工具调用 once · global on/off/status", "Prompt next tool call: once · global on/off/status"),
+        "/permissions" => local("审批下一条工具调用 once · mode autosafe · global on/off/status", "Prompt next tool call: once · mode autosafe · global on/off/status"),
         "/settings" => local("查看当前模型和生效权限", "Show current model and effective permissions"),
         "/cost" => local("查看用量统计，不计算金额", "Show usage statistics, not a billing estimate"),
         "/read" => local("本地预览文件：/read 路径", "Preview a local file: /read PATH"),
@@ -161,6 +159,9 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
     (Command::Local("/mcp"), "/mcp", "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）"),
+    (Command::Local("/mcp"), "/mcp doctor", "检查连接和工具"),
+    (Command::Local("/permissions"), "/permissions mode autosafe", "启用安全自动审批"),
+    (Command::Local("/verbose"), "/verbose", "切换工具详情 (Ctrl+O)"),
     (Command::Local("/stats"), "/stats", "查看会话统计"),
     (Command::Local("/usage"), "/usage", "查看用量"),
     (Command::Local("/cost"), "/cost", "查看费用"),
@@ -306,9 +307,7 @@ impl Theme {
     }
 
     fn prompt(self, color: bool) -> Option<&'static str> {
-        if !color {
-            return None;
-        }
+        if !color { return None; }
         match self {
             Self::Default | Self::Edge | Self::Sigil => Some("\x1b[94m"),
             Self::Ocean => Some("\x1b[38;5;39m"),
@@ -317,9 +316,7 @@ impl Theme {
     }
 
     fn highlight(self, color: bool) -> Option<&'static str> {
-        if !color {
-            return None;
-        }
+        if !color { return None; }
         match self {
             Self::Default | Self::Edge | Self::Sigil => Some("\x1b[1;36m"),
             Self::Ocean => Some("\x1b[1;38;5;51m"),
@@ -337,20 +334,12 @@ struct Search {
 
 impl Search {
     fn matches(&self) -> impl Iterator<Item = &String> {
-        self.prompts
-            .iter()
-            .rev()
-            .filter(|s| s.contains(&self.query))
+        self.prompts.iter().rev().filter(|s| s.contains(&self.query))
     }
 
     fn hint(&self) -> String {
-        let text = self
-            .matches()
-            .nth(self.index)
-            .map_or(crate::i18n::text("无匹配"), String::as_str);
-        crate::t!("搜索历史 [{}] ↑↓ 选择 · Enter 填入 · Esc 返回", self.query)
-            + "  "
-            + &text.replace(['\n', '\t'], " ")
+        let text = self.matches().nth(self.index).map_or(crate::i18n::text("无匹配"), String::as_str);
+        crate::t!("搜索历史 [{}] ↑↓ 选择 · Enter 填入 · Esc 返回", self.query) + "  " + &text.replace(['\n', '\t'], " ")
     }
 }
 
@@ -373,17 +362,11 @@ impl StartupUpdate {
     fn poll(&mut self, runtime: &tokio::runtime::Handle) -> Option<Result<String>> {
         match self {
             Self::Checking(task) if task.is_finished() => {
-                *self = runtime
-                    .block_on(task)
-                    .ok()
-                    .flatten()
-                    .map_or(Self::Done, Self::Pending);
+                *self = runtime.block_on(task).ok().flatten().map_or(Self::Done, Self::Pending);
                 None
             }
             Self::ManualChecking(task) | Self::Installing(task) if task.is_finished() => {
-                let result = runtime
-                    .block_on(task)
-                    .unwrap_or_else(|error| Err(error.into()));
+                let result = runtime.block_on(task).unwrap_or_else(|error| Err(error.into()));
                 *self = Self::Done;
                 Some(result)
             }
@@ -391,24 +374,13 @@ impl StartupUpdate {
         }
     }
 
-    fn prompting(&self) -> bool {
-        matches!(self, Self::Prompt { .. })
-    }
+    fn prompting(&self) -> bool { matches!(self, Self::Prompt { .. }) }
 
     fn key(&mut self, key: KeyEvent) -> Action {
-        let Self::Prompt {
-            notice,
-            selected,
-            page,
-        } = self
-        else {
+        let Self::Prompt { notice, selected, page } = self else {
             return Action::None;
         };
-        if key.kind != KeyEventKind::Press
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if key.kind != KeyEventKind::Press || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return Action::None;
         }
         let choice = match key.code {
@@ -475,21 +447,14 @@ const CHEAT_SHEET: &[(&str, &str)] = &[
 
 fn cheat_sheet() -> Vec<String> {
     std::iter::once(crate::t!("快捷键").to_owned())
-        .chain(
-            CHEAT_SHEET
-                .iter()
-                .map(|(keys, text)| format!("{keys}  {}", crate::i18n::text(text))),
-        )
+        .chain(CHEAT_SHEET.iter().map(|(keys, text)| format!("{keys}  {}", crate::i18n::text(text))))
         .collect()
 }
 
 /// Programs that take the clipboard text on stdin, tried in order by `/copy`.
 #[cfg(all(unix, not(target_os = "macos")))]
-const CLIPBOARD_PROGRAMS: &[&[&str]] = &[
-    &["wl-copy"],
-    &["xclip", "-selection", "clipboard"],
-    &["xsel", "--clipboard", "--input"],
-];
+const CLIPBOARD_PROGRAMS: &[&[&str]] =
+    &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"]];
 #[cfg(target_os = "macos")]
 const CLIPBOARD_PROGRAMS: &[&[&str]] = &[&["pbcopy"]];
 #[cfg(windows)]
@@ -502,9 +467,7 @@ fn copy_reply(text: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn copy_reply(text: &str) -> bool {
-    local_copy(text, CLIPBOARD_PROGRAMS)
-}
+fn copy_reply(text: &str) -> bool { local_copy(text, CLIPBOARD_PROGRAMS) }
 
 /// How long `/copy` waits for a clipboard program to accept the text.
 const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -516,18 +479,9 @@ fn split(text: &str) -> (&str, &str) {
     (name, argument.trim())
 }
 
-fn parse<'a>(
-    text: &'a str,
-    table: &'static [(Command, &'static str, &'static str)],
-) -> Option<(Command, &'a str)> {
+fn parse<'a>(text: &'a str, table: &'static [(Command, &'static str, &'static str)]) -> Option<(Command, &'a str)> {
     let (name, argument) = split(text);
-    if name == "/verbose" && table.iter().any(|(_, name, _)| *name == "/density") {
-        return Some((Command::Local("/verbose"), argument));
-    }
-    table
-        .iter()
-        .find(|(_, candidate, _)| *candidate == name)
-        .map(|(command, _, _)| (*command, argument))
+    table.iter().find(|(_, candidate, _)| *candidate == name).map(|(command, _, _)| (*command, argument))
 }
 
 /// What a line resolves to: a built-in command, a custom command from the catalog, a
@@ -559,9 +513,7 @@ struct Ranks {
 }
 
 fn subsequence_score(query: &str, candidate: &str) -> Option<i32> {
-    if query.is_empty() {
-        return None;
-    }
+    if query.is_empty() { return None; }
     let mut score = 0i32;
     let mut prev_pos: Option<usize> = None;
     let mut prev_char: Option<char> = None;
@@ -577,14 +529,10 @@ fn subsequence_score(query: &str, candidate: &str) -> Option<i32> {
         }
         let (pos, cc) = matched?;
         score += 10;
-        if pos == 0 || matches!(prev_char, Some('-' | '_' | '/')) {
-            score += 8;
-        }
+        if pos == 0 || matches!(prev_char, Some('-' | '_' | '/')) { score += 8; }
         if prev_pos.is_some_and(|p| pos == p + 1) {
             score += 6;
-        } else if let Some(p) = prev_pos {
-            score -= (pos - p - 1) as i32;
-        }
+        } else if let Some(p) = prev_pos { score -= (pos - p - 1) as i32; }
         prev_pos = Some(pos);
         prev_char = Some(cc);
     }
@@ -602,16 +550,11 @@ impl Ranks {
             self.contains.push(entry);
         } else if let Some(score) = subsequence_score(query, short) {
             self.fuzzy.push((score, entry));
-        } else if description.to_lowercase().contains(query) {
-            self.description.push(entry);
-        }
+        } else if description.to_lowercase().contains(query) { self.description.push(entry); }
     }
 
     fn is_named(&self) -> bool {
-        self.exact.is_empty()
-            && self.prefix.is_empty()
-            && self.contains.is_empty()
-            && self.fuzzy.is_empty()
+        self.exact.is_empty() && self.prefix.is_empty() && self.contains.is_empty() && self.fuzzy.is_empty()
     }
 }
 
@@ -632,20 +575,12 @@ impl State {
         {
             return false;
         }
-        let StartupUpdate::Pending(notice) = std::mem::take(&mut self.update) else {
-            unreachable!()
-        };
-        self.update = StartupUpdate::Prompt {
-            notice,
-            selected: 0,
-            page: 0,
-        };
+        let StartupUpdate::Pending(notice) = std::mem::take(&mut self.update) else { unreachable!() };
+        self.update = StartupUpdate::Prompt { notice, selected: 0, page: 0 };
         true
     }
 
-    fn parse<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> {
-        parse(text, self.commands())
-    }
+    fn parse<'a>(&self, text: &'a str) -> Option<(Command, &'a str)> { parse(text, self.commands()) }
 
     /// The one resolver behind every `/` dispatch: the built-in table with its aliases
     /// first, then the catalog's custom commands by name, then its skills by directory
@@ -658,12 +593,7 @@ impl State {
         if !self.snapshot
             && let Some(stem) = name.strip_prefix('/')
         {
-            if let Some(custom) = self
-                .catalog
-                .custom
-                .iter()
-                .find(|custom| custom.name == stem)
-            {
+            if let Some(custom) = self.catalog.custom.iter().find(|custom| custom.name == stem) {
                 return Resolved::Custom(custom, argument);
             }
             if let Some(skill) = self.catalog.skills.iter().find(|skill| skill.dir == stem) {
@@ -674,16 +604,10 @@ impl State {
     }
 
     /// The soft reply to a name that resolved to nothing.
-    fn unknown(&self, name: &str) -> String {
-        unknown(name, self.commands(), &self.catalog)
-    }
+    fn unknown(&self, name: &str) -> String { unknown(name, self.commands(), &self.catalog) }
 
     fn commands(&self) -> &'static [(Command, &'static str, &'static str)] {
-        if self.snapshot {
-            &COMMANDS[..5]
-        } else {
-            COMMANDS
-        }
+        if self.snapshot { &COMMANDS[..5] } else { COMMANDS }
     }
 
     fn candidates(&self) -> Vec<Entry> {
@@ -693,16 +617,14 @@ impl State {
             || self.permissions.is_some()
             || self.connect.is_some()
             || !self.draft.starts_with('/')
-            || self.draft.contains(char::is_whitespace)
         {
             return Vec::new();
         }
         let query = self.draft[1..].to_lowercase();
+        if query.contains(char::is_whitespace) && !self.commands().iter().any(|(_, name, _)| {
+            name.contains(' ') && name[1..].starts_with(&query)
+        }) { return Vec::new(); }
         let commands = self.commands();
-        // The shortcut resolves directly; don't complete it to the /density help match.
-        if self.draft == "/verbose" && !self.snapshot {
-            return Vec::new();
-        }
         let visible = |i: usize| !commands.iter().any(|(_, name, _)| name[1..] == self.catalog.custom[i].name);
         if query.is_empty() {
             return (0..commands.len())
@@ -713,21 +635,11 @@ impl State {
         }
         let mut ranks = Ranks::default();
         for (index, (_, name, description)) in commands.iter().enumerate() {
-            ranks.push(
-                &query,
-                &name[1..].to_lowercase(),
-                command_description(name, description),
-                Entry::Builtin(index),
-            );
+            ranks.push(&query, &name[1..].to_lowercase(), command_description(name, description), Entry::Builtin(index));
         }
         for (index, custom) in self.catalog.custom.iter().enumerate() {
             if !visible(index) { continue; }
-            ranks.push(
-                &query,
-                &custom.name.to_lowercase(),
-                &custom.description,
-                Entry::Custom(index),
-            );
+            ranks.push(&query, &custom.name.to_lowercase(), &custom.description, Entry::Custom(index));
         }
         let include_desc = !query.is_ascii() || query.len() >= 3 || ranks.is_named();
         let mut found = ranks.exact;
@@ -737,9 +649,7 @@ impl State {
             ranks.fuzzy.sort_by_key(|b| std::cmp::Reverse(b.0));
             found.extend(ranks.fuzzy.into_iter().map(|(_, entry)| entry));
         }
-        if include_desc {
-            found.extend(ranks.description);
-        }
+        if include_desc { found.extend(ranks.description); }
         found
     }
 
@@ -752,16 +662,10 @@ impl State {
     }
 
     fn menu(&self) -> Option<Menu> {
-        if self.connect.is_some()
-            || self.mcp.is_some()
-            || self.permissions.is_some()
-            || self.history_at.is_some()
-        {
+        if self.connect.is_some() || self.mcp.is_some() || self.permissions.is_some() || self.history_at.is_some() {
             return None;
         }
-        if !self.dismissed && !self.candidates().is_empty() {
-            return Some(Menu::Slash);
-        }
+        if !self.dismissed && !self.candidates().is_empty() { return Some(Menu::Slash); }
         if !self.dismissed
             && let Some((at, query)) = self.mention()
         {
@@ -770,9 +674,7 @@ impl State {
         None
     }
 
-    fn shown(&self) -> Option<Menu> {
-        self.menu().filter(|_| !self.completed)
-    }
+    fn shown(&self) -> Option<Menu> { self.menu().filter(|_| !self.completed) }
 
     fn count(&mut self, menu: &Option<Menu>) -> usize {
         match menu {
@@ -784,22 +686,14 @@ impl State {
 
     fn mention(&self) -> Option<(usize, String)> {
         self.tools.as_ref()?;
-        let word = self.draft[..self.cursor]
-            .rsplit(char::is_whitespace)
-            .next()?;
+        let word = self.draft[..self.cursor].rsplit(char::is_whitespace).next()?;
         let at = self.cursor - word.len() + crate::context::mention_start(word)?;
-        if self.draft[at + 1..self.cursor].starts_with('@') {
-            return None;
-        }
+        if self.draft[at + 1..self.cursor].starts_with('@') { return None; }
         Some((at, self.draft[at + 1..self.cursor].to_owned()))
     }
 
     fn mentions(&mut self, query: &str) -> Vec<(String, String)> {
-        if self
-            .mentions
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != query)
-        {
+        if self.mentions.as_ref().is_none_or(|(cached, _)| cached != query) {
             let entries = self
                 .tools
                 .as_ref()
@@ -810,25 +704,14 @@ impl State {
                 .collect();
             self.mentions = Some((query.to_owned(), entries));
         }
-        self.mentions
-            .as_ref()
-            .map_or_else(Vec::new, |(_, entries)| entries.clone())
+        self.mentions.as_ref().map_or_else(Vec::new, |(_, entries)| entries.clone())
     }
 
     fn entries(&mut self) -> Vec<(String, String)> {
-        if let Some(panel) = &self.mcp {
-            return panel.entries();
-        }
-        if let Some(panel) = &self.permissions {
-            return panel.entries();
-        }
-        let picker = self
-            .picker
-            .as_ref()
-            .or_else(|| self.connect.as_ref().and_then(Connect::picker));
-        if let Some(picker) = picker {
-            return picker.entries();
-        }
+        if let Some(panel) = &self.mcp { return panel.entries(); }
+        if let Some(panel) = &self.permissions { return panel.entries(); }
+        let picker = self.picker.as_ref().or_else(|| self.connect.as_ref().and_then(Connect::picker));
+        if let Some(picker) = picker { return picker.entries(); }
         match self.shown() {
             Some(Menu::Slash) => self
                 .candidates()
@@ -841,7 +724,7 @@ impl State {
                             Command::Exit | Command::Clear | Command::Help | Command::CopyMode | Command::Connect |
                             Command::Models | Command::Themes | Command::List | Command::Status |
                             Command::Worktrees | Command::Editor | Command::Terminal |
-                            Command::Local("/update" | "/density" | "/language")) {
+                            Command::Local("/update" | "/density" | "/verbose" | "/language")) {
                             text.insert_str(0, rule_book::local("[需连接] ", "[live] "));
                         }
                         if self.draft == "/" && !self.snapshot
@@ -880,19 +763,13 @@ pub(super) fn sanitize_paste(text: &str, multiline: bool) -> String {
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             i += 1;
-            if i >= bytes.len() {
-                break;
-            }
+            if i >= bytes.len() { break; }
             match bytes[i] {
                 // CSI sequence: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
                 b'[' => {
                     i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) { i += 1; }
+                    if i < bytes.len() { i += 1; }
                 }
                 // OSC sequence: ESC ] ... (BEL or ST)
                 b']' => {
@@ -910,32 +787,22 @@ pub(super) fn sanitize_paste(text: &str, multiline: bool) -> String {
                     }
                 }
                 // 2-byte escape sequence
-                0x20..=0x7e => {
-                    i += 1;
-                }
+                0x20..=0x7e => { i += 1; }
                 _ => {}
             }
             continue;
         }
         if bytes[i] == b'\r' {
             i += 1;
-            if i < bytes.len() && bytes[i] == b'\n' {
-                i += 1;
-            }
-            if multiline {
-                out.push('\n');
-            }
+            if i < bytes.len() && bytes[i] == b'\n' { i += 1; }
+            if multiline { out.push('\n'); }
             continue;
         }
         let ch = text[i..].chars().next().unwrap();
         i += ch.len_utf8();
         if ch == '\n' || ch == '\t' {
-            if multiline {
-                out.push(ch);
-            }
-        } else if !ch.is_control() {
-            out.push(ch);
-        }
+            if multiline { out.push(ch); }
+        } else if !ch.is_control() { out.push(ch); }
     }
     out
 }
@@ -1056,8 +923,7 @@ impl State {
     }
 
     fn approval_in_grace(&self) -> bool {
-        self.approval_opened_at
-            .is_some_and(|at| at.elapsed() < APPROVAL_GRACE)
+        self.approval_opened_at.is_some_and(|at| at.elapsed() < APPROVAL_GRACE)
     }
 
     fn insert(&mut self, text: &str) {
@@ -1070,9 +936,7 @@ impl State {
             input.extend(clean.chars().take(room));
             return;
         }
-        if self.approval.is_some() || self.question.is_some() || self.update.prompting() {
-            return;
-        }
+        if self.approval.is_some() || self.question.is_some() || self.update.prompting() { return; }
         self.completed = false;
         self.dismissed = false;
         if let Some(connect) = &mut self.connect {
@@ -1086,18 +950,12 @@ impl State {
             return;
         }
         if let Some(panel) = &mut self.permissions {
-            if let Some(book) = &mut panel.book {
-                book.insert(text);
-            }
+            if let Some(book) = &mut panel.book { book.insert(text); }
             return;
         }
         if let Some(search) = &mut self.search {
             let clean = sanitize_paste(text, false);
-            search.query.extend(
-                clean
-                    .chars()
-                    .take(256usize.saturating_sub(search.query.chars().count())),
-            );
+            search.query.extend(clean.chars().take(256usize.saturating_sub(search.query.chars().count())));
             search.index = 0;
             return;
         }
@@ -1113,9 +971,7 @@ impl State {
         let clean = sanitize_paste(text, true);
         let budget = 65_536usize.saturating_sub(self.draft.len());
         self.paste_overflow = clean.len() > budget;
-        if self.paste_overflow {
-            return;
-        }
+        if self.paste_overflow { return; }
         self.draft.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
         self.selected = 0;
@@ -1135,10 +991,7 @@ impl State {
         if let Some(panel) = &self.mcp {
             return (Cow::Borrowed(panel.query.as_str()), panel.query.len());
         }
-        self.connect.as_ref().map_or(
-            (Cow::Borrowed(self.draft.as_str()), self.cursor),
-            Connect::prompt,
-        )
+        self.connect.as_ref().map_or((Cow::Borrowed(self.draft.as_str()), self.cursor), Connect::prompt)
     }
 
     /// The theme to paint with: while the theme picker is open, the highlighted
@@ -1179,10 +1032,7 @@ impl State {
             self.completed = false;
             self.dismissed = false;
             self.last_ctrl_c_at = None;
-            self.ephemeral_hint = Some((
-                crate::t!("已清空输入框（已存入输入历史）").to_owned(),
-                std::time::Instant::now(),
-            ));
+            self.ephemeral_hint = Some((crate::t!("已清空输入框（已存入输入历史）").to_owned(), std::time::Instant::now()));
             return Action::None;
         }
         let now = std::time::Instant::now();
@@ -1195,10 +1045,7 @@ impl State {
             Action::Run(Command::Exit)
         } else {
             self.last_ctrl_c_at = Some(now);
-            self.ephemeral_hint = Some((
-                crate::t!("再按一次 Ctrl+C 退出").to_owned(),
-                now,
-            ));
+            self.ephemeral_hint = Some((crate::t!("再按一次 Ctrl+C 退出").to_owned(), now));
             Action::None
         }
     }
@@ -1217,9 +1064,7 @@ impl State {
         self.cursor = 0;
     }
 
-    fn complete(&mut self, position: usize) {
-        self.complete_slash(position, true);
-    }
+    fn complete(&mut self, position: usize) { self.complete_slash(position, true); }
 
     fn complete_slash(&mut self, position: usize, append_space: bool) {
         match self.menu() {
@@ -1253,11 +1098,7 @@ impl State {
                         self.draft.replace_range(at + 1..end, path);
                     }
                     self.cursor = at + 1 + path.len();
-                    if self.draft[self.cursor..]
-                        .chars()
-                        .next()
-                        .is_none_or(char::is_alphanumeric)
-                    {
+                    if self.draft[self.cursor..].chars().next().is_none_or(char::is_alphanumeric) {
                         self.draft.insert(self.cursor, ' ');
                         self.cursor += 1;
                     }
@@ -1270,11 +1111,7 @@ impl State {
 
     fn approve(&mut self, key: KeyEvent) -> Action {
         use crate::engine::Decision;
-        if key.kind == KeyEventKind::Repeat
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if key.kind == KeyEventKind::Repeat || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return Action::None;
         }
         let approval = self.approval.as_ref().unwrap();
@@ -1294,9 +1131,7 @@ impl State {
                 return Action::None;
             }
             KeyCode::Up | KeyCode::Down => {
-                if sandbox == SandboxChoice::None {
-                    self.approval_opened_at = None;
-                }
+                if sandbox == SandboxChoice::None { self.approval_opened_at = None; }
                 let step = if key.code == KeyCode::Down { 1 } else { rows.len() - 1 };
                 self.approval_selected = (self.approval_selected + step) % rows.len();
                 return Action::None;
@@ -1311,9 +1146,7 @@ impl State {
             KeyCode::Char('2' | 'a' | 'A') if rows.contains(&Decision::Session) => {
                 if !grace || key.code == KeyCode::Char('2') {
                     self.approval_selected = 1;
-                    if sandbox == SandboxChoice::None {
-                        self.approval_opened_at = None;
-                    }
+                    if sandbox == SandboxChoice::None { self.approval_opened_at = None; }
                 }
                 return Action::None;
             }
@@ -1343,25 +1176,14 @@ impl State {
             .enumerate()
             .map(|(index, option)| {
                 let checked = self.question_checked.get(index).copied().unwrap_or(false);
-                (
-                    question_option(question.multi, index + 1, option, checked),
-                    String::new(),
-                )
+                (question_option(question.multi, index + 1, option, checked), String::new())
             })
             .collect();
         if question.multi {
-            rows.extend(
-                self.question_extras
-                    .iter()
-                    .map(|(text, checked)| (question_box(*checked, text), String::new())),
-            );
+            rows.extend(self.question_extras.iter().map(|(text, checked)| (question_box(*checked, text), String::new())));
         }
         rows.push((
-            format!(
-                "{}. {}",
-                question.options.len() + 1,
-                crate::i18n::text(QUESTION_CUSTOM)
-            ),
+            format!("{}. {}", question.options.len() + 1, crate::i18n::text(QUESTION_CUSTOM)),
             crate::i18n::text(QUESTION_CUSTOM_NOTE).to_owned(),
         ));
         rows
@@ -1369,14 +1191,9 @@ impl State {
 
     /// Checks or unchecks row `index` of a multi question: an option, or a custom answer.
     fn question_toggle(&mut self, index: usize) {
-        let options = self
-            .question
-            .as_ref()
-            .map_or(0, |question| question.options.len());
+        let options = self.question.as_ref().map_or(0, |question| question.options.len());
         if index < options {
-            if let Some(checked) = self.question_checked.get_mut(index) {
-                *checked = !*checked;
-            }
+            if let Some(checked) = self.question_checked.get_mut(index) { *checked = !*checked; }
         } else if let Some((_, checked)) = self.question_extras.get_mut(index - options) {
             *checked = !*checked;
         }
@@ -1389,18 +1206,10 @@ impl State {
             return;
         };
         if let Some(index) = question.options.iter().position(|option| option == text) {
-            if let Some(checked) = self.question_checked.get_mut(index) {
-                *checked = true;
-            }
-        } else if let Some((_, checked)) = self
-            .question_extras
-            .iter_mut()
-            .find(|(known, _)| known == text)
-        {
+            if let Some(checked) = self.question_checked.get_mut(index) { *checked = true; }
+        } else if let Some((_, checked)) = self.question_extras.iter_mut().find(|(known, _)| known == text) {
             *checked = true;
-        } else {
-            self.question_extras.push((text.to_owned(), true));
-        }
+        } else { self.question_extras.push((text.to_owned(), true)); }
     }
 
     /// What Enter submits for a multi question: every checked option in order, then
@@ -1414,12 +1223,7 @@ impl State {
             .filter(|(_, checked)| **checked)
             .map(|(option, _)| option.as_str())
             .collect();
-        picked.extend(
-            self.question_extras
-                .iter()
-                .filter(|(_, checked)| *checked)
-                .map(|(text, _)| text.as_str()),
-        );
+        picked.extend(self.question_extras.iter().filter(|(_, checked)| *checked).map(|(text, _)| text.as_str()));
         (!picked.is_empty()).then(|| picked.join(", "))
     }
 
@@ -1435,17 +1239,10 @@ impl State {
     /// answer, Enter submits it and Esc discards it. The draft is never touched, and
     /// Ctrl+C keeps its meaning of cancelling the job.
     fn answer(&mut self, key: KeyEvent) -> Action {
-        if key.kind == KeyEventKind::Release
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if key.kind == KeyEventKind::Release || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return Action::None;
         }
-        let multi = self
-            .question
-            .as_ref()
-            .is_some_and(|question| question.multi);
+        let multi = self.question.as_ref().is_some_and(|question| question.multi);
         if let Some(input) = &mut self.question_input {
             match key.code {
                 KeyCode::Char(c)
@@ -1453,15 +1250,11 @@ impl State {
                 {
                     input.push(c)
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                }
+                KeyCode::Backspace => { input.pop(); }
                 KeyCode::Enter if !input.trim().is_empty() => {
                     let typed = input.trim().to_owned();
                     self.question_input = None;
-                    if !multi {
-                        return Action::Answer(Some(typed));
-                    }
+                    if !multi { return Action::Answer(Some(typed)); }
                     self.question_add(&typed);
                 }
                 KeyCode::Esc => self.question_input = None,
@@ -1469,32 +1262,23 @@ impl State {
             }
             return Action::None;
         }
-        if key.kind == KeyEventKind::Repeat {
-            return Action::None;
-        }
+        if key.kind == KeyEventKind::Repeat { return Action::None; }
         let (options, extras) = self.question.as_ref().map_or((0, 0), |question| {
             (question.options.len(), self.question_extras.len())
         });
         let custom = options + extras;
         match key.code {
-            KeyCode::PageDown => {
-                self.question_page = self.question_page.saturating_add(1);
-            }
-            KeyCode::PageUp => {
-                self.question_page = self.question_page.saturating_sub(1);
-            }
+            KeyCode::PageDown => { self.question_page = self.question_page.saturating_add(1); }
+            KeyCode::PageUp => { self.question_page = self.question_page.saturating_sub(1); }
             KeyCode::Up | KeyCode::Down => {
-                self.question_selected = (self.question_selected
-                    + if key.code == KeyCode::Down { 1 } else { custom })
-                    % (custom + 1);
+                self.question_selected =
+                    (self.question_selected + if key.code == KeyCode::Down { 1 } else { custom }) % (custom + 1);
             }
             KeyCode::Enter => {
                 if self.question_selected == custom {
                     self.question_input = Some(String::new());
                 } else if multi {
-                    return self
-                        .question_answer()
-                        .map_or(Action::None, |text| Action::Answer(Some(text)));
+                    return self.question_answer().map_or(Action::None, |text| Action::Answer(Some(text)));
                 } else {
                     return self
                         .question_option(self.question_selected)
@@ -1507,18 +1291,14 @@ impl State {
                     if multi {
                         self.question_toggle(index);
                     } else {
-                        return self
-                            .question_option(index)
-                            .map_or(Action::None, |text| Action::Answer(Some(text)));
+                        return self.question_option(index).map_or(Action::None, |text| Action::Answer(Some(text)));
                     }
                 }
             }
             KeyCode::Char(' ') if multi => {
                 if self.question_selected == custom {
                     self.question_input = Some(String::new());
-                } else {
-                    self.question_toggle(self.question_selected);
-                }
+                } else { self.question_toggle(self.question_selected); }
             }
             KeyCode::Esc => return Action::Answer(None),
             _ => (),
@@ -1527,20 +1307,12 @@ impl State {
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
-        if key.kind == KeyEventKind::Release
-            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
-        {
+        if key.kind == KeyEventKind::Release || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter) {
             return Action::None;
         }
-        if self.approval.is_some() {
-            return self.approve(key);
-        }
-        if self.question.is_some() {
-            return self.answer(key);
-        }
-        if self.update.prompting() {
-            return self.update.key(key);
-        }
+        if self.approval.is_some() { return self.approve(key); }
+        if self.question.is_some() { return self.answer(key); }
+        if self.update.prompting() { return self.update.key(key); }
         if std::mem::take(&mut self.paste_overflow) && key.code == KeyCode::Enter {
             return Action::None;
         }
@@ -1589,11 +1361,7 @@ impl State {
         }
         if let Some(mut picker) = self.picker.take() {
             let reading = matches!(picker.kind, Pick::View(_) | Pick::Help { .. });
-            let count = if reading {
-                picker.entries().len()
-            } else {
-                picker.matches().len()
-            };
+            let count = if reading { picker.entries().len() } else { picker.matches().len() };
             self.selected = self.selected.min(count.saturating_sub(1));
             let mut keep = true;
             match key.code {
@@ -1603,9 +1371,7 @@ impl State {
                 }
                 KeyCode::Esc => keep = false,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => keep = false,
-                KeyCode::Char('u')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) && picker.filters_typing() =>
-                {
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) && picker.filters_typing() => {
                     picker.query.clear();
                     self.selected = 0;
                 }
@@ -1623,9 +1389,7 @@ impl State {
                         return Action::Preview(text);
                     }
                 }
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab
-                    if matches!(picker.kind, Pick::Help { .. }) =>
-                {
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab if matches!(picker.kind, Pick::Help { .. }) => {
                     let tab = match picker.kind {
                         Pick::Help { tab, .. } => tab,
                         _ => unreachable!("guarded above"),
@@ -1633,38 +1397,19 @@ impl State {
                     picker.show_tab(tab.step(key.code != KeyCode::Left));
                     self.selected = 0;
                 }
-                KeyCode::Left | KeyCode::Right
-                    if count != 0 && matches!(picker.kind, Pick::Setting("/effort", _)) =>
-                {
-                    self.selected = (self.selected
-                        + if key.code == KeyCode::Left {
-                            count - 1
-                        } else {
-                            1
-                        })
-                        % count;
+                KeyCode::Left | KeyCode::Right if count != 0 && matches!(picker.kind, Pick::Setting("/effort", _)) => {
+                    self.selected = (self.selected + if key.code == KeyCode::Left { count - 1 } else { 1 }) % count;
                 }
                 KeyCode::Up | KeyCode::Down if count != 0 => {
-                    self.selected = (self.selected
-                        + if key.code == KeyCode::Up {
-                            count - 1
-                        } else {
-                            1
-                        })
-                        % count;
+                    self.selected = (self.selected + if key.code == KeyCode::Up { count - 1 } else { 1 }) % count;
                 }
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Left | KeyCode::Right
                     if count != 0
-                        && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-                            || picker.kind == Pick::Session) =>
+                        && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) || picker.kind == Pick::Session) =>
                 {
                     let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
                     let pages = count.div_ceil(size);
-                    let step = if matches!(key.code, KeyCode::PageUp | KeyCode::Left) {
-                        pages - 1
-                    } else {
-                        1
-                    };
+                    let step = if matches!(key.code, KeyCode::PageUp | KeyCode::Left) { pages - 1 } else { 1 };
                     self.selected = ((self.selected / size + step) % pages) * size;
                 }
                 KeyCode::Backspace if picker.filters_typing() => {
@@ -1672,9 +1417,7 @@ impl State {
                     self.selected = 0;
                 }
                 KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && !c.is_control()
                         && picker.filters_typing() =>
                 {
@@ -1685,9 +1428,7 @@ impl State {
             }
             if keep {
                 self.picker = Some(picker);
-            } else {
-                self.close_picker(picker);
-            }
+            } else { self.close_picker(picker); }
             return Action::None;
         }
         if let Some(s) = &mut self.search {
@@ -1716,11 +1457,7 @@ impl State {
                     s.query.pop();
                     s.index = 0;
                 }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                     self.insert(&c.to_string())
                 }
                 _ => (),
@@ -1736,14 +1473,8 @@ impl State {
                 self.dismissed = false;
                 return Action::None;
             }
-            if self.live && key.code == KeyCode::Char('r') {
-                return Action::Run(Command::History);
-            }
-            return if key.code == KeyCode::Char('c') {
-                self.handle_ctrl_c_idle()
-            } else {
-                Action::None
-            };
+            if self.live && key.code == KeyCode::Char('r') { return Action::Run(Command::History); }
+            return if key.code == KeyCode::Char('c') { self.handle_ctrl_c_idle() } else { Action::None };
         }
         if key.code != KeyCode::Esc {
             self.last_esc_at = None;
@@ -1752,15 +1483,10 @@ impl State {
         }
         if self.scroll.is_some() && !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             self.scroll = None;
-            if matches!(key.code, KeyCode::End | KeyCode::Esc) {
-                return Action::None;
-            }
+            if matches!(key.code, KeyCode::End | KeyCode::Esc) { return Action::None; }
         }
         let visible = self.shown();
-        if matches!(
-            key.code,
-            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc | KeyCode::Tab
-        ) {
+        if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Esc | KeyCode::Tab) {
             self.history_at = None;
         }
         let visible_count = self.count(&visible);
@@ -1770,20 +1496,12 @@ impl State {
             KeyCode::PageUp | KeyCode::PageDown if visible_count > 0 => {
                 let size = page_size(terminal::size().map_or(24, |(_, rows)| rows));
                 let pages = visible_count.div_ceil(size);
-                let step = if key.code == KeyCode::PageUp {
-                    pages - 1
-                } else {
-                    1
-                };
+                let step = if key.code == KeyCode::PageUp { pages - 1 } else { 1 };
                 self.selected = ((self.selected / size + step) % pages) * size;
             }
             KeyCode::PageUp | KeyCode::PageDown if self.scrollable => {
                 let page = page_rows() as i32;
-                return Action::Scroll(if key.code == KeyCode::PageUp {
-                    -page
-                } else {
-                    page
-                });
+                return Action::Scroll(if key.code == KeyCode::PageUp { -page } else { page });
             }
             KeyCode::Esc if visible_count > 0 && matches!(visible, Some(Menu::Mention { .. })) => {
                 self.dismissed = true;
@@ -1814,23 +1532,15 @@ impl State {
                     } else {
                         self.dismissed = true;
                         self.last_esc_at = Some(now);
-                        self.ephemeral_hint = Some((
-                            crate::t!("再按一次 Esc 清空输入（并存入历史）").to_owned(),
-                            now,
-                        ));
+                        self.ephemeral_hint = Some((crate::t!("再按一次 Esc 清空输入（并存入历史）").to_owned(), now));
                     }
                 } else if doubled {
                     self.last_esc_at = None;
                     self.ephemeral_hint = None;
-                    if self.live {
-                        return Action::Run(Command::History);
-                    }
+                    if self.live { return Action::Run(Command::History); }
                 } else {
                     self.last_esc_at = Some(now);
-                    self.ephemeral_hint = Some((
-                        crate::t!("再按一次 Esc 回溯历史").to_owned(),
-                        now,
-                    ));
+                    self.ephemeral_hint = Some((crate::t!("再按一次 Esc 回溯历史").to_owned(), now));
                 }
             }
             KeyCode::Backspace => {
@@ -1873,13 +1583,8 @@ impl State {
                 }
             }
             KeyCode::Up | KeyCode::Down if visible_count > 0 => {
-                self.selected = (self.selected
-                    + if key.code == KeyCode::Up {
-                        visible_count - 1
-                    } else {
-                        1
-                    })
-                    % visible_count;
+                self.selected =
+                    (self.selected + if key.code == KeyCode::Up { visible_count - 1 } else { 1 }) % visible_count;
             }
             KeyCode::Tab if visible.is_none() && !self.candidates().is_empty() => {
                 self.dismissed = false;
@@ -1900,6 +1605,7 @@ impl State {
                             .and_then(|entry| {
                                 let name = self.name(entry);
                                 (name == self.draft).then_some(match entry {
+                                    Entry::Builtin(_) if name.contains(' ') || name == "/verbose" => Action::Preview(name),
                                     Entry::Builtin(index) => Action::Run(self.commands()[index].0),
                                     Entry::Custom(_) => Action::Preview(name),
                                 })
@@ -1923,22 +1629,12 @@ impl State {
             }
             KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
                 if key.code == KeyCode::Up {
-                    if self.history_at.is_none() {
-                        self.saved_draft = self.draft.clone();
-                    }
-                    self.history_at = Some(
-                        self.history_at
-                            .unwrap_or(self.history.len())
-                            .saturating_sub(1),
-                    );
+                    if self.history_at.is_none() { self.saved_draft = self.draft.clone(); }
+                    self.history_at = Some(self.history_at.unwrap_or(self.history.len()).saturating_sub(1));
                 } else if let Some(i) = self.history_at {
                     self.history_at = (i + 1 < self.history.len()).then_some(i + 1);
-                } else {
-                    return Action::None;
-                }
-                self.draft = self
-                    .history_at
-                    .map_or_else(|| self.saved_draft.clone(), |i| self.history[i].clone());
+                } else { return Action::None; }
+                self.draft = self.history_at.map_or_else(|| self.saved_draft.clone(), |i| self.history[i].clone());
                 self.cursor = self.draft.len();
                 self.completed = false;
             }
@@ -1968,9 +1664,7 @@ impl State {
             KeyCode::Char('?')
                 if self.live
                     && self.draft.is_empty()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 return Action::CheatSheet;
             }
@@ -2038,39 +1732,25 @@ impl Job {
         match self {
             Self::Turn { prompt, .. } | Self::Swarm { prompt, .. } => headline(prompt),
             Self::Compact { .. } => crate::t!("压缩会话").to_owned(),
-            Self::SideQuestion { prompt } => {
-                crate::t!("旁问：{}", headline(prompt))
-            }
+            Self::SideQuestion { prompt } => { crate::t!("旁问：{}", headline(prompt)) }
             Self::Plan { prompt, .. } => crate::t!("规划：{}", headline(prompt)),
             Self::Review { .. } => crate::t!("审查当前改动").to_owned(),
-            Self::Boost { prompt, .. } => {
-                crate::t!("推进：{}", headline(prompt))
-            }
+            Self::Boost { prompt, .. } => { crate::t!("推进：{}", headline(prompt)) }
         }
     }
 }
 
 pub(crate) fn headline(text: &str) -> String {
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .replace(['\t', '\r'], " ");
+    let first = text.lines().next().unwrap_or_default().replace(['\t', '\r'], " ");
     let first = first.trim();
     let mut shown: String = first.chars().filter(|c| !c.is_control()).take(60).collect();
-    if first.chars().count() > 60 {
-        shown.push('…');
-    }
+    if first.chars().count() > 60 { shown.push('…'); }
     shown
 }
 
 fn session_title(text: &str) -> String {
     let title = headline(text);
-    if title.is_empty() {
-        crate::t!("新会话").to_owned()
-    } else {
-        title
-    }
+    if title.is_empty() { crate::t!("新会话").to_owned() } else { title }
 }
 
 fn goal_prompt(task: &str) -> String {
@@ -2088,17 +1768,13 @@ enum Notice {
 }
 
 fn classify(notice: &str) -> Notice {
-    if notice.starts_with('✗') {
-        return Notice::Line(safe(notice).trim_end().to_owned());
-    }
+    if notice.starts_with('✗') { return Notice::Line(safe(notice).trim_end().to_owned()); }
     let notice = safe(notice).replace(['\n', '\t'], " ");
     if notice.starts_with(['☐', '◐', '☑']) {
         Notice::Line(notice.trim_end().to_owned())
     } else if notice.starts_with("Working ·") || notice.starts_with("Finished after") {
         Notice::Ignore
-    } else {
-        Notice::Status(notice)
-    }
+    } else { Notice::Status(notice) }
 }
 
 struct Running {
@@ -2123,13 +1799,7 @@ struct BackgroundRun {
 impl Running {
     fn status_label(&self, queued: usize) -> String {
         let elapsed = self.started.elapsed();
-        crate::t!(
-            "{} {}s · {} · 排队 {} · Ctrl+C 取消",
-            spinner(elapsed),
-            elapsed.as_secs(),
-            self.status,
-            queued
-        )
+        crate::t!("{} {}s · {} · 排队 {} · Ctrl+C 取消", spinner(elapsed), elapsed.as_secs(), self.status, queued)
     }
 }
 
@@ -2139,9 +1809,7 @@ fn spinner(elapsed: std::time::Duration) -> char {
 }
 
 impl Drop for Running {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    fn drop(&mut self) { self.task.abort(); }
 }
 
 fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
@@ -2182,13 +1850,7 @@ fn cancel_for_session_switch<W: Write>(
     state.status.clear();
     state.clear_approval();
     state.clear_question();
-    if let SessionPeer::Attached {
-        client,
-        remote_busy,
-        remote_status,
-        ..
-    } = peer
-    {
+    if let SessionPeer::Attached { client, remote_busy, remote_status, .. } = peer {
         if *remote_busy {
             client.cancel();
             *remote_busy = false;
@@ -2202,12 +1864,7 @@ fn cancel_for_session_switch<W: Write>(
         // Dropping `active` closes and discards its `events`, `notices`, `approvals`,
         // and `questions` channels so stale old-turn events never leak into the new session.
     }
-    if let SessionPeer::Host {
-        broker,
-        pending_approval_id,
-        pending_question_id,
-    } = peer
-    {
+    if let SessionPeer::Host { broker, pending_approval_id, pending_question_id } = peer {
         *pending_approval_id = None;
         *pending_question_id = None;
         broker.publish(crate::broker::WireEvent::TurnDone);
@@ -2240,12 +1897,7 @@ fn park_for_session_switch<W: Write>(
         let pending_approval = state.clear_approval();
         let pending_question = state.clear_question();
         let old_queue = std::mem::take(queue);
-        if let SessionPeer::Host {
-            broker,
-            pending_approval_id,
-            pending_question_id,
-        } = peer
-        {
+        if let SessionPeer::Host { broker, pending_approval_id, pending_question_id } = peer {
             *pending_approval_id = None;
             *pending_question_id = None;
             broker.publish(crate::broker::WireEvent::TurnDone);
@@ -2253,17 +1905,9 @@ fn park_for_session_switch<W: Write>(
         let short: String = old_id.chars().take(8).collect();
         background_runs.insert(
             old_id,
-            BackgroundRun {
-                running: active,
-                queue: old_queue,
-                pending_approval,
-                pending_question,
-                notified_wait: false,
-            },
+            BackgroundRun { running: active, queue: old_queue, pending_approval, pending_question, notified_wait: false },
         );
-        return Ok(Some(format!(
-            "原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）"
-        )));
+        return Ok(Some(format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")));
     }
     if running.is_some() || !queue.is_empty() {
         cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
@@ -2281,9 +1925,7 @@ fn poll_background_runs<W: Write>(
     for (id, bg) in background_runs.iter_mut() {
         let short: String = id.chars().take(8).collect();
         for _ in 0..256 {
-            if bg.running.events.try_recv().is_err() {
-                break;
-            }
+            if bg.running.events.try_recv().is_err() { break; }
         }
         while bg.running.notices.try_recv().is_ok() {}
         if bg.pending_approval.is_none()
@@ -2292,10 +1934,7 @@ fn poll_background_runs<W: Write>(
             bg.pending_approval = Some(approval);
             if !bg.notified_wait {
                 bg.notified_wait = true;
-                line(
-                    out,
-                    &format!("后台会话 {short} 等待审批，输入 /resume {short} 切回处理"),
-                )?;
+                line(out, &format!("后台会话 {short} 等待审批，输入 /resume {short} 切回处理"))?;
                 changed = true;
             }
         }
@@ -2305,10 +1944,7 @@ fn poll_background_runs<W: Write>(
             bg.pending_question = Some(question);
             if !bg.notified_wait {
                 bg.notified_wait = true;
-                line(
-                    out,
-                    &format!("后台会话 {short} 等待回答，输入 /resume {short} 切回处理"),
-                )?;
+                line(out, &format!("后台会话 {short} 等待回答，输入 /resume {short} 切回处理"))?;
                 changed = true;
             }
         }
@@ -2320,15 +1956,9 @@ fn poll_background_runs<W: Write>(
         if let Some(mut bg) = background_runs.remove(&id) {
             let short: String = id.chars().take(8).collect();
             match chat.runtime.block_on(&mut bg.running.task) {
-                Ok(Ok(())) => {
-                    line(out, &format!("后台会话 {short} 已完成（/resume {short} 查看）"))?;
-                }
-                Ok(Err(error)) => {
-                    failure(out, &format!("后台会话 {short} 失败：{error}"))?;
-                }
-                Err(error) => {
-                    failure(out, &format!("后台会话 {short} 异常：{error}"))?;
-                }
+                Ok(Ok(())) => { line(out, &format!("后台会话 {short} 已完成（/resume {short} 查看）"))?; }
+                Ok(Err(error)) => { failure(out, &format!("后台会话 {short} 失败：{error}"))?; }
+                Err(error) => { failure(out, &format!("后台会话 {short} 异常：{error}"))?; }
             }
             changed = true;
         }
@@ -2349,25 +1979,16 @@ fn resume_session<W: Write>(
     peer: &mut SessionPeer,
 ) -> Result<()> {
     let id = if argument.is_empty() || argument == "latest" {
-        chat.runtime
-            .block_on(chat.store.latest())?
-            .ok_or_else(|| crate::t!("没有可恢复的会话"))?
+        chat.runtime.block_on(chat.store.latest())?.ok_or_else(|| crate::t!("没有可恢复的会话"))?
     } else {
         // Allow short prefix matching against existing sessions (e.g. first 8 chars shown in notices)
         let sessions = chat.runtime.block_on(chat.store.list())?;
         if sessions.iter().any(|(sid, _)| sid == &argument) {
             argument
         } else {
-            let matches: Vec<&str> = sessions
-                .iter()
-                .filter(|(sid, _)| sid.starts_with(&argument))
-                .map(|(sid, _)| sid.as_str())
-                .collect();
-            if matches.len() == 1 {
-                matches[0].to_owned()
-            } else {
-                argument
-            }
+            let matches: Vec<&str> =
+                sessions.iter().filter(|(sid, _)| sid.starts_with(&argument)).map(|(sid, _)| sid.as_str()).collect();
+            if matches.len() == 1 { matches[0].to_owned() } else { argument }
         }
     };
     if chat.id.as_deref() == Some(id.as_str()) {
@@ -2389,20 +2010,14 @@ fn resume_session<W: Write>(
     if let Some(bg) = background_runs.remove(&id) {
         *running = Some(bg.running);
         *queue = bg.queue;
-        if let Some(approval) = bg.pending_approval {
-            state.open_approval(approval);
-        }
+        if let Some(approval) = bg.pending_approval { state.open_approval(approval); }
         if let Some(question) = bg.pending_question {
             state.question_checked = vec![false; question.options.len()];
             state.question = Some(question);
         }
         line(out, &format!("已切回运行中会话：{}（后台任务仍在继续）", safe(&id)))?;
-    } else {
-        line(out, &crate::t!("已恢复：{}", safe(&id)))?;
-    }
-    if let Some(notice) = parked {
-        line(out, &notice)?;
-    }
+    } else { line(out, &crate::t!("已恢复：{}", safe(&id)))?; }
+    if let Some(notice) = parked { line(out, &notice)?; }
     Ok(())
 }
 
@@ -2422,18 +2037,10 @@ fn fork_session<W: Write>(
     state: &mut State,
     peer: &mut SessionPeer,
 ) -> Result<()> {
-    let source = chat
-        .id
-        .clone()
-        .ok_or_else(|| crate::t!("尚无当前会话"))?;
-    let forked = chat.runtime.block_on(chat.store.fork(
-        &source,
-        if argument.is_empty() {
-            crate::t!("会话分支")
-        } else {
-            argument
-        },
-    ))?;
+    let source = chat.id.clone().ok_or_else(|| crate::t!("尚无当前会话"))?;
+    let forked = chat
+        .runtime
+        .block_on(chat.store.fork(&source, if argument.is_empty() { crate::t!("会话分支") } else { argument }))?;
     let replay = chat.runtime.block_on(chat.store.load(&forked))?;
     let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
         park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
@@ -2445,9 +2052,7 @@ fn fork_session<W: Write>(
     show_messages(out, &replay)?;
     state.restore_checklist(chat, &replay);
     line(out, &crate::t!("已分叉会话：{new}", new = safe(&forked)))?;
-    if let Some(notice) = parked {
-        line(out, &notice)?;
-    }
+    if let Some(notice) = parked { line(out, &notice)?; }
     Ok(())
 }
 
@@ -2466,9 +2071,7 @@ fn new_session<W: Write>(
     state: &mut State,
     peer: &mut SessionPeer,
 ) -> Result<()> {
-    let id = chat
-        .runtime
-        .block_on(chat.store.create(&session_title(argument)))?;
+    let id = chat.runtime.block_on(chat.store.create(&session_title(argument)))?;
     let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
         park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
     } else {
@@ -2477,34 +2080,20 @@ fn new_session<W: Write>(
     chat.switch_session(Some(id.clone()));
     reset_session_page(out, state, chat)?;
     line(out, &crate::t!("新会话：{}", safe(&id)))?;
-    if let Some(notice) = parked {
-        line(out, &notice)?;
-    }
+    if let Some(notice) = parked { line(out, &notice)?; }
     Ok(())
 }
 
 fn get_or_create_session(chat: &mut crate::Chat, text: &str) -> Result<String> {
-    if let Some(id) = &chat.id {
-        return Ok(id.clone());
-    }
-    let id = chat
-        .runtime
-        .block_on(chat.store.create(&session_title(text)))?;
+    if let Some(id) = &chat.id { return Ok(id.clone()); }
+    let id = chat.runtime.block_on(chat.store.create(&session_title(text)))?;
     chat.id = Some(id.clone());
     Ok(id)
 }
 
-fn extra(
-    out: &mut Screen<impl Write>,
-    chat: &mut crate::Chat,
-    name: &str,
-    argument: &str,
-    busy: bool,
-) -> Result<()> {
+fn extra(out: &mut Screen<impl Write>, chat: &mut crate::Chat, name: &str, argument: &str, busy: bool) -> Result<()> {
     let text = crate::commands::execute(chat, name, argument, busy)?;
-    if !text.is_empty() {
-        line(out, &text)?;
-    }
+    if !text.is_empty() { line(out, &text)?; }
     Ok(())
 }
 
@@ -2540,28 +2129,15 @@ fn child(
 /// The soft reply to a slash name no command answers to: the nearest few of the table's
 /// names and of the catalog's custom commands, when some are near enough.
 fn unknown(name: &str, table: &[(Command, &str, &str)], catalog: &Catalog) -> String {
-    let mut names: Vec<String> = table
-        .iter()
-        .map(|(_, name, _)| (*name).to_owned())
-        .collect();
-    names.extend(
-        catalog
-            .custom
-            .iter()
-            .map(|custom| format!("/{}", custom.name)),
-    );
+    let mut names: Vec<String> = table.iter().map(|(_, name, _)| (*name).to_owned()).collect();
+    names.extend(catalog.custom.iter().map(|custom| format!("/{}", custom.name)));
     crate::commands_catalog::unknown(name, &names)
 }
 
 /// The prompt `/skills` and `/<skill>` fill the draft with or send: the skill's name and
 /// its file, then the arguments.
 fn skill_prompt(name: &str, path: &str, argument: &str) -> String {
-    crate::t!(
-        "请阅读并遵循技能 {name}（{path}）：{argument}",
-        name = name,
-        path = path,
-        argument = argument
-    )
+    crate::t!("请阅读并遵循技能 {name}（{path}）：{argument}", name = name, path = path, argument = argument)
 }
 
 /// What a command says when there is no session yet, in place of the failure each one
@@ -2591,18 +2167,10 @@ fn empty_session(command: Command, compact_bytes: usize) -> Option<String> {
 /// agents and catalog all in place. The line reports real counts.
 fn reload(chat: &mut crate::Chat, catalog: &mut Catalog) -> Result<String> {
     let models = crate::profiles::choices()?.len();
-    let agents = crate::commands::reload(
-        chat,
-        crate::hooks::path().ok().as_deref(),
-        crate::agents::global_dir().ok().as_deref(),
-    )?;
+    let agents =
+        crate::commands::reload(chat, crate::hooks::path().ok().as_deref(), crate::agents::global_dir().ok().as_deref())?;
     *catalog = Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
-    Ok(reloaded(
-        models,
-        catalog.skills.len(),
-        agents,
-        catalog.custom.len(),
-    ))
+    Ok(reloaded(models, catalog.skills.len(), agents, catalog.custom.len()))
 }
 
 /// The `/reload` report: how many of each the session can see after rereading.
@@ -2633,7 +2201,58 @@ enum SessionPeer {
     },
 }
 
+fn cancel_turn(
+    out: &mut Screen<impl Write>, chat: &crate::Chat, running: &mut Option<Running>,
+    reply: &mut Reply, state: &mut State, peer: &mut SessionPeer, discard_tools: bool,
+) -> Result<()> {
+    if let SessionPeer::Attached { client, remote_busy: true, .. } = peer {
+        client.cancel();
+        return Ok(());
+    }
+    let Some(mut active) = running.take() else { return Ok(()) };
+    if active.task.is_finished() || !active.job.try_cancel() {
+        *running = Some(active);
+        return Ok(());
+    }
+    to_bottom(out, state)?;
+    close_menu(out, state)?;
+    out.restore()?;
+    if discard_tools { reply.clear_pending_tools(); }
+    reply.finish(out)?;
+    match chat.runtime.block_on(&mut active.task) {
+        Ok(Err(error)) if error != "已取消" => peer.report_error(out, error)?,
+        Err(e) if !e.is_cancelled() => peer.report_error(out, e.to_string())?,
+        _ => {
+            let msg = crate::t!("已取消当前任务。");
+            if let SessionPeer::Host { broker, .. } = peer {
+                broker.publish(crate::broker::WireEvent::Line { text: msg.to_owned() });
+            }
+            line(out, msg)?;
+        }
+    }
+    peer.finish_turn(state);
+    Ok(())
+}
+
 impl SessionPeer {
+    fn report_error(&self, out: &mut Screen<impl Write>, text: String) -> io::Result<()> {
+        if let Self::Host { broker, .. } = self {
+            broker.publish(crate::broker::WireEvent::Error { text: text.clone() });
+        }
+        failure(out, &text)
+    }
+
+    fn finish_turn(&mut self, state: &mut State) {
+        if let Self::Host { broker, pending_approval_id, pending_question_id } = self {
+            *pending_approval_id = None;
+            *pending_question_id = None;
+            broker.publish(crate::broker::WireEvent::TurnDone);
+        }
+        state.status.clear();
+        state.clear_approval();
+        state.clear_question();
+    }
+
     fn session_id(&self) -> Option<&str> {
         match self {
             Self::None => None,
@@ -2642,19 +2261,9 @@ impl SessionPeer {
         }
     }
 
-    fn is_attached(&self) -> bool {
-        matches!(self, Self::Attached { .. })
-    }
+    fn is_attached(&self) -> bool { matches!(self, Self::Attached { .. }) }
 
-    fn remote_busy(&self) -> bool {
-        matches!(
-            self,
-            Self::Attached {
-                remote_busy: true,
-                ..
-            }
-        )
-    }
+    fn remote_busy(&self) -> bool { matches!(self, Self::Attached { remote_busy: true, .. }) }
 }
 
 fn sync_session_peer(
@@ -2663,9 +2272,7 @@ fn sync_session_peer(
     runtime: &tokio::runtime::Handle,
     out: &mut Screen<impl Write>,
 ) -> io::Result<()> {
-    if peer.session_id() == session_id {
-        return Ok(());
-    }
+    if peer.session_id() == session_id { return Ok(()); }
     *peer = SessionPeer::None;
     let Some(id) = session_id else {
         return Ok(());
@@ -2693,11 +2300,7 @@ fn sync_session_peer(
             )?;
         }
     } else if let Some(broker) = crate::broker::SessionHost::start(id, runtime) {
-        *peer = SessionPeer::Host {
-            broker,
-            pending_approval_id: None,
-            pending_question_id: None,
-        };
+        *peer = SessionPeer::Host { broker, pending_approval_id: None, pending_question_id: None };
     }
     Ok(())
 }
@@ -2714,10 +2317,7 @@ fn enqueue(
         if !client.submit(text.clone()) {
             state.draft = text;
             state.cursor = state.draft.len();
-            failure(
-                out,
-                crate::t!("宿主队列已满或连接已断开；输入已保留，请稍后重试。"),
-            )?;
+            failure(out, crate::t!("宿主队列已满或连接已断开；输入已保留，请稍后重试。"))?;
         }
         return Ok(());
     }
@@ -2728,10 +2328,7 @@ fn enqueue(
         return Ok(());
     }
     let prompt_copy = text.clone();
-    queue_job(out, chat, queue, text, |id, prompt| Job::Turn {
-        id,
-        prompt,
-    })?;
+    queue_job(out, chat, queue, text, |id, prompt| Job::Turn { id, prompt })?;
     sync_session_peer(peer, chat.id.as_deref(), &chat.runtime, out)?;
     if let SessionPeer::Host { broker, .. } = peer {
         broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
@@ -2768,23 +2365,16 @@ fn swarm(
 ) -> Result<()> {
     let trimmed = argument.trim();
     let task: std::borrow::Cow<'_, str> = if trimmed.is_empty() {
-        if chat.id.is_none() {
-            return Err(crate::t!("用法：/swarm 任务").into());
-        }
+        if chat.id.is_none() { return Err(crate::t!("用法：/swarm 任务").into()); }
         std::borrow::Cow::Owned(crate::t!("继续推进当前会话中的任务").to_owned())
     } else {
         std::borrow::Cow::Borrowed(trimmed)
     };
-    if queue.len() >= 8 {
-        return Err(crate::t!("队列已满（8）").into());
-    }
+    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
     let id = get_or_create_session(chat, &task)?;
     user_line(out, &crate::t!("协作：{task}", task = task))?;
     chat.settings.files.clear();
-    queue.push_back(Job::Swarm {
-        id,
-        prompt: crate::commands::swarm_prompt(&task),
-    });
+    queue.push_back(Job::Swarm { id, prompt: crate::commands::swarm_prompt(&task) });
     Ok(())
 }
 
@@ -2811,12 +2401,7 @@ fn parse_boost_args(argument: &str) -> Result<(Option<crate::Effort>, &str)> {
             "medium" => crate::Effort::Medium,
             "high" => crate::Effort::High,
             "max" | "xhigh" => crate::Effort::Max,
-            _ => {
-                return Err(crate::t!(
-                    "用法：/boost [--effort none|low|medium|high|max] <任务>"
-                )
-                .into());
-            }
+            _ => { return Err(crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>").into()); }
         };
         return Ok((Some(effort), task));
     }
@@ -2835,15 +2420,9 @@ fn boost(
 ) -> Result<()> {
     let (explicit_effort, task) = parse_boost_args(argument)?;
     if task.is_empty() {
-        return line(
-            out,
-            crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>"),
-        )
-        .map_err(Into::into);
+        return line(out, crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>")).map_err(Into::into);
     }
-    if queue.len() >= 8 {
-        return Err(crate::t!("队列已满（8）").into());
-    }
+    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
     let cache_safe = chat.engine.model().supports_cache_safe_effort();
     let agent_effort = chat.engine.agent().and_then(|agent| agent.effort);
     let chosen_effort = if agent_effort.is_some() {
@@ -2856,26 +2435,14 @@ fn boost(
         None
     };
     let prompt = crate::commands::boost_prompt(task);
-    queue_job(
-        out,
-        chat,
-        queue,
-        crate::t!("推进：{task}", task = task),
-        move |id, _| Job::Boost {
-            id,
-            prompt,
-            effort: chosen_effort,
-        },
-    )?;
+    queue_job(out, chat, queue, crate::t!("推进：{task}", task = task), move |id, _| Job::Boost {
+        id,
+        prompt,
+        effort: chosen_effort,
+    })?;
     if let Some(effort) = agent_effort {
         let effort = crate::label(effort);
-        line(
-            out,
-            &crate::t!(
-                "当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。",
-                effort = effort
-            ),
-        )?;
+        line(out, &crate::t!("当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。", effort = effort))?;
     } else if let Some(e) = explicit_effort {
         if !cache_safe && e != chat.settings.effort {
             let e_lbl = crate::label(e);
@@ -2972,9 +2539,7 @@ fn copy_to<W: Write>(writer: &mut W, text: &str, mode: &str, local: bool, osc: b
         return Ok(crate::t!("已复制到系统剪贴板。"));
     }
     if matches!(mode, "auto" | "osc52") && osc {
-        if text.len() > 74_000 {
-            return Err(crate::t!("回复超过终端复制上限，可用 /copy file 保存完整回复。").into());
-        }
+        if text.len() > 74_000 { return Err(crate::t!("回复超过终端复制上限，可用 /copy file 保存完整回复。").into()); }
         execute!(writer, crossterm::clipboard::CopyToClipboard::to_clipboard_from(text))
             .map_err(|_| crate::t!("复制失败，可用 /copy file 保存完整回复。"))?;
         return Ok(crate::t!("已向终端发送复制请求。"));
@@ -3012,9 +2577,7 @@ enum Clip {
 /// running after the wait (wl-copy and xsel stay alive to serve the clipboard).
 #[cfg(unix)]
 fn local_copy(text: &str, programs: &[&[&str]]) -> bool {
-    programs
-        .iter()
-        .any(|program| matches!(copy_with(program, text), Clip::Exited(true) | Clip::Serving))
+    programs.iter().any(|program| matches!(copy_with(program, text), Clip::Exited(true) | Clip::Serving))
 }
 
 fn copy_with(program: &[&str], text: &str) -> Clip {
@@ -3043,13 +2606,9 @@ fn copy_with(program: &[&str], text: &str) -> Clip {
         };
         let _ = tx.send(Phase::Spawned(child.id()));
         let mut stdin = child.stdin.take().unwrap();
-        let written = stdin
-            .write_all(text.as_bytes())
-            .and_then(|()| stdin.flush());
+        let written = stdin.write_all(text.as_bytes()).and_then(|()| stdin.flush());
         drop(stdin);
-        if written.is_ok() {
-            let _ = tx.send(Phase::Written);
-        }
+        if written.is_ok() { let _ = tx.send(Phase::Written); }
         let status = child.wait().is_ok_and(|status| status.success());
         let _ = tx.send(Phase::Exited(status));
     });
@@ -3078,37 +2637,25 @@ fn help_lines(state: &State, query: &str) -> Vec<String> {
     let query = query.trim();
     let table = state.commands();
     let matches: Vec<&(Command, &str, &str)> = if query.is_empty() {
-        if state.snapshot {
-            table.iter().collect()
-        } else {
-            table[..DEFAULT_HELP_COUNT].iter().collect()
-        }
+        if state.snapshot { table.iter().collect() } else { table[..DEFAULT_HELP_COUNT].iter().collect() }
     } else {
         let lower = query.to_lowercase();
         table
             .iter()
             .filter(|(_, name, description)| {
                 name.to_lowercase().contains(&lower)
-                    || command_description(name, description)
-                        .to_lowercase()
-                        .contains(&lower)
+                    || subsequence_score(&lower, name).is_some()
+                    || command_description(name, description).to_lowercase().contains(&lower)
             })
             .collect()
     };
-    let mut lines: Vec<String> = matches
-        .iter()
-        .map(|(_, name, description)| format!("{name}  {}", command_description(name, description)))
-        .collect();
+    let mut lines: Vec<String> =
+        matches.iter().map(|(_, name, description)| format!("{name}  {}", command_description(name, description))).collect();
     if query.is_empty() && !state.snapshot && table.len() > DEFAULT_HELP_COUNT {
         let hidden = table.len() - DEFAULT_HELP_COUNT;
-        lines.push(crate::t!(
-            "另有 {} 条命令未列出；输入 /help 关键词 筛选，/help / 列出全部。",
-            hidden
-        ));
+        lines.push(crate::t!("另有 {} 条命令未列出；输入 /help 关键词 筛选，/help / 列出全部。", hidden));
     }
-    if lines.is_empty() {
-        lines.push(crate::t!("没有匹配“{query}”的命令。", query = query));
-    }
+    if lines.is_empty() { lines.push(crate::t!("没有匹配“{query}”的命令。", query = query)); }
     lines
 }
 
@@ -3116,17 +2663,10 @@ fn help_lines(state: &State, query: &str) -> Vec<String> {
 /// and where it runs. Without a live session the rows describe the preview.
 fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
     let version = env!("CARGO_PKG_VERSION");
-    let mut lines = vec![crate::t!(
-        "Lyon {} · 在终端读写代码、运行命令的编码助手",
-        version
-    )];
+    let mut lines = vec![crate::t!("Lyon {} · 在终端读写代码、运行命令的编码助手", version)];
     match chat {
         Some(chat) => {
-            let agent = chat
-                .settings
-                .agent
-                .as_ref()
-                .map_or_else(String::new, |agent| format!(" · Agent {}", agent.name));
+            let agent = chat.settings.agent.as_ref().map_or_else(String::new, |agent| format!(" · Agent {}", agent.name));
             lines.push(crate::t!(
                 "模型 {}{} · 推理 {} · 思考 {}",
                 chat.engine.model().name,
@@ -3134,26 +2674,14 @@ fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
                 crate::label(chat.settings.effort),
                 if chat.settings.thinking { "on" } else { "off" }
             ));
-            lines.push(crate::t!(
-                "工作目录 {}",
-                crate::platform::display_path(&crate::directory(Some(chat)))
-            ));
-            lines.push(crate::t!(
-                "会话 {}",
-                chat.id
-                    .as_deref()
-                    .map(safe)
-                    .unwrap_or_else(|| crate::t!("未创建").into())
-            ));
+            lines.push(crate::t!("工作目录 {}", crate::platform::display_path(&crate::directory(Some(chat)))));
+            lines.push(crate::t!("会话 {}", chat.id.as_deref().map(safe).unwrap_or_else(|| crate::t!("未创建").into())));
             lines.push(crate::t!("权限 {}", crate::permissions(&chat.settings)));
             lines.push(chat.settings.sandbox_status());
         }
         None => {
             lines.push(crate::t!("模型 未连接 · /connect 选择").into());
-            lines.push(crate::t!(
-                "工作目录 {}",
-                crate::platform::display_path(&crate::directory(None))
-            ));
+            lines.push(crate::t!("工作目录 {}", crate::platform::display_path(&crate::directory(None))));
             lines.push(crate::t!("预览模式：命令只展示，不发送").into());
         }
     }
@@ -3168,12 +2696,7 @@ fn help_general(chat: Option<&crate::Chat>) -> Vec<String> {
 /// The tabbed `/help` panel; the commands tab is the full listing and the
 /// shortcuts tab is the `?` cheat sheet.
 fn help_picker(state: &State, chat: Option<&crate::Chat>) -> Picker {
-    Picker::help(
-        state.help_tab,
-        help_general(chat),
-        help_lines(state, "/"),
-        cheat_sheet(),
-    )
+    Picker::help(state.help_tab, help_general(chat), help_lines(state, "/"), cheat_sheet())
 }
 
 /// Opens `/help` where it was last closed: the remembered tab and row.
@@ -3189,34 +2712,19 @@ fn open_help(state: &mut State, chat: Option<&crate::Chat>) {
 /// narrow for the tab bar keeps the switch keys, and a wide one shows the bar.
 fn help_hint(tab: HelpTab, row: Option<&str>, width: usize) -> String {
     let open = format!("[{}]", tab.name());
-    if let Some(row) = row {
-        return crate::t!("{open} · {row} · Esc 返回", open = open, row = row);
-    }
+    if let Some(row) = row { return crate::t!("{open} · {row} · Esc 返回", open = open, row = row); }
     let full = crate::t!("命令帮助 {} ←/→/Tab 切换 · Esc 返回", tab.strip());
-    if full.width() <= width {
-        full
-    } else {
-        crate::t!("{open} ←/→/Tab 切换 · Esc 返回", open = open)
-    }
+    if full.width() <= width { full } else { crate::t!("{open} ←/→/Tab 切换 · Esc 返回", open = open) }
 }
 
 fn open_picker(state: &mut State, picker: Picker) {
-    state.selected = picker
-        .items
-        .iter()
-        .position(|item| item.note == crate::t!("当前"))
-        .unwrap_or(0);
+    state.selected = picker.items.iter().position(|item| item.note == crate::t!("当前")).unwrap_or(0);
     state.picker = Some(picker);
 }
 
 /// `/language [code]`: no code opens the 12-language picker, a code switches at once
 /// and persists the choice under `<config_root>/language`.
-fn language_command(
-    out: &mut Screen<impl Write>,
-    state: &mut State,
-    argument: &str,
-    color: bool,
-) -> Result<()> {
+fn language_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str, color: bool) -> Result<()> {
     language_command_with(out, state, argument, color, |lang| {
         crate::i18n::set(lang);
         crate::i18n::save(lang)
@@ -3257,19 +2765,12 @@ fn language_command_with(
     // the command, not the one just chosen: the rest of the interface follows on
     // the next start, so a notice in the new language could be unreadable here.
     let prev = crate::i18n::current();
-    let notice = crate::i18n::render_in(
-        prev,
-        "已切换界面语言：{label}。重启 Lyon 后全部界面生效。",
-        &[],
-        &[("label", &label)],
-    );
+    let notice =
+        crate::i18n::render_in(prev, "已切换界面语言：{label}。重启 Lyon 后全部界面生效。", &[], &[("label", &label)]);
     let saved = commit(lang);
     line(out, &notice)?;
     if let Err(error) = saved {
-        failure(
-            out,
-            &crate::i18n::render_in(prev, "语言保存失败：{error}", &[], &[("error", &error)]),
-        )?;
+        failure(out, &crate::i18n::render_in(prev, "语言保存失败：{error}", &[], &[("error", &error)]))?;
     }
     Ok(())
 }
@@ -3322,15 +2823,31 @@ fn verbose_command(out: &mut Screen<impl Write>, verbose: bool) -> io::Result<()
     out.density = Density::Rich;
     transcript(out, if verbose { "工具详情：展开" } else { "工具详情：折叠" })?;
     if verbose {
-        for detail in std::mem::take(&mut out.tool_history) {
-            detail.show(out)?;
-        }
+        for detail in std::mem::take(&mut out.tool_history) { detail.show(out)?; }
     }
     Ok(())
 }
 
 fn toggle_verbose(out: &mut Screen<impl Write>) -> io::Result<()> {
     verbose_command(out, !out.verbose_tools)
+}
+
+fn display_command(out: &mut Screen<impl Write>, state: &mut State, chat: Option<&crate::Chat>,
+                   command: Command, arg: &str) -> Result<()> {
+    let redraw = match command {
+        Command::Local("/verbose") => return Ok(toggle_verbose(out)?),
+        Command::Local("/density") => {
+            density_command(out, state, arg)?;
+            !arg.is_empty() && (chat.is_none() || !matches!(arg, "normal" | "verbose"))
+        }
+        Command::Themes => {
+            theme_command(out, state, arg)?;
+            matches!(arg, "edge" | "sigil")
+        }
+        _ => unreachable!(),
+    };
+    if redraw { brand(out, state, chat)?; }
+    Ok(())
 }
 
 fn density_command(out:&mut Screen<impl Write>,state:&mut State,arg:&str)->Result<()>{
@@ -3351,22 +2868,14 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
         let current = state.theme.name();
         open_picker(
             state,
-            Picker::setting(
-                "/themes",
-                crate::t!("终端主题"),
-                &["default", "ocean", "mono","edge","sigil"],
-                current,
-            ),
+            Picker::setting("/themes", crate::t!("终端主题"), &["default", "ocean", "mono", "edge", "sigil"], current),
         );
         return Ok(());
     }
     match Theme::parse(argument) {
         Some(theme) => {
             state.theme = theme;
-            line(
-                out,
-                &crate::t!("已切换主题 {}，提示符和菜单高亮随之变化。", theme.name()),
-            )?;
+            line(out, &crate::t!("已切换主题 {}，提示符和菜单高亮随之变化。", theme.name()))?;
         }
         None if argument.trim().is_empty() => line(
             out,
@@ -3404,89 +2913,39 @@ fn profile_picker(
     current_profile: Option<&str>,
     current_model: Option<&str>,
 ) -> Picker {
-    let hosts: std::collections::BTreeSet<&str> = choices
-        .iter()
-        .map(|row| row.host.as_str())
-        .filter(|h| !h.is_empty())
-        .collect();
-    let subtitle = if hosts.len() == 1 {
-        hosts.into_iter().next().unwrap_or_default().to_owned()
-    } else {
-        String::new()
-    };
+    let hosts: std::collections::BTreeSet<&str> =
+        choices.iter().map(|row| row.host.as_str()).filter(|h| !h.is_empty()).collect();
+    let subtitle = if hosts.len() == 1 { hosts.into_iter().next().unwrap_or_default().to_owned() } else { String::new() };
     let mut current_found = false;
     let mut items = Vec::with_capacity(choices.len() + 1);
     let mut seen = std::collections::HashSet::new();
     for row in choices {
         if !seen.insert((row.profile.clone(), row.model.clone())) { continue; }
         // Bind a provider explicitly so a later refresh cannot reinterpret the key as an ID.
-        let key = if row.key.contains('/') {
-            format!("@{}/{}", row.profile, row.model)
-        } else {
-            row.key
-        };
-        let is_current = current_profile == Some(&row.profile)
-            && current_model.is_none_or(|m| m == row.model);
-        if is_current {
-            current_found = true;
-        }
+        let key = if row.key.contains('/') { format!("@{}/{}", row.profile, row.model) } else { row.key };
+        let is_current = current_profile == Some(&row.profile) && current_model.is_none_or(|m| m == row.model);
+        if is_current { current_found = true; }
         let label = if !row.display.is_empty() {
             row.display
         } else {
-            key.split_once('/')
-                .map(|(_, model_id)| model_id.to_owned())
-                .unwrap_or_else(|| key.clone())
+            key.split_once('/').map(|(_, model_id)| model_id.to_owned()).unwrap_or_else(|| key.clone())
         };
-        let note = if is_current {
-            crate::t!("[当前] {detail}", detail = row.detail)
-                .trim_end()
-                .to_owned()
-        } else {
-            row.detail
-        };
-        let search = format!(
-            "{} {} {} {}",
-            row.profile,
-            row.model,
-            row.host,
-            if row.default { "[默认] default" } else { "" }
-        );
-        items.push(Choice {
-            key,
-            label,
-            note,
-            search,
-        });
+        let note =
+            if is_current { crate::t!("[当前] {detail}", detail = row.detail).trim_end().to_owned() } else { row.detail };
+        let search =
+            format!("{} {} {} {}", row.profile, row.model, row.host, if row.default { "[默认] default" } else { "" });
+        items.push(Choice { key, label, note, search });
     }
-    if !current_found
-        && let (Some(profile), Some(model)) = (current_profile, current_model)
-    {
+    if !current_found && let (Some(profile), Some(model)) = (current_profile, current_model) {
         let key = format!("@{profile}/{model}");
-        let note = crate::t!("[当前] {detail}", detail = "")
-            .trim_end()
-            .to_owned();
-        items.push(Choice {
-            key,
-            label: model.to_owned(),
-            note,
-            search: format!("{profile} {model}"),
-        });
+        let note = crate::t!("[当前] {detail}", detail = "").trim_end().to_owned();
+        items.push(Choice { key, label: model.to_owned(), note, search: format!("{profile} {model}") });
     }
-    Picker {
-        kind: Pick::Profile,
-        query: String::new(),
-        subtitle,
-        items,
-    }
+    Picker { kind: Pick::Profile, query: String::new(), subtitle, items }
 }
 
 /// `/title on|off`: OSC 0 titles follow the status bar once switched on.
-fn title_command(
-    out: &mut Screen<impl Write>,
-    state: &mut State,
-    argument: &str,
-    color: bool,
-) -> Result<()> {
+fn title_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str, color: bool) -> Result<()> {
     match argument {
         "on" if !color => return Err(crate::t!("纯文本模式不支持终端标题。").into()),
         "on" => {
@@ -3495,19 +2954,11 @@ fn title_command(
         }
         "off" => {
             state.title = false;
-            if color && !state.title_text.is_empty() {
-                write!(out, "\x1b]0;\x07")?;
-            }
+            if color && !state.title_text.is_empty() { write!(out, "\x1b]0;\x07")?; }
             state.title_text.clear();
             line(out, crate::t!("已关闭终端标题。"))?;
         }
-        "" => line(
-            out,
-            &crate::t!(
-                "终端标题：{}。用法：/title on|off",
-                if state.title { "on" } else { "off" }
-            ),
-        )?,
+        "" => line(out, &crate::t!("终端标题：{}。用法：/title on|off", if state.title { "on" } else { "off" }))?,
         _ => return Err(crate::t!("用法：/title on|off").into()),
     }
     Ok(())
@@ -3538,44 +2989,28 @@ fn profile_argument(
     match words.as_slice() {
         ["default", name] => {
             if crate::profiles::set_default(name).is_ok() {
-                line(
-                    out,
-                    &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name),
-                )?;
+                line(out, &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name))?;
                 return Ok(None);
             }
             let model = crate::profiles::resolve_spec(name, current)?;
             if let Some(profile) = model.profile.as_deref() {
                 crate::profiles::remember_last(profile, &model.name)?;
             }
-            line(
-                out,
-                &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name),
-            )?;
+            line(out, &crate::t!("已将 {name} 设为默认配置，下次启动时使用。", name = name))?;
             Ok(None)
         }
         ["remove", name] => {
             let was_default = crate::profiles::default_name()?.as_deref() == Some(*name);
             crate::profiles::remove(name)?;
             if was_default {
-                line(
-                    out,
-                    &crate::t!("已移除 {name}，并清除默认配置；密钥文件保留。", name = name),
-                )?;
-            } else {
-                line(
-                    out,
-                    &crate::t!("已移除 {name}；密钥文件保留。", name = name),
-                )?;
-            }
+                line(out, &crate::t!("已移除 {name}，并清除默认配置；密钥文件保留。", name = name))?;
+            } else { line(out, &crate::t!("已移除 {name}；密钥文件保留。", name = name))?; }
             Ok(None)
         }
         [name] => crate::profiles::resolve_spec(name, current).map(Some),
         ["default", ..] => Err(crate::t!("用法：/connect default NAME").into()),
         ["remove", ..] => Err(crate::t!("用法：/connect remove NAME").into()),
-        _ => Err(
-            crate::t!("用法：/connect NAME | /connect default NAME | /connect remove NAME").into(),
-        ),
+        _ => Err(crate::t!("用法：/connect NAME | /connect default NAME | /connect remove NAME").into()),
     }
 }
 
@@ -3587,10 +3022,7 @@ struct ScheduleScope {
 
 impl ScheduleScope {
     fn of(chat: &crate::Chat) -> Self {
-        Self {
-            session_id: chat.id.clone(),
-            workspace_root: chat.settings.root.clone(),
-        }
+        Self { session_id: chat.id.clone(), workspace_root: chat.settings.root.clone() }
     }
 }
 
@@ -3602,25 +3034,13 @@ struct BoundSchedule {
 
 impl BoundSchedule {
     fn new() -> Self {
-        Self {
-            inner: crate::commands::Schedule::new(),
-            scopes: std::collections::HashMap::new(),
-            pending: Vec::new(),
-        }
+        Self { inner: crate::commands::Schedule::new(), scopes: std::collections::HashMap::new(), pending: Vec::new() }
     }
 
-    fn run(
-        &mut self,
-        runtime: &tokio::runtime::Handle,
-        argument: &str,
-        scope: ScheduleScope,
-    ) -> String {
+    fn run(&mut self, runtime: &tokio::runtime::Handle, argument: &str, scope: ScheduleScope) -> String {
         let trimmed = argument.trim();
         let text = crate::commands::schedule(&mut self.inner, runtime, trimmed);
-        if let Some(id) = trimmed
-            .strip_prefix("cancel ")
-            .and_then(|rest| rest.trim().parse::<u64>().ok())
-        {
+        if let Some(id) = trimmed.strip_prefix("cancel ").and_then(|rest| rest.trim().parse::<u64>().ok()) {
             self.scopes.remove(&id);
             self.pending.retain(|(pending_id, _, _)| *pending_id != id);
         } else if trimmed != "list"
@@ -3645,26 +3065,17 @@ impl BoundSchedule {
     fn pop_matching(&mut self, current: &ScheduleScope) -> Option<(u64, String)> {
         while !self.pending.is_empty() {
             let (id, prompt, scope) = self.pending.remove(0);
-            if &scope == current {
-                return Some((id, prompt));
-            }
+            if &scope == current { return Some((id, prompt)); }
         }
         None
     }
 
     fn cancel_outside(&mut self, current: &ScheduleScope) -> usize {
-        let stale: Vec<u64> = self
-            .scopes
-            .iter()
-            .filter(|(_, scope)| *scope != current)
-            .map(|(&id, _)| id)
-            .collect();
+        let stale: Vec<u64> = self.scopes.iter().filter(|(_, scope)| *scope != current).map(|(&id, _)| id).collect();
         let mut cancelled = 0;
         for id in stale {
             self.scopes.remove(&id);
-            if self.inner.cancel(id).is_some() {
-                cancelled += 1;
-            }
+            if self.inner.cancel(id).is_some() { cancelled += 1; }
         }
         let before = self.pending.len();
         self.pending.retain(|(_, _, scope)| scope == current);
@@ -3672,26 +3083,15 @@ impl BoundSchedule {
         cancelled
     }
 
-    fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
+    fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
-    fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.inner.next_deadline()
-    }
+    fn next_deadline(&self) -> Option<std::time::Instant> { self.inner.next_deadline() }
 }
 
 fn extract_scheduled_id(text: &str) -> Option<u64> {
     let hash = text.find('#')?;
-    let digits: String = text[hash + 1..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
+    let digits: String = text[hash + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
 }
 
 const LOADING_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -3708,16 +3108,13 @@ impl LoadingThrottle {
             self.last = None;
             return false;
         }
-        self.last
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= LOADING_REDRAW_INTERVAL)
+        self.last.is_none_or(|prev| now.saturating_duration_since(prev) >= LOADING_REDRAW_INTERVAL)
     }
 
     fn mark_drawn(&mut self, loading: bool, now: std::time::Instant) {
         if loading {
             self.last = Some(now);
-        } else {
-            self.last = None;
-        }
+        } else { self.last = None; }
     }
 }
 
@@ -3732,18 +3129,13 @@ fn start_update(out: &mut Screen<impl Write>, state: &mut State, arg: &str, rt: 
         if !matches!(state.update, StartupUpdate::ManualChecking(_)) {
             state.update = StartupUpdate::ManualChecking(rt.spawn(manual_update_check()));
         }
-    } else {
-        return Err(crate::t!("用法：/update 或 /update check").into());
-    }
+    } else { return Err(crate::t!("用法：/update 或 /update check").into()); }
     Ok(())
 }
 
 async fn manual_update_check() -> Result<String> {
     match crate::update::check().await? {
-        crate::update::Status::Latest => Ok(crate::t!(
-            "当前已是最新版本 Lyon {}",
-            env!("CARGO_PKG_VERSION")
-        )),
+        crate::update::Status::Latest => Ok(crate::t!("当前已是最新版本 Lyon {}", env!("CARGO_PKG_VERSION"))),
         crate::update::Status::Available(tag) => Ok(crate::i18n::render(
             "发现新版本 Lyon {tag}（当前 {}），使用 /update 更新",
             &[&env!("CARGO_PKG_VERSION")],
@@ -3762,35 +3154,20 @@ fn connect_and_remember(
     model: crate::model::Model,
     running: bool,
 ) -> Result<()> {
-    let remembered = model
-        .profile
-        .as_deref()
-        .map(|profile| (profile.to_owned(), model.name.clone()));
+    let remembered = model.profile.as_deref().map(|profile| (profile.to_owned(), model.name.clone()));
     let message = crate::connect(chat, model)?;
     if let Some((profile, name)) = remembered
         && let Err(error) = crate::profiles::remember_last(&profile, &name)
     {
-        failure(
-            out,
-            &crate::t!("未能保存默认模型记录：{error}", error = error),
-        )?;
+        failure(out, &crate::t!("未能保存默认模型记录：{error}", error = error))?;
     }
     line(out, &message)?;
-    if running {
-        line(
-            out,
-            &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"),
-        )?;
-    }
+    if running { line(out, &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"))?; }
     Ok(())
 }
 
 fn finish_connect(state: &mut State) -> Result<crate::model::Model> {
-    state
-        .connect
-        .take()
-        .ok_or_else(|| crate::t!("接入已取消"))?
-        .save()
+    state.connect.take().ok_or_else(|| crate::t!("接入已取消"))?.save()
 }
 
 fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<bool> {
@@ -3801,13 +3178,7 @@ fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Resul
     if let Polled::Failed(error) = polled {
         close_menu(out, state)?;
         out.restore()?;
-        failure(
-            out,
-            &crate::t!(
-                "发现模型失败：{error}；可直接输入模型 ID 保存。",
-                error = error
-            ),
-        )?;
+        failure(out, &crate::t!("发现模型失败：{error}；可直接输入模型 ID 保存。", error = error))?;
     }
     Ok(true)
 }
@@ -3815,10 +3186,7 @@ fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Resul
 /// Applies a finished MCP listing; a configuration that cannot be read stays
 /// in the panel as its `Failed` view rather than a transcript line.
 fn harvest_mcp(state: &mut State) -> bool {
-    state
-        .mcp
-        .as_mut()
-        .is_some_and(|panel| panel.poll(&mut state.selected))
+    state.mcp.as_mut().is_some_and(|panel| panel.poll(&mut state.selected))
 }
 
 pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
@@ -3830,9 +3198,7 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
 fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
-    let terminate = chat
-        .runtime
-        .block_on(async { crate::platform::terminate() })?;
+    let terminate = chat.runtime.block_on(async { crate::platform::terminate() })?;
     let shutdown = chat.runtime.spawn(terminate);
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
@@ -3850,9 +3216,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // The banner opens the page through `brand`, so it is drawn for the width the
     // screen knows and a later repaint at another width can draw it again.
     brand(&mut out, &state, Some(chat))?;
-    if state.scrollable && alt_mouse_enabled() {
-        enable_mouse_capture(&mut out)?;
-    }
+    if state.scrollable && alt_mouse_enabled() { enable_mouse_capture(&mut out)?; }
     if let Some(id) = &chat.id {
         let history = chat.runtime.block_on(chat.store.load(id))?;
         show_messages(&mut out, &history)?;
@@ -3860,8 +3224,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     }
     let mut queue = std::collections::VecDeque::new();
     let mut running: Option<Running> = None;
-    let mut background_runs: std::collections::HashMap<String, BackgroundRun> =
-        std::collections::HashMap::new();
+    let mut background_runs: std::collections::HashMap<String, BackgroundRun> = std::collections::HashMap::new();
     let mut peer = SessionPeer::None;
     sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
     type ModelRefreshTask = (tokio::task::JoinHandle<Result<(usize, usize)>>, bool);
@@ -3878,9 +3241,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // half-reflowed terminal frames never leave duplicated divider lines behind.
     let mut inline_resize_until: Option<std::time::Instant> = None;
     loop {
-        if shutdown.is_finished() {
-            return Err(crate::t!("已终止").into());
-        }
+        if shutdown.is_finished() { return Err(crate::t!("已终止").into()); }
         sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
         let now = std::time::Instant::now();
         let loading = state.connect.as_ref().is_some_and(Connect::discovering)
@@ -3893,12 +3254,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 redraw = true;
             }
         }
-        if let SessionPeer::Host {
-            broker,
-            pending_approval_id,
-            pending_question_id,
-        } = &mut peer
-        {
+        if let SessionPeer::Host { broker, pending_approval_id, pending_question_id } = &mut peer {
             while let Some(cmd) = broker.try_recv() {
                 match cmd {
                     crate::broker::RemoteCommand::Submit { prompt } => {
@@ -3930,17 +3286,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             out.restore()?;
                             reply.finish(&mut out)?;
                             line(&mut out, &note)?;
-                            broker.publish(crate::broker::WireEvent::ApprovalResolved {
-                                id,
-                                decision: note,
-                            });
+                            broker.publish(crate::broker::WireEvent::ApprovalResolved { id, decision: note });
                             redraw = true;
                         }
                     }
                     crate::broker::RemoteCommand::AnswerQuestion { id, answer } => {
                         if *pending_question_id == Some(id)
-                            && let Some(crate::engine::Question { reply: tx, .. }) =
-                                state.clear_question()
+                            && let Some(crate::engine::Question { reply: tx, .. }) = state.clear_question()
                         {
                             *pending_question_id = None;
                             let note = answer_note(&answer);
@@ -3964,21 +3316,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                                 match chat.runtime.block_on(&mut active.task) {
                                     Ok(Err(error)) if error != "已取消" => {
                                         failure(&mut out, &error)?;
-                                        broker.publish(crate::broker::WireEvent::Error {
-                                            text: error,
-                                        });
+                                        broker.publish(crate::broker::WireEvent::Error { text: error });
                                     }
                                     Err(e) if !e.is_cancelled() => {
                                         let msg = e.to_string();
                                         failure(&mut out, &msg)?;
-                                        broker
-                                            .publish(crate::broker::WireEvent::Error { text: msg });
+                                        broker.publish(crate::broker::WireEvent::Error { text: msg });
                                     }
                                     _ => {
                                         let msg = crate::t!("已取消当前任务。").to_owned();
                                         line(&mut out, &msg)?;
-                                        broker
-                                            .publish(crate::broker::WireEvent::Line { text: msg });
+                                        broker.publish(crate::broker::WireEvent::Line { text: msg });
                                     }
                                 }
                                 state.status.clear();
@@ -3995,13 +3343,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
         }
         let mut promote_host = false;
-        if let SessionPeer::Attached {
-            client,
-            pending_approval_id,
-            pending_question_id,
-            remote_busy,
-            remote_status,
-        } = &mut peer
+        if let SessionPeer::Attached { client, pending_approval_id, pending_question_id, remote_busy, remote_status } =
+            &mut peer
         {
             while let Some(ev) = client.try_recv() {
                 redraw = true;
@@ -4023,11 +3366,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         reply.finish(&mut out)?;
                         failure(&mut out, &text)?;
                     }
-                    crate::broker::WireEvent::State {
-                        status,
-                        queued: _,
-                        busy,
-                    } => {
+                    crate::broker::WireEvent::State { status, queued: _, busy } => {
                         *remote_busy = busy;
                         *remote_status = status.clone();
                         state.status = if busy { status } else { String::new() };
@@ -4063,12 +3402,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         state.clear_question();
                         state.question_checked = vec![false; options.len()];
                         let (dummy_tx, _dummy_rx) = tokio::sync::oneshot::channel();
-                        state.question = Some(crate::engine::Question {
-                            question,
-                            options,
-                            multi,
-                            reply: dummy_tx,
-                        });
+                        state.question = Some(crate::engine::Question { question, options, multi, reply: dummy_tx });
                     }
                     crate::broker::WireEvent::QuestionResolved { id } => {
                         if *pending_question_id == Some(id) {
@@ -4086,14 +3420,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         state.clear_approval();
                         state.clear_question();
                     }
-                    crate::broker::WireEvent::HostClosing => {
-                        promote_host = true;
-                    }
+                    crate::broker::WireEvent::HostClosing => { promote_host = true; }
                 }
             }
-            if client.is_closed() {
-                promote_host = true;
-            }
+            if client.is_closed() { promote_host = true; }
         }
         if promote_host {
             peer = SessionPeer::None;
@@ -4113,10 +3443,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             update_result(&mut out, result)?;
             redraw = true;
         }
-        if model_refresh
-            .as_ref()
-            .is_some_and(|(task, _)| task.is_finished())
-        {
+        if model_refresh.as_ref().is_some_and(|(task, _)| task.is_finished()) {
             let (task, announce) = model_refresh.take().unwrap();
             match chat.runtime.block_on(task)? {
                 Ok((refreshed, total)) => {
@@ -4126,22 +3453,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         && !choices.is_empty()
                     {
                         let active = chat.engine.model();
-                        let mut updated = profile_picker(
-                            choices,
-                            active.profile.as_deref(),
-                            Some(active.name.as_str()),
-                        );
-                        let selected_key = picker
-                            .matches()
-                            .get(state.selected)
-                            .map(|&idx| picker.items[idx].key.clone());
+                        let mut updated = profile_picker(choices, active.profile.as_deref(), Some(active.name.as_str()));
+                        let selected_key = picker.matches().get(state.selected).map(|&idx| picker.items[idx].key.clone());
                         let query = picker.query.clone();
                         updated.query = query;
                         let matches = updated.matches();
                         if let Some(key) = selected_key
-                            && let Some(pos) = matches
-                                .iter()
-                                .position(|&idx| updated.items[idx].key == key)
+                            && let Some(pos) = matches.iter().position(|&idx| updated.items[idx].key == key)
                         {
                             state.selected = pos;
                         } else if matches.is_empty() {
@@ -4156,10 +3474,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         close_menu(&mut out, &mut state)?;
                         out.restore()?;
                         reply.finish(&mut out)?;
-                        line(
-                            &mut out,
-                            &format!("已刷新 {refreshed} 个供应商，共缓存 {total} 个模型"),
-                        )?;
+                        line(&mut out, &format!("已刷新 {refreshed} 个供应商，共缓存 {total} 个模型"))?;
                         redraw = true;
                     }
                 }
@@ -4198,9 +3513,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             let mut notes = Vec::new();
             while let Ok(notice) = active.notices.try_recv() {
                 match classify(&notice) {
-                    Notice::Line(text) if notes.last() != Some(&text) => {
-                        notes.push(text);
-                    }
+                    Notice::Line(text) if notes.last() != Some(&text) => { notes.push(text); }
                     Notice::Status(status) => active.status = status,
                     _ => (),
                 }
@@ -4208,12 +3521,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             if !notes.is_empty() || !active.events.is_empty() || finished {
                 redraw = true;
                 out.restore()?;
-                if !notes.is_empty() {
-                    reply.finish(&mut out)?;
-                }
-                for item in notes {
-                    progress(&mut out, &item)?;
-                }
+                if !notes.is_empty() { reply.finish(&mut out)?; }
+                for item in notes { progress(&mut out, &item)?; }
                 for _ in 0..256 {
                     let Ok(event) = active.events.try_recv() else {
                         break;
@@ -4231,12 +3540,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(approval) = active.approvals.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
-                if let SessionPeer::Host {
-                    broker,
-                    pending_approval_id,
-                    ..
-                } = &mut peer
-                {
+                if let SessionPeer::Host { broker, pending_approval_id, .. } = &mut peer {
                     let id = broker.next_approval_id();
                     *pending_approval_id = Some(id);
                     broker.publish(crate::broker::WireEvent::ApprovalRequested {
@@ -4254,9 +3558,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     reply.finish(&mut out)?;
                     let approval = state.approval.as_ref().unwrap();
                     let rows = approval_plain(&approval.name, &approval.summary, out.width, approval.rule.as_deref(), approval.once_only, approval.sandbox_choice);
-                    for row in &rows {
-                        transcript(&mut out, row)?;
-                    }
+                    for row in &rows { transcript(&mut out, row)?; }
                 }
                 redraw = true;
             }
@@ -4268,12 +3570,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && let Ok(question) = active.questions.try_recv()
             {
                 to_bottom(&mut out, &mut state)?;
-                if let SessionPeer::Host {
-                    broker,
-                    pending_question_id,
-                    ..
-                } = &mut peer
-                {
+                if let SessionPeer::Host { broker, pending_question_id, .. } = &mut peer {
                     // Questions share the approval counter: one id space for everything
                     // a remote terminal may be asked to settle.
                     let id = broker.next_approval_id();
@@ -4290,15 +3587,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 if !color {
                     out.restore()?;
                     reply.finish(&mut out)?;
-                    let rows = question_plain(
-                        &question.question,
-                        &question.options,
-                        question.multi,
-                        out.width,
-                    );
-                    for row in &rows {
-                        transcript(&mut out, row)?;
-                    }
+                    let rows = question_plain(&question.question, &question.options, question.multi, out.width);
+                    for row in &rows { transcript(&mut out, row)?; }
                 }
                 state.question = Some(question);
                 redraw = true;
@@ -4336,44 +3626,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         transcript(&mut out,&footer)?;
                         }
                     }
-                    Ok(Err(error)) => {
-                        if let SessionPeer::Host { broker, .. } = &peer {
-                            broker.publish(crate::broker::WireEvent::Error {
-                                text: error.clone(),
-                            });
-                        }
-                        failure(&mut out, &error)?;
-                    }
-                    Err(error) => {
-                        let msg = error.to_string();
-                        if let SessionPeer::Host { broker, .. } = &peer {
-                            broker.publish(crate::broker::WireEvent::Error { text: msg.clone() });
-                        }
-                        failure(&mut out, &msg)?;
-                    }
+                    Ok(Err(error)) => peer.report_error(&mut out, error)?,
+                    Err(error) => peer.report_error(&mut out, error.to_string())?,
                 }
-                if let SessionPeer::Host {
-                    broker,
-                    pending_approval_id,
-                    pending_question_id,
-                } = &mut peer
-                {
-                    *pending_approval_id = None;
-                    *pending_question_id = None;
-                    broker.publish(crate::broker::WireEvent::TurnDone);
-                }
-                state.status.clear();
-                state.clear_approval();
-                state.clear_question();
+                peer.finish_turn(&mut state);
                 if !queue.is_empty() {
                     input_changed = true;
                     continue;
                 }
             }
         }
-        if !background_runs.is_empty()
-            && poll_background_runs(&mut out, chat, &mut background_runs)?
-        {
+        if !background_runs.is_empty() && poll_background_runs(&mut out, chat, &mut background_runs)? {
             redraw = true;
         }
         // A timer that fired leaves the schedule at once; its prompt waits in `pending`
@@ -4404,19 +3667,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             input_changed = true;
             continue;
         }
-        if state.connect.is_some() {
-            redraw |= harvest_connect(&mut out, &mut state)?;
-        }
-        if state.mcp.is_some() {
-            redraw |= harvest_mcp(&mut state);
-        }
-        redraw |= state.show_update(
-            running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending(),
-        );
-        let titles = running
-            .as_ref()
-            .map(|active| active.job.running_agent_titles())
-            .unwrap_or_default();
+        if state.connect.is_some() { redraw |= harvest_connect(&mut out, &mut state)?; }
+        if state.mcp.is_some() { redraw |= harvest_mcp(&mut state); }
+        redraw |= state.show_update(running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending());
+        let titles = running.as_ref().map(|active| active.job.running_agent_titles()).unwrap_or_default();
         redraw |= state.set_running_agent_titles(titles);
         let counts = running.as_ref().map(|active| active.job.agent_counts()).unwrap_or_default();
         redraw |= counts != state.agent_counts;
@@ -4430,11 +3684,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         {
             resized(&mut out, &mut state, cols, rows, color)?;
             if out.inline {
-                inline_resize_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
-            } else {
-                redraw = true;
-            }
+                inline_resize_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+            } else { redraw = true; }
         }
         let settling_inline_resize = if out.inline
             && let Some(until) = inline_resize_until
@@ -4443,9 +3694,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 inline_resize_until = None;
                 redraw = true;
                 false
-            } else {
-                true
-            }
+            } else { true }
         } else {
             false
         };
@@ -4489,9 +3738,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && !state.update.prompting();
             if streaming_inline {
                 out.flush()?;
-            } else {
-                draw_input_row(&mut out, &mut state)?;
-            }
+            } else { draw_input_row(&mut out, &mut state)?; }
             let loading_now = state.connect.as_ref().is_some_and(Connect::discovering)
                 || state.mcp.as_ref().is_some_and(McpPanel::loading);
             loading_throttle.mark_drawn(loading_now, std::time::Instant::now());
@@ -4512,13 +3759,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         };
         let wait = if let Some(until) = inline_resize_until {
             wait.min(
-                u64::try_from(
-                    until
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(wait)
-                .max(1),
+                u64::try_from(until.saturating_duration_since(std::time::Instant::now()).as_millis()).unwrap_or(wait).max(1),
             )
         } else {
             wait
@@ -4526,12 +3767,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         // No later than the next timer, so a fired prompt goes out on time.
         let wait = schedule.next_deadline().map_or(wait, |deadline| {
             wait.min(
-                u64::try_from(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(wait),
+                u64::try_from(deadline.saturating_duration_since(std::time::Instant::now()).as_millis()).unwrap_or(wait),
             )
             .max(1)
         });
@@ -4542,31 +3778,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             continue;
         };
         #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? {
-            continue;
-        }
+        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
         #[cfg(not(windows))]
         let event = event::read()?;
         input_changed = !match &event {
             Event::FocusGained | Event::FocusLost => true,
-            Event::Key(KeyEvent {
-                kind: KeyEventKind::Release,
-                ..
-            }) => true,
+            Event::Key(KeyEvent { kind: KeyEventKind::Release, .. }) => true,
             Event::Mouse(m) => {
                 if !out.inline
-                    && matches!(
-                        m.kind,
-                        MouseEventKind::Drag(MouseButton::Left)
-                            | MouseEventKind::Up(MouseButton::Left)
-                    )
+                    && matches!(m.kind, MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left))
                 {
                     false
                 } else {
-                    matches!(
-                        m.kind,
-                        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
-                    )
+                    matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_))
                 }
             }
             _ => false,
@@ -4579,21 +3803,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             if grid_changed(&out, cols, rows) {
                 resized(&mut out, &mut state, cols, rows, color)?;
                 if out.inline {
-                    inline_resize_until =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+                    inline_resize_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
                 }
             }
-        } else if input_changed {
-            inline_resize_until = None;
-        }
+        } else if input_changed { inline_resize_until = None; }
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
         let action = match event {
             Event::Key(key) if key.code == KeyCode::Char('o')
                 && key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.kind == KeyEventKind::Press => {
-                Action::Preview("/verbose".into())
-            }
+                && key.kind == KeyEventKind::Press => { Action::Preview("/verbose".into()) }
             Event::Key(key)
                 if key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4603,69 +3822,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     state.update = StartupUpdate::Done;
                     continue;
                 }
-                if state.approval.is_none()
-                    && (state.mcp.take().is_some() || state.permissions.take().is_some())
-                {
+                if state.approval.is_none() && (state.mcp.take().is_some() || state.permissions.take().is_some()) {
                     state.selected = 0;
                     continue;
                 }
-                if let SessionPeer::Attached {
-                    client,
-                    remote_busy: true,
-                    ..
-                } = &peer
-                {
-                    client.cancel();
-                    continue;
-                }
-                if let Some(mut active) = running.take() {
-                    if active.task.is_finished() || !active.job.try_cancel() {
-                        running = Some(active);
-                        continue;
-                    }
-                    to_bottom(&mut out, &mut state)?;
-                    close_menu(&mut out, &mut state)?;
-                    out.restore()?;
-                    reply.finish(&mut out)?;
-                    match chat.runtime.block_on(&mut active.task) {
-                        Ok(Err(error)) if error != "已取消" => {
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker.publish(crate::broker::WireEvent::Error {
-                                    text: error.clone(),
-                                });
-                            }
-                            failure(&mut out, &error)?;
-                        }
-                        Err(e) if !e.is_cancelled() => {
-                            let msg = e.to_string();
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker
-                                    .publish(crate::broker::WireEvent::Error { text: msg.clone() });
-                            }
-                            failure(&mut out, &msg)?;
-                        }
-                        _ => {
-                            let msg = crate::t!("已取消当前任务。").to_owned();
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker
-                                    .publish(crate::broker::WireEvent::Line { text: msg.clone() });
-                            }
-                            line(&mut out, &msg)?;
-                        }
-                    }
-                    if let SessionPeer::Host {
-                        broker,
-                        pending_approval_id,
-                        pending_question_id,
-                    } = &mut peer
-                    {
-                        *pending_approval_id = None;
-                        *pending_question_id = None;
-                        broker.publish(crate::broker::WireEvent::TurnDone);
-                    }
-                    state.status.clear();
-                    state.clear_approval();
-                    state.clear_question();
+                if running.is_some() || peer.remote_busy() {
+                    cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, false)?;
                     continue;
                 }
                 if state.mcp.take().is_some() || state.permissions.take().is_some() {
@@ -4688,9 +3850,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     state.close_picker(picker);
                     continue;
                 }
-                if state.search.take().is_some() {
-                    continue;
-                }
+                if state.search.take().is_some() { continue; }
                 state.handle_ctrl_c_idle()
             }
             Event::Key(key)
@@ -4699,65 +3859,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     && !state.has_modal_or_menu()
                     && (running.is_some() || peer.remote_busy()) =>
             {
-                if let SessionPeer::Attached {
-                    client,
-                    remote_busy: true,
-                    ..
-                } = &peer
-                {
-                    client.cancel();
-                    continue;
-                }
-                if let Some(mut active) = running.take() {
-                    if active.task.is_finished() || !active.job.try_cancel() {
-                        running = Some(active);
-                        continue;
-                    }
-                    to_bottom(&mut out, &mut state)?;
-                    close_menu(&mut out, &mut state)?;
-                    out.restore()?;
-                    reply.clear_pending_tools();
-                    reply.finish(&mut out)?;
-                    match chat.runtime.block_on(&mut active.task) {
-                        Ok(Err(error)) if error != "已取消" => {
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker.publish(crate::broker::WireEvent::Error {
-                                    text: error.clone(),
-                                });
-                            }
-                            failure(&mut out, &error)?;
-                        }
-                        Err(e) if !e.is_cancelled() => {
-                            let msg = e.to_string();
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker
-                                    .publish(crate::broker::WireEvent::Error { text: msg.clone() });
-                            }
-                            failure(&mut out, &msg)?;
-                        }
-                        _ => {
-                            let msg = crate::t!("已取消当前任务。").to_owned();
-                            if let SessionPeer::Host { broker, .. } = &peer {
-                                broker
-                                    .publish(crate::broker::WireEvent::Line { text: msg.clone() });
-                            }
-                            line(&mut out, &msg)?;
-                        }
-                    }
-                    if let SessionPeer::Host {
-                        broker,
-                        pending_approval_id,
-                        pending_question_id,
-                    } = &mut peer
-                    {
-                        *pending_approval_id = None;
-                        *pending_question_id = None;
-                        broker.publish(crate::broker::WireEvent::TurnDone);
-                    }
-                    state.status.clear();
-                    state.clear_approval();
-                    state.clear_question();
-                }
+                cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
                 Action::None
             }
             Event::Key(key) => {
@@ -4781,28 +3883,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )?;
                 }
                 if let Some((selected, rows, input)) = asked {
-                    question_plain_note(
-                        &mut out,
-                        &state,
-                        selected,
-                        &rows,
-                        input.as_deref(),
-                        key.code,
-                    )?;
+                    question_plain_note(&mut out, &state, selected, &rows, input.as_deref(), key.code)?;
                 }
                 action
             }
-            Event::Mouse(_)
-                if state.approval.is_some()
-                    || state.question.is_some()
-                    || state.update.prompting() =>
-            {
+            Event::Mouse(_) if state.approval.is_some() || state.question.is_some() || state.update.prompting() => {
                 Action::None
             }
             Event::Paste(text) => {
-                if scrolled {
-                    state.scroll = None;
-                }
+                if scrolled { state.scroll = None; }
                 state.insert(&text);
                 Action::None
             }
@@ -4817,24 +3906,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
                     let avail = usize::from(rows.saturating_sub(FOOTER));
                     if usize::from(mouse.row) < avail {
-                        let top = state
-                            .scroll
-                            .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                        let top = state.scroll.unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
                         if let Some(anchor) = screen_pos_to_anchor(&out, top, mouse.column, mouse.row) {
-                            state.selection = Some(Selection {
-                                start: anchor,
-                                end: anchor,
-                                dragging: true,
-                            });
+                            state.selection = Some(Selection { start: anchor, end: anchor, dragging: true });
                             state.scroll = Some(top);
                             state.scroll_anchor = viewport_top_anchor(&out, top);
                             out.held = true;
                             draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
                         }
                     }
-                } else {
-                    click_completion(&mut state, mouse.column, mouse.row)?;
-                }
+                } else { click_completion(&mut state, mouse.column, mouse.row)?; }
                 Action::None
             }
             Event::Mouse(mouse)
@@ -4846,9 +3927,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
                 let avail = usize::from(rows.saturating_sub(FOOTER));
                 if avail > 0 {
-                    let mut top = state
-                        .scroll
-                        .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                    let mut top = state.scroll.unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
                     if mouse.row == 0 {
                         if top == 0 {
                             let _ = load_older_history_page(&mut out, chat, &mut state, 20);
@@ -4880,9 +3959,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             {
                 let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
                 let avail = usize::from(rows.saturating_sub(FOOTER));
-                let top = state
-                    .scroll
-                    .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                let top = state.scroll.unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
                 if let Some(mut sel) = state.selection {
                     sel.dragging = false;
                     if sel.start != sel.end {
@@ -4896,9 +3973,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             ));
                         }
                         state.selection = Some(sel);
-                    } else {
-                        state.selection = None;
-                    }
+                    } else { state.selection = None; }
                     draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
                 }
                 Action::None
@@ -4906,16 +3981,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             Event::Mouse(mouse)
                 if state.scrollable
                     && alt_mouse_enabled()
-                    && matches!(
-                        mouse.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
             {
-                Action::Scroll(if mouse.kind == MouseEventKind::ScrollUp {
-                    -WHEEL_ROWS
-                } else {
-                    WHEEL_ROWS
-                })
+                Action::Scroll(if mouse.kind == MouseEventKind::ScrollUp { -WHEEL_ROWS } else { WHEEL_ROWS })
             }
             _ => Action::None,
         };
@@ -4932,9 +4000,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             out.held = false;
             repaint(&mut out, &mut state)?;
         }
-        if matches!(action, Action::None) {
-            continue;
-        }
+        if matches!(action, Action::None) { continue; }
         close_menu(&mut out, &mut state)?;
         out.restore()?;
         reply.finish(&mut out)?;
@@ -4944,61 +4010,37 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             match action {
                 Action::InstallUpdate => {
                     line(&mut out, crate::t!("正在下载并校验更新…"))?;
-                    state.update = StartupUpdate::Installing(
-                        chat.runtime.spawn(crate::update::install_latest()),
-                    );
+                    state.update = StartupUpdate::Installing(chat.runtime.spawn(crate::update::install_latest()));
                     return Ok(());
                 }
                 Action::IgnoreUpdate(version) => {
                     return crate::update::save_skipped_version(&version);
                 }
                 Action::Approve(decision) => {
-                    if let SessionPeer::Attached {
-                        client,
-                        pending_approval_id,
-                        ..
-                    } = &mut peer
-                    {
+                    if let SessionPeer::Attached { client, pending_approval_id, .. } = &mut peer {
                         if let Some(id) = pending_approval_id.take() {
                             state.clear_approval();
                             client.approve(id, decision);
                         }
                         return Ok(());
                     }
-                    let Some(crate::engine::Approval {
-                        name,
-                        summary: _,
-                        rule: _,
-                        sandbox_choice: _, once_only: _,
-                        reply,
-                    }) = state.clear_approval()
+                    let Some(crate::engine::Approval { name, summary: _, rule: _, sandbox_choice: _, once_only: _, reply }) =
+                        state.clear_approval()
                     else {
                         return Ok(());
                     };
                     let note = decision_note(&name, &decision);
                     let _ = reply.send(decision);
-                    if let SessionPeer::Host {
-                        broker,
-                        pending_approval_id,
-                        ..
-                    } = &mut peer
+                    if let SessionPeer::Host { broker, pending_approval_id, .. } = &mut peer
                         && let Some(id) = pending_approval_id.take()
                     {
-                        broker.publish(crate::broker::WireEvent::ApprovalResolved {
-                            id,
-                            decision: note.clone(),
-                        });
+                        broker.publish(crate::broker::WireEvent::ApprovalResolved { id, decision: note.clone() });
                     }
                     line(&mut out, &note)?;
                     return Ok(());
                 }
                 Action::Answer(answer) => {
-                    if let SessionPeer::Attached {
-                        client,
-                        pending_question_id,
-                        ..
-                    } = &mut peer
-                    {
+                    if let SessionPeer::Attached { client, pending_question_id, .. } = &mut peer {
                         if let Some(id) = pending_question_id.take() {
                             state.clear_question();
                             client.answer_question(id, answer);
@@ -5010,11 +4052,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     };
                     let note = answer_note(&answer);
                     let _ = reply.send(answer);
-                    if let SessionPeer::Host {
-                        broker,
-                        pending_question_id,
-                        ..
-                    } = &mut peer
+                    if let SessionPeer::Host { broker, pending_question_id, .. } = &mut peer
                         && let Some(id) = pending_question_id.take()
                     {
                         broker.publish(crate::broker::WireEvent::QuestionResolved { id });
@@ -5023,23 +4061,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::CycleMode => {
-                    if busy {
-                        return Ok(());
-                    }
+                    if busy { return Ok(()); }
                     chat.settings.select_execution(next_mode(chat.settings.execution));
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
                     state.idle = crate::idle_label(Some(chat));
-                    line(
-                        &mut out,
-                        &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)),
-                    )?;
+                    line(&mut out, &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)))?;
                     return Ok(());
                 }
                 Action::Permissions(permissions, notice, session) => {
-                    if let Some(id) = &chat.id {
-                        chat.engine.clear_grants(id);
-                    }
+                    if let Some(id) = &chat.id { chat.engine.clear_grants(id); }
                     chat.settings.session_policy = session;
                     chat.preset = None;
                     chat.settings.set_permissions(permissions);
@@ -5050,9 +4081,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     return Ok(());
                 }
                 Action::CheatSheet => {
-                    for text in cheat_sheet() {
-                        line(&mut out, &text)?;
-                    }
+                    for text in cheat_sheet() { line(&mut out, &text)?; }
                     return Ok(());
                 }
                 Action::Scroll(_) => return Ok(()),
@@ -5073,18 +4102,14 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         let prompt = custom.prompt(argument);
                         if argument.is_empty() {
                             state.fill_draft(prompt);
-                        } else {
-                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
-                        }
+                        } else { enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?; }
                         return Ok(());
                     }
                     Resolved::Skill(skill, argument) => {
                         let prompt = skill_prompt(&skill.name, &skill.location, argument);
                         if argument.is_empty() {
                             state.fill_draft(prompt);
-                        } else {
-                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
-                        }
+                        } else { enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?; }
                         return Ok(());
                     }
                     Resolved::Unknown(name) => {
@@ -5141,11 +4166,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut out,
                         &crate::t!("会话：{} · {} · 排队 {}", session, state_text, queue.len()),
                     )?;
+                    let caps = chat.engine.model().capabilities();
+                    let flag = |ok| if ok { "✓" } else { "−" };
+                    line(&mut out, &format!("{} {} · {} {} · {} {} · {} {} · {} {} · Responses {}",
+                        crate::t!("上下文窗口"), caps.context_window, crate::t!("视觉"), flag(caps.supports_vision),
+                        crate::t!("并行工具"), flag(caps.supports_parallel_tools), crate::t!("推理"), flag(caps.supports_reasoning),
+                        crate::t!("提示缓存"), flag(caps.supports_prompt_cache), flag(caps.prefer_responses)))?;
                     if let Some(gauge) = crate::ctx_gauge(
-                        chat.engine.context_tokens(), chat.engine.model().context_window(),
-                    ) {
-                        line(&mut out, &gauge)?;
-                    }
+                        chat.engine.context_tokens(), caps.context_window,
+                    ) { line(&mut out, &gauge)?; }
                     extra(&mut out, chat, "/settings", "", busy)?;
                 }
                 Command::Local("/update") => start_update(&mut out, &mut state, &argument, &chat.runtime)?,
@@ -5155,20 +4184,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Local("/mcps" | "/mcp") if argument.is_empty() && color => {
                     let path = crate::mcp::path()?;
-                    state.mcp = Some(McpPanel::open(
-                        chat.runtime.clone(),
-                        path,
-                        chat.settings.execution == crate::Execution::Plan,
-                    ));
+                    state.mcp =
+                        Some(McpPanel::open(chat.runtime.clone(), path, chat.settings.execution == crate::Execution::Plan));
                     state.selected = 0;
                 }
                 Command::Local("/mcps" | "/mcp")
-                    if argument.is_empty() && chat.settings.execution != crate::Execution::Plan =>
+                    if matches!(argument.as_str(), "" | "doctor") && chat.settings.execution != crate::Execution::Plan =>
                 {
                     let path = crate::mcp::path()?;
-                    if let Some(task) =
-                        discovery.replace(chat.runtime.spawn(crate::commands::mcp_summary(path)))
-                    {
+                    if let Some(task) = discovery.replace(chat.runtime.spawn(crate::commands::mcp_summary(path))) {
                         task.abort();
                     }
                     line(&mut out, crate::t!("正在发现 MCP 工具…"))?;
@@ -5217,17 +4241,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     out.expanded=chat.settings.thinking;
                 }
                 Command::Local("/agents") if color && argument.is_empty() => {
-                    let agents = crate::commands::agent_list(
-                        chat,
-                        crate::agents::global_dir().ok().as_deref(),
-                    )?;
-                    let current = chat
-                        .settings
-                        .agent
-                        .as_ref()
-                        .map_or("off", |agent| agent.name.as_str());
-                    let mut picker =
-                        Picker::setting("/agents", crate::t!("选择 Agent"), &["off"], current);
+                    let agents = crate::commands::agent_list(chat, crate::agents::global_dir().ok().as_deref())?;
+                    let current = chat.settings.agent.as_ref().map_or("off", |agent| agent.name.as_str());
+                    let mut picker = Picker::setting("/agents", crate::t!("选择 Agent"), &["off"], current);
                     picker.items[0].label = "default".into();
                     picker.items.push(Choice { label: "Schedule".into(), key: "schedule".into(), note: chat.engine.schedule_status(), ..Default::default() });
                     picker.items.push(Choice { label: "Models".into(), key: "model".into(), note: crate::agent_routing::summary().unwrap_or_else(|_| "Invalid agent-routing.json".into()), ..Default::default() });
@@ -5235,11 +4251,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         picker.items.push(Choice { label: format!("Schedule · {mode}"), key: format!("schedule {mode}"), note: limit.into(), ..Default::default() });
                     }
                     picker.items.extend(agents.into_iter().map(|agent| Choice {
-                        note: if agent.name == current {
-                            crate::t!("当前").to_owned()
-                        } else {
-                            agent.description
-                        },
+                        note: if agent.name == current { crate::t!("当前").to_owned() } else { agent.description },
                         label: agent.name.clone(),
                         key: agent.name,
                         ..Default::default()
@@ -5253,9 +4265,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         .block_on(chat.store.projects())?
                         .into_iter()
                         .filter(|path| {
-                            std::path::Path::new(path).is_dir()
-                                && path.trim() == path
-                                && !path.chars().any(char::is_control)
+                            std::path::Path::new(path).is_dir() && path.trim() == path && !path.chars().any(char::is_control)
                         })
                         .map(|path| Choice {
                             note: if std::path::Path::new(&path) == chat.settings.root {
@@ -5269,13 +4279,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         })
                         .collect();
                     if picker.items.is_empty() {
-                        line(
-                            &mut out,
-                            crate::t!("尚无可打开的近期项目。用法：/project 目录"),
-                        )?;
-                    } else {
-                        open_picker(&mut state, picker);
-                    }
+                        line(&mut out, crate::t!("尚无可打开的近期项目。用法：/project 目录"))?;
+                    } else { open_picker(&mut state, picker); }
                 }
                 Command::Local(name @ ("/hooks" | "/context" | "/diff" | "/tasks" | "/debug"))
                     if color && argument.is_empty() =>
@@ -5317,10 +4322,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 // session.
                 Command::Local(name @ ("/effort" | "/variants")) if !argument.is_empty() => {
                     extra(&mut out, chat, name, &argument, busy)?;
-                    if let Err(error) = crate::profiles::set_effort(
-                        chat.settings.model.profile.as_deref(),
-                        chat.settings.effort,
-                    ) {
+                    if let Err(error) =
+                        crate::profiles::set_effort(chat.settings.model.profile.as_deref(), chat.settings.effort)
+                    {
                         failure(&mut out, &error.to_string())?;
                     }
                 }
@@ -5337,37 +4341,23 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut peer,
                     )?;
                 }
-                Command::Local("/verbose") => toggle_verbose(&mut out)?,
-                Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty() && !matches!(argument.as_str(), "normal" | "verbose"){brand(&mut out,&state,Some(chat))?;}},
+                cmd @ (Command::Local("/verbose" | "/density") | Command::Themes) =>
+                    display_command(&mut out, &mut state, Some(&*chat), cmd, &argument)?,
                 Command::Local(name) => {extra(&mut out, chat, name, &argument, busy)?;if name=="/thinking"{out.expanded=chat.settings.thinking;}},
                 Command::Timeline => {
-                    let id = chat
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
+                    let id = chat.id.as_deref().ok_or_else(|| crate::t!("尚无当前会话"))?;
                     show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
                 }
                 Command::Models if argument.is_empty() => {
                     let active = chat.engine.model();
-                    open_profile_picker(
-                        &mut out,
-                        &mut state,
-                        active.profile.as_deref(),
-                        Some(active.name.as_str()),
-                    )?;
+                    open_profile_picker(&mut out, &mut state, active.profile.as_deref(), Some(active.name.as_str()))?;
                     if model_refresh.is_none() && crate::profiles::cache_needs_refresh() {
-                        model_refresh = Some((
-                            chat.runtime.spawn(crate::profiles::refresh_cached_models()),
-                            false,
-                        ));
+                        model_refresh = Some((chat.runtime.spawn(crate::profiles::refresh_cached_models()), false));
                     }
                 }
                 Command::Models if argument == "refresh" => {
                     if model_refresh.is_none() {
-                        model_refresh = Some((
-                            chat.runtime.spawn(crate::profiles::refresh_cached_models()),
-                            true,
-                        ));
+                        model_refresh = Some((chat.runtime.spawn(crate::profiles::refresh_cached_models()), true));
                     }
                     line(&mut out, "正在刷新供应商模型列表…")?;
                 }
@@ -5379,22 +4369,16 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         connect_and_remember(&mut out, chat, model, running.is_some())?;
                     }
                 }
-                Command::Help if color && argument.is_empty() => {
-                    open_help(&mut state, Some(chat));
-                }
+                Command::Help if color && argument.is_empty() => { open_help(&mut state, Some(chat)); }
                 Command::Help => {
-                    for text in help_lines(&state, &argument) {
-                        line(&mut out, &text)?;
-                    }
+                    for text in help_lines(&state, &argument) { line(&mut out, &text)?; }
                 }
                 Command::Clear => {
                     if color && mode == Mode::Alternate {
                         out.forget();
                         execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                         queue!(out, cursor::SavePosition)?;
-                    } else {
-                        line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?;
-                    }
+                    } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
                 }
                 Command::List => {
                     let pinned = chat.store.pinned()?;
@@ -5423,23 +4407,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 }
                 Command::Resume if argument.is_empty() => {
                     let sessions = chat.runtime.block_on(chat.store.list())?;
-                    if sessions.is_empty() {
-                        return Err(crate::t!("没有可恢复的会话").into());
-                    }
+                    if sessions.is_empty() { return Err(crate::t!("没有可恢复的会话").into()); }
                     let pinned = chat.store.pinned()?;
-                    let mut running_ids: std::collections::HashSet<String> =
-                        background_runs.keys().cloned().collect();
+                    let mut running_ids: std::collections::HashSet<String> = background_runs.keys().cloned().collect();
                     if running.is_some()
                         && let Some(cur) = chat.id.as_ref()
                     {
                         running_ids.insert(cur.clone());
                     }
-                    state.picker = Some(Picker::sessions_with_running(
-                        sessions,
-                        chat.id.as_deref(),
-                        &pinned,
-                        &running_ids,
-                    ));
+                    state.picker = Some(Picker::sessions_with_running(sessions, chat.id.as_deref(), &pinned, &running_ids));
                 }
                 Command::Resume | Command::Continue => {
                     resume_session(
@@ -5455,10 +4431,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )?;
                 }
                 Command::History => {
-                    let id = chat
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
+                    let id = chat.id.as_deref().ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
                     let prompts = messages
                         .iter()
@@ -5467,11 +4440,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         .filter(|s| s.len() <= 65536)
                         .map(safe)
                         .collect();
-                    state.search = Some(Search {
-                        query: argument,
-                        prompts,
-                        index: 0,
-                    });
+                    state.search = Some(Search { query: argument, prompts, index: 0 });
                 }
                 Command::CopyMode => {
                     let status = copy_mode(&argument);
@@ -5481,10 +4450,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let (mode, rest) = split(&argument);
                     let file = mode == "file";
 
-                    let id = chat
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| crate::t!("尚无当前会话"))?;
+                    let id = chat.id.as_deref().ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
                     if file {
                         let index = copy_index(rest)?;
@@ -5507,102 +4473,60 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         line(&mut out, status)?;
                     }
                 }
-                Command::Compact
-                | Command::Plan
-                | Command::Goal
-                | Command::Swarm
-                | Command::Review
+                Command::Compact | Command::Plan | Command::Goal | Command::Swarm | Command::Review
                     if peer.is_attached() =>
                 {
-                    return Err(
-                        crate::t!("当前为附着终端，请在宿主终端执行该命令或退出附着后重试。")
-                            .into(),
-                    );
+                    return Err(crate::t!("当前为附着终端，请在宿主终端执行该命令或退出附着后重试。").into());
                 }
                 Command::Compact => {
                     let id = chat.id.clone().ok_or_else(|| crate::t!("尚无当前会话"))?;
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     queue.push_back(Job::Compact { id });
                     line(&mut out, crate::t!("压缩已排队。"))?;
                 }
                 Command::Plan => {
                     let task = argument.trim();
-                    if task.is_empty() {
-                        return Err(crate::t!("用法：/plan 任务").into());
-                    }
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if task.is_empty() { return Err(crate::t!("用法：/plan 任务").into()); }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     let id = get_or_create_session(chat, task)?;
                     user_line(&mut out, &crate::t!("计划：{task}", task = task))?;
                     chat.settings.files.clear();
-                    queue.push_back(Job::Plan {
-                        id,
-                        prompt: task.to_owned(),
-                    });
+                    queue.push_back(Job::Plan { id, prompt: task.to_owned() });
                 }
                 Command::Goal => {
                     let task = argument.trim();
-                    if task.is_empty() {
-                        return Err(crate::t!("用法：/goal 目标").into());
-                    }
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if task.is_empty() { return Err(crate::t!("用法：/goal 目标").into()); }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     let id = get_or_create_session(chat, task)?;
                     user_line(&mut out, &crate::t!("目标：{task}", task = task))?;
-                    queue.push_back(Job::Turn {
-                        id,
-                        prompt: goal_prompt(task),
-                    });
+                    queue.push_back(Job::Turn { id, prompt: goal_prompt(task) });
                 }
                 Command::Swarm => swarm(&mut out, chat, &mut queue, &argument)?,
                 Command::Review => {
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     if chat.settings.tools.is_none() {
                         return Err(crate::t!("请先启用 --allow-read").into());
                     }
                     let id = get_or_create_session(chat, crate::t!("代码审查"))?;
                     user_line(&mut out, crate::t!("审查当前改动"))?;
-                    queue.push_back(Job::Review {
-                        id,
-                        root: chat.settings.root.clone(),
-                    });
+                    queue.push_back(Job::Review { id, root: chat.settings.root.clone() });
                 }
                 Command::Btw => {
                     let prompt = argument.trim();
-                    if prompt.is_empty() {
-                        return Err(crate::t!("用法：/btw 问题").into());
-                    }
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if prompt.is_empty() { return Err(crate::t!("用法：/btw 问题").into()); }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     let prompt = safe(prompt);
-                    line(
-                        &mut out,
-                        &crate::t!("旁问（独立回答，不写入会话）：{}", prompt),
-                    )?;
-                    queue.push_back(Job::SideQuestion {
-                        prompt: prompt.to_owned(),
-                    });
+                    line(&mut out, &crate::t!("旁问（独立回答，不写入会话）：{}", prompt))?;
+                    queue.push_back(Job::SideQuestion { prompt: prompt.to_owned() });
                 }
                 Command::Init => {
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     queue_job(
                         &mut out,
                         chat,
                         &mut queue,
                         crate::t!("初始化：分析仓库并生成或更新 LYON.md").to_owned(),
-                        |id, _| Job::Turn {
-                            id,
-                            prompt: crate::commands::init_prompt(),
-                        },
+                        |id, _| Job::Turn { id, prompt: crate::commands::init_prompt() },
                     )?;
                 }
                 Command::Handoff => {
@@ -5614,9 +4538,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             return Ok(());
                         }
                     };
-                    if queue.len() >= 8 {
-                        return Err(crate::t!("队列已满（8）").into());
-                    }
+                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     let prompt = crate::commands::handoff_prompt(&path);
                     queue_job(
                         &mut out,
@@ -5630,17 +4552,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Command::Schedule => {
                     let scope = ScheduleScope::of(chat);
                     let text = schedule.run(&chat.runtime, &argument, scope);
-                    for text in text.split('\n') {
-                        line(&mut out, text)?;
-                    }
+                    for text in text.split('\n') { line(&mut out, text)?; }
                 }
                 Command::Queue if argument.eq_ignore_ascii_case("clear") => {
                     let count = queue.len();
                     queue.clear();
-                    line(
-                        &mut out,
-                        &crate::t!("已清空排队（{count} 项）。", count = count),
-                    )?;
+                    line(&mut out, &crate::t!("已清空排队（{count} 项）。", count = count))?;
                 }
                 Command::Queue => {
                     if queue.is_empty() {
@@ -5652,14 +4569,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         }
                     }
                 }
-            Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,Some(chat))?;}},
                 Command::Title => title_command(&mut out, &mut state, &argument, color)?,
             }
             Ok(())
         })();
-        if let Err(error) = result {
-            failure(&mut out, &error.to_string())?;
-        }
+        if let Err(error) = result { failure(&mut out, &error.to_string())?; }
         state.tools.clone_from(&chat.settings.tools);
         state.mentions = None;
         // `/cd`, `/project`, `/new`, `/resume`, `/continue`, `/fork` moved the
@@ -5672,10 +4586,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             let cancelled = schedule.cancel_outside(&next_scope);
             if cancelled > 0 {
-                line(
-                    &mut out,
-                    &crate::t!("已取消 {count} 个原会话定时任务。", count = cancelled),
-                )?;
+                line(&mut out, &crate::t!("已取消 {count} 个原会话定时任务。", count = cancelled))?;
             }
             last_scope = next_scope;
         }
@@ -5719,9 +4630,7 @@ fn update_result(out: &mut Screen<impl Write>, result: Result<String>) -> io::Re
 }
 
 fn line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
-    if let Some(message) = text.strip_prefix('✗') {
-        return failure(out, message.trim_start());
-    }
+    if let Some(message) = text.strip_prefix('✗') { return failure(out, message.trim_start()); }
     transcript(out, &styled(&format!("· {}", safe(text)), "2", out.color))
 }
 
@@ -5762,9 +4671,7 @@ fn model_reason(text: &str) -> String {
     };
     if text.starts_with("model HTTP ") {
         format!("{} · {text}", crate::i18n::text(category))
-    } else {
-        crate::i18n::text(category).to_owned()
-    }
+    } else { crate::i18n::text(category).to_owned() }
 }
 
 fn failure(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
@@ -5856,12 +4763,8 @@ struct Screen<W> {
 }
 
 impl<W: Write> Write for Screen<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.writer.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.writer.write(buf) }
+    fn flush(&mut self) -> io::Result<()> { self.writer.flush() }
 }
 
 impl<W: Write> Screen<W> {
@@ -5924,18 +4827,14 @@ impl<W: Write> Screen<W> {
     fn row_count(&self, index: usize) -> usize {
         let cache = &self.row_cache[index];
         let (width, count) = cache.get();
-        if width == self.width && width != 0 {
-            return count;
-        }
+        if width == self.width && width != 0 { return count; }
         let count = line_row_count(&self.lines[index], self.width);
         cache.set((self.width, count));
         count
     }
 
     fn append(&mut self, text: &str) -> io::Result<()> {
-        if self.held && !text.is_empty() {
-            self.new_output = true;
-        }
+        if self.held && !text.is_empty() { self.new_output = true; }
         let expanded;
         let text = if text.contains('\t') {
             expanded = text.replace('\t', "    ");
@@ -5959,25 +4858,20 @@ impl<W: Write> Screen<W> {
                 self.lines_bytes += part.len();
                 self.enforce_budget();
             }
-            if self.held {
-                return Ok(());
-            }
+            if self.held { return Ok(()); }
         }
         self.write_all(text.replace('\n', "\r\n").as_bytes())
     }
 
     fn save(&mut self) -> io::Result<()> {
-        if self.color && !self.inline && !self.held {
-            queue!(self.writer, cursor::SavePosition)?;
-        }
+        if self.color && !self.inline && !self.held { queue!(self.writer, cursor::SavePosition)?; }
         Ok(())
     }
 
     fn restore(&mut self) -> io::Result<()> {
         // A redraw can arrive before the resize event.
         let (width, rows) = if self.inline_drawn {
-            terminal::size().map(|(w, h)| (usize::from(w.max(1)), h.max(1)))
-                .unwrap_or((self.width, self.rows))
+            terminal::size().map(|(w, h)| (usize::from(w.max(1)), h.max(1))).unwrap_or((self.width, self.rows))
         } else {
             (self.width, self.rows)
         };
@@ -6023,14 +4917,8 @@ impl<W: Write> Screen<W> {
                 }
                 self.width = width;
                 queue!(self.writer, cursor::Hide)?;
-                if self.inline_up > 0 {
-                    queue!(self.writer, cursor::MoveUp(self.inline_up))?;
-                }
-                queue!(
-                    self.writer,
-                    cursor::MoveToColumn(0),
-                    Clear(ClearType::FromCursorDown)
-                )?;
+                if self.inline_up > 0 { queue!(self.writer, cursor::MoveUp(self.inline_up))?; }
+                queue!(self.writer, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
                 if clipped_banner {
                     self.reflow_banner(width);
                     for line in &self.lines {
@@ -6045,11 +4933,7 @@ impl<W: Write> Screen<W> {
                     self.inline_row = top;
                 }
                 if self.inline_midline {
-                    queue!(
-                        self.writer,
-                        cursor::MoveUp(1),
-                        cursor::MoveToColumn(self.column.min(self.width) as u16)
-                    )?;
+                    queue!(self.writer, cursor::MoveUp(1), cursor::MoveToColumn(self.column.min(self.width) as u16))?;
                 }
                 self.inline_drawn = false;
                 self.inline_up = 0;
@@ -6099,18 +4983,8 @@ impl<W: Write> Screen<W> {
         let Some(end) = offset.checked_add(mark.lines) else {
             return;
         };
-        if end > self.lines.len() {
-            return;
-        }
-        let text = crate::render::banner(
-            width,
-            mark.sigil,
-            mark.compact,
-            self.color,
-            &mark.path,
-            &mark.model,
-            &mark.mode,
-        );
+        if end > self.lines.len() { return; }
+        let text = crate::render::banner(width, mark.sigil, mark.compact, self.color, &mark.path, &mark.model, &mark.mode);
         let fresh: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
         self.lines_bytes -= self.lines.drain(offset..end).map(|s| s.len()).sum::<usize>();
         self.row_cache.drain(offset..end);
@@ -6128,24 +5002,17 @@ impl<W: Write> Screen<W> {
 
 fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     out.append(text)?;
-    if !text.ends_with('\n') {
-        out.append("\n")?;
-    }
+    if !text.ends_with('\n') { out.append("\n")?; }
     out.save()
 }
 
-static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn mouse_enabled() -> bool {
-    std::env::var_os("LYON_RUST_MOUSE").is_some_and(|v| v != "0")
-}
+fn mouse_enabled() -> bool { std::env::var_os("LYON_RUST_MOUSE").is_some_and(|v| v != "0") }
 
 /// Alternate full-screen mode supports autonomous mouse drag selection, auto-copy,
 /// and wheel scroll, so mouse capture stays enabled unless `LYON_RUST_MOUSE=0`.
-fn alt_mouse_enabled() -> bool {
-    std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0")
-}
+fn alt_mouse_enabled() -> bool { std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0") }
 
 /// On Windows, `crossterm::event::DisableMouseCapture` fails with
 /// `"Initial console modes not set"` if `EnableMouseCapture` was never called
@@ -6177,7 +5044,6 @@ fn queue_disable_mouse_capture(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     let (columns, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
     repaint_at(out, state, columns.max(1), rows.max(1))
@@ -6206,9 +5072,7 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
     let width = usize::from(columns.max(1));
     // The banner was framed for the width it was drawn at: draw it again for this one
     // before the rows go out, so the replayed page fits the terminal.
-    if width != out.width {
-        out.reflow_banner(width);
-    }
+    if width != out.width { out.reflow_banner(width); }
     let mut first = out.lines.len();
     out.column = 0;
     out.width = width;
@@ -6217,20 +5081,15 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
         wraps.clear();
         let (height, col) = measure(line, width, 0, |offset| {
             wraps.push_back(offset);
-            if wraps.len() > remaining + 1 {
-                wraps.pop_front();
-            }
+            if wraps.len() > remaining + 1 { wraps.pop_front(); }
         });
-        if first == out.lines.len() {
-            out.column = col;
-        }
+        if first == out.lines.len() { out.column = col; }
         if height > remaining {
             let take = remaining + usize::from(!line.ends_with('\n'));
             if take != 0 {
                 let offset = wraps[wraps.len() - take];
                 out.writer.write_all(style_at(line, offset).as_bytes())?;
-                out.writer
-                    .write_all(line[offset..].replace('\n', "\r\n").as_bytes())?;
+                out.writer.write_all(line[offset..].replace('\n', "\r\n").as_bytes())?;
             }
             break;
         }
@@ -6238,8 +5097,7 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
         first -= 1;
     }
     for line in out.lines.range(first..) {
-        out.writer
-            .write_all(line.replace('\n', "\r\n").as_bytes())?;
+        out.writer.write_all(line.replace('\n', "\r\n").as_bytes())?;
     }
     out.save()
 }
@@ -6248,13 +5106,7 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
 /// one: the alternate screen is repainted from the cached transcript at the new width,
 /// the banner drawn again to fit; the inline frame is re-anchored by the same repaint;
 /// a plain draft that wrapped is erased so it wraps anew at the new edge.
-fn resized(
-    out: &mut Screen<impl Write>,
-    state: &mut State,
-    cols: u16,
-    rows: u16,
-    color: bool,
-) -> io::Result<()> {
+fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16, color: bool) -> io::Result<()> {
     let width = usize::from(cols.max(1));
     out.rows = rows.max(1);
     if color && !out.inline && let Some(top) = state.scroll {
@@ -6302,17 +5154,10 @@ fn resized(
     if width < out.width && wrapped > 0 {
         queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
         for _ in 0..wrapped.min(usize::from(rows.saturating_sub(1))) {
-            queue!(
-                out,
-                cursor::MoveUp(1),
-                cursor::MoveToColumn(0),
-                Clear(ClearType::CurrentLine)
-            )?;
+            queue!(out, cursor::MoveUp(1), cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
         }
         out.plain_draft = 0;
-    } else {
-        out.restore()?;
-    }
+    } else { out.restore()?; }
     out.width = width;
     Ok(())
 }
@@ -6328,15 +5173,11 @@ fn reserve_prompt(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[1;{}r", rows.saturating_sub(FOOTER).max(1))
 }
 
-fn page_size(rows: u16) -> usize {
-    usize::from(rows.saturating_sub(FOOTER + 2).clamp(1, 6))
-}
+fn page_size(rows: u16) -> usize { usize::from(rows.saturating_sub(FOOTER + 2).clamp(1, 6)) }
 
 fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.menu_rows != 0 {
-        if mouse_enabled() && !state.scrollable {
-            queue_disable_mouse_capture(out)?;
-        }
+        if mouse_enabled() && !state.scrollable { queue_disable_mouse_capture(out)?; }
         if out.inline {
             out.restore()?;
             state.menu_rows = 0;
@@ -6346,11 +5187,7 @@ fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()>
         if let Some(top) = state.prompt_top
             && top < rows
         {
-            queue!(
-                out,
-                cursor::MoveTo(0, top),
-                Clear(ClearType::FromCursorDown)
-            )?;
+            queue!(out, cursor::MoveTo(0, top), Clear(ClearType::FromCursorDown))?;
         }
         reserve_prompt(out)?;
         queue!(out, cursor::RestorePosition)?;
@@ -6364,32 +5201,20 @@ fn click_completion(state: &mut State, _column: u16, row: u16) -> io::Result<()>
         return Ok(());
     }
     let rows = terminal::size()?.1;
-    let top = state
-        .prompt_top
-        .unwrap_or_else(|| rows.saturating_sub(FOOTER + state.menu_rows));
+    let top = state.prompt_top.unwrap_or_else(|| rows.saturating_sub(FOOTER + state.menu_rows));
     if (top..top + state.menu_rows).contains(&row) {
         let size = page_size(rows);
         let index = state.selected / size * size + usize::from(row - top);
-        if state.picker.is_some()
-            || state.connect.is_some()
-            || state.mcp.is_some()
-            || state.permissions.is_some()
-        {
-            if index < state.entries().len() {
-                state.selected = index;
-            }
-        } else {
-            state.complete(index);
-        }
+        if state.picker.is_some() || state.connect.is_some() || state.mcp.is_some() || state.permissions.is_some() {
+            if index < state.entries().len() { state.selected = index; }
+        } else { state.complete(index); }
     }
     Ok(())
 }
 
 fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     out.restore()?;
-    if state.approval.is_some() || out.column != 0 {
-        return out.flush();
-    }
+    if state.approval.is_some() || out.column != 0 { return out.flush(); }
     if let Some((view, items)) = update_view(state, usize::MAX) {
         writeln!(out, "\r\n{}\r", view.page)?;
         for (index, (name, note)) in items.iter().enumerate() {
@@ -6406,15 +5231,11 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
         out.plain_draft = 2 + text.width();
         return out.flush();
     }
-    if state.question.is_some() {
-        return out.flush();
-    }
+    if state.question.is_some() { return out.flush(); }
     let entries = state.entries();
     if let Some((name, desc)) = entries.get(state.selected) {
         write!(out, "\r\n[{}] {}\r\n", safe(name), safe(desc))?;
-    } else if let Some(search) = &state.search {
-        write!(out, "\r\n{}\r\n", safe(&search.hint()))?;
-    }
+    } else if let Some(search) = &state.search { write!(out, "\r\n{}\r\n", safe(&search.hint()))?; }
     if let Some(connect) = &state.connect {
         let at = state.selected + 1;
         write!(out, "\r\n{}\r\n", safe(&connect.hint(&entries, at, at)))?;
@@ -6444,14 +5265,8 @@ fn plain_input(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()
 /// Emits an OSC 0 title when `/title` is on and the status bar text has changed.
 /// The sequence bypasses `Screen::append` so it moves no cursor and wraps no row.
 fn draw_title(out: &mut impl Write, state: &mut State) -> io::Result<()> {
-    if !state.title {
-        return Ok(());
-    }
-    let status = if state.status.is_empty() {
-        &state.idle
-    } else {
-        &state.status
-    };
+    if !state.title { return Ok(()); }
+    let status = if state.status.is_empty() { &state.idle } else { &state.status };
     let full = title_text(status);
     let text = clip(&full, 200);
     if text != state.title_text {
@@ -6462,17 +5277,13 @@ fn draw_title(out: &mut impl Write, state: &mut State) -> io::Result<()> {
 }
 
 fn title_text(status: &str) -> String {
-    let status = safe(status)
-        .replace(['\n', '\t'], " ")
-        .replace(['\x07', '\x1b'], "");
+    let status = safe(status).replace(['\n', '\t'], " ").replace(['\x07', '\x1b'], "");
     format!("Lyon · {status}")
 }
 
 impl State {
     fn set_running_agent_titles(&mut self, titles: Vec<String>) -> bool {
-        if self.running_agent_titles == titles {
-            return false;
-        }
+        if self.running_agent_titles == titles { return false; }
         self.running_agent_titles = titles;
         true
     }
@@ -6504,22 +5315,16 @@ impl State {
     }
 
     fn input_divider(&self, width: usize, color: bool) -> String {
-        if !self.checklist.is_empty() {
-            return styled(clip(&self.checklist, width), "1", color);
-        }
+        if !self.checklist.is_empty() { return styled(clip(&self.checklist, width), "1", color); }
         const DOT: &str = " · ";
         const SEP: &str = "  /  ";
         let total = self.running_agent_titles.len();
-        if total == 0 {
-            return styled(&"─".repeat(width), "2", color);
-        }
+        if total == 0 { return styled(&"─".repeat(width), "2", color); }
         let count = total.to_string();
         let mut header = "Agents ·  running".width() + count.len();
         if width < header {
             let mut line = styled(clip(&count, width), "1", color);
-            if width >= count.len() + " running".len() {
-                line.push_str(" running");
-            }
+            if width >= count.len() + " running".len() { line.push_str(" running"); }
             return line;
         }
         let dot = styled(DOT, "2", color);
@@ -6540,19 +5345,12 @@ impl State {
             .collect();
         // Reserve the hidden count and separators before sharing cells among titles.
         for shown in (1..=titles.len()).rev() {
-            let more = if shown < total {
-                format!("+{}", total - shown)
-            } else {
-                String::new()
-            };
-            let fixed = header + DOT.width() + more.len()
-                + SEP.width() * (shown - 1 + usize::from(!more.is_empty()));
+            let more = if shown < total { format!("+{}", total - shown) } else { String::new() };
+            let fixed = header + DOT.width() + more.len() + SEP.width() * (shown - 1 + usize::from(!more.is_empty()));
             let mut left = width.saturating_sub(fixed);
             // Fit short titles first, leaving the rest for longer ones in queue order.
             let mut sizes = [0; 3];
-            for (i, title) in titles[..shown].iter().enumerate() {
-                sizes[i] = title.trim().width();
-            }
+            for (i, title) in titles[..shown].iter().enumerate() { sizes[i] = title.trim().width(); }
             let mut order = [0, 1, 2];
             order[..shown].sort_unstable_by_key(|&i| sizes[i]);
             let mut budgets = [0; 3];
@@ -6560,21 +5358,15 @@ impl State {
                 budgets[i] = sizes[i].min(left / (shown - n));
                 left -= budgets[i];
             }
-            if (0..shown).any(|i| budgets[i] < sizes[i].min(3)) {
-                continue;
-            }
+            if (0..shown).any(|i| budgets[i] < sizes[i].min(3)) { continue; }
             line.push_str(&dot);
             for (i, title) in titles[..shown].iter().enumerate() {
-                if i > 0 {
-                    line.push_str(&sep);
-                }
+                if i > 0 { line.push_str(&sep); }
                 let title = title.trim();
                 if sizes[i] > budgets[i] {
                     line.push_str(clip(title, budgets[i] - 1));
                     line.push('…');
-                } else {
-                    line.push_str(title);
-                }
+                } else { line.push_str(title); }
             }
             if !more.is_empty() {
                 line.push_str(&sep);
@@ -6587,9 +5379,7 @@ impl State {
 }
 
 fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
-    if !out.color {
-        return plain_input(out, state);
-    }
+    if !out.color { return plain_input(out, state); }
     draw_title(out, state)?;
     let (columns, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
     draw_input_at(out, state, columns.max(1), rows.max(1))
@@ -6622,9 +5412,7 @@ fn footer_hint(state: &State, entries: &[(String, String)], start: usize, end: u
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
         (format!("[{name}]"), "")
-    } else {
-        (state.status.clone(), "")
-    }
+    } else { (state.status.clone(), "") }
 }
 
 fn status_line(label: &str, right: &str, width: usize) -> String {
@@ -6632,10 +5420,7 @@ fn status_line(label: &str, right: &str, width: usize) -> String {
     if right.is_empty() { return clip(label, width).trim_end().to_owned(); }
     let space = width.saturating_sub(right.width());
     let left = clip(label, space.saturating_sub(1));
-    format!(
-        "{left}{}{right}",
-        " ".repeat(space.saturating_sub(left.width()))
-    )
+    format!("{left}{}{right}", " ".repeat(space.saturating_sub(left.width())))
 }
 
 fn approval_head(tool: &str, summary: &str) -> String {
@@ -6649,46 +5434,29 @@ fn approval_decisions(once_only: bool, rule: Option<&str>, sandbox_choice: Sandb
     use crate::engine::Decision::*;
     if let SandboxChoice::Required { allow_session } = sandbox_choice {
         let mut rows = vec![UnsandboxedOnce];
-        if allow_session {
-            rows.push(UnsandboxedSession);
-        }
+        if allow_session { rows.push(UnsandboxedSession); }
         rows.push(Deny);
         return rows;
     }
     let mut rows = vec![Once, Session, Deny];
     if once_only {
         rows.remove(1);
-    } else if rule.is_some() {
-        rows.push(Always);
-    }
-    if sandbox_choice == SandboxChoice::Optional {
-        rows.push(UnsandboxedOnce);
-    }
+    } else if rule.is_some() { rows.push(Always); }
+    if sandbox_choice == SandboxChoice::Optional { rows.push(UnsandboxedOnce); }
     rows
 }
 
 type ChoiceView = (ListView, Vec<(String, String)>);
 
 fn choice_view(state: &mut State, width: usize) -> Option<ChoiceView> {
-    question_view(state, width)
-        .map(|view| (view, state.question_rows()))
-        .or_else(|| update_view(state, width))
+    question_view(state, width).map(|view| (view, state.question_rows())).or_else(|| update_view(state, width))
 }
 
 fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
-    let StartupUpdate::Prompt {
-        notice,
-        selected,
-        page,
-    } = &mut state.update
-    else {
+    let StartupUpdate::Prompt { notice, selected, page } = &mut state.update else {
         return None;
     };
-    let mut header = crate::t!(
-        "发现新版本 Lyon v{}（当前 v{}）",
-        notice.latest_version,
-        env!("CARGO_PKG_VERSION")
-    );
+    let mut header = crate::t!("发现新版本 Lyon v{}（当前 v{}）", notice.latest_version, env!("CARGO_PKG_VERSION"));
     if notice.recommended {
         header.push_str(" · ");
         header.push_str(crate::t!("包含重要修复"));
@@ -6698,24 +5466,12 @@ fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
         header.push_str(&notice.notes);
     }
     let items = vec![
-        (
-            format!("1. {}", crate::t!("立即更新")),
-            crate::t!("下载并校验 SHA-256，原子替换当前程序").to_owned(),
-        ),
-        (
-            format!("2. {}", crate::t!("本次跳过")),
-            crate::t!("下次启动再提醒").to_owned(),
-        ),
-        (
-            format!("3. {}", crate::t!("忽略此版本")),
-            crate::t!("直到有更新版本发布").to_owned(),
-        ),
+        (format!("1. {}", crate::t!("立即更新")), crate::t!("下载并校验 SHA-256，原子替换当前程序").to_owned()),
+        (format!("2. {}", crate::t!("本次跳过")), crate::t!("下次启动再提醒").to_owned()),
+        (format!("3. {}", crate::t!("忽略此版本")), crate::t!("直到有更新版本发布").to_owned()),
     ];
     let hint = question_hint(false, items.len(), false);
-    Some((
-        list_view(&header, page, *selected, &hint, String::new(), width, true),
-        items,
-    ))
+    Some((list_view(&header, page, *selected, &hint, String::new(), width, true), items))
 }
 
 /// A list prompt laid out for one width: the highlighted row, the header page on
@@ -6750,16 +5506,8 @@ fn list_view(
         actions: vec![],
         selected,
         page: pages[*page].clone(),
-        hint: if paged {
-            format!("{hint}{}", crate::i18n::text(APPROVAL_PAGES))
-        } else {
-            hint.to_owned()
-        },
-        status: if paged {
-            format!("PgUp/PgDn {}/{}", *page + 1, pages.len())
-        } else {
-            status
-        },
+        hint: if paged { format!("{hint}{}", crate::i18n::text(APPROVAL_PAGES)) } else { hint.to_owned() },
+        status: if paged { format!("PgUp/PgDn {}/{}", *page + 1, pages.len()) } else { status },
         pinned_status: !paging,
     }
 }
@@ -6792,12 +5540,7 @@ fn question_hint(multi: bool, options: usize, input: bool) -> String {
         crate::i18n::text(QUESTION_HINT_INPUT).to_owned()
     } else if multi {
         crate::i18n::text(QUESTION_HINT_MULTI).to_owned()
-    } else {
-        crate::t!(
-            "↑↓ 选择 · Enter 确认 · 1-{options} 快捷 · Esc 取消",
-            options = options
-        )
-    }
+    } else { crate::t!("↑↓ 选择 · Enter 确认 · 1-{options} 快捷 · Esc 取消", options = options) }
 }
 
 /// The box of a multi question in front of `text`: `[x] ` when checked.
@@ -6808,11 +5551,7 @@ fn question_box(checked: bool, text: &str) -> String {
 /// One option of the question as a row label: its number, which is also its
 /// shortcut, with its box in multi mode.
 fn question_option(multi: bool, number: usize, option: &str, checked: bool) -> String {
-    if multi {
-        question_box(checked, &format!("{number}. {option}"))
-    } else {
-        format!("{number}. {option}")
-    }
+    if multi { question_box(checked, &format!("{number}. {option}")) } else { format!("{number}. {option}") }
 }
 
 /// The view of the pending question, with `question_page` clamped to its last
@@ -6842,18 +5581,11 @@ fn question_view(state: &mut State, width: usize) -> Option<ListView> {
 fn question_plain(question: &str, options: &[String], multi: bool, width: usize) -> Vec<String> {
     let mut rows = wrap(&question_head(question), width);
     for (index, option) in options.iter().enumerate() {
-        rows.extend(wrap(
-            &question_option(multi, index + 1, option, false),
-            width,
-        ));
+        rows.extend(wrap(&question_option(multi, index + 1, option, false), width));
     }
     rows.extend(wrap(
         &row_text(
-            &format!(
-                "{}. {}",
-                options.len() + 1,
-                crate::i18n::text(QUESTION_CUSTOM)
-            ),
+            &format!("{}. {}", options.len() + 1, crate::i18n::text(QUESTION_CUSTOM)),
             crate::i18n::text(QUESTION_CUSTOM_NOTE),
         ),
         width,
@@ -6887,9 +5619,7 @@ fn question_plain_note(
         (None, None) => {
             let rows = state.question_rows();
             let moved = state.question_selected != selected_before || rows != rows_before;
-            if !moved {
-                return Ok(());
-            }
+            if !moved { return Ok(()); }
             let row = &rows[state.question_selected.min(rows.len() - 1)].0;
             transcript(out, &format!("> {row}"))
         }
@@ -6918,22 +5648,16 @@ fn approval_plain(tool: &str, summary: &str, width: usize, rule: Option<&str>, o
 
 fn approval_cells(hint: &str, width: usize, max: usize) -> Vec<String> {
     let wrapped = wrap(hint, width);
-    if wrapped.len() <= max {
-        return wrapped;
-    }
+    if wrapped.len() <= max { return wrapped; }
     cells(hint, width).into_iter().take(max).collect()
 }
 
 fn decision_note(name: &str, decision: &crate::engine::Decision) -> String {
     let name = safe(name);
     match decision {
-        crate::engine::Decision::Once => {
-            crate::t!("已允许一次：{name}", name = name)
-        }
+        crate::engine::Decision::Once => { crate::t!("已允许一次：{name}", name = name) }
         crate::engine::Decision::Session if name.starts_with("mcp__") => format!("✓ {name} · {}", crate::t!("仅本次会话，不写入文件")),
-        crate::engine::Decision::Session => {
-            crate::t!("本会话允许同类：{name}", name = name)
-        }
+        crate::engine::Decision::Session => { crate::t!("本会话允许同类：{name}", name = name) }
         crate::engine::Decision::UnsandboxedOnce => rule_book::local("已允许单次无沙箱运行", "Allowed once without sandbox").to_owned(),
         crate::engine::Decision::UnsandboxedSession => rule_book::local("已允许本会话无沙箱运行", "Allowed unsandboxed for this session").to_owned(),
         crate::engine::Decision::Always => format!("{} · {name}", rule_book::local("请求保存全局规则", "Requested global rule")),
@@ -6958,15 +5682,11 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             lines.push(line.trim_end().to_owned());
             line.clear();
         }
-        if !line.is_empty() {
-            line.push(' ');
-        }
+        if !line.is_empty() { line.push(' '); }
         let mut rest = word;
         while !rest.is_empty() {
             let head = clip(rest, width);
-            if head.len() == rest.len() {
-                break;
-            }
+            if head.len() == rest.len() { break; }
             if head.is_empty() {
                 rest = &rest[rest.chars().next().unwrap().len_utf8()..];
                 lines.push("?".into());
@@ -6977,9 +5697,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         line.push_str(rest);
     }
-    if !line.is_empty() {
-        lines.push(line.trim_end().to_owned());
-    }
+    if !line.is_empty() { lines.push(line.trim_end().to_owned()); }
     lines
 }
 
@@ -6988,9 +5706,7 @@ fn cells(text: &str, width: usize) -> Vec<String> {
     let mut rest = text;
     while !rest.is_empty() {
         let head = clip(rest, width.max(1));
-        if head.is_empty() {
-            break;
-        }
+        if head.is_empty() { break; }
         rows.push(head.to_owned());
         rest = &rest[head.len()..];
     }
@@ -6998,12 +5714,7 @@ fn cells(text: &str, width: usize) -> Vec<String> {
 }
 
 fn page_rows() -> usize {
-    usize::from(
-        terminal::size()
-            .map_or(24, |(_, rows)| rows)
-            .saturating_sub(FOOTER + 1)
-            .max(1),
-    )
+    usize::from(terminal::size().map_or(24, |(_, rows)| rows).saturating_sub(FOOTER + 1).max(1))
 }
 
 fn transcript_rows(out: &Screen<impl Write>) -> usize {
@@ -7032,23 +5743,14 @@ fn plain_byte_at_visual_col(plain: &str, width: usize, target_subrow: usize, tar
             subrow += 1;
             col = 0;
         }
-        if subrow == target_subrow && col >= target_col {
-            return idx;
-        }
-        if subrow > target_subrow {
-            return idx;
-        }
+        if subrow == target_subrow && col >= target_col { return idx; }
+        if subrow > target_subrow { return idx; }
         col += cw;
     }
     plain.len()
 }
 
-fn screen_pos_to_anchor<W: Write>(
-    out: &Screen<W>,
-    top: usize,
-    col: u16,
-    row: u16,
-) -> Option<TextAnchor> {
+fn screen_pos_to_anchor<W: Write>(out: &Screen<W>, top: usize, col: u16, row: u16) -> Option<TextAnchor> {
     let target = top.saturating_add(usize::from(row));
     let mut cur = 0usize;
     for (i, line) in out.lines.iter().enumerate() {
@@ -7057,17 +5759,13 @@ fn screen_pos_to_anchor<W: Write>(
             let plain = plain_line(line);
             let subrow = target - cur;
             let byte = plain_byte_at_visual_col(&plain, out.width, subrow, usize::from(col));
-            return Some(TextAnchor {
-                line_abs: out.base + i,
-                byte,
-            });
+            return Some(TextAnchor { line_abs: out.base + i, byte });
         }
         cur += count;
     }
-    out.lines.back().map(|last| TextAnchor {
-        line_abs: out.base + out.lines.len().saturating_sub(1),
-        byte: plain_line(last).len(),
-    })
+    out.lines
+        .back()
+        .map(|last| TextAnchor { line_abs: out.base + out.lines.len().saturating_sub(1), byte: plain_line(last).len() })
 }
 
 fn viewport_top_anchor<W: Write>(out: &Screen<W>, top: usize) -> Option<TextAnchor> {
@@ -7075,17 +5773,11 @@ fn viewport_top_anchor<W: Write>(out: &Screen<W>, top: usize) -> Option<TextAnch
 }
 
 fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize> {
-    if anchor.line_abs < out.base {
-        return Some(0);
-    }
+    if anchor.line_abs < out.base { return Some(0); }
     let idx = anchor.line_abs - out.base;
-    if idx >= out.lines.len() {
-        return None;
-    }
+    if idx >= out.lines.len() { return None; }
     let mut row = 0usize;
-    for i in 0..idx {
-        row += out.row_count(i);
-    }
+    for i in 0..idx { row += out.row_count(i); }
     let plain = plain_line(&out.lines[idx]);
     let w = out.width.max(1);
     let mut subrow = 0usize;
@@ -7096,9 +5788,7 @@ fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize>
             subrow += 1;
             col = 0;
         }
-        if b >= anchor.byte {
-            break;
-        }
+        if b >= anchor.byte { break; }
         col += cw;
     }
     Some(row + subrow)
@@ -7107,37 +5797,17 @@ fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize>
 /// Extracts selected plain text across logical lines, automatically restoring
 /// soft-wrapped lines (joining only actual logical newlines).
 fn extract_selection_text<W: Write>(out: &Screen<W>, sel: Selection) -> String {
-    let (start, end) = if sel.start <= sel.end {
-        (sel.start, sel.end)
-    } else {
-        (sel.end, sel.start)
-    };
-    if start == end || out.lines.is_empty() {
-        return String::new();
-    }
+    let (start, end) = if sel.start <= sel.end { (sel.start, sel.end) } else { (sel.end, sel.start) };
+    if start == end || out.lines.is_empty() { return String::new(); }
     let first_abs = start.line_abs.max(out.base);
-    let last_abs = end
-        .line_abs
-        .min(out.base + out.lines.len().saturating_sub(1));
-    if first_abs > last_abs {
-        return String::new();
-    }
+    let last_abs = end.line_abs.min(out.base + out.lines.len().saturating_sub(1));
+    if first_abs > last_abs { return String::new(); }
     let mut parts = Vec::with_capacity(last_abs - first_abs + 1);
     for abs in first_abs..=last_abs {
         let plain = plain_line(&out.lines[abs - out.base]);
-        let lo = if abs == start.line_abs {
-            plain.floor_char_boundary(start.byte.min(plain.len()))
-        } else {
-            0
-        };
-        let hi = if abs == end.line_abs {
-            plain.floor_char_boundary(end.byte.min(plain.len()))
-        } else {
-            plain.len()
-        };
-        if lo <= hi {
-            parts.push(plain[lo..hi].to_owned());
-        }
+        let lo = if abs == start.line_abs { plain.floor_char_boundary(start.byte.min(plain.len())) } else { 0 };
+        let hi = if abs == end.line_abs { plain.floor_char_boundary(end.byte.min(plain.len())) } else { plain.len() };
+        if lo <= hi { parts.push(plain[lo..hi].to_owned()); }
     }
     parts.join("\n")
 }
@@ -7150,9 +5820,7 @@ fn load_older_history_page(
     state: &mut State,
     page_messages: usize,
 ) -> io::Result<bool> {
-    if out.history_loaded_from == 0 {
-        return Ok(false);
-    }
+    if out.history_loaded_from == 0 { return Ok(false); }
     let Some(id) = chat.id.as_deref() else {
         return Ok(false);
     };
@@ -7169,9 +5837,7 @@ fn load_older_history_page(
     for msg in &messages[start..end] {
         let role = msg["role"].as_str().unwrap_or("");
         let content = msg["content"].as_str().unwrap_or("");
-        if content.trim().is_empty() {
-            continue;
-        }
+        if content.trim().is_empty() { continue; }
         let prefix = if role == "user" { "▎ 你    " } else { "" };
         for (i, l) in content.lines().enumerate() {
             let p = if i == 0 { prefix } else if !prefix.is_empty() { "        " } else { "" };
@@ -7179,9 +5845,7 @@ fn load_older_history_page(
         }
     }
     out.history_loaded_from = start;
-    if older_lines.is_empty() {
-        return Ok(false);
-    }
+    if older_lines.is_empty() { return Ok(false); }
     let added = older_lines.len();
     let mut added_rows = 0usize;
     for line in older_lines.into_iter().rev() {
@@ -7190,15 +5854,9 @@ fn load_older_history_page(
         out.lines.push_front(line);
         out.row_cache.push_front(std::cell::Cell::new((0, 0)));
     }
-    if let Some(mark) = out.banner.as_mut() {
-        mark.start += added;
-    }
-    if let Some(top) = state.scroll.as_mut() {
-        *top = top.saturating_add(added_rows);
-    }
-    if let Some(a) = state.scroll_anchor.as_mut() {
-        a.line_abs += added;
-    }
+    if let Some(mark) = out.banner.as_mut() { mark.start += added; }
+    if let Some(top) = state.scroll.as_mut() { *top = top.saturating_add(added_rows); }
+    if let Some(a) = state.scroll_anchor.as_mut() { a.line_abs += added; }
     if let Some(s) = state.selection.as_mut() {
         s.start.line_abs += added;
         s.end.line_abs += added;
@@ -7213,9 +5871,7 @@ fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Resul
 fn highlight_plain_span(plain: &str, lo: usize, hi: usize) -> String {
     let lo = plain.floor_char_boundary(lo.min(plain.len()));
     let hi = plain.floor_char_boundary(hi.min(plain.len()));
-    if lo >= hi {
-        return plain.to_owned();
-    }
+    if lo >= hi { return plain.to_owned(); }
     format!("{}\x1b[7m{}\x1b[27m{}", &plain[..lo], &plain[lo..hi], &plain[hi..])
 }
 
@@ -7232,9 +5888,7 @@ fn draw_scroll_with_selection(
             None
         } else if s.start <= s.end {
             Some((s.start, s.end))
-        } else {
-            Some((s.end, s.start))
-        }
+        } else { Some((s.end, s.start)) }
     });
     queue!(out.writer, cursor::Hide)?;
     for y in 0..avail {
@@ -7253,10 +5907,7 @@ fn draw_scroll_with_selection(
                 if abs < s.line_abs || abs > e.line_abs {
                     None
                 } else {
-                    Some((
-                        if abs == s.line_abs { s.byte } else { 0 },
-                        if abs == e.line_abs { e.byte } else { usize::MAX },
-                    ))
+                    Some((if abs == s.line_abs { s.byte } else { 0 }, if abs == e.line_abs { e.byte } else { usize::MAX }))
                 }
             });
             queue!(out.writer, cursor::MoveTo(0, row.saturating_sub(top) as u16))?;
@@ -7317,9 +5968,7 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
     out.evicted_rows = 0;
     let next = scrolled(transcript_rows(out), avail, current, rows);
     if state.scroll.is_none() || next.is_none() { out.new_output = false; }
-    if next == state.scroll && !out.dirty {
-        return Ok(());
-    }
+    if next == state.scroll && !out.dirty { return Ok(()); }
     state.scroll = next;
     if let Some(top) = next {
         state.scroll_anchor = viewport_top_anchor(out, top);
@@ -7347,11 +5996,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         idle: crate::idle_label(None),
         // A snapshot is a read-only viewer with its five commands; a plain preview
         // resolves custom commands and skills of the current directory like a session.
-        catalog: if db.is_some() {
-            Catalog::default()
-        } else {
-            Catalog::load(&std::env::current_dir()?, None)
-        },
+        catalog: if db.is_some() { Catalog::default() } else { Catalog::load(&std::env::current_dir()?, None) },
         ..State::default()
     };
     // Like the live loop, the page opens on a banner the screen can draw again at
@@ -7372,14 +6017,8 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             resized(&mut out, &mut state, cols, rows, color)?;
         }
         draw_input_row(&mut out, &mut state)?;
-        if harvest_connect(&mut out, &mut state)? {
-            continue;
-        }
-        let wait = if state.connect.as_ref().is_some_and(Connect::discovering) {
-            8
-        } else {
-            200
-        };
+        if harvest_connect(&mut out, &mut state)? { continue; }
+        let wait = if state.connect.as_ref().is_some_and(Connect::discovering) { 8 } else { 200 };
         #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
         #[cfg(windows)]
@@ -7387,16 +6026,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             continue;
         };
         #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? {
-            continue;
-        }
+        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
         #[cfg(not(windows))]
         let event = event::read()?;
         if let Event::Resize(cols, rows) = event {
             let (cols, rows) = terminal::size().unwrap_or((cols, rows));
-            if grid_changed(&out, cols, rows) {
-                resized(&mut out, &mut state, cols, rows, color)?;
-            }
+            if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
         }
         let action = match event {
             Event::Key(key) => state.key(key),
@@ -7410,9 +6045,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             }
             _ => Action::None,
         };
-        if matches!(action, Action::None) {
-            continue;
-        }
+        if matches!(action, Action::None) { continue; }
         close_menu(&mut out, &mut state)?;
         out.restore()?;
         if let Action::Connect = action {
@@ -7423,10 +6056,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     }
                     line(
                         &mut out,
-                        &crate::t!(
-                            "已选择 {}，下次发送时使用。",
-                            model.profile.as_deref().unwrap_or(&model.name)
-                        ),
+                        &crate::t!("已选择 {}，下次发送时使用。", model.profile.as_deref().unwrap_or(&model.name)),
                     )?;
                     out.flush()?;
                     return Ok(Some(model));
@@ -7443,24 +6073,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     let prompt = custom.prompt(argument);
                     if argument.is_empty() {
                         state.fill_draft(prompt);
-                    } else {
-                        line(
-                            &mut out,
-                            &crate::t!("仅预览，未发送：{prompt}", prompt = prompt),
-                        )?;
-                    }
+                    } else { line(&mut out, &crate::t!("仅预览，未发送：{prompt}", prompt = prompt))?; }
                     continue;
                 }
                 Resolved::Skill(skill, argument) => {
                     let prompt = skill_prompt(&skill.name, &skill.location, argument);
                     if argument.is_empty() {
                         state.fill_draft(prompt);
-                    } else {
-                        line(
-                            &mut out,
-                            &crate::t!("仅预览，未发送：{prompt}", prompt = prompt),
-                        )?;
-                    }
+                    } else { line(&mut out, &crate::t!("仅预览，未发送：{prompt}", prompt = prompt))?; }
                     continue;
                 }
                 Resolved::Unknown(name) => {
@@ -7484,29 +6104,18 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             Command::Clear => {
                 if color && mode == Mode::Alternate {
                     out.forget();
-                    execute!(
-                        out,
-                        Clear(ClearType::All),
-                        cursor::MoveTo(0, 0),
-                        cursor::SavePosition
-                    )?;
-                } else {
-                    line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?;
-                }
+                    execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
+                } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
             }
             Command::Help if argument.is_empty() && out.color && !state.snapshot => {
                 open_help(&mut state, None);
             }
             Command::Help => {
                 line(&mut out, crate::t!("可用命令："))?;
-                for text in help_lines(&state, &argument) {
-                    line(&mut out, &text)?;
-                }
+                for text in help_lines(&state, &argument) { line(&mut out, &text)?; }
             }
             Command::Local("/update") if db.is_none() => {
-                if discovery_runtime.is_none() {
-                    discovery_runtime = Some(crate::runtime()?);
-                }
+                if discovery_runtime.is_none() { discovery_runtime = Some(crate::runtime()?); }
                 if let Err(e) = start_update(&mut out, &mut state, &argument, discovery_runtime.as_ref().unwrap().handle()) {
                     failure(&mut out, &e.to_string())?;
                 }
@@ -7526,18 +6135,13 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 let handle = match &discovery_runtime {
                     Some(discovery_runtime) => discovery_runtime.handle().clone(),
                     None => {
-                        let built = tokio::runtime::Builder::new_multi_thread()
-                            .worker_threads(1)
-                            .enable_all()
-                            .build()?;
+                        let built = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
                         let handle = built.handle().clone();
                         discovery_runtime = Some(built);
                         handle
                     }
                 };
-                if !color {
-                    guard.enable_paste()?;
-                }
+                if !color { guard.enable_paste()?; }
                 state.connect = Some(Connect::start(handle));
             }
             Command::Connect | Command::Models => match profile_argument(&mut out, &argument, None) {
@@ -7560,9 +6164,8 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 let status = copy_mode(&argument);
                 line(&mut out, status)?;
             }
-            Command::Local("/verbose") => toggle_verbose(&mut out)?,
-            Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,None)?;}},
-            Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,None)?;}},
+            cmd @ (Command::Local("/verbose" | "/density") | Command::Themes) =>
+                    display_command(&mut out, &mut state, None, cmd, &argument)?,
             Command::List => {
                 let mut listing = Vec::new();
                 let result = match db {
@@ -7570,9 +6173,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     None => Err(crate::t!("请用 --db 或 LYON_RUST_DB 指定数据库副本").into()),
                 };
                 match result {
-                    Ok(()) if listing.is_empty() => {
-                        line(&mut out, crate::t!("当前目录没有会话。"))?
-                    }
+                    Ok(()) if listing.is_empty() => { line(&mut out, crate::t!("当前目录没有会话。"))? }
                     Ok(()) => line(&mut out, &String::from_utf8_lossy(&listing))?,
                     Err(error) => failure(&mut out, &error.to_string())?,
                 }
@@ -7586,17 +6187,8 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     Err(error) => failure(&mut out, &error.to_string())?,
                 }
             }
-            Command::Editor | Command::Terminal => child(
-                &guard,
-                &mut out,
-                &mut state,
-                &std::env::current_dir()?,
-                command,
-            )?,
-            _ => line(
-                &mut out,
-                crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"),
-            )?,
+            Command::Editor | Command::Terminal => child(&guard, &mut out, &mut state, &std::env::current_dir()?, command)?,
+            _ => line(&mut out, crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"))?,
         }
     }
 }
@@ -8355,6 +6947,7 @@ mod tests {
                 "/skills",
                 "/mcps",
                 "/mcp",
+                "/verbose",
                 "/stats",
                 "/usage",
                 "/cost",
@@ -8389,7 +6982,9 @@ mod tests {
             };
             assert!(registered, "{name} must carry its own slash name");
             assert!(
-                name.starts_with('/') && !name.contains(' ') && !description.is_empty(),
+                name.starts_with('/') && !description.is_empty()
+                    && (!name.contains(' ') || matches!(*name, "/mcp doctor" | "/permissions mode autosafe")
+                        && State::default().parse(name).is_some_and(|(cmd, arg)| cmd == *command && !arg.is_empty())),
                 "{name}"
             );
         }
@@ -8702,7 +7297,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 68);
+        assert_eq!(count, 71);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -14080,6 +12675,24 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_shortcuts_are_searchable_and_complete_to_runnable_commands() {
+        for (query, command) in [("/vrbs", "/verbose"), ("/mcp doc", "/mcp doctor"),
+                                 ("/autosafe", "/permissions mode autosafe")] {
+            let mut s = State::default();
+            s.insert(query);
+            let position = s.entries().iter().position(|(name, _)| name == command).unwrap();
+            s.complete_slash(position, false);
+            assert_eq!(s.draft, command);
+            assert!(matches!(s.resolve(command), Resolved::Builtin(..)));
+            match key(&mut s, KeyCode::Enter) {
+                Action::Run(Command::Local("/verbose")) => assert_eq!(command, "/verbose"),
+                Action::Preview(text) => assert_eq!(text, command),
+                _ => panic!("not executable: {command}"),
+            }
+        }
+    }
+
+    #[test]
     fn slash_fuzzy_matching_tab_space_and_hidden_menu_arrows() {
         let mut s = State::default();
         s.insert("/mdl");
@@ -15148,9 +13761,9 @@ mod tests {
 
     #[test]
     fn ctx_gauge_uses_actual_context_tokens_and_real_model_window() {
-        let g = crate::ctx_gauge(50_000, crate::model::model_context_window("business-gpt-6.3-astra")).unwrap();
+        let g = crate::ctx_gauge(50_000, crate::model::detect_capabilities(crate::model::Api::Chat, "business-gpt-6.3-astra").context_window).unwrap();
         assert!(g.contains("12%") && g.contains("50.0k/400.0k"), "{g}");
-        let g2 = crate::ctx_gauge(64_000, crate::model::model_context_window("deepseek-v4.1")).unwrap();
+        let g2 = crate::ctx_gauge(64_000, crate::model::detect_capabilities(crate::model::Api::Chat, "deepseek-v4.1").context_window).unwrap();
         assert!(g2.contains("50%") && g2.contains("64.0k/128.0k"), "{g2}");
         assert!(crate::ctx_gauge(0, 200_000).is_none());
     }

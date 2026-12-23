@@ -1121,6 +1121,7 @@ fn runtime_json(
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "model": primary.map(model::Model::diagnostic_name),
+        "capabilities": primary.map(model::Model::capabilities),
         "api": api,
         "protocol": api,
         "api_version": api_version,
@@ -2769,6 +2770,8 @@ mod tests {
         let model = model::Model::without_proxy("https://example.org/private", Some("fixture-value".into()), "vision-pro")?;
         let info = runtime_json(Some(&model), &options, permissions::Permissions::default(), Execution::Auto, vision::Status::Unknown, Origin::default());
         assert_eq!(info["model"], "vision-pro");
+        assert_eq!(info["capabilities"]["context_window"], 128_000);
+        assert_eq!(info["capabilities"]["supports_vision"], false);
         assert_eq!(info["runtime"], "lyon-rust");
         assert_eq!(info["executor"], env!("CARGO_PKG_NAME"));
         assert_eq!(info["api"], "chat");
