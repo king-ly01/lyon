@@ -219,7 +219,7 @@ def run(binary, root, server, mode):
         assert any(m['content'] == 'first-message' for m in server.chats[-1][3]['messages'])
         send('\x1b[A', 'second-message')
         send('\x1b[A', '/connect')
-        send('\x15', '就绪')
+        send('\x15', '› ')
         send('\x12', '搜索历史')
         send('MOCK_TOKEN', '搜索历史 [MOCK_TOKEN]')
         assert b'$MOCK_TOKEN' not in output

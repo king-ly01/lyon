@@ -286,7 +286,7 @@ def check(binary, server, mode):
             send('\x1b', '就绪')
             send('/skills\r', '选择技能')
             send('\r', 'check/SKILL.md')
-            send('\x15', '就绪')
+            send('\x15', '› ')
             send('/btw aside\r', None)
             system, user = server.requests[-1]['messages']
             assert system['role'] == 'system' and 'check' in system['content']

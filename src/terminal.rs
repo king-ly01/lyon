@@ -6130,7 +6130,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         }
         #[cfg(not(windows))]
         let event = event::read()?;
-        input_changed = true;
+        input_changed = !match &event {
+            Event::FocusGained | Event::FocusLost => true,
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..
+            }) => true,
+            Event::Mouse(m) => matches!(
+                m.kind,
+                MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+            ),
+            _ => false,
+        };
         if let Event::Resize(cols, rows) = event {
             let (cols, rows) = terminal::size().unwrap_or((cols, rows));
             // The event may carry a grid the poll above already repainted, or one the
@@ -7620,6 +7631,16 @@ struct BannerMark {
 const TRANSCRIPT_MAX_LINES: usize = 20_000;
 const TRANSCRIPT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, PartialEq, Eq)]
+struct InlineFooterCache {
+    width: usize,
+    rows: u16,
+    divider: String,
+    prompt: String,
+    hint: String,
+    cursor_col: usize,
+}
+
 struct Screen<W> {
     copy_mode: crate::render::CopyMode,
     lines_bytes: usize,
@@ -7637,6 +7658,7 @@ struct Screen<W> {
     // be inside the prompt, not on the last physical row of the frame.
     inline_row_widths: Vec<usize>,
     inline_cursor_col: usize,
+    inline_footer: Option<InlineFooterCache>,
     // rxvt clips hard-ended lines on the initial page instead of reflowing them.
     clips_initial_page: bool,
     inline_midline: bool,
@@ -7678,6 +7700,7 @@ impl<W: Write> Screen<W> {
             inline_up: 0,
             inline_row_widths: Vec::new(),
             inline_cursor_col: 0,
+            inline_footer: None,
             clips_initial_page: false,
             inline_midline: false,
             inline_row: 0,
@@ -7848,6 +7871,7 @@ impl<W: Write> Screen<W> {
                 self.inline_up = 0;
                 self.inline_row_widths.clear();
                 self.inline_cursor_col = 0;
+                self.inline_footer = None;
                 self.inline_midline = false;
             }
         } else if self.color {
@@ -8423,10 +8447,22 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
     // ConPTY can wrap as soon as that cell is written.
     let width = usize::from(columns.saturating_sub(1));
     if out.inline {
+        if try_draw_inline_footer_inplace(out, state, columns, rows, width)? {
+            return Ok(());
+        }
+        let sync = out.inline_drawn;
+        if sync {
+            write!(out, "\x1b[?2026h")?;
+        }
         out.restore_at(usize::from(columns), rows)?;
         out.width = usize::from(columns);
         out.rows = rows;
-        return draw_input_row_inline(out, state, width, rows);
+        let res = draw_input_row_inline(out, state, width, rows);
+        if sync {
+            let _ = write!(out, "\x1b[?2026l");
+            let _ = out.flush();
+        }
+        return res;
     }
     if grid_changed(out, columns, rows) {
         resized(out, state, columns, rows, true)?;
@@ -8630,6 +8666,191 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
     )
 }
 
+fn inline_hint_text(label: &str, right: &str, width: usize, cjk_safe: bool) -> String {
+    let slack = if cjk_safe {
+        label.width_cjk().saturating_sub(label.width())
+            + right.width_cjk().saturating_sub(right.width())
+    } else {
+        0
+    };
+    let budget = width.saturating_sub(slack);
+    let raw = if !right.is_empty() {
+        status_line(label, right, budget)
+    } else {
+        label.to_owned()
+    };
+    let cleaned = safe(&raw).replace(['\n', '\t'], " ");
+    clip(&cleaned, budget).to_owned()
+}
+
+fn build_inline_plain_footer(
+    state: &State,
+    color: bool,
+    width: usize,
+    rows: u16,
+    hint_label: &str,
+    hint_right: &str,
+) -> (InlineFooterCache, [usize; 3]) {
+    let divider = state.input_divider(width, color);
+    let divider_w = measure(&divider, usize::MAX, 0, |_| {}).1;
+
+    let (text, cursor) = state.prompt();
+    let mut available = width.saturating_sub(2);
+    let mut start_idx = cursor;
+    for (i, c) in text[..cursor].char_indices().rev() {
+        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
+            1
+        } else {
+            c.width().unwrap_or(0)
+        }) else {
+            break;
+        };
+        available = left;
+        start_idx = i;
+    }
+    let visible = text[start_idx..].replace('\n', "↵").replace('\t', " ");
+    let draft = clip(&visible, width.saturating_sub(2));
+    let prompt_w = 2.min(width) + draft.width();
+    let mut prompt = String::new();
+    if let Some(code) = state.display_theme().prompt(color) {
+        prompt.push_str(code);
+    }
+    prompt.push_str(clip("› ", width));
+    if color {
+        prompt.push_str("\x1b[0m");
+    }
+    prompt.push_str(draft);
+
+    let hint_plain = inline_hint_text(hint_label, hint_right, width, cfg!(windows));
+    let hint_w = hint_plain.width();
+    let hint = styled(&hint_plain, "2", color);
+
+    let cursor_col = (2 + text[start_idx..cursor]
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                1
+            } else {
+                c.width().unwrap_or(0)
+            }
+        })
+        .sum::<usize>())
+    .min(width);
+
+    (
+        InlineFooterCache {
+            width,
+            rows,
+            divider,
+            prompt,
+            hint,
+            cursor_col,
+        },
+        [divider_w, prompt_w, hint_w],
+    )
+}
+
+fn try_draw_inline_footer_inplace(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    columns: u16,
+    rows: u16,
+    width: usize,
+) -> io::Result<bool> {
+    if !out.inline_drawn
+        || out.inline_midline
+        || state.menu_rows != 0
+        || out.width != usize::from(columns)
+        || out.rows != rows
+        || out.inline_footer.is_none()
+    {
+        return Ok(false);
+    }
+    let list = state.approval.is_some() || state.question.is_some() || state.update.prompting();
+    if list {
+        return Ok(false);
+    }
+    let entries = state.entries();
+    if !entries.is_empty() {
+        state.selected = state.selected.min(entries.len() - 1);
+    }
+    let size = page_size(rows);
+    let start = state.selected / size * size;
+    let end = (start + size).min(entries.len());
+    let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
+    if height != 0 {
+        return Ok(false);
+    }
+
+    let (hint_label, hint_right) = if let Some(search) = &state.search {
+        (search.hint(), "")
+    } else if let Some(connect) = &state.connect {
+        (connect.hint(&entries, start + 1, end), "")
+    } else if let Some(picker) = &state.picker {
+        (
+            picker.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
+    } else if let Some(panel) = &state.mcp {
+        (
+            panel.hint(&entries, start + 1, end, height, state.selected),
+            "",
+        )
+    } else if let Some(panel) = &state.permissions {
+        (panel.hint(&entries, height, state.selected, width), "")
+    } else if state.paste_overflow {
+        (paste_warning().to_owned(), "")
+    } else if entries.is_empty() && state.status.is_empty() {
+        (state.idle.clone(), crate::i18n::text("就绪"))
+    } else if let Some((name, _)) = entries.get(state.selected) {
+        (format!("[{name}]"), "")
+    } else {
+        (state.status.clone(), "")
+    };
+
+    let (next, widths) =
+        build_inline_plain_footer(state, out.color, width, rows, &hint_label, hint_right);
+    let Some(prev) = out.inline_footer.as_ref() else {
+        return Ok(false);
+    };
+    if prev == &next {
+        return Ok(true);
+    }
+    let divider_changed = prev.divider != next.divider;
+    let prompt_changed = prev.prompt != next.prompt;
+    let hint_changed = prev.hint != next.hint;
+
+    write!(out, "\x1b[?2026h")?;
+    queue!(out, cursor::Hide)?;
+    if divider_changed {
+        queue!(out, cursor::MoveUp(1), cursor::MoveToColumn(0))?;
+        write!(out, "{}", next.divider)?;
+        queue!(out, Clear(ClearType::UntilNewLine), cursor::MoveDown(1))?;
+    }
+    if prompt_changed {
+        queue!(out, cursor::MoveToColumn(0))?;
+        write!(out, "{}", next.prompt)?;
+        queue!(out, Clear(ClearType::UntilNewLine))?;
+    }
+    if hint_changed {
+        queue!(out, cursor::MoveDown(1), cursor::MoveToColumn(0))?;
+        write!(out, "{}", next.hint)?;
+        queue!(out, Clear(ClearType::UntilNewLine), cursor::MoveUp(1))?;
+    }
+    queue!(
+        out,
+        cursor::MoveToColumn(next.cursor_col as u16),
+        cursor::Show
+    )?;
+    write!(out, "\x1b[?2026l")?;
+    out.flush()?;
+    out.inline_row_widths.clear();
+    out.inline_row_widths.extend_from_slice(&widths);
+    out.inline_cursor_col = next.cursor_col;
+    out.inline_footer = Some(next);
+    Ok(true)
+}
+
 fn draw_input_row_inline(
     out: &mut Screen<impl Write>, state: &mut State, width: usize, rows: u16,
 ) -> io::Result<()> {
@@ -8697,7 +8918,7 @@ fn draw_input_row_inline(
             write!(out, "\r\n")?;
         }
     }
-    let (mut hint, right) = if let Some(search) = &state.search {
+    let (hint, right) = if let Some(search) = &state.search {
         (search.hint(), "")
     } else if let Some(connect) = &state.connect {
         (connect.hint(&entries, start + 1, end), "")
@@ -8752,63 +8973,30 @@ fn draw_input_row_inline(
     } else {
         (state.status.clone(), "")
     };
-    if !right.is_empty() {
-        hint = status_line(&hint, right, width);
-    }
+    let (footer, widths) = build_inline_plain_footer(state, color, width, rows, &hint, right);
     queue!(out, Clear(ClearType::CurrentLine))?;
-    let divider = state.input_divider(width, color);
-    out.inline_row_widths.push(measure(&divider, usize::MAX, 0, |_| {}).1);
-    write!(out, "{divider}\r\n")?;
-    let (text, cursor) = state.prompt();
-    let mut available = width.saturating_sub(2);
-    let mut start_idx = cursor;
-    for (i, c) in text[..cursor].char_indices().rev() {
-        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
-            1
-        } else {
-            c.width().unwrap_or(0)
-        }) else {
-            break;
-        };
-        available = left;
-        start_idx = i;
-    }
-    let visible = text[start_idx..].replace('\n', "↵").replace('\t', " ");
+    out.inline_row_widths.push(widths[0]);
+    write!(out, "{}\r\n", footer.divider)?;
     queue!(out, Clear(ClearType::CurrentLine))?;
-    if let Some(code) = state.display_theme().prompt(color) {
-        write!(out, "{code}")?;
-    }
-    write!(out, "{}", clip("› ", width))?;
-    if color {
-        write!(out, "\x1b[0m")?;
-    }
-    let draft = clip(&visible, width.saturating_sub(2));
-    out.inline_row_widths.push(2.min(width) + draft.width());
-    write!(out, "{draft}\r\n")?;
-    let hint = safe(&hint).replace(['\n', '\t'], " ");
-    let hint = clip(&hint, width);
-    out.inline_row_widths.push(hint.width());
+    out.inline_row_widths.push(widths[1]);
+    write!(out, "{}\r\n", footer.prompt)?;
+    out.inline_row_widths.push(widths[2]);
     queue!(out, Clear(ClearType::CurrentLine))?;
-    write!(out, "{}", styled(hint, "2", color))?;
-    let cursor_column = 2 + text[start_idx..cursor]
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\t' {
-                1
-            } else {
-                c.width().unwrap_or(0)
-            }
-        })
-        .sum::<usize>();
-    out.inline_cursor_col = cursor_column.min(width);
+    write!(out, "{}", footer.hint)?;
+    out.inline_cursor_col = footer.cursor_col;
     execute!(
         out,
         cursor::MoveUp(1),
-        cursor::MoveToColumn(cursor_column.min(width) as u16),
+        cursor::MoveToColumn(footer.cursor_col as u16),
         cursor::Show
     )?;
     out.inline_up = height + 1;
     out.inline_drawn = true;
+    out.inline_footer = if height == 0 && !out.inline_midline {
+        Some(footer)
+    } else {
+        None
+    };
     out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
     if height > 0 {
         let total = height + FOOTER;
@@ -17048,5 +17236,62 @@ mod tests {
         buf.clear();
         disable_mouse_capture(&mut buf).unwrap();
         assert!(buf.is_empty(), "second disable must be a no-op");
+    }
+
+    #[test]
+    fn inline_footer_inplace_diff_avoids_clearing_unchanged_status_row() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        out.width = 120;
+        out.rows = 30;
+        let mut state = State {
+            idle: "● business-gpt-6.3-astra · auto · high · 69406  │  sandbox: workspace-write 不可用 · /doctor".into(),
+            ..State::default()
+        };
+
+        // First draw renders the full inline footer and primes the cache.
+        draw_input_at(&mut out, &mut state, 120, 30).unwrap();
+        assert!(out.inline_footer.is_some());
+        out.writer.clear();
+
+        // Identical redraw must emit zero bytes (no flicker on idle/no-op events).
+        draw_input_at(&mut out, &mut state, 120, 30).unwrap();
+        assert!(out.writer.is_empty(), "unchanged inline footer must emit 0 bytes");
+
+        // Typing updates only the prompt row inside synchronized output — never
+        // clears from cursor down and never touches the status bar text.
+        state.insert("hello");
+        draw_input_at(&mut out, &mut state, 120, 30).unwrap();
+        let frame = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
+        assert!(frame.starts_with("\x1b[?2026h") && frame.ends_with("\x1b[?2026l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[J"), "must not Clear(FromCursorDown): {frame:?}");
+        assert!(!frame.contains("sandbox:"), "must not rewrite unchanged status line: {frame:?}");
+        assert!(!frame.contains('─'), "must not rewrite unchanged divider: {frame:?}");
+        assert!(frame.contains("hello"), "must update prompt row: {frame:?}");
+
+        // Status change updates only the status row in place, leaving divider untouched.
+        state.status = "⠋ 1s · 思考中".into();
+        draw_input_at(&mut out, &mut state, 120, 30).unwrap();
+        let frame = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
+        assert!(frame.starts_with("\x1b[?2026h") && frame.ends_with("\x1b[?2026l"), "{frame:?}");
+        assert!(!frame.contains("\x1b[J"), "must not Clear(FromCursorDown): {frame:?}");
+        assert!(!frame.contains('─'), "must not rewrite unchanged divider: {frame:?}");
+        assert!(frame.contains("思考中"), "must update status row: {frame:?}");
+    }
+
+    #[test]
+    fn inline_cjk_ambiguous_slack_prevents_status_wrap() {
+        let label = "● business-gpt-6.3-astra · auto · high · 69406  │  sandbox: workspace-write 不可用 · /doctor";
+        let right = "就绪";
+        for width in [60usize, 95, 119, 140] {
+            let line = inline_hint_text(label, right, width, true);
+            assert!(
+                line.width_cjk() <= width,
+                "CJK physical width {} exceeded {} for {:?}",
+                line.width_cjk(),
+                width,
+                line
+            );
+        }
     }
 }
