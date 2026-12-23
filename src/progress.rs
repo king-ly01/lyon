@@ -208,8 +208,20 @@ pub(crate) fn redact_shapes(text: &str) -> String {
     out
 }
 
+fn clean_printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\t' {
+            out.push_str("  ");
+        } else if printable(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn safe_line(text: &str, key: Option<&str>) -> String {
-    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    let line = clean_printable(text);
     if sensitive(&line, key) {
         return String::new();
     }
@@ -220,7 +232,7 @@ pub fn safe_line(text: &str, key: Option<&str>) -> String {
 /// terminal-rendered tool commands and error previews stay complete and reflow
 /// natively when the user zooms or resizes the terminal.
 pub fn safe_display_line(text: &str, key: Option<&str>) -> String {
-    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    let line = clean_printable(text);
     if sensitive(&line, key) {
         return String::new();
     }
@@ -232,7 +244,7 @@ pub fn safe_display_line(text: &str, key: Option<&str>) -> String {
 /// the model as the answer, so it stays as written (a commit id or any other token remains
 /// readable, unlike text fetched from outside) and nothing is cut.
 pub fn safe_text(text: &str, key: Option<&str>) -> String {
-    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    let line = clean_printable(text);
     redact(&line, key)
 }
 

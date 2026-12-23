@@ -54,18 +54,72 @@ pub(super) struct Layout {
     pending: String,
     streamed: bool,
     block: Option<(Fence, String)>,
-    header: Option<String>,
-    columns: usize,
+    table_rows: Vec<(String, bool)>,
     color: bool,
     plain: bool,
 }
 
-fn cells(s: &str) -> Option<Vec<&str>> {
+/// Splits a Markdown table line `| a | b |` into trimmed cell strings, respecting
+/// inline backtick spans (so `` `a|b` `` stays in one cell) and escaped `\|`.
+fn cells(s: &str) -> Option<Vec<String>> {
     let body = s.trim().strip_prefix('|')?.strip_suffix('|')?;
-    if body.contains("\\|") || body.contains('`') {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_code && chars.peek() == Some(&'|') => {
+                chars.next();
+                cur.push('|');
+            }
+            '`' => {
+                in_code = !in_code;
+                cur.push('`');
+            }
+            '|' if !in_code => {
+                out.push(cur.trim().to_owned());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_code {
         return None;
     }
-    Some(body.split('|').map(str::trim).collect())
+    out.push(cur.trim().to_owned());
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_table_divider(row: &[String]) -> bool {
+    !row.is_empty()
+        && row.iter().all(|cell| {
+            let d = cell.strip_prefix(':').unwrap_or(cell);
+            let d = d.strip_suffix(':').unwrap_or(d);
+            d.len() >= 3 && d.bytes().all(|b| b == b'-')
+        })
+}
+
+fn inline_code_in_bold(out: &mut String, mut s: &str, color: bool) {
+    while let Some(i) = s.find('`') {
+        let before = &s[..i];
+        if !before.is_empty() {
+            out.push_str(&styled(before, "1", color));
+        }
+        s = &s[i + 1..];
+        if let Some((body, rest)) = s.split_once('`')
+            && !body.is_empty()
+            && body.trim() == body
+        {
+            out.push_str(&styled(&paint(body, 11, color), "1", color));
+            s = rest;
+        } else {
+            out.push_str(&styled("`", "1", color));
+        }
+    }
+    if !s.is_empty() {
+        out.push_str(&styled(s, "1", color));
+    }
 }
 
 fn inline(out: &mut String, mut s: &str, color: bool) {
@@ -86,17 +140,29 @@ fn inline(out: &mut String, mut s: &str, color: bool) {
             && !body.is_empty()
             && body.trim() == body
         {
-            out.push_str(&if mark == "`" {
-                paint(body, 11, color)
+            if mark == "`" {
+                out.push_str(&paint(body, 11, color));
+            } else if body.contains('`') {
+                inline_code_in_bold(out, body, color);
             } else {
-                styled(body, "1", color)
-            });
+                out.push_str(&styled(body, "1", color));
+            }
             s = rest;
         } else {
             out.push_str(mark);
         }
     }
     out.push_str(s);
+}
+
+fn inline_str(s: &str, color: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    inline(&mut out, s, color);
+    out
+}
+
+fn strip_inline_width(s: &str) -> usize {
+    inline_str(s, false).width()
 }
 
 impl Layout {
@@ -114,7 +180,7 @@ impl Layout {
             self.pending.push_str(part.trim_end_matches('\n'));
             if part.ends_with('\n') {
                 self.emit(&mut out, width, true);
-            } else if self.block.is_none() && self.header.is_none() && self.columns == 0 {
+            } else if self.block.is_none() && self.table_rows.is_empty() {
                 let s = self.pending.trim_end_matches([' ', '\t']);
                 if self.plain
                     || ((self.streamed
@@ -136,10 +202,7 @@ impl Layout {
         if !self.pending.is_empty() {
             self.emit(&mut out, width, false);
         }
-        if let Some(header) = self.header.take() {
-            out.push_str(&header);
-            out.push('\n');
-        }
+        self.flush_table(&mut out, width);
         if self.block.is_some() && width > 3 {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -147,6 +210,95 @@ impl Layout {
             out += &self.rule(width, "");
         }
         out
+    }
+
+    fn flush_table(&mut self, out: &mut String, width: usize) {
+        let raw_rows = std::mem::take(&mut self.table_rows);
+        if raw_rows.is_empty() {
+            return;
+        }
+        let parsed: Vec<Option<Vec<String>>> = raw_rows.iter().map(|(s, _)| cells(s)).collect();
+        let valid = raw_rows.len() >= 2
+            && parsed[0].is_some()
+            && parsed[1].as_ref().is_some_and(|r| {
+                r.len() == parsed[0].as_ref().unwrap().len() && is_table_divider(r)
+            })
+            && parsed
+                .iter()
+                .skip(2)
+                .all(|r| r.as_ref().is_some_and(|c| c.len() == parsed[0].as_ref().unwrap().len()));
+        if !valid {
+            for (s, eol) in raw_rows {
+                inline(out, &s, self.color);
+                if eol {
+                    out.push('\n');
+                }
+            }
+            return;
+        }
+        let n = parsed[0].as_ref().unwrap().len();
+        let right: Vec<bool> = parsed[1]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.ends_with(':'))
+            .collect();
+        let mut col_widths = vec![0usize; n];
+        for (i, row) in parsed.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            if let Some(cols) = row {
+                for (j, cell) in cols.iter().enumerate() {
+                    col_widths[j] = col_widths[j].max(strip_inline_width(cell));
+                }
+            }
+        }
+        let total_w = col_widths.iter().sum::<usize>() + n.saturating_sub(1) * 2;
+        for (i, row) in parsed.iter().enumerate() {
+            let eol = raw_rows[i].1;
+            if i == 1 {
+                if width > 14 {
+                    let rule_len = total_w.max(14).min(width.saturating_sub(1));
+                    *out += &paint(&"─".repeat(rule_len), 0, self.color);
+                    if eol {
+                        out.push('\n');
+                    }
+                }
+                continue;
+            }
+            let cols = row.as_ref().unwrap();
+            let mut rendered = String::new();
+            for (j, cell) in cols.iter().enumerate() {
+                if j > 0 {
+                    rendered.push_str("  ");
+                }
+                let cell_w = strip_inline_width(cell);
+                let pad = col_widths[j].saturating_sub(cell_w);
+                let formatted = if i == 0 {
+                    if cell.contains('`') || cell.contains("**") {
+                        styled(&inline_str(cell, self.color), "1", self.color)
+                    } else {
+                        styled(cell, "1", self.color)
+                    }
+                } else {
+                    inline_str(cell, self.color)
+                };
+                if right[j] {
+                    rendered.push_str(&" ".repeat(pad));
+                    rendered.push_str(&formatted);
+                } else {
+                    rendered.push_str(&formatted);
+                    if j + 1 < n {
+                        rendered.push_str(&" ".repeat(pad));
+                    }
+                }
+            }
+            out.push_str(rendered.trim_end_matches(' '));
+            if eol {
+                out.push('\n');
+            }
+        }
     }
 
     fn rule(&self, width: usize, tag: &str) -> String {
@@ -186,70 +338,53 @@ impl Layout {
                 *out += &highlight(s, lang, self.color);
             }
         } else {
-            let row = cells(s);
-            if let Some(header) = self.header.take() {
-                let names = cells(&header).unwrap();
-                if row.as_ref().is_some_and(|r| {
-                    r.len() == names.len()
-                        && r.iter().all(|cell| {
-                            let d = cell.strip_prefix(':').unwrap_or(cell);
-                            let d = d.strip_suffix(':').unwrap_or(d);
-                            d.len() >= 3 && d.bytes().all(|b| b == b'-')
-                        })
-                }) {
-                    self.columns = names.len();
-                    *out += &styled(names.join("  ").trim(), "1", self.color);
-                    out.push('\n');
-                    if width > 14 {
-                        *out += &self.rule(width, "");
-                        if eol {
-                            out.push('\n');
-                        }
-                    }
-                    return;
-                }
-                out.push_str(&header);
-                out.push('\n');
+            let trimmed = s.trim();
+            if trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|') && cells(s).is_some() {
+                self.table_rows.push((line, eol));
+                return;
             }
-            if let Some(row) = row {
-                if self.columns == row.len() {
-                    out.push_str(row.join("  ").trim());
-                } else if eol {
-                    self.columns = 0;
-                    self.header = Some(line);
+            self.flush_table(out, width);
+            if let Some((f, info)) = fence(s) {
+                let tag = info.split_whitespace().next().unwrap_or_default();
+                self.block = Some((f, tag.to_lowercase()));
+                if width < 4 {
                     return;
-                } else {
-                    out.push_str(s);
                 }
-            } else {
-                self.columns = 0;
-                if let Some((f, info)) = fence(s) {
-                    let tag = info.split_whitespace().next().unwrap_or_default();
-                    self.block = Some((f, tag.to_lowercase()));
-                    if width < 4 {
-                        return;
-                    }
-                    *out += &self.rule(width, tag);
-                } else if let Some(q) = s.strip_prefix('>') {
-                    let q = q.strip_prefix(' ').unwrap_or(q);
-                    if let Some((label, rest)) =
-                        q.strip_prefix("[!").and_then(|t| t.split_once(']'))
-                    {
-                        *out += &paint(label, 4, self.color);
-                        *out += &paint(rest, 1, self.color);
-                    } else {
-                        *out += &paint(q, 1, self.color);
-                    }
-                } else if let Some((prefix, title)) = s.split_once(' ')
-                    && (1..=6).contains(&prefix.len())
-                    && prefix.bytes().all(|b| b == b'#')
+                *out += &self.rule(width, tag);
+            } else if let Some(q) = s.strip_prefix('>') {
+                let q = q.strip_prefix(' ').unwrap_or(q);
+                if let Some((label, rest)) =
+                    q.strip_prefix("[!").and_then(|t| t.split_once(']'))
                 {
-                    *out += &styled(&paint(title, 4, self.color), "1", self.color);
-                } else if s == "---" && width > 3 {
-                    *out += &self.rule(width, "");
+                    *out += &styled(&paint(label, 4, self.color), "1", self.color);
+                    let rest = rest.trim_start();
+                    if !rest.is_empty() {
+                        out.push(' ');
+                        inline(out, rest, self.color);
+                    }
                 } else {
-                    inline(out, s, self.color);
+                    let rendered = inline_str(q, self.color);
+                    if self.color && !q.contains('`') && !q.contains("**") {
+                        *out += &paint(&rendered, 1, true);
+                    } else {
+                        *out += &rendered;
+                    }
                 }
+            } else if let Some((prefix, title)) = s.split_once(' ')
+                && (1..=6).contains(&prefix.len())
+                && prefix.bytes().all(|b| b == b'#')
+            {
+                let palette_idx = match prefix.len() {
+                    1 => 2,
+                    2 => 4,
+                    3 => 3,
+                    _ => 12,
+                };
+                *out += &styled(&paint(title, palette_idx, self.color), "1", self.color);
+            } else if s == "---" && width > 3 {
+                *out += &self.rule(width, "");
+            } else {
+                inline(out, s, self.color);
             }
         }
         if eol {
@@ -296,5 +431,20 @@ mod tests {
             md.push(text, false, 20) + &md.finish(20),
             "Title\n  - curl\nquote\na  b\n──────────────\nX  Y\nlast"
         );
+
+        // Tables with backticks, pipes inside code, bold, and right alignment must align cleanly.
+        let mut md2 = Markdown::default();
+        let table = "| 排名 | 目录 | 占用 | 说明 |\n| --- | --- | ---: | --- |\n| 1 | `.cache` | 48G | 各类缓存 |\n| **合计** | `/dev/nvme0n1p1` | **481G** | 包含 `a|b` |\n";
+        let rendered = md2.push(table, false, 100) + &md2.finish(100);
+        assert!(!rendered.contains("| 1 |"), "table broke on backticks:\n{rendered}");
+        assert!(!rendered.contains("**"), "raw bold markers leaked:\n{rendered}");
+        assert!(rendered.contains("a|b"), "pipe inside backticks broken:\n{rendered}");
+        assert!(!rendered.lines().any(|l| l.ends_with(' ')), "trailing space leaked:\n{rendered}");
+
+        // Blockquote inline formatting & nested bold + code.
+        let mut md3 = Markdown::default();
+        let rich = "> 包含 **加粗** 和 `code`。\n**粗体里的 `代码`**\n";
+        let out3 = md3.push(rich, false, 80) + &md3.finish(80);
+        assert_eq!(out3, "包含 加粗 和 code。\n粗体里的 代码\n");
     }
 }

@@ -5822,6 +5822,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // and the prompts that fired while the screen was busy or the queue full.
     let mut schedule = BoundSchedule::new();
     let mut last_scope = ScheduleScope::of(chat);
+    // Debounce inline footer redraws during rapid Ctrl+wheel zoom resizes so
+    // half-reflowed terminal frames never leave duplicated divider lines behind.
+    let mut inline_resize_until: Option<std::time::Instant> = None;
     loop {
         if shutdown.is_finished() {
             return Err(crate::t!("已终止").into());
@@ -6373,9 +6376,27 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             && grid_changed(&out, cols, rows)
         {
             resized(&mut out, &mut state, cols, rows, color)?;
-            redraw = true;
+            if out.inline {
+                inline_resize_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+            } else {
+                redraw = true;
+            }
         }
-        if redraw {
+        let settling_inline_resize = if out.inline
+            && let Some(until) = inline_resize_until
+        {
+            if std::time::Instant::now() >= until {
+                inline_resize_until = None;
+                redraw = true;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if redraw && !settling_inline_resize {
             if running.is_none() {
                 let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
                 if !background_runs.is_empty() {
@@ -6439,6 +6460,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         } else {
             200
         };
+        let wait = if let Some(until) = inline_resize_until {
+            wait.min(
+                u64::try_from(
+                    until
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(wait)
+                .max(1),
+            )
+        } else {
+            wait
+        };
         // No later than the next timer, so a fired prompt goes out on time.
         let wait = schedule.next_deadline().map_or(wait, |deadline| {
             wait.min(
@@ -6494,7 +6528,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             // does anything, so neither path repaints twice.
             if grid_changed(&out, cols, rows) {
                 resized(&mut out, &mut state, cols, rows, color)?;
+                if out.inline {
+                    inline_resize_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+                }
             }
+        } else if input_changed {
+            inline_resize_until = None;
         }
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
@@ -9312,7 +9352,14 @@ fn inline_hint_text(label: &str, right: &str, width: usize, cjk_safe: bool) -> S
     };
     let budget = width.saturating_sub(slack);
     let raw = if !right.is_empty() {
-        status_line(label, right, budget)
+        let gap = if budget > right.width() + 4 { 2 } else { 1 };
+        let left_cap = budget.saturating_sub(right.width() + gap);
+        let left = if label.width() > left_cap {
+            clip_ellipsis(label, left_cap)
+        } else {
+            label.to_owned()
+        };
+        status_line(&left, right, budget)
     } else {
         label.to_owned()
     };
@@ -9328,7 +9375,12 @@ fn build_inline_plain_footer(
     hint_label: &str,
     hint_right: &str,
 ) -> (InlineFooterCache, Vec<usize>) {
-    let divider = state.input_divider(width, color);
+    let div_slack = if !state.checklist.is_empty() {
+        state.checklist.width_cjk().saturating_sub(state.checklist.width())
+    } else {
+        0
+    };
+    let divider = state.input_divider(width.saturating_sub(div_slack), color);
     let divider_w = measure(&divider, usize::MAX, 0, |_| {}).1;
 
     let (text, cursor) = state.prompt();
