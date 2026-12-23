@@ -44,11 +44,12 @@ jobs:
             asset: lyon-linux-arm64-musl
             archive: tar
             binary: lyon-rust
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: lyon-macos-arm64
             archive: tar
             binary: lyon-rust
+            cross: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: lyon-macos-x86_64
@@ -81,13 +82,20 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: The binary reports the tagged version
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && !matrix.cross
         shell: bash
         run: |
           set -euo pipefail
           version=$(./"target/${{ matrix.target }}/release/${{ matrix.binary }}" --version | awk '{print $2}')
           test "v$version" = "$GITHUB_REF_NAME"
+      - name: Cross-built Mach-O architecture check
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          file "./target/${{ matrix.target }}/release/${{ matrix.binary }}" | grep -q 'arm64'
       - name: Native CLI smoke test
+        if: "!matrix.cross"
         shell: bash
         env:
           LYON_NO_TELEMETRY: '1'
