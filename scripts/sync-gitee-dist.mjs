@@ -110,7 +110,7 @@ function runGit(args, { cwd, env, redact = [] }) {
   return res.stdout;
 }
 
-export function stageTree({ repoRoot, distDir, stageDir, slug, branch, tag, cloneUrlOverride }) {
+export function stageScripts({ repoRoot, distDir, stageDir, slug, branch, tag, cloneUrlOverride }) {
   const cloneUrl = cloneUrlOverride || `https://gitee.com/${slug}.git`;
   const files = readdirSync(distDir).sort().filter((name) => {
     const full = path.join(distDir, name);
@@ -120,15 +120,13 @@ export function stageTree({ repoRoot, distDir, stageDir, slug, branch, tag, clon
   if (!files.includes('SHA256SUMS')) {
     throw new Error(`Missing SHA256SUMS in ${distDir}`);
   }
-  for (const name of files) {
-    copyFileSync(path.join(distDir, name), path.join(stageDir, name));
-  }
+  copyFileSync(path.join(distDir, 'SHA256SUMS'), path.join(stageDir, 'SHA256SUMS'));
   copyFileSync(path.join(repoRoot, 'install.sh'), path.join(stageDir, 'install.sh'));
   copyFileSync(path.join(repoRoot, 'install.ps1'), path.join(stageDir, 'install.ps1'));
   writeFileSync(path.join(stageDir, 'get.sh'), renderGetSh({ cloneUrl, branch }), { mode: 0o755 });
   writeFileSync(path.join(stageDir, 'get.ps1'), renderGetPs1({ cloneUrl, branch }), 'utf8');
   writeFileSync(path.join(stageDir, 'README.md'), renderDistReadme({ slug, branch, tag }), 'utf8');
-  return files;
+  return files.filter((f) => f !== 'SHA256SUMS');
 }
 
 export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
@@ -150,7 +148,7 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
 
   const stageDir = mkdtempSync(path.join(tmpdir(), 'lyon-gitee-sync-'));
   try {
-    const files = stageTree({
+    const archives = stageScripts({
       repoRoot,
       distDir,
       stageDir,
@@ -160,36 +158,47 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
       cloneUrlOverride: env.GITEE_CLONE_URL_OVERRIDE || '',
     });
 
+    const pushUrl = pushOverride
+      ? pushOverride
+      : `https://${encodeURIComponent(username)}:${encodeURIComponent(token)}@gitee.com/${slug}.git`;
+    const pushBaseArgs = [
+      '-c', 'http.version=HTTP/1.1',
+      '-c', 'http.postBuffer=524288000',
+      '-c', 'pack.compression=0',
+      '-c', 'http.lowSpeedLimit=1000',
+      '-c', 'http.lowSpeedTime=120',
+      'push',
+    ];
+    const redact = [token, encodeURIComponent(token)];
+
+    // 1. Force-push a fresh orphan root commit with scripts + SHA256SUMS (~15 KB)
+    //    so auth/connectivity is verified in seconds and old releases are pruned.
     runGit(['init', '-b', branch], { cwd: stageDir });
     runGit(['config', 'user.name', 'Lyon Release Bot'], { cwd: stageDir });
     runGit(['config', 'user.email', 'release-bot@users.noreply.github.com'], { cwd: stageDir });
     runGit(['add', '-A'], { cwd: stageDir });
-    runGit(['commit', '-m', `release: Lyon ${tag}`], { cwd: stageDir });
+    runGit(['commit', '-m', `release: Lyon ${tag} (installers & checksums)`], { cwd: stageDir });
+    let t0 = Date.now();
+    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
+    console.log(`  pushed scripts & SHA256SUMS in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
-    const pushUrl = pushOverride
-      ? pushOverride
-      : `https://${encodeURIComponent(username)}:${encodeURIComponent(token)}@gitee.com/${slug}.git`;
-
-    runGit(
-      [
-        '-c', 'http.version=HTTP/1.1',
-        '-c', 'http.postBuffer=524288000',
-        '-c', 'pack.compression=0',
-        '-c', 'http.lowSpeedLimit=1000',
-        '-c', 'http.lowSpeedTime=120',
-        'push', '--force', pushUrl, `HEAD:refs/heads/${branch}`,
-      ],
-      {
-        cwd: stageDir,
-        redact: [token, encodeURIComponent(token)],
-      },
-    );
+    // 2. Push one platform archive (~5-8 MB) per commit so Gitee never throttles a single 45 MB POST.
+    for (const name of archives) {
+      const src = path.join(distDir, name);
+      const mb = (statSync(src).size / (1024 * 1024)).toFixed(1);
+      copyFileSync(src, path.join(stageDir, name));
+      runGit(['add', name], { cwd: stageDir });
+      runGit(['commit', '-m', `release: Lyon ${tag} (${name})`], { cwd: stageDir });
+      t0 = Date.now();
+      runGit([...pushBaseArgs, pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
+      console.log(`  pushed ${name} (${mb} MiB) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    }
 
     return {
       slug,
       branch,
       tag,
-      fileCount: files.length,
+      fileCount: archives.length + 1,
       getShUrl: `https://gitee.com/${slug}/raw/${branch}/get.sh`,
       getPs1Url: `https://gitee.com/${slug}/raw/${branch}/get.ps1`,
     };
