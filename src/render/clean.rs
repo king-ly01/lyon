@@ -52,6 +52,8 @@ pub fn last_code(text: &str) -> Option<&str> {
 #[derive(Default)]
 pub(super) struct Layout {
     pending: String,
+    // Once an inline marker is present the line must wait for EOL. Don't rescan it on every delta.
+    marked: bool,
     streamed: bool,
     block: Option<(Fence, String)>,
     table_rows: Vec<(String, bool)>,
@@ -214,15 +216,16 @@ impl Layout {
             self.pending.push_str(part.trim_end_matches('\n'));
             if part.ends_with('\n') {
                 self.emit(&mut out, width, true);
+                self.marked = false;
             } else if self.block.is_none() && self.table_rows.is_empty() {
+                self.marked |= part.contains(['`', '*', '[']);
+                if self.marked && !self.plain { continue; }
                 let s = self.pending.trim_end_matches([' ', '\t']);
-                if self.plain
-                    || ((self.streamed
-                        || (s.len() >= 8
-                            && !s.trim_start().starts_with(['#', '|', '>', '~', '-'])))
-                        && !s.contains(['`', '*', '[']))
+                if self.plain || self.streamed
+                    || (s.len() >= 8 && !s.trim_start().starts_with(['#', '|', '>', '~', '-']))
                 {
-                    out.push_str(&s.replace('\t', "  "));
+                    if s.contains('\t') { out.push_str(&s.replace('\t', "  ")); }
+                    else { out.push_str(s); }
                     self.streamed |= !s.is_empty();
                     self.pending.drain(..s.len());
                 }
@@ -389,8 +392,9 @@ impl Layout {
     }
 
     fn emit(&mut self, out: &mut String, width: usize, eol: bool) {
-        let line = std::mem::take(&mut self.pending);
-        let line = line.trim_end_matches([' ', '\t']).replace('\t', "  ");
+        let mut line = std::mem::take(&mut self.pending);
+        line.truncate(line.trim_end_matches([' ', '\t']).len());
+        if line.contains('\t') { line = line.replace('\t', "  "); }
         let s = line.as_str();
         let streamed = std::mem::take(&mut self.streamed);
         if self.plain {

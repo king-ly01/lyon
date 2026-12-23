@@ -26,6 +26,14 @@ pub struct Revision {
     journal: Arc<std::sync::OnceLock<std::fs::File>>,
 }
 
+struct Completion {
+    row: i64,
+    status: &'static str,
+    bytes: usize,
+    _journal: Arc<std::sync::OnceLock<std::fs::File>>,
+    done: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+}
+
 const WAL: &str = "CREATE TABLE IF NOT EXISTS tool_wal (session_id TEXT NOT NULL REFERENCES sessions(id), call_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_summary TEXT NOT NULL, status TEXT NOT NULL, result_summary TEXT NOT NULL, PRIMARY KEY(session_id, call_id))";
 
 fn lock_name(id: &str) -> String {
@@ -91,6 +99,7 @@ pub(crate) struct ImportedSession {
 
 #[derive(Clone)]
 pub struct Store {
+    completions: Arc<Mutex<Vec<Completion>>>,
     db: Arc<Mutex<Connection>>,
     audit: Arc<Mutex<Option<(std::fs::File, String)>>>,
     cwd: Arc<String>,
@@ -151,6 +160,11 @@ fn hot_journal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool 
 fn configure(db: &Connection) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "trusted_schema", false)?;
+    // cache_size can open the schema. Leave read-only probes to checked(),
+    // which detects a hot rollback journal before reopening for recovery.
+    if !db.is_readonly(rusqlite::MAIN_DB)? {
+        db.execute_batch("PRAGMA cache_size = -2000; PRAGMA mmap_size = 0;")?;
+    }
     Ok(())
 }
 
@@ -257,6 +271,7 @@ impl Store {
             directory: Arc::new(directory),
             db: Arc::new(Mutex::new(db)),
             audit: Arc::default(),
+            completions: Arc::default(),
             cwd: Arc::new(cwd.to_owned()),
         })
     }
@@ -638,19 +653,44 @@ impl Store {
             ToolStatus::Failed => "error",
             ToolStatus::Partial | ToolStatus::Blocked | ToolStatus::Unknown => status.as_str(),
         };
-        let journal = revision.journal.clone();
-        self.blocking(move |db, _| {
-            let _guard = journal;
-            let changed = db.execute(
-                "UPDATE tool_wal SET status=?1,result_summary=?2 WHERE rowid=?3",
-                params![status, format!("result={bytes}B"), row],
-            )?;
-            if changed != 1 {
-                return Err("session changed; reload before writing".into());
+        // Coalesce concurrent completions waiting for the same connection. Starts and
+        // audit writes remain synchronous; never acknowledge a result before commit.
+        let (done, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.completions.lock().unwrap();
+            queue.push(Completion { row, status, bytes, _journal: revision.journal.clone(), done });
+            if queue.len() == 1 {
+                let store = self.clone();
+                tokio::task::spawn_blocking(move || store.flush_completions());
             }
-            Ok(())
-        })
-        .await
+        }
+        wait.await?.map_err(Into::into)
+    }
+
+    fn flush_completions(&self) {
+        let db = self.db.lock();
+        let batch = std::mem::take(&mut *self.completions.lock().unwrap());
+        let flush = || -> Result<Vec<bool>> {
+            let mut db = db.map_err(|_| "store lock poisoned")?;
+            let tx = db.transaction()?;
+            let mut update = tx.prepare_cached("UPDATE tool_wal SET status=?1,result_summary=?2 WHERE rowid=?3")?;
+            let mut changed = Vec::with_capacity(batch.len());
+            for c in &batch {
+                changed.push(update.execute(params![c.status, format!("result={}B", c.bytes), c.row])? == 1);
+            }
+            drop(update);
+            tx.commit()?;
+            Ok(changed)
+        };
+        let result = flush();
+        for (i, completion) in batch.into_iter().enumerate() {
+            let status = match &result {
+                Ok(changed) if changed[i] => Ok(()),
+                Ok(_) => Err("session changed; reload before writing".into()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = completion.done.send(status);
+        }
     }
 
     #[cfg(test)]

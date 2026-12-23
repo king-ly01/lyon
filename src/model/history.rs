@@ -222,8 +222,14 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
     Ok(out)
 }
 
-/// A late system text: while results are still arriving it waits behind them;
-/// otherwise it is a context update of its own.
+pub(super) fn call_index(calls: &[Call], id: &str) -> Result<usize> {
+    calls
+        .iter()
+        .position(|c| c.id == id)
+        .ok_or_else(|| "invalid native history".into())
+}
+
+/// A late system text waits behind outstanding results.
 fn push_update(groups: &mut Vec<Group>, pending: &mut Option<usize>, text: &str) -> Result<()> {
     if let Some(at) = *pending {
         let Group::Assistant { updates, .. } = &mut groups[at] else {

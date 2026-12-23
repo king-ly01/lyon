@@ -1,7 +1,7 @@
 """Loopback SSE round trips: from tool dispatch to receipt of the actual shell result."""
 import http.server, json, os, pathlib, statistics, subprocess, sys, tempfile, threading, time
 
-samples = []
+samples, peaks = [], []
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -11,6 +11,9 @@ class Model(http.server.BaseHTTPRequestHandler):
         if msg['role'] == 'tool':
             elapsed = (time.perf_counter() - self.server.start) * 1000
             assert 'M0_OK' in msg['content'], msg
+            if sys.platform.startswith('linux'):
+                status = pathlib.Path(f'/proc/{self.server.pid}/status').read_text()
+                peaks.append(int(status.split('VmRSS:')[1].split()[0]))
             samples.append(elapsed)
             delta, reason = {'content': 'done'}, 'stop'
         else:
@@ -32,10 +35,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 
     subprocess.run([binary, '--version'], env=env, check=True, stdout=subprocess.DEVNULL)
     print(f'--version: {(time.perf_counter()-start)*1000:.3f} ms')
     for i in range(20):
-        subprocess.run([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
-                        '-m', 'bench', '--allow-shell', '-p', 'bench'], cwd=tmp, env=env,
-                       check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with subprocess.Popen([binary, '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
+                        '-m', 'bench', '--allow-shell', '--sandbox', 'off', '-p', 'bench'], cwd=tmp, env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+            server.pid = proc.pid
+            try:
+                _, err = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            assert proc.returncode == 0, err
         assert len(samples) == i+1
     server.shutdown()
+if peaks:
+    print('Lyon active RSS at tool result, median KiB:', statistics.median(peaks))
 print('shell RTT ms:', ' '.join(f'{x:.2f}' for x in samples))
 print(f'median {statistics.median(samples):.2f} p95 {sorted(samples)[18]:.2f} ms')

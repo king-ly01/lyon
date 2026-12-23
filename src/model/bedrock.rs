@@ -33,13 +33,6 @@ fn status_model(model: &str) -> bool {
     claude(model) || model.to_ascii_lowercase().contains(NOVA)
 }
 
-fn call_index(calls: &[Call], id: &str) -> Result<usize> {
-    calls
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or_else(|| "invalid native history".into())
-}
-
 fn tool_use(call: &Call) -> Result<Value> {
     Ok(json!({"toolUse": {"toolUseId": call.id, "name": call.name,
         "input": serde_json::from_str::<Value>(&call.arguments).unwrap_or(json!({}))}}))
@@ -146,7 +139,7 @@ pub(super) fn encode(
                                 ),
                                 Some("text") => blocks.push(json!({"text": part["text"]})),
                                 Some("call") => {
-                                    let index = call_index(
+                                    let index = history::call_index(
                                         calls,
                                         part["id"].as_str().unwrap_or_default(),
                                     )?;

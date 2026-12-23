@@ -85,13 +85,17 @@ impl Mode {
     }
 }
 
-pub const MODE_HINT: &str = "/permissions mode [plan|read-only|auto|full-access|reset]";
+pub(crate) mod autosafe;
+
+pub const MODE_HINT: &str = "/permissions mode [plan|read-only|auto|autosafe|full-access|reset]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Preset {
     Plan,
     ReadOnly,
     Auto,
+    #[value(name = "autosafe")]
+    AutoSafe,
     FullAccess,
     Reset,
 }
@@ -109,6 +113,7 @@ impl Preset {
         for layer in [&global, &project, cli] {
             base = base.under_global(layer);
         }
+        base.autosafe = self == Self::AutoSafe;
         match self {
             Self::Plan => base.mode = Mode::Plan,
             Self::ReadOnly => {
@@ -116,7 +121,7 @@ impl Preset {
                 base.write = Level::Deny;
                 base.shell = Level::Deny;
             }
-            Self::Auto | Self::FullAccess if base.effective_sandbox() != SandboxPolicy::ReadOnly => {
+            Self::Auto | Self::AutoSafe | Self::FullAccess if base.effective_sandbox() != SandboxPolicy::ReadOnly => {
                 if self == Self::Auto {
                     base.sandbox = SandboxPolicy::WorkspaceWrite;
                 }
@@ -128,7 +133,7 @@ impl Preset {
                 approve(&mut base.read);
                 approve(&mut base.write);
                 approve(&mut base.shell);
-                if self == Self::FullAccess {
+                if self != Self::Auto {
                     approve(&mut base.web);
                     approve(&mut base.mcp);
                 }
@@ -142,6 +147,7 @@ impl Preset {
 /// The effective permissions of a session: the mode and a level per class of tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
+    pub autosafe: bool,
     pub mode: Mode,
     pub sandbox: SandboxPolicy,
     pub read: Level,
@@ -155,6 +161,7 @@ impl Default for Permissions {
     /// Reads run; everything else waits for the user.
     fn default() -> Self {
         Self {
+            autosafe: false,
             mode: Mode::Auto,
             sandbox: SandboxPolicy::WorkspaceWrite,
             read: Level::Allow,
@@ -168,6 +175,7 @@ impl Default for Permissions {
 
 impl Permissions {
     pub fn restrict(&mut self, base: Self) {
+        self.autosafe |= base.autosafe;
         if base.mode == Mode::Plan {
             self.mode = Mode::Plan;
         }
@@ -223,6 +231,7 @@ impl Permissions {
     /// These permissions with every field `change` sets replaced.
     pub fn apply(self, change: &Change) -> Self {
         Self {
+            autosafe: self.autosafe,
             mode: change.mode.unwrap_or(self.mode),
             sandbox: change.sandbox.unwrap_or(self.sandbox),
             read: change.read.unwrap_or(self.read),
@@ -572,6 +581,7 @@ mod tests {
         assert_eq!(
             Permissions::default(),
             Permissions {
+                autosafe: false,
                 mode: Mode::Auto,
                 sandbox: SandboxPolicy::WorkspaceWrite,
                 read: Level::Allow,
@@ -605,6 +615,7 @@ mod tests {
         let dir = Dir::new("round-trip");
         let path = dir.0.join(FILE);
         let full = Permissions {
+            autosafe: false,
             mode: Mode::Plan,
             sandbox: SandboxPolicy::WorkspaceWrite,
             read: Level::Deny,
@@ -729,6 +740,7 @@ mod tests {
     fn cap_takes_the_stricter_field_and_lifts_nothing() {
         use SandboxPolicy::*;
         let parent = Permissions {
+            autosafe: false,
             mode: Mode::Auto,
             sandbox: Off,
             read: Level::Allow,
@@ -749,6 +761,7 @@ mod tests {
         assert_eq!(
             capped,
             Permissions {
+                autosafe: false,
                 mode: Mode::Plan,
                 sandbox: ReadOnly,
                 read: Level::Deny,
@@ -928,6 +941,7 @@ mod tests {
         assert_eq!(
             fold(Some(global.clone()), project.clone(), &empty).unwrap(),
             Permissions {
+                autosafe: false,
                 mode: Mode::Plan,
                 sandbox: SandboxPolicy::WorkspaceWrite,
                 read: Level::Allow,

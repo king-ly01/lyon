@@ -1059,6 +1059,7 @@ fn preset_name(preset: crate::permissions::Preset) -> &'static str {
         Preset::Plan => "plan",
         Preset::ReadOnly => "read-only",
         Preset::Auto => "auto",
+        Preset::AutoSafe => "autosafe",
         Preset::FullAccess => "full-access",
         Preset::Reset => "reset",
     }
@@ -1415,6 +1416,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                         Ok(levels) => levels,
                         Err(error) if allow => return Err(error),
                         Err(_) => Permissions {
+                            autosafe: false,
                             mode: Mode::Plan,
                             sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
                             read: Deny,
@@ -2382,7 +2384,11 @@ mod tests {
         assert!(chat.id.is_none());
         assert!(run(&mut chat, "mode plan")?.contains("mode=plan sandbox=read-only"));
         assert!(run(&mut chat, "mode read-only")?.contains("write=deny shell=deny"));
+        let safe = run(&mut chat, "mode autosafe")?;
+        assert!(safe.contains("preset=autosafe") && safe.contains("sandbox=workspace-write"));
+        assert!(chat.settings.permissions.autosafe);
         let auto = run(&mut chat, "mode auto")?;
+        assert!(!chat.settings.permissions.autosafe);
         assert!(auto.contains("sandbox=workspace-write LYON_SHELL_NETWORK="));
         assert!(auto.contains("read=allow write=allow shell=allow web=ask mcp=ask"));
         assert_eq!(panel_permissions(&chat), Permissions::default());
@@ -2392,6 +2398,8 @@ mod tests {
         assert!(!crate::permissions::project_path(&root).exists());
         chat.settings.permissions.shell = Level::Deny;
         chat.settings.session_policy = true;
+        run(&mut chat, "mode autosafe")?;
+        assert_eq!(chat.settings.permissions.shell, Level::Deny);
         run(&mut chat, "mode plan")?;
         run(&mut chat, "mode auto")?;
         assert_eq!(chat.settings.permissions.shell, Level::Deny);

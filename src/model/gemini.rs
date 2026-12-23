@@ -130,7 +130,7 @@ pub(super) fn encode(
                                 }
                                 Some("call") => {
                                     let call = &calls
-                                        [call_index(calls, part["id"].as_str().unwrap_or(""))?];
+                                        [history::call_index(calls, part["id"].as_str().unwrap_or(""))?];
                                     let mut function = json!({"name": call.name, "args": serde_json::from_str::<Value>(&call.arguments).unwrap_or(json!({}))});
                                     if let Some(upstream) =
                                         part["upstream_id"].as_str().filter(|id| !id.is_empty())
@@ -253,13 +253,6 @@ fn update_turn(text: &str) -> (&'static str, Vec<Value>) {
         "user",
         vec![json!({"text": format!("{CONTEXT_UPDATE}{text}")})],
     )
-}
-
-fn call_index(calls: &[Call], id: &str) -> Result<usize> {
-    calls
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or_else(|| "invalid native history".into())
 }
 
 /// Whether a replayed call still names the canonical call's function and arguments.

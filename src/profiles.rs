@@ -886,11 +886,10 @@ pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
     }
     // The preference is the one setting saved into a configuration that does not exist
     // yet; the lock creates its directory privately and the write stays `0600`.
-    let path = config_path()?;
-    let _lock = platform::config_lock(&path)?;
-    let mut config = read(&path)?;
-    config.effort = Some(effort);
-    write(&path, &config.bytes()?)
+    edit_config(&config_path()?, |config| {
+        config.effort = Some(effort);
+        Ok(())
+    })
 }
 
 /// The effort a session starts with when neither its profile nor the command line names
@@ -1496,10 +1495,14 @@ fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Res
     if platform::open_config(&path)?.is_none() {
         return Err("profile not found".into());
     }
-    let _lock = platform::config_lock(&path)?;
-    let mut config = read(&path)?;
-    change(&mut config, name)?;
-    write(&path, &config.bytes()?)
+    edit_config(&path, |config| change(config, name))
+}
+
+fn edit_config(path: &Path, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
+    let _lock = platform::config_lock(path)?;
+    let mut config = read(path)?;
+    change(&mut config)?;
+    write(path, &config.bytes()?)
 }
 
 /// The preset's own protocol with default tuning: what the tests of the legacy presets

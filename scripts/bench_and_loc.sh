@@ -51,3 +51,5 @@ bin=${CARGO_TARGET_DIR:-target}/release/lyon-rust
 printf 'release bytes: '; wc -c < "$bin"
 LC_ALL=C /usr/bin/time -v "$bin" --version 2>&1 | grep -E 'lyon|Elapsed|Maximum resident'
 python3 scripts/bench_shell.py "$bin"
+LYON_RUN_BENCH=1 cargo test --locked --bin lyon-rust _bench -- --test-threads=1 --nocapture
+cargo test --locked --bin lyon-rust autosafe

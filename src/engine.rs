@@ -1871,8 +1871,18 @@ impl Engine {
             if policy == Some(Level::Deny) || (eligible && slot.is_some() && shell_blocked()) {
                 return Ok(Permit::PolicyDenied);
             }
+            if permissions.autosafe && matches!(name, "shell" | "background_run")
+                && let Some(command) = Call::parse(args).text("command")
+                && let Some(hit) = crate::permissions::autosafe::evaluate_danger(command)
+            {
+                return Err(hit.into());
+            }
             if once_covered && slot.is_none() {
                 prompt_once = self.inner.prompt_next_shell.swap(false, Ordering::AcqRel);
+            }
+            if permissions.autosafe && !prompt_once {
+                // A blocked sandbox is not an invitation to silently escape it.
+                return Ok(if sandbox_choice.is_required() { Permit::PolicyDenied } else { Permit::Normal("autosafe") });
             }
             let allow_session = matches!(sandbox_choice, SandboxChoice::Required { allow_session: true })
                 && policy != Some(Level::Ask)
@@ -3372,6 +3382,10 @@ impl Engine {
                         title: title.clone(),
                     })
                     .await?;
+                // Poll sibling reads before a cached result can finish the entire call inline.
+                if positions.len() > 1 && is_parallel_read(&name) {
+                    tokio::task::yield_now().await;
+                }
                 // Shell and MCP run serially: an earlier call in this batch may just have timed out.
                 let operation = retry_key(&name, &call);
                 let request = shell_request(&name, &call);
@@ -3503,6 +3517,7 @@ impl Engine {
                     Ok(Permit::UnsandboxedOnce) => "approved_once_outside_file_sandbox",
                     Ok(Permit::UnsandboxedSession(_)) => "approved_session_outside_file_sandbox",
                     Ok(Permit::Normal(_)) => "allowed",
+                    Err(e) if e.is::<crate::permissions::autosafe::DangerHit>() => "policy_denied",
                     Err(_) => "approval_error",
                 };
                 audit("authorization", decision, source)?;
@@ -3513,6 +3528,9 @@ impl Engine {
                     "policy_denied" => "tool permission denied by policy; not executed",
                     _ => "tool permission denied by user",
                 }.to_string(), |e| {
+                    if let Some(hit) = e.downcast_ref::<crate::permissions::autosafe::DangerHit>() {
+                        return format!("{hit}; not executed");
+                    }
                     let message = format!("permission denied: {}", shield(&one_line(&e.to_string()), key));
                     self.notice(&format!("✗ {message}"));
                     "permission denied: unable to verify or save approval; tool not executed".to_owned()
@@ -6204,6 +6222,26 @@ mod tests {
                 }),
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn autosafe_precedes_grants_without_escaping_the_sandbox() {
+        let fixture = Fixture::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let permissions = Permissions { autosafe: true, shell: Level::Allow, ..Permissions::default() };
+        let engine = fixture.engine(1, true).with_permissions(permissions).with_approvals(tx);
+        let args = r#"{"command":"rm -rf /"}"#;
+        for tool in ["shell", "background_run"] {
+            let err = engine.check_permission("s", tool, args).await.unwrap_err();
+            assert!(err.to_string().contains("AutoSafe [delete]"));
+            assert!(engine.check_permission("s", tool, r#"{"command":"cargo test"}"#).await.unwrap());
+        }
+        assert!(engine.check_permission("s", "web_fetch", "{}").await.unwrap());
+        let required = SandboxChoice::Required { allow_session: true };
+        assert!(engine.authorize_call("s", "shell", "{}", None, required, None).await.unwrap() == Permit::PolicyDenied);
+        assert!(rx.try_recv().is_err());
+        let denied = engine.with_permissions(Permissions { shell: Level::Deny, ..permissions });
+        assert!(!denied.check_permission("s", "shell", args).await.unwrap());
     }
 
     struct Fixture {
@@ -10829,6 +10867,7 @@ mod tests {
         )
         .unwrap();
         engine.set_permissions(Permissions {
+            autosafe: false,
             read: Level::Allow,
             write: Level::Allow,
             shell: Level::Deny,

@@ -37,4 +37,6 @@ crossterm = { version = "0.29", features = ["osc52"] }
 [profile.release]
 strip = true
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
+panic = "abort"
+opt-level = "s"

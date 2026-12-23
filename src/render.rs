@@ -4,6 +4,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 pub fn clip(text:&str,width:usize)->&str {
+ if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+     return &text[..width.min(text.len())];
+ }
  let mut left=width;
  for (i,c) in text.grapheme_indices(true){
  let Some(n)=left.checked_sub(c.width()) else{return &text[..i]}; left=n;
@@ -189,7 +192,11 @@ pub struct Markdown {
 }
 impl Markdown {
     pub fn push(&mut self, text: &str, color: bool, width: usize) -> String {
-        self.clean.push(&crate::clean(text), width, color, self.density)
+        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t')) {
+            self.clean.push(text, width, color, self.density)
+        } else {
+            self.clean.push(&crate::clean(text), width, color, self.density)
+        }
     }
     pub fn finish(&mut self, width: usize) -> String {
         std::mem::take(&mut self.clean).finish(width)

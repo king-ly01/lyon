@@ -1,0 +1,538 @@
+use super::*;
+
+pub(super) struct ToolDetail {
+    pub(super) title: Option<String>,
+    pub(super) summary: String,
+    pub(super) status: crate::progress::ToolStatus,
+    pub(super) elapsed: std::time::Duration,
+    pub(super) preview: Vec<String>,
+}
+
+pub(super) fn tool_time(elapsed: std::time::Duration) -> String {
+    if elapsed.as_secs() > 0 {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else {
+        format!("{}ms", elapsed.as_millis())
+    }
+}
+
+impl ToolDetail {
+    pub(super) fn show(&self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        use crate::progress::ToolStatus;
+        let (mark, palette) = match self.status {
+            ToolStatus::Succeeded => ('✓', 7),
+            ToolStatus::Partial => ('!', 8),
+            ToolStatus::Unknown => ('?', 1),
+            ToolStatus::Failed | ToolStatus::Blocked => ('✗', 9),
+        };
+        let time = tool_time(self.elapsed);
+        let density = out.density.effective(out.width);
+        let colors = ColorTier::detect(out.color);
+        if density == Density::Plain {
+            let message = format!("{} · {time}", self.summary);
+            if mark == '✗' {
+                crate::report_error(&message);
+            } else {
+                eprintln!("{mark} {}", safe(&message));
+            }
+            return Ok(());
+        }
+        if density == Density::Rich && let Some(title) = &self.title {
+            let clean = safe(title).replace(['\n', '\t'], " ");
+            progress(out, &format!("● {clean}"))?;
+        }
+        let label = if density == Density::Rich { "  " } else { "" };
+        let badge = format!("[ {mark} · {time} ]");
+        if self.status != ToolStatus::Succeeded && density == Density::Rich {
+            // Shell previews end with the diagnostic, after any usable stdout.
+            let start = self.preview.len().saturating_sub(3);
+            for (i, msg) in self.preview[start..].iter().flat_map(|s| s.lines())
+                .filter(|s| !s.trim().is_empty()).take(3).enumerate()
+            {
+                let msg = safe(msg).replace('\t', "  ");
+                let gutter = crate::render::paint(if i == 0 { "  • " } else { "    " }, palette, out.color);
+                let text = if mark == '✗' { colors.error_text(&msg) } else { msg };
+                transcript(out, &format!("{gutter}{text}"))?;
+            }
+        }
+        let body = safe(&self.summary).replace(['\n', '\t'], " ");
+        let row = if mark == '✗' {
+            format!("{}{} {}", crate::render::paint(label, 9, out.color), colors.error_text(&body), colors.error_badge(&badge))
+        } else {
+            format!("{label}{body} {}", crate::render::paint(&badge, palette, out.color))
+        };
+        transcript(out, &row)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ToolBatch {
+    pub(super) count: usize,
+    pub(super) partial: usize,
+    pub(super) elapsed: std::time::Duration,
+}
+
+#[derive(Default)]
+pub(super) struct Reply {
+    pub(super) tools: ToolBatch,
+    pub(super) usage:crate::model::Usage,
+    pub(super) md: Markdown,
+    pub(super) started: bool,
+    pub(super) newline: bool,
+    pub(super) thought_text: String,
+    pub(super) thought_shown: bool,
+    pub(super) edge: String,
+    pub(super) active_tools: Vec<(Option<String>, String)>,
+}
+
+impl Reply {
+    pub(super) fn flush_thought(&mut self, out: &mut Screen<impl Write>, elapsed: Option<std::time::Duration>) -> io::Result<()> {
+        if self.thought_shown || (elapsed.is_none() && self.thought_text.is_empty()) {
+            return Ok(());
+        }
+        self.thought_shown = true;
+        let text = std::mem::take(&mut self.thought_text);
+        let colors = ColorTier::detect(out.color && out.density != Density::Plain);
+        let expanded = out.expanded && out.density == Density::Rich && !text.trim().is_empty();
+        if out.density != Density::Plain {
+            let arrow = if expanded { '▾' } else { '▸' };
+            let time = elapsed.map(|t| format!(" · {:.1}s", t.as_secs_f64())).unwrap_or_default();
+            let title = format!("{arrow} {}{time}", crate::t!("思考过程"));
+            transcript(out, &colors.thought(&title))?;
+        }
+        if expanded {
+            for line in text.replace("****", "**\n**").split_terminator('\n') {
+                let body = line.trim_end_matches([' ', '\t']).replace('\t', "  ");
+                let formatted = if let Some(heading) =
+                    body.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
+                    && !heading.is_empty()
+                    && !heading.contains("**")
+                {
+                    if out.color && out.density != Density::Plain {
+                        styled(&crate::render::paint(heading, 1, true), "1", true)
+                    } else {
+                        heading.to_owned()
+                    }
+                } else {
+                    colors.thinking("", &body)
+                };
+                transcript(out, &formatted)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn write(&mut self, out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+        self.flush_thought(out, None)?;
+        if !self.started {
+            self.md.density = out.density;
+            out.append("\n")?;
+            self.started = true;
+        }
+        let mut rendered = std::mem::take(&mut self.edge);
+        rendered += &self.md.push(text, out.color, out.width);
+        // A dock repaint can cancel the terminal's pending wrap. Keep the final
+        // grapheme until the next glyph or EOL if the stream fills the margin.
+        if out.color && !rendered.ends_with('\n') {
+            let tail = rendered.rsplit('\n').next().unwrap();
+            let col = if tail.len() == rendered.len() { out.column } else { 0 };
+            if measure(tail, out.width, col, |_| {}).1 >= out.width.max(1)
+                && let Some((index, _)) = tail.grapheme_indices(true).next_back()
+            {
+                self.edge = rendered.split_off(rendered.len() - tail.len() + index);
+            }
+        }
+        if !rendered.is_empty() {
+            out.append(&rendered)?;
+            self.newline = rendered.ends_with('\n');
+        }
+        out.save()
+    }
+
+    pub(super) fn active_tool_status(&self, width: usize) -> String {
+        if self.active_tools.is_empty() {
+            return crate::t!("思考中").to_owned();
+        }
+        if self.active_tools.len() == 1 {
+            return crate::t!(
+                "调用工具: {}",
+                clip(
+                    &crate::progress::redact_shapes(&safe(&self.active_tools[0].1)),
+                    width.saturating_sub(46).clamp(8, 72)
+                )
+            );
+        }
+        let names = self
+            .active_tools
+            .iter()
+            .take(2)
+            .map(|(_, title)| crate::progress::redact_shapes(&safe(title)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::t!(
+            "并行工具 ({}): {}",
+            self.active_tools.len(),
+            clip(&names, width.saturating_sub(50).clamp(8, 72))
+        )
+    }
+
+    pub(super) fn clear_pending_tools(&mut self) {
+        self.thought_shown = false;
+        self.active_tools.clear();
+    }
+
+    pub(super) fn flush_pending_tools(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        if self.active_tools.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.active_tools);
+        if out.density.effective(out.width) != Density::Rich {
+            return Ok(());
+        }
+        for (_, title) in pending {
+            let clean = safe(&title).replace(['\n', '\t'], " ");
+            progress(out, &format!("● {clean}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_tools(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        let batch = std::mem::take(&mut self.tools);
+        if batch.count == 0 { return Ok(()); }
+        let (mark, extra) = if batch.partial == 0 {
+            (crate::render::paint("✓", 7, out.color), String::new())
+        } else {
+            (crate::render::paint("!", 8, out.color), format!("（{} 项部分完成）", batch.partial))
+        };
+        let hint = crate::render::paint("(/verbose 展开)", 1, out.color);
+        transcript(out, &format!("{mark} 已完成 {} 项检查{extra} · {} {hint}", batch.count, tool_time(batch.elapsed)))
+    }
+
+    pub(super) fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_tools(out)?;
+        self.finish_text(out)
+    }
+
+    pub(super) fn finish_text(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_thought(out, None)?;
+        if self.started {
+            let mut tail = std::mem::take(&mut self.edge);
+            tail += &self.md.finish(out.width);
+            if !tail.is_empty() || !self.newline {
+                out.append(&tail)?;if !tail.ends_with('\n'){out.append("\n")?;}
+            }
+            out.save()?;
+            self.started = false;
+            self.newline = false;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -> io::Result<()> {
+    for message in messages {
+        match message["role"].as_str() {
+            Some("user") => {
+                if let Some(text) = message["content"].as_str() {
+                    user_line(out, text)?;
+                }
+            }
+            Some("assistant") => {
+                let mut reply = Reply::default();
+                let mut status = String::new();
+                if let Some(thinking) = message["lyon_thinking"].as_str().filter(|t| !t.trim().is_empty()) {
+                    reply.update(out, Update::Thinking(thinking.to_owned()), &mut status)?;
+                }
+                if let Some(ms) = message["lyon_thinking_ms"].as_u64().filter(|&ms| ms > 0) {
+                    reply.update(out, Update::Thought(std::time::Duration::from_millis(ms)), &mut status)?;
+                }
+                reply.finish(out)?;
+                // The marker of a turn cancelled before any reply is said by the rule
+                // below; the body stays out of the transcript.
+                if let Some(text) = message["content"].as_str()
+                    && !text.is_empty()
+                    && !(message["lyon_interruption"] == "cancelled" && text == "[已取消]")
+                {
+                    let mut reply = Reply::default();
+                    reply.write(out, text)?;
+                    reply.finish(out)?;
+                }
+                if let Some(reason) = message["lyon_interruption"].as_str() {
+                    let label = match reason {
+                        "cancelled" => rule_book::local("已取消", "Cancelled"),
+                        "tool_limit" => rule_book::local("工具调用超过上限", "Tool call limit exceeded"),
+                        "invalid_tool_call" => rule_book::local("工具调用无效或重复", "Invalid or repeated tool call"),
+                        "unavailable_tool" => rule_book::local("模型请求了不可用的工具", "Unavailable tool requested"),
+                        "unknown" => rule_book::local("未能确定中止原因", "Interruption cause unknown"),
+                        _ => "",
+                    };
+                    if reason == "cancelled" {
+                        line(out, label)?;
+                    } else if !label.is_empty() {
+                        failure(out, label)?;
+                    }
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let verb = match name {
+                            "read_file" => "Read",
+                            "write_file" => "Write",
+                            "edit_file" => "Edit",
+                            "apply_patch" => "Patch",
+                            "list_dir" => "List",
+                            "find_files" => "Find",
+                            "grep_search" => "Grep",
+                            "shell" => "Shell",
+                            "web_fetch" => "Fetch",
+                            "web_search" => "Search",
+                            "background_run" => "Background",
+                            "manage_task" => "Task",
+                            "delegate" => "Delegate",
+                            "remember" => "Remember",
+                            "recall_memory" => "Recall",
+                            other => other,
+                        };
+                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                        let brief = compact_tool_args(raw_args);
+                        let header = if brief.is_empty() {
+                            format!("● {verb}")
+                        } else {
+                            format!("● {verb} {brief}")
+                        };
+                        progress(out, &header)?;
+                    }
+                }
+            }
+            Some("tool") => {
+                if let Some(text) = message["content"].as_str()
+                    && !text.is_empty()
+                {
+                    let is_err = text.starts_with("error:");
+                    let colors = ColorTier::detect(out.color);
+                    let mut shown = 0usize;
+                    for line_text in text.lines() {
+                        if line_text.trim().is_empty() {
+                            continue;
+                        }
+                        if shown >= 3 {
+                            progress(out, "  │ …")?;
+                            break;
+                        }
+                        let text = safe(line_text).replace('\t', "    ");
+                        if is_err {
+                            let prefix = if shown == 0 {
+                                colors.error_badge("  ✗ ")
+                            } else {
+                                colors.error_gutter("  │ ")
+                            };
+                            transcript(out, &(prefix + &colors.error_text(&text)))?;
+                        } else {
+                            progress(out, &format!("  │ {text}"))?;
+                        }
+                        shown += 1;
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn compact_tool_args(raw: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Some(obj) = val.as_object()
+    {
+        for key in ["path", "command", "query", "url", "name", "pattern"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                return clip_chars(s.lines().next().unwrap_or(""), 100);
+            }
+        }
+    }
+    clip_chars(raw.lines().next().unwrap_or(""), 80)
+}
+
+pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
+    if out.color && !out.inline && !out.held && out.column == 0 {
+        queue!(out.writer, Clear(ClearType::CurrentLine))?;
+    }
+    let trimmed = item.trim_start();
+    if let Some(message) = trimmed.strip_prefix('✗') {
+        let indent = &item[..item.len() - trimmed.len()];
+        let error = ColorTier::detect(out.color).error(message.trim_start());
+        return transcript(out, &format!("{indent}{error}"));
+    }
+    if out.color
+        && let Some(rest) = trimmed.strip_prefix("● ")
+    {
+        let indent = &item[..item.len() - trimmed.len()];
+        let (verb, detail) = rest.split_once(' ').unwrap_or((rest, ""));
+        let prefix = crate::render::paint("● ", 0, true);
+        let head = styled(&crate::render::paint(verb, 4, true), "1", true);
+        if detail.is_empty() {
+            return transcript(out, &format!("{indent}{prefix}{head}"));
+        }
+        let body = crate::render::paint(detail, 1, true);
+        return transcript(out, &format!("{indent}{prefix}{head} {body}"));
+    }
+    let style = match trimmed.chars().next() {
+        Some('✓' | '☑') => "32",
+        Some('│' | '○') => "2",
+        _ => "36",
+    };
+    transcript(out, &styled(item, style, out.color))
+}
+
+impl Reply {
+    pub(super) fn update(
+        &mut self,
+        out: &mut Screen<impl Write>,
+        event: Update,
+        status: &mut String,
+    ) -> io::Result<()> {
+        if matches!(event, Update::Delta(_) | Update::Thinking(_) | Update::Thought(_) | Update::Retry { .. }) {
+            self.flush_tools(out)?;
+        }
+        match event {
+            Update::Delta(text) => {
+                *status = crate::t!("回复中").to_owned();
+                self.write(out, &text)
+            }
+            Update::Thinking(text) => {
+                *status = crate::t!("思考中").to_owned();
+                if self.started { self.finish(out)?; }
+                self.thought_shown = false;
+                if out.expanded && out.density == Density::Rich {
+                    self.thought_text.push_str(&safe(&text));
+                }
+                Ok(())
+            }
+            Update::Thought(elapsed) => self.flush_thought(out, Some(elapsed)),
+            Update::Retry {
+                attempt,
+                max,
+                reason,
+            } => {
+                self.finish(out)?;
+                *status = crate::t!("重试中 ({attempt}/{max})", attempt = attempt, max = max);
+                let reason = model_reason(&reason);
+                progress(
+                    out,
+                    &crate::t!(
+                        "↻ 重试中 ({attempt}/{max})… {reason}",
+                        attempt = attempt,
+                        max = max,
+                        reason = reason
+                    ),
+                )
+            }
+            Update::ToolStart { call_id, title, .. } => {
+                self.finish_text(out)?;
+                self.active_tools.push((call_id, title));
+                *status = self.active_tool_status(out.width);
+                Ok(())
+            }
+            Update::ToolEnd {
+                call_id,
+                summary,
+                status: tool_status,
+                name,
+                elapsed,
+                preview,
+                ..
+            } => {
+                let matched = self.active_tools.iter().position(|(id, _)| *id == call_id)
+                    .map(|idx| self.active_tools.remove(idx));
+                *status = self.active_tool_status(out.width);
+                let detail = ToolDetail {
+                    title: matched.map(|(_, title)| title),
+                    summary, status: tool_status, elapsed, preview,
+                };
+                // Answers are part of the conversation, not background checks.
+                if name != "ask_question" && out.collapse_tools && !out.verbose_tools && out.color
+                    && out.density.effective(out.width) == Density::Rich
+                {
+                    use crate::progress::ToolStatus;
+                    if matches!(tool_status, ToolStatus::Succeeded | ToolStatus::Partial) {
+                        self.tools.count += 1;
+                        self.tools.partial += usize::from(tool_status == ToolStatus::Partial);
+                        self.tools.elapsed += elapsed;
+                        out.tool_history.push(detail);
+                        return Ok(());
+                    }
+                }
+                self.flush_tools(out)?;
+                detail.show(out)
+            }
+            crate::progress::Event::TasksUpdated { .. } => Ok(()),
+            crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
+        }
+    }
+}
+
+pub(super) fn start_job(chat: &crate::Chat, job: Job) -> Running {
+    let (status_tx, notices) = tokio::sync::mpsc::channel(128);
+    let (approval_tx, approvals) = tokio::sync::mpsc::channel(8);
+    let (question_tx, questions) = tokio::sync::mpsc::channel(8);
+    let engine = match &job {
+        Job::Swarm { .. } if chat.settings.agents == 0 => chat
+            .engine
+            .clone()
+            .configured(chat.settings.compact_bytes, 4),
+        Job::Review { .. } => chat.engine.clone().reviewing(),
+        Job::Plan { .. } => chat.engine.clone().planning(),
+        Job::Boost { effort: Some(e), .. } => chat.engine.clone().effort(*e),
+        Job::Boost { effort: None, .. } => chat.engine.clone(),
+        _ => chat.engine.clone(),
+    };
+    let engine = engine
+        .cancellable_job()
+        .with_status(status_tx)
+        .with_approvals(approval_tx)
+        .with_questions(question_tx);
+    let control = engine.clone();
+    let status = job.label();
+    let (tx, events) = tokio::sync::mpsc::channel(128);
+    let task = chat.runtime.spawn(async move {
+        let result = match job {
+            Job::Turn { id, prompt } | Job::Swarm { id, prompt } => {
+                engine.turn(&id, &prompt, tx).await
+            }
+            Job::Compact { id } => engine.compact(&id, tx).await,
+            Job::SideQuestion { prompt } => engine.btw(&prompt, tx).await,
+            Job::Plan { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Boost { id, prompt, .. } => engine.turn(&id, &prompt, tx).await,
+            Job::Review { id, root } => {
+                let prompt = tokio::task::spawn_blocking(move || crate::commands::review(&root))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                engine.turn(&id, &prompt, tx).await
+            }
+        };
+        result.map_err(|error| error.to_string())
+    });
+    Running {
+        task,
+        events,
+        job: control,
+        notices,
+        approvals,
+        questions,
+        started: std::time::Instant::now(),
+        status,
+    }
+}

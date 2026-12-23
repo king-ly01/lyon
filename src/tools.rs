@@ -1,5 +1,7 @@
 mod patch;
 mod search;
+#[cfg(unix)]
+mod shell_pool;
 use crate::platform::{self, Dir};
 use crate::sandbox::SandboxPolicy;
 use futures_util::StreamExt;
@@ -125,6 +127,8 @@ pub struct FileChange {
 
 #[derive(Clone, Debug)]
 pub struct Tools {
+    #[cfg(unix)]
+    pool: shell_pool::Pool,
     root: Arc<Dir>,
     root_path: PathBuf,
     extra: Vec<ExtraDir>,
@@ -257,6 +261,8 @@ impl Tools {
         let skills_roots = open_skills_roots(crate::context::global_skill_dirs());
         let session = format!("p{}-{}", std::process::id(), platform::serial());
         Ok(Self {
+            #[cfg(unix)]
+            pool: Arc::default(),
             spill_capture: false,
             session_tmp: Arc::default(),
             root: Arc::new(dir),
@@ -1187,6 +1193,17 @@ impl Tools {
     }
 
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
+        #[cfg(unix)]
+        if self.sandbox == SandboxPolicy::Off && shell_pool::eligible(command) {
+            let (out, err, code) = tokio::time::timeout(timeout, shell_pool::run(self, command, limit))
+                .await.map_err(|_| ShellTimeout)??;
+            return self.shell_result(limit, out, err, Some(code));
+        }
+        self.run_cold_shell(command, timeout, limit).await
+    }
+
+    async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
         use std::process::Stdio;
         let mut command = self.shell_command(command)?;
         command
@@ -1201,7 +1218,6 @@ impl Tools {
         let stderr = child.stderr.take().ok_or("missing stderr")?;
         #[cfg(windows)]
         let (exited, exit) = tokio::sync::watch::channel(());
-        let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         let (stdout, stderr, status) = tokio::time::timeout(timeout, async {
             let wait = async {
                 let status = child.wait().await?;
@@ -1220,7 +1236,7 @@ impl Tools {
                 drain_bounded_read(limit, File::from(stderr.into_owned_handle()?), exit),
             );
             #[cfg(unix)]
-            let pipes = (drain_bounded_read(limit, stdout), drain_bounded_read(limit, stderr));
+            let pipes = (drain_bounded_read(limit, stdout, None), drain_bounded_read(limit, stderr, None));
             tokio::try_join!(pipes.0, pipes.1, wait)
         })
         .await
@@ -1228,7 +1244,11 @@ impl Tools {
         if status.success() {
             group.disarm()?;
         }
-        let mut value = json!({"status": status.code(), "stdout": stdout.text, "stderr": stderr.text});
+        self.shell_result(limit, stdout, stderr, status.code())
+    }
+
+    fn shell_result(&self, limit: usize, stdout: PipeCapture, stderr: PipeCapture, code: Option<i32>) -> crate::Result<String> {
+        let mut value = json!({"status": code, "stdout": stdout.text, "stderr": stderr.text});
         if self.spill_capture && (stdout.bytes > limit || stderr.bytes > limit) {
             let sep = stdout.bytes > 0 && !stdout.newline && stderr.bytes > 0;
             value["capture_bytes"] = json!(stdout.bytes + stderr.bytes + usize::from(sep));
@@ -2050,6 +2070,7 @@ struct PipeCapture {
 async fn drain_bounded_read(
     limit: usize,
     #[cfg(unix)] mut reader: impl tokio::io::AsyncRead + Unpin,
+    #[cfg(unix)] mut frame: Option<&mut shell_pool::Frame<'_>>,
     #[cfg(windows)] mut reader: File,
     #[cfg(windows)] mut exit: tokio::sync::watch::Receiver<()>,
 ) -> crate::Result<PipeCapture> {
@@ -2078,7 +2099,10 @@ async fn drain_bounded_read(
             read = read_pipe(&mut reader, &mut buf) => read?,
         };
         #[cfg(unix)]
-        let n = reader.read(&mut buf).await?;
+        let n = match &mut frame {
+            Some(frame) => frame.read(&mut reader, &mut buf).await?,
+            None => reader.read(&mut buf).await?,
+        };
         if n == 0 {
             break;
         }

@@ -1,0 +1,524 @@
+use super::*;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Choice {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: String,
+    pub(super) search: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Pick {
+    Session,
+    Profile,
+    Skill,
+    Language,
+    Setting(&'static str, &'static str),
+    View(&'static str),
+    /// The tabbed `/help` panel: the open tab and the text of every tab, so
+    /// Left/Right/Tab rebuild the rows without a second modal.
+    Help {
+        tab: HelpTab,
+        tabs: [Vec<String>; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum HelpTab {
+    #[default]
+    General,
+    Commands,
+    Shortcuts,
+}
+
+impl HelpTab {
+    const ALL: [Self; 3] = [Self::General, Self::Commands, Self::Shortcuts];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Commands => "commands",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    /// The next tab in display order; `forward` is Right/Tab, otherwise Left.
+    pub(super) fn step(self, forward: bool) -> Self {
+        let length = Self::ALL.len();
+        let offset = if forward { 1 } else { length - 1 };
+        Self::ALL[(self.index() + offset) % length]
+    }
+
+    /// The tab bar with the open tab in brackets: `[general] commands shortcuts`.
+    pub(super) fn strip(self) -> String {
+        Self::ALL
+            .iter()
+            .map(|tab| {
+                if *tab == self {
+                    format!("[{}]", tab.name())
+                } else {
+                    tab.name().to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// What `/pin` puts before a session's title in the picker and the listing.
+pub(super) const PIN: &str = "\u{1f4cc} ";
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Picker {
+    pub(super) kind: Pick,
+    pub(super) query: String,
+    pub(super) subtitle: String,
+    pub(super) items: Vec<Choice>,
+}
+
+impl Picker {
+    pub(super) fn text(lines: impl IntoIterator<Item = String>) -> Vec<Choice> {
+        lines
+            .into_iter()
+            .map(|line| Choice {
+                key: String::new(),
+                label: line,
+                note: String::new(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    pub(super) fn setting(command: &'static str, title: &'static str, values: &[&str], current: &str) -> Self {
+        Self {
+            kind: Pick::Setting(command, title),
+            query: String::new(),
+            subtitle: String::new(),
+            items: values
+                .iter()
+                .map(|&value| Choice {
+                    key: value.into(),
+                    label: value.into(),
+                    note: if value == current {
+                        crate::t!("当前").to_owned()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn view(title: &'static str, text: String) -> Self {
+        Self {
+            kind: Pick::View(title),
+            query: String::new(),
+            subtitle: String::new(),
+            items: Self::text(text.lines().map(str::to_owned)),
+        }
+    }
+
+    /// `/help`: the general, commands and shortcuts pages, opened on `tab`.
+    pub(super) fn help(
+        tab: HelpTab,
+        general: Vec<String>,
+        commands: Vec<String>,
+        shortcuts: Vec<String>,
+    ) -> Self {
+        let mut picker = Self {
+            kind: Pick::Help {
+                tab,
+                tabs: [general, commands, shortcuts],
+            },
+            query: String::new(),
+            subtitle: String::new(),
+            items: Vec::new(),
+        };
+        picker.show_tab(tab);
+        picker
+    }
+
+    /// Shows one help tab from its first row.
+    pub(super) fn show_tab(&mut self, tab: HelpTab) {
+        if let Pick::Help { tab: at, tabs, .. } = &mut self.kind {
+            *at = tab;
+            self.items = Self::text(tabs[tab.index()].iter().cloned());
+        }
+    }
+
+    /// The sessions in the store's order: a pinned one carries a pin before its title,
+    /// the current one says so after it.
+    #[cfg(test)]
+    pub(super) fn sessions(
+        list: Vec<(String, String)>,
+        current: Option<&str>,
+        pinned: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self::sessions_with_running(list, current, pinned, &std::collections::HashSet::new())
+    }
+
+    pub(super) fn sessions_with_running(
+        list: Vec<(String, String)>,
+        current: Option<&str>,
+        pinned: &std::collections::BTreeSet<String>,
+        running_ids: &std::collections::HashSet<String>,
+    ) -> Self {
+        let items = list
+            .into_iter()
+            .map(|(id, title)| {
+                let title = safe(&title).replace(['\n', '\t'], " ");
+                let mut label = String::new();
+                if pinned.contains(&id) {
+                    label.push_str(PIN);
+                }
+                label.push_str(&title);
+                if running_ids.contains(&id) {
+                    label.push_str(" · ● 运行中");
+                }
+                if Some(id.as_str()) == current {
+                    label.push_str(crate::t!(" · 当前"));
+                }
+                let note: String = id.chars().take(8).collect();
+                Choice {
+                    key: id,
+                    label,
+                    note,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Self {
+            kind: Pick::Session,
+            query: String::new(),
+            subtitle: String::new(),
+            items,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
+        let items = choices
+            .into_iter()
+            .map(|(name, detail)| {
+                let display_label = name
+                    .split_once('/')
+                    .map(|(_, model_id)| model_id.to_owned())
+                    .unwrap_or_else(|| name.clone());
+                let note = if Some(name.as_str()) == current {
+                    crate::t!("[当前] {detail}", detail = detail)
+                        .trim_end()
+                        .to_owned()
+                } else {
+                    detail
+                };
+                Choice {
+                    note,
+                    label: display_label,
+                    key: name,
+                    search: String::new(),
+                }
+            })
+            .collect();
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            subtitle: String::new(),
+            items,
+        }
+    }
+
+    pub(super) fn skills(list: Vec<crate::context::Skill>, query: String) -> Self {
+        let items = list
+            .into_iter()
+            .map(|skill| Choice {
+                key: skill.location,
+                label: skill.name,
+                note: format!(
+                    "{} · {}",
+                    if skill.global {
+                        crate::t!("全局")
+                    } else {
+                        crate::t!("项目")
+                    },
+                    safe(&skill.description).replace(['\n', '\t'], " ")
+                ),
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            kind: Pick::Skill,
+            query,
+            subtitle: String::new(),
+            items,
+        }
+    }
+
+    pub(super) fn models(list: &[String]) -> Self {
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            subtitle: String::new(),
+            items: list
+                .iter()
+                .map(|id| Choice {
+                    key: id.clone(),
+                    label: id.clone(),
+                    note: String::new(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn providers() -> Self {
+        Self {
+            kind: Pick::Profile,
+            query: String::new(),
+            subtitle: String::new(),
+            items: crate::profiles::PROVIDERS
+                .iter()
+                .map(|provider| {
+                    let note = match provider.id {
+                        "azure" | "azure-responses" => {
+                            "https://<resource>.openai.azure.com".to_owned()
+                        }
+                        "bedrock" => crate::t!("输入 AWS 区域").to_owned(),
+                        _ if provider.base_url.is_empty() => crate::t!("自定义地址").to_owned(),
+                        _ => provider.base_url.to_owned(),
+                    };
+                    Choice {
+                        key: provider.id.to_owned(),
+                        label: crate::i18n::text(provider.label).to_owned(),
+                        note,
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The 12 interface languages in menu order; the current one is noted.
+    pub(super) fn languages(current: crate::i18n::Lang) -> Self {
+        Self {
+            kind: Pick::Language,
+            query: String::new(),
+            subtitle: String::new(),
+            items: crate::i18n::ALL
+                .iter()
+                .map(|&lang| Choice {
+                    key: lang.code().to_owned(),
+                    label: lang.label(),
+                    note: if lang == current {
+                        crate::t!("当前").to_owned()
+                    } else {
+                        String::new()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn matches(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        if self.kind == Pick::Session
+            && let Some(title) = query.strip_prefix("title:")
+        {
+            return self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let bare = item.label.strip_prefix(PIN).unwrap_or(&item.label);
+                    bare.strip_suffix(crate::t!(" · 当前"))
+                        .unwrap_or(bare)
+                        .to_lowercase()
+                        .contains(title.trim())
+                        .then_some(index)
+                })
+                .collect();
+        }
+        if query.is_empty() {
+            return (0..self.items.len()).collect();
+        }
+        let mut exact = Vec::new();
+        let mut prefix = Vec::new();
+        let mut label_contains = Vec::new();
+        let mut other = Vec::new();
+        for (index, choice) in self.items.iter().enumerate() {
+            let label = choice.label.to_lowercase();
+            if label == query {
+                exact.push(index);
+            } else if label.starts_with(&query) {
+                prefix.push(index);
+            } else if label.contains(&query) {
+                label_contains.push(index);
+            } else if choice.key.to_lowercase().contains(&query)
+                || choice.note.to_lowercase().contains(&query)
+                || choice.search.to_lowercase().contains(&query)
+            {
+                other.push(index);
+            }
+        }
+        if self.kind == Pick::Profile {
+            exact.sort_by_key(|&idx| self.items[idx].label != self.query);
+        }
+        exact.extend(prefix);
+        exact.extend(label_contains);
+        exact.extend(other);
+        exact
+    }
+
+    pub(super) fn chosen(&self, selected: usize) -> Option<&Choice> {
+        self.matches()
+            .get(selected)
+            .map(|&index| &self.items[index])
+    }
+
+    pub(super) fn entries(&self) -> Vec<(String, String)> {
+        let matches = self.matches();
+        if matches!(self.kind, Pick::View(_) | Pick::Help { .. }) {
+            let width = usize::from(terminal::size().map_or(80, |(cols, _)| cols));
+            return matches
+                .into_iter()
+                .flat_map(|index| {
+                    let text = safe(&self.items[index].label).replace('\t', "    ");
+                    if text.is_empty() {
+                        vec![text]
+                    } else {
+                        cells(&text, width.saturating_sub(3).max(2))
+                    }
+                })
+                .map(|label| (label, String::new()))
+                .collect();
+        }
+        matches
+            .into_iter()
+            .map(|index| {
+                let choice = &self.items[index];
+                (choice.label.clone(), choice.note.clone())
+            })
+            .collect()
+    }
+
+    /// Whether typing edits the filter. The help panel takes no typing, as in
+    /// agy: characters, Backspace and Ctrl+U leave its rows and cursor alone.
+    pub(super) fn filters_typing(&self) -> bool {
+        !matches!(self.kind, Pick::Help { .. })
+    }
+
+    pub(super) fn insert(&mut self, text: &str) {
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(64usize.saturating_sub(self.query.chars().count())),
+        );
+    }
+
+    pub(super) fn command(&self, key: &str) -> String {
+        match self.kind {
+            Pick::Session => format!("/resume {key}"),
+            Pick::Profile => format!("/models {key}"),
+            Pick::Skill => format!("/skills {key}"),
+            Pick::Language => format!("/language {key}"),
+            Pick::Setting(command, _) => format!("{command} {key}"),
+            Pick::View(_) | Pick::Help { .. } => unreachable!(),
+        }
+    }
+
+    pub(super) fn hint(
+        &self,
+        rows: &[(String, String)],
+        start: usize,
+        end: usize,
+        height: u16,
+        selected: usize,
+    ) -> String {
+        if let Pick::Help { tab, .. } = self.kind {
+            let width =
+                usize::from(terminal::size().map_or(80, |(cols, _)| cols)).saturating_sub(1);
+            let row = if height == 0 {
+                rows.get(selected).map(|row| row.0.as_str())
+            } else {
+                None
+            };
+            return help_hint(tab, row, width);
+        }
+        let query = if self.query.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.query)
+        };
+        let title: String = match self.kind {
+            Pick::Session => crate::t!("恢复会话").to_owned(),
+            Pick::Profile => {
+                if self.subtitle.is_empty() {
+                    crate::t!("选择模型").to_owned()
+                } else {
+                    format!("{} · {}", crate::t!("选择模型"), self.subtitle)
+                }
+            }
+            Pick::Skill => crate::t!("选择技能").to_owned(),
+            Pick::Language => crate::t!("Language · 选择界面语言").to_owned(),
+            Pick::Setting(_, title) | Pick::View(title) => crate::i18n::text(title).to_owned(),
+            Pick::Help { .. } => unreachable!("handled above"),
+        };
+        let cancel = if self.kind == Pick::Session && !self.query.is_empty() {
+            crate::t!("清搜索")
+        } else {
+            crate::t!("取消")
+        };
+        if rows.is_empty() {
+            return crate::t!(
+                "{title}{query} · 无匹配 · Esc {cancel}",
+                title = title,
+                query = query,
+                cancel = cancel
+            );
+        }
+        if height == 0 {
+            return format!("[{}] · Esc {cancel}", rows[selected].0);
+        }
+        let confirm = match self.kind {
+            Pick::Session => crate::t!("恢复"),
+            Pick::Profile => crate::t!("切换"),
+            Pick::Skill => crate::t!("填入"),
+            Pick::Language => crate::t!("切换"),
+            Pick::Setting("/effort", _) => crate::t!("确认"),
+            Pick::Setting(_, _) => crate::t!("应用"),
+            Pick::Help { .. } => unreachable!("handled above"),
+            Pick::View(_) => {
+                let total = rows.len();
+                return crate::i18n::render(
+                    "{title}{query} [{start}-{end}/{}] ↑↓ 滚动 · Esc 返回",
+                    &[&total],
+                    &[
+                        ("title", &title),
+                        ("query", &query),
+                        ("start", &start),
+                        ("end", &end),
+                    ],
+                );
+            }
+        };
+        let total = rows.len();
+        crate::i18n::render(
+            "{title}{query} [{start}-{end}/{}] ↑↓ 选择 · Enter {confirm} · Esc {cancel}",
+            &[&total],
+            &[
+                ("title", &title),
+                ("query", &query),
+                ("start", &start),
+                ("end", &end),
+                ("confirm", &confirm),
+                ("cancel", &cancel),
+            ],
+        )
+    }
+}

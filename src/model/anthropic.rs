@@ -91,7 +91,7 @@ pub(super) fn encode(
                                 Some("thinking") => blocks.push(json!({"type":"thinking","thinking":part["thinking"],"signature":part["signature"]})),
                                 Some("redacted_thinking") => blocks.push(json!({"type":"redacted_thinking","data":part["data"]})),
                                 Some("text") => blocks.push(json!({"type":"text","text":part["text"]})),
-                                Some("call") => blocks.push(tool_use(&calls[call_index(calls, part["id"].as_str().unwrap_or(""))?])?),
+                                Some("call") => blocks.push(tool_use(&calls[history::call_index(calls, part["id"].as_str().unwrap_or(""))?])?),
                                 _ => (),
                             }
                         }
@@ -175,13 +175,6 @@ pub(super) fn encode(
             .collect(),
     );
     Ok(body)
-}
-
-fn call_index(calls: &[Call], id: &str) -> Result<usize> {
-    calls
-        .iter()
-        .position(|c| c.id == id)
-        .ok_or_else(|| "invalid native history".into())
 }
 
 fn tool_use(call: &Call) -> Result<Value> {

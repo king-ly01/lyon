@@ -513,6 +513,7 @@ mod tests {
 
     const HASH: &str = "0123456789abcdef";
     const CAP: Permissions = Permissions {
+        autosafe: false,
         mode: Mode::Plan,
         sandbox: SandboxPolicy::ReadOnly,
         read: Level::Allow,
