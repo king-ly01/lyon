@@ -298,7 +298,7 @@ impl Check {
             "shell" => Call::parse(args).text("command").is_some_and(|c| check_command(c).is_some()),
             "manage_task" if self.kind == Kind::Code => {
                 let call = Call::parse(args);
-                call.text("action") == Some("verify") && call.0["checks"].is_array()
+                call.text("action") == Some("verify") && call.args["checks"].is_array()
             }
             _ => false,
         }
@@ -310,7 +310,7 @@ impl Check {
             && call.text("action") == Some("verify")
             && let Ok(report) = serde_json::from_str::<Value>(output)
             && let Some(results) = report["results"].as_array()
-            && let Some(checks) = call.0["checks"].as_array()
+            && let Some(checks) = call.args["checks"].as_array()
         {
             let key = format!("manage_task:{}", report["task_id"].as_str().unwrap_or("verify"));
             if results.iter().any(|result| result["kind"].as_str().is_some_and(assertions::artifact)) {

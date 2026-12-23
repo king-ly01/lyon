@@ -289,11 +289,35 @@ impl Layout {
             }
         }
         let total_w = col_widths.iter().sum::<usize>() + n.saturating_sub(1) * 2;
+        // Keep tiny two-column tables readable even on a narrow screen.
+        let tiny = n <= 2 && total_w <= 18;
+        if parsed.len() > 2 && (total_w > width.saturating_sub(2) || (width < 60 && !tiny)) {
+            let headings = parsed[0].as_ref().unwrap();
+            for (i, row) in parsed.iter().enumerate().skip(2) {
+                if i > 2 {
+                    out.push('\n');
+                }
+                for (j, (heading, cell)) in headings.iter().zip(row.as_ref().unwrap()).enumerate() {
+                    out.push_str("  ");
+                    inline(out, heading, self.color);
+                    out.push(':');
+                    if !cell.is_empty() {
+                        out.push(' ');
+                        inline(out, cell, self.color);
+                    }
+                    if j + 1 < n || raw_rows[i].1 {
+                        out.push('\n');
+                    }
+                }
+            }
+            return;
+        }
         for (i, row) in parsed.iter().enumerate() {
             let eol = raw_rows[i].1;
             if i == 1 {
                 if width > 14 {
-                    let rule_len = total_w.max(14).min(width.saturating_sub(1));
+                    let rule_len = if width < 60 { total_w.max(14) } else { total_w };
+                    let rule_len = rule_len.min(width.saturating_sub(1));
                     *out += &paint(&"─".repeat(rule_len), 0, self.color);
                     if eol {
                         out.push('\n');
@@ -480,6 +504,17 @@ impl Layout {
 mod tests {
     use super::super::Markdown;
     use super::*;
+
+    #[test]
+    fn narrow_and_overflow_tables_preserve_values_and_final_newline() {
+        let table = "| 名称 | 值 | 说明 |\n|---|---|---|\n| **甲** | `a|b` | |\n| 乙 | 2 | 末尾 |";
+        for width in [20, 59, 80, 100] {
+            let value = if width < 60 { "末尾".into() } else { "长".repeat(60) };
+            let mut md = Markdown::default();
+            let out = md.push(&table.replace("末尾", &value), false, width) + &md.finish(width);
+            assert_eq!(out, format!("  名称: 甲\n  值: a|b\n  说明:\n\n  名称: 乙\n  值: 2\n  说明: {value}"));
+        }
+    }
 
     #[test]
     fn clean_stream_and_raw_fences() {

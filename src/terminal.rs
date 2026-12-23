@@ -250,7 +250,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Review, "/review", "排队审查当前改动"),
     (Command::Btw, "/btw", "排队独立旁问，不写入会话：/btw 问题"),
     (Command::Queue, "/queue", "查看排队；/queue clear 清空"),
-    (Command::Local("/density"), "/density", "rich | compact | plain"),
+    (Command::Local("/density"), "/density", "normal | verbose | rich | compact | plain · /verbose (Ctrl+O)"),
     (Command::Themes, "/themes", "主题 edge|sigil|default|ocean|mono"),
     (
         Command::Local("/add-dir"),
@@ -1978,6 +1978,9 @@ fn parse<'a>(
     table: &'static [(Command, &'static str, &'static str)],
 ) -> Option<(Command, &'a str)> {
     let (name, argument) = split(text);
+    if name == "/verbose" && table.iter().any(|(_, name, _)| *name == "/density") {
+        return Some((Command::Local("/verbose"), argument));
+    }
     table
         .iter()
         .find(|(_, candidate, _)| *candidate == name)
@@ -2153,6 +2156,10 @@ impl State {
         }
         let query = self.draft[1..].to_lowercase();
         let commands = self.commands();
+        // The shortcut resolves directly; don't complete it to the /density help match.
+        if self.draft == "/verbose" && !self.snapshot {
+            return Vec::new();
+        }
         let visible = |i: usize| !commands.iter().any(|(_, name, _)| name[1..] == self.catalog.custom[i].name);
         if query.is_empty() {
             return (0..commands.len())
@@ -2453,6 +2460,7 @@ fn command_takes_arg(command: Command) -> bool {
                     | "/pin"
                     | "/unpin"
                     | "/density"
+                    | "/verbose"
                     | "/add-dir"
                     | "/open"
                     | "/project"
@@ -3614,8 +3622,81 @@ fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     transcript(out, &format!("\n{prompt}{body}"))
 }
 
+struct ToolDetail {
+    title: Option<String>,
+    summary: String,
+    status: crate::progress::ToolStatus,
+    elapsed: std::time::Duration,
+    preview: Vec<String>,
+}
+
+fn tool_time(elapsed: std::time::Duration) -> String {
+    if elapsed.as_secs() > 0 {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else {
+        format!("{}ms", elapsed.as_millis())
+    }
+}
+
+impl ToolDetail {
+    fn show(&self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        use crate::progress::ToolStatus;
+        let (mark, palette) = match self.status {
+            ToolStatus::Succeeded => ('✓', 7),
+            ToolStatus::Partial => ('!', 8),
+            ToolStatus::Unknown => ('?', 1),
+            ToolStatus::Failed | ToolStatus::Blocked => ('✗', 9),
+        };
+        let time = tool_time(self.elapsed);
+        let density = out.density.effective(out.width);
+        let colors = ColorTier::detect(out.color);
+        if density == Density::Plain {
+            let message = format!("{} · {time}", self.summary);
+            if mark == '✗' {
+                crate::report_error(&message);
+            } else {
+                eprintln!("{mark} {}", safe(&message));
+            }
+            return Ok(());
+        }
+        if density == Density::Rich && let Some(title) = &self.title {
+            let clean = safe(title).replace(['\n', '\t'], " ");
+            progress(out, &format!("┌─ {clean}"))?;
+        }
+        let label = if density == Density::Rich { "╰─ " } else { "" };
+        let badge = format!("[ {mark} · {time} ]");
+        if self.status != ToolStatus::Succeeded && density == Density::Rich {
+            // Shell previews end with the diagnostic, after any usable stdout.
+            let start = self.preview.len().saturating_sub(3);
+            for (i, msg) in self.preview[start..].iter().flat_map(|s| s.lines())
+                .filter(|s| !s.trim().is_empty()).take(3).enumerate()
+            {
+                let msg = safe(msg).replace('\t', "    ");
+                let gutter = crate::render::paint(if i == 0 { "├─ " } else { "│  " }, palette, out.color);
+                let text = if mark == '✗' { colors.error_text(&msg) } else { msg };
+                transcript(out, &format!("{gutter}{text}"))?;
+            }
+        }
+        let body = safe(&self.summary).replace(['\n', '\t'], " ");
+        let row = if mark == '✗' {
+            format!("{}{} {}", crate::render::paint(label, 9, out.color), colors.error_text(&body), colors.error_badge(&badge))
+        } else {
+            format!("{label}{body} {}", crate::render::paint(&badge, palette, out.color))
+        };
+        transcript(out, &row)
+    }
+}
+
+#[derive(Default)]
+struct ToolBatch {
+    count: usize,
+    partial: usize,
+    elapsed: std::time::Duration,
+}
+
 #[derive(Default)]
 struct Reply {
+    tools: ToolBatch,
     usage:crate::model::Usage,
     md: Markdown,
     started: bool,
@@ -3670,6 +3751,7 @@ impl Reply {
     }
 
     fn interrupt(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_tools(out)?;
         self.flush_thought(out, None)?;
         if self.started && self.md.mode == CopyMode::Clean {
             return self.finish(out);
@@ -3757,7 +3839,24 @@ impl Reply {
         Ok(())
     }
 
+    fn flush_tools(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        let batch = std::mem::take(&mut self.tools);
+        if batch.count == 0 { return Ok(()); }
+        let (mark, extra) = if batch.partial == 0 {
+            (crate::render::paint("✓", 7, out.color), String::new())
+        } else {
+            (crate::render::paint("!", 8, out.color), format!("（{} 项部分完成）", batch.partial))
+        };
+        let hint = crate::render::paint("(/verbose 展开)", 1, out.color);
+        transcript(out, &format!("{mark} 已完成 {} 项检查{extra} · {} {hint}", batch.count, tool_time(batch.elapsed)))
+    }
+
     fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_tools(out)?;
+        self.finish_text(out)
+    }
+
+    fn finish_text(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
         self.flush_thought(out, None)?;
         if self.thinking {
             self.interrupt(out)?;
@@ -3925,6 +4024,9 @@ fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
     if out.color
         && let Some(rest) = trimmed.strip_prefix("┌─ ")
     {
+        if out.copy_mode != CopyMode::Clean {
+            return transcript(out, &crate::render::paint(item, 4, true));
+        }
         let indent = &item[..item.len() - trimmed.len()];
         let (verb, detail) = rest.split_once(' ').unwrap_or((rest, ""));
         let prefix = crate::render::paint("┌─ ", 0, true);
@@ -3950,6 +4052,9 @@ impl Reply {
         event: Update,
         status: &mut String,
     ) -> io::Result<()> {
+        if matches!(event, Update::Delta(_) | Update::Thinking(_) | Update::Thought(_) | Update::Retry { .. }) {
+            self.flush_tools(out)?;
+        }
         match event {
             Update::Delta(text) => {
                 *status = crate::t!("回复中").to_owned();
@@ -4037,7 +4142,7 @@ impl Reply {
                 )
             }
             Update::ToolStart { call_id, title, .. } => {
-                self.finish(out)?;
+                self.finish_text(out)?;
                 self.active_tools.push((call_id, title));
                 *status = self.active_tool_status(out.width);
                 Ok(())
@@ -4046,7 +4151,7 @@ impl Reply {
                 call_id,
                 summary,
                 status: tool_status,
-                ok,
+                name,
                 elapsed,
                 preview,
                 ..
@@ -4061,53 +4166,26 @@ impl Reply {
                     .or_else(|| (!self.active_tools.is_empty()).then_some(0))
                     .map(|idx| self.active_tools.remove(idx));
                 *status = self.active_tool_status(out.width);
-                let mark = match tool_status {
-                    crate::progress::ToolStatus::Succeeded => '✓',
-                    crate::progress::ToolStatus::Unknown => '?',
-                    _ => '✗',
+                let detail = ToolDetail {
+                    title: matched.map(|(_, title)| title),
+                    summary, status: tool_status, elapsed, preview,
                 };
-                let time = if elapsed.as_secs() > 0 {
-                    format!("{:.1}s", elapsed.as_secs_f64())
-                } else {
-                    format!("{}ms", elapsed.as_millis())
-                };
-                let density = out.density.effective(out.width);
-                let colors = ColorTier::detect(out.color);
-                if density == Density::Plain {
-                    let message = format!("{summary} · {time}");
-                    if mark == '✗' {
-                        crate::report_error(&message);
-                    } else {
-                        eprintln!("{mark} {}", safe(&message));
-                    }
-                    return Ok(());
-                }
-                if density == Density::Rich
-                    && let Some((_, title)) = matched
+                // Answers are part of the conversation, not background checks.
+                if name != "ask_question" && out.collapse_tools && !out.verbose_tools && out.color
+                    && out.copy_mode == CopyMode::Clean
+                    && out.density.effective(out.width) == Density::Rich
                 {
-                    let clean = safe(&title).replace(['\n', '\t'], " ");
-                    progress(out, &format!("┌─ {clean}"))?;
-                }
-                let label = if density == Density::Rich { "╰─ " } else { "" };
-                let badge = format!("[ {mark} · {time} ]");
-                if !ok && density == Density::Rich {
-                    for (i, msg) in preview.iter().flat_map(|s| s.lines())
-                        .filter(|s| !s.trim().is_empty()).take(3).enumerate()
-                    {
-                        let msg = safe(msg).replace('\t', "    ");
-                        let gutter = crate::render::paint(if i == 0 { "├─ " } else { "│  " }, 9, out.color);
-                        let text = colors.error_text(&msg);
-                        transcript(out, &format!("{gutter}{text}"))?;
+                    use crate::progress::ToolStatus;
+                    if matches!(tool_status, ToolStatus::Succeeded | ToolStatus::Partial) {
+                        self.tools.count += 1;
+                        self.tools.partial += usize::from(tool_status == ToolStatus::Partial);
+                        self.tools.elapsed += elapsed;
+                        out.tool_history.push(detail);
+                        return Ok(());
                     }
                 }
-                let summary = safe(&summary).replace(['\n', '\t'], " ");
-                let body = summary.as_str();
-                let row = if ok {
-                    format!("{label}{body} {}", crate::render::paint(&badge, 7, out.color))
-                } else {
-                    format!("{}{} {}", crate::render::paint(label, 9, out.color), colors.error_text(body), colors.error_badge(&badge))
-                };
-                transcript(out, &row)
+                self.flush_tools(out)?;
+                detail.show(out)
             }
             crate::progress::Event::TasksUpdated { .. } => Ok(()),
             crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
@@ -5316,12 +5394,41 @@ fn reset_session_page(out:&mut Screen<impl Write>,state:&mut State,chat:&crate::
  }
  Ok(())
 }
+fn idle_status(mut idle: String, sandbox: &str) -> String {
+    if sandbox.contains("不可用") || sandbox.to_ascii_lowercase().contains("unavailable") {
+        idle.push_str(" · ");
+        idle.push_str(sandbox);
+    }
+    idle
+}
+
+fn verbose_command(out: &mut Screen<impl Write>, verbose: bool) -> io::Result<()> {
+    out.verbose_tools = verbose;
+    out.density = Density::Rich;
+    transcript(out, if verbose { "工具详情：展开" } else { "工具详情：折叠" })?;
+    if verbose {
+        for detail in std::mem::take(&mut out.tool_history) {
+            detail.show(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn toggle_verbose(out: &mut Screen<impl Write>) -> io::Result<()> {
+    verbose_command(out, !out.verbose_tools)
+}
+
 fn density_command(out:&mut Screen<impl Write>,state:&mut State,arg:&str)->Result<()>{
  out.density=match arg.trim(){
+ "verbose" | "normal" => return Ok(verbose_command(out, arg.trim() == "verbose")?),
  "rich"=>Density::Rich,"compact"=>Density::Compact,"plain"=>Density::Plain,
- "" if out.color=>{let current=match out.density{Density::Rich=>"rich",Density::Compact=>"compact",Density::Plain=>"plain"};
- open_picker(state,Picker::setting("/density","输出密度",&["rich","compact","plain"],current));return Ok(())},
- _=>return Ok(line(out,"/density rich | compact | plain")?)};
+ "" if out.color=>{let current=match out.density{
+     Density::Rich if out.verbose_tools => "verbose",
+     Density::Rich if out.collapse_tools => "normal",
+     Density::Rich=>"rich",Density::Compact=>"compact",Density::Plain=>"plain"};
+ open_picker(state,Picker::setting("/density","输出密度",&["normal","verbose","rich","compact","plain"],current));return Ok(())},
+ _=>return Ok(line(out,"/density normal | verbose | rich | compact | plain")?)};
+ out.verbose_tools = false;
  transcript(out,&format!("density: {arg}"))?;Ok(())
 }
 fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str) -> Result<()> {
@@ -5812,6 +5919,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let shutdown = chat.runtime.spawn(terminate);
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
+    out.collapse_tools = true;
     out.expanded = chat.settings.thinking;
     out.set_mode(mode);
     let mut state = State {
@@ -6162,6 +6270,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             && let Some(job) = queue.pop_front()
         {
             reply.clear_pending_tools();
+            out.tool_history.clear();
             reply.usage=Default::default();
             let active = start_job(chat, job);
             state.status = active.status_label(queue.len());
@@ -6425,15 +6534,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         };
         if redraw && !settling_inline_resize {
             if running.is_none() {
-                let mut idle = format!("{}  │  {}", crate::idle_label(Some(chat)), chat.settings.sandbox_status());
-                if !background_runs.is_empty() {
-                    idle.push_str(&format!("  │  ⚡ 后台 {} 运行中 (/resume)", background_runs.len()));
-                }
-                state.idle = idle;
+                state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
             }
             if let Some(top) = state.scroll
                 && std::mem::take(&mut out.dirty)
             {
+                out.new_output = true;
                 let (_, rows) = terminal::size()?;
                 let avail = usize::from(rows.saturating_sub(FOOTER));
                 let anchored_top = state
@@ -6566,6 +6672,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
         let action = match event {
+            Event::Key(key) if key.code == KeyCode::Char('o')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.kind == KeyEventKind::Press => {
+                Action::Preview("/verbose".into())
+            }
             Event::Key(key)
                 if key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -7113,6 +7224,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut out,
                         &crate::t!("会话：{} · {} · 排队 {}", session, state_text, queue.len()),
                     )?;
+                    if let Some(gauge) = crate::ctx_gauge(
+                        chat.engine.context_tokens(), chat.engine.model().context_window(),
+                    ) {
+                        line(&mut out, &gauge)?;
+                    }
                     extra(&mut out, chat, "/settings", "", busy)?;
                 }
                 Command::Local("/update") => start_update(&mut out, &mut state, &argument, &chat.runtime)?,
@@ -7304,7 +7420,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         &mut peer,
                     )?;
                 }
-                Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,Some(chat))?;}},
+                Command::Local("/verbose") => toggle_verbose(&mut out)?,
+                Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty() && !matches!(argument.as_str(), "normal" | "verbose"){brand(&mut out,&state,Some(chat))?;}},
                 Command::Local(name) => {extra(&mut out, chat, name, &argument, busy)?;if name=="/thinking"{out.expanded=chat.settings.thinking;}},
                 Command::Timeline => {
                     let id = chat
@@ -8242,6 +8359,10 @@ struct Screen<W> {
     history_loaded_from: usize,
     alternate: bool,
     density: Density,
+    collapse_tools: bool,
+    verbose_tools: bool,
+    tool_history: Vec<ToolDetail>,
+    new_output: bool,
     expanded: bool,
     writer: W,
     color: bool,
@@ -8287,6 +8408,10 @@ impl<W: Write> Screen<W> {
         Self {
             writer,
             density: Density::Rich,
+            collapse_tools: false,
+            verbose_tools: false,
+            tool_history: Vec::new(),
+            new_output: false,
             expanded: true,
             color,
             inline: false,
@@ -8347,6 +8472,9 @@ impl<W: Write> Screen<W> {
     }
 
     fn append(&mut self, text: &str) -> io::Result<()> {
+        if self.held && !text.is_empty() {
+            self.new_output = true;
+        }
         let expanded;
         let text = if text.contains('\t') {
             expanded = text.replace('\t', "    ");
@@ -8489,6 +8617,8 @@ impl<W: Write> Screen<W> {
         self.banner = None;
         self.column = 0;
         self.dirty = false;
+        self.new_output = false;
+        self.tool_history.clear();
     }
 
     /// Draws the cached banner again for `width`, its rows replaced in place by the new
@@ -9210,7 +9340,13 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
         (state.status.clone(), "")
     };
     if state.scroll.is_some() {
-        right = crate::i18n::text(SCROLL_HINT);
+        let review = crate::i18n::text(SCROLL_HINT);
+        right = if out.new_output || out.dirty {
+            hint = review.to_owned();
+            "↓ 新输出 · End 回到底部"
+        } else {
+            review
+        };
     }
     if !right.is_empty() {
         hint = status_line(&hint, right, width);
@@ -10738,6 +10874,7 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
         .or_else(|| state.scroll.map(|top| top.saturating_sub(std::mem::take(&mut out.evicted_rows))));
     out.evicted_rows = 0;
     let next = scrolled(transcript_rows(out), avail, current, rows);
+    if state.scroll.is_none() || next.is_none() { out.new_output = false; }
     if next == state.scroll && !out.dirty {
         return Ok(());
     }
@@ -11148,6 +11285,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 let status = copy_mode(&mut out.copy_mode, &argument);
                 line(&mut out, status)?;
             }
+            Command::Local("/verbose") => toggle_verbose(&mut out)?,
             Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,None)?;}},
             Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,None)?;}},
             Command::List => {
@@ -18601,6 +18739,74 @@ mod tests {
                 width,
                 line
             );
+        }
+    }
+
+    #[test]
+    fn live_clean_tools_fold_then_replay_and_never_hide_failures() {
+        use crate::progress::ToolStatus::*;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!out.collapse_tools);
+        out.collapse_tools = true;
+        out.copy_mode = CopyMode::Clean;
+        out.density = Density::Rich;
+        out.width = 100;
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        for (n, result) in [Succeeded, Partial, Failed].into_iter().enumerate() {
+            reply.update(&mut out, Update::ToolStart {
+                call_id: None, name: "shell".into(), title: format!("check {n}"),
+            }, &mut status).unwrap();
+            reply.update(&mut out, Update::ToolEnd {
+                call_id: None, name: "shell".into(), summary: format!("result {n}"),
+                status: result, ok: result == Succeeded,
+                elapsed: std::time::Duration::from_millis(1400), preview: vec![format!("note {n}")],
+            }, &mut status).unwrap();
+            if n < 2 { assert!(out.lines.is_empty()); }
+        }
+        let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert!(text.contains("已完成 2 项检查（1 项部分完成） · 2.8s"), "{text}");
+        assert!(!text.contains("check 0") && text.contains("check 2") && text.contains("note 2"));
+        toggle_verbose(&mut out).unwrap();
+        let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert!(text.contains("┌─ check 0") && text.contains("╰─ result 1"));
+        assert!(out.lines.iter().any(|line| line.contains(&crate::render::paint("[ ! · 1.4s ]", 8, true))));
+        let mut state = State::default();
+        state.insert("/verbose");
+        let Action::Preview(text) = key(&mut state, KeyCode::Enter) else { panic!() };
+        assert!(matches!(state.resolve(&text), Resolved::Builtin(Command::Local("/verbose"), "")));
+        density_command(&mut out, &mut state, "normal").unwrap();
+        assert!(!out.verbose_tools);
+    }
+
+    #[test]
+    fn folded_success_flushes_once_before_reply_text() {
+        let mut out = Screen::new(Vec::new(), true);
+        let mut reply = Reply::default();
+        reply.tools.count = 3;
+        reply.tools.elapsed = std::time::Duration::from_millis(2800);
+        reply.update(&mut out, Update::Delta("answer\n".into()), &mut String::new()).unwrap();
+        reply.finish(&mut out).unwrap();
+        let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert_eq!(text.matches("✓ 已完成 3 项检查 · 2.8s").count(), 1);
+        assert!(text.find("/verbose").unwrap() < text.find("answer").unwrap());
+    }
+
+    #[test]
+    fn review_marks_arriving_text_without_moving_the_viewport() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.held = true;
+        out.append("new line\n").unwrap();
+        assert!(out.new_output && out.writer.is_empty());
+    }
+
+    #[test]
+    fn idle_only_warns_about_unavailable_sandboxes() {
+        for sandbox in ["workspace-write", "off", "read-only"] {
+            assert_eq!(idle_status("model".into(), sandbox), "model");
+        }
+        for sandbox in ["沙箱不可用", "sandbox: unavailable"] {
+            assert!(idle_status("model".into(), sandbox).ends_with(sandbox));
         }
     }
 

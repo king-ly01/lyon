@@ -7,6 +7,7 @@ const FOLD: &str = "\n… (思考已折叠)";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
     Succeeded,
+    Partial,
     Failed,
     Blocked,
     Unknown,
@@ -16,6 +17,7 @@ impl ToolStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
+            Self::Partial => "partial",
             Self::Failed => "failed",
             Self::Blocked => "blocked",
             Self::Unknown => "unknown",

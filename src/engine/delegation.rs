@@ -314,7 +314,7 @@ pub(super) fn verify_paths(call: &Call) -> Vec<String> {
     if let Some(path) = call.text("path") {
         paths.insert(path.to_owned());
     }
-    for check in call.0["checks"].as_array().into_iter().flatten() {
+    for check in call.args["checks"].as_array().into_iter().flatten() {
         if let Some(path) = check["path"].as_str() {
             paths.insert(path.to_owned());
         }
@@ -323,7 +323,7 @@ pub(super) fn verify_paths(call: &Call) -> Vec<String> {
 }
 
 pub(super) fn has_checks(call: &Call) -> bool {
-    call.0.get("checks").is_some()
+    call.args.get("checks").is_some()
 }
 
 pub(super) async fn authorize_paths(

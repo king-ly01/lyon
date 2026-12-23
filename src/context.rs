@@ -669,6 +669,7 @@ fn load_skill_with_dirs(
 
 const WORKSPACE_GUIDE: &str = "\
 Lyon workspace guide:
+- For simple queries and routine inspections, default to one screen: lead with the conclusion and key figures, using at most one compact table or a top 5 list. Do not repeat facts across sections or tables. Expand only when needed or requested.
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
 - Inspect actual pixels with view_image (or read_file on the file) for local PNG/JPEG/WebP/GIF images. For web games and browser-rendered UIs, launch the shipped app in the browser with production assets, exercise real player/user inputs (browser.navigate, browser.click) through every relevant entry, capture fresh nonblank PNG screenshots and inspect them; for offline deliverables (3D CAD, Blender, desktop renders, CLI pipelines) run the real tool and inspect the produced image files instead, not a browser. Check layout, clipping, contrast, missing assets and resulting state. A test floor, direct scene construction, logs or ASCII art cannot replace this.
@@ -2602,6 +2603,12 @@ mod tests {
             out.starts_with(WORKSPACE_GUIDE)
                 && out.contains("Interface language: ja · 日本語 (Japanese).")
         );
+    }
+
+    #[test]
+    fn routine_inspections_default_to_one_screen() {
+        let guide = workspace_guide();
+        assert!(guide.contains("one screen") && guide.contains("one compact table or a top 5 list"));
     }
 
     #[test]

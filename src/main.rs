@@ -1883,6 +1883,7 @@ struct ToolCounts {
     detached: bool,
     verdict: &'static str,
     succeeded: usize,
+    partial: usize,
     failed: usize,
     blocked: usize,
     unknown: usize,
@@ -1894,6 +1895,7 @@ impl ToolCounts {
         if let progress::Event::ToolEnd { call_id: Some(_), status, .. } = event {
             match status {
                 ToolStatus::Succeeded => self.succeeded += 1,
+                ToolStatus::Partial => self.partial += 1,
                 ToolStatus::Failed => self.failed += 1,
                 ToolStatus::Blocked => self.blocked += 1,
                 ToolStatus::Unknown => self.unknown += 1,
@@ -1902,10 +1904,14 @@ impl ToolCounts {
     }
 
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut counts = serde_json::json!({
             "succeeded": self.succeeded, "failed": self.failed,
             "blocked": self.blocked, "unknown": self.unknown,
-        })
+        });
+        if self.partial > 0 {
+            counts["partial"] = serde_json::json!(self.partial);
+        }
+        counts
     }
 }
 
@@ -2261,18 +2267,13 @@ fn directory(chat: Option<&Chat>) -> PathBuf {
     path
 }
 
-fn ctx_gauge(context_tokens: u64, context_window: u64) -> Option<String> {
-    if context_tokens == 0 || context_window == 0 {
-        return None;
-    }
-    let pct = ((context_tokens.saturating_mul(100)) / context_window).min(100) as usize;
-    let filled = (pct * 8 + 50) / 100;
-    let bar: String = "█".repeat(filled.min(8)) + &"░".repeat(8usize.saturating_sub(filled));
-    Some(format!(
-        "ctx {bar} {pct}% ({}/{})",
-        format_tokens_short(context_tokens),
-        format_tokens_short(context_window)
-    ))
+fn ctx_percent(tokens: u64, window: u64) -> Option<u64> {
+    (tokens > 0 && window > 0).then(|| (tokens.saturating_mul(100) / window).min(100))
+}
+
+fn ctx_gauge(tokens: u64, window: u64) -> Option<String> {
+    let pct = ctx_percent(tokens, window)?;
+    Some(format!("ctx {pct}% ({}/{})", format_tokens_short(tokens), format_tokens_short(window)))
 }
 
 fn format_tokens_short(n: u64) -> String {
@@ -2294,16 +2295,15 @@ fn idle_label(chat: Option<&Chat>) -> String {
     let text = match chat {
         Some(c) => {
             let mut base = format!(
-                "● {} · {} · {} · {dir}",
+                "● {} · {} · {dir} · {}",
                 c.engine.model().name,
-                label(c.settings.execution),
-                label(c.settings.effort)
+                label(c.settings.effort),
+                label(c.settings.execution)
             );
             let ctx_tokens = c.engine.context_tokens();
             let ctx_window = c.engine.model().context_window();
-            if let Some(gauge) = ctx_gauge(ctx_tokens, ctx_window) {
-                base.push_str("  │  ");
-                base.push_str(&gauge);
+            if let Some(pct) = ctx_percent(ctx_tokens, ctx_window) {
+                base.push_str(&format!(" · ctx {pct}%"));
             }
             base
         }

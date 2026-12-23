@@ -714,23 +714,26 @@ fn redact_arguments(value: &mut Value) {
 }
 
 /// Parsed tool arguments; a missing or malformed field reads as absent.
-struct Call(Value);
+struct Call {
+    args: Value,
+    changes: Option<LineStats>,
+}
 
 impl Call {
     fn parse(args: &str) -> Self {
-        Self(serde_json::from_str(args).unwrap_or_default())
+        Self { args: serde_json::from_str(args).unwrap_or_default(), changes: None }
     }
 
     fn text(&self, field: &str) -> Option<&str> {
-        self.0[field].as_str()
+        self.args[field].as_str()
     }
 
     fn count(&self, field: &str) -> Option<usize> {
-        self.0[field].as_array().map(Vec::len)
+        self.args[field].as_array().map(Vec::len)
     }
 
     fn number(&self, field: &str) -> Option<u64> {
-        self.0[field].as_u64()
+        self.args[field].as_u64()
     }
 }
 
@@ -940,6 +943,43 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
     }
 }
 
+#[derive(Default)]
+struct LineStats {
+    added: usize,
+    removed: usize,
+}
+
+impl LineStats {
+    fn record(&mut self, change: &FileChange) {
+        // Include line terminators so a missing final newline counts as a change.
+        fn lines(data: &Option<Vec<u8>>) -> Vec<&[u8]> { data.as_deref().unwrap_or_default()
+            .split_inclusive(|&b| b == b'\n').collect() }
+        let (before, after) = (lines(&change.before), lines(&change.after));
+        let prefix = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+        let (before, after) = (&before[prefix..], &after[prefix..]);
+        let suffix = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
+        let (before, after) = (&before[..before.len()-suffix], &after[..after.len()-suffix]);
+        // Longest common subsequence via increasing positions of matching lines.
+        let mut positions = std::collections::HashMap::new();
+        let mut tails = Vec::new();
+        if !before.is_empty() {
+            for (i, &line) in after.iter().enumerate() {
+                positions.entry(line).or_insert_with(Vec::new).push(i);
+            }
+            for line in before {
+                if let Some(indices) = positions.get(line) {
+                    for &i in indices.iter().rev() {
+                        let n = tails.partition_point(|&j| j < i);
+                        if n == tails.len() { tails.push(i); } else { tails[n] = i; }
+                    }
+                }
+            }
+        }
+        self.added += after.len() - tails.len();
+        self.removed += before.len() - tails.len();
+    }
+}
+
 /// Outcome line, success flag and a few result lines shown when a tool ends.
 fn tool_summary(
     mcp_is_error: bool,
@@ -953,6 +993,8 @@ fn tool_summary(
     let mut ok = true;
     let size = || format!("{} bytes", output.len());
     let path = shield(&one_line(call.text("path").unwrap_or(".")), key);
+    let command_result = matches!(name, "shell" | "background_run" | "manage_task")
+        .then(|| serde_json::from_str::<Value>(output).ok()).flatten();
     match name {
         "view_image" => parts.push(labeled("View image", &path)),
         "read_file" => {
@@ -1028,6 +1070,7 @@ fn tool_summary(
                 if partial { parts.push("partial search".into()); }
             }
         }
+        "apply_patch" => parts.push("Patch".into()),
         "write_file" => {
             parts.push(labeled("Write", &path));
             parts.push(format!(
@@ -1049,9 +1092,11 @@ fn tool_summary(
                     .map(str::to_owned),
             );
         }
-        "shell" => match serde_json::from_str::<Value>(output) {
-            Ok(value) => {
-                let status = value["status"].as_u64();
+        "shell" | "background_run" if name == "shell" || command_result.as_ref().is_some_and(|v| {
+            v["status"].is_number() || v["exit_code"].is_number()
+        }) => match command_result {
+            Some(value) => {
+                let status = value["status"].as_u64().or_else(|| value["exit_code"].as_u64());
                 ok = status == Some(0);
                 parts.push(match status {
                     Some(code) => format!("exit {code}"),
@@ -1094,10 +1139,10 @@ fn tool_summary(
                 let remaining = SHELL_PREVIEW - preview.len();
                 preview.extend(err[err.len().saturating_sub(remaining)..].iter().map(|line| (*line).to_owned()));
             }
-            Err(_) => parts.push(size()),
+            None => parts.push(size()),
         },
         "background_run" | "manage_task" => {
-            let task = serde_json::from_str::<Value>(output).unwrap_or_default();
+            let task = command_result.unwrap_or_default();
             if let Some(items) = task["tasks"].as_array() {
                 parts.push(counted(items.len(), "task", "tasks"));
             } else if let Some(entries) = task["subagents"].as_array() {
@@ -1147,7 +1192,7 @@ fn tool_summary(
                 Ok(results) => {
                     parts.push(counted(results.len(), "result", "results"));
                     let passed = results.iter().filter(|result| result["verification"] == "PASS").count();
-                    if call.0.get("verify").is_some() {
+                    if call.args.get("verify").is_some() {
                         ok = passed == results.len();
                         parts.push(format!("验收 {passed} PASS · {} FAIL", results.len() - passed));
                     }
@@ -1157,7 +1202,7 @@ fn tool_summary(
         }
         "update_tasks" => {
             parts.push(tool_title(name, call, key));
-            let completed = call.0["tasks"].as_array().map_or(0, |tasks| {
+            let completed = call.args["tasks"].as_array().map_or(0, |tasks| {
                 tasks
                     .iter()
                     .filter(|task| task["status"] == "completed")
@@ -1210,6 +1255,9 @@ fn tool_summary(
             parts.push(size());
         }
     }
+    if let Some(stats) = &call.changes {
+        parts.insert(1, format!("+{} -{}", stats.added, stats.removed));
+    }
     (parts.join(" · "), ok, protect(preview, key))
 }
 
@@ -1217,8 +1265,8 @@ fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&
     if !matches!(name, "shell" | "background_run") {
         return Ok(None);
     }
-    let reason = call.0.get("justification");
-    match call.0.get("sandbox_permissions").map(Value::as_str) {
+    let reason = call.args.get("justification");
+    match call.args.get("sandbox_permissions").map(Value::as_str) {
         None | Some(Some("use_default")) if reason.is_none() => Ok(None),
         Some(Some("require_escalated")) => {
             let why = reason.and_then(Value::as_str).map(str::trim)
@@ -1236,10 +1284,41 @@ fn shell_request<'a>(name: &str, call: &'a Call) -> std::result::Result<Option<&
 fn retry_key(name: &str, call: &Call) -> Option<(String, String)> {
     let operation = match name {
         "shell" => call.text("command")?.to_owned(),
-        _ if name.starts_with("mcp__") => canonicalize_value(call.0.clone()).to_string(),
+        _ if name.starts_with("mcp__") => canonicalize_value(call.args.clone()).to_string(),
         _ => return None,
     };
     Some((name.to_owned(), operation))
+}
+
+fn partial_command(output: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(output) else { return false };
+    let code = value["status"].as_u64().or_else(|| value["exit_code"].as_u64());
+    // Timeout, launch errors and signal terminations are not partial results.
+    if !matches!(code, Some(1..=123)) { return false; }
+    let stdout = value["stdout"].as_str().unwrap_or("");
+    let stderr = value["stderr"].as_str().unwrap_or("").to_ascii_lowercase();
+    let useful = stdout.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        !line.is_empty() && !["error:", "fatal:", "usage:", "failed:", "traceback"]
+            .iter().any(|prefix| line.starts_with(prefix))
+    });
+    if !useful || ["fatal:", "traceback", "syntax error", "syntaxerror", "command not found",
+        "input redirection is not supported", "compilation failed", "test failed"]
+        .iter().any(|cause| stderr.contains(cause)) {
+        return false;
+    }
+    let mut errors = 0;
+    let mut inaccessible = 0;
+    for line in stderr.lines().filter(|s| !s.trim().is_empty()) {
+        if ["permission denied", "operation not permitted", "access denied", "cannot access",
+            "no such file or directory", "拒绝访问", "权限不够", "没有权限", "无法访问"]
+            .iter().any(|cause| line.contains(cause)) {
+            inaccessible += 1;
+        } else if ["error", "failed", "exception"].iter().any(|cause| line.contains(cause)) {
+            errors += 1;
+        }
+    }
+    errors == 0 || inaccessible > errors
 }
 
 fn tool_status(name: &str, allowed: bool, result: &Result<String>, ok: bool) -> ToolStatus {
@@ -1251,6 +1330,8 @@ fn tool_status(name: &str, allowed: bool, result: &Result<String>, ok: bool) -> 
         ToolStatus::Unknown
     } else if ok {
         ToolStatus::Succeeded
+    } else if matches!(name, "shell" | "background_run") && result.as_ref().is_ok_and(|s| partial_command(s)) {
+        ToolStatus::Partial
     } else {
         ToolStatus::Failed
     }
@@ -1682,7 +1763,7 @@ impl Engine {
             .filter(|question| !question.is_empty())
             .ok_or("ask_question: question is required")?;
         let mut options = Vec::new();
-        if let Some(items) = call.0["options"].as_array() {
+        if let Some(items) = call.args["options"].as_array() {
             options.extend(
                 items
                     .iter()
@@ -1694,7 +1775,7 @@ impl Engine {
         if !(2..=9).contains(&options.len()) {
             return Err("ask_question: 2 to 9 non-empty options are required".into());
         }
-        let multi = call.0["multi_select"].as_bool().unwrap_or(false);
+        let multi = call.args["multi_select"].as_bool().unwrap_or(false);
         let Some(tx) = &self.questions else {
             return Err("ask_question is only available in a live session".into());
         };
@@ -1747,7 +1828,7 @@ impl Engine {
             "recall_memory" => (permissions.read, "read"),
             _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write"),
             "remember" | "screenshot" => (permissions.write, "write"),
-            "delegate" if Call::parse(args).0["writable"] == true => (permissions.write, "write"),
+            "delegate" if Call::parse(args).args["writable"] == true => (permissions.write, "write"),
             "manage_task" if Call::parse(args).text("action") == Some("subagents") => (permissions.read, "read"),
             "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
@@ -3269,14 +3350,14 @@ impl Engine {
                                  history: &[Value],
                                  slot: &mut Value|
                    -> Result<Option<(bool, Vec<Value>)>> {
-                let call = Call::parse(&args);
+                let mut call = Call::parse(&args);
                 if name == "read_file" && !self.isolated_workspace && let Some(budget) = &self.budget {
                     let mut spend = budget.1.lock().unwrap();
                     if !spend.read_paths.insert(canonical_json_str(&args)) {
                         self.notice("Repeated file read · 相同路径和范围已读取");
                     }
                 }
-                if (name == "delegate" && call.0["writable"] == true)
+                if (name == "delegate" && call.args["writable"] == true)
                     || (name != "delegate" && !READ_TOOLS.contains(&name.as_str())) {
                     reports.lock().await.clear();
                     if let Some(budget) = &self.budget { budget.1.lock().unwrap().read_paths.clear(); }
@@ -3455,7 +3536,7 @@ impl Engine {
                                 | "load_mcp_tools"
                         )
                         || name.starts_with("mcp__")
-                        || (name == "delegate" && call.0["writable"] == true))
+                        || (name == "delegate" && call.args["writable"] == true))
                 {
                     Some((
                         revision,
@@ -3492,7 +3573,7 @@ impl Engine {
                 } else if name == "delegate" {
                     self.delegate(&args, progress, track, write && !plan, &mut *reports.lock().await).await
                 } else if name == "read_tasks" {
-                    if call.0 != json!({}) {
+                    if call.args != json!({}) {
                         Err("read_tasks takes no arguments".into())
                     } else if let Some(tasks) = latest_tasks(history) {
                         Ok(tasks.to_string())
@@ -3522,6 +3603,7 @@ impl Engine {
                                 &args,
                                 tools.as_ref(),
                                 session.unwrap_or_default(),
+                                &mut call.changes,
                             )
                             .await
                         }
@@ -3572,15 +3654,15 @@ impl Engine {
                         tools.as_ref().map(|t| t.clone().with_sandbox(crate::sandbox::SandboxPolicy::Off))
                     } else { None };
                     let mut execution_args = args.clone();
-                    if matches!(name.as_str(), "shell" | "background_run") && call.0.get("sandbox_permissions").is_some() {
-                        let mut data = call.0.clone();
+                    if matches!(name.as_str(), "shell" | "background_run") && call.args.get("sandbox_permissions").is_some() {
+                        let mut data = call.args.clone();
                         if let Some(object) = data.as_object_mut() {
                             object.remove("sandbox_permissions");
                             object.remove("justification");
                         }
                         execution_args = data.to_string();
                     }
-                    self.call_tool(&name, &execution_args, one_call.as_ref().or(tools.as_ref()), session.unwrap_or_default())
+                    self.call_tool(&name, &execution_args, one_call.as_ref().or(tools.as_ref()), session.unwrap_or_default(), &mut call.changes)
                         .await
                 };
                 // Whatever a tool echoes of the model key is redacted before it reaches the
@@ -3615,7 +3697,7 @@ impl Engine {
                 }
                 let ok = status == ToolStatus::Succeeded;
                 if ok && name == "update_tasks" {
-                    progress.send(task_event(&call.0["tasks"], key)).await?;
+                    progress.send(task_event(&call.args["tasks"], key)).await?;
                 }
                 let summary = if allowed && !ok && sandbox_choice == SandboxChoice::Optional && !unsandboxed
                     && let Ok(output) = &result
@@ -3976,6 +4058,7 @@ impl Engine {
         args: &str,
         tools: Option<&Tools>,
         session: &str,
+        stats: &mut Option<LineStats>,
     ) -> Result<String> {
         let call = Call::parse(args);
         match name {
@@ -4001,7 +4084,7 @@ impl Engine {
             "manage_task" if call.text("action") == Some("verify") && delegation::has_checks(&call) => {
                 let tools = tools.ok_or("no workspace")?;
                 let task = call.text("task_id").ok_or("missing task_id")?.to_owned();
-                let checks = assertions::parse(&call.0["checks"])?;
+                let checks = assertions::parse(&call.args["checks"])?;
                 let query = json!({"action":"status","task_id":task}).to_string();
                 let status: Value = serde_json::from_str(&self.background.call(session, tools, name, &query).await?)?;
                 if status["status"] == "running" { return Err("task still running; wait before verification".into()); }
@@ -4010,7 +4093,7 @@ impl Engine {
                 self.inner.store.audit(&delegation::verify_audit(
                     (!session.is_empty()).then_some(session),
                     &task,
-                    &call.0["checks"],
+                    &call.args["checks"],
                     &report,
                 ))?;
                 Ok(report.to_string())
@@ -4079,6 +4162,9 @@ impl Engine {
                 } else { None };
                 let _permit = self.inner.tool_slots.acquire().await?;
                 let (output, changes) = tools.call_recording(name, args).await?;
+                for change in &changes {
+                    stats.get_or_insert_with(LineStats::default).record(change);
+                }
                 if !session.is_empty() && !changes.is_empty() {
                     self.record_file_changes(session, changes);
                 }
@@ -5786,6 +5872,39 @@ mod tests {
         assert_ne!(mcp, key("mcp__other__nap", args));
         assert_ne!(mcp, key(name, &args.replace('5', "6")));
         assert!(retry_key("read_file", &Call::parse("{}")).is_none());
+    }
+
+    #[test]
+    fn partial_command_needs_results_and_a_nonfatal_exit() {
+        for name in ["shell", "background_run"] {
+            for (stdout, stderr, expected) in [
+                ("a\nb", "Permission denied", ToolStatus::Partial),
+                ("a", "", ToolStatus::Partial),
+                ("  ", "Permission denied", ToolStatus::Failed),
+                ("a", "fatal: bad input", ToolStatus::Failed),
+            ] {
+                let data = if name == "background_run" {
+                    json!({"task_id":"t", "status":"exited", "exit_code":1, "stdout":stdout, "stderr":stderr})
+                } else {
+                    json!({"status":1, "stdout":stdout, "stderr":stderr})
+                }.to_string();
+                let (_, ok, _) = tool_summary(false, name, &Call::parse("{}"), &data, None);
+                assert_eq!(tool_status(name, true, &Ok(data), ok), expected);
+            }
+        }
+        assert_eq!(ToolStatus::Partial.as_str(), "partial");
+    }
+
+    #[test]
+    fn edit_summaries_count_actual_line_changes() {
+        let mut stats = LineStats::default();
+        stats.record(&FileChange { path: "x".into(), before: Some(b"a\nb\na\nc\n".to_vec()), after: Some(b"a\nd\na\ne\nf\n".to_vec()) });
+        stats.record(&FileChange { path: "y".into(), before: None, after: Some(b"z".to_vec()) });
+        let call = Call { args: json!({"path":"x"}), changes: Some(stats) };
+        for name in WRITE_TOOLS {
+            let (summary, _, _) = tool_summary(false, name, &call, "", None);
+            assert!(summary.contains(" · +4 -2"), "{summary}");
+        }
     }
 
     #[test]

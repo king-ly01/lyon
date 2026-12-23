@@ -636,7 +636,7 @@ impl Store {
         let status = match status {
             ToolStatus::Succeeded => "ok",
             ToolStatus::Failed => "error",
-            ToolStatus::Blocked | ToolStatus::Unknown => status.as_str(),
+            ToolStatus::Partial | ToolStatus::Blocked | ToolStatus::Unknown => status.as_str(),
         };
         let journal = revision.journal.clone();
         self.blocking(move |db, _| {

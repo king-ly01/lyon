@@ -190,6 +190,7 @@ impl WireEvent {
                 call_id: value["call_id"].as_str().map(str::to_owned),
                 status: match value["status"].as_str() {
                     Some("succeeded") => ToolStatus::Succeeded,
+                    Some("partial") => ToolStatus::Partial,
                     Some("failed") => ToolStatus::Failed,
                     Some("blocked") => ToolStatus::Blocked,
                     None if value["ok"] == true => ToolStatus::Succeeded,
