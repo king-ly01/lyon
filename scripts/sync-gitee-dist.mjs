@@ -170,10 +170,20 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
       ? pushOverride
       : `https://${encodeURIComponent(username)}:${encodeURIComponent(token)}@gitee.com/${slug}.git`;
 
-    runGit(['push', '--force', pushUrl, `HEAD:refs/heads/${branch}`], {
-      cwd: stageDir,
-      redact: [token, encodeURIComponent(token)],
-    });
+    runGit(
+      [
+        '-c', 'http.version=HTTP/1.1',
+        '-c', 'http.postBuffer=524288000',
+        '-c', 'pack.compression=0',
+        '-c', 'http.lowSpeedLimit=1000',
+        '-c', 'http.lowSpeedTime=120',
+        'push', '--force', pushUrl, `HEAD:refs/heads/${branch}`,
+      ],
+      {
+        cwd: stageDir,
+        redact: [token, encodeURIComponent(token)],
+      },
+    );
 
     return {
       slug,

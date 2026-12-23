@@ -292,6 +292,8 @@ pub struct SessionHost {
 
 pub struct SessionClient {
     session_id: String,
+    host_pid: Option<u32>,
+    host_version: Option<String>,
     base_url: String,
     token: String,
     client: reqwest::Client,
@@ -347,6 +349,7 @@ impl SessionHost {
 
         let payload = json!({
             "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
             "addr": addr.to_string(),
             "token": token,
             "session_id": session_id,
@@ -497,9 +500,23 @@ impl SessionClient {
                 return None;
             }
             let body: Value = resp.json().await.ok()?;
-            (body.get("session_id").and_then(Value::as_str) == Some(session_id)).then_some(())
+            if body.get("session_id").and_then(Value::as_str) != Some(session_id) {
+                return None;
+            }
+            let pid = body
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let version = body
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((pid, version))
         });
-        healthy?;
+        let (health_pid, health_version) = healthy?;
+        let (desc_pid, desc_version) = read_descriptor_meta(descriptor, session_id);
+        let host_pid = health_pid.or(desc_pid);
+        let host_version = health_version.or(desc_version);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -515,6 +532,8 @@ impl SessionClient {
 
         Some(Self {
             session_id: session_id.to_owned(),
+            host_pid,
+            host_version,
             base_url,
             token,
             client,
@@ -527,6 +546,14 @@ impl SessionClient {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn host_pid(&self) -> Option<u32> {
+        self.host_pid
+    }
+
+    pub fn host_version(&self) -> Option<&str> {
+        self.host_version.as_deref()
     }
 
     pub fn try_recv(&mut self) -> Option<WireEvent> {
@@ -682,6 +709,8 @@ async fn health_handler(
         .unwrap_or((false, 0));
     Ok(Json(json!({
         "session_id": state.session_id,
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
         "busy": busy,
         "queued": queued,
     })))
@@ -897,6 +926,31 @@ fn read_descriptor(path: &Path, expected_session: &str) -> Option<(String, Strin
         return None;
     }
     Some((addr, token))
+}
+
+fn read_descriptor_meta(path: &Path, expected_session: &str) -> (Option<u32>, Option<String>) {
+    let Ok(Some(file)) = platform::open_config(path) else {
+        return (None, None);
+    };
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::Read::take(file, 16 * 1024), &mut bytes).is_err() {
+        return (None, None);
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    if value.get("session_id").and_then(Value::as_str) != Some(expected_session) {
+        return (None, None);
+    }
+    let pid = value
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (pid, version)
 }
 
 fn now_secs() -> u64 {

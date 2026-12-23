@@ -4450,6 +4450,8 @@ fn sync_session_peer(
         return Ok(());
     };
     if let Some(client) = crate::broker::SessionClient::try_attach(id, runtime) {
+        let host_ver = client.host_version().map(str::to_owned);
+        let host_pid = client.host_pid();
         *peer = SessionPeer::Attached {
             client,
             pending_approval_id: None,
@@ -4458,6 +4460,17 @@ fn sync_session_peer(
             remote_status: String::new(),
         };
         line(out, "已连接到活跃会话（多终端实时同步中）")?;
+        let cur = env!("CARGO_PKG_VERSION");
+        if host_ver.as_deref() != Some(cur) {
+            let ver = host_ver.as_deref().unwrap_or("<0.31.2");
+            let pid_note = host_pid.map(|p| format!(" · PID {p}")).unwrap_or_default();
+            line(
+                out,
+                &format!(
+                    "⚠ 当前会话由不同版本宿主进程托管（宿主 {ver}{pid_note}，当前客户端 {cur}）；若刚升级请退出旧宿主后重连。"
+                ),
+            )?;
+        }
     } else if let Some(broker) = crate::broker::SessionHost::start(id, runtime) {
         *peer = SessionPeer::Host {
             broker,
@@ -6058,7 +6071,23 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     repaint(&mut out, &mut state)?;
                 }
             }
-            draw_input_row(&mut out, &mut state)?;
+            let streaming_inline = out.inline
+                && running.is_some()
+                && reply.started
+                && state.draft.is_empty()
+                && state.approval.is_none()
+                && state.question.is_none()
+                && state.picker.is_none()
+                && state.connect.is_none()
+                && state.mcp.is_none()
+                && state.permissions.is_none()
+                && state.search.is_none()
+                && !state.update.prompting();
+            if streaming_inline {
+                out.flush()?;
+            } else {
+                draw_input_row(&mut out, &mut state)?;
+            }
             let loading_now = state.connect.as_ref().is_some_and(Connect::discovering)
                 || state.mcp.as_ref().is_some_and(McpPanel::loading);
             loading_throttle.mark_drawn(loading_now, std::time::Instant::now());
