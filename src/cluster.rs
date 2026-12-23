@@ -55,6 +55,12 @@ pub enum Cluster {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         broker: String,
     },
+    /// Copy this executable into a bin directory (default: ~/.local/bin) and report the result
+    Install {
+        /// Target directory (LYON_INSTALL_DIR overrides the default)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+    },
 }
 
 pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
@@ -106,6 +112,7 @@ pub async fn run(cmd: Cluster, model: Option<Model>) -> Result<()> {
                 _ = tokio::signal::ctrl_c() => Ok(()),
             }
         }
+        Cluster::Install { .. } => Err("lyon install runs before the broker starts".into()),
     }
 }
 

@@ -204,6 +204,10 @@ def check_alternate(binary, server, root, env):
     try:
         first = s.send('', '› ')
         assert '\x1b[?1049h' in first and 'EDGE' in first, first[:400]
+        # Clean copy is the default: the mouse stays free for native selection, so the
+        # classic frame is what turns the wheel back on.
+        assert b'\x1b[?1000h' not in s.raw, 'clean copy must leave the mouse to the terminal'
+        s.send('/copy-mode off\r', '经典边框')
         assert b'\x1b[?1000h' in s.raw, 'the wheel needs the mouse outside menus'
         ask = lambda keys: s.send(keys, '需要授权：')  # noqa: E731
 

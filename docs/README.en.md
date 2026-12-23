@@ -30,6 +30,29 @@ curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
 
 The installers check downloads from [GitHub Releases](https://github.com/king-ly01/lyon/releases) against `SHA256SUMS`. Windows installs to `%USERPROFILE%\.local\bin` and updates your user PATH. On Linux and macOS, add `~/.local/bin` to PATH if prompted.
 
+**npm (optional, ships the platform binary)**
+
+```sh
+npm i -g @king-ly01/lyon
+```
+
+`@king-ly01/lyon` is a launcher that pulls the matching binary package through `optionalDependencies` (`linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `darwin-arm64`, `darwin-x64`, `win32-x64`); no language runtime beyond Node is needed.
+
+**Offline install**
+
+Download `lyon-<platform>.tar.gz` / `.zip`, or the self-contained `lyon-npm-<version>-<platform>.tgz`, from Releases and install without network access:
+
+```sh
+sh install.sh ./lyon-linux-x86_64.tar.gz      # or export LYON_FILE=... ; a sidecar SHA256SUMS is verified when present
+npm i -g ./lyon-npm-0.31.0-linux-x64.tgz      # launcher + platform binary, no registry needed
+./lyon install                                 # atomically installs this lyon into ~/.local/bin (--dir <path> to choose)
+```
+
+```powershell
+.\install.ps1 .\lyon-windows-x86_64.zip        # or $env:LYON_FILE = ... ; a sidecar SHA256SUMS is verified when present
+.\lyon.exe install                            # installs into %USERPROFILE%\.local\bin and updates the user PATH (--dir <path> to choose)
+```
+
 **HarmonyOS PC · Linux musl (Alpine and other pure-static systems)**
 
 ```sh
@@ -42,7 +65,7 @@ Each Linux architecture ships a glibc build and a pure-static musl build. The in
 <details>
 <summary>Mirrors, proxies, pinned versions and source builds</summary>
 
-Set variables before running the installer. Point `LYON_BASE_URL` (preferred) or `LYON_MIRROR` at a trusted HTTPS repository root. The installer appends `/releases/...` and fetches both the package and checksums from that mirror. The bootstrap command still uses GitHub; configure proxies in your download client.
+Set variables before running the installer. Point `LYON_BASE_URL` (preferred) or `LYON_MIRROR` at a trusted HTTPS repository root. The installer appends `/releases/...` and fetches both the package and checksums from that mirror. The bootstrap command still uses GitHub; configure proxies in your download client. Pass a release archive (or a directory holding one) as the first argument, or set `LYON_FILE`, to skip the download and install offline.
 
 ```sh
 export LYON_VERSION=v0.29.0

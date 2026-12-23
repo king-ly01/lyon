@@ -30,6 +30,29 @@ curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
 
 安装器从 [GitHub Releases](https://github.com/king-ly01/lyon/releases) 下载并核对 `SHA256SUMS`。Windows 安装到 `%USERPROFILE%\.local\bin` 并更新用户 PATH；Linux 和 macOS 安装到 `~/.local/bin`，如有提示请将该目录加入 PATH。
 
+**npm（可选，含平台二进制）**
+
+```sh
+npm i -g @king-ly01/lyon
+```
+
+`@king-ly01/lyon` 是启动器，按平台通过 `optionalDependencies` 拉取对应二进制包（`linux-x64`、`linux-x64-musl`、`linux-arm64`、`linux-arm64-musl`、`darwin-arm64`、`darwin-x64`、`win32-x64`），无需 Node 之外的语言运行时。
+
+**离线安装**
+
+从 Releases 下载对应的 `lyon-<platform>.tar.gz` / `.zip`，或整包 `lyon-npm-<version>-<platform>.tgz`，不联网即可安装：
+
+```sh
+sh install.sh ./lyon-linux-x86_64.tar.gz      # 或 export LYON_FILE=... ；同目录有 SHA256SUMS 时自动核对
+npm i -g ./lyon-npm-0.31.0-linux-x64.tgz      # 启动器 + 平台二进制，无需 registry
+./lyon install                                 # 把当前 lyon 原子安装到 ~/.local/bin（--dir <path> 指定目录）
+```
+
+```powershell
+.\install.ps1 .\lyon-windows-x86_64.zip        # 或 $env:LYON_FILE = ... ；同目录有 SHA256SUMS 时自动核对
+.\lyon.exe install                            # 安装到 %USERPROFILE%\.local\bin 并更新用户 PATH（--dir <path> 指定目录）
+```
+
 **HarmonyOS PC · Linux musl（Alpine 等纯静态环境）**
 
 ```sh
@@ -42,7 +65,7 @@ Linux 每个架构提供 glibc 与纯静态 musl 两种发布包。安装器自�
 <details>
 <summary>镜像、代理、指定版本与源码构建</summary>
 
-在运行安装命令前设置环境变量。`LYON_BASE_URL` 优先于 `LYON_MIRROR`，填可信镜像的 HTTPS 仓库根地址，安装器自动追加 `/releases/...`。镜像同时提供发布包和校验表。下载脚本本身仍访问 GitHub；代理请配置在下载客户端中。
+在运行安装命令前设置环境变量。`LYON_BASE_URL` 优先于 `LYON_MIRROR`，填可信镜像的 HTTPS 仓库根地址，安装器自动追加 `/releases/...`。镜像同时提供发布包和校验表。下载脚本本身仍访问 GitHub；代理请配置在下载客户端中。把发布包（或含它的目录）作为第一个参数传给安装脚本，或设置 `LYON_FILE`，即跳过下载、离线安装。
 
 ```sh
 export LYON_VERSION=v0.29.0

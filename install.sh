@@ -1,5 +1,6 @@
 #!/bin/sh
 # curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
+# Offline: sh install.sh ./lyon-linux-x86_64.tar.gz   (or LYON_FILE=path, or a bare binary)
 set -eu
 
 die() { printf 'lyon: %s\n' "$*" >&2; exit 1; }
@@ -14,6 +15,14 @@ cleanup() {
 }
 
 install_lyon() {
+    # A local archive or bare executable skips detection and download. SHA256SUMS
+    # next to the file is verified when present; a directory means "the one
+    # lyon-* archive in it".
+    file=${LYON_FILE:-${1:-}}
+    if [ -n "$file" ]; then
+        install_from_file "$file"
+        return
+    fi
     harmony=
     case $(uname -s) in
         Linux) os=linux ;;
@@ -107,4 +116,65 @@ install_lyon() {
     esac
 }
 
-install_lyon
+install_from_file() {
+    file=$1
+    if [ -d "$file" ]; then
+        file=$(ls "$file"/lyon-*.zip "$file"/lyon-*.tar.gz "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)
+    fi
+    [ -f "$file" ] || die "No such file: $1"
+    [ ! -L "$file" ] || die 'Refusing a symbolic link'
+    dir=${LYON_INSTALL_DIR:-$HOME/.local/bin}
+    case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/lyon.XXXXXXXX")
+    stage=
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    sums=$(dirname "$file")/SHA256SUMS
+    if [ -f "$sums" ]; then
+        name=$(basename "$file")
+        expected=$(awk -v file="$name" '
+            NF == 2 && ($2 == file || $2 == "*" file) { count++; hash = $1 }
+            END { if (count != 1 || length(hash) != 64 || hash ~ /[^a-fA-F0-9]/) exit 1; print tolower(hash) }
+        ' "$sums") || die "Missing or ambiguous SHA-256 for $name"
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum < "$file")
+        elif command -v shasum >/dev/null 2>&1; then
+            actual=$(shasum -a 256 < "$file")
+        else
+            die 'Install sha256sum or shasum first'
+        fi
+        [ "${actual%% *}" = "$expected" ] || die "SHA-256 mismatch for $name"
+    fi
+    mkdir -p "$dir"
+    [ ! -d "$dir/lyon" ] || die "$dir/lyon is a directory"
+    stage=$(mktemp "$dir/.lyon.XXXXXXXX")
+    case $file in
+        *.tar.gz)
+            members=$(tar -tzf "$file" 2>/dev/null) || die 'Archive is corrupt or not a .tar.gz'
+            [ "$members" = lyon-rust ] || die 'Unexpected archive contents'
+            details=$(tar -tvzf "$file")
+            case $details in -*) ;; *) die 'Expected a regular lyon-rust file' ;; esac
+            tar -xOzf "$file" lyon-rust > "$stage"
+            ;;
+        *)
+            # A bare executable: not an archive, and starts with an ELF/Mach-O/PE magic.
+            magic=$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')
+            case $magic in
+                7f454c46* | feedface* | feedfacf* | cffaedfe* | cefaedfe* | 4d5a*) cat "$file" > "$stage" ;;
+                *) die 'Expected a lyon executable or .tar.gz archive' ;;
+            esac
+            ;;
+    esac
+    [ -s "$stage" ] || die 'Empty executable'
+    chmod 0755 "$stage"
+    mv -f "$stage" "$dir/lyon"
+    stage=
+    printf 'Installed %s: ' "$dir/lyon"
+    "$dir/lyon" --version
+    case :$PATH: in
+        *:"$dir":*) ;;
+        *) printf 'Add %s to your PATH to run lyon.\n' "$dir" ;;
+    esac
+}
+
+install_lyon "$@"

@@ -219,7 +219,7 @@ mod tests {
     fn cache_requires_exact_target_and_recent_evidence() -> Result<()> {
         let model = Model::new("https://example.org/a", None, "one")?;
         let mut other = model.clone();
-        other.set_api(crate::model::Api::Responses);
+        other.set_api(crate::model::Api::Responses)?;
         for target in [
             other,
             Model::new("https://example.org/b", None, "one")?,

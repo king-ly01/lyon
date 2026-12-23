@@ -177,7 +177,11 @@ impl Config {
             return None;
         }
         let word = |s: &str| p.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == s);
-        if word("game") || has(&["游戏", "玩法", "关卡", "贪吃蛇", "俄罗斯方块", "gameplay", "playable", "playtest", "phaser", "godot"]) {
+        // A CLI, TUI or terminal tool is verified by running it, not by screenshots.
+        let web = has(&["网页", "前端", "网站", "截图", "screenshot", "website", "web page", "landing page", "web app", "html", "css", "react", "vue"]);
+        if has(&["命令行", "终端", "cli ", "cli,", "cli.", "cli:", "tui", "terminal", "ratatui", "curses"]) && !web {
+            Some(Kind::Code)
+        } else if word("game") || has(&["游戏", "玩法", "关卡", "贪吃蛇", "俄罗斯方块", "gameplay", "playable", "playtest", "phaser", "godot"]) {
             Some(Kind::Game)
         } else if word("ui") || has(&["视觉", "界面", "页面", "网页", "网站", "前端", "截图", "动画", "visual ", "screenshot", "landing page", "website", "web page", "frontend", "animation", "layout", "dashboard"]) {
             Some(Kind::Visual)
@@ -626,6 +630,20 @@ fn nonblank_png(bytes: &[u8]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_routes_cli_and_tui_tools_to_code_not_visual() {
+        for prompt in [
+            "Build a TUI dashboard in rust with ratatui",
+            "实现一个命令行 TODO 工具",
+            "Create a python CLI that renders an ASCII dashboard",
+            "Write a rust terminal file manager",
+        ] {
+            assert_eq!(Config::classify(prompt), Some(Kind::Code), "{prompt}");
+        }
+        assert_eq!(Config::classify("Build a website landing page with a dashboard"), Some(Kind::Visual));
+        assert_eq!(Config::classify("做一个网页前端界面"), Some(Kind::Visual));
+    }
 
     #[test]
     fn audit_quota_is_scoped_to_vision_id_and_expires_at_sixty_seconds() {

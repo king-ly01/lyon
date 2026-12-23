@@ -440,6 +440,23 @@ mod tests {
             ("hi", hi::HI),
         ] {
             let keys: Vec<&str> = rows.iter().map(|row| row.0).collect();
+            for key in [
+                "复制原文：/copy [last|code|thinking|all|N|file [N]]",
+                "完整复制排版：/copy-mode [on|off|status]",
+                "用法：/copy [last|code|thinking|all|N|file [N]]",
+                "用法：/copy-mode [on|off|status]",
+                "完整复制排版：开",
+                "经典边框",
+                "思考过程",
+                "没有可复制的完整代码块",
+                "没有可复制的思考过程",
+                "原文含不安全的控制字符，未复制",
+                "回复超过终端复制上限，可用 /copy file 保存完整回复。",
+                "系统剪贴板不可用，可用 /copy file 保存完整回复。",
+                "复制失败，可用 /copy file 保存完整回复。",
+            ] {
+                assert!(keys.contains(&key), "{lang} missing {key}");
+            }
             assert_eq!(keys, reference, "{lang} keys must match zh_tw");
             for window in rows.windows(2) {
                 assert!(window[0].0 < window[1].0, "{lang} not sorted");

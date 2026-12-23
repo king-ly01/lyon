@@ -12,23 +12,36 @@ use std::{
 };
 use tokio::sync::mpsc::Sender;
 
+mod anthropic;
+mod azure;
+mod bedrock;
+mod eventstream;
+mod gemini;
+mod history;
+mod ollama;
+#[cfg(test)]
+mod protocol_tests;
 mod responses;
+mod sigv4;
+pub(crate) mod wire;
 
+/// The protocol a model endpoint speaks. The OpenAI codecs come first; each native
+/// protocol has its adapter under `model/`; `Bedrock` signs with SigV4 and decodes
+/// the AWS event stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Api {
     #[default]
     Chat,
     Responses,
+    Anthropic,
+    Gemini,
+    Azure,
+    AzureResponses,
+    Ollama,
+    Bedrock,
 }
 
-impl Api {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Chat => "chat",
-            Self::Responses => "responses",
-        }
-    }
-}
+pub(crate) use wire::Options;
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const LIST_LIMIT: usize = 2 * 1024 * 1024;
@@ -153,15 +166,19 @@ pub(crate) struct HttpError {
 
 impl HttpError {
     /// Accepts `{"error":{"message":..,"code":..,"retryable":..}}` and the legacy
-    /// `{"error":"text"}`; anything else yields neither message nor code.
-    fn parse(status: u16, body: &[u8]) -> Self {
+    /// `{"error":"text"}`; an AWS document `{"message":..}` whose type is its `__type`
+    /// (after the last `#`) or the `x-amzn-errortype` header, also when the body is
+    /// not JSON; anything else yields neither message nor code.
+    fn parse(status: u16, error_type: Option<&str>, body: &[u8]) -> Self {
         let mut error = Self {
             status,
             message: None,
             code: None,
             retryable: None,
         };
+        let header = error_type.map(aws_code).filter(|code| !code.is_empty());
         let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            error.code = header;
             return error;
         };
         match value.get("error") {
@@ -176,18 +193,36 @@ impl HttpError {
                     Some(Value::Number(code)) => Some(code.to_string()),
                     _ => None,
                 };
+                // Anthropic reports `type`, Gemini `status`, Azure `innererror.code`.
+                if error.code.is_none() {
+                    error.code = fields
+                        .get("type")
+                        .or_else(|| fields.get("status"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| azure::inner_code(&value));
+                }
                 error.retryable = fields.get("retryable").and_then(Value::as_bool);
             }
-            _ => (),
+            _ => {
+                // The AWS shape: a top-level message, the type wherever it is named.
+                error.code = value
+                    .get("__type")
+                    .and_then(Value::as_str)
+                    .map(aws_code)
+                    .or(header);
+                error.message = value.get("message").and_then(Value::as_str).map(str::to_owned);
+            }
         }
         error
     }
 
-    /// One line: the credential redacted before and after whitespace is collapsed, control
-    /// characters dropped, the message cut to `ERROR_TEXT` chars and the code kept only when
-    /// it is a plain token. A message or code that still looks like a credential (key,
-    /// vendor token, URL with userinfo) is dropped rather than shown.
-    fn text(&self, key: Option<&str>) -> String {
+    /// One line: every known secret and the credential redacted before and after
+    /// whitespace is collapsed, control characters dropped, the message cut to
+    /// `ERROR_TEXT` chars and the code kept only when it is a plain token. A message or
+    /// code that still looks like a credential (key, vendor token, URL with userinfo)
+    /// is dropped rather than shown.
+    fn text(&self, key: Option<&str>, secrets: &wire::Secrets) -> String {
         let key = key.filter(|key| !key.is_empty());
         let folded = key.map(|key| key.split_whitespace().collect::<Vec<_>>().join(" "));
         let message = self
@@ -195,8 +230,9 @@ impl HttpError {
             .as_deref()
             .map(|message| {
                 // The raw key goes first: control characters and whitespace inside it would
-                // otherwise be dropped or collapsed before it is looked for.
-                let raw = crate::progress::redact(message, key);
+                // otherwise be dropped or collapsed before it is looked for; then every
+                // other secret of the attempt, the SigV4 ones included.
+                let raw = secrets.redact(&crate::progress::redact(message, key));
                 let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
                 clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
                 if let Some(folded) = folded.as_deref() {
@@ -252,6 +288,10 @@ impl HttpError {
             || self.message.as_deref().is_some_and(quota_signal)
     }
 
+    /// Whether another attempt of the same request can succeed: the rate-limiting and
+    /// overload statuses, with Anthropic's 529, whose body did not say the account or
+    /// the key is out of quota; and the AWS exceptions that name a passing condition,
+    /// whatever the status they arrived under.
     fn transient(&self) -> bool {
         let rate_limited = matches!(
             self.code.as_deref(),
@@ -260,17 +300,30 @@ impl HttpError {
                     | "rate_limit_exceeded"
                     | "too_many_requests"
                     | "overloaded"
+                    | "overloaded_error"
+                    | "UNAVAILABLE"
+                    | "RESOURCE_EXHAUSTED"
             )
         );
-        matches!(self.status, 429 | 502 | 503 | 504)
-            && (self.retryable != Some(false) || rate_limited)
-            && !self.quota_restricted()
+        let aws = self
+            .code
+            .as_deref()
+            .is_some_and(eventstream::retryable);
+        let by_status = matches!(self.status, 429 | 502 | 503 | 504 | 529)
+            && (self.retryable != Some(false) || rate_limited);
+        (aws || by_status) && !self.quota_restricted()
     }
 }
 
 /// Text that says the key, the account or the model has no quota left, in the words the
 /// common gateways use: `quota_exhausted`, ai-union's `quota_pool_exhausted`, OpenAI's
 /// `insufficient_quota`, DeepSeek's 余额不足, `upstream_account_restricted`.
+/// An AWS exception type as an error code: the name after its Coral namespace's `#`.
+fn aws_code(text: &str) -> String {
+    let text = text.trim();
+    text.rsplit('#').next().unwrap_or(text).to_owned()
+}
+
 fn quota_signal(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     [
@@ -390,15 +443,15 @@ impl std::error::Error for Status {}
 /// The response ended before the model produced anything, so another attempt can still
 /// succeed without repeating output. `text` is what the turn ends with if every attempt
 /// ends this way; a timeout adds the idle setting to it.
-#[derive(Clone, Copy, Debug)]
-struct FirstDelta {
-    text: &'static str,
-    timeout: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct FirstDelta {
+    pub(crate) text: String,
+    pub(crate) timeout: bool,
 }
 
 impl fmt::Display for FirstDelta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.text)
+        f.write_str(&self.text)
     }
 }
 
@@ -408,7 +461,7 @@ impl std::error::Error for FirstDelta {}
 /// truncated stream if they all end this way.
 fn truncated_before_output() -> FirstDelta {
     FirstDelta {
-        text: "truncated model stream",
+        text: "truncated model stream".to_owned(),
         timeout: false,
     }
 }
@@ -426,13 +479,25 @@ pub struct Model {
     pub(crate) cache_key: Option<String>,
     client: Client,
     idle_read_timeout: Duration,
+    /// The normalized root every route of this model is built from.
+    base: Url,
+    /// The base as it was given, before the protocol normalized it: what an `auto`
+    /// selection is re-detected from after a model or protocol switch.
+    given: String,
+    /// The full inference URL of [`Model::api`]: path and, for the routes that take
+    /// one, the query the builder added.
     url: Url,
+    options: Options,
+    no_proxy: bool,
     pub(crate) key: Option<String>,
     pub(crate) name: String,
     pub(crate) effort: crate::Effort,
     pub(crate) progress: Option<bool>,
     pub(crate) plan: bool,
 }
+
+/// A native protocol that refuses to run without a credential was configured without one.
+const MISSING_CREDENTIAL: &str = "this model protocol requires an API key";
 
 impl Model {
     pub(crate) fn diagnostic_name(&self) -> String {
@@ -443,8 +508,13 @@ impl Model {
         diagnostic_id(self.profile.as_deref().unwrap_or_default(), self.key.as_deref())
     }
 
+    /// The protocol the next request speaks: Chat once a `/responses` endpoint
+    /// answered 404/405. Only Responses has that fallback; a native protocol or an
+    /// Azure route never changes codec behind the user's back.
     pub(crate) fn effective_api(&self) -> Api {
-        if self.api_fallback.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.api == Api::Responses
+            && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed)
+        {
             Api::Chat
         } else {
             self.api
@@ -459,11 +529,46 @@ impl Model {
         self.url.origin().ascii_serialization()
     }
 
+    /// The version the route asks for (Azure), as configured or defaulted.
+    pub(crate) fn api_version(&self) -> Option<String> {
+        self.options.api_version.clone()
+    }
+
+    /// The region the route is bound to (Bedrock).
+    pub(crate) fn region(&self) -> Option<String> {
+        self.options.region.clone()
+    }
+
+    pub(crate) fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// The protocol the given base and model speak when nothing pins one.
+    pub(crate) fn auto_api(&self) -> Api {
+        reqwest::Url::parse(&self.given)
+            .map(|url| Api::detect(&url, &self.name))
+            .unwrap_or(Api::Chat)
+    }
+
+    /// How the route authenticates, as the runtime reports it.
+    pub(crate) fn auth_mode(&self) -> &'static str {
+        self.route(self.api)
+            .map(|route| route.auth.label())
+            .unwrap_or("auto")
+    }
+
     pub(crate) fn override_base(&self, base: &str) -> Result<Self> {
-        if self.key.is_some() && endpoint(base)?.origin() != self.url.origin() {
+        if self.key.is_some() && wire::root(self.api, base)?.origin() != self.url.origin() {
             return Err("cannot send a profile credential to a different origin; configure a separate profile".into());
         }
-        let mut replacement = Self::configure(base, self.key.clone(), &self.name, false, self.api)?;
+        let mut replacement = Self::configure_with(
+            base,
+            self.key.clone(),
+            &self.name,
+            false,
+            self.api,
+            self.options.clone(),
+        )?;
         replacement.effort = self.effort;
         replacement.profile = self.profile.clone();
         Ok(replacement)
@@ -473,22 +578,37 @@ impl Model {
         probe_id(self.profile.as_deref().unwrap_or(""), &self.name, self.url.as_str(), self.api)
     }
 
-    pub(crate) fn set_api(&mut self, api: Api) {
+    /// Moves the model to another protocol over the same root and credential. Fields
+    /// the protocol does not use are dropped; a route that cannot be built is an error
+    /// and leaves the model unchanged.
+    pub(crate) fn set_api(&mut self, api: Api) -> Result<()> {
         if self.api == api {
-            return;
+            return Ok(());
         }
-        let path = self.url.path().to_owned();
-        let trimmed = path
-            .strip_suffix("/chat/completions")
-            .or_else(|| path.strip_suffix("/responses"))
-            .unwrap_or(path.trim_end_matches('/'));
-        let suffix = match api {
-            Api::Chat => "chat/completions",
-            Api::Responses => "responses",
-        };
-        self.url.set_path(&format!("{trimmed}/{suffix}"));
-        self.api = api;
-        self.api_fallback = Default::default();
+        let replacement = self.reconfigure(api, self.options.clone())?;
+        *self = replacement;
+        Ok(())
+    }
+
+    /// The same model, profile and credential speaking `api` with `options`: what a
+    /// protocol switch or a re-resolved profile is built from.
+    pub(crate) fn reconfigure(&self, api: Api, options: Options) -> Result<Self> {
+        let mut model = Self::configure_with(
+            self.base.as_str(),
+            self.key.clone(),
+            &self.name,
+            self.no_proxy,
+            api,
+            options,
+        )?;
+        model.profile = self.profile.clone();
+        model.project = self.project.clone();
+        model.cache_key = self.cache_key.clone();
+        model.effort = self.effort;
+        model.progress = self.progress;
+        model.plan = self.plan;
+        model.given = self.given.clone();
+        Ok(model)
     }
 
     pub fn new(base: &str, key: Option<String>, name: &str) -> Result<Self> {
@@ -507,17 +627,32 @@ impl Model {
         no_proxy: bool,
         api: Api,
     ) -> Result<Self> {
-        let mut url = endpoint(base)?;
-        require_tls(&url, key.is_some())?;
+        Self::configure_with(base, key, name, no_proxy, api, Options::default())
+    }
+
+    /// Builds a model for `api` over `base`: the root normalized for that protocol,
+    /// the inference route checked and built once, the options kept to what the
+    /// protocol sends.
+    pub(crate) fn configure_with(
+        base: &str,
+        key: Option<String>,
+        name: &str,
+        no_proxy: bool,
+        api: Api,
+        options: Options,
+    ) -> Result<Self> {
         if name.trim().is_empty() {
             return Err("invalid model configuration".into());
         }
-        let path = match api {
-            Api::Chat => "chat/completions",
-            Api::Responses => "responses",
-        };
-        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
-        let idle_read_timeout = parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
+        let options = options.retain(api)?;
+        let root = wire::root(api, base)?;
+        // Bedrock always carries a credential: a bound key, the ambient bearer
+        // token or a SigV4 signature.
+        require_tls(&root, key.is_some() || api == Api::Bedrock)?;
+        wire::check_access(api, &root, &options, key.as_deref())?;
+        let url = wire::route(api, &root, name, &options, key.as_deref())?.url;
+        let idle_read_timeout =
+            parse_idle_timeout(std::env::var("LYON_MODEL_IDLE_SECS").ok().as_deref());
         let client = build_streaming_client(&url, key.is_some(), no_proxy, idle_read_timeout)?;
         Ok(Self {
             api,
@@ -530,13 +665,34 @@ impl Model {
             cache_key: None,
             client,
             idle_read_timeout,
+            base: root,
+            given: crate::model::normalize_base(base),
             url,
+            options,
+            no_proxy,
             key,
             name: name.to_owned(),
             effort: crate::Effort::None,
             progress: None,
             plan: false,
         })
+    }
+
+    /// The route of the next request for `api`: the checked URL, framing and auth.
+    fn route(&self, api: Api) -> Result<wire::Route> {
+        wire::route(api, &self.base, &self.name, &self.options, self.key.as_deref())
+    }
+
+    /// The identity a native replay of the next request is bound to.
+    fn native_source(&self, route: &wire::Route) -> String {
+        wire::native_source(
+            self.api,
+            &self.base,
+            &self.name,
+            route,
+            self.profile.as_deref().unwrap_or(""),
+            self.key.as_deref(),
+        )
     }
 
     pub async fn list_models(base: &str, key: Option<&str>, no_proxy: bool) -> Result<Vec<String>> {
@@ -554,6 +710,28 @@ impl Model {
         key: Option<&str>,
         no_proxy: bool,
     ) -> Result<(Vec<String>, String)> {
+        Self::discover_with(Api::Chat, base, key, no_proxy, &Options::default()).await
+    }
+
+    /// `discover_models` for one protocol: the OpenAI codecs keep their bare-host
+    /// `/v1` retry; a native protocol pages its own listing with its own headers, and
+    /// a protocol without a listing says so instead of guessing.
+    pub(crate) async fn discover_with(
+        api: Api,
+        base: &str,
+        key: Option<&str>,
+        no_proxy: bool,
+        options: &Options,
+    ) -> Result<(Vec<String>, String)> {
+        // A protocol without a listing says so before anything is checked or sent:
+        // Azure and Bedrock models are entered by hand.
+        if !api.listable() {
+            return Err(wire::UNSUPPORTED_LIST.into());
+        }
+        if !api.legacy_codec() {
+            return Self::discover_native(api, base, key, no_proxy, options).await;
+        }
+        let _ = options;
         let base = normalize_base(base);
         let url = endpoint(&base)?;
         require_tls(&url, key.is_some())?;
@@ -572,6 +750,112 @@ impl Model {
             .await
             .map(|models| (models, format!("{base}/v1")))
             .or(Err(first))
+    }
+
+    /// Walks a native listing page by page: the protocol's headers on every request,
+    /// the body bounded per page and in total, at most [`wire::LIST_PAGE_LIMIT`] pages
+    /// and 512 ids, the page token placed by the builder and never from the user.
+    async fn discover_native(
+        api: Api,
+        base: &str,
+        key: Option<&str>,
+        no_proxy: bool,
+        options: &Options,
+    ) -> Result<(Vec<String>, String)> {
+        let options = options.clone().retain(api)?;
+        let root = wire::root(api, base)?;
+        require_tls(&root, key.is_some() || api == Api::Bedrock)?;
+        if api.requires_key() && key.is_none() {
+            return Err(MISSING_CREDENTIAL.into());
+        }
+        let mut url =
+            wire::models_route(api, &root).ok_or_else(|| wire::UNSUPPORTED_LIST.to_owned())?;
+        let route = wire::route(api, &root, "models", &options, key.as_deref())?;
+        let client = build_client(&url, key.is_some(), no_proxy, LIST_TIMEOUT)?;
+        let mut ids: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        for _ in 0..wire::LIST_PAGE_LIMIT {
+            let body = Self::get_page(&client, url.clone(), &route, key, &mut total).await?;
+            let (page, next) = match api {
+                Api::Anthropic => anthropic::list_ids(&body)?,
+                Api::Gemini => gemini::list_ids(&body)?,
+                Api::Ollama => ollama::list_ids(&body)?,
+                _ => return Err(wire::UNSUPPORTED_LIST.into()),
+            };
+            for id in page {
+                if ids.len() >= 512 {
+                    break;
+                }
+                if key.is_none_or(|secret| !id.contains(secret)) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            match (api, next) {
+                (Api::Anthropic, Some(last)) => {
+                    url.query_pairs_mut().clear().append_pair("after_id", &last);
+                }
+                (Api::Gemini, Some(token)) => {
+                    url.query_pairs_mut()
+                        .clear()
+                        .append_pair("pageToken", &token);
+                }
+                (_, _) => break,
+            }
+            if ids.len() >= 512 {
+                break;
+            }
+        }
+        ids.sort();
+        Ok((ids, wire::normalized_root(&root)))
+    }
+
+    /// `GET url` of a native listing page: the route's headers, the body bounded,
+    /// an answer that is not 2xx is [`Status`].
+    async fn get_page(
+        client: &Client,
+        url: Url,
+        route: &wire::Route,
+        key: Option<&str>,
+        total: &mut usize,
+    ) -> Result<Vec<u8>> {
+        // A listing is a JSON document whatever the inference route streams.
+        let mut headers = route.headers(key)?;
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(wire::JSON),
+        );
+        let response = client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
+                } else {
+                    "model list request failed".to_owned()
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(Status(response.status().as_u16()).into());
+        }
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                if error.is_timeout() {
+                    format!("model list timeout ({}s)", LIST_TIMEOUT.as_secs())
+                } else {
+                    "model list interrupted".to_owned()
+                }
+            })?;
+            if total.saturating_add(chunk.len()) > LIST_LIMIT {
+                return Err("model list too large".into());
+            }
+            *total += chunk.len();
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     /// `GET url` for the ids a models endpoint lists: the bearer token when `key` is
@@ -637,6 +921,7 @@ impl Model {
         ids.dedup();
         Ok(ids)
     }
+
     pub async fn complete(
         &self,
         messages: &[Value],
@@ -678,6 +963,10 @@ impl Model {
     async fn stream_attempts(&self, messages: &[Value], tools: &[Value], tx: &Sender<Event>, hint: Option<String>, slots: &mut Vec<crate::scheduler::Slot>) -> Result<(Value, Usage)> {
         let mut base_body = json!({"model": self.name, "messages": messages, "stream": true});
         let history = base_body["messages"].as_array_mut().unwrap();
+        // The private replay envelope is read by a native projection, which replays it
+        // only for the source it was signed for; an OpenAI-compatible server never
+        // sees it, nor does a native protocol after a switch away from its codec.
+        let legacy = self.api.legacy_codec();
         for msg in history.iter_mut() {
             if let Some(obj) = msg.as_object_mut() {
                 obj.remove("lyon_failed");
@@ -685,6 +974,9 @@ impl Model {
                 obj.remove("lyon_interruption");
                 obj.remove("lyon_thinking");
                 obj.remove("lyon_thinking_ms");
+                if legacy {
+                    obj.remove("lyon_native");
+                }
             }
         }
         if let Some(content) = hint {
@@ -694,43 +986,110 @@ impl Model {
             history.insert(0, json!({"role":"system", "content":self.project}));
         }
         if self.plan {
-            history.insert(0,json!({"role":"system","content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
+            history.insert(0,json!({"role":"system", "content":"Plan first. Inspect only with read-only tools. Propose steps, risks and verification. Do not modify files or execute commands."}));
         }
-        let (mut api, mut url) = if self.api == Api::Responses
+        let key = self.key.as_deref();
+        if self.api.requires_key() && key.is_none() {
+            return Err(MISSING_CREDENTIAL.into());
+        }
+        // Every secret the attempts carry: the key, plus the Bearer token or the
+        // SigV4 credentials of each attempt as they are resolved.
+        let mut secrets = wire::Secrets::new(key);
+        // The route of the configured protocol: its URL is the first attempt's, and it
+        // stays the reference for headers, framing and the replay source.
+        let route = self.route(self.api)?;
+        let source = self.native_source(&route);
+        // Protocol and URL of the first attempt. A `/responses` endpoint that already
+        // answered 404/405 is not asked again: the Chat URL goes first.
+        let (mut api, mut url) = if legacy
+            && self.api == Api::Responses
             && self.effective_api() == Api::Chat
-            && let Some(prefix) = self.url.path().strip_suffix("/responses")
+            && let Some(prefix) = route.url.path().strip_suffix("/responses")
         {
-            let mut chat_url = self.url.clone();
+            let mut chat_url = route.url.clone();
             chat_url.set_path(&format!("{prefix}/chat/completions"));
             (Api::Chat, chat_url)
         } else {
-            (self.api, self.url.clone())
+            (self.api, route.url.clone())
         };
         // A background refresh can discover /v1 after this live client was built.
-        if self.profile.is_some() && matches!(url.path(), "/responses" | "/chat/completions")
-            && crate::profiles::discovered_v1(&url.origin().ascii_serialization(), self.key.as_deref())
+        if legacy
+            && self.profile.is_some()
+            && matches!(url.path(), "/responses" | "/chat/completions")
+            && crate::profiles::discovered_v1(&url.origin().ascii_serialization(), key)
         {
             url.set_path(&format!("/v1{}", url.path()));
         }
         let build_body = |api: Api, mut body: Value| -> Result<Value> {
             match api {
-                Api::Chat => {
+                Api::Chat | Api::Azure => {
                     if self.effort != crate::Effort::None {
                         body["reasoning_effort"] = json!(crate::label(self.effort));
                     }
                     if !tools.is_empty() {
                         body["tools"] = json!(tools);
                     }
+                    Ok(azure::body(api, &body))
                 }
-                Api::Responses => {
-                    responses::convert(&mut body, tools, self.effort, self.cache_key.as_deref())?
+                Api::Responses | Api::AzureResponses => {
+                    responses::convert(&mut body, tools, self.effort, self.cache_key.as_deref())?;
+                    Ok(azure::body(api, &body))
                 }
+                _ => unreachable!("native protocols build their body from the canonical history"),
             }
-            Ok(body)
         };
+        // A native protocol projects the augmented history once; the projection is
+        // rebuilt from that same history for every attempt and after any switch.
+        let native_body = |api: Api, body: &Value| -> Result<Value> {
+            let groups =
+                history::canonical(body["messages"].as_array().ok_or("invalid model input")?)?;
+            let probe_tokens = body
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            match api {
+                Api::Anthropic => anthropic::encode(
+                    &self.name,
+                    &groups,
+                    tools,
+                    self.effort,
+                    &self.options,
+                    &source,
+                ),
+                Api::Gemini => gemini::encode(
+                    &self.name,
+                    &groups,
+                    tools,
+                    self.effort,
+                    &self.options,
+                    &source,
+                ),
+                Api::Ollama => ollama::encode(
+                    &self.name,
+                    &groups,
+                    tools,
+                    self.effort,
+                    &self.options,
+                    probe_tokens,
+                ),
+                Api::Bedrock => bedrock::encode(
+                    &self.name,
+                    &groups,
+                    tools,
+                    self.effort,
+                    &self.options,
+                    &source,
+                ),
+                _ => unreachable!("native body on an OpenAI codec"),
+            }
+        };
+        let ids = history::Ids::new(api, history);
         let mut fallback_base = (api == Api::Responses).then(|| base_body.clone());
-        let mut body = build_body(api, base_body)?;
-        let key = self.key.as_deref();
+        let mut body = if legacy {
+            build_body(api, base_body)?
+        } else {
+            native_body(api, &base_body)?
+        };
         let retry_limit = parse_max_retries(std::env::var("LYON_MAX_RETRIES").ok().as_deref());
         let mut requested;
         let mut attempt = 0;
@@ -740,17 +1099,26 @@ impl Model {
             if let Some(gate) = &self.admission { slots.push(gate.acquire().await); }
             // The reservation lives until this attempt is answered: a failure gives the
             // estimate back, a reply replaces it with the usage the provider reported.
-            let estimate = serde_json::to_vec(&body)?.len() as u64 / 3 + OUTPUT_RESERVE;
+            let bytes = serde_json::to_vec(&body)?;
+            let estimate = bytes.len() as u64 / 3 + OUTPUT_RESERVE;
             let reservation = self
                 .budget
                 .as_ref()
                 .map(|budget| budget.request(estimate))
                 .transpose()?;
             requested = std::time::Instant::now();
-            let mut request = self.client.post(url.clone()).json(&body);
-            if let Some(key) = &self.key {
-                request = request.bearer_auth(key);
-            }
+            // A key that is not a header value never leaves: the request fails as
+            // unsent, the way the legacy codecs always did. A credential fault of
+            // its own (a missing AWS pair, a region) is reported as what it is.
+            let headers = wire::attempt_headers(&route, &url, &bytes, key, &mut secrets)
+                .map_err(|error| {
+                    if error.is::<wire::InvalidHeader>() {
+                        REQUEST_FAILED.to_owned()
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+            let request = self.client.post(url.clone()).headers(headers).body(bytes);
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
@@ -781,12 +1149,34 @@ impl Model {
                 // The body is read here, inside the retry loop: a 200 whose stream fails or
                 // ends before the model produced anything is worth another attempt, exactly
                 // like a request that never got its headers.
-                let result = self.read_response(response, api, key, requested, tx).await;
+                let result = if legacy {
+                    self.read_response(response, api.codec(), key, requested, tx)
+                        .await
+                } else {
+                    async {
+                        let reply = wire::read_native(
+                            response,
+                            &route,
+                            &secrets,
+                            ids.clone(),
+                            self.progress,
+                            requested,
+                            tx,
+                        )
+                        .await?;
+                        let mut message = reply.message;
+                        if !reply.parts.is_empty() {
+                            message["lyon_native"] = wire::envelope(api, &source, &reply.parts)?;
+                        }
+                        Ok((message, reply.usage))
+                    }
+                    .await
+                };
                 let first = result
                     .as_ref()
                     .err()
                     .and_then(|error| error.downcast_ref::<FirstDelta>())
-                    .copied();
+                    .cloned();
                 let Some(first) = first else {
                     let (message, usage) = result?;
                     if let Some(reservation) = reservation {
@@ -818,7 +1208,13 @@ impl Model {
                 return Err(text.into());
             }
             slots.clear();
-            if status.as_u16() == 429 && let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) { gate.throttled(); }
+            if status.as_u16() == 429
+                && let Some(gate) = self.provider.as_ref().or(self.admission.as_ref())
+            {
+                gate.throttled();
+            }
+            // Only the OpenAI Responses route has a Chat fallback: never Azure, never a
+            // native endpoint, never on 401 or a stream error.
             if api == Api::Responses
                 && matches!(status.as_u16(), 404 | 405)
                 && let Some(prefix) = url.path().strip_suffix("/responses")
@@ -832,8 +1228,17 @@ impl Model {
                 continue;
             }
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            let error = HttpError::parse(status.as_u16(), &error_body(response).await);
-            let text = error.text(key);
+            let error_type = response
+                .headers()
+                .get("x-amzn-errortype")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let error = HttpError::parse(
+                status.as_u16(),
+                error_type.as_deref(),
+                &error_body(response).await,
+            );
+            let text = error.text(key, &secrets);
             if error.transient() && attempt < retry_limit {
                 tx.send(Event::Retry {
                     attempt: attempt + 1,
@@ -900,9 +1305,9 @@ impl Model {
                     let timeout = error.is_timeout();
                     return Err(FirstDelta {
                         text: if timeout {
-                            STREAM_TIMEOUT
+                            STREAM_TIMEOUT.to_owned()
                         } else {
-                            "model response interrupted"
+                            "model response interrupted".to_owned()
                         },
                         timeout,
                     }
@@ -3520,6 +3925,25 @@ mod tests {
                 {"role":"developer","content":"rule"},
                 {"role":"developer","content":summary}
             ])
+        );
+        // R48 §3.2: contiguous leading systems form the prefix, and the first message
+        // of another role closes it even when it adds nothing to the input.
+        let mut body = json!({"model": "gpt-6.3-astra", "messages": [
+            {"role": "system", "content": "S1"},
+            {"role": "system", "content": "S2"},
+            {"role": "assistant", "content": ""},
+            {"role": "system", "content": summary},
+            {"role": "user", "content": "go"}
+        ]});
+        responses::convert(&mut body, &[], crate::Effort::None, None).unwrap();
+        assert_eq!(body["instructions"], "S1\n\nS2");
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role":"developer","content":summary},
+                {"role":"user","content":"go"}
+            ]),
+            "the empty assistant turn closed the prefix without adding an item"
         );
     }
 }

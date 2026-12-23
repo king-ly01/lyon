@@ -1,4 +1,4 @@
-# Lyon 0.30.0 · 完整参考手册
+# Lyon 0.31.0 · 完整参考手册
 
 [中文首页](../README.md) · [English](README.en.md) · [发布记录](https://github.com/king-ly01/lyon/releases)
 
@@ -6,7 +6,7 @@
 
 ## R43 · 长回合与任务验证
 
-- **计划清单**：模型通过 `update_tasks` 更新终端底部的清单，通过 `read_tasks` 读回。无工作区的流式请求也可使用清单。清单表示进度，不代替验证结果。
+- **计划清单**：模型通过 `update_tasks` 更新终端底部的清单，通过 `read_tasks` 读回。无工作区的流式请求也可使用清单。清单表示进度，不代替验证结果。历史中已有未完成的清单时，用户发来的追加消息会带上 `[open_tasks]` 提醒，模型应先调用 `update_tasks` 按新消息增删、取消或清空清单，再继续处理。
 - **失败后的下一步**：读取后直接把可继续的工作交还用户时，防过早交接检查会提示模型再试一次。重复读取失败或编辑定位不准时，模型可收到重试提示或附近行；权限拒绝仍然有效。验证只覆盖它之前的修改，之后再次编辑需要重新验证。
 - **大输出**：支持转存的工具结果超过 16 KiB 或 200 行时，模型先看到首尾、关键失败行和输出编号。常见凭据会被遮盖；副本放在会话库旁的 `tool-outputs/<session>/out-N.log`，Unix 私有目录和文件分别使用 `0700`、`0600`。单份最多 4 MiB，超过时标明截断。`read_tool_output` 按 `output_id`、`offset_line`、`limit_lines` 分页查看本会话副本，默认 80 行，每页最多 200 行、16 KiB。脱敏不能保证识别所有秘密。
 - **回合内压缩**：工具批次之间可压缩上下文。远端摘要失败时，本地回退保留任务要点、工具结果等信息；需要原文时应重新读取。
@@ -29,6 +29,12 @@ Linux、macOS 与 Windows 原生 CLI。交互终端默认使用备用屏幕，`i
 Windows 终端可能把粘贴拆成连续按键。Lyon 会合并连续到达的多行文本；等输入框显示末行后再按 Enter。若终端逐行慢速发送且没有粘贴标记，换行仍可能被识别为提交。识别为粘贴的文本若会让草稿超过 64 KiB，整次粘贴会被拒绝，原草稿保留。
 
 Windows 审批时请单独按选项键，要求输入 `confirm` 时请逐键输入再按 Enter。连续成批到达的确认文本会被拒绝。搜索遇到系统拒绝读取的文件或达到 50,000 项遍历上限时，会返回已找到的结果并说明遗漏。可用 `grep_search` 的 `path` 缩小搜索范围。
+
+## 安装与 `lyon install`
+
+`lyon install [--dir <path>]` 把当前运行的可执行文件原子复制到 `--dir`，默认读取 `LYON_INSTALL_DIR`，否则为 `~/.local/bin`（Windows 为 `%USERPROFILE%\.local\bin`）。Unix 设置 `0755`；Windows 追加写入用户级 `Path`（幂等，不重复）并广播 `WM_SETTINGCHANGE`。源与目标为同一文件时跳过复制。集群模式下该子命令在 broker 启动前直接返回。
+
+`install.sh` / `install.ps1` 接受离线包：第一个位置参数或 `LYON_FILE` 指向 `lyon-<platform>.tar.gz` / `.zip`、裸 `lyon` / `lyon.exe`，或包含这些文件的目录；同目录有 `SHA256SUMS` 时先核对再安装，损坏或不匹配即退出。npm 侧 `lyon-npm-<version>-<platform>.tgz` 由 `scripts/pack-npm.mjs` 生成，内含启动器与 `vendor/<platform>/`，`npm i -g ./file.tgz` 无需 registry。
 
 ## 启动更新提醒
 
@@ -334,11 +340,11 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 
 ## 查看实时过程
 
-默认开启 `/thinking on`。终端用暗灰色 `│` 显示模型返回的 `reasoning_content`、`reasoning` 或 `thinking`。每次请求最多显示 8 KiB、96 行，超出后显示「思考已折叠」。`/thinking off` 隐藏思考正文，保留 `○ Thought for 1.4s`。如果模型没有返回思考字段，等待首段正文或工具调用达到 300 ms 才显示耗时。这个时间包含网络等待，非流式响应还包括接收整个响应的时间。
+默认开启 `/thinking on`。终端默认先显示 `▾ 思考过程 · 3.2s` 标题，再以柔和的斜体显示模型返回的 `reasoning_content`、`reasoning` 或 `thinking`。每次请求最多显示 8 KiB、96 行，超出后显示「思考已折叠」。`/thinking off` 隐藏思考正文，保留耗时摘要。如果模型没有返回思考字段，等待首段正文或工具调用达到 300 ms 才显示耗时。这个时间包含网络等待，非流式响应还包括接收整个响应的时间。
 
 `●` 表示工具开始执行。`✓` 或 `✗` 后显示结果或错误及耗时。Grep 最多预览 3 行，Shell 最多预览 4 行标准输出和错误输出，MCP 和编号子任务只预览首行。预览过滤控制字符、当前模型密钥和常见凭据标记。`NO_COLOR` 保留文字和符号。
 
-思考、计时和工具预览只用于实时显示。思考文本每行最多 `终端宽度 - 4` 列，超出部分换行，续行保留暗灰色 `  │ ` 前缀。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
+默认由终端自动折行，思考正文无左侧边线。SQLite 保留模型继续对话所需的工具调用和原始工具消息，不另存展示事件。`/copy`、`json` 的 `text` 和 `stream-json` 的 `result.text` 只包含最终回答。
 
 ## 本地和远程 MCP 服务
 
@@ -462,7 +468,11 @@ Linux 可在启动前设 `LYON_PRIVATE_TMP=1`，让 `workspace-write` 使用 Bub
 
 进程意外退出后，重新加载会话会写入恢复说明。遗留的 `running` 或 `unknown` 都表示结果无法确认，不代表操作未执行。**重试前须核实副作用**，例如检查截图文件是否已生成、文件是否已修改，或外部任务是否已经启动。
 
-`/copy [N]` 或 F6 复制倒数第 N 条回复（默认 1）：优先交给 `wl-copy`、`xclip -selection clipboard` 或 `xsel --clipboard --input`，都没有时回退为 OSC 52 请求终端复制，需要终端允许剪贴板写入。全屏模式可用滚轮回看，inline 仅在菜单展开时捕获鼠标。`LYON_RUST_MOUSE=0` 可关闭。远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
+`/copy-mode [on|off|status]` 控制此进程后续回复的显示方式。默认 `on` 使用完整复制排版，`off` 切换到经典边框，无参数查看当前状态。选择代码时从正文首字符拖到末字符，不含上下横线；终端、复用器、分页及制表符可能影响选择结果。全屏模式用 PgUp/PgDn 回看最多 20,000 行或 16 MiB（先到为准）。默认让终端处理鼠标选择；设置 `LYON_RUST_MOUSE=1` 开启滚轮回看后，部分终端需要按 Shift 拖选。`LYON_RUST_MOUSE=0` 禁用鼠标捕获。
+
+`/copy`、`/copy last` 和 F6 复制最近的完整回复。`/copy code` 复制该回复的最后一个完整代码块正文，`/copy thinking` 复制同一轮最后一段可见思考，`/copy all` 按顺序复制该轮可见思考及助手正文，段间用两个换行分隔。`/copy N` 和 `/copy file [N]` 仍可使用。复制从会话原文取值，不经过显示排版。`LYON_CLIPBOARD=auto` 默认本地先尝试系统剪贴板，再尝试 OSC 52；SSH 不写远端系统剪贴板。`native`、`osc52` 分别限定传输方式，`off` 禁止复制。OSC 52 仅在支持的交互终端发送，不保证写入成功，原文上限 74,000 字节。不可用时可用 `/copy file` 保存回复。
+
+远端令牌认证要求 HTTPS，本机回环服务可以使用 HTTP。
 
 在含 `.git` 目录的仓库根目录运行 `/diff` 和 `/review`。为避免 Git 调用外部程序或访问重定向的工作区，Lyon 会拒绝配置了过滤器、外部配置引用或工作树重定向的仓库。每条 Git 命令最多读取 64 KiB 输出。
 
@@ -480,7 +490,7 @@ Linux 可在启动前设 `LYON_PRIVATE_TMP=1`，让 `workspace-write` 使用 Bub
 - 进程：Unix 使用进程组，Windows 使用 Job Object。前台 `shell` 的启动器正常成功退出后，独立启动的桌面应用可以继续运行。超时或取消时清理进程树；`background_run` 的子进程随任务结束。
 - Linux 后台任务使用独立进程组。即使关闭文件沙箱，也会启用 NoNewPrivs，并用 seccomp 禁止 `setsid` 和 `setpgid`。需要新会话或自行分组的程序可能报 `Operation not permitted`，请改用前台 `shell`。后台过滤支持 x86_64 和 aarch64，无法安装过滤器时不启动任务。
 - 路径显示：Windows 的 verbatim 路径在状态栏、欢迎行、`/settings`、`/permissions`、`/debug` 等处去掉系统前缀，`\\?\C:\dir` 显示为 `C:\dir`，`\\?\UNC\server\share\dir` 显示为 `\\server\share\dir`。
-- Shell：Windows 使用 `cmd.exe /C`。单次无沙箱审批及桌面应用启动方式见 [Shell 写入范围](#shell-写入范围)。
+- Shell：Windows 使用 `cmd.exe /C`。单次无沙箱审批及桌面应用启动方式见 [Shell 写入范围](#shell-写入范围)。Windows PowerShell 5.1 执行不含 UTF-8 BOM 的 `.ps1` 时按本地 ANSI 代码页解析，含中文等非 ASCII 字符的脚本会报 `Missing closing '}'` 等语法错误；`write_file` 写入含非 ASCII 文本的 `.ps1` 时自动加上 BOM，`powershell -File` 可直接运行，纯 ASCII 脚本和已带 BOM 的脚本保持原样。
 - `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
 - **按 F6 或输入 `/copy` 一次复制整条回复**。从会话原文取正文，保留代码缩进、空行和 Markdown，不包含终端折行、颜色或边框。`/copy 2` 复制上一条。macOS 使用 `pbcopy`，Linux 使用 `wl-copy`、`xclip` 或 `xsel`，Windows 使用 PowerShell 以 Unicode 写入并回读。系统剪贴板不可用时，支持的终端可通过 OSC 52 接收复制请求。若终端限制长度或禁止复制，用 `/copy file` 或 `/copy file 2` 将原文另存为 UTF-8 Markdown，路径会显示在终端中。
 - 配置与数据目录：Linux 遵循 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`（否则 `~/.config/lyon-rust`、`~/.local/share/lyon-rust`）；macOS 同 Linux（`HOME` 下同样路径）；Windows 为 `%APPDATA%\lyon-rust` 与 `%LOCALAPPDATA%\lyon-rust`。Windows 上的 `%APPDATA%` 等目录按用户配置文件私有，不再额外设置权限位。

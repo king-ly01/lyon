@@ -1741,7 +1741,7 @@ pub fn shell_note() -> &'static str {
     }
     #[cfg(windows)]
     {
-        r#" Runs through cmd.exe. To leave a desktop app running, use shell with start "" "C:\path\app.exe" <NUL >NUL 2>&1. background_run kills descendants when its launcher exits."#
+        r#" Runs through cmd.exe. To leave a desktop app running, use shell with start "" "C:\path\app.exe" <NUL >NUL 2>&1. background_run kills descendants when its launcher exits. Windows PowerShell 5.1 reads a UTF-8 script without BOM in the legacy ANSI code page, so a .ps1 containing non-ASCII text fails with errors like `Missing closing '}'`; write_file adds the BOM to such scripts automatically, and `powershell -File script.ps1` then runs them as intended."#
     }
 }
 

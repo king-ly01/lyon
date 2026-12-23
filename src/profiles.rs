@@ -1,6 +1,6 @@
 use crate::{
     Effort, Result,
-    model::{Api, Model},
+    model::{Api, Model, Options, wire},
     platform,
 };
 use clap::ValueEnum;
@@ -34,6 +34,12 @@ pub struct Provider {
     pub label: &'static str,
     pub base_url: &'static str,
     pub no_proxy: bool,
+    /// The protocol a native preset is pinned to; `None` for the OpenAI-compatible
+    /// presets, whose profiles stay auto.
+    pub api: Option<Api>,
+    /// The credential variables a direct `--api` selection may read at this preset's
+    /// own origin, in order.
+    pub key_env: &'static [&'static str],
 }
 
 pub const PROVIDERS: &[Provider] = &[
@@ -42,42 +48,114 @@ pub const PROVIDERS: &[Provider] = &[
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
         no_proxy: false,
+        api: None,
+        key_env: &[],
     },
     Provider {
         id: "deepseek",
         label: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
         no_proxy: false,
+        api: None,
+        key_env: &[],
     },
     Provider {
         id: "volcengine-ark",
         label: "火山方舟",
         base_url: "https://ark.cn-beijing.volces.com/api/v3",
         no_proxy: false,
+        api: None,
+        key_env: &[],
     },
     Provider {
         id: "zhipu",
         label: "智谱 GLM",
         base_url: "https://open.bigmodel.cn/api/paas/v4",
         no_proxy: false,
+        api: None,
+        key_env: &[],
     },
     Provider {
         id: "openrouter",
         label: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         no_proxy: false,
+        api: None,
+        key_env: &[],
+    },
+    // The legacy Ollama `/v1` entry; profiles saved under the old id are untouched.
+    Provider {
+        id: "ollama-openai",
+        label: "Ollama（OpenAI 兼容）",
+        base_url: "http://127.0.0.1:11434/v1",
+        no_proxy: false,
+        api: None,
+        key_env: &[],
+    },
+    Provider {
+        id: "anthropic",
+        label: "Anthropic Messages",
+        base_url: "https://api.anthropic.com/v1",
+        no_proxy: false,
+        api: Some(Api::Anthropic),
+        key_env: &["ANTHROPIC_API_KEY"],
+    },
+    Provider {
+        id: "gemini",
+        label: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        no_proxy: false,
+        api: Some(Api::Gemini),
+        key_env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    },
+    Provider {
+        id: "azure",
+        label: "Azure OpenAI Chat",
+        base_url: "",
+        no_proxy: false,
+        api: Some(Api::Azure),
+        key_env: &["AZURE_OPENAI_API_KEY"],
+    },
+    Provider {
+        id: "azure-responses",
+        label: "Azure OpenAI Responses",
+        base_url: "",
+        no_proxy: false,
+        api: Some(Api::AzureResponses),
+        key_env: &["AZURE_OPENAI_API_KEY"],
     },
     Provider {
         id: "ollama",
-        label: "Ollama 本地",
-        base_url: "http://127.0.0.1:11434/v1",
+        label: "Ollama 原生",
+        base_url: "http://127.0.0.1:11434",
         no_proxy: false,
+        api: Some(Api::Ollama),
+        key_env: &[],
+    },
+    Provider {
+        id: "bedrock",
+        label: "AWS Bedrock Converse",
+        base_url: "",
+        no_proxy: false,
+        api: Some(Api::Bedrock),
+        key_env: &[],
+    },
+    // The one entry that asks for the protocol; `custom` below stays legacy auto.
+    Provider {
+        id: "custom-native",
+        label: "自定义原生协议端点",
+        base_url: "",
+        no_proxy: false,
+        api: None,
+        key_env: &[],
     },
     Provider {
         id: "custom",
         label: "自定义 OpenAI 兼容端点",
         base_url: "",
         no_proxy: false,
+        api: None,
+        key_env: &[],
     },
 ];
 
@@ -101,6 +179,8 @@ pub struct Pending {
     secret: Option<Secret>,
     /// Only an explicit protocol is persisted.
     api: Option<Api>,
+    /// The protocol tuning the wizard collected; saved with the profile.
+    options: Options,
     /// Models discovered during `/connect`; persisted to `model-cache.json` only on save.
     discovered: Vec<String>,
 }
@@ -120,6 +200,9 @@ struct Profile {
     env: BTreeMap<String, String>,
     /// Where this profile's child processes find their temp directory.
     tmpdir: Option<String>,
+    /// Protocol tuning saved with the profile; a protocol that does not use a field
+    /// never sends it.
+    options: Options,
 }
 
 impl Profile {
@@ -132,13 +215,167 @@ impl Profile {
             None => None,
             Some(source) => Some(source.read(credential).ok().filter(|k| valid_credential(k))?),
         };
-        Some(cache_scope(&self.base_url, key.as_deref()))
+        scope(
+            self.api_for(&self.model),
+            &self.base_url,
+            key.as_deref(),
+            &self.options,
+        )
     }
 
+    /// The protocol of `model` on this endpoint: the pinned one, else what the base
+    /// URL and model family say, re-evaluated for every model.
     fn api_for(&self, model: &str) -> Api {
         self.api.unwrap_or_else(|| {
-            if responses_model(model) { Api::Responses } else { Api::Chat }
+            reqwest::Url::parse(&self.base_url).map_or(Api::Chat, |url| Api::detect(&url, model))
         })
+    }
+}
+
+/// The model-cache identity of a listing: the legacy endpoint scope for the OpenAI
+/// codecs, a native scope over api, root, version, region, auth and credential for the
+/// others; `None` where the protocol needs a key the profile does not have.
+fn scope(api: Api, base: &str, key: Option<&str>, options: &Options) -> Option<String> {
+    if api.legacy_codec() {
+        return Some(cache_scope(base, key));
+    }
+    if api.requires_key() && key.is_none() {
+        return None;
+    }
+    let root = wire::root(api, base).ok()?;
+    let options = options.clone().retain(api).ok()?;
+    Some(format!(
+        "native-{}",
+        wire::list_scope(api, &root, &options, key)
+    ))
+}
+
+/// Whether a saved profile pins its protocol explicitly, so no ambient selector
+/// may override it.
+pub(crate) fn pins_api(name: &str) -> bool {
+    load().is_ok_and(|config| {
+        config
+            .profiles
+            .get(name)
+            .is_some_and(|profile| profile.api.is_some())
+    })
+}
+
+/// Whether `name` is a saved profile.
+pub(crate) fn is_profile(name: &str) -> bool {
+    load().is_ok_and(|config| config.profiles.contains_key(name))
+}
+
+/// The preset pinned to `api`, if there is one.
+pub(crate) fn provider(api: Api) -> Option<&'static Provider> {
+    PROVIDERS.iter().find(|provider| provider.api == Some(api))
+}
+
+/// The fixed text an invalid protocol selector fails with; never the input.
+const API_LABELS: &str = "profile api must be chat, responses, anthropic, gemini, azure, azure-responses, ollama or bedrock";
+
+/// The protocol tuning of a profile: every field optional, each checked on its own
+/// with fixed text. A profile that pins its protocol may carry only what that
+/// protocol sends.
+fn parse_options(fields: &Map<String, Value>, api: Option<Api>) -> Result<Options> {
+    let mut options = Options::default();
+    match fields.get("api_version") {
+        None => (),
+        Some(Value::String(text)) if wire::valid_api_version(text) => {
+            options.api_version = Some(text.clone())
+        }
+        Some(_) => {
+            return Err(
+                "profile api_version must be a date like 2024-10-21, optionally -preview".into(),
+            );
+        }
+    }
+    match fields.get("auth") {
+        None => (),
+        Some(Value::String(text)) => {
+            options.auth = Some(
+                wire::AuthMode::parse(text)
+                    .filter(|mode| *mode != wire::AuthMode::Auto)
+                    .ok_or("profile auth must be api-key, bearer or sigv4")?,
+            );
+        }
+        Some(_) => return Err("profile auth must be api-key, bearer or sigv4".into()),
+    }
+    match fields.get("region") {
+        None => (),
+        Some(Value::String(text)) if wire::valid_region(text) => {
+            options.region = Some(text.clone())
+        }
+        Some(_) => return Err("profile region must be an AWS region like us-east-1".into()),
+    }
+    let bounded = |value: &Value, limit: u32| {
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=limit).contains(n))
+    };
+    match fields.get("max_tokens") {
+        None => (),
+        Some(value) => match bounded(value, wire::MAX_TOKENS_LIMIT) {
+            Some(max_tokens) => options.max_tokens = Some(max_tokens),
+            None => {
+                return Err("profile max_tokens must be an integer between 1 and 1048576".into());
+            }
+        },
+    }
+    match fields.get("prompt_cache") {
+        None => (),
+        Some(Value::Bool(value)) => options.prompt_cache = Some(*value),
+        Some(_) => return Err("profile prompt_cache must be a boolean".into()),
+    }
+    match fields.get("num_ctx") {
+        None => (),
+        Some(value) => match bounded(value, wire::NUM_CTX_LIMIT) {
+            Some(num_ctx) => options.num_ctx = Some(num_ctx),
+            None => {
+                return Err("profile num_ctx must be an integer between 1 and 2147483647".into());
+            }
+        },
+    }
+    match fields.get("keep_alive") {
+        None => (),
+        Some(Value::String(text)) if wire::valid_keep_alive(text) => {
+            options.keep_alive = Some(text.clone())
+        }
+        Some(_) => {
+            return Err(
+                "profile keep_alive must be 0, -1, or a positive number with s, m or h".into(),
+            );
+        }
+    }
+    if let Some(api) = api {
+        options.check_compatible(api)?;
+    }
+    Ok(options)
+}
+
+/// The saved spelling of a profile's protocol tuning; absent fields stay absent.
+fn put_options(fields: &mut Map<String, Value>, options: &Options) {
+    if let Some(version) = &options.api_version {
+        fields.insert("api_version".into(), json!(version));
+    }
+    if let Some(auth) = options.auth {
+        fields.insert("auth".into(), json!(auth.label()));
+    }
+    if let Some(region) = &options.region {
+        fields.insert("region".into(), json!(region));
+    }
+    if let Some(max_tokens) = options.max_tokens {
+        fields.insert("max_tokens".into(), json!(max_tokens));
+    }
+    if let Some(prompt_cache) = options.prompt_cache {
+        fields.insert("prompt_cache".into(), json!(prompt_cache));
+    }
+    if let Some(num_ctx) = options.num_ctx {
+        fields.insert("num_ctx".into(), json!(num_ctx));
+    }
+    if let Some(keep_alive) = &options.keep_alive {
+        fields.insert("keep_alive".into(), json!(keep_alive));
     }
 }
 
@@ -499,7 +736,8 @@ pub fn cache_needs_refresh() -> bool {
 /// previously cached models. Returns `(refreshed_endpoints, total_cached_models)`.
 pub async fn refresh_cached_models() -> Result<(usize, usize)> {
     let config = load()?;
-    let mut targets: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
+    let mut targets: BTreeMap<String, (String, Option<String>, bool, Api, Options)> =
+        BTreeMap::new();
     for profile in config.profiles.values() {
         let key = match &profile.credential {
             None => None,
@@ -508,16 +746,30 @@ pub async fn refresh_cached_models() -> Result<(usize, usize)> {
                 _ => continue,
             },
         };
-        let endpoint = cache_scope(&profile.base_url, key.as_deref());
-        targets.insert(endpoint, (profile.base_url.clone(), key, profile.no_proxy));
+        let api = profile.api_for(&profile.model);
+        // A native protocol that needs a key the profile lacks is not asked at all.
+        let Some(endpoint) = scope(api, &profile.base_url, key.as_deref(), &profile.options) else {
+            continue;
+        };
+        targets.insert(
+            endpoint,
+            (
+                profile.base_url.clone(),
+                key,
+                profile.no_proxy,
+                api,
+                profile.options.clone(),
+            ),
+        );
     }
     let mut refreshed = 0usize;
-    for (endpoint, (base_url, key, no_proxy)) in &targets {
+    for (endpoint, (base_url, key, no_proxy, api, options)) in &targets {
         if let Ok((models, adopted)) =
-            Model::discover_models(base_url, key.as_deref(), *no_proxy).await
+            Model::discover_with(*api, base_url, key.as_deref(), *no_proxy, options).await
             && !models.is_empty()
         {
-            let v1 = adopted == format!("{}/v1", crate::model::normalize_base(base_url));
+            let v1 = api.legacy_codec()
+                && adopted == format!("{}/v1", crate::model::normalize_base(base_url));
             save_cached_models(endpoint, &models, v1)?;
             refreshed += 1;
         }
@@ -703,14 +955,6 @@ pub(crate) fn reasoning_model(name: &str) -> bool {
     .any(|family| name.contains(family))
 }
 
-/// Whether a model is spoken to over the Responses API by default.
-pub(crate) fn responses_model(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["gpt-5", "gpt-6", "o3", "o4", "codex"]
-        .iter()
-        .any(|family| name.contains(family))
-}
-
 /// Variables a configured `env` may never set: the ones the shell, hook and MCP spawn
 /// paths set themselves (or Lyon reads to start), so a profile cannot redirect `PATH`,
 /// `HOME` or the temp directory the sandbox chose; `LYON_*` and the profiles' credential
@@ -735,6 +979,19 @@ const RESERVED_ENV: &[&str] = &[
     "TMPDIR",
     "PYTHONUTF8",
     "PYTHONIOENCODING",
+    // The native providers' credentials and the AWS region: a profile `env` never
+    // redirects which key or region a request is signed with.
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
 ];
 
 type ChildEnv = Vec<(String, String)>;
@@ -1003,8 +1260,15 @@ pub(crate) async fn probe_vision() -> Result<Vec<Value>> {
                 }
                 Err(_) => {
                     // Invalidate previous evidence even when the profile cannot authenticate.
-                    let mut model = Model::configure(&profile.base_url, None, &profile.model,
-                        profile.no_proxy, profile.api_for(&profile.model))?;
+                    let api = profile.api_for(&profile.model);
+                    let mut model = Model::configure_with(
+                        &profile.base_url,
+                        None,
+                        &profile.model,
+                        profile.no_proxy,
+                        api,
+                        profile.options.clone().retain(api)?,
+                    )?;
                     model.profile = Some(name.clone());
                     (model, Status::Error)
                 }
@@ -1013,7 +1277,7 @@ pub(crate) async fn probe_vision() -> Result<Vec<Value>> {
             let actual = model.effective_api();
             if actual != configured {
                 updates.push((model.vision_id(), Status::Unknown));
-                model.set_api(actual);
+                model.set_api(actual)?;
             }
             updates.push((model.vision_id(), status));
             let row = json!({
@@ -1063,6 +1327,8 @@ pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
         let model = profile.model.clone();
         let base_url = profile.base_url.clone();
         let no_proxy = profile.no_proxy;
+        let api = profile.api_for(&model);
+        let options = profile.options.clone();
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -1073,8 +1339,18 @@ pub async fn probe_profiles() -> Result<Vec<ProbeResult>> {
             let started = Instant::now();
             let (status, http, detail) = match &key {
                 Some(Err(refusal)) => (ProbeStatus::Auth, None, refusal.to_string()),
-                Some(Ok(key)) => probe_endpoint(&base_url, Some(key.as_str()), no_proxy, &model).await,
-                None => probe_endpoint(&base_url, None, no_proxy, &model).await,
+                Some(Ok(key)) => {
+                    probe_endpoint(
+                        &base_url,
+                        Some(key.as_str()),
+                        no_proxy,
+                        &model,
+                        api,
+                        &options,
+                    )
+                    .await
+                }
+                None => probe_endpoint(&base_url, None, no_proxy, &model, api, &options).await,
             };
             ProbeResult {
                 target,
@@ -1101,9 +1377,25 @@ async fn probe_endpoint(
     key: Option<&str>,
     no_proxy: bool,
     model: &str,
+    api: Api,
+    options: &Options,
 ) -> (ProbeStatus, Option<u16>, String) {
-    match tokio::time::timeout(PROBE_TIMEOUT, Model::list_models(base, key, no_proxy)).await {
-        Ok(Ok(models)) => {
+    // A protocol without a listing is never asked: no control-plane or OpenAI call
+    // stands in for it.
+    if !api.listable() {
+        return (
+            ProbeStatus::Other,
+            None,
+            crate::t!("此协议不支持模型列表，请手动填写模型 ID").to_owned(),
+        );
+    }
+    match tokio::time::timeout(
+        PROBE_TIMEOUT,
+        Model::discover_with(api, base, key, no_proxy, options),
+    )
+    .await
+    {
+        Ok(Ok((models, _))) => {
             if models.iter().any(|id| id == model) {
                 (ProbeStatus::Ok, None, format!("{} models listed", models.len()))
             } else {
@@ -1256,20 +1548,81 @@ fn edit(name: &str, change: impl FnOnce(&mut Config, &str) -> Result<()>) -> Res
     write(&path, &config.bytes()?)
 }
 
+/// The preset's own protocol with default tuning: what the tests of the legacy presets
+/// start from. The wizard itself always goes through `prepare_native`.
+#[cfg(test)]
 pub fn prepare(provider: &'static Provider, base: &str, input: &str) -> Result<Pending> {
-    prepare_with(provider, base, input, credential)
+    prepare_native(
+        provider,
+        base,
+        input,
+        provider.api.unwrap_or(Api::Chat),
+        Options::default(),
+    )
 }
 
+/// `prepare` with the credential resolver the tests control.
+#[cfg(test)]
 fn prepare_with(
     provider: &'static Provider,
     base: &str,
     input: &str,
     credential: impl Fn(&str) -> Result<String>,
 ) -> Result<Pending> {
+    prepare_with_options(
+        provider,
+        base,
+        input,
+        credential,
+        provider.api,
+        Options::default(),
+    )
+}
+
+/// `prepare` with the protocol the wizard settled on and the tuning it collected: a
+/// native preset pins its protocol, `custom-native` pins the chosen one, and a preset
+/// that stays auto saves nothing, whatever the address looks like.
+pub fn prepare_native(
+    provider: &'static Provider,
+    base: &str,
+    input: &str,
+    api: Api,
+    options: Options,
+) -> Result<Pending> {
+    let pinned = (provider.api.is_some() || provider.id == "custom-native").then_some(api);
+    prepare_with_options(provider, base, input, credential, pinned, options)
+}
+
+fn prepare_with_options(
+    provider: &'static Provider,
+    base: &str,
+    input: &str,
+    credential: impl Fn(&str) -> Result<String>,
+    pinned: Option<Api>,
+    options: Options,
+) -> Result<Pending> {
     let base_url = normalize_base(provider, base)?;
+    let api = pinned.unwrap_or(Api::Chat);
+    let options = options.retain(api)?;
+    // The placeholder key checks the route; SigV4 never carries one.
+    let placeholder = (wire::AuthMode::Sigv4 != wire::resolve_auth(api, &options))
+        .then(|| "validation".to_owned());
+    Model::configure_with(
+        &base_url,
+        placeholder,
+        "validation",
+        false,
+        api,
+        options.clone(),
+    )?;
     let input = input.trim();
+    // SigV4 signs with the ambient AWS credentials: a saved key is never lent to it.
     let secret = if input.is_empty() {
-        reusable(provider, &base_url)?
+        if wire::resolve_auth(api, &options) == wire::AuthMode::Sigv4 {
+            None
+        } else {
+            reusable(provider, &base_url)?
+        }
     } else if let Some(name) = input.strip_prefix('$') {
         if !valid_env(name) {
             return Err("key input must be a literal key or $ENVIRONMENT_VARIABLE_NAME".into());
@@ -1284,16 +1637,27 @@ fn prepare_with(
         }
         Some(Secret::Key(input.to_owned()))
     };
-    Model::new(
-        &base_url,
-        secret.as_ref().map(|_| "validation".into()),
-        "validation",
-    )?;
+    // A literal key must also be a valid header for this route.
+    if let Some(key) = secret.as_ref().map(|_| "validation".to_owned())
+        && options.auth != Some(wire::AuthMode::Sigv4)
+    {
+        Model::configure_with(
+            &base_url,
+            Some(key),
+            "validation",
+            false,
+            api,
+            options.clone(),
+        )?;
+    }
     Ok(Pending {
         provider,
         base_url,
         secret,
-        api: None,
+        // Only an explicit selection is persisted; a preset that stays auto lets the
+        // address and the model decide at run time.
+        api: pinned,
+        options,
         discovered: Vec::new(),
     })
 }
@@ -1312,7 +1676,15 @@ fn normalize_base(provider: &Provider, base: &str) -> Result<String> {
 fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
     let config = load()?;
     Ok(config.profiles.iter().find_map(|(name, profile)| {
-        if profile.base_url.trim_end_matches('/') != base_url
+        // A key is lent only within the same protocol family, so a native preset
+        // never picks up what a compatible endpoint at the same address saved.
+        let same_family = match (provider.api, profile.api) {
+            (None, None) => true,
+            (Some(preset), Some(saved)) => preset == saved,
+            _ => false,
+        };
+        if !same_family
+            || profile.base_url.trim_end_matches('/') != base_url
             || !(name == provider.id
                 || name
                     .strip_prefix(provider.id)
@@ -1329,6 +1701,14 @@ fn reusable(provider: &Provider, base_url: &str) -> Result<Option<Secret>> {
 }
 
 impl Pending {
+    /// The protocol the connection speaks: the preset's or chosen pin, else what
+    /// the address says.
+    pub fn api(&self) -> Api {
+        self.api.unwrap_or_else(|| {
+            reqwest::Url::parse(&self.base_url).map_or(Api::Chat, |url| Api::detect(&url, ""))
+        })
+    }
+
     /// The models of the endpoint; the base is kept as discovery adopted it, so a bare
     /// host whose models live under `/v1` is saved with that path.
     pub async fn list(&mut self) -> Result<Vec<String>> {
@@ -1344,8 +1724,14 @@ impl Pending {
                 Some(reference.as_str())
             }
         };
-        let (models, base) =
-            Model::discover_models(&self.base_url, key, self.provider.no_proxy).await?;
+        let (models, base) = Model::discover_with(
+            self.api(),
+            &self.base_url,
+            key,
+            self.provider.no_proxy,
+            &self.options,
+        )
+        .await?;
         self.base_url = base;
         self.discovered = models.clone();
         Ok(models)
@@ -1392,6 +1778,7 @@ impl Pending {
                 fallback: Vec::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
+                options: self.options.clone().retain(self.api.unwrap_or(Api::Chat))?,
             },
         );
         if config.default.is_none() {
@@ -1676,16 +2063,31 @@ impl Config {
             let fields = object(
                 value,
                 &[
-                    "base_url", "model", "key_env", "key_file", "no_proxy", "api", "effort", "fallback",
-                    "env", "tmpdir",
+                    "base_url",
+                    "model",
+                    "key_env",
+                    "key_file",
+                    "no_proxy",
+                    "api",
+                    "effort",
+                    "fallback",
+                    "env",
+                    "tmpdir",
+                    "api_version",
+                    "auth",
+                    "region",
+                    "max_tokens",
+                    "prompt_cache",
+                    "num_ctx",
+                    "keep_alive",
                 ],
             )?;
             let api = match fields.get("api") {
                 None => None,
-                Some(Value::String(s)) if s == "chat" => Some(Api::Chat),
-                Some(Value::String(s)) if s == "responses" => Some(Api::Responses),
-                Some(_) => return Err("profile api must be chat or responses".into()),
+                Some(Value::String(text)) => Some(Api::parse(text).ok_or(API_LABELS)?),
+                Some(_) => return Err(API_LABELS.into()),
             };
+            let options = parse_options(&fields, api)?;
             let base_url = fields
                 .get("base_url")
                 .and_then(Value::as_str)
@@ -1758,10 +2160,18 @@ impl Config {
             {
                 return Err("invalid profile endpoint or model".into());
             }
-            Model::new(
+            // The saved route must build: the pinned or detected protocol over this
+            // address, with the placeholder key any credential would be.
+            let resolved = api.unwrap_or_else(|| {
+                reqwest::Url::parse(base_url).map_or(Api::Chat, |url| Api::detect(&url, model))
+            });
+            Model::configure_with(
                 base_url,
                 credential.as_ref().map(|_| "validation".into()),
                 model,
+                no_proxy,
+                resolved,
+                options.clone(),
             )?;
             profiles.insert(
                 name.clone(),
@@ -1775,6 +2185,7 @@ impl Config {
                     fallback,
                     env: profile_env,
                     tmpdir: profile_tmpdir,
+                    options,
                 },
             );
         }
@@ -1816,14 +2227,9 @@ impl Config {
             fields.insert("base_url".into(), json!(profile.base_url));
             fields.insert("model".into(), json!(profile.model));
             if let Some(api) = profile.api {
-                fields.insert(
-                    "api".into(),
-                    json!(match api {
-                        Api::Chat => "chat",
-                        Api::Responses => "responses",
-                    }),
-                );
+                fields.insert("api".into(), json!(api.label()));
             }
+            put_options(&mut fields, &profile.options);
             if let Some(effort) = profile.effort {
                 fields.insert("effort".into(), json!(crate::label(effort)));
             }
@@ -1969,13 +2375,19 @@ impl Config {
         }
         let chosen_model = model_override.unwrap_or(&profile.model);
         let api = profile.api_for(chosen_model);
+        // Saved tuning for another protocol is ignored here; the credential family
+        // is not.
+        let options = profile.options.clone().retain(api)?;
         let mut base = crate::model::normalize_base(&profile.base_url);
-        if !self.metadata_only && reqwest::Url::parse(&base).is_ok_and(|url| url.path() == "/")
+        if api.legacy_codec()
+            && !self.metadata_only
+            && reqwest::Url::parse(&base).is_ok_and(|url| url.path() == "/")
             && discovered_v1(&base, key.as_deref())
         {
             base.push_str("/v1");
         }
-        let mut model = Model::configure(&base, key, chosen_model, profile.no_proxy, api)?;
+        let mut model =
+            Model::configure_with(&base, key, chosen_model, profile.no_proxy, api, options)?;
         model.profile = Some(name.to_owned());
         // The profile's own effort, else the preference, else what the model asks for.
         model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
@@ -2244,7 +2656,14 @@ mod tests {
                 "volcengine-ark",
                 "zhipu",
                 "openrouter",
+                "ollama-openai",
+                "anthropic",
+                "gemini",
+                "azure",
+                "azure-responses",
                 "ollama",
+                "bedrock",
+                "custom-native",
                 "custom"
             ]
         );
@@ -2257,6 +2676,13 @@ mod tests {
                 "https://open.bigmodel.cn/api/paas/v4",
                 "https://openrouter.ai/api/v1",
                 "http://127.0.0.1:11434/v1",
+                "https://api.anthropic.com/v1",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "",
+                "",
+                "http://127.0.0.1:11434",
+                "",
+                "",
                 "",
             ]
         );
@@ -2268,19 +2694,69 @@ mod tests {
                 "火山方舟",
                 "智谱 GLM",
                 "OpenRouter",
-                "Ollama 本地",
+                "Ollama（OpenAI 兼容）",
+                "Anthropic Messages",
+                "Google Gemini",
+                "Azure OpenAI Chat",
+                "Azure OpenAI Responses",
+                "Ollama 原生",
+                "AWS Bedrock Converse",
+                "自定义原生协议端点",
                 "自定义 OpenAI 兼容端点"
             ]
         );
+        // The OpenAI-compatible presets and the two custom entries stay auto; every
+        // native preset pins exactly one protocol, and `custom` stays last.
+        assert_eq!(
+            PROVIDERS
+                .iter()
+                .filter_map(|p| p.api.map(|api| (p.id, api)))
+                .collect::<Vec<_>>(),
+            [
+                ("anthropic", Api::Anthropic),
+                ("gemini", Api::Gemini),
+                ("azure", Api::Azure),
+                ("azure-responses", Api::AzureResponses),
+                ("ollama", Api::Ollama),
+                ("bedrock", Api::Bedrock),
+            ]
+        );
+        assert_eq!(PROVIDERS.last().unwrap().id, "custom");
+        for api in [
+            Api::Anthropic,
+            Api::Gemini,
+            Api::Azure,
+            Api::AzureResponses,
+            Api::Ollama,
+            Api::Bedrock,
+        ] {
+            assert_eq!(
+                super::provider(api).map(|p| p.api),
+                Some(Some(api)),
+                "{}",
+                api.label()
+            );
+        }
         assert!(PROVIDERS.iter().all(|p| !p.no_proxy));
         for provider in PROVIDERS {
             assert!(valid_name(provider.id), "{}", provider.id);
             if provider.base_url.is_empty() {
-                assert_eq!(provider.id, "custom");
+                assert!(matches!(
+                    provider.id,
+                    "azure" | "azure-responses" | "bedrock" | "custom-native" | "custom"
+                ));
                 continue;
             }
+            let api = provider.api.unwrap_or(Api::Chat);
             assert!(
-                Model::new(provider.base_url, Some("fixture".into()), "test").is_ok(),
+                Model::configure(
+                    provider.base_url,
+                    Some("fixture".into()),
+                    "test",
+                    false,
+                    api
+                )
+                .is_ok(),
                 "{}",
                 provider.id
             );
@@ -2526,6 +3002,7 @@ mod tests {
                 fallback: Vec::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
+                options: Options::default(),
             },
         );
         assert_eq!(edited.fresh_name("alpha"), "alpha-3");
@@ -2736,7 +3213,7 @@ mod tests {
             ("llama3", false, false),
         ] {
             assert_eq!(reasoning_model(name), reasoning, "{name}");
-            assert_eq!(responses_model(name), responses, "{name}");
+            assert_eq!(wire::responses_family(name), responses, "{name}");
         }
     }
 
@@ -3025,6 +3502,8 @@ mod tests {
             label: "Direct Gateway",
             base_url: "https://gateway.example.com/v1",
             no_proxy: true,
+            api: None,
+            key_env: &[],
         };
         let mut pending = prepare(
             &DIRECT_PROVIDER,
@@ -3368,6 +3847,8 @@ mod tests {
                     label: "Direct Gateway",
                     base_url: "https://gateway.example.com/v1",
                     no_proxy: true,
+                    api: None,
+                    key_env: &[],
                 };
                 prepare(&DIRECT_PROVIDER, "", "direct-fixture-key")
                     .unwrap()
@@ -3444,7 +3925,7 @@ mod tests {
                     .save("m2")
                     .unwrap();
                 assert_eq!(reused.profile.as_deref(), Some("openai-2"));
-                prepare(provider("ollama"), "", "")
+                prepare(provider("ollama-openai"), "", "")
                     .unwrap()
                     .save("m3")
                     .unwrap();
@@ -3460,7 +3941,7 @@ mod tests {
                     b"first-fixture-key"
                 );
                 assert_eq!(
-                    value["profiles"]["ollama"],
+                    value["profiles"]["ollama-openai"],
                     json!({"base_url":"http://127.0.0.1:11434/v1", "model":"m3"}),
                     "no saved key means unauthenticated"
                 );
@@ -3956,6 +4437,17 @@ mod tests {
                         "SHARED": "profile",
                         "ALPHA_KEY": "leaked",
                         "alpha_key": "leaked",
+                        "AWS_ACCESS_KEY_ID": "leaked",
+                        "aws_secret_access_key": "leaked",
+                        "AWS_SESSION_TOKEN": "leaked",
+                        "AWS_BEARER_TOKEN_BEDROCK": "leaked",
+                        "ANTHROPIC_API_KEY": "leaked",
+                        "GEMINI_API_KEY": "leaked",
+                        "GOOGLE_API_KEY": "leaked",
+                        "AZURE_OPENAI_API_KEY": "leaked",
+                        "OPENAI_API_KEY": "leaked",
+                        "LYON_API_KEY": "leaked",
+                        "AWS_REGION": "leaked",
                         "EDITOR": "{workspace}/bin/ed",
                         "TOOLS": "~/tools",
                         "PLAIN": "as-is"
@@ -3999,7 +4491,12 @@ mod tests {
         for name in ["TMPDIR", "TMP", "TEMP"] {
             assert_eq!(get(&alpha, name), Some(alpha_tmp.as_str()));
         }
-        for refused in ["PATH", "path", "LYON_RUST_MODEL", "ALPHA_KEY", "alpha_key", "HOME"] {
+        for refused in [
+            "PATH", "path", "LYON_RUST_MODEL", "ALPHA_KEY", "alpha_key", "HOME", "LYON_API_KEY",
+            "AWS_ACCESS_KEY_ID", "aws_secret_access_key", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_REGION", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+            "AZURE_OPENAI_API_KEY", "OPENAI_API_KEY",
+        ] {
             assert!(!alpha.contains_key(refused), "{refused} must not be injected");
         }
 
@@ -4172,5 +4669,158 @@ mod tests {
         std::fs::write(&path, b"{\"alpha\": {\"model\": \"a\", \"status\": \"fine\", \"probed_at\": 1}, \"beta\": {\"model\": 2}}").unwrap();
         assert!(load_probe_cache_at(&path).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// R48 §2 (Erratum 4): the native protocols' profile fields parse into the tuning,
+    /// are written back as the same fields, and refuse what a protocol would not send.
+    #[test]
+    fn r48_profile_fields_parse_round_trip_and_refuse_bad_values() {
+        let config = parse(json!({"profiles": {
+            "azure": {"base_url": "https://res.openai.azure.com", "model": "gpt-4o", "key_env": "AZURE_KEY",
+                      "api": "azure", "api_version": "2024-10-21", "auth": "bearer"},
+            "claude": {"base_url": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-5", "key_env": "ANTHROPIC_API_KEY",
+                       "api": "anthropic", "max_tokens": 12000, "prompt_cache": true},
+            "local": {"base_url": "http://127.0.0.1:11434", "model": "llama3", "api": "ollama",
+                      "num_ctx": 8192, "keep_alive": "10m"},
+            "aws": {"base_url": "https://bedrock-runtime.us-east-1.amazonaws.com", "model": "anthropic.claude-3-5-sonnet-20240620-v1:0",
+                    "api": "bedrock", "auth": "sigv4", "region": "us-east-1"},
+            "plain": {"base_url": "https://example.invalid/v1", "model": "gpt-4o", "key_env": "KEY"}
+        }}))
+        .unwrap();
+        let tuning = |name: &str| config.profiles[name].options.clone();
+        let azure = tuning("azure");
+        assert_eq!(
+            (azure.api_version.as_deref(), azure.auth),
+            (Some("2024-10-21"), Some(wire::AuthMode::Bearer))
+        );
+        let claude = tuning("claude");
+        assert_eq!(
+            (claude.max_tokens, claude.prompt_cache),
+            (Some(12000), Some(true))
+        );
+        let local = tuning("local");
+        assert_eq!(
+            (local.num_ctx, local.keep_alive.as_deref()),
+            (Some(8192), Some("10m"))
+        );
+        let aws = tuning("aws");
+        assert_eq!(
+            (aws.auth, aws.region.as_deref()),
+            (Some(wire::AuthMode::Sigv4), Some("us-east-1"))
+        );
+        assert_eq!(tuning("plain"), Options::default());
+        // Written back as the same fields, and nothing for an untouched one.
+        let value = config.to_value();
+        assert_eq!(value["profiles"]["azure"]["api_version"], "2024-10-21");
+        assert_eq!(value["profiles"]["azure"]["auth"], "bearer");
+        assert_eq!(value["profiles"]["claude"]["max_tokens"], 12000);
+        assert_eq!(value["profiles"]["claude"]["prompt_cache"], true);
+        assert_eq!(value["profiles"]["local"]["num_ctx"], 8192);
+        assert_eq!(value["profiles"]["local"]["keep_alive"], "10m");
+        assert_eq!(value["profiles"]["aws"]["auth"], "sigv4");
+        assert_eq!(value["profiles"]["aws"]["region"], "us-east-1");
+        assert_eq!(value["profiles"]["plain"].as_object().unwrap().len(), 3);
+        // Every field's fixed text; the value itself is never echoed.
+        for (field, text) in [
+            (json!({"api": "claude"}), API_LABELS),
+            (json!({"api": "auto"}), API_LABELS),
+            (
+                json!({"api_version": "2024-02-30"}),
+                "profile api_version must be a date like 2024-10-21, optionally -preview",
+            ),
+            (
+                json!({"auth": "auto"}),
+                "profile auth must be api-key, bearer or sigv4",
+            ),
+            (
+                json!({"auth": "oauth2"}),
+                "profile auth must be api-key, bearer or sigv4",
+            ),
+            (
+                json!({"region": "us east 1"}),
+                "profile region must be an AWS region like us-east-1",
+            ),
+            (
+                json!({"max_tokens": 0}),
+                "profile max_tokens must be an integer between 1 and 1048576",
+            ),
+            (
+                json!({"prompt_cache": "yes"}),
+                "profile prompt_cache must be a boolean",
+            ),
+            (
+                json!({"num_ctx": 0}),
+                "profile num_ctx must be an integer between 1 and 2147483647",
+            ),
+            (
+                json!({"keep_alive": "10x"}),
+                "profile keep_alive must be 0, -1, or a positive number with s, m or h",
+            ),
+            (
+                json!({"temperature": 0.7}),
+                "unsupported profiles configuration field; store credentials in key_env or key_file only",
+            ),
+        ] {
+            let mut profile = json!({"base_url": "https://example.invalid/v1", "model": "m"});
+            for (key, value) in field.as_object().unwrap() {
+                profile[key] = value.clone();
+            }
+            assert_eq!(
+                parse(json!({"profiles": {"p": profile}}))
+                    .err()
+                    .expect("refused")
+                    .to_string(),
+                text,
+                "{field}"
+            );
+        }
+        // Tuning of another protocol is refused under a pin, and dropped without one.
+        let error = parse(
+            json!({"profiles": {"p": {"base_url": "https://example.invalid/v1", "model": "m",
+            "api": "anthropic", "num_ctx": 8192}}}),
+        )
+        .err()
+        .expect("refused under a pin")
+        .to_string();
+        assert_eq!(
+            error,
+            "profile num_ctx does not apply to the anthropic protocol; configure a separate profile"
+        );
+        let unpinned = parse(json!({"profiles": {"p": {"base_url": "https://example.invalid/v1", "model": "m", "num_ctx": 8192}}})).unwrap();
+        assert_eq!(unpinned.profiles["p"].options.num_ctx, Some(8192));
+    }
+
+    /// R48 §2: a pinned profile speaks its pin; an unpinned one speaks what its address
+    /// and model say, re-evaluated for every model.
+    #[test]
+    fn r48_profile_api_follows_the_pin_then_the_address_and_model() {
+        let profile = |fields: Value| {
+            let mut fields = fields;
+            fields["base_url"] = json!("https://example.invalid/v1");
+            fields["model"] = json!("gpt-4o");
+            let mut config = parse(json!({"profiles": {"p": fields}})).unwrap();
+            config.profiles.remove("p").unwrap()
+        };
+        let auto = profile(json!({}));
+        assert_eq!(auto.api_for("gpt-5"), Api::Responses);
+        assert_eq!(auto.api_for("claude-sonnet-4-5"), Api::Chat);
+        assert_eq!(auto.api_for("gpt-4o"), Api::Chat);
+        let pinned = profile(json!({"api": "anthropic"}));
+        assert_eq!(pinned.api_for("gpt-5"), Api::Anthropic);
+        assert_eq!(pinned.api_for("llama3"), Api::Anthropic);
+        assert_eq!(
+            profile(json!({"api": "chat"})).api_for("gpt-5"),
+            Api::Chat,
+            "a pin beats the model family"
+        );
+        let mut address = auto;
+        address.base_url = "https://api.anthropic.com/v1".into();
+        assert_eq!(address.api_for("gpt-5"), Api::Anthropic);
+        address.base_url = "http://127.0.0.1:11434/api".into();
+        assert_eq!(address.api_for("gpt-5"), Api::Ollama);
+        address.base_url = "https://res.openai.azure.com".into();
+        assert_eq!(address.api_for("gpt-5"), Api::AzureResponses);
+        address.base_url = "not a url".into();
+        assert_eq!(address.api_for("gpt-5"), Api::Chat);
     }
 }

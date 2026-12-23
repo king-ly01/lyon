@@ -1,11 +1,74 @@
 # [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/king-ly01/lyon/main/install.ps1 | iex
+# Offline: .\install.ps1 .\lyon-windows-x86_64.zip   (or $env:LYON_FILE = path, or a bare lyon.exe)
+param([string]$File = '')
 & {
     $ErrorActionPreference = 'Stop'
+    # Positional file (.\install.ps1 .\x.zip), then LYON_FILE; $args covers `iex` callers.
+    $File = if ($File) { $File } elseif ($env:LYON_FILE) { $env:LYON_FILE } elseif ($args -and $args[0]) { $args[0] } else { '' }
     $version = if ($env:LYON_VERSION) { $env:LYON_VERSION } else { 'latest' }
     $base = if ($env:LYON_BASE_URL) { $env:LYON_BASE_URL } elseif ($env:LYON_MIRROR) { $env:LYON_MIRROR } else { 'https://github.com/king-ly01/lyon' }
     $installDir = if ($env:LYON_INSTALL_DIR) { $env:LYON_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($installDir)
     if ($installDir.Contains(';')) { throw 'Install directory cannot contain a semicolon' }
+    if ($File) {
+        if (Test-Path -LiteralPath $File -PathType Container) {
+            $File = @(Get-ChildItem -LiteralPath $File -File | Where-Object { $_.Name -match '^lyon-.*\.(zip|exe)$' }) | Select-Object -First 1 -ExpandProperty FullName
+        }
+        if (!$File -or !(Test-Path -LiteralPath $File -PathType Leaf)) { throw "No such file: $File" }
+        $File = (Get-Item -LiteralPath $File).FullName
+        $sums = Join-Path (Split-Path -Parent $File) 'SHA256SUMS'
+        if (Test-Path -LiteralPath $sums) {
+            $name = Split-Path -Leaf $File
+            $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($name) + '$'
+            $hashes = @(foreach ($line in [IO.File]::ReadAllLines($sums)) { if ($line -cmatch $pattern) { $Matches[1] } })
+            if ($hashes.Count -ne 1 -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $hashes[0]) {
+                throw "Missing, ambiguous or mismatched SHA-256 for $name"
+            }
+        }
+        [IO.Directory]::CreateDirectory($installDir) | Out-Null
+        $exe = Join-Path $installDir 'lyon.exe'
+        $stage = Join-Path $installDir "lyon-$([guid]::NewGuid()).exe"
+        if ($File -match '\.zip$') {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($File)
+            try {
+                if ($zip.Entries.Count -ne 1) { throw 'Expected exactly one regular lyon.exe in the ZIP' }
+                $entry = $zip.Entries[0]
+                if ($entry.FullName -cne 'lyon.exe' -or !$entry.Length -or
+                    ($entry.ExternalAttributes -band 0x410) -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -notin 0,0x8000) {
+                    throw 'Expected exactly one regular lyon.exe in the ZIP'
+                }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $stage)
+            } finally { $zip.Dispose() }
+        } else {
+            $bytes = [IO.File]::ReadAllBytes($File)
+            if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw 'Expected a lyon.exe executable or .zip archive' }
+            [IO.File]::WriteAllBytes($stage, $bytes)
+        }
+        try {
+            if ([IO.File]::Exists($exe)) {
+                try { [IO.File]::Replace($stage, $exe, [System.Management.Automation.Language.NullString]::Value) }
+                catch [IO.IOException], [UnauthorizedAccessException] {
+                    $old = "$exe.old-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+                    [IO.File]::Move($exe, $old)
+                    try { [IO.File]::Move($stage, $exe) }
+                    catch { [IO.File]::Move($old, $exe); throw }
+                }
+            } else { [IO.File]::Move($stage, $exe) }
+        } finally { if (Test-Path -LiteralPath $stage) { [IO.File]::Delete($stage) } }
+        foreach ($scope in 'User','Process') {
+            $path = [Environment]::GetEnvironmentVariable('Path', $scope)
+            $dirs = $path -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\') }
+            if ($dirs -notcontains $installDir.TrimEnd('\')) {
+                $newPath = if ($path) { "$path;$installDir" } else { $installDir }
+                [Environment]::SetEnvironmentVariable('Path', $newPath, $scope)
+            }
+        }
+        Write-Host "Installed $exe"
+        & $exe --version
+        if ($LASTEXITCODE -ne 0) { throw 'lyon --version failed' }
+        return
+    }
     # HTTPS anywhere, or plain HTTP to this machine only; a host, and nothing before it.
     function Test-SafeUri([uri]$candidate) {
         $candidate.IsAbsoluteUri -and $candidate.Host -and !$candidate.UserInfo -and

@@ -94,18 +94,133 @@ enum Output {
     StreamJson,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+/// The `--api` / `LYON_API` selector: the eight protocols, plus `auto`, which detects
+/// from the endpoint and model and bypasses every lower selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ApiMode {
     Chat,
     Responses,
+    Anthropic,
+    Gemini,
+    Azure,
+    AzureResponses,
+    Ollama,
+    Bedrock,
+    Auto,
 }
 
-impl From<ApiMode> for model::Api {
-    fn from(mode: ApiMode) -> Self {
-        match mode {
-            ApiMode::Chat => Self::Chat,
-            ApiMode::Responses => Self::Responses,
+impl ApiMode {
+    /// The protocol this selector pins; `None` for `auto`.
+    fn api(self) -> Option<model::Api> {
+        match self {
+            Self::Chat => Some(model::Api::Chat),
+            Self::Responses => Some(model::Api::Responses),
+            Self::Anthropic => Some(model::Api::Anthropic),
+            Self::Gemini => Some(model::Api::Gemini),
+            Self::Azure => Some(model::Api::Azure),
+            Self::AzureResponses => Some(model::Api::AzureResponses),
+            Self::Ollama => Some(model::Api::Ollama),
+            Self::Bedrock => Some(model::Api::Bedrock),
+            Self::Auto => None,
         }
+    }
+
+    /// `LYON_API`: unset or blank means absent; anything else is one of the labels.
+    fn from_env() -> Result<Option<Self>> {
+        let Ok(raw) = std::env::var("LYON_API") else {
+            return Ok(None);
+        };
+        let text = raw.trim().to_ascii_lowercase();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        for mode in Self::value_variants() {
+            if mode
+                .to_possible_value()
+                .is_some_and(|value| value.get_name() == text)
+            {
+                return Ok(Some(*mode));
+            }
+        }
+        Err(API_LABELS_ENV.into())
+    }
+}
+
+/// The fixed text an invalid protocol selector fails with; never the input.
+const API_LABELS_ENV: &str = "--api and LYON_API must be chat, responses, anthropic, gemini, azure, azure-responses, ollama, bedrock or auto";
+
+/// What the command line and the `LYON_*` environment pin for the main model. The
+/// selectors apply to the startup selection, to every later switch and to
+/// same-profile fallbacks; the review and vision models keep their own settings.
+#[derive(Clone, Default)]
+pub(crate) struct Overrides {
+    api: Option<ApiMode>,
+    api_version: Option<String>,
+    aws_region: Option<String>,
+    env_api: Option<ApiMode>,
+    env_version: Option<String>,
+    env_region: Option<String>,
+}
+
+impl Overrides {
+    fn collect(args: &Args) -> Result<Self> {
+        let present = |value: String| (!value.trim().is_empty()).then_some(value);
+        Ok(Self {
+            api: args.api,
+            api_version: args.api_version.clone(),
+            aws_region: args.aws_region.clone(),
+            env_api: ApiMode::from_env()?,
+            env_version: std::env::var("LYON_API_VERSION").ok().and_then(present),
+            env_region: ["LYON_AWS_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]
+                .iter()
+                .find_map(|name| std::env::var(name).ok().and_then(present)),
+        })
+    }
+
+    /// The native protocol the selectors pin, for direct mode without a profile.
+    fn native(&self) -> Option<model::Api> {
+        match self.api.or(self.env_api) {
+            Some(mode) if !matches!(mode, ApiMode::Chat | ApiMode::Responses | ApiMode::Auto) => {
+                mode.api()
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies the selectors to `model`: the protocol first (`--api` over `LYON_API`
+    /// over a profile's own pin, `auto` re-detecting over anything unpinned), then the
+    /// version and region the resulting protocol takes. Ambient values only apply to
+    /// the protocols that use them; an explicit flag on any other protocol is refused.
+    fn apply(&self, model: &mut model::Model, pinned: bool) -> Result<()> {
+        let selected = match self.api {
+            Some(mode) => Some(mode),
+            None if pinned => None,
+            None => self.env_api,
+        };
+        let api = match selected {
+            Some(ApiMode::Auto) => model.auto_api(),
+            Some(mode) => mode.api().expect("auto handled above"),
+            None => model.api,
+        };
+        let mut options = model.options().clone();
+        if let Some(version) = &self.api_version {
+            options = options.override_version(api, Some(version.clone()))?;
+        } else if matches!(api, model::Api::Azure | model::Api::AzureResponses)
+            && let Some(version) = &self.env_version
+        {
+            options.api_version = Some(version.clone());
+        }
+        if let Some(region) = &self.aws_region {
+            options = options.override_region(api, Some(region.clone()))?;
+        } else if api == model::Api::Bedrock
+            && options.region.is_none()
+            && let Some(region) = &self.env_region
+        {
+            options.region = Some(region.clone());
+        }
+        options.validate()?;
+        *model = model.reconfigure(api, options)?;
+        Ok(())
     }
 }
 
@@ -115,7 +230,7 @@ pub(crate) fn label<T: ValueEnum>(v: T) -> String {
 
 #[derive(Clone)]
 struct Settings {
-    api_override: Option<model::Api>,
+    overrides: Overrides,
     local: bool,
     /// The effective permissions: the default under the global and project files and `permission_cli`.
     permissions: permissions::Permissions,
@@ -211,9 +326,8 @@ impl Settings {
 }
 
 fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
-    if let Some(api) = chat.settings.api_override {
-        model.set_api(api);
-    }
+    let pinned = model.profile.as_deref().is_some_and(profiles::pins_api);
+    chat.settings.overrides.apply(&mut model, pinned)?;
     let name = model.name.clone();
     // The effort belongs to the model: a profile brings its own, found when it was
     // resolved, so switching is also switching back to what that profile asks for.
@@ -360,9 +474,15 @@ struct Args {
     /// 仅限 -p：引擎验证结果不是 PASS 时以状态码 1 退出
     #[arg(long, requires = "single_prompt", conflicts_with = "list_models")]
     strict_verify: bool,
-    /// API 协议模式（chat 或 responses），覆盖默认或配置文件设置
+    /// API 协议：chat、responses、anthropic、gemini、azure、azure-responses、ollama、bedrock，或 auto 按端点与模型检测；覆盖配置文件与 LYON_API
     #[arg(long, value_enum)]
     api: Option<ApiMode>,
+    /// Azure API 版本（YYYY-MM-DD，可带 -preview），仅限 azure / azure-responses；覆盖 LYON_API_VERSION 与配置文件
+    #[arg(long)]
+    api_version: Option<String>,
+    /// AWS 区域（如 us-east-1），仅限 bedrock；覆盖配置文件与 AWS_REGION
+    #[arg(long)]
+    aws_region: Option<String>,
     /// 独立会话库路径，不能使用旧版数据库
     #[arg(long, env = "LYON_RUST_STORE")]
     store: Option<PathBuf>,
@@ -456,7 +576,9 @@ impl clap::Parser for Args {
     {
         use clap::error::ErrorKind::ArgumentConflict;
         let mut command = <Self as clap::CommandFactory>::command();
-        let mut matches = command.try_get_matches_from_mut(itr)?;
+        let mut matches = command
+            .try_get_matches_from_mut(itr)
+            .map_err(|error| fixed_selector_error(error, &mut command))?;
         #[cfg(target_os = "linux")]
         let run_control = matches.contains_id("run_control");
         #[cfg(not(target_os = "linux"))]
@@ -473,11 +595,28 @@ impl clap::Parser for Args {
                 return Err(command.error(ArgumentConflict, format!("the subcommand '{name}' cannot be combined with another action")));
             }
         }
-        <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches).map_err(|error| error.format(&mut command))
+        <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .map_err(|error| fixed_selector_error(error, &mut command))
+            .map_err(|error| error.format(&mut command))
     }
 }
 
+/// clap's own invalid-value text quotes the input; a protocol selector fails with
+/// fixed text instead.
+fn fixed_selector_error(error: clap::Error, command: &mut clap::Command) -> clap::Error {
+    use clap::error::ContextKind::InvalidArg;
+    use clap::error::ContextValue::String;
+    if error.kind() == clap::error::ErrorKind::InvalidValue
+        && matches!(error.get(InvalidArg), Some(String(arg)) if arg == "--api")
+    {
+        return clap::Error::raw(clap::error::ErrorKind::InvalidValue, API_LABELS_ENV)
+            .with_cmd(command);
+    }
+    error
+}
+
 fn selected_model(args: &Args) -> Result<Option<model::Model>> {
+    let overrides = Overrides::collect(args)?;
     let mut selected = if let Some(profile) = &args.profile {
         let mut model = profiles::selection(args.runtime_info)?.selected(profile, args.model.as_deref())?;
         if let Some(base) = &args.base_url {
@@ -487,9 +626,24 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
     } else {
         match (&args.base_url, &args.model) {
             (Some(base), Some(name)) => {
-                let key = if args.runtime_info { None } else { std::env::var("LYON_RUST_API_KEY").ok() };
-                let mut model = model::Model::new(base, key, name)?;
+                let native = overrides.native();
+                let key = direct_key(native, base, args.runtime_info);
+                // Without a pinned native protocol, direct mode stays the legacy Chat
+                // default whatever the model is called; `auto` detects below.
+                let mut model = match native {
+                    Some(api) => model::Model::configure(base, key, name, false, api)?,
+                    None => model::Model::new(base, key, name)?,
+                };
                 // Without a profile the saved preference is the only thing above the default.
+                model.effort = profiles::preference().unwrap_or(Effort::None);
+                Some(model)
+            }
+            // A native protocol without an address or a profile of that name: the
+            // preset root where one is defined.
+            (None, Some(name)) if overrides.native().is_some() && !profiles::is_profile(name) => {
+                let api = overrides.native().expect("checked above");
+                let (base, key) = native_direct(api, &overrides, args.runtime_info)?;
+                let mut model = model::Model::configure(&base, key, name, false, api)?;
                 model.effort = profiles::preference().unwrap_or(Effort::None);
                 Some(model)
             }
@@ -498,10 +652,60 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
             _ => return Err(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL").into()),
         }
     };
-    if let (Some(model), Some(api)) = (&mut selected, args.api) {
-        model.set_api(api.into());
+    if let Some(model) = &mut selected {
+        let pinned = model.profile.as_deref().is_some_and(profiles::pins_api);
+        overrides.apply(model, pinned)?;
     }
     Ok(selected)
+}
+
+/// The key of a direct selection: the product variable, else the native preset's own
+/// variable, and only when the address is that preset's own origin.
+fn direct_key(api: Option<model::Api>, base: &str, runtime_info: bool) -> Option<String> {
+    if runtime_info {
+        return None;
+    }
+    let present = |key: String| (!key.is_empty()).then_some(key);
+    if let Some(key) = std::env::var("LYON_RUST_API_KEY").ok().and_then(present) {
+        return Some(key);
+    }
+    let host = |url: &str| {
+        reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+    };
+    let preset = profiles::provider(api?)?;
+    if host(preset.base_url).is_some() && host(preset.base_url) == host(base) {
+        return preset
+            .key_env
+            .iter()
+            .find_map(|name| std::env::var(name).ok().and_then(present));
+    }
+    None
+}
+
+/// The root of a native direct selection that named no address: the preset root, or
+/// the regional runtime Bedrock derives from the region.
+fn native_direct(
+    api: model::Api,
+    overrides: &Overrides,
+    runtime_info: bool,
+) -> Result<(String, Option<String>)> {
+    if api == model::Api::Bedrock {
+        let region = overrides
+            .aws_region
+            .as_deref()
+            .or(overrides.env_region.as_deref())
+            .ok_or("--aws-region (or AWS_REGION) is required for the bedrock protocol without --base-url")?;
+        return Ok((model::wire::bedrock_root(region), None));
+    }
+    let preset = profiles::provider(api)
+        .filter(|preset| !preset.base_url.is_empty())
+        .ok_or("--base-url is required for the azure and azure-responses protocols")?;
+    Ok((
+        preset.base_url.to_owned(),
+        direct_key(Some(api), preset.base_url, runtime_info),
+    ))
 }
 
 fn selected_agent(name: &Option<String>) -> Result<Option<agents::Agent>> {
@@ -901,6 +1105,10 @@ fn runtime_json(
         _ => "PARTIAL",
     };
     let api = primary.map(|m| m.api.label());
+    // What the route asks for and how it authenticates; none of it is secret.
+    let api_version = primary.and_then(model::Model::api_version);
+    let region = primary.and_then(model::Model::region);
+    let auth = primary.map(model::Model::auth_mode);
     let mutable = |level: permissions::Level| if plan { "deny" } else { level.label() };
     let vision_model = options.vision.as_ref().or(primary);
     #[cfg(unix)]
@@ -912,6 +1120,9 @@ fn runtime_json(
         "model": primary.map(model::Model::diagnostic_name),
         "api": api,
         "protocol": api,
+        "api_version": api_version,
+        "region": region,
+        "auth": auth,
         "runtime": env!("CARGO_PKG_NAME"),
         "executor": env!("CARGO_PKG_NAME"),
         "shell": shell,
@@ -967,6 +1178,11 @@ fn run() -> Result<()> {
     platform::keep_host_pipes_private()?;
     crate::i18n::set(crate::i18n::startup());
     let mut args = Args::parse();
+    if let Some(cluster::Cluster::Install { dir }) = args.cluster.as_ref() {
+        let dir = dir.clone().unwrap_or_else(update::default_install_dir);
+        println!("{}", update::install(&dir)?);
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if args.list_runs {
         return detached::list();
@@ -1004,6 +1220,9 @@ fn run() -> Result<()> {
         args.runtime_info = true;
         return runtime_info(&args).map_err(|_| "无法读取运行配置，请检查模型、工作目录和权限设置".into());
     }
+    // Pinned before any `args` field moves out; an invalid `LYON_API` fails here with
+    // fixed text rather than at the first request.
+    let overrides = Overrides::collect(&args)?;
     telemetry::spawn_daily_ping();
     // A `-p` run cannot type `/models`, so its quota errors name the flags instead.
     model::set_print_mode(args.prompt.is_some());
@@ -1115,10 +1334,7 @@ fn run() -> Result<()> {
                     && args.base_url.is_none()
                     && args.model.is_none() =>
             {
-                eprintln!(
-                    "{}",
-                    crate::t!("默认配置不可用，请用 /models 切换或 /connect 重新接入。")
-                );
+                report_error(crate::t!("默认配置不可用，请用 /models 切换或 /connect 重新接入。"));
                 None
             }
             result => result?,
@@ -1143,8 +1359,9 @@ fn run() -> Result<()> {
             return Ok(());
         }
         model = terminal::preview(mode, None, color)?;
-        if let (Some(selected), Some(api)) = (&mut model, args.api) {
-            selected.set_api(api.into());
+        if let Some(selected) = &mut model {
+            let pinned = selected.profile.as_deref().is_some_and(profiles::pins_api);
+            Overrides::collect(&args)?.apply(selected, pinned)?;
         }
         if model.is_none() {
             return Ok(());
@@ -1240,10 +1457,7 @@ fn run() -> Result<()> {
         Ok(path) => match hooks::Hooks::load_with_plugins(path) {
             Ok(hooks) => hooks,
             Err(error) if hooks::through_linked_directory(path) => {
-                eprintln!(
-                    "{}",
-                    crate::t!("Lyon: {error}，本次运行不启用钩子", error = error)
-                );
+                report_error(&crate::t!("Lyon: {error}，本次运行不启用钩子", error = error));
                 hooks::Hooks::default()
             }
             Err(error) => return Err(error),
@@ -1252,7 +1466,7 @@ fn run() -> Result<()> {
     };
     let agent = selected_agent(&args.agent)?;
     let mut schedule = scheduler::Policy::load().unwrap_or_else(|error| {
-        eprintln!("Lyon: scheduler configuration unavailable: {error}; delegation disabled");
+        report_error(&format!("Lyon: scheduler configuration unavailable: {error}; delegation disabled"));
         scheduler::Policy { tasks: 0, ..scheduler::Policy::fixed(1) }
     });
     if let Some(n) = args.jobs {
@@ -1272,7 +1486,7 @@ fn run() -> Result<()> {
         args.execution
     };
     let settings = Settings {
-        api_override: args.api.map(Into::into),
+        overrides,
         local: args.batch.is_none(),
         permissions,
         session_policy: false,
@@ -1345,7 +1559,7 @@ fn run() -> Result<()> {
             args.fallback_model.as_deref(),
             &chat.settings.model,
             args.base_url.as_deref(),
-            args.api,
+            &chat.settings.overrides,
             args.effort,
         )?;
         let result = runtime
@@ -1404,7 +1618,7 @@ fn fallback_models(
     list: Option<&str>,
     primary: &model::Model,
     base_url: Option<&str>,
-    api: Option<ApiMode>,
+    overrides: &Overrides,
     effort: Option<Effort>,
 ) -> Result<Vec<model::Model>> {
     let resolved = match list {
@@ -1416,10 +1630,10 @@ fn fallback_models(
                 // Without a profile the main model came from `--base-url`: a bare id is
                 // another model on that address, under the same key and protocol.
                 profiles::resolve_fallback(primary, spec, || {
-                    let base = base_url.ok_or(crate::t!("请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL"))?;
-                    let mut model = model::Model::new(base, primary.key.clone(), spec)?;
-                    model.set_api(primary.api);
-                    Ok(model)
+                    let base = base_url.ok_or(crate::t!(
+                        "请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL"
+                    ))?;
+                    model::Model::configure(base, primary.key.clone(), spec, false, primary.api)
                 })
             })
             .collect::<Result<Vec<_>>>()?,
@@ -1428,16 +1642,15 @@ fn fallback_models(
             None => Vec::new(),
         },
     };
-    Ok(resolved
+    resolved
         .into_iter()
         .map(|mut model| {
-            if let Some(api) = api {
-                model.set_api(api.into());
-            }
+            let pinned = model.profile.as_deref().is_some_and(profiles::pins_api);
+            overrides.apply(&mut model, pinned)?;
             model.effort = startup_effort(effort, &model);
-            model
+            Ok(model)
         })
-        .collect())
+        .collect()
 }
 
 fn fallback_vision<'a>(
@@ -1771,15 +1984,17 @@ async fn ask_turn(
                     }
                     progress::Event::ToolEnd { summary, ok, elapsed, .. } => {
                         let mark = if *ok { "ok" } else { "err" };
-                        let _ = writeln!(
-                            io::stderr(),
-                            "[lyon] {summary} ({mark} · {}ms)",
-                            elapsed.as_millis()
-                        );
+                        let line = format!("[lyon] {summary} ({mark} · {}ms)", elapsed.as_millis());
+                        if *ok {
+                            let _ = writeln!(io::stderr(), "{}", clean(&line));
+                        } else {
+                            report_error(&line);
+                        }
                         Ok(())
                     }
                     progress::Event::Thought(dur) if dur.as_millis() >= 500 => {
-                        let _ = writeln!(io::stderr(), "[lyon] Thought {:.1}s", dur.as_secs_f64());
+                        let label = format!("[lyon] Thought {:.1}s", dur.as_secs_f64());
+                        let _ = writeln!(io::stderr(), "{}", stderr_colors().thought(&label));
                         Ok(())
                     }
                     _ => continue,
@@ -2115,9 +2330,17 @@ fn main() {
         {
             return;
         }
-        eprintln!("Lyon: {}", clean(&error.to_string()));
+        report_error(&format!("Lyon: {error}"));
         std::process::exit(1);
     }
+}
+
+fn stderr_colors() -> render::ColorTier {
+    render::ColorTier::detect(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+}
+
+fn report_error(message: &str) {
+    let _ = writeln!(io::stderr(), "{}", stderr_colors().error(message));
 }
 
 #[cfg(test)]
@@ -2344,7 +2567,7 @@ mod tests {
         let mut other_path = model::Model::new("https://example.org/v2", None, "other-path")?;
         other_path.profile = primary.profile.clone();
         let mut responses = named("responses");
-        responses.set_api(model::Api::Responses);
+        responses.set_api(model::Api::Responses).unwrap();
         let chain = [
             other_profile, other_path, responses, named("unknown"), named("backup"),
             named("first"), named("second"),
@@ -2366,11 +2589,29 @@ mod tests {
     fn print_vision_requires_a_mismatch_and_never_overrides_explicit_vision() -> Result<()> {
         use vision::Status;
         let primary = model::Model::new("https://example.org/v1", None, "main")?;
-        let chain = fallback_models(Some("backup"), &primary, Some("https://example.org/v1"), None, None)?;
-        for status in [Status::Unknown, Status::Verified, Status::Timeout, Status::Error] {
-            assert!(fallback_vision(&primary, &chain, None, |model| {
-                if model.name == "main" { status } else { Status::Verified }
-            }).is_none());
+        let chain = fallback_models(
+            Some("backup"),
+            &primary,
+            Some("https://example.org/v1"),
+            &Overrides::default(),
+            None,
+        )?;
+        for status in [
+            Status::Unknown,
+            Status::Verified,
+            Status::Timeout,
+            Status::Error,
+        ] {
+            assert!(
+                fallback_vision(&primary, &chain, None, |model| {
+                    if model.name == "main" {
+                        status
+                    } else {
+                        Status::Verified
+                    }
+                })
+                .is_none()
+            );
         }
         let mut options = Verification {
             vision: None,
@@ -2791,7 +3032,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lyon-splash-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         let mut settings = Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: permissions::Permissions::default(),
             session_policy: false,
@@ -2881,5 +3122,222 @@ mod tests {
         assert!(some.starts_with("可用替代"));
         assert!(some.contains("alpha/a1, beta/b2"));
         assert!(some.contains("-m <模型>") && some.contains("--fallback-model"));
+    }
+
+    fn overrides(api: Option<ApiMode>, env_api: Option<ApiMode>) -> Overrides {
+        Overrides {
+            api,
+            api_version: None,
+            aws_region: None,
+            env_api,
+            env_version: None,
+            env_region: None,
+        }
+    }
+
+    fn protocol_model(base: &str, name: &str, api: model::Api) -> Result<model::Model> {
+        model::Model::configure_with(
+            base,
+            Some("k-fixture".to_owned()),
+            name,
+            true,
+            api,
+            model::wire::Options::default(),
+        )
+    }
+
+    /// R48 §2 (Erratum 1): `--api` over a profile's own pin over `LYON_API`; a profile
+    /// that stays auto speaks what its address and model say; `auto` re-detects over
+    /// every lower selector, and a model name never selects a native protocol.
+    #[test]
+    fn r48_api_selectors_follow_the_precedence_chain() -> Result<()> {
+        let generic = "https://example.invalid/v1";
+        // `--api` over the pin and the environment.
+        let mut m = protocol_model(generic, "claude-sonnet-4-5", model::Api::Anthropic)?;
+        overrides(Some(ApiMode::Gemini), Some(ApiMode::Ollama)).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Gemini);
+        // The pin over the environment.
+        let mut m = protocol_model(generic, "claude-sonnet-4-5", model::Api::Anthropic)?;
+        overrides(None, Some(ApiMode::Ollama)).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Anthropic);
+        // An unpinned profile: the environment over what detection decided.
+        let mut m = protocol_model(generic, "gpt-5", model::Api::Responses)?;
+        overrides(None, Some(ApiMode::Ollama)).apply(&mut m, false)?;
+        assert_eq!(m.api, model::Api::Ollama);
+        // Nothing set: the detection made at profile resolution stands.
+        let mut m = protocol_model(generic, "gpt-5", model::Api::Responses)?;
+        overrides(None, None).apply(&mut m, false)?;
+        assert_eq!(m.api, model::Api::Responses);
+        // `auto` re-detects from the address first, whatever is pinned or set.
+        let mut m = protocol_model("https://api.anthropic.com/v1", "gpt-5", model::Api::Gemini)?;
+        overrides(Some(ApiMode::Auto), Some(ApiMode::Ollama)).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Anthropic);
+        let mut m = protocol_model("http://127.0.0.1:11434", "gpt-5", model::Api::Chat)?;
+        overrides(Some(ApiMode::Auto), None).apply(&mut m, false)?;
+        assert_eq!(m.api, model::Api::Ollama);
+        // Then the model family; never a native protocol by name.
+        let mut m = protocol_model(generic, "gpt-5", model::Api::Anthropic)?;
+        overrides(Some(ApiMode::Auto), None).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Responses);
+        let mut m = protocol_model(generic, "claude-sonnet-4-5", model::Api::Gemini)?;
+        overrides(Some(ApiMode::Auto), Some(ApiMode::Anthropic)).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Chat);
+        // An explicit key keeps the ambient Bedrock-origin rule out of this check.
+        let mut m = model::Model::configure_with(
+            generic,
+            Some("sk-test".to_string()),
+            "gemini-2.5-pro",
+            true,
+            model::Api::Bedrock,
+            model::wire::Options::default(),
+        )?;
+        overrides(Some(ApiMode::Auto), None).apply(&mut m, true)?;
+        assert_eq!(m.api, model::Api::Chat);
+        Ok(())
+    }
+
+    /// R48 §2: `--api-version` and `--aws-region` apply only to their protocols; the
+    /// ambient values fill in only what the selected protocol uses.
+    #[test]
+    fn r48_version_and_region_selectors_apply_only_to_their_protocols() -> Result<()> {
+        let azure = "https://res.openai.azure.com";
+        let generic = "https://example.invalid/v1";
+        let bedrock = model::wire::bedrock_root("us-east-1");
+        let with = |api: Option<ApiMode>,
+                    version: Option<&str>,
+                    env_version: Option<&str>,
+                    region: Option<&str>,
+                    env_region: Option<&str>| Overrides {
+            api_version: version.map(str::to_owned),
+            aws_region: region.map(str::to_owned),
+            env_version: env_version.map(str::to_owned),
+            env_region: env_region.map(str::to_owned),
+            ..overrides(api, None)
+        };
+        // Azure: the flag over the environment, else the default resolved on the route.
+        let mut m = protocol_model(azure, "gpt-4o", model::Api::Azure)?;
+        with(None, Some("2025-01-01"), Some("2024-12-01"), None, None).apply(&mut m, false)?;
+        assert_eq!(m.api_version().as_deref(), Some("2025-01-01"));
+        let mut m = protocol_model(azure, "gpt-5", model::Api::AzureResponses)?;
+        with(None, None, Some("2024-12-01"), None, None).apply(&mut m, false)?;
+        assert_eq!(m.api_version().as_deref(), Some("2024-12-01"));
+        let mut m = protocol_model(azure, "gpt-4o", model::Api::Azure)?;
+        overrides(None, None).apply(&mut m, false)?;
+        assert_eq!(m.api_version(), None);
+        let mut m = protocol_model(azure, "gpt-4o", model::Api::Azure)?;
+        let error = with(None, Some("2024-02-30"), None, None, None)
+            .apply(&mut m, false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "api_version must be a date like 2024-10-21, optionally -preview"
+        );
+        // The flag on another protocol is refused; the ambient value is ignored there.
+        let mut m = protocol_model(generic, "gpt-4o", model::Api::Chat)?;
+        let error = with(None, Some("2024-10-21"), None, None, None)
+            .apply(&mut m, false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--api-version applies to the azure and azure-responses protocols only"
+        );
+        let mut m = protocol_model(generic, "claude-sonnet-4-5", model::Api::Anthropic)?;
+        with(None, None, Some("2024-10-21"), None, None).apply(&mut m, false)?;
+        assert_eq!(m.api_version(), None);
+        // Bedrock: the region from the flag over the environment; SigV4 takes no key.
+        let bedrock_model = || {
+            model::Model::configure_with(
+                &bedrock,
+                None,
+                "anthropic.claude-3-5-sonnet-20240620-v1:0",
+                true,
+                model::Api::Bedrock,
+                model::wire::Options::default(),
+            )
+        };
+        let mut m = bedrock_model()?;
+        with(None, None, None, Some("eu-west-1"), Some("ap-south-1")).apply(&mut m, false)?;
+        assert_eq!(m.region().as_deref(), Some("eu-west-1"));
+        let mut m = bedrock_model()?;
+        with(None, None, None, None, Some("ap-south-1")).apply(&mut m, false)?;
+        assert_eq!(m.region().as_deref(), Some("ap-south-1"));
+        let mut m = bedrock_model()?;
+        let error = with(None, None, None, Some("us east 1"), None)
+            .apply(&mut m, false)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "region must look like us-east-1");
+        let mut m = protocol_model(generic, "gpt-4o", model::Api::Chat)?;
+        let error = with(None, None, None, Some("us-east-1"), None)
+            .apply(&mut m, false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--aws-region applies to the bedrock protocol only"
+        );
+        let mut m = protocol_model(generic, "gpt-4o", model::Api::Chat)?;
+        with(None, None, None, None, Some("us-east-1")).apply(&mut m, false)?;
+        assert_eq!(m.region(), None);
+        // The flags parse to their labels; anything else is refused with the fixed text.
+        for (flag, good, bad) in [
+            ("--api", "azure-responses", "claude"),
+            ("--api-version", "2024-10-21", "v1"),
+            ("--aws-region", "us-east-1", "us east 1"),
+        ] {
+            let args = Args::try_parse_from(["Lyon", flag, good, "--list-models"]).unwrap();
+            match flag {
+                "--api" => assert_eq!(args.api, Some(ApiMode::AzureResponses)),
+                "--api-version" => assert_eq!(args.api_version.as_deref(), Some(good)),
+                _ => assert_eq!(args.aws_region.as_deref(), Some(good)),
+            }
+            assert!(
+                Args::try_parse_from(["Lyon", "--api", bad, "--list-models"]).is_err(),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    /// R48 §8: a native direct selection without an address takes the preset root, or
+    /// the regional runtime Bedrock derives from the region; Azure needs no key prompt
+    /// in runtime-info mode and Bedrock needs a region.
+    #[test]
+    fn r48_native_direct_roots_come_from_the_region_or_the_preset() {
+        let region = overrides(None, None);
+        let error = native_direct(model::Api::Bedrock, &region, false)
+            .err()
+            .expect("no region");
+        assert_eq!(
+            error.to_string(),
+            "--aws-region (or AWS_REGION) is required for the bedrock protocol without --base-url"
+        );
+        let eu = Overrides {
+            aws_region: Some("eu-west-1".into()),
+            ..overrides(None, None)
+        };
+        assert_eq!(
+            native_direct(model::Api::Bedrock, &eu, false).unwrap(),
+            (model::wire::bedrock_root("eu-west-1"), None)
+        );
+        let cn = Overrides {
+            env_region: Some("cn-north-1".into()),
+            ..overrides(None, None)
+        };
+        assert_eq!(
+            native_direct(model::Api::Bedrock, &cn, true).unwrap(),
+            (
+                "https://bedrock-runtime.cn-north-1.amazonaws.com.cn".to_owned(),
+                None
+            )
+        );
+        let (base, key) = native_direct(model::Api::Anthropic, &region, true).unwrap();
+        assert_eq!(base, "https://api.anthropic.com/v1");
+        assert_eq!(key, None, "runtime-info mode prompts for nothing");
+        assert_eq!(
+            native_direct(model::Api::Azure, &region, true)
+                .err()
+                .unwrap()
+                .to_string(),
+            "--base-url is required for the azure and azure-responses protocols"
+        );
     }
 }

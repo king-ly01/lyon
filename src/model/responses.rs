@@ -10,9 +10,16 @@ pub(super) fn convert(
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     let messages = body.as_object_mut().unwrap().remove("messages").unwrap();
+    // The prefix is the contiguous leading system strings. The first message of any
+    // other role closes it even when it adds nothing to the input, so a later system
+    // (a mid-turn compaction summary) never joins the instructions.
+    let mut prefix_open = true;
     for message in messages.as_array().unwrap() {
         let content = &message["content"];
-        match message["role"].as_str() {
+        let role = message["role"].as_str();
+        let leading_system = prefix_open && role == Some("system");
+        prefix_open &= role == Some("system");
+        match role {
             Some("tool") => {
                 let id = message["tool_call_id"]
                     .as_str()
@@ -55,12 +62,12 @@ pub(super) fn convert(
                 }
                 input.push(json!({"role":"user","content":parts}));
             }
-            Some("system") if input.is_empty() => {
+            Some("system") if leading_system => {
                 instructions.push(content.as_str().ok_or("invalid system instructions")?);
             }
-            // A system message that is not the leading prompt (a mid-turn compaction
-            // summary) rides as a developer item: the official plan rejects every
-            // system input item with HTTP 400.
+            // A system message after the prefix (a mid-turn compaction summary) rides
+            // as a developer item: the official plan rejects every system input item
+            // with HTTP 400.
             Some(role @ ("system" | "developer" | "user")) if content.is_string() => {
                 let role = if role == "system" { "developer" } else { role };
                 input.push(json!({"role":role,"content":content}));

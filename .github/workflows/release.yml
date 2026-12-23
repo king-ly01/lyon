@@ -38,7 +38,7 @@ jobs:
             asset: lyon-linux-arm64-musl
             archive: tar
             binary: lyon-rust
-          - os: macos-15
+          - os: macos-14
             target: aarch64-apple-darwin
             asset: lyon-macos-arm64
             archive: tar
@@ -149,3 +149,63 @@ jobs:
           make_latest: true
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  npm:
+    name: Offline npm tarballs
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify every archive against its checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Build offline .tgz per platform
+        shell: bash
+        run: node scripts/pack-npm.mjs dist
+      - name: Smoke-test one offline tarball with no registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          mkdir -p "$HOME/npmprefix"
+          npm install -g --prefix "$HOME/npmprefix" --ignore-scripts --no-audit --no-fund --offline \
+            "dist/npm/lyon-npm-$version-linux-x64.tgz"
+          test "$("$HOME/npmprefix/bin/lyon" --version)" = "Lyon $version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarballs
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+      - name: Attach tarballs to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${GITHUB_REF_NAME#v}
+        run: gh release upload "$GITHUB_REF_NAME" dist/npm/*.tgz --clobber
+      - name: Publish to npm (only when NPM_TOKEN is configured)
+        if: env.NPM_TOKEN != ''
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          for tgz in dist/npm/*.tgz; do
+            case "$tgz" in */lyon-npm-*.tgz) continue ;; esac   # offline bundles stay on the release page
+            npm publish --access public --ignore-scripts --tag "v$version" "$tgz"
+          done

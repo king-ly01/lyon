@@ -2139,7 +2139,7 @@ pub(crate) fn fixture_chat(
     let rt = crate::runtime()?;
     let store = crate::store::Store::open(store)?;
     let settings = crate::Settings {
-        api_override: None,
+        overrides: crate::Overrides::default(),
         local: true,
         permissions: crate::permissions::Permissions::default(),
         session_policy: false,
@@ -2414,7 +2414,7 @@ mod tests {
         std::fs::create_dir(&root)?;
         let store = crate::store::Store::open(&root.join("sessions.db"))?;
         let settings = crate::Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: crate::permissions::Permissions::default(),
             session_policy: false,

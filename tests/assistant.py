@@ -218,6 +218,8 @@ def check(binary, server, mode):
             send('', '› ')
             send('/connect\r', 'OpenAI')
             send('\x1b', '就绪')
+            # The frames this run checks are the classic ones; clean copy has its own below.
+            send('/copy-mode off\r', '经典边框')
             def startup_model(*args):
                 clean = {k: v for k, v in env.items() if k not in ('LYON_RUST_MODEL', 'LYON_RUST_BASE_URL')}
                 output = subprocess.check_output([binary, '--runtime-info', *args], env=clean, cwd=root, timeout=10)

@@ -1,4 +1,6 @@
 use super::{Picker, page_size, spinner};
+use crate::model::wire::Options;
+use crate::model::{Api, wire};
 use crate::profiles::{self, Provider};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::FutureExt;
@@ -10,7 +12,15 @@ const MODEL_ID_LIMIT: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     Provider,
+    /// `custom-native` only: which of the eight protocols the endpoint speaks.
+    Protocol,
+    /// Bedrock only: the region its root is derived from.
+    Region,
     Base,
+    /// Azure only: the API version the deployment is asked with.
+    Version,
+    /// Azure and Bedrock: how the request authenticates.
+    Auth,
     Key,
     Discover,
     Model,
@@ -110,17 +120,75 @@ pub(super) enum Polled {
     Failed(String),
 }
 
+/// The protocols a `custom-native` connection picks from, in canonical order.
+const PROTOCOLS: [&str; 8] = [
+    "chat",
+    "responses",
+    "anthropic",
+    "gemini",
+    "azure",
+    "azure-responses",
+    "ollama",
+    "bedrock",
+];
+
+/// The auth modes offered: Azure sends a key or a bearer token; Bedrock signs with the
+/// ambient AWS credentials, sends a bearer token, or keeps the default.
+const AZURE_AUTH: [&str; 2] = ["api-key", "bearer"];
+const BEDROCK_AUTH: [&str; 3] = ["sigv4", "bearer", "auto"];
+
+/// The picker of a fixed list of machine labels, which are never translated.
+fn labels(list: &[&str]) -> Picker {
+    Picker::models(
+        &list
+            .iter()
+            .map(|label| label.to_string())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The region the environment names, in the order the CLI reads it.
+fn ambient_region() -> Option<String> {
+    ["LYON_AWS_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The address shape the Base step suggests: the preset's own, else the protocol's
+/// canonical root.
+fn example(api: Api, provider: &Provider) -> &'static str {
+    if !provider.base_url.is_empty() {
+        return provider.base_url;
+    }
+    match api {
+        Api::Anthropic => "https://api.anthropic.com/v1",
+        Api::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        Api::Azure | Api::AzureResponses => "https://<resource>.openai.azure.com",
+        Api::Ollama => "http://127.0.0.1:11434",
+        _ => "https://example.org/v1",
+    }
+}
+
 pub(super) struct Connect {
     runtime: tokio::runtime::Handle,
     step: Step,
     picker: Picker,
     field: Field,
     provider: Option<&'static Provider>,
+    /// The protocol the connection speaks: a preset's pin, the chosen one, or what
+    /// the address says for a preset that stays auto.
+    api: Api,
     base: String,
+    /// The tuning collected after the address; saved with the profile.
+    options: Options,
     reuse: bool,
     pending: Option<profiles::Pending>,
     job: Option<Discovery>,
     failed: bool,
+    /// The protocol has no listing: the model id is typed and nothing is asked.
+    manual: bool,
     chosen: Option<String>,
     notice: Option<String>,
 }
@@ -133,11 +201,14 @@ impl Connect {
             picker: Picker::providers(),
             field: Field::default(),
             provider: None,
+            api: Api::Chat,
             base: String::new(),
+            options: Options::default(),
             reuse: false,
             pending: None,
             job: None,
             failed: false,
+            manual: false,
             chosen: None,
             notice: None,
         }
@@ -147,12 +218,20 @@ impl Connect {
         self.job.is_some()
     }
 
+    /// Whether the saved profile names its protocol: a native preset, or the
+    /// `custom-native` entry once its protocol is chosen.
+    fn pinned(&self) -> bool {
+        self.provider
+            .is_some_and(|provider| provider.api.is_some() || provider.id == "custom-native")
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent, selected: &mut usize) -> Outcome {
         if key.kind == KeyEventKind::Release
             || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
         {
             return Outcome::Keep;
         }
+        let before = self.step;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
             return Outcome::Cancel;
@@ -169,13 +248,14 @@ impl Connect {
             _ => None,
         };
         match self.step {
-            Step::Provider | Step::Model => {
+            Step::Provider | Step::Protocol | Step::Auth | Step::Model => {
                 let count = self.picker.matches().len();
+                let mut outcome = Outcome::Keep;
                 match key.code {
                     KeyCode::Char('s') if control && self.step == Step::Model => {
-                        return self.choose(usize::MAX);
+                        outcome = self.choose(usize::MAX);
                     }
-                    KeyCode::Enter => return self.choose(*selected),
+                    KeyCode::Enter => outcome = self.choose(*selected),
                     KeyCode::Char('u') if control => {
                         self.picker.query.clear();
                         *selected = 0;
@@ -214,14 +294,21 @@ impl Connect {
                 if matches!(key.code, KeyCode::Backspace | KeyCode::Char(_)) {
                     self.notice = None;
                 }
+                if self.step != before {
+                    *selected = 0;
+                }
+                if !matches!(outcome, Outcome::Keep) {
+                    return outcome;
+                }
             }
-            Step::Base | Step::Key => {
+            Step::Region | Step::Base | Step::Version | Step::Key => {
                 match key.code {
                     KeyCode::Enter => {
-                        return if self.step == Step::Base {
-                            self.confirm_base()
-                        } else {
-                            self.confirm_key()
+                        return match self.step {
+                            Step::Region => self.confirm_region(),
+                            Step::Base => self.confirm_base(),
+                            Step::Version => self.confirm_version(),
+                            _ => self.confirm_key(),
                         };
                     }
                     KeyCode::Char('u') if control => self.field.delete_before_cursor(),
@@ -242,13 +329,18 @@ impl Connect {
             }
             Step::Discover => (),
         }
+        if self.step != before {
+            *selected = 0;
+        }
         Outcome::Keep
     }
 
     pub(super) fn insert(&mut self, text: &str, selected: &mut usize) {
         match self.step {
-            Step::Provider | Step::Model => self.typed(text, selected),
-            Step::Base | Step::Key => {
+            Step::Provider | Step::Protocol | Step::Auth | Step::Model => {
+                self.typed(text, selected)
+            }
+            Step::Region | Step::Base | Step::Version | Step::Key => {
                 self.field.insert(text);
                 self.notice = None;
             }
@@ -273,14 +365,18 @@ impl Connect {
     }
 
     pub(super) fn picker(&self) -> Option<&Picker> {
-        matches!(self.step, Step::Provider | Step::Model).then_some(&self.picker)
+        matches!(
+            self.step,
+            Step::Provider | Step::Protocol | Step::Auth | Step::Model
+        )
+        .then_some(&self.picker)
     }
 
     pub(super) fn prompt(&self) -> (Cow<'_, str>, usize) {
         match self.step {
-            Step::Base => self.field.display(false),
+            Step::Region | Step::Base | Step::Version => self.field.display(false),
             Step::Key => self.field.display(true),
-            Step::Provider | Step::Model => {
+            Step::Provider | Step::Protocol | Step::Auth | Step::Model => {
                 (Cow::Borrowed(&self.picker.query), self.picker.query.len())
             }
             Step::Discover => (Cow::Borrowed(""), 0),
@@ -305,8 +401,39 @@ impl Connect {
                     &[("query", &query), ("start", &start), ("end", &end)],
                 )
             }
+            Step::Protocol if rows.is_empty() => {
+                crate::t!("选择协议{query} · 无匹配 · Esc 取消", query = query)
+            }
+            Step::Protocol => {
+                let total = rows.len();
+                crate::i18n::render(
+                    "选择协议{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+                    &[&total],
+                    &[("query", &query), ("start", &start), ("end", &end)],
+                )
+            }
+            Step::Auth if rows.is_empty() => {
+                crate::t!("认证方式{query} · 无匹配 · Esc 取消", query = query)
+            }
+            Step::Auth => {
+                let total = rows.len();
+                crate::i18n::render(
+                    "认证方式{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+                    &[&total],
+                    &[("query", &query), ("start", &start), ("end", &end)],
+                )
+            }
+            Step::Model if rows.is_empty() && self.manual && matches!(self.api, Api::Azure | Api::AzureResponses) => {
+                crate::i18n::render(
+                    "Azure 按部署名路由{query} · 输入部署名后 Enter 保存 · Esc 取消",
+                    &[],
+                    &[("query", &query)],
+                )
+            }
             Step::Model if rows.is_empty() => {
-                let state = if self.failed {
+                let state = if self.manual {
+                    crate::t!("此协议不支持模型列表，请手动填写模型 ID")
+                } else if self.failed {
                     crate::t!("未发现模型")
                 } else {
                     crate::t!("无匹配")
@@ -325,7 +452,23 @@ impl Connect {
                     &[("query", &query), ("start", &start), ("end", &end)],
                 )
             }
+            Step::Region => crate::t!(
+                "AWS 区域（如 us-east-1，留空读取 AWS_REGION）· Enter 确认 · Ctrl-U 清空 · Esc 取消"
+            )
+            .to_owned(),
+            Step::Version => {
+                let default = self.options.azure_version(self.api).to_owned();
+                crate::i18n::render(
+                    "API 版本（YYYY-MM-DD，可加 -preview）· 留空用默认 {} · Enter 确认 · Ctrl-U 清空 · Esc 取消",
+                    &[&default],
+                    &[],
+                )
+            }
             Step::Base => crate::t!("Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消").to_owned(),
+            Step::Key if self.api == Api::Bedrock => crate::t!(
+                "Bearer 令牌 · 支持 $ENV 引用（如 $AWS_BEARER_TOKEN_BEDROCK）· Enter 确认 · Esc 取消"
+            )
+            .to_owned(),
             Step::Key => {
                 let reuse = if self.reuse {
                     crate::t!("留空复用已有密钥")
@@ -368,8 +511,23 @@ impl Connect {
                 };
                 self.provider = Some(provider);
                 self.field = Field::new(provider.base_url);
-                self.step = Step::Base;
+                match provider.api {
+                    Some(api) => self.begin(api),
+                    None if provider.id == "custom-native" => {
+                        self.picker = labels(&PROTOCOLS);
+                        self.step = Step::Protocol;
+                    }
+                    None => self.begin(Api::Chat),
+                }
             }
+            Step::Protocol => {
+                let Some(api) = chosen.as_deref().and_then(Api::parse) else {
+                    self.notice = Some(crate::t!("请从列表中选择一项").to_owned());
+                    return Outcome::Keep;
+                };
+                self.begin(api);
+            }
+            Step::Auth => return self.confirm_auth(chosen.as_deref()),
             Step::Model => {
                 let typed = self.picker.query.trim();
                 if typed.len() > MODEL_ID_LIMIT {
@@ -384,11 +542,59 @@ impl Connect {
                     self.notice = Some(crate::t!("模型 ID 不能超过 {} 字节", MODEL_ID_LIMIT));
                     return Outcome::Keep;
                 }
+                if wire::check_model_id(self.api, model.trim()).is_err() {
+                    self.notice =
+                        Some(crate::t!("模型 ID 对此协议无效：不能含 / ? # % 等字符").to_owned());
+                    return Outcome::Keep;
+                }
                 self.chosen = Some(model);
                 return Outcome::Save;
             }
             _ => return Outcome::Keep,
         }
+        Outcome::Keep
+    }
+
+    /// Starts the steps of `api` for the chosen provider: Bedrock asks for a region
+    /// and derives its root, everything else asks for the address.
+    fn begin(&mut self, api: Api) {
+        self.api = api;
+        self.options = Options::default();
+        self.base.clear();
+        self.failed = false;
+        self.manual = false;
+        self.notice = None;
+        if api == Api::Bedrock && self.pinned() {
+            self.field = Field::default();
+            self.step = Step::Region;
+        } else {
+            self.field = Field::new(self.provider.map_or("", |provider| provider.base_url));
+            self.step = Step::Base;
+        }
+    }
+
+    fn confirm_region(&mut self) -> Outcome {
+        let typed = self.field.text.trim().to_owned();
+        let region = if typed.is_empty() {
+            ambient_region()
+        } else {
+            Some(typed.clone())
+        };
+        let Some(region) = region.filter(|region| wire::valid_region(region)) else {
+            self.notice = Some(crate::t!("AWS 区域无效，需形如 us-east-1").to_owned());
+            return Outcome::Keep;
+        };
+        // A typed region is saved with the profile; the ambient one stays with the
+        // environment.
+        self.options.region = (!typed.is_empty()).then_some(region.clone());
+        self.base = wire::bedrock_root(&region);
+        self.field = Field::default();
+        self.notice = None;
+        self.enter_auth(&BEDROCK_AUTH);
+        self.notice = Some(crate::t!(
+            "凭据取自 AWS 环境变量（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 或 AWS_BEARER_TOKEN_BEDROCK），不在此输入"
+        )
+        .to_owned());
         Outcome::Keep
     }
 
@@ -402,22 +608,80 @@ impl Connect {
         } else {
             &typed
         };
-        if crate::model::Model::new(base, None, "x").is_err() {
-            self.notice = Some(
-                if base.is_empty() {
-                    crate::t!("请输入 Base URL，例如 http://127.0.0.1:11434/v1")
-                } else {
-                    crate::t!("Base URL 无效，需形如 https://主机/v1")
-                }
-                .into(),
-            );
+        let shape = example(self.api, provider);
+        let root = wire::root(self.api, base).ok().filter(|root| {
+            !matches!(self.api, Api::Azure | Api::AzureResponses) || root.scheme() == "https"
+        });
+        if base.is_empty() || root.is_none() {
+            self.notice = Some(if base.is_empty() {
+                crate::t!("请输入 Base URL，例如 {}", shape)
+            } else {
+                crate::t!("Base URL 无效，需形如 {}", shape)
+            });
             return Outcome::Keep;
+        }
+        // A preset that stays auto speaks what its address says; nothing is pinned.
+        if !self.pinned() {
+            self.api = Api::detect(&root.expect("checked above"), "");
         }
         self.base = base.to_owned();
         self.reuse = profiles::can_reuse(provider, &self.base);
         self.field = Field::default();
         self.notice = None;
-        self.step = Step::Key;
+        if self.pinned() && matches!(self.api, Api::Azure | Api::AzureResponses) {
+            self.step = Step::Version;
+        } else {
+            self.step = Step::Key;
+        }
+        Outcome::Keep
+    }
+
+    fn confirm_version(&mut self) -> Outcome {
+        let typed = self.field.text.trim().to_owned();
+        if !typed.is_empty() && !wire::valid_api_version(&typed) {
+            self.notice =
+                Some(crate::t!("API 版本无效，需形如 2024-10-21 或 2025-03-01-preview").to_owned());
+            return Outcome::Keep;
+        }
+        self.options.api_version = (!typed.is_empty()).then_some(typed);
+        self.field = Field::default();
+        self.enter_auth(&AZURE_AUTH);
+        Outcome::Keep
+    }
+
+    /// Moves to the auth picker of `modes` with an empty query.
+    fn enter_auth(&mut self, modes: &[&str]) {
+        self.picker = labels(modes);
+        self.step = Step::Auth;
+    }
+
+    fn confirm_auth(&mut self, chosen: Option<&str>) -> Outcome {
+        let Some(auth) = chosen.and_then(wire::AuthMode::parse) else {
+            self.notice = Some(crate::t!("请从列表中选择一项").to_owned());
+            return Outcome::Keep;
+        };
+        // `auto` is the default rather than a pin.
+        self.options.auth = (auth != wire::AuthMode::Auto).then_some(auth);
+        self.field = Field::default();
+        self.notice = None;
+        let Some(provider) = self.provider else {
+            return Outcome::Keep;
+        };
+        let bearer = self.api != Api::Bedrock || auth == wire::AuthMode::Bearer;
+        if bearer {
+            self.reuse = profiles::can_reuse(provider, &self.base);
+            self.step = Step::Key;
+            return Outcome::Keep;
+        }
+        // SigV4 signs with the ambient AWS credentials; the wizard never asks for them.
+        self.reuse = false;
+        match profiles::prepare_native(provider, &self.base, "", self.api, self.options.clone()) {
+            Ok(pending) => {
+                self.pending = Some(pending);
+                self.manual_only();
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
         Outcome::Keep
     }
 
@@ -427,8 +691,20 @@ impl Connect {
         };
         let input = std::mem::take(&mut self.field.text);
         self.field.cursor = 0;
-        match profiles::prepare(provider, &self.base, &input) {
-            Ok(pending) => {
+        // A protocol that needs a credential gets one here or in the environment; an
+        // empty field is refused unless a saved key is lent. Bedrock only reaches this
+        // step for a bearer token, which is the credential itself.
+        let required = self.api.requires_key()
+            || (self.api == Api::Bedrock && self.options.auth == Some(wire::AuthMode::Bearer));
+        if input.trim().is_empty() && !self.reuse && required {
+            self.field.text = input;
+            self.field.cursor = self.field.text.len();
+            self.notice = Some(crate::t!("此协议需要 API Key，可填 $ENV 引用").to_owned());
+            return Outcome::Keep;
+        }
+        match profiles::prepare_native(provider, &self.base, &input, self.api, self.options.clone())
+        {
+            Ok(pending) if self.api.listable() => {
                 let task = self.runtime.spawn(async move {
                     let mut pending = pending;
                     let result = pending.list().await;
@@ -441,6 +717,10 @@ impl Connect {
                 self.step = Step::Discover;
                 self.notice = None;
             }
+            Ok(pending) => {
+                self.pending = Some(pending);
+                self.manual_only();
+            }
             Err(error) => {
                 self.field.text = input;
                 self.field.cursor = self.field.text.len();
@@ -448,6 +728,16 @@ impl Connect {
             }
         }
         Outcome::Keep
+    }
+
+    /// The protocol has no listing: the model step takes a typed id and nothing is
+    /// asked of the endpoint.
+    fn manual_only(&mut self) {
+        self.step = Step::Model;
+        self.manual = true;
+        self.failed = false;
+        self.notice = None;
+        self.picker = Picker::models(&[]);
     }
 
     pub(super) fn poll(&mut self) -> Option<Polled> {
@@ -468,6 +758,7 @@ impl Connect {
                 )
             });
         self.step = Step::Model;
+        self.manual = false;
         self.pending = pending;
         if let Some(pending) = &self.pending {
             self.base = pending.base_url().to_owned();
@@ -532,6 +823,30 @@ mod tests {
         connect.insert(text, &mut selected);
     }
 
+    /// Types `id` at a provider step and confirms the row whose key it is, so a
+    /// query that also matches a neighbour still lands on the wanted entry.
+    fn pick(connect: &mut Connect, id: &str) {
+        insert(connect, id);
+        let mut selected = connect
+            .picker()
+            .unwrap()
+            .matches()
+            .iter()
+            .position(|&index| connect.picker.items[index].key == id)
+            .unwrap_or(0);
+        assert!(
+            matches!(
+                connect.key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &mut selected
+                ),
+                Outcome::Keep
+            ),
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -546,8 +861,7 @@ mod tests {
         base: Option<&str>,
     ) -> Connect {
         let mut connect = Connect::start(runtime.handle().clone());
-        insert(&mut connect, provider);
-        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        pick(&mut connect, provider);
         assert_eq!(connect.step, Step::Base);
         if let Some(base) = base {
             ctrl(&mut connect, KeyCode::Char('u'));
@@ -596,7 +910,9 @@ mod tests {
         let mut connect = Connect::start(runtime.handle().clone());
         let entries = rows(&connect);
         assert!(
-            entries.iter().any(|(label, _)| label == "Ollama (local)"),
+            entries
+                .iter()
+                .any(|(label, _)| label == "Ollama (OpenAI-compatible)"),
             "{entries:?}"
         );
         assert!(
@@ -605,9 +921,13 @@ mod tests {
                 .starts_with("select provider")
         );
         insert(&mut connect, "ollama");
-        assert_eq!(rows(&connect)[0].0, "Ollama (local)");
+        assert_eq!(rows(&connect)[0].0, "Ollama (OpenAI-compatible)");
         assert!(matches!(enter(&mut connect), Outcome::Keep));
-        assert_eq!(connect.step, Step::Base);
+        assert_eq!(
+            connect.step,
+            Step::Base,
+            "a compatible preset goes straight to the address"
+        );
         assert_eq!(
             connect.hint(&[], 1, 0),
             "Base URL · Enter confirm · Ctrl-U clear · Esc cancel"
@@ -660,13 +980,13 @@ mod tests {
                 .iter()
                 .map(|(label, _)| label.as_str())
                 .collect::<Vec<_>>(),
-            ["Ollama 本地"],
+            ["Ollama（OpenAI 兼容）", "Ollama 原生"],
             "search is case-insensitive over labels"
         );
         assert!(
             connect
-                .hint(&entries, 1, 1)
-                .contains("选择供应商 [OLLA] [1-1/1]")
+                .hint(&entries, 1, 2)
+                .contains("选择供应商 [OLLA] [1-2/2]")
         );
         assert!(matches!(
             ctrl(&mut connect, KeyCode::Char('u')),
@@ -718,8 +1038,7 @@ mod tests {
     fn base_url_must_be_a_valid_endpoint() {
         let runtime = runtime();
         let mut connect = Connect::start(runtime.handle().clone());
-        insert(&mut connect, "custom");
-        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        pick(&mut connect, "custom");
         assert_eq!(connect.step, Step::Base);
         assert_eq!(connect.field.text, "", "custom has no prefill");
         assert!(matches!(enter(&mut connect), Outcome::Keep));
@@ -775,8 +1094,7 @@ mod tests {
         assert_eq!(connect.base, "https://example.org/v1");
 
         let mut connect = Connect::start(runtime.handle().clone());
-        insert(&mut connect, "custom");
-        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        pick(&mut connect, "custom");
         insert(&mut connect, "https://example.org/models");
         assert!(matches!(enter(&mut connect), Outcome::Keep));
         assert_eq!(
@@ -873,7 +1191,7 @@ mod tests {
             Outcome::Cancel
         ));
 
-        let mut connect = at_key_step(&runtime, "ollama", None);
+        let mut connect = at_key_step(&runtime, "ollama-openai", None);
         insert(&mut connect, "$MOCK_TOKEN");
         assert_eq!(connect.prompt().0, "•••••••••••");
         assert!(matches!(key(&mut connect, KeyCode::Esc), Outcome::Cancel));
@@ -900,7 +1218,7 @@ mod tests {
         assert!(!connect.hint(&[], 1, 0).contains("secret-with"));
         assert!(connect.job.is_none());
 
-        let mut connect = at_key_step(&runtime, "ollama", None);
+        let mut connect = at_key_step(&runtime, "ollama-openai", None);
         insert(&mut connect, "$NOT_A_VALID_NAME-1");
         assert!(matches!(enter(&mut connect), Outcome::Keep));
         assert_eq!(connect.step, Step::Key);
@@ -1108,7 +1426,7 @@ mod tests {
             connect: Some(Connect::start(runtime.handle().clone())),
             ..State::default()
         };
-        state.insert("ollama");
+        state.insert("ollama-opena");
         assert!(state.draft.is_empty() && state.candidates().is_empty() && state.menu().is_none());
         assert_eq!(
             state.entries().len(),
@@ -1184,10 +1502,15 @@ mod tests {
             connect: Some(Connect::start(runtime.handle().clone())),
             ..State::default()
         };
-        state.insert("custom");
+        state.insert("custom-nativ");
         state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.connect.as_ref().unwrap().step, Step::Protocol);
+        state.insert("chat");
+        state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.connect.as_ref().unwrap().step, Step::Base);
         state.insert("http://127.0.0.1:11434/v1");
         state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.connect.as_ref().unwrap().step, Step::Key);
         assert!(matches!(
             state.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Action::None
@@ -1195,6 +1518,719 @@ mod tests {
         assert!(
             state.connect.is_none(),
             "Esc leaves the wizard from every step"
+        );
+    }
+
+    /// Answers one request on `listener` with `body`, after `check` saw the headers.
+    fn serve_once(
+        listener: std::net::TcpListener,
+        status: &'static str,
+        body: String,
+        check: impl FnOnce(&str) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            check(std::str::from_utf8(&request).unwrap());
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        })
+    }
+
+    /// A port nothing listens on, for a discovery that must fail.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn step_key(
+        connect: &mut Connect,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        selected: &mut usize,
+    ) -> Outcome {
+        connect.key(KeyEvent::new(code, modifiers), selected)
+    }
+
+    #[test]
+    fn native_presets_ask_for_a_key_and_list_with_their_own_headers() {
+        let runtime = runtime();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = serve_once(
+            listener,
+            "200 OK",
+            r#"{"data":[{"id":"claude-sonnet-4-5"}],"has_more":false}"#.to_owned(),
+            |request| {
+                assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+                let lower = request.to_ascii_lowercase();
+                assert!(
+                    lower.contains("\nx-api-key: sk-ant-fixture\r\n"),
+                    "{request}"
+                );
+                assert!(lower.contains("\nanthropic-version: "), "{request}");
+                assert!(!lower.contains("authorization"), "{request}");
+                assert!(lower.contains("accept: application/json"), "{request}");
+            },
+        );
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "anthropic");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert_eq!(connect.field.text, "https://api.anthropic.com/v1");
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, &format!("{origin}/v1/messages"));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(
+            connect.step,
+            Step::Key,
+            "a preset with a pinned protocol asks for nothing between the address and the key"
+        );
+        assert_eq!(connect.base, format!("{origin}/v1/messages"));
+        let hint = connect.hint(&[], 1, 0);
+        assert!(
+            hint.starts_with("API Key · ") && hint.contains("留空则不发送"),
+            "{hint}"
+        );
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "an empty key stays"
+        );
+        assert_eq!(connect.step, Step::Key);
+        assert!(connect.job.is_none());
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("此协议需要 API Key")),
+            "{:?}",
+            connect.notice
+        );
+        insert(&mut connect, "sk-ant-fixture");
+        assert_eq!(connect.prompt().0, "•".repeat("sk-ant-fixture".len()));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Discover);
+        assert!(connect.hint(&[], 1, 0).starts_with("发现模型中 "));
+        assert!(matches!(settle(&mut connect), Polled::Ready));
+        assert_eq!(rows(&connect)[0].0, "claude-sonnet-4-5");
+        assert_eq!(
+            connect.pending.as_ref().map(profiles::Pending::api),
+            Some(Api::Anthropic)
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn azure_presets_require_https_then_version_auth_and_a_deployment() {
+        let runtime = runtime();
+        let mut connect = Connect::start(runtime.handle().clone());
+        let mut selected = 0;
+        insert(&mut connect, "azure-responses");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert_eq!(connect.field.text, "", "the resource address is the user's");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        let notice = connect.notice.clone().unwrap();
+        assert!(
+            notice.contains("请输入 Base URL") && notice.contains("openai.azure.com"),
+            "{notice}"
+        );
+        insert(&mut connect, "http://res.openai.azure.com");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Base URL 无效")),
+            "a key only travels over HTTPS"
+        );
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "https://res.openai.azure.com/");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Version);
+        assert_eq!(connect.base, "https://res.openai.azure.com");
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .contains("留空用默认 2025-03-01-preview")
+        );
+        insert(&mut connect, "2024/10/01");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Version);
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("API 版本无效"))
+        );
+        assert_eq!(connect.field.text, "2024/10/01", "the input stays editable");
+        ctrl(&mut connect, KeyCode::Char('u'));
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "an empty field keeps the default"
+        );
+        assert_eq!(connect.step, Step::Auth);
+        assert_eq!(
+            rows(&connect)
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["api-key", "bearer"]
+        );
+        let entries = rows(&connect);
+        assert!(connect.hint(&entries, 1, 2).starts_with("认证方式 [1-2/2]"));
+        assert!(connect.options.api_version.is_none());
+        // bearer: the key step takes the token, and it is required.
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Key);
+        assert!(connect.hint(&[], 1, 0).starts_with("API Key · "));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(connect.job.is_none());
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("此协议需要 API Key"))
+        );
+        insert(&mut connect, "azure-fixture-key");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(
+            connect.step,
+            Step::Model,
+            "Azure has no listing: the deployment is typed"
+        );
+        assert!(connect.manual && connect.job.is_none() && connect.pending.is_some());
+        assert_eq!(connect.options.auth, Some(wire::AuthMode::Bearer));
+        let hint = connect.hint(&[], 1, 0);
+        assert!(
+            hint.contains("部署名") && hint.contains("Esc 取消"),
+            "{hint}"
+        );
+        insert(&mut connect, "dep/loy");
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "a deployment never carries a slash"
+        );
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("模型 ID 对此协议无效"))
+        );
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        insert(&mut connect, "gpt-4o");
+        assert!(matches!(enter(&mut connect), Outcome::Save));
+        assert_eq!(connect.chosen.as_deref(), Some("gpt-4o"));
+
+        // The chat preset defaults to the chat version and the api-key auth.
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "azure");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "https://res.openai.azure.com");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Version);
+        assert!(connect.hint(&[], 1, 0).contains("留空用默认 2024-10-21"));
+        insert(&mut connect, "2025-01-01-preview");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Auth);
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Key, "api-key is the first choice");
+        insert(&mut connect, "k");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Model);
+        assert_eq!(
+            connect.options.api_version.as_deref(),
+            Some("2025-01-01-preview")
+        );
+        assert_eq!(connect.options.auth, Some(wire::AuthMode::ApiKey));
+        assert_eq!(
+            connect.pending.as_ref().map(profiles::Pending::api),
+            Some(Api::Azure)
+        );
+    }
+
+    #[test]
+    fn bedrock_derives_its_root_from_the_region_and_never_asks_for_aws_secrets() {
+        let runtime = runtime();
+        let mut connect = Connect::start(runtime.handle().clone());
+        let mut selected = 0;
+        insert(&mut connect, "bedrock");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(
+            connect.step,
+            Step::Region,
+            "no address: the root follows the region"
+        );
+        assert!(connect.hint(&[], 1, 0).starts_with("AWS 区域"));
+        insert(&mut connect, "us-east");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Region);
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("AWS 区域无效"))
+        );
+        assert!(
+            connect.pending.is_none(),
+            "nothing is prepared on a bad region"
+        );
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "us-east-1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Auth);
+        assert_eq!(
+            rows(&connect)
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["sigv4", "bearer", "auto"]
+        );
+        let entries = rows(&connect);
+        let hint = connect.hint(&entries, 1, 3);
+        assert!(
+            hint.contains("AWS_ACCESS_KEY_ID") && hint.contains("认证方式 [1-3/3]"),
+            "{hint}"
+        );
+        // sigv4: the ambient AWS credentials sign; no key step exists.
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Model);
+        assert!(connect.manual && connect.job.is_none() && connect.pending.is_some());
+        assert_eq!(
+            connect.base,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+        assert_eq!(connect.options.region.as_deref(), Some("us-east-1"));
+        assert_eq!(connect.options.auth, Some(wire::AuthMode::Sigv4));
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .contains("此协议不支持模型列表，请手动填写模型 ID")
+        );
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+        insert(&mut connect, arn);
+        assert!(
+            matches!(enter(&mut connect), Outcome::Save),
+            "an inference profile ARN keeps its slashes"
+        );
+        assert_eq!(connect.chosen.as_deref(), Some(arn));
+
+        // The cn partition, and a bearer token as the credential.
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "bedrock");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "cn-north-1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Key);
+        assert_eq!(
+            connect.base,
+            "https://bedrock-runtime.cn-north-1.amazonaws.com.cn"
+        );
+        assert!(connect.hint(&[], 1, 0).starts_with("Bearer 令牌"));
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "a token is required"
+        );
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("此协议需要 API Key"))
+        );
+        insert(&mut connect, "bedrock-bearer-fixture");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Model);
+        assert_eq!(connect.options.auth, Some(wire::AuthMode::Bearer));
+
+        // `auto` pins nothing: the default auth applies at run time.
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "bedrock");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "eu-west-1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Model, "{:?}", connect.notice);
+        assert_eq!(connect.options.auth, None);
+        assert_eq!(connect.options.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(
+            connect.base,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+        );
+    }
+
+    #[test]
+    fn custom_native_picks_a_protocol_and_legacy_custom_detects_without_pinning() {
+        let runtime = runtime();
+        let port = closed_port();
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "custom-native");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Protocol);
+        assert_eq!(
+            rows(&connect)
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "chat",
+                "responses",
+                "anthropic",
+                "gemini",
+                "azure",
+                "azure-responses",
+                "ollama",
+                "bedrock"
+            ],
+            "protocol labels are never translated"
+        );
+        assert!(
+            connect
+                .hint(&rows(&connect), 1, 8)
+                .starts_with("选择协议 [1-8/8]")
+        );
+        insert(&mut connect, "zzz");
+        assert!(connect.hint(&[], 1, 0).contains("无匹配"));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Protocol);
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("请从列表中选择一项"))
+        );
+        assert!(connect.picker().is_some(), "the protocol step is a list");
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "gemini");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert_eq!(connect.field.text, "", "no address is presumed");
+        assert_eq!(connect.api, Api::Gemini);
+        insert(&mut connect, &format!("http://127.0.0.1:{port}"));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Key, "Gemini needs a key");
+        assert!(!connect.reuse, "nothing is saved for this entry yet");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("此协议需要 API Key"))
+        );
+        insert(&mut connect, "AIza-fixture");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Discover);
+        assert!(matches!(settle(&mut connect), Polled::Failed(_)));
+        assert_eq!(connect.step, Step::Model);
+        assert!(
+            !connect.manual,
+            "Gemini has a listing; this one merely failed"
+        );
+        assert!(connect.hint(&[], 1, 0).contains("未发现模型"));
+
+        // Bedrock through `custom-native` asks for the region like the preset.
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "custom-native");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "bedrock");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Region);
+
+        // A native address under the legacy entry is detected, never pinned, and
+        // asks for none of the native steps.
+        let mut connect = Connect::start(runtime.handle().clone());
+        pick(&mut connect, "custom");
+        insert(&mut connect, "https://res.openai.azure.com");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(
+            connect.step,
+            Step::Key,
+            "no version or auth step for the legacy entry"
+        );
+        assert_eq!(connect.api, Api::Azure);
+        assert!(!connect.pinned());
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("此协议需要 API Key"))
+        );
+        insert(&mut connect, "fixture-key");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Model);
+        assert!(connect.manual);
+        let pending = connect.pending.as_ref().unwrap();
+        assert_eq!(pending.base_url(), "https://res.openai.azure.com");
+        assert!(
+            pending.api() == Api::Azure,
+            "the saved profile resolves the address at run time"
+        );
+    }
+
+    #[test]
+    fn native_steps_speak_the_interface_language() {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        let runtime = runtime();
+        let mut selected = 0;
+        let mut connect = Connect::start(runtime.handle().clone());
+        let entries = rows(&connect);
+        assert!(
+            entries
+                .iter()
+                .any(|(label, note)| label == "AWS Bedrock Converse"
+                    && note == "enter the AWS region"),
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(label, _)| label == "Custom native-protocol endpoint"),
+            "{entries:?}"
+        );
+        insert(&mut connect, "custom-native");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .hint(&rows(&connect), 1, 8)
+                .starts_with("select protocol [1-8/8]")
+        );
+        insert(&mut connect, "azure");
+        assert_eq!(rows(&connect).len(), 2, "azure and azure-responses");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("enter a Base URL, for example")),
+            "{:?}",
+            connect.notice
+        );
+        insert(&mut connect, "https://res.openai.azure.com");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Version);
+        assert!(connect.hint(&[], 1, 0).starts_with(
+            "API version (YYYY-MM-DD, optionally -preview) · empty keeps the default 2024-10-21"
+        ));
+        insert(&mut connect, "x");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("invalid API version"))
+        );
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Auth);
+        let entries = rows(&connect);
+        assert!(
+            connect
+                .hint(&entries, 1, 2)
+                .starts_with("authentication [1-2/2] ↑↓ select · Enter confirm · Esc cancel")
+        );
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Key);
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .starts_with("API Key · supports $ENV references ·")
+        );
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("this protocol needs an API key"))
+        );
+        insert(&mut connect, "k");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        let hint = connect.hint(&[], 1, 0);
+        assert!(
+            hint.contains("Azure routes by deployment") && hint.contains("Esc cancel"),
+            "{hint}"
+        );
+
+        let mut connect = Connect::start(runtime.handle().clone());
+        insert(&mut connect, "bedrock");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .starts_with("AWS region (e.g. us-east-1; empty reads AWS_REGION)")
+        );
+        insert(&mut connect, "us-east");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("invalid AWS region"))
+        );
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        insert(&mut connect, "us-east-1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        let entries = rows(&connect);
+        let hint = connect.hint(&entries, 1, 3);
+        assert!(
+            hint.contains("credentials come from the AWS environment")
+                && hint.contains("authentication [1-3/3]"),
+            "{hint}"
+        );
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert!(matches!(
+            step_key(
+                &mut connect,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                &mut selected
+            ),
+            Outcome::Keep
+        ));
+        assert_eq!(connect.step, Step::Key);
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .starts_with("Bearer token · $ENV references supported")
+        );
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        insert(&mut connect, "t");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(
+            connect
+                .hint(&[], 1, 0)
+                .contains("this protocol has no model listing; type the model ID")
         );
     }
 }

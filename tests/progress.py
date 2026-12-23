@@ -151,6 +151,9 @@ def run(root, server):
     try:
         tm('new-session', '-d', '-x', '85', '-y', '38', shlex.join(args))
         wait('就绪')
+        # Tool frames and thinking rails here are the classic layout.
+        send('/copy-mode off')
+        wait('经典边框')
         tm('pipe-pane', 'cat > wire')
         send('inspect')
         wait('  │ 先检查文件内容。', '  │ 最后让子任务复核结果', '保留这次检查的失败记录。',
@@ -173,6 +176,11 @@ def run(root, server):
         local = any(shutil.which(name) for name in ('wl-copy', 'xclip', 'xsel'))
         wait('已复制到系统剪贴板。' if local else '已向终端发送复制请求')
         tm('pipe-pane')
+        # `cat` drains the pipe after tmux closes it; under load the last bytes land a moment later.
+        for _ in range(40):
+            if local or b'\x1b]52;' in (root / 'wire').read_bytes():
+                break
+            time.sleep(0.05)
         wire = (root / 'wire').read_bytes()
         copies = re.findall(rb'\x1b\]52;[^;]*;([a-zA-Z0-9+/=]+)', wire)
         assert [base64.b64decode(item).decode() for item in copies] == ([] if local else [ANSWER]), copies
@@ -198,7 +206,8 @@ def run(root, server):
         tm('resize-window', '-x', '25', '-y', '9')
         wait('›')
         send('silent')
-        wait('▾ Thinking · ', 'FINAL_OK', '›')
+        # The fresh process starts in the clean layout: a folded muted title, no rails, no body under NO_COLOR.
+        wait('▸ 思考过程 · ', 'FINAL_OK', '›')
     finally:
         server.resume.set()
         server.finish.set()

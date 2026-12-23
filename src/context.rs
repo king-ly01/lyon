@@ -99,6 +99,64 @@ pub fn compose(root: &Tools, prompt: &str, files: &[String]) -> (serde_json::Val
     (serde_json::Value::Array(parts), stored)
 }
 
+/// The note reminding the model that the checklist still has open items. Shown as the
+/// last block of the user message so the first thing the model does is reconcile it.
+pub const TASK_REMINDER: &str = "The session checklist still has open items from an earlier turn. Before anything else, call update_tasks to keep it current with this new message: add what it asks for, drop or cancel what no longer applies, and clear the list (an empty `tasks` array) when nothing is left. Then carry on.";
+
+/// The open items of the most recent successful checklist, as `[open_tasks]` lines; empty
+/// without a checklist or when everything in it is completed or cancelled.
+pub fn open_tasks(tasks: &serde_json::Value) -> Vec<String> {
+    tasks
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|t| matches!(t["status"].as_str(), Some("pending" | "in_progress")))
+                .map(|t| {
+                    let status = t["status"].as_str().unwrap_or("pending");
+                    format!("- [{status}] {}", t["text"].as_str().unwrap_or(""))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Appends the checklist reminder to the user message sent to the model and to the light
+/// text stored for it, so a reopened session sees the same reminder in the same place
+/// instead of a second copy on replay. Nothing changes without open items.
+pub fn with_task_reminder(
+    content: serde_json::Value,
+    stored: String,
+    open: &[String],
+) -> (serde_json::Value, String) {
+    if open.is_empty() {
+        return (content, stored);
+    }
+    let note = format!("{TASK_REMINDER}\n[open_tasks]\n{}", open.join("\n"));
+    let stored = format!("{stored}\n\n{note}");
+    let note_text = |text: &str| serde_json::Value::String(format!("{text}\n\n{note}"));
+    let content = match content {
+        // The wire form of a user turn: only its `content` carries the note.
+        serde_json::Value::Object(mut msg) => {
+            if let serde_json::Value::String(text) = msg.remove("content").unwrap_or_default() {
+                msg.insert("content".into(), note_text(&text));
+            }
+            serde_json::Value::Object(msg)
+        }
+        serde_json::Value::String(text) => note_text(&text),
+        serde_json::Value::Array(mut parts) => {
+            if let Some(serde_json::Value::String(text)) = parts.first().map(|p| p["text"].clone()) {
+                parts[0]["text"] = serde_json::Value::String(format!("{text}\n\n{note}"));
+            } else {
+                parts.insert(0, serde_json::json!({"type": "text", "text": note.clone()}));
+            }
+            serde_json::Value::Array(parts)
+        }
+        other => other,
+    };
+    (content, stored)
+}
+
 /// The user message for the model alone (tests only; the engine needs the stored text too).
 #[cfg(test)]
 pub fn message(root: &Tools, prompt: &str, files: &[String]) -> serde_json::Value {

@@ -99,7 +99,7 @@ def check(mode):
             send("/li\t")
             start = len(output)
             send("\r")
-            assert "s\t当前会话".encode() in output[start:]
+            assert "s    当前会话".encode() in output[start:] or "s\t当前会话".encode() in output[start:]
             assert "不可见".encode() not in output
             start = len(output)
             send('/connect\r')

@@ -678,7 +678,6 @@ fn unique_previous(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
-#[cfg(windows)]
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let delays = [100u64, 200, 400, 800, 1000];
     let mut last_err = None;
@@ -697,7 +696,6 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
 }
 
-#[cfg(windows)]
 fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
     let Some(path) = temporary.0.clone() else {
         return Err(std::io::Error::new(
@@ -724,7 +722,6 @@ fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::R
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
 }
-
 /// Marker written next to `exe` after a Windows self-update so startup cleanup only removes
 /// backups created by Lyon's updater and never a user's own `.old` file.
 #[cfg(any(windows, test))]
@@ -838,6 +835,87 @@ impl Drop for Temporary {
     }
 }
 
+/// Where `lyon install` puts the executable: `LYON_INSTALL_DIR`, else the per-user
+/// bin directory the install scripts use.
+pub fn default_install_dir() -> PathBuf {
+    std::env::var_os("LYON_INSTALL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .unwrap_or_default();
+            PathBuf::from(home).join(".local").join("bin")
+    })
+}
+
+/// Copies the running executable into `dir` (created when missing) as `lyon`
+/// (`lyon.exe` on Windows) and reports the result. A byte-identical file already in
+/// place is left alone so the command is safe to repeat.
+pub fn install(dir: &Path) -> Result<String> {
+    let src = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
+    let mut dst = dir.to_path_buf();
+    if dst.file_name().is_none_or(|n| n.is_empty()) {
+        dst.pop();
+    }
+    fs::create_dir_all(&dst)
+        .map_err(|error| crate::t!("无法创建安装目录：{error}", error = error))?;
+    let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+    let exe = dst.join(name);
+    let same = match (src.canonicalize(), exe.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        let bytes = fs::read(&src).map_err(|error| crate::t!("无法读取临时文件：{error}", error = error))?;
+        let (temporary, mut file) = Temporary::create(&dst)?;
+        file.write_all(&bytes)
+            .map_err(|error| crate::t!("无法写入新的程序文件：{error}", error = error))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                temporary.0.as_deref().unwrap(),
+                fs::Permissions::from_mode(0o755),
+            );
+        }
+        rename_temp_with_retry(temporary, &exe).map_err(|error| {
+            crate::t!("无法替换程序文件：{error}", error = error)
+        })?;
+    }
+    let path_hint = if cfg!(windows) {
+        windows_path_contains(&dst)
+            .then_some(String::new())
+            .unwrap_or_else(|| format!("{}\n", crate::t!("请将以下目录加入 PATH：{dir}", dir = dst.display())))
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "{}\n{}",
+        crate::t!("已安装到 {path}", path = exe.display()),
+        path_hint
+    ))
+}
+
+/// Whether the user-level `Path` already lists `dir` (Windows only).
+#[cfg(windows)]
+fn windows_path_contains(dir: &Path) -> bool {
+    let Some(path) = std::env::var_os("Path").or_else(|| std::env::var_os("PATH")) else {
+        return false;
+    };
+    path.to_string_lossy()
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| Path::new(p) == dir || p.trim_end_matches('\\').eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+#[cfg(not(windows))]
+fn windows_path_contains(_dir: &Path) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +978,44 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    /// The PATH hint is only shown for a directory missing from the user `Path`.
+    #[test]
+    fn install_hint_only_when_missing_from_path() {
+        #[cfg(windows)]
+        assert!(!windows_path_contains(Path::new(r"C:\nowhere\bin")));
+        #[cfg(not(windows))]
+        assert!(windows_path_contains(Path::new("/nowhere/bin")));
+    }
+
+    /// `install` replaces an older file in place and leaves nothing else behind.
+    #[test]
+    fn install_replaces_stale_file_and_leaves_no_temp_files() {
+        let dir: PathBuf = scratch();
+        let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+        let exe = dir.join(name);
+        fs::write(&exe, b"old").unwrap();
+        let first = install(&dir).unwrap();
+        assert!(first.contains(&exe.display().to_string()));
+        let installed = fs::read(&exe).unwrap();
+        assert!(!installed.is_empty() && installed != b"old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(install(&dir).unwrap(), first);
+        let mut entries = fs::read_dir(&dir).unwrap();
+        assert_eq!(entries.next().unwrap().unwrap().file_name(), name.as_ref() as &std::ffi::OsStr);
+        assert!(entries.next().is_none());
+    }
+
+    /// A `--dir` ending in a separator still resolves to a directory.
+    #[test]
+    fn install_accepts_trailing_separator() {
+        let dir: PathBuf = scratch();
+        let mut text = dir.display().to_string();
+        text.push(std::path::MAIN_SEPARATOR);
+        let _ = install(Path::new(&text)).unwrap();
+        assert!(dir.join(if cfg!(windows) { "lyon.exe" } else { "lyon" }).is_file());
+    }
+
 
     /// The names below `dir`, sorted.
     fn names(dir: &Path) -> Vec<String> {

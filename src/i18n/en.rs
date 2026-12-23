@@ -24,12 +24,40 @@ pub(super) const EN: &[Row] = &[
         "API Key · supports $ENV references · {} · Enter confirm · Esc cancel",
     ),
     (
+        "API 版本无效，需形如 2024-10-21 或 2025-03-01-preview",
+        "invalid API version; expected a form like 2024-10-21 or 2025-03-01-preview",
+    ),
+    (
+        "API 版本（YYYY-MM-DD，可加 -preview）· 留空用默认 {} · Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "API version (YYYY-MM-DD, optionally -preview) · empty keeps the default {} · Enter confirm · Ctrl-U clear · Esc cancel",
+    ),
+    ("AWS Bedrock Converse", "AWS Bedrock Converse"),
+    (
+        "AWS 区域无效，需形如 us-east-1",
+        "invalid AWS region; expected a form like us-east-1",
+    ),
+    (
+        "AWS 区域（如 us-east-1，留空读取 AWS_REGION）· Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "AWS region (e.g. us-east-1; empty reads AWS_REGION) · Enter confirm · Ctrl-U clear · Esc cancel",
+    ),
+    ("Anthropic Messages", "Anthropic Messages"),
+    ("Azure OpenAI Chat", "Azure OpenAI Chat"),
+    ("Azure OpenAI Responses", "Azure OpenAI Responses"),
+    (
+        "Azure 按部署名路由{query} · 输入部署名后 Enter 保存 · Esc 取消",
+        "Azure routes by deployment{query} · type the deployment name and press Enter to save · Esc cancel",
+    ),
+    (
         "Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消",
         "Base URL · Enter confirm · Ctrl-U clear · Esc cancel",
     ),
     (
-        "Base URL 无效，需形如 https://主机/v1",
-        "invalid Base URL; expected something like https://host/v1",
+        "Base URL 无效，需形如 {}",
+        "invalid Base URL; expected a form like {}",
+    ),
+    (
+        "Bearer 令牌 · 支持 $ENV 引用（如 $AWS_BEARER_TOKEN_BEDROCK）· Enter 确认 · Esc 取消",
+        "Bearer token · $ENV references supported (e.g. $AWS_BEARER_TOKEN_BEDROCK) · Enter confirm · Esc cancel",
     ),
     (
         "Git 工作副本创建失败",
@@ -55,6 +83,7 @@ pub(super) const EN: &[Row] = &[
         "Global · 配置目录不可用",
         "Global · config directory unavailable",
     ),
+    ("Google Gemini", "Google Gemini"),
     ("HTTP · 仅展示", "HTTP · display only"),
     (
         "Language · 选择界面语言",
@@ -79,7 +108,8 @@ pub(super) const EN: &[Row] = &[
         "Markdown {} 字节，/export 路径 写入文件",
         "Markdown {} bytes; use /export PATH to write a file",
     ),
-    ("Ollama 本地", "Ollama (local)"),
+    ("Ollama 原生", "Ollama (native)"),
+    ("Ollama（OpenAI 兼容）", "Ollama (OpenAI-compatible)"),
     (
         "Permission Config Editor · {scope} · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回",
         "Permission Config Editor · {scope} · ↑/↓ select · Space/←/→ toggle · Enter save and apply · Esc back",
@@ -128,6 +158,10 @@ pub(super) const EN: &[Row] = &[
     ),
     ("[当前] {detail}", "[current] {detail}"),
     ("job-object（仅进程树）", "job-object (process tree only)"),
+    (
+        "max_tokens 必须大于思考预算",
+        "max_tokens must exceed the thinking budget",
+    ),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "mode {} · effort {} · thinking {} · subtask limit {} · shared concurrency {}",
@@ -302,6 +336,11 @@ pub(super) const EN: &[Row] = &[
         "使用 /permissions 打开权限配置编辑器",
         "use /permissions to open the permission editor",
     ),
+    ("供应商拒绝了本次请求", "the provider refused this request"),
+    (
+        "供应商暂时不可用或已限流",
+        "the provider is temporarily unavailable or rate limiting",
+    ),
     (
         "保存即信任此工作区 · {}",
         "Saving trusts this workspace · {}",
@@ -317,6 +356,10 @@ pub(super) const EN: &[Row] = &[
     (
         "写交接记录到 docs/handoff/HANDOFF.md",
         "write a handoff note to docs/handoff/HANDOFF.md",
+    ),
+    (
+        "凭据取自 AWS 环境变量（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 或 AWS_BEARER_TOKEN_BEDROCK），不在此输入",
+        "credentials come from the AWS environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN or AWS_BEARER_TOKEN_BEDROCK); nothing is entered here",
     ),
     ("分支名无效", "invalid branch name"),
     (
@@ -360,6 +403,11 @@ pub(super) const EN: &[Row] = &[
     ("压缩中", "Compacting"),
     ("压缩会话", "compact the session"),
     ("压缩已排队。", "compaction queued."),
+    ("原文含不安全的控制字符，未复制", "Unsafe control characters; not copied"),
+    (
+        "原生历史记录与当前供应商不匹配，已忽略",
+        "native history from another provider was ignored",
+    ),
     ("发布中缺少 {}", "the release is missing {}"),
     (
         "发现新版本 Lyon v{}（当前 v{}）",
@@ -405,10 +453,12 @@ pub(super) const EN: &[Row] = &[
         "command help {} ←/→/Tab switch · Esc back",
     ),
     ("回复中", "Replying"),
+    ("回复超过终端复制上限，可用 /copy file 保存完整回复。", "Reply exceeds terminal copy limit. Use /copy file to save the full reply."),
     (
         "回复超过终端复制上限，请选择文本复制",
         "the reply exceeds the terminal copy limit; select text to copy it",
     ),
+    ("图片无效或格式不支持", "invalid or unsupported image"),
     (
         "在 $EDITOR 中编辑当前草稿",
         "edit the current draft in $EDITOR",
@@ -418,6 +468,8 @@ pub(super) const EN: &[Row] = &[
         "复制倒数第 N 条回复（F6；/copy N；优先系统剪贴板，否则 OSC 52）",
         "copy the Nth-from-last reply (F6; /copy N; system clipboard first, else OSC 52)",
     ),
+    ("复制原文：/copy [last|code|thinking|all|N|file [N]]", "Copy original text: /copy [last|code|thinking|all|N|file [N]]"),
+    ("复制失败，可用 /copy file 保存完整回复。", "Copy failed. Use /copy file to save the full reply."),
     (
         "复制最近回复（/copy N 复制倒数第 N 条）",
         "copy the latest reply (/copy N copies the Nth-from-last)",
@@ -437,6 +489,8 @@ pub(super) const EN: &[Row] = &[
         "the package must contain exactly one file",
     ),
     ("安装包损坏或格式错误", "package is corrupt or malformed"),
+    ("完整复制排版：/copy-mode [on|off|status]", "Clean copy: /copy-mode [on|off|status]"),
+    ("完整复制排版：开", "Clean copy: on"),
     ("定时任务 #{id} 触发", "scheduled task #{id} fired"),
     ("定时任务：", "scheduled task:"),
     (
@@ -480,6 +534,10 @@ pub(super) const EN: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "working directory: {root} ({n} unsent -f attachments dropped)",
+    ),
+    (
+        "工具定义或调用参数无效",
+        "invalid tool definition or call arguments",
     ),
     (
         "工具执行后回合中止。",
@@ -538,6 +596,7 @@ pub(super) const EN: &[Row] = &[
     ("已回答：{text}", "answered: {text}"),
     ("已复制到系统剪贴板。", "copied to the system clipboard."),
     ("已安排 #{id}：{} {}", "scheduled #{id}: {} {}"),
+    ("已安装到 {path}", "Installed to {path}"),
     ("已导入 {} 个会话", "imported {} sessions"),
     ("已导出：{arg}", "exported: {arg}"),
     (
@@ -631,6 +690,7 @@ pub(super) const EN: &[Row] = &[
     ("快捷键", "shortcuts"),
     ("忽略此版本", "Ignore this version"),
     ("思考中", "Thinking"),
+    ("思考过程", "Thinking"),
     ("恢复", "resume"),
     ("恢复会话", "resume session"),
     ("恢复已撤销的一轮", "reapply an undone turn"),
@@ -710,6 +770,7 @@ pub(super) const EN: &[Row] = &[
         "cannot write the new executable: {error}",
     ),
     ("无法列出工作树", "cannot list worktrees"),
+    ("无法创建安装目录：{error}", "cannot create the install directory: {error}"),
     ("无法创建工作树", "cannot create a worktree"),
     (
         "无法初始化更新客户端",
@@ -911,6 +972,10 @@ pub(super) const EN: &[Row] = &[
         "model ID cannot exceed {} bytes",
     ),
     (
+        "模型 ID 对此协议无效：不能含 / ? # % 等字符",
+        "invalid model ID for this protocol: no / ? # % characters",
+    ),
+    (
         "模型 {} · mode {} · effort {} · thinking {}",
         "model {} · mode {} · effort {} · thinking {}",
     ),
@@ -922,8 +987,24 @@ pub(super) const EN: &[Row] = &[
         "模型 未连接 · /connect 选择",
         "model not connected · pick with /connect",
     ),
+    (
+        "模型输出不完整：连接在结束前中断",
+        "model output incomplete: the connection ended before the finish",
+    ),
+    (
+        "模型返回的数据损坏或格式无法识别",
+        "the model returned corrupt or unrecognized data",
+    ),
     ("正在下载并校验更新…", "Downloading and verifying update…"),
     ("正在发现 MCP 工具…", "discovering MCP tools…"),
+    (
+        "此协议不支持模型列表，请手动填写模型 ID",
+        "this protocol has no model listing; type the model ID",
+    ),
+    (
+        "此协议需要 API Key，可填 $ENV 引用",
+        "this protocol needs an API key; a $ENV reference works",
+    ),
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "this command needs a live session. run /connect NAME first.",
@@ -936,6 +1017,8 @@ pub(super) const EN: &[Row] = &[
     ("沙箱路径必须是 UTF-8", "Sandbox paths must be UTF-8"),
     ("没有匹配“{query}”的命令。", "no command matches “{query}”."),
     ("没有可复制的回复", "no reply to copy"),
+    ("没有可复制的完整代码块", "No complete code block to copy"),
+    ("没有可复制的思考过程", "No visible thinking to copy"),
     ("没有可恢复的会话", "no session to resume"),
     ("没有定时任务 #{id}", "no scheduled task #{id}"),
     (
@@ -967,6 +1050,8 @@ pub(super) const EN: &[Row] = &[
         "用法：/copy [N]（N 为倒数第 N 条回复）",
         "usage: /copy [N] (N counts back from the last reply)",
     ),
+    ("用法：/copy [last|code|thinking|all|N|file [N]]", "Usage: /copy [last|code|thinking|all|N|file [N]]"),
+    ("用法：/copy-mode [on|off|status]", "Usage: /copy-mode [on|off|status]"),
     ("用法：/debug", "usage: /debug"),
     ("用法：/goal 目标", "usage: /goal GOAL"),
     (
@@ -1019,6 +1104,7 @@ pub(super) const EN: &[Row] = &[
         "管理工作树：list · add <分支> [路径]",
         "manage worktrees: list · add <branch> [path]",
     ),
+    ("系统剪贴板不可用，可用 /copy file 保存完整回复。", "Clipboard unavailable. Use /copy file to save the full reply."),
     (
         "纯文本模式不支持 OSC 52 复制",
         "plain-text mode does not support OSC 52 copy",
@@ -1041,6 +1127,7 @@ pub(super) const EN: &[Row] = &[
         "终端被挂起，已结束。",
         "the terminal was suspended and ended.",
     ),
+    ("经典边框", "Classic framed"),
     ("继续最近会话", "continue the most recent session"),
     (
         "编辑内容超过 64 KiB，已截断。",
@@ -1080,6 +1167,7 @@ pub(super) const EN: &[Row] = &[
         "自定义 OpenAI 兼容端点",
         "Custom OpenAI-compatible endpoint",
     ),
+    ("自定义原生协议端点", "Custom native-protocol endpoint"),
     ("自定义地址", "custom address"),
     ("自定义输入…", "custom input…"),
     (
@@ -1095,6 +1183,14 @@ pub(super) const EN: &[Row] = &[
     ("计划模式 · 只读", "plan mode · read-only"),
     ("计划：{task}", "plan: {task}"),
     (
+        "认证方式{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "authentication{query} [{start}-{end}/{}] ↑↓ select · Enter confirm · Esc cancel",
+    ),
+    (
+        "认证方式{query} · 无匹配 · Esc 取消",
+        "authentication{query} · no match · Esc cancel",
+    ),
+    (
         "记住一条偏好：/remember 内容",
         "remember a preference: /remember CONTENT",
     ),
@@ -1102,6 +1198,7 @@ pub(super) const EN: &[Row] = &[
         "语言保存失败：{error}",
         "failed to save the language: {error}",
     ),
+    ("请从列表中选择一项", "select an item from the list first"),
     ("请先启用 --allow-read", "enable --allow-read first"),
     (
         "请先用 /cd 切换到 Git 仓库根目录",
@@ -1119,6 +1216,7 @@ pub(super) const EN: &[Row] = &[
         "请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL",
         "configure both LYON_RUST_BASE_URL and LYON_RUST_MODEL",
     ),
+    ("请将以下目录加入 PATH：{dir}", "Add this directory to your PATH: {dir}"),
     (
         "请把本次会话的交接记录写到 {path}：文件已存在就追加一条带时间戳的记录，不存在就创建（父目录不存在时先建好）。内容包括当前任务状态、关键决策及理由、改动的文件、未解决的问题和下一步，必要时参考 git status 和 git log；不要改写已有记录，不要把密钥、令牌、密码等凭据写进记录。最后汇报写入了哪些章节。",
         "Write this session's handoff record to {path}: if the file exists, append a timestamped entry; otherwise create it (creating parent directories first if needed). Include the current task state, key decisions and reasons, changed files, unresolved issues and next steps, referring to git status and git log as needed; do not rewrite existing entries and do not write credentials such as keys, tokens or passwords into the file. Finally report which sections you wrote.",
@@ -1148,8 +1246,8 @@ pub(super) const EN: &[Row] = &[
         "set --profile or LYON_RUST_BASE_URL and LYON_RUST_MODEL",
     ),
     (
-        "请输入 Base URL，例如 http://127.0.0.1:11434/v1",
-        "enter a Base URL, for example http://127.0.0.1:11434/v1",
+        "请输入 Base URL，例如 {}",
+        "enter a Base URL, for example {}",
     ),
     (
         "请阅读并遵循技能 {name}（{path}）：{argument}",
@@ -1170,6 +1268,7 @@ pub(super) const EN: &[Row] = &[
         "输入 / 浏览命令 · ? 打印快捷键",
         "type / to browse commands · ? prints shortcuts",
     ),
+    ("输入 AWS 区域", "enter the AWS region"),
     ("输入不能为空", "input cannot be empty"),
     (
         "输入答案 · Enter 提交 · Esc 返回",
@@ -1195,6 +1294,14 @@ pub(super) const EN: &[Row] = &[
     (
         "选择供应商{query} · 无匹配 · Esc 取消",
         "select provider{query} · no match · Esc cancel",
+    ),
+    (
+        "选择协议{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "select protocol{query} [{start}-{end}/{}] ↑↓ select · Enter confirm · Esc cancel",
+    ),
+    (
+        "选择协议{query} · 无匹配 · Esc 取消",
+        "select protocol{query} · no match · Esc cancel",
     ),
     (
         "选择已配置模型；/models NAME 切换，同 /connect NAME",

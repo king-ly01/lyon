@@ -26,6 +26,11 @@ use crate::{
 };
 
 const MAX_STEPS: usize = 128;
+/// Steps one turn may take: grows with the tool-call budget so a `--max-tool-calls 300`
+/// session is not cut off at the default step cap, never above 512.
+fn turn_steps(max_tool_calls: usize) -> usize {
+    max_tool_calls.max(MAX_STEPS).min(512)
+}
 const MAX_TOOL_CALLS: usize = 256;
 pub(crate) const TOOL_BYTES: usize = 32 * 1024;
 
@@ -383,6 +388,30 @@ fn shell_tokens(segment: &str) -> Vec<String> {
 
 /// Files a tool call reads: `read_file` directly, or the readers above through `shell`.
 fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
+    tool_read_paths_unfiltered(name, args)
+        .into_iter()
+        .filter(|path| plausible_path(path))
+        .collect()
+}
+
+/// A path the ledger may hold: never a shell substitution (`$(…)`, `…`), a variable
+/// expansion (`${…}`), a command wrapper (`file:line`, `--flag`) or anything with
+/// control characters; those are pseudo-filenames a token scan mistook for a file.
+fn plausible_path(path: &str) -> bool {
+    // A drive letter is the only colon a real path may hold (`C:\x`); a `file:line`
+    // wrapper or a `file:column` reference is not a file.
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let drive_colon = path.len() > 1 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic();
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.contains(['$', '`', ';', '|', '<', '>', '\n', '\r'])
+        && !path.starts_with('(')
+        && !path.ends_with(')')
+        && !path.contains("://")
+        && !(basename.contains(':') && !(drive_colon && basename == path))
+}
+
+fn tool_read_paths_unfiltered(name: &str, args: &str) -> Vec<String> {
     let call = Call::parse(args);
     if matches!(name, "read_file" | "view_image" | "grep_search") {
         return call.text("path").map(|p| vec![ledger_path(p)]).unwrap_or_default();
@@ -399,6 +428,11 @@ fn tool_read_paths(name: &str, args: &str) -> Vec<String> {
         let Some(first) = tokens.first() else {
             continue;
         };
+        // A substitution in the command hands the reader its expanded output, not the
+        // literal words: nothing in such a segment names a file that was read.
+        if segment.contains("$(") || segment.contains('`') || segment.contains("${") {
+            continue;
+        }
         let program = first.rsplit('/').next().unwrap_or(first);
         if matches!(program, "sed" | "cat" | "head" | "tail" | "nl" | "awk" | "grep" | "rg") {
             paths.extend(read_paths_of(program, &tokens[1..]));
@@ -2208,6 +2242,10 @@ impl Engine {
                     Vec::new()
                 };
                 let (content, stored) = self.user_message(prompt, &files);
+                // An unfinished checklist from an earlier turn travels with the new message:
+                // the model reconciles it first instead of leaving it stale (or never using it).
+                let open = crate::context::open_tasks(&latest_tasks(&messages).unwrap_or(serde_json::Value::Null));
+                let (content, stored) = crate::context::with_task_reminder(content, stored, &open);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 // The prompt is stored in its light form from the first checkpoint on.
@@ -2668,7 +2706,8 @@ impl Engine {
         let ledger = std::sync::Mutex::new(ReadLedger::default());
         let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
-        for step in 0..MAX_STEPS {
+        let max_steps = turn_steps(self.max_tool_calls);
+        for step in 0..max_steps {
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
@@ -2925,8 +2964,8 @@ impl Engine {
                 if let Some(gate) = &mut check {
                     let remaining = self.max_tool_calls.saturating_sub(charged);
                     let review = self.review_check(gate, &request, tx).await;
-                    let retry = step + 2 < MAX_STEPS && gate.retry(remaining);
-                    if step + 1 < MAX_STEPS && (retry || review.is_some()) {
+                    let retry = step + 2 < max_steps && gate.retry(remaining);
+                    if step + 1 < max_steps && (retry || review.is_some()) {
                         let instruction = if retry {
                             "补验：只填补缺失的证据或修复失败，遵守原要求和权限，不能执行则如实收尾。"
                         } else {
@@ -2935,7 +2974,7 @@ impl Engine {
                         assessment = Some(format!("{}\n{}\n{instruction}\n{}", gate.report(), gate.guide(), review.unwrap_or_default()));
                     }
                 }
-                let nudge = if !plan && shell && levels.shell == Level::Allow && step + 1 < MAX_STEPS
+                let nudge = if !plan && shell && levels.shell == Level::Allow && step + 1 < max_steps
                     && !verified_since_edit && !shell_blocked.load(Ordering::Relaxed)
                     && assistant["content"].as_str().is_some_and(command_handoff)
                     && reminded.insert("narrated_shell")
@@ -2943,7 +2982,7 @@ impl Engine {
                     Some("请不要把待执行命令交给用户。立即通过 shell 等工具自行执行获准的诊断、构建或测试命令，并核验实际产物后再报告结果。")
                 } else if check.is_some() {
                     assessment.as_deref()
-                } else if step + 2 < MAX_STEPS && !plan {
+                } else if step + 2 < max_steps && !plan {
                     if empty_reply && reminded.insert("empty") {
                         Some("工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。")
                     } else if tasks_incomplete && reminded.insert("tasks") {
@@ -3887,7 +3926,7 @@ impl Engine {
         if let Some((_, write)) = &mut turn { write.stop_reason = Some("step_limit"); }
         if parent.is_some() { return Err("incomplete: step_limit".into()); }
         let mut summary = json!({"role":"assistant", "content":format!(
-            "本轮已达 {MAX_STEPS} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
+            "本轮已达 {max_steps} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
         )});
         append_report(&mut summary, &scratch.finish(tools.as_ref().and_then(Tools::session_tmp)));
         if let Some(gate) = &mut check {
@@ -5780,6 +5819,14 @@ mod tests {
             ("cat src/engine.rs > out.txt", vec!["src/engine.rs"]),
             ("echo hi", vec![]),
             ("cargo build --release 2>&1", vec![]),
+            // A substitution, an expansion or a wrapper is a pseudo-filename, never a file read.
+            ("cat $(find . -name x.md)", vec![]),
+            ("cat `git ls-files '*.rs'`", vec![]),
+            ("cat ${HOME}/notes.md", vec![]),
+            ("cat src/main.rs:12", vec![]),
+            ("cat src/main.rs; rm -rf /", vec!["src/main.rs"]),
+            ("cat -- -weird.txt", vec![]),
+            ("cat 'report(1).txt'", vec!["report(1).txt"]),
         ];
         for (command, expected) in cases {
             let args = json!({"command": command}).to_string();
@@ -5787,7 +5834,19 @@ mod tests {
         }
         let read = json!({"path":"./src/engine.rs"}).to_string();
         assert_eq!(tool_read_paths("read_file", &read), vec!["src/engine.rs"]);
+        for pseudo in ["$(cat secret)", "`id`", "${HOME}/.ssh/id_rsa", "-rf", "a|b", "https://x/y"] {
+            let read = json!({"path": pseudo}).to_string();
+            assert!(tool_read_paths("read_file", &read).is_empty(), "{pseudo}");
+        }
         assert!(tool_read_paths("grep_search", &json!({"query":"x"}).to_string()).is_empty());
+    }
+
+    #[test]
+    fn turn_steps_grows_with_the_tool_budget_and_stays_capped() {
+        assert_eq!(turn_steps(1), MAX_STEPS);
+        assert_eq!(turn_steps(128), 128);
+        assert_eq!(turn_steps(300), 300);
+        assert_eq!(turn_steps(2000), 512);
     }
 
     #[test]
@@ -6986,9 +7045,11 @@ mod tests {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("loop").await.unwrap();
-        let engine = fixture.engine(1, true);
+        let engine = fixture.engine(1, true).with_max_tool_calls(MAX_STEPS);
         let task = start(&engine, &id, "loop");
-        for index in 0..MAX_STEPS {
+        // Pin the budget to 128 so the turn ends at MAX_STEPS (the default 256 raises it).
+        let steps = MAX_STEPS;
+        for index in 0..steps {
             fixture
                 .request()
                 .await
@@ -6998,8 +7059,8 @@ mod tests {
         }
         task.await.unwrap().unwrap();
         let saved = fixture.store.load(&id).await.unwrap();
-        // 128 assistant/tool pairs, the user prompt, and the local report.
-        assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
+        // One assistant/tool pair per step, the user prompt, and the local report.
+        assert_eq!(saved.len(), steps * 2 + 2);
         let pairs: Vec<&Value> = saved[1..saved.len() - 1]
             .iter()
             .filter(|m| m["role"] != "user")
@@ -9073,7 +9134,7 @@ mod tests {
         let review = engine.clone().reviewing();
         assert!(review.plan && review.permissions.mode == Mode::Plan);
         let base = crate::Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: Permissions {
                 write: Level::Deny,
@@ -9979,6 +10040,46 @@ mod tests {
         assert!(body.contains("[modified_files]\nsrc/lib.rs\n[last_error]"), "{body}");
     }
 
+    #[tokio::test]
+    async fn a_new_message_reminds_the_model_of_unfinished_checklist_items() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("stale checklist").await.unwrap();
+        let open = vec![
+            json!({"role":"user","content":"earlier request"}),
+            call_as("a", "update_tasks", json!({"tasks":[{"text":"ship the fix","status":"in_progress"},{"text":"done step","status":"completed"}]})),
+            json!({"role":"tool","tool_call_id":"a","content":"Task checklist updated."}),
+            answer("working on it"),
+        ];
+        fixture.store.append(&id, 0, &open).await.unwrap();
+        let engine = fixture.engine(1, true);
+        let task = start(&engine, &id, "also add a test");
+        let request = fixture.request().await;
+        let last = request.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str().unwrap().to_owned();
+        assert!(last.starts_with("also add a test\n\n"), "{last}");
+        assert!(last.contains(crate::context::TASK_REMINDER), "{last}");
+        assert!(last.ends_with("[open_tasks]\n- [in_progress] ship the fix"), "{last}");
+        assert!(!last.contains("done step"), "{last}");
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        // The stored prompt carries the same note once, so a reopened session replays it as is.
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved[open.len()]["content"], last);
+
+        // A checklist with nothing left open adds nothing.
+        let count = fixture.store.snapshot(&id).await.unwrap().0.count;
+        fixture.store.append(&id, count, &[call_as("b", "update_tasks", json!({"tasks":[{"text":"ship the fix","status":"completed"}]})),
+            json!({"role":"tool","tool_call_id":"b","content":"Task checklist updated."}), answer("shipped")]).await.unwrap();
+        let task = start(&engine, &id, "thanks");
+        let request = fixture.request().await;
+        assert_eq!(
+            request.body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "thanks"
+        );
+        request.answer(answer("done"));
+        task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn fallback_groups_by_its_headers_only_so_bracketed_paths_stay_items() {
         // Twenty long paths that begin like a header would. As items they share one clipped
@@ -10285,7 +10386,7 @@ mod tests {
         task.await.unwrap().unwrap();
         // An agent without an effort inherits the session's effort through `Settings::engine`.
         let settings = crate::Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: crate::permissions::Permissions::default(),
             session_policy: false,
@@ -10445,7 +10546,7 @@ mod tests {
 
         // Apply a session-scoped permission override (`write = Allow`) via Settings::session_policy.
         let settings = crate::Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: Permissions {
                 write: Level::Allow,

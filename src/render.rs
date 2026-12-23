@@ -19,12 +19,75 @@ impl Density{
 }
 const PALETTE:[[u8;5];13]=[[70,83,107,60,90],[149,163,188,146,90],[243,246,255,255,97],[101,242,208,86,96],[130,168,255,111,94],[167,139,250,141,95],[244,114,182,212,95],[112,227,168,79,92],[255,208,128,222,93],[255,133,147,210,91],[181,154,255,141,95],[98,221,251,81,96],[210,219,235,189,37]];
 pub fn paint(s:&str,i:usize,color:bool)->String{tint(s,PALETTE[i],color)}
-fn tint(s:&str,[r,g,b,n,a]:[u8;5],color:bool)->String{
- if !color{return s.into()}
- let ct=std::env::var("COLORTERM").unwrap_or_default();
- let term=std::env::var("TERM").unwrap_or_default();
- let code=if matches!(ct.as_str(),"truecolor"|"24bit")||term.contains("direct"){format!("38;2;{r};{g};{b}")}else if term.contains("256"){format!("38;5;{n}")}else{a.to_string()};
- styled(s,&code,true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ColorTier { Plain, Ansi, Indexed, TrueColor }
+
+impl ColorTier {
+    pub fn detect(color: bool) -> Self {
+        if !color { return Self::Plain; }
+        let ct = std::env::var("COLORTERM").unwrap_or_default();
+        let term = std::env::var("TERM").unwrap_or_default();
+        Self::from_env(&ct, &term)
+    }
+
+    fn from_env(ct: &str, term: &str) -> Self {
+        if matches!(ct, "truecolor" | "24bit") || term.contains("direct") {
+            Self::TrueColor
+        } else if term.contains("256") {
+            Self::Indexed
+        } else {
+            Self::Ansi
+        }
+    }
+
+    fn tint(self, s: &str, [r,g,b,n,a]: [u8;5], attrs: &str) -> String {
+        let code = match self {
+            Self::Plain => return s.to_owned(),
+            Self::TrueColor => format!("{attrs}38;2;{r};{g};{b}"),
+            Self::Indexed => format!("{attrs}38;5;{n}"),
+            Self::Ansi => format!("{attrs}{a}"),
+        };
+        styled(s, &code, true)
+    }
+
+    pub fn thinking(self, prefix: &str, text: &str) -> String {
+        let attrs = if self == Self::Ansi { "2;3;" } else { "3;" };
+        self.tint(prefix, [100,116,139,67,36], "")
+            + &self.tint(text, [148,163,184,103,36], attrs)
+    }
+
+    pub fn thought(self, label: &str) -> String {
+        self.tint(label, [96,165,250,68,36], "")
+    }
+
+    pub fn error_badge(self, badge: &str) -> String {
+        self.tint(badge, [220,38,38,203,31], "1;")
+    }
+
+    pub fn error_text(self, text: &str) -> String {
+        self.tint(text, [239,68,68,203,31], "")
+    }
+
+    pub fn error_gutter(self, gutter: &str) -> String {
+        self.tint(gutter, [190,72,89,167,31], "")
+    }
+
+    pub fn error(self, text: &str) -> String {
+        let text = crate::clean(text).replace('\t', "    ");
+        let mut lines = text.trim_end().lines();
+        let first = lines.next().unwrap_or_default();
+        let mut result = self.error_badge(if first.is_empty() { "✗" } else { "✗ " });
+        result += &self.error_text(first);
+        for line in lines {
+            result.push('\n');
+            result += &self.error_gutter("  │ ");
+            result += &self.error_text(line);
+        }
+        result
+    }
+}
+fn tint(s:&str,palette:[u8;5],color:bool)->String{
+ ColorTier::detect(color).tint(s,palette,"")
 }
 fn middle(s:&str,n:usize)->String{
  if s.width()<=n{return s.into()}
@@ -110,13 +173,22 @@ fn highlight(s:&str,lang:&str,color:bool)->String{
 /// The columns markdown has at terminal width `w`: two short of the edge, so a
 /// block's frame never touches the margin and a 160-column window wraps at 158.
  pub fn cols(w:usize)->usize{w.saturating_sub(2).max(1)}
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyMode { #[default] Clean, Classic }
+
+mod clean;
+pub use clean::last_code;
+
 #[derive(Default)]
 pub struct Markdown{
+ pub mode: CopyMode,
+ clean: clean::Layout,
  pending:String,streamed_line:bool,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
 }
 impl Markdown{
  pub fn push(&mut self,text:&str,color:bool,width:usize)->String{
  let text=crate::clean(text);
+ if self.mode==CopyMode::Clean{return self.clean.push(&text,width,color,self.density)}
  if self.density.effective(width)==Density::Plain{return text}
  self.color=color;
  let mut out=String::new();
@@ -140,6 +212,7 @@ impl Markdown{
  out
  }
  pub fn finish(&mut self,width:usize)->String{
+ if self.mode==CopyMode::Clean{return std::mem::take(&mut self.clean).finish(width)}
  let mut out=String::new();
  if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);if self.streamed_line{inline(&mut out,&s.replace('\t',"    "),self.color);}else{self.emit(&mut out,&s.replace('\t',"    "),width)}}
  self.flush(&mut out,width);
@@ -235,6 +308,25 @@ fn inline(out:&mut String,body:&str,color:bool){
 #[cfg(test)]
 mod tests{
 use super::*;
+#[test]
+fn reasoning_and_error_tiers() {
+    for (tier, header, rail, body, badge, red, gutter) in [
+        (ColorTier::from_env("truecolor", "xterm-256color"), "38;2;96;165;250", "38;2;100;116;139", "3;38;2;148;163;184", "1;38;2;220;38;38", "38;2;239;68;68", "38;2;190;72;89"),
+        (ColorTier::from_env("", "xterm-256color"), "38;5;68", "38;5;67", "3;38;5;103", "1;38;5;203", "38;5;203", "38;5;167"),
+        (ColorTier::from_env("", "xterm"), "36", "36", "2;3;36", "1;31", "31", "31"),
+    ] {
+        assert_eq!(tier.thought("▾ Thinking · 1.0s"), format!("\x1b[{header}m▾ Thinking · 1.0s\x1b[0m"));
+        assert_eq!(tier.thinking("  │ ", "why"), format!("\x1b[{rail}m  │ \x1b[0m\x1b[{body}mwhy\x1b[0m"));
+        let first = format!("\x1b[{badge}m✗ \x1b[0m\x1b[{red}mfailed\x1b[0m");
+        assert_eq!(tier.error("failed"), first);
+        assert_eq!(tier.error("failed\r\nretry\n"), format!("{first}\n\x1b[{gutter}m  │ \x1b[0m\x1b[{red}mretry\x1b[0m"));
+    }
+    let plain = ColorTier::detect(false);
+    assert_eq!(plain.thought("▸ Thinking"), "▸ Thinking");
+    assert_eq!(plain.thinking("  │ ", "why"), "  │ why");
+    assert_eq!(plain.error("bad"), "✗ bad");
+    assert_eq!(plain.error("bad\ninput\x1b[2J\n\tline"), "✗ bad\n  │ input[2J\n  │     line");
+}
 #[test]fn banner_localizes_command_hints(){
 use crate::i18n::{self,Lang};
 let text={
@@ -252,7 +344,7 @@ assert!(!text.contains("选择模型")&&!text.contains("恢复会话"));
 }
 #[test]fn incremental_markdown(){
 let s="# 中文列已对齐\n## 宽度计算\n```rust\nfn cells() { // 中文\n  let x = 42;\n}\n```\n## 回归测试\n| 样本 | 字节数 | 显示列 | 结果 |\n|---|---:|---:|---|\n| Lyon | 4 | 4 | ✓ 通过 |\n| 中文 | 6 | 4 | ✓ 通过 |\n### 验收步骤\n> [!TIP]\n> 使用 /density compact";
-let mut a=Markdown::default();let mut b=Markdown::default();
+let mut a=Markdown::default();let mut b=Markdown::default();a.mode=CopyMode::Classic;b.mode=CopyMode::Classic;
 let full=a.push(s,false,76)+&a.finish(76);
 let mut pieces=String::new();for c in s.chars(){pieces+=&b.push(&c.to_string(),false,76)}pieces+=&b.finish(76);
 assert_eq!(full,pieces);println!("{full}");
@@ -261,7 +353,7 @@ let rows:Vec<_>=full.lines().filter(|l|l.matches('│').count()==5).map(|l|l.mat
 assert_eq!(rows.len(),3);assert!(rows.windows(2).all(|x|x[0]==x[1]));
 }
 #[test]fn fences_keep_literal_code(){
-let mut md=Markdown::default();assert_eq!(md.push("``",true,40),"");
+let mut md=Markdown::default();md.mode=CopyMode::Classic;assert_eq!(md.push("``",true,40),"");
 let s=md.push("`rs\n**x**\n",false,40)+&md.finish(40);
 assert!(s.contains("**x**"));assert!(s.contains("╰─"));
 }

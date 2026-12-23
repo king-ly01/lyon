@@ -35,7 +35,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        self.server.gets.append((self.path, self.headers.get('Authorization')))
+        self.server.gets.append((self.path, self.headers.get('Authorization'), self.headers.get('x-api-key')))
         if self.server.block:
             self.server.started.set()
             self.connection.settimeout(4)
@@ -49,9 +49,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        self.server.chats.append((self.path, self.headers.get('Authorization'), body))
+        self.server.chats.append((self.path, self.headers.get('Authorization'), self.headers.get('x-api-key'), body))
+        text = 'reply-' + body['model']
+        if self.path.endswith('/messages'):
+            # Anthropic Messages: the whole-message JSON answer.
+            self.respond(200, {'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'model': body['model'],
+                               'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn',
+                               'usage': {'input_tokens': 1, 'output_tokens': 1}})
+            return
         self.respond(200, {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant',
-                                                   'content': 'reply-' + body['model']}}]})
+                                                   'content': text}}]})
 
 
 def tty():
@@ -130,8 +137,28 @@ def run(binary, root, server, mode):
 
     def wizard(url=base):
         send('/connect\r', 'OpenAI')
-        send('custom\r', 'Base URL')
+        # `custom` names both custom rows; the legacy OpenAI-compatible one is second.
+        send('custom\x1b[B\r', 'Base URL')
         send(url + '\r', 'API Key')
+
+    def native():
+        """The custom-native flow: provider, protocol, base, key, listing, model."""
+        send('/connect\r', 'OpenAI')
+        send('custom-native\r', '选择协议')
+        send('anthropic\r', 'Base URL')
+        send(base + '\r', 'API Key')
+        send(KEY + '\r', 'a-first')
+        send('a-first\r', '就绪')
+        entries = profiles()['profiles']
+        name, = set(entries) - {first}
+        entry = entries[name]
+        assert entry['api'] == 'anthropic' and entry['base_url'] == base and entry['model'] == 'a-first', entry
+        assert profiles()['default'] == first
+        assert Path(entry['key_file']) != key_file and Path(entry['key_file']).read_text().strip() == KEY
+        assert server.gets[-1] == ('/v1/models', None, KEY), server.gets[-1]
+        send('native-message\r', 'reply-a-first', ready=True)
+        assert server.chats[-1][:3] == ('/v1/messages', None, KEY), server.chats[-1][:3]
+        return name
 
     def profiles():
         return json.loads(path.read_text())
@@ -152,12 +179,12 @@ def run(binary, root, server, mode):
         assert server.started.wait(4)
         send('\x1b', '就绪')
         assert server.cancelled.wait(3) and not path.exists()
-        assert server.gets[-1] == ('/v1/models', None)
+        assert server.gets[-1] == ('/v1/models', None, None)
         server.block = False
         wizard()
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
-        assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
+        assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY, None)
         send('z-last\r', version, ready=True)
         first = profiles()['default']
         entry = profiles()['profiles'][first]
@@ -166,22 +193,22 @@ def run(binary, root, server, mode):
         for p in (config, key_file.parent, key_file, path):
             assert stat.S_IMODE(p.stat().st_mode) == (0o700 if p.is_dir() else 0o600)
         send('first-message\r', 'reply-z-last', ready=True)
-        assert server.chats[-1][:2] == ('/v1/chat/completions', 'Bearer ' + KEY)
+        assert server.chats[-1][:3] == ('/v1/chat/completions', 'Bearer ' + KEY, None)
         wizard()
         send('\r', 'a-first')
-        assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY)
+        assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY, None)
         send('\x1b', '就绪')
         assert list(profiles()['profiles']) == [first]
         wizard(base + '/other')
         send('\r', 'a-first')
-        assert server.gets[-1] == ('/v1/other/models', None)
+        assert server.gets[-1] == ('/v1/other/models', None, None)
         send('\x1b', '就绪')
         server.fail = True
         wizard()
         send('$MOCK_TOKEN', '•' * len('$MOCK_TOKEN'))
         assert b'MOCK_TOKEN' not in output
         send('\r', '404')
-        assert server.gets[-1] == ('/v1/models', 'Bearer ' + ENV_KEY)
+        assert server.gets[-1] == ('/v1/models', 'Bearer ' + ENV_KEY, None)
         send('manual/model\r', '已选择')
         entries = profiles()['profiles']
         second, = set(entries) - {first}
@@ -189,7 +216,7 @@ def run(binary, root, server, mode):
         assert profiles()['default'] == first and key_file.read_text().strip() == KEY
         send('second-message\r', 'reply-manual/model', ready=True)
         assert server.chats[-1][1] == 'Bearer ' + ENV_KEY
-        assert any(m['content'] == 'first-message' for m in server.chats[-1][2]['messages'])
+        assert any(m['content'] == 'first-message' for m in server.chats[-1][3]['messages'])
         send('\x1b[A', 'second-message')
         send('\x1b[A', '/connect')
         send('\x15', '就绪')
@@ -210,6 +237,15 @@ def run(binary, root, server, mode):
         assert 'default' not in profiles() and list(profiles()['profiles']) == [first]
         send('\x1b', '就绪')
         send('/models default ' + first + '\r', '就绪')
+        server.fail = False
+        native_name = native()
+        native_key = Path(profiles()['profiles'][native_name]['key_file'])
+        send('/connect remove ' + native_name + '\r', '已移除')
+        assert list(profiles()['profiles']) == [first] and profiles()['default'] == first, profiles()
+        # Removing a profile keeps its key file; the scan below must not see this one.
+        assert native_key.read_text().strip() == KEY
+        native_key.unlink()
+        assert key_file.read_text().strip() == KEY
         mcp = config / 'mcp.json'
         original = dict(command='/bin/true', disabled=True, env={'TOKEN': 'preserve-this'})
         mcp.write_text(json.dumps({'mcpServers': {'old': original}}))
@@ -234,7 +270,7 @@ def run(binary, root, server, mode):
             if file.is_file() and file != key_file:
                 data = file.read_bytes()
                 assert KEY.encode() not in data and ENV_KEY.encode() not in data, file.name
-        print('PASS', mode or ['alternate'], 'PTY masked onboarding, discovery, live switch, fallback, defaults')
+        print('PASS', mode or ['alternate'], 'PTY masked onboarding, native protocol, discovery, live switch, fallback, defaults')
     finally:
         if proc.poll() is None:
             proc.kill()

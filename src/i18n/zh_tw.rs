@@ -24,12 +24,37 @@ pub(super) const ZH_TW: &[Row] = &[
         "API Key · 支援 $ENV 參照 · {} · Enter 確認 · Esc 取消",
     ),
     (
+        "API 版本无效，需形如 2024-10-21 或 2025-03-01-preview",
+        "API 版本無效，需形如 2024-10-21 或 2025-03-01-preview",
+    ),
+    (
+        "API 版本（YYYY-MM-DD，可加 -preview）· 留空用默认 {} · Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "API 版本（YYYY-MM-DD，可加 -preview）· 留空用預設 {} · Enter 確認 · Ctrl-U 清空 · Esc 取消",
+    ),
+    ("AWS Bedrock Converse", "AWS Bedrock Converse"),
+    (
+        "AWS 区域无效，需形如 us-east-1",
+        "AWS 區域無效，需形如 us-east-1",
+    ),
+    (
+        "AWS 区域（如 us-east-1，留空读取 AWS_REGION）· Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "AWS 區域（如 us-east-1，留空讀取 AWS_REGION）· Enter 確認 · Ctrl-U 清空 · Esc 取消",
+    ),
+    ("Anthropic Messages", "Anthropic Messages"),
+    ("Azure OpenAI Chat", "Azure OpenAI Chat"),
+    ("Azure OpenAI Responses", "Azure OpenAI Responses"),
+    (
+        "Azure 按部署名路由{query} · 输入部署名后 Enter 保存 · Esc 取消",
+        "Azure 依部署名稱路由{query} · 輸入部署名稱後 Enter 儲存 · Esc 取消",
+    ),
+    (
         "Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消",
         "Base URL · Enter 確認 · Ctrl-U 清除 · Esc 取消",
     ),
+    ("Base URL 无效，需形如 {}", "Base URL 無效，需形如 {}"),
     (
-        "Base URL 无效，需形如 https://主机/v1",
-        "Base URL 無效，需形如 https://主機/v1",
+        "Bearer 令牌 · 支持 $ENV 引用（如 $AWS_BEARER_TOKEN_BEDROCK）· Enter 确认 · Esc 取消",
+        "Bearer 權杖 · 支援 $ENV 參照（如 $AWS_BEARER_TOKEN_BEDROCK）· Enter 確認 · Esc 取消",
     ),
     ("Git 工作副本创建失败", "Git 工作副本建立失敗"),
     (
@@ -46,6 +71,7 @@ pub(super) const ZH_TW: &[Row] = &[
     ("Global · {path} · 已存在", "Global · {path} · 已存在"),
     ("Global · {path} · 未创建", "Global · {path} · 尚未建立"),
     ("Global · 配置目录不可用", "Global · 設定目錄不可用"),
+    ("Google Gemini", "Google Gemini"),
     ("HTTP · 仅展示", "HTTP · 僅展示"),
     ("Language · 选择界面语言", "Language · 選擇介面語言"),
     (
@@ -67,7 +93,8 @@ pub(super) const ZH_TW: &[Row] = &[
         "Markdown {} 字节，/export 路径 写入文件",
         "Markdown {} 位元組，/export 路徑 寫入檔案",
     ),
-    ("Ollama 本地", "Ollama 本機"),
+    ("Ollama 原生", "Ollama 原生"),
+    ("Ollama（OpenAI 兼容）", "Ollama（OpenAI 相容）"),
     (
         "Permission Config Editor · {scope} · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回",
         "Permission Config Editor · {scope} · ↑/↓ 選擇 · Space/←/→ 切換 · Enter 儲存並套用 · Esc 返回",
@@ -113,6 +140,7 @@ pub(super) const ZH_TW: &[Row] = &[
     ),
     ("[当前] {detail}", "[目前] {detail}"),
     ("job-object（仅进程树）", "job-object（僅處理程序樹）"),
+    ("max_tokens 必须大于思考预算", "max_tokens 必須大於思考預算"),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
         "mode {} · effort {} · thinking {} · 子任務上限 {} · 共用並行上限 {}",
@@ -275,6 +303,8 @@ pub(super) const ZH_TW: &[Row] = &[
         "使用 /permissions 打开权限配置编辑器",
         "使用 /permissions 開啟權限設定編輯器",
     ),
+    ("供应商拒绝了本次请求", "供應商拒絕了本次請求"),
+    ("供应商暂时不可用或已限流", "供應商暫時無法使用或已限流"),
     ("保存即信任此工作区 · {}", "儲存即信任此工作區 · {}"),
     ("保存失败：{error}", "儲存失敗：{error}"),
     ("修改失败：{error}", "修改失敗：{error}"),
@@ -284,6 +314,10 @@ pub(super) const ZH_TW: &[Row] = &[
     (
         "写交接记录到 docs/handoff/HANDOFF.md",
         "寫入交接記錄到 docs/handoff/HANDOFF.md",
+    ),
+    (
+        "凭据取自 AWS 环境变量（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 或 AWS_BEARER_TOKEN_BEDROCK），不在此输入",
+        "憑據取自 AWS 環境變數（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 或 AWS_BEARER_TOKEN_BEDROCK），不在此輸入",
     ),
     ("分支名无效", "分支名稱無效"),
     (
@@ -324,6 +358,11 @@ pub(super) const ZH_TW: &[Row] = &[
     ("压缩中", "壓縮中"),
     ("压缩会话", "壓縮工作階段"),
     ("压缩已排队。", "壓縮已排入佇列。"),
+    ("原文含不安全的控制字符，未复制", "原文含不安全的控制字元，未複製"),
+    (
+        "原生历史记录与当前供应商不匹配，已忽略",
+        "原生歷史記錄與目前供應商不符，已忽略",
+    ),
     ("发布中缺少 {}", "發佈中缺少 {}"),
     (
         "发现新版本 Lyon v{}（当前 v{}）",
@@ -366,16 +405,20 @@ pub(super) const ZH_TW: &[Row] = &[
         "命令說明 {} ←/→/Tab 切換 · Esc 返回",
     ),
     ("回复中", "回覆中"),
+    ("回复超过终端复制上限，可用 /copy file 保存完整回复。", "回覆超過終端機複製上限，可用 /copy file 儲存完整回覆。"),
     (
         "回复超过终端复制上限，请选择文本复制",
         "回覆超過終端機複製上限，請選擇文字複製",
     ),
+    ("图片无效或格式不支持", "圖片無效或格式不支援"),
     ("在 $EDITOR 中编辑当前草稿", "在 $EDITOR 中編輯目前草稿"),
     ("填入", "填入"),
     (
         "复制倒数第 N 条回复（F6；/copy N；优先系统剪贴板，否则 OSC 52）",
         "複製倒數第 N 則回覆（F6；/copy N；優先使用系統剪貼簿，否則 OSC 52）",
     ),
+    ("复制原文：/copy [last|code|thinking|all|N|file [N]]", "複製原文：/copy [last|code|thinking|all|N|file [N]]"),
+    ("复制失败，可用 /copy file 保存完整回复。", "複製失敗，可用 /copy file 儲存完整回覆。"),
     (
         "复制最近回复（/copy N 复制倒数第 N 条）",
         "複製最近回覆（/copy N 複製倒數第 N 則）",
@@ -386,6 +429,8 @@ pub(super) const ZH_TW: &[Row] = &[
     ("安装包包含不安全的路径名", "安裝包包含不安全的路徑名稱"),
     ("安装包必须恰好包含一个文件", "安裝包必須恰好包含一個檔案"),
     ("安装包损坏或格式错误", "安裝包損壞或格式錯誤"),
+    ("完整复制排版：/copy-mode [on|off|status]", "完整複製排版：/copy-mode [on|off|status]"),
+    ("完整复制排版：开", "完整複製排版：開"),
     ("定时任务 #{id} 触发", "排程任務 #{id} 觸發"),
     ("定时任务：", "排程任務："),
     (
@@ -427,6 +472,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "工作目錄：{root}（已捨棄 {n} 個未傳送的 -f 附件）",
     ),
+    ("工具定义或调用参数无效", "工具定義或呼叫參數無效"),
     ("工具执行后回合中止。", "工具執行後回合中止。"),
     ("已{} {name}", "已{} {name}"),
     (
@@ -472,6 +518,7 @@ pub(super) const ZH_TW: &[Row] = &[
     ("已回答：{text}", "已回答：{text}"),
     ("已复制到系统剪贴板。", "已複製到系統剪貼簿。"),
     ("已安排 #{id}：{} {}", "已排程 #{id}：{} {}"),
+    ("已安装到 {path}", "已安裝到 {path}"),
     ("已导入 {} 个会话", "已匯入 {} 個會話"),
     ("已导出：{arg}", "已匯出：{arg}"),
     (
@@ -553,6 +600,7 @@ pub(super) const ZH_TW: &[Row] = &[
     ("快捷键", "快速鍵"),
     ("忽略此版本", "忽略此版本"),
     ("思考中", "思考中"),
+    ("思考过程", "思考過程"),
     ("恢复", "恢復"),
     ("恢复会话", "恢復工作階段"),
     ("恢复已撤销的一轮", "恢復已復原的一輪"),
@@ -620,6 +668,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "無法寫入新的程式檔案：{error}",
     ),
     ("无法列出工作树", "無法列出工作樹"),
+    ("无法创建安装目录：{error}", "無法建立安裝目錄：{error}"),
     ("无法创建工作树", "無法建立工作樹"),
     ("无法初始化更新客户端", "無法初始化更新用戶端"),
     ("无法启动终端：{error}", "無法啟動終端機：{error}"),
@@ -770,6 +819,10 @@ pub(super) const ZH_TW: &[Row] = &[
     ),
     ("模型 ID 不能超过 {} 字节", "模型 ID 不能超過 {} 位元組"),
     (
+        "模型 ID 对此协议无效：不能含 / ? # % 等字符",
+        "模型 ID 對此協定無效：不能含 / ? # % 等字元",
+    ),
+    (
         "模型 {} · mode {} · effort {} · thinking {}",
         "模型 {} · mode {} · effort {} · thinking {}",
     ),
@@ -778,8 +831,24 @@ pub(super) const ZH_TW: &[Row] = &[
         "模型 {}{agent} · 推理 {} · 思考 {}",
     ),
     ("模型 未连接 · /connect 选择", "模型 未連線 · /connect 選擇"),
+    (
+        "模型输出不完整：连接在结束前中断",
+        "模型輸出不完整：連線在結束前中斷",
+    ),
+    (
+        "模型返回的数据损坏或格式无法识别",
+        "模型回傳的資料損壞或格式無法辨識",
+    ),
     ("正在下载并校验更新…", "正在下載並驗證更新…"),
     ("正在发现 MCP 工具…", "正在探索 MCP 工具…"),
+    (
+        "此协议不支持模型列表，请手动填写模型 ID",
+        "此協定不支援模型清單，請手動填寫模型 ID",
+    ),
+    (
+        "此协议需要 API Key，可填 $ENV 引用",
+        "此協定需要 API Key，可填 $ENV 參照",
+    ),
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "此命令需要即時工作階段。請先用 /connect NAME 選擇模型。",
@@ -792,6 +861,8 @@ pub(super) const ZH_TW: &[Row] = &[
     ("沙箱路径必须是 UTF-8", "沙箱路徑必須是 UTF-8"),
     ("没有匹配“{query}”的命令。", "沒有符合“{query}”的命令。"),
     ("没有可复制的回复", "沒有可複製的回覆"),
+    ("没有可复制的完整代码块", "沒有可複製的完整程式碼區塊"),
+    ("没有可复制的思考过程", "沒有可複製的思考過程"),
     ("没有可恢复的会话", "沒有可恢復的工作階段"),
     ("没有定时任务 #{id}", "沒有排程任務 #{id}"),
     (
@@ -817,6 +888,8 @@ pub(super) const ZH_TW: &[Row] = &[
         "用法：/copy [N]（N 为倒数第 N 条回复）",
         "用法：/copy [N]（N 為倒數第 N 則回覆）",
     ),
+    ("用法：/copy [last|code|thinking|all|N|file [N]]", "用法：/copy [last|code|thinking|all|N|file [N]]"),
+    ("用法：/copy-mode [on|off|status]", "用法：/copy-mode [on|off|status]"),
     ("用法：/debug", "用法：/debug"),
     ("用法：/goal 目标", "用法：/goal 目標"),
     (
@@ -869,6 +942,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "管理工作树：list · add <分支> [路径]",
         "管理工作樹：list · add <分支> [路徑]",
     ),
+    ("系统剪贴板不可用，可用 /copy file 保存完整回复。", "系統剪貼簿無法使用，可用 /copy file 儲存完整回覆。"),
     (
         "纯文本模式不支持 OSC 52 复制",
         "純文字模式不支援 OSC 52 複製",
@@ -885,6 +959,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "終端機標題：{}。用法：/title on|off",
     ),
     ("终端被挂起，已结束。", "終端機被暫停，已結束。"),
+    ("经典边框", "經典邊框"),
     ("继续最近会话", "繼續最近工作階段"),
     (
         "编辑内容超过 64 KiB，已截断。",
@@ -915,6 +990,7 @@ pub(super) const ZH_TW: &[Row] = &[
     ),
     ("自定义 Agent（/agents 别名）", "自訂 Agent（/agents 別名）"),
     ("自定义 OpenAI 兼容端点", "自訂 OpenAI 相容端點"),
+    ("自定义原生协议端点", "自訂原生協定端點"),
     ("自定义地址", "自訂位址"),
     ("自定义输入…", "自訂輸入…"),
     ("菜单翻页 · 空闲时回看输出", "選單翻頁 · 閒置時回顧輸出"),
@@ -924,10 +1000,19 @@ pub(super) const ZH_TW: &[Row] = &[
     ("计划模式 · 只读", "計畫模式 · 唯讀"),
     ("计划：{task}", "計畫：{task}"),
     (
+        "认证方式{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "驗證方式{query} [{start}-{end}/{}] ↑↓ 選擇 · Enter 確認 · Esc 取消",
+    ),
+    (
+        "认证方式{query} · 无匹配 · Esc 取消",
+        "驗證方式{query} · 無符合 · Esc 取消",
+    ),
+    (
         "记住一条偏好：/remember 内容",
         "記住一項偏好：/remember 內容",
     ),
     ("语言保存失败：{error}", "語言儲存失敗：{error}"),
+    ("请从列表中选择一项", "請從清單中選擇一項"),
     ("请先启用 --allow-read", "請先啟用 --allow-read"),
     (
         "请先用 /cd 切换到 Git 仓库根目录",
@@ -945,6 +1030,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL",
         "請同時設定 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL",
     ),
+    ("请将以下目录加入 PATH：{dir}", "請將以下目錄加入 PATH：{dir}"),
     (
         "请把本次会话的交接记录写到 {path}：文件已存在就追加一条带时间戳的记录，不存在就创建（父目录不存在时先建好）。内容包括当前任务状态、关键决策及理由、改动的文件、未解决的问题和下一步，必要时参考 git status 和 git log；不要改写已有记录，不要把密钥、令牌、密码等凭据写进记录。最后汇报写入了哪些章节。",
         "請把本次會話的交接記錄寫到 {path}：檔案已存在就追加一筆帶時間戳記的記錄，不存在就建立（父目錄不存在時先建好）。內容包括目前任務狀態、關鍵決策及理由、改動的檔案、未解決的問題和下一步，必要時參考 git status 和 git log；不要改寫既有記錄，不要把金鑰、權杖、密碼等憑證寫進記錄。最後回報寫入了哪些章節。",
@@ -970,10 +1056,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL",
         "請設定 --profile 或 LYON_RUST_BASE_URL 與 LYON_RUST_MODEL",
     ),
-    (
-        "请输入 Base URL，例如 http://127.0.0.1:11434/v1",
-        "請輸入 Base URL，例如 http://127.0.0.1:11434/v1",
-    ),
+    ("请输入 Base URL，例如 {}", "請輸入 Base URL，例如 {}"),
     (
         "请阅读并遵循技能 {name}（{path}）：{argument}",
         "請閱讀並遵循技能 {name}（{path}）：{argument}",
@@ -990,6 +1073,7 @@ pub(super) const ZH_TW: &[Row] = &[
         "输入 / 浏览命令 · ? 打印快捷键",
         "輸入 / 瀏覽命令 · ? 列印快速鍵",
     ),
+    ("输入 AWS 区域", "輸入 AWS 區域"),
     ("输入不能为空", "輸入不能為空"),
     (
         "输入答案 · Enter 提交 · Esc 返回",
@@ -1015,6 +1099,14 @@ pub(super) const ZH_TW: &[Row] = &[
     (
         "选择供应商{query} · 无匹配 · Esc 取消",
         "選擇供應商{query} · 無相符結果 · Esc 取消",
+    ),
+    (
+        "选择协议{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "選擇協定{query} [{start}-{end}/{}] ↑↓ 選擇 · Enter 確認 · Esc 取消",
+    ),
+    (
+        "选择协议{query} · 无匹配 · Esc 取消",
+        "選擇協定{query} · 無符合 · Esc 取消",
     ),
     (
         "选择已配置模型；/models NAME 切换，同 /connect NAME",

@@ -7,7 +7,7 @@ use crate::engine::SandboxChoice;
 use crate::commands_catalog::{Catalog, CustomCommand};
 use crate::progress::Event as Update;
 
-use crate::render::{Density, Markdown, clip, styled};
+use crate::render::{ColorTier, CopyMode, Density, Markdown, clip, styled};
 use crate::{Result, clean as safe, history};
 use connect::{Connect, Outcome, Polled};
 #[cfg(not(windows))]
@@ -27,6 +27,7 @@ use std::{
     path::Path,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
 pub enum Mode {
@@ -35,7 +36,7 @@ pub enum Mode {
     Inline,
 }
 
-const DEFAULT_HELP_COUNT: usize = 17;
+const DEFAULT_HELP_COUNT: usize = 18;
 
 // Fold alternate spellings only in the unfiltered launcher. Search and /help / retain them.
 const ALIASES: &[(&str, &[&str])] = &[
@@ -78,6 +79,7 @@ pub(crate) enum Command {
     History,
     Compact,
     Copy,
+    CopyMode,
     Connect,
     Models,
     Status,
@@ -122,8 +124,9 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (
         Command::Copy,
         "/copy",
-        "复制完整回复原文（F6；/copy N；/copy file 保存原文）",
+        "复制原文：/copy [last|code|thinking|all|N|file [N]]",
     ),
+    (Command::CopyMode, "/copy-mode", "完整复制排版：/copy-mode [on|off|status]"),
     (
         Command::Compact,
         "/compact",
@@ -751,14 +754,20 @@ impl Picker {
             query: String::new(),
             items: crate::profiles::PROVIDERS
                 .iter()
-                .map(|provider| Choice {
-                    key: provider.id.to_owned(),
-                    label: crate::i18n::text(provider.label).to_owned(),
-                    note: if provider.base_url.is_empty() {
-                        crate::t!("自定义地址").to_owned()
-                    } else {
-                        provider.base_url.to_owned()
-                    },
+                .map(|provider| {
+                    let note = match provider.id {
+                        "azure" | "azure-responses" => {
+                            "https://<resource>.openai.azure.com".to_owned()
+                        }
+                        "bedrock" => crate::t!("输入 AWS 区域").to_owned(),
+                        _ if provider.base_url.is_empty() => crate::t!("自定义地址").to_owned(),
+                        _ => provider.base_url.to_owned(),
+                    };
+                    Choice {
+                        key: provider.id.to_owned(),
+                        label: crate::i18n::text(provider.label).to_owned(),
+                        note,
+                    }
                 })
                 .collect(),
         }
@@ -2244,7 +2253,7 @@ impl State {
                         let (command, name, description) = self.commands()[index];
                         let mut text = command_description(name, description).to_owned();
                         if !self.live && !self.snapshot && !matches!(command,
-                            Command::Exit | Command::Clear | Command::Help | Command::Connect |
+                            Command::Exit | Command::Clear | Command::Help | Command::CopyMode | Command::Connect |
                             Command::Models | Command::Themes | Command::List | Command::Status |
                             Command::Worktrees | Command::Editor | Command::Terminal |
                             Command::Local("/update" | "/density" | "/language")) {
@@ -2350,6 +2359,17 @@ fn paste_warning() -> &'static str {
     rule_book::local("粘贴后将超过 64 KiB，未插入。请分段粘贴。", "Paste would exceed 64 KiB. Nothing inserted; split the text.")
 }
 
+fn command_requires_arg(command: Command) -> bool {
+    matches!(
+        command,
+        Command::Plan
+            | Command::Goal
+            | Command::Btw
+            | Command::Boost
+            | Command::Local("/rename" | "/read" | "/remember" | "/forget")
+    )
+}
+
 fn command_takes_arg(command: Command) -> bool {
     matches!(
         command,
@@ -2360,6 +2380,7 @@ fn command_takes_arg(command: Command) -> bool {
             | Command::Continue
             | Command::History
             | Command::Copy
+            | Command::CopyMode
             | Command::Models
             | Command::Plan
             | Command::Goal
@@ -3188,9 +3209,13 @@ impl State {
                 self.selected = 0;
             }
             KeyCode::Tab | KeyCode::Enter if visible_count > 0 => {
+                let needs_arg = matches!(visible, Some(Menu::Slash))
+                    && self.candidates().get(self.selected).is_some_and(|entry| {
+                        matches!(entry, Entry::Builtin(index) if command_requires_arg(self.commands()[*index].0))
+                    });
                 let confirmed =
                     match &visible {
-                        Some(Menu::Slash) if key.code == KeyCode::Enter => self
+                        Some(Menu::Slash) if key.code == KeyCode::Enter && !needs_arg => self
                             .candidates()
                             .get(self.selected)
                             .copied()
@@ -3216,7 +3241,7 @@ impl State {
                     self.completed = false;
                     return action;
                 }
-                self.complete_slash(self.selected, key.code == KeyCode::Tab);
+                self.complete_slash(self.selected, key.code == KeyCode::Tab || needs_arg);
             }
             KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
                 if key.code == KeyCode::Up {
@@ -3244,13 +3269,20 @@ impl State {
                 let was_completed = self.completed;
                 self.selected = 0;
                 self.completed = false;
-                if was_completed
-                    && let Some((command, argument)) = self.parse(&self.draft)
+                if let Some((command, argument)) = self.parse(&self.draft)
                     && argument.is_empty()
                 {
-                    self.remember();
-                    self.draft.clear();
-                    return Action::Run(command);
+                    if command_requires_arg(command) {
+                        let (name, _) = split(&self.draft);
+                        let draft = format!("{name} ");
+                        self.fill_draft(draft);
+                        return Action::None;
+                    }
+                    if was_completed {
+                        self.remember();
+                        self.draft.clear();
+                        return Action::Run(command);
+                    }
                 }
                 self.remember();
                 return Action::Preview(std::mem::take(&mut self.draft));
@@ -3376,8 +3408,11 @@ enum Notice {
 }
 
 fn classify(notice: &str) -> Notice {
+    if notice.starts_with('✗') {
+        return Notice::Line(safe(notice).trim_end().to_owned());
+    }
     let notice = safe(notice).replace(['\n', '\t'], " ");
-    if notice.starts_with(['☐', '◐', '☑', '✗']) {
+    if notice.starts_with(['☐', '◐', '☑']) {
         Notice::Line(notice.trim_end().to_owned())
     } else if notice.starts_with("Working ·") || notice.starts_with("Finished after") {
         Notice::Ignore
@@ -3456,10 +3491,45 @@ struct Reply {
     started: bool,
     newline: bool,
     thinking: bool,
+    thought_text: String,
+    thought_shown: bool,
+    edge: String,
 }
 
 impl Reply {
+    fn flush_thought(&mut self, out: &mut Screen<impl Write>, elapsed: Option<std::time::Duration>) -> io::Result<()> {
+        // Only the clean layout buffers thought text; the classic one never does.
+        if out.copy_mode != CopyMode::Clean {
+            self.thought_text.clear();
+            return Ok(());
+        }
+        if self.thought_shown || (elapsed.is_none() && self.thought_text.is_empty()) {
+            return Ok(());
+        }
+        self.thought_shown = true;
+        let text = std::mem::take(&mut self.thought_text);
+        let colors = ColorTier::detect(out.color && out.density != Density::Plain);
+        let expanded = out.expanded && out.density == Density::Rich && !text.trim().is_empty();
+        if out.density != Density::Plain {
+            let arrow = if expanded { '▾' } else { '▸' };
+            let time = elapsed.map(|t| format!(" · {:.1}s", t.as_secs_f64())).unwrap_or_default();
+            let title = format!("{arrow} {}{time}", crate::t!("思考过程"));
+            transcript(out, &colors.thought(&title))?;
+        }
+        if expanded {
+            for line in text.split_terminator('\n') {
+                let body = line.trim_end_matches([' ', '\t']).replace('\t', "    ");
+                transcript(out, &colors.thinking("", &body))?;
+            }
+        }
+        Ok(())
+    }
+
     fn interrupt(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_thought(out, None)?;
+        if self.started && self.md.mode == CopyMode::Clean {
+            return self.finish(out);
+        }
         if self.thinking || (self.started && !self.newline) {
             self.thinking = false;
             out.append("\n")?;
@@ -3470,12 +3540,26 @@ impl Reply {
     }
 
     fn write(&mut self, out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+        self.flush_thought(out, None)?;
         if !self.started {
+            self.md.mode = out.copy_mode;
+            self.md.density = out.density;
             out.append("\n")?;
             self.started = true;
         }
-        self.md.density=out.density;
-        let rendered = self.md.push(text, out.color, out.width);
+        let mut rendered = std::mem::take(&mut self.edge);
+        rendered += &self.md.push(text, out.color, out.width);
+        // A dock repaint can cancel the terminal's pending wrap. Keep the final
+        // grapheme until the next glyph or EOL if the stream fills the margin.
+        if self.md.mode == CopyMode::Clean && out.color && !rendered.ends_with('\n') {
+            let tail = rendered.rsplit('\n').next().unwrap();
+            let col = if tail.len() == rendered.len() { out.column } else { 0 };
+            if measure(tail, out.width, col, |_| {}).1 >= out.width.max(1)
+                && let Some((index, _)) = tail.grapheme_indices(true).next_back()
+            {
+                self.edge = rendered.split_off(rendered.len() - tail.len() + index);
+            }
+        }
         if !rendered.is_empty() {
             out.append(&rendered)?;
             self.newline = rendered.ends_with('\n');
@@ -3484,11 +3568,13 @@ impl Reply {
     }
 
     fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        self.flush_thought(out, None)?;
         if self.thinking {
             self.interrupt(out)?;
         }
         if self.started {
-            let tail = self.md.finish(out.width);
+            let mut tail = std::mem::take(&mut self.edge);
+            tail += &self.md.finish(out.width);
             if !tail.is_empty() || !self.newline {
                 out.append(&tail)?;if !tail.ends_with('\n'){out.append("\n")?;}
             }
@@ -3509,26 +3595,15 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                 }
             }
             Some("assistant") => {
-                if let Some(thinking) = message["lyon_thinking"].as_str()
-                    && !thinking.trim().is_empty()
-                {
-                    let mut reply = Reply::default();
-                    let mut status = String::new();
+                let mut reply = Reply::default();
+                let mut status = String::new();
+                if let Some(thinking) = message["lyon_thinking"].as_str().filter(|t| !t.trim().is_empty()) {
                     reply.update(out, Update::Thinking(thinking.to_owned()), &mut status)?;
-                    reply.finish(out)?;
                 }
-                if let Some(ms) = message["lyon_thinking_ms"].as_u64()
-                    && ms > 0
-                {
-                    let mut reply = Reply::default();
-                    let mut status = String::new();
-                    reply.update(
-                        out,
-                        Update::Thought(std::time::Duration::from_millis(ms)),
-                        &mut status,
-                    )?;
-                    reply.finish(out)?;
+                if let Some(ms) = message["lyon_thinking_ms"].as_u64().filter(|&ms| ms > 0) {
+                    reply.update(out, Update::Thought(std::time::Duration::from_millis(ms)), &mut status)?;
                 }
+                reply.finish(out)?;
                 // The marker of a turn cancelled before any reply is said by the rule
                 // below; the body stays out of the transcript.
                 if let Some(text) = message["content"].as_str()
@@ -3548,8 +3623,10 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                         "unknown" => rule_book::local("未能确定中止原因", "Interruption cause unknown"),
                         _ => "",
                     };
-                    if !label.is_empty() {
+                    if reason == "cancelled" {
                         line(out, label)?;
+                    } else if !label.is_empty() {
+                        failure(out, label)?;
                     }
                 }
                 if let Some(calls) = message["tool_calls"].as_array() {
@@ -3589,6 +3666,7 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                     && !text.is_empty()
                 {
                     let is_err = text.starts_with("error:");
+                    let colors = ColorTier::detect(out.color);
                     let mut shown = 0usize;
                     for line_text in text.lines() {
                         if line_text.trim().is_empty() {
@@ -3598,13 +3676,18 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                             progress(out, "  │ …")?;
                             break;
                         }
-                        let prefix = if shown == 0 && is_err {
-                            "  ✗ "
+                        let text = safe(line_text).replace('\t', "    ");
+                        let body = clip(&text, out.width.saturating_sub(5));
+                        if is_err {
+                            let prefix = if shown == 0 {
+                                colors.error_badge("  ✗ ")
+                            } else {
+                                colors.error_gutter("  │ ")
+                            };
+                            transcript(out, &(prefix + &colors.error_text(body)))?;
                         } else {
-                            "  │ "
-                        };
-                        let clipped = clip_chars(line_text, 140);
-                        progress(out, &format!("{prefix}{clipped}"))?;
+                            progress(out, &format!("  │ {body}"))?;
+                        }
                         shown += 1;
                     }
                 }
@@ -3644,8 +3727,13 @@ fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
     if out.color && !out.inline && !out.held && out.column == 0 {
         queue!(out.writer, Clear(ClearType::CurrentLine))?;
     }
-    let style = match item.trim_start().chars().next() {
-        Some('✗') => "31",
+    let trimmed = item.trim_start();
+    if let Some(message) = trimmed.strip_prefix('✗') {
+        let indent = &item[..item.len() - trimmed.len()];
+        let error = ColorTier::detect(out.color).error(message.trim_start());
+        return transcript(out, &format!("{indent}{error}"));
+    }
+    let style = match trimmed.chars().next() {
         Some('✓' | '☑') => "32",
         Some('│' | '○') => "2",
         _ => "36",
@@ -3667,10 +3755,17 @@ impl Reply {
             }
             Update::Thinking(text) => {
                 *status = crate::t!("思考中").to_owned();
+                if out.copy_mode == CopyMode::Clean {
+                    if self.started { self.finish(out)?; }
+                    self.thought_shown = false;
+                    if out.expanded && out.density == Density::Rich { self.thought_text.push_str(&safe(&text)); }
+                    return Ok(());
+                }
                 if !out.expanded || out.density!=Density::Rich{return Ok(())}
                 // Each row holds `width - 4` cells of text after the four-cell prefix.
                 let limit = out.width.saturating_sub(4).max(1);
-                for part in text.split_inclusive('\n') {
+                let colors = ColorTier::detect(out.color);
+                for part in safe(&text).replace('\t', "    ").split_inclusive('\n') {
                     let mut prefix = if self.thinking || part == "\n" {
                         ""
                     } else {
@@ -3690,7 +3785,7 @@ impl Reply {
                             }
                             head = take_cells(rest, 1);
                         }
-                        out.append(&styled(&format!("{prefix}{head}"), "2", out.color))?;
+                        out.append(&colors.thinking(prefix, head))?;
                         prefix = "";
                         rest = &rest[head.len()..];
                         if !rest.is_empty() {
@@ -3706,10 +3801,14 @@ impl Reply {
                 out.save()
             }
             Update::Thought(elapsed) => {
+                if out.copy_mode == CopyMode::Clean {
+                    return self.flush_thought(out, Some(elapsed));
+                }
                 self.interrupt(out)?;
                 if out.density.effective(out.width)==Density::Plain{return Ok(())}
-                let label=if out.expanded{"▾ Thinking"}else{"▸ Thinking"};
-                progress(out, &format!("{label} · {:.1}s", elapsed.as_secs_f64()))
+                let label = if out.expanded { "▾ Thinking" } else { "▸ Thinking" };
+                let header = format!("{label} · {:.1}s", elapsed.as_secs_f64());
+                transcript(out, &ColorTier::detect(out.color).thought(&header))
             }
             Update::Retry {
                 attempt,
@@ -3718,6 +3817,7 @@ impl Reply {
             } => {
                 self.interrupt(out)?;
                 *status = crate::t!("重试中 ({attempt}/{max})", attempt = attempt, max = max);
+                let reason = model_reason(&reason);
                 progress(
                     out,
                     &crate::t!(
@@ -3756,16 +3856,37 @@ impl Reply {
                 } else {
                     format!("{}ms", elapsed.as_millis())
                 };
-                let d=out.density.effective(out.width);
-                if d==Density::Plain{eprintln!("{mark} {summary} · {time}");return Ok(())}
-                let label=if d==Density::Rich{"╰─ "}else{""};
-                let badge=format!("[ {mark} · {time} ]");
-                if !ok && d==Density::Rich && let Some(msg)=preview.iter().find(|s|!s.trim().is_empty()){
-                    progress(out,&format!("├─ {}",clip(msg,out.width.saturating_sub(4))))?;
+                let density = out.density.effective(out.width);
+                let colors = ColorTier::detect(out.color);
+                if density == Density::Plain {
+                    let message = format!("{summary} · {time}");
+                    if mark == '✗' {
+                        crate::report_error(&message);
+                    } else {
+                        eprintln!("{mark} {}", safe(&message));
+                    }
+                    return Ok(());
                 }
-                let body=clip(&summary,out.width.saturating_sub(label.width()+badge.width()+2));
-                transcript(out,&format!("{label}{body} {}",crate::render::paint(&badge,if ok{7}else{9},out.color)))?;
-                Ok(())
+                let label = if density == Density::Rich { "╰─ " } else { "" };
+                let badge = format!("[ {mark} · {time} ]");
+                if !ok && density == Density::Rich {
+                    for (i, msg) in preview.iter().flat_map(|s| s.lines())
+                        .filter(|s| !s.trim().is_empty()).take(3).enumerate()
+                    {
+                        let msg = safe(msg).replace('\t', "    ");
+                        let gutter = crate::render::paint(if i == 0 { "├─ " } else { "│  " }, 9, out.color);
+                        let text = colors.error_text(clip(&msg, out.width.saturating_sub(4)));
+                        transcript(out, &format!("{gutter}{text}"))?;
+                    }
+                }
+                let summary = safe(&summary).replace(['\n', '\t'], " ");
+                let body = clip(&summary, out.width.saturating_sub(label.width() + badge.width() + 2));
+                let row = if ok {
+                    format!("{label}{body} {}", crate::render::paint(&badge, 7, out.color))
+                } else {
+                    format!("{}{} {}", crate::render::paint(label, 9, out.color), colors.error_text(body), colors.error_badge(&badge))
+                };
+                transcript(out, &row)
             }
             crate::progress::Event::TasksUpdated { .. } => Ok(()),
             crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
@@ -4479,21 +4600,102 @@ fn copy_index(argument: &str) -> Result<usize> {
         text => text
             .parse::<usize>()
             .ok()
-            .filter(|n| *n >= 1)
-            .ok_or_else(|| crate::t!("用法：/copy [N]（N 为倒数第 N 条回复）").into()),
+            .filter(|n| *n >= 1 && text.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| crate::t!("用法：/copy [last|code|thinking|all|N|file [N]]").into()),
     }
 }
 
-/// The `n`-th non-empty assistant reply, counted from the end of the transcript.
+fn nth_final(messages: &[serde_json::Value], n: usize) -> Option<usize> {
+    messages.iter().enumerate().rev()
+        .filter(|(_, m)| m["role"] == "assistant" && m.get("lyon_interruption").is_none())
+        .filter(|(_, m)| m["tool_calls"].as_array().is_none_or(Vec::is_empty))
+        .filter(|(_, m)| m["content"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        .nth(n.saturating_sub(1)).map(|(i, _)| i)
+}
+
 fn nth_reply(messages: &[serde_json::Value], n: usize) -> Option<&str> {
-    messages
-        .iter()
-        .rev()
-        .filter(|m| m["role"] == "assistant" && m.get("lyon_interruption").is_none())
-        .filter(|m| m["tool_calls"].as_array().is_none_or(Vec::is_empty))
-        .filter_map(|m| m["content"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .nth(n.saturating_sub(1))
+    messages[nth_final(messages, n)?]["content"].as_str()
+}
+
+fn copy_mode(mode: &mut CopyMode, arg: &str) -> &'static str {
+    match arg.trim() {
+        "on" => *mode = CopyMode::Clean,
+        "off" => *mode = CopyMode::Classic,
+        "" | "status" => (),
+        _ => return crate::t!("用法：/copy-mode [on|off|status]"),
+    }
+    match mode {
+        CopyMode::Clean => crate::t!("完整复制排版：开"),
+        CopyMode::Classic => crate::t!("经典边框"),
+    }
+}
+
+fn copy_payload(messages: &[serde_json::Value], arg: &str, visible: bool) -> Result<String> {
+    let arg = arg.trim();
+    let n = match arg {
+        "last" | "thinking" | "code" | "all" => 1,
+        _ => copy_index(arg)?,
+    };
+    let end = nth_final(messages, n).ok_or_else(|| crate::t!("没有可复制的回复"))?;
+    let answer = messages[end]["content"].as_str().unwrap();
+    let text = match arg {
+        "code" => crate::render::last_code(answer).filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| crate::t!("没有可复制的完整代码块"))?.to_owned(),
+        "thinking" | "all" => {
+            let start = messages[..end].iter().rposition(|m| m["role"] == "user").map_or(0, |i| i + 1);
+            let mut parts = Vec::new();
+            for m in &messages[start..=end] {
+                if m["role"] != "assistant" || m.get("lyon_interruption").is_some() { continue; }
+                if visible && let Some(t) = m["lyon_thinking"].as_str().filter(|s| !s.trim().is_empty()) {
+                    parts.push(t);
+                }
+                if arg == "all" && let Some(t) = m["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                    parts.push(t);
+                }
+            }
+            if arg == "all" { parts.join("\n\n") }
+            else { parts.pop().ok_or_else(|| crate::t!("没有可复制的思考过程"))?.to_owned() }
+        }
+        _ => answer.to_owned(),
+    };
+    if text.char_indices().any(|(i,c)| c.is_control() && !matches!(c, '\t' | '\n')
+        && !(c == '\r' && text[i+1..].starts_with('\n'))) {
+        return Err(crate::t!("原文含不安全的控制字符，未复制").into());
+    }
+    Ok(text)
+}
+
+fn copy_to<W: Write>(writer: &mut W, text: &str, mode: &str, local: bool, osc: bool,
+    native: impl FnOnce(&str) -> bool) -> Result<&'static str> {
+    if matches!(mode, "auto" | "native") && local && native(text) {
+        return Ok(crate::t!("已复制到系统剪贴板。"));
+    }
+    if matches!(mode, "auto" | "osc52") && osc {
+        if text.len() > 74_000 {
+            return Err(crate::t!("回复超过终端复制上限，可用 /copy file 保存完整回复。").into());
+        }
+        execute!(writer, crossterm::clipboard::CopyToClipboard::to_clipboard_from(text))
+            .map_err(|_| crate::t!("复制失败，可用 /copy file 保存完整回复。"))?;
+        return Ok(crate::t!("已向终端发送复制请求。"));
+    }
+    Err(crate::t!("系统剪贴板不可用，可用 /copy file 保存完整回复。").into())
+}
+
+fn clipboard(out: &mut Screen<impl Write>, text: &str) -> Result<&'static str> {
+    use std::io::IsTerminal;
+    let mode = std::env::var("LYON_CLIPBOARD").unwrap_or_else(|_| "auto".into());
+    // SSH is what keeps a local clipboard program out (it would write to the remote
+    // display); a multiplexer such as tmux forwards OSC 52 to the outer terminal itself.
+    let local = ["SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"].iter().all(|k| std::env::var_os(k).is_none());
+    let osc = io::stdout().is_terminal();
+    let desktop = cfg!(any(windows, target_os = "macos"))
+        || std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let native_first = desktop || mode == "native";
+    let result = copy_to(&mut out.writer, text, &mode, local && native_first, osc, copy_reply);
+    if result.is_err() && mode == "auto" && local && !native_first && copy_reply(text) {
+        return Ok(crate::t!("已复制到系统剪贴板。"));
+    }
+    result
 }
 
 /// What a clipboard program did with the text.
@@ -5247,7 +5449,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded = chat.settings.thinking;
-    out.inline = mode == Mode::Inline;
+    out.set_mode(mode);
     let mut state = State {
         live: true,
         update: StartupUpdate::Checking(chat.runtime.spawn(crate::update::startup_check())),
@@ -5259,8 +5461,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // The banner opens the page through `brand`, so it is drawn for the width the
     // screen knows and a later repaint at another width can draw it again.
     brand(&mut out, &state, Some(chat))?;
-    if state.scrollable && mouse_enabled() {
-        execute!(out, EnableMouseCapture)?;
+    if state.scrollable {
+        if mouse_enabled(out.copy_mode) { execute!(out, EnableMouseCapture)?; }
+        else { execute!(out, DisableMouseCapture)?; }
     }
     if let Some(id) = &chat.id {
         let history = chat.runtime.block_on(chat.store.load(id))?;
@@ -5733,7 +5936,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         if d==Density::Rich{
                         if used.prompt>0&&used.cached>0{footer+=&format!(" · 缓存 {}%",(used.cached.saturating_mul(100)/used.prompt).min(100))}
                         if !background_runs.is_empty(){footer+=&format!(" · 后台 {}",background_runs.len())}
-                        footer=format!("{}\n{footer}","─".repeat(crate::render::cols(out.width)));
+                        footer=format!("{}\n{footer}","─".repeat(crate::render::cols(out.width).min(72)));
                         }
                         let footer=crate::render::paint(&footer,1,out.color);
                         transcript(&mut out,&footer)?;
@@ -5846,7 +6049,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 && std::mem::take(&mut out.dirty)
             {
                 let (_, rows) = terminal::size()?;
-                draw_scroll(&mut out, top, rows)?;
+                let avail = usize::from(rows.saturating_sub(FOOTER));
+                let top = top.saturating_sub(std::mem::take(&mut out.evicted_rows));
+                state.scroll = scrolled(transcript_rows(&out), avail, Some(top), 0);
+                if let Some(top) = state.scroll {
+                    draw_scroll(&mut out, top, rows)?;
+                } else {
+                    out.held = false;
+                    repaint(&mut out, &mut state)?;
+                }
             }
             draw_input_row(&mut out, &mut state)?;
             let loading_now = state.connect.as_ref().is_some_and(Connect::discovering)
@@ -5893,6 +6104,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         let event = event::read()?;
         input_changed = true;
         if let Event::Resize(cols, rows) = event {
+            let (cols, rows) = terminal::size().unwrap_or((cols, rows));
             // The event may carry a grid the poll above already repainted, or one the
             // poll catches on the next pass: only a grid the screen has not drawn for
             // does anything, so neither path repaints twice.
@@ -6054,7 +6266,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             Event::Mouse(mouse)
                 if state.scrollable
-                    && mouse_enabled()
+                    && mouse_enabled(out.copy_mode)
                     && matches!(
                         mouse.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -6609,23 +6821,29 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         index: 0,
                     });
                 }
+                Command::CopyMode => {
+                    let before = out.copy_mode;
+                    let status = copy_mode(&mut out.copy_mode, &argument);
+                    if state.scrollable && before != out.copy_mode {
+                        if mouse_enabled(out.copy_mode) { execute!(out, EnableMouseCapture)?; }
+                        else { execute!(out, DisableMouseCapture)?; }
+                    }
+                    line(&mut out, status)?;
+                }
                 Command::Copy => {
                     let (mode, rest) = split(&argument);
                     let file = mode == "file";
-                    let index = copy_index(if file { rest } else { &argument })?;
+
                     let id = chat
                         .id
                         .as_deref()
                         .ok_or_else(|| crate::t!("尚无当前会话"))?;
                     let messages = chat.runtime.block_on(chat.store.load(id))?;
-                    let text = sanitize_paste(
-                        nth_reply(&messages, index).ok_or_else(|| crate::t!("没有可复制的回复"))?,
-                        true,
-                    );
-                    if text.trim().is_empty() {
-                        return Err(crate::t!("没有可复制的回复").into());
-                    }
                     if file {
+                        let index = copy_index(rest)?;
+                        let raw = nth_reply(&messages, index).ok_or_else(|| crate::t!("没有可复制的回复"))?;
+                        let text = sanitize_paste(raw, true);
+                        if text.trim().is_empty() { return Err(crate::t!("没有可复制的回复").into()); }
                         let root = chat.store.directory();
                         let dir = crate::platform::Dir::open_absolute(root)?;
                         let name = format!("reply-{}-{}.md", std::process::id(), crate::log::now_ms());
@@ -6636,20 +6854,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             return Err(error.into());
                         }
                         line(&mut out, &format!("已保存回复原文：{}", crate::platform::display_path(&root.join(name))))?;
-                    } else if copy_reply(&text) {
-                        line(&mut out, crate::t!("已复制到系统剪贴板。"))?;
                     } else {
-                        if !color {
-                            return Err("系统剪贴板不可用，可用 /copy file 保存完整回复。".into());
-                        }
-                        if text.len() > 74000 {
-                            return Err("回复超过终端复制上限，可用 /copy file 保存完整回复。".into());
-                        }
-                        execute!(
-                            out,
-                            crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
-                        )?;
-                        line(&mut out, crate::t!("已向终端发送复制请求。"))?;
+                        let text = copy_payload(&messages, &argument, out.expanded && out.density == Density::Rich)?;
+                        let status = clipboard(&mut out, &text)?;
+                        line(&mut out, status)?;
                     }
                 }
                 Command::Compact
@@ -6920,6 +7128,7 @@ impl Terminal {
                 cursor::Hide
             )?;
             self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
+            write!(out, "\x1b[?7h")?;
             reserve_prompt(&mut out)?;
             execute!(out, cursor::SavePosition)?;
         } else {
@@ -6980,7 +7189,7 @@ impl Terminal {
         let back = (|| -> io::Result<()> {
             terminal::enable_raw_mode()?;
             self.setup()?;
-            if state.scrollable && mouse_enabled() {
+            if state.scrollable && mouse_enabled(out.copy_mode) {
                 execute!(io::stdout(), EnableMouseCapture)?;
             }
             if self.color {
@@ -7310,11 +7519,57 @@ fn update_result(out: &mut Screen<impl Write>, result: Result<String>) -> io::Re
 }
 
 fn line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    if let Some(message) = text.strip_prefix('✗') {
+        return failure(out, message.trim_start());
+    }
     transcript(out, &styled(&format!("· {}", safe(text)), "2", out.color))
 }
 
+/// The interface-language wording of a model-layer failure. The model layer reports fixed
+/// English reasons that its tests and the retry classification match on, so they are
+/// worded here, at the screen; an HTTP status keeps its detail after the category, and
+/// anything unrecognized is shown as it came.
+fn model_reason(text: &str) -> String {
+    const INCOMPLETE: &str = "模型输出不完整：连接在结束前中断";
+    const CORRUPT: &str = "模型返回的数据损坏或格式无法识别";
+    const BLOCKED: &str = "供应商拒绝了本次请求";
+    let category = match text {
+        "truncated model stream"
+        | "model response incomplete or rejected"
+        | "empty model response"
+        | "model response interrupted"
+        | "model stream ended without a terminal record" => INCOMPLETE,
+        "invalid native history" => "原生历史记录与当前供应商不匹配，已忽略",
+        "max_tokens must exceed the thinking budget" => "max_tokens 必须大于思考预算",
+        "invalid image input" | "invalid image data" | "unsupported user input" => {
+            "图片无效或格式不支持"
+        }
+        _ if text.starts_with("invalid tool ") => "工具定义或调用参数无效",
+        _ if text.starts_with("model stream error")
+            || text.starts_with("model response blocked (")
+            || text.starts_with("model response stopped (") =>
+        {
+            BLOCKED
+        }
+        _ if text.starts_with("invalid model stream") || text.starts_with("model stream ") => {
+            CORRUPT
+        }
+        _ if text.starts_with("model HTTP 429") || text.starts_with("model HTTP 5") => {
+            "供应商暂时不可用或已限流"
+        }
+        _ if text.starts_with("model HTTP 4") => BLOCKED,
+        _ => return text.to_owned(),
+    };
+    if text.starts_with("model HTTP ") {
+        format!("{} · {text}", crate::i18n::text(category))
+    } else {
+        crate::i18n::text(category).to_owned()
+    }
+}
+
 fn failure(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
-    transcript(out, &styled(&format!("✗ {}", safe(text)), "31", out.color))
+    let message = ColorTier::detect(out.color).error(&model_reason(text));
+    transcript(out, &message)
 }
 
 /// The banner's place in the cached transcript and what it showed: `start` is the
@@ -7332,7 +7587,15 @@ struct BannerMark {
     mode: String,
 }
 
+const TRANSCRIPT_MAX_LINES: usize = 20_000;
+const TRANSCRIPT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 struct Screen<W> {
+    copy_mode: crate::render::CopyMode,
+    lines_bytes: usize,
+    row_cache: std::collections::VecDeque<std::cell::Cell<(usize, usize)>>,
+    evicted_rows: usize,
+    alternate: bool,
     density: Density,
     expanded: bool,
     writer: W,
@@ -7340,8 +7603,12 @@ struct Screen<W> {
     inline: bool,
     inline_drawn: bool,
     inline_up: u16,
-    inline_menu_widths: Vec<usize>,
-    inline_hint_width: usize,
+    // In draw order, including the divider, prompt and status. The cursor may
+    // be inside the prompt, not on the last physical row of the frame.
+    inline_row_widths: Vec<usize>,
+    inline_cursor_col: usize,
+    // rxvt clips hard-ended lines on the initial page instead of reflowing them.
+    clips_initial_page: bool,
     inline_midline: bool,
     inline_row: u16,
     lines: std::collections::VecDeque<String>,
@@ -7379,11 +7646,17 @@ impl<W: Write> Screen<W> {
             inline: false,
             inline_drawn: false,
             inline_up: 0,
-            inline_menu_widths: Vec::new(),
-            inline_hint_width: 0,
+            inline_row_widths: Vec::new(),
+            inline_cursor_col: 0,
+            clips_initial_page: false,
             inline_midline: false,
             inline_row: 0,
             lines: Default::default(),
+            copy_mode: Default::default(),
+            lines_bytes: 0,
+            row_cache: Default::default(),
+            evicted_rows: 0,
+            alternate: false,
             base: 0,
             banner: None,
             column: 0,
@@ -7395,32 +7668,62 @@ impl<W: Write> Screen<W> {
         }
     }
 
+    fn set_mode(&mut self, mode: Mode) {
+        self.inline = mode == Mode::Inline;
+        self.alternate = !self.inline;
+        self.clips_initial_page = self.inline && std::env::var("TERM").is_ok_and(|t| t.starts_with("rxvt"));
+    }
+
+    fn enforce_budget(&mut self) {
+        while self.lines.len() > TRANSCRIPT_MAX_LINES || self.lines_bytes > TRANSCRIPT_MAX_BYTES {
+            let line = self.lines.pop_front().unwrap();
+            self.row_cache.pop_front();
+            self.lines_bytes -= line.len();
+            self.base += 1;
+            if self.held {
+                self.evicted_rows += line_row_count(&line, self.width);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn row_count(&self, index: usize) -> usize {
+        let cache = &self.row_cache[index];
+        let (width, count) = cache.get();
+        if width == self.width && width != 0 {
+            return count;
+        }
+        let count = line_row_count(&self.lines[index], self.width);
+        cache.set((self.width, count));
+        count
+    }
+
     fn append(&mut self, text: &str) -> io::Result<()> {
-        let wrap = self.column >= self.width && !text.starts_with('\n') && !text.is_empty();
+        let expanded;
+        let text = if text.contains('\t') {
+            expanded = text.replace('\t', "    ");
+            &expanded
+        } else { text };
         let (rows_added, new_col) = measure(text, self.width, self.column, |_| {});
         self.column = new_col;
         if self.inline {
             let max_row = self.rows.saturating_sub(1);
-            let added = u16::try_from(rows_added + usize::from(wrap)).unwrap_or(max_row);
+            let added = u16::try_from(rows_added).unwrap_or(max_row);
             self.inline_row = self.inline_row.saturating_add(added).min(max_row);
         }
-        if self.color {
+        if self.color || self.alternate {
             for part in text.split_inclusive('\n') {
                 if self.lines.back().is_none_or(|line| line.ends_with('\n')) {
                     self.lines.push_back(String::new());
+                    self.row_cache.push_back(Default::default());
                 }
                 self.lines.back_mut().unwrap().push_str(part);
-                if self.lines.len() > 512 {
-                    self.lines.pop_front();
-                    self.base += 1;
-                    self.dirty = true;
-                }
+                self.row_cache.back().unwrap().set((0, 0));
+                self.lines_bytes += part.len();
+                self.enforce_budget();
             }
             if self.held {
                 return Ok(());
-            }
-            if wrap {
-                self.write_all(b"\r\n")?;
             }
         }
         self.write_all(text.replace('\n', "\r\n").as_bytes())
@@ -7434,37 +7737,54 @@ impl<W: Write> Screen<W> {
     }
 
     fn restore(&mut self) -> io::Result<()> {
+        // A redraw can arrive before the resize event.
+        let (width, rows) = if self.inline_drawn {
+            terminal::size().map(|(w, h)| (usize::from(w.max(1)), h.max(1)))
+                .unwrap_or((self.width, self.rows))
+        } else {
+            (self.width, self.rows)
+        };
+        self.restore_at(width, rows)
+    }
+
+    fn restore_at(&mut self, width: usize, rows: u16) -> io::Result<()> {
         if self.color && self.inline {
             if self.inline_drawn {
-                // A redraw may race the queued Resize event. Account for reflow
-                // before clearing the old frame on every path, not just repaint.
+                let menu_rows = self.inline_row_widths.len().saturating_sub(usize::from(FOOTER));
                 let mut anchor = None;
-                if let Ok((cols, rows)) = terminal::size() {
-                    let width = usize::from(cols.max(1));
-                    if width < self.width
-                        && (!self.inline_menu_widths.is_empty() || self.inline_row <= rows.saturating_sub(FOOTER))
-                    {
-                        let wrapped = self
-                            .inline_menu_widths
-                            .iter()
-                            .copied()
-                            .chain([self.width - 1])
-                            .map(|cells| cells.saturating_sub(1) / width)
-                            .sum::<usize>();
-                        let extra = wrapped.min(rows as usize) as u16;
-                        self.inline_up = self.inline_up.saturating_add(extra);
-                        let hint_wraps = self.inline_hint_width.saturating_sub(1) / width;
-                        self.inline_row = self
-                            .inline_row
-                            .saturating_sub(extra)
-                            .saturating_sub(hint_wraps as u16);
+                let clipped_banner = self.clips_initial_page && width != self.width
+                    && self.banner.as_ref().is_some_and(|mark| {
+                        mark.start == 0 && self.base == 0 && mark.lines == self.lines.len()
+                            && mark.lines == usize::from(self.inline_row)
+                            && mark.lines + self.inline_row_widths.len() <= usize::from(rows)
+                    });
+                let logical_up = self.inline_up;
+                if width < self.width {
+                    // The cursor is on the prompt (the status for a list). Only
+                    // preceding rows and the cursor prefix add to MoveUp. ED
+                    // clears the suffix and any wrapped status rows below it.
+                    let cursor = usize::from(self.inline_up);
+                    let wraps = |cells: usize| cells.saturating_sub(1) / width;
+                    let mut physical = 0;
+                    for (i, &cells) in self.inline_row_widths.iter().enumerate() {
+                        if i == cursor {
+                            let prefix = (self.inline_cursor_col / width).min(wraps(cells));
+                            self.inline_up = (physical + prefix).min(usize::from(rows - 1)) as u16;
+                        }
+                        physical += 1 + wraps(cells);
                     }
-                    if width > self.width && !self.inline_midline && !self.inline_menu_widths.is_empty() {
-                        let menu_rows = self.inline_menu_widths.len() as u16;
-                        anchor = Some(rows.saturating_sub(FOOTER + menu_rows));
-                    }
-                    self.width = width;
+                    let top = usize::from(rows).saturating_sub(physical) as u16;
+                    self.inline_row = self.inline_row.min(top);
+                } else if width > self.width && !self.inline_midline && menu_rows != 0 {
+                    anchor = Some(rows.saturating_sub(FOOTER + menu_rows as u16));
                 }
+                // A clipped initial banner is still entirely ours. Replace it
+                // together with the prompt, never replay into user scrollback.
+                if clipped_banner {
+                    self.inline_up = logical_up + self.lines.len() as u16;
+                    anchor = None;
+                }
+                self.width = width;
                 queue!(self.writer, cursor::Hide)?;
                 if self.inline_up > 0 {
                     queue!(self.writer, cursor::MoveUp(self.inline_up))?;
@@ -7474,6 +7794,13 @@ impl<W: Write> Screen<W> {
                     cursor::MoveToColumn(0),
                     Clear(ClearType::FromCursorDown)
                 )?;
+                if clipped_banner {
+                    self.reflow_banner(width);
+                    for line in &self.lines {
+                        self.writer.write_all(line.replace('\n', "\r\n").as_bytes())?;
+                    }
+                    self.inline_row = self.lines.len() as u16;
+                }
                 // On growth the terminal can merge arbitrary transcript rows.
                 // Re-anchor the cleared menu so hit testing uses physical rows.
                 if let Some(top) = anchor {
@@ -7489,8 +7816,8 @@ impl<W: Write> Screen<W> {
                 }
                 self.inline_drawn = false;
                 self.inline_up = 0;
-                self.inline_menu_widths.clear();
-                self.inline_hint_width = 0;
+                self.inline_row_widths.clear();
+                self.inline_cursor_col = 0;
                 self.inline_midline = false;
             }
         } else if self.color {
@@ -7506,6 +7833,9 @@ impl<W: Write> Screen<W> {
     /// nothing of the old page to replay.
     fn forget(&mut self) {
         self.lines.clear();
+        self.row_cache.clear();
+        self.lines_bytes = 0;
+        self.evicted_rows = 0;
         self.base = 0;
         self.banner = None;
         self.column = 0;
@@ -7542,10 +7872,14 @@ impl<W: Write> Screen<W> {
             &mark.mode,
         );
         let fresh: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-        self.lines.drain(offset..end);
+        self.lines_bytes -= self.lines.drain(offset..end).map(|s| s.len()).sum::<usize>();
+        self.row_cache.drain(offset..end);
+        self.lines_bytes += text.len();
         for (index, line) in fresh.iter().enumerate() {
             self.lines.insert(offset + index, line.clone());
+            self.row_cache.insert(offset + index, Default::default());
         }
+        self.enforce_budget();
         mark.lines = fresh.len();
         mark.width = width;
         self.banner = Some(mark);
@@ -7560,8 +7894,8 @@ fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
     out.save()
 }
 
-fn mouse_enabled() -> bool {
-    std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0")
+fn mouse_enabled(mode: CopyMode) -> bool {
+    std::env::var_os("LYON_RUST_MOUSE").map_or(mode == CopyMode::Classic, |v| v != "0")
 }
 
 fn measure(
@@ -7571,48 +7905,63 @@ fn measure(
     mut wrap: impl FnMut(usize),
 ) -> (usize, usize) {
     let mut height = 0;
-    let mut sgr = false;
-    for (offset, c) in text.char_indices() {
-        if c == '\x1b' {
-            sgr = true;
-        }
-        if sgr {
-            sgr = c != 'm';
+    let mut offset = 0;
+    let width = width.max(1);
+    while offset < text.len() {
+        let rest = &text[offset..];
+        if rest.starts_with('\x1b') && let Some(end) = rest.find('m') {
+            offset += end + 1;
             continue;
         }
-        if c == '\n' {
-            height += 1;
-            col = 0;
-            continue;
-        }
-        let n = if c == '\t' {
-            8 - col % 8
-        } else {
-            c.width().unwrap_or_default()
+        let (bytes, cells) = match rest.as_bytes()[0] {
+            b'\n' => {
+                height += 1;
+                col = 0;
+                offset += 1;
+                continue;
+            }
+            b'\t' => (1, 8 - col % 8),
+            b' '..=b'~' if rest.as_bytes().get(1).is_none_or(u8::is_ascii) => (1, 1),
+            _ => {
+                let g = rest.graphemes(true).next().unwrap();
+                (g.len(), g.width())
+            }
         };
-        if col + n > width {
+        if col != 0 && cells > 0 && col + cells > width {
             wrap(offset);
             height += 1;
             col = 0;
         }
-        col += n;
+        col += cells;
+        offset += bytes;
     }
     (height, col)
 }
 
 fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
-    let (columns, rows) = terminal::size().unwrap_or((80, 24));
-    out.rows = rows.max(1);
+    let (columns, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
+    repaint_at(out, state, columns.max(1), rows.max(1))
+}
+
+// Use one grid for erasure, the scroll region and the replay, even during a drag.
+fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, rows: u16) -> io::Result<()> {
+    out.rows = rows;
+    out.evicted_rows = 0;
+    out.dirty = false;
+    if state.menu_rows != 0 && mouse_enabled(out.copy_mode) && !state.scrollable {
+        queue!(out, DisableMouseCapture)?;
+    }
+    state.menu_rows = 0;
+    state.prompt_top = None;
     if out.inline {
-        let width = usize::from(columns.max(1));
-        close_menu(out, state)?;
-        out.restore()?;
+        let width = usize::from(columns);
+        out.restore_at(width, rows)?;
         out.width = width;
         return Ok(());
     }
-    close_menu(out, state)?;
-    reserve_prompt(out)?;
+    write!(out, "\x1b[1;{}r", rows.saturating_sub(FOOTER).max(1))?;
     queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
+    if rows <= FOOTER { return out.save(); }
     let mut remaining = usize::from(rows.saturating_sub(FOOTER + 1));
     let width = usize::from(columns.max(1));
     // The banner was framed for the width it was drawn at: draw it again for this one
@@ -7639,11 +7988,7 @@ fn repaint(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
             let take = remaining + usize::from(!line.ends_with('\n'));
             if take != 0 {
                 let offset = wraps[wraps.len() - take];
-                if let Some((_, sgr)) = line[..offset].rsplit_once('\x1b')
-                    && let Some((code, _)) = sgr.split_once('m')
-                {
-                    write!(out.writer, "\x1b{code}m")?;
-                }
+                out.writer.write_all(style_at(line, offset).as_bytes())?;
                 out.writer
                     .write_all(line[offset..].replace('\n', "\r\n").as_bytes())?;
             }
@@ -7672,10 +8017,45 @@ fn resized(
 ) -> io::Result<()> {
     let width = usize::from(cols.max(1));
     out.rows = rows.max(1);
+    if color && !out.inline && let Some(top) = state.scroll {
+        let mut remaining = top.saturating_sub(out.evicted_rows);
+        let mut index = 0;
+        while index < out.lines.len() && remaining >= out.row_count(index) {
+            remaining -= out.row_count(index);
+            index += 1;
+        }
+        let mut byte = 0;
+        if let Some(line) = out.lines.get(index) {
+            measure(line, out.width, 0, |offset| {
+                if remaining > 0 { byte = offset; remaining -= 1; }
+            });
+        }
+        // A reflowed banner can change length even when no history was evicted.
+        let old_len = out.lines.len();
+        let old_base = out.base;
+        let after_banner = out.banner.as_ref().is_some_and(|m| m.start + m.lines <= old_base + index);
+        out.reflow_banner(width);
+        index = if after_banner { out.lines.len().saturating_sub(old_len - index) }
+            else { index.saturating_sub(out.base - old_base) };
+        out.width = width;
+        out.evicted_rows = 0;
+        out.dirty = false;
+        let mut top: usize = (0..index.min(out.lines.len())).map(|i| out.row_count(i)).sum();
+        if let Some(line) = out.lines.get(index) {
+            measure(line, width, 0, |offset| top += usize::from(offset <= byte));
+        }
+        let avail = usize::from(rows.saturating_sub(FOOTER));
+        if let Some(next) = scrolled(transcript_rows(out), avail, Some(top), 0) {
+            state.scroll = Some(next);
+            out.held = true;
+            write!(out.writer, "\x1b[1;{}r", avail.max(1))?;
+            return draw_scroll(out, next, rows);
+        }
+    }
     state.scroll = None;
     if color {
         out.held = false;
-        return repaint(out, state);
+        return repaint_at(out, state, cols.max(1), rows.max(1));
     }
     // plain_draft counts display cells; a full last row is not another wrap.
     let wrapped = out.plain_draft.saturating_sub(1) / width;
@@ -7714,7 +8094,7 @@ fn page_size(rows: u16) -> usize {
 
 fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.menu_rows != 0 {
-        if mouse_enabled() && !state.scrollable {
+        if mouse_enabled(out.copy_mode) && !state.scrollable {
             queue!(out, DisableMouseCapture)?;
         }
         if out.inline {
@@ -7740,7 +8120,7 @@ fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()>
 }
 
 fn click_completion(state: &mut State, _column: u16, row: u16) -> io::Result<()> {
-    if !mouse_enabled() || state.menu_rows == 0 {
+    if state.menu_rows == 0 || std::env::var_os("LYON_RUST_MOUSE").is_some_and(|v| v == "0") {
         return Ok(());
     }
     let rows = terminal::size()?.1;
@@ -7971,12 +8351,24 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
         return plain_input(out, state);
     }
     draw_title(out, state)?;
+    let (columns, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
+    draw_input_at(out, state, columns.max(1), rows.max(1))
+}
+
+fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, rows: u16) -> io::Result<()> {
+    // Reserve the rightmost cell even for a selected menu row or a full hint:
+    // ConPTY can wrap as soon as that cell is written.
+    let width = usize::from(columns.saturating_sub(1));
     if out.inline {
-        return draw_input_row_inline(out, state);
+        out.restore_at(usize::from(columns), rows)?;
+        out.width = usize::from(columns);
+        out.rows = rows;
+        return draw_input_row_inline(out, state, width, rows);
+    }
+    if grid_changed(out, columns, rows) {
+        resized(out, state, columns, rows, true)?;
     }
     let color = out.color;
-    let (columns, rows) = terminal::size().unwrap_or((80, 24));
-    let width = columns.saturating_sub(1) as usize;
     let approval = approval_view(state, width);
     let prompt = choice_view(state, width);
     let list = approval.is_some() || prompt.is_some();
@@ -7996,7 +8388,7 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     if state.menu_rows != height {
         close_menu(out, state)?;
         if height > 0 {
-            if mouse_enabled() {
+            if mouse_enabled(out.copy_mode) {
                 queue!(out, EnableMouseCapture)?;
             }
             // Make room below the saved transcript cursor without overwriting native scrollback.
@@ -8175,10 +8567,10 @@ fn draw_input_row(out: &mut Screen<impl Write>, state: &mut State) -> io::Result
     )
 }
 
-fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
-    out.restore()?;
+fn draw_input_row_inline(
+    out: &mut Screen<impl Write>, state: &mut State, width: usize, rows: u16,
+) -> io::Result<()> {
     let color = out.color;
-    let (columns, rows) = terminal::size().unwrap_or((80, 24));
     let list = state.approval.is_some() || state.question.is_some() || state.update.prompting();
     let entries = if list { Vec::new() } else { state.entries() };
     if !entries.is_empty() {
@@ -8189,9 +8581,9 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
     let height = (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2));
-    if height > 0 && state.menu_rows == 0 && mouse_enabled() {
+    if height > 0 && state.menu_rows == 0 && mouse_enabled(out.copy_mode) {
         queue!(out, EnableMouseCapture)?;
-    } else if height == 0 && state.menu_rows != 0 && mouse_enabled() {
+    } else if height == 0 && state.menu_rows != 0 && mouse_enabled(out.copy_mode) {
         queue!(out, DisableMouseCapture)?;
     }
     state.menu_rows = height;
@@ -8200,7 +8592,6 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         write!(out, "\r\n")?;
         out.inline_midline = true;
     }
-    let width = columns.saturating_sub(1) as usize;
     if let Some(view) = &approval_view(state, width) {
         let height = list_height(view.actions.len(), rows);
         out.inline_row = out.inline_row.min(rows.saturating_sub(height + FOOTER));
@@ -8235,13 +8626,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             }
             let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
             let row = clip(&row, width);
-            // tmux reflows the padding cell after wide characters as well.
-            let padding = if std::env::var_os("TMUX").is_some() {
-                row.chars().filter(|ch| ch.width() == Some(2)).count()
-            } else {
-                0
-            };
-            out.inline_menu_widths.push(row.width() + padding);
+            out.inline_row_widths.push(row.width());
             write!(out, "{row}")?;
             if selected && color {
                 write!(out, "\x1b[0m")?;
@@ -8308,7 +8693,9 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
         hint = status_line(&hint, right, width);
     }
     queue!(out, Clear(ClearType::CurrentLine))?;
-    write!(out, "{}\r\n", state.input_divider(width, color))?;
+    let divider = state.input_divider(width, color);
+    out.inline_row_widths.push(measure(&divider, usize::MAX, 0, |_| {}).1);
+    write!(out, "{divider}\r\n")?;
     let (text, cursor) = state.prompt();
     let mut available = width.saturating_sub(2);
     let mut start_idx = cursor;
@@ -8332,10 +8719,12 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
     if color {
         write!(out, "\x1b[0m")?;
     }
-    write!(out, "{}\r\n", clip(&visible, width.saturating_sub(2)))?;
+    let draft = clip(&visible, width.saturating_sub(2));
+    out.inline_row_widths.push(2.min(width) + draft.width());
+    write!(out, "{draft}\r\n")?;
     let hint = safe(&hint).replace(['\n', '\t'], " ");
     let hint = clip(&hint, width);
-    out.inline_hint_width = hint.width();
+    out.inline_row_widths.push(hint.width());
     queue!(out, Clear(ClearType::CurrentLine))?;
     write!(out, "{}", styled(hint, "2", color))?;
     let cursor_column = 2 + text[start_idx..cursor]
@@ -8348,6 +8737,7 @@ fn draw_input_row_inline(out: &mut Screen<impl Write>, state: &mut State) -> io:
             }
         })
         .sum::<usize>();
+    out.inline_cursor_col = cursor_column.min(width);
     execute!(
         out,
         cursor::MoveUp(1),
@@ -8551,7 +8941,7 @@ fn list_inline(
     let (height, start, shown) = list_window(items.len(), view.selected, rows);
     if height > 0 {
         let header = clip(&view.page, width);
-        out.inline_menu_widths.push(header.width());
+        out.inline_row_widths.push(header.width());
         write!(out, "{}\r\n", styled(header, "1;33", color))?;
         for (offset, (label, note)) in items[start..start + shown].iter().enumerate() {
             let selected_row = start + offset == view.selected;
@@ -8565,7 +8955,7 @@ fn list_inline(
             }
             let row = safe(&row_text(&label, note.as_ref())).replace(['\n', '\t'], " ");
             let row = clip(&row, width);
-            out.inline_menu_widths.push(row.width());
+            out.inline_row_widths.push(row.width());
             write!(out, "{row}")?;
             if selected_row && color {
                 write!(out, "\x1b[0m")?;
@@ -8573,6 +8963,7 @@ fn list_inline(
             write!(out, "\r\n")?;
         }
     }
+    out.inline_row_widths.push(width);
     write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
     let max_hint_lines = if view.pinned_status { 1 } else { 2 };
     let mut keys = approval_cells(&view.hint, width, max_hint_lines).into_iter();
@@ -8583,8 +8974,10 @@ fn list_inline(
         keys.next().unwrap_or_else(|| view.status.clone())
     };
     let rest = clip(&status, width);
-    out.inline_menu_widths.push(first.width());
-    out.inline_menu_widths.push(rest.width());
+    let first = clip(&first, width);
+    out.inline_row_widths.push(first.width());
+    out.inline_row_widths.push(rest.width());
+    out.inline_cursor_col = rest.width();
     write!(out, "{}\r\n", styled(&first, "1", color))?;
     write!(out, "{}", styled(rest, "2", color))?;
     out.inline_up = if height > 0 { shown as u16 + 3 } else { 2 };
@@ -8991,6 +9384,12 @@ fn page_rows() -> usize {
     )
 }
 
+fn line_row_count(line: &str, width: usize) -> usize {
+    let (height, column) = measure(line, width, 0, |_| {});
+    height + usize::from(column != 0)
+}
+
+#[cfg(test)]
 fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
     let mut starts = vec![0];
     let (height, column) = measure(line, width, 0, |offset| starts.push(offset));
@@ -9003,68 +9402,64 @@ fn line_rows(line: &str, width: usize) -> (usize, Vec<usize>) {
 }
 
 fn transcript_rows(out: &Screen<impl Write>) -> usize {
-    let total = out
-        .lines
-        .iter()
-        .map(|line| line_rows(line, out.width).0)
-        .sum::<usize>();
+    let total: usize = (0..out.lines.len()).map(|i| out.row_count(i)).sum();
     total + usize::from(out.lines.back().is_none_or(|line| line.ends_with('\n')))
 }
 
 fn scrolled(total: usize, avail: usize, current: Option<usize>, rows: i32) -> Option<usize> {
     let max_top = total.saturating_sub(avail.max(1));
-    let top = current.unwrap_or(max_top);
+    let top = current.unwrap_or(max_top).min(max_top);
     let next = if rows < 0 {
-        top.saturating_sub(usize::try_from(-rows).unwrap_or(usize::MAX))
+        top.saturating_sub(rows.unsigned_abs() as usize)
     } else {
         top.saturating_add(rows as usize).min(max_top)
     };
     (next < max_top).then_some(next)
 }
 
-fn style_at(line: &str, offset: usize) -> &str {
-    line[..offset]
-        .rfind('\x1b')
-        .and_then(|start| {
-            line[start..]
-                .find('m')
-                .map(|end| &line[start..start + end + 1])
-        })
-        .unwrap_or_default()
+fn style_at(line: &str, offset: usize) -> String {
+    let mut style = String::new();
+    for suffix in line[..offset].split('\x1b').skip(1) {
+        if let Some((code, _)) = suffix.split_once('m') {
+            if matches!(code, "[0" | "[") { style.clear(); }
+            style.push('\x1b');
+            style.push_str(code);
+            style.push('m');
+        }
+    }
+    style
 }
 
 fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Result<()> {
     let avail = usize::from(rows.saturating_sub(FOOTER));
-    queue!(
-        out.writer,
-        cursor::Hide,
-        cursor::MoveTo(0, 0),
-        Clear(ClearType::FromCursorDown)
-    )?;
+    if avail == 0 { return Ok(()); }
+    queue!(out.writer, cursor::Hide)?;
+    for y in 0..avail {
+        queue!(out.writer, cursor::MoveTo(0, y as u16), Clear(ClearType::CurrentLine))?;
+    }
     let mut row = 0;
-    for line in &out.lines {
-        let (count, starts) = line_rows(line, out.width);
-        if row + count > top && row < top + avail {
-            let end = line.len() - usize::from(line.ends_with('\n'));
-            let bounds: Vec<usize> = starts.into_iter().chain(std::iter::once(end)).collect();
-            for (index, pair) in bounds.windows(2).enumerate() {
-                let absolute = row + index;
-                if absolute < top || absolute >= top + avail {
-                    continue;
-                }
-                queue!(out.writer, cursor::MoveTo(0, (absolute - top) as u16))?;
-                write!(
-                    out.writer,
-                    "{}{}",
-                    style_at(line, pair[0]),
-                    &line[pair[0]..pair[1]]
-                )?;
+    let bottom = top.saturating_add(avail);
+    for (i, line) in out.lines.iter().enumerate() {
+        if row >= bottom { break; }
+        let count = out.row_count(i);
+        if row + count > top && count != 0 {
+            let skip = top.saturating_sub(row);
+            let stop = bottom - row;
+            let mut start = 0;
+            let mut end = line.len() - usize::from(line.ends_with('\n'));
+            if skip != 0 || stop < count {
+                let mut index = 0;
+                measure(line, out.width, 0, |offset| {
+                    index += 1;
+                    if index == skip { start = offset; }
+                    if index == stop { end = offset; }
+                });
             }
+            // Position once per logical line: cursor motion between its rows breaks selection.
+            queue!(out.writer, cursor::MoveTo(0, row.saturating_sub(top) as u16))?;
+            write!(out.writer, "{}{}\x1b[0m", style_at(line, start), &line[start..end])?;
         }
         row += count;
-        if row >= top + avail {
-            break;
-        }
     }
     Ok(())
 }
@@ -9080,13 +9475,15 @@ fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> 
 fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::Result<()> {
     let (_, height) = terminal::size()?;
     let avail = usize::from(height.saturating_sub(FOOTER));
-    let next = scrolled(transcript_rows(out), avail, state.scroll, rows);
-    if next == state.scroll {
+    let current = state.scroll.map(|top| top.saturating_sub(std::mem::take(&mut out.evicted_rows)));
+    let next = scrolled(transcript_rows(out), avail, current, rows);
+    if next == state.scroll && !out.dirty {
         return Ok(());
     }
     state.scroll = next;
     if let Some(top) = next {
         out.held = true;
+        out.dirty = false;
         draw_scroll(out, top, height)?;
         draw_input_row(out, state)
     } else {
@@ -9141,7 +9538,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let guard = Terminal::enter(mode, color, false)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded=false;
-    out.inline = mode == Mode::Inline;
+    out.set_mode(mode);
     let mut state = State {
         snapshot: db.is_some(),
         idle: crate::idle_label(None),
@@ -9192,10 +9589,11 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         }
         #[cfg(not(windows))]
         let event = event::read()?;
-        if let Event::Resize(cols, rows) = event
-            && grid_changed(&out, cols, rows)
-        {
-            resized(&mut out, &mut state, cols, rows, color)?;
+        if let Event::Resize(cols, rows) = event {
+            let (cols, rows) = terminal::size().unwrap_or((cols, rows));
+            if grid_changed(&out, cols, rows) {
+                resized(&mut out, &mut state, cols, rows, color)?;
+            }
         }
         let action = match event {
             Event::Key(key) => state.key(key),
@@ -9282,7 +9680,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             }
             Command::Clear => {
                 if color && mode == Mode::Alternate {
-                    out.lines.clear();
+                    out.forget();
                     execute!(
                         out,
                         Clear(ClearType::All),
@@ -9355,6 +9753,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 language_command(&mut out, &mut state, &argument, color)?;
                 state.idle = crate::idle_label(None);
             }
+            Command::CopyMode => {
+                let status = copy_mode(&mut out.copy_mode, &argument);
+                line(&mut out, status)?;
+            }
             Command::Local("/density")=>{density_command(&mut out,&mut state,&argument)?;if !argument.is_empty(){brand(&mut out,&state,None)?;}},
             Command::Themes => {theme_command(&mut out, &mut state, &argument)?;if matches!(argument.as_str(),"edge"|"sigil"){brand(&mut out,&state,None)?;}},
             Command::List => {
@@ -9400,6 +9802,68 @@ mod tests {
     use super::*;
     fn key(state: &mut State, code: KeyCode) -> Action {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn r48_model_reasons_are_worded_in_the_interface_language() {
+        let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+        assert_eq!(
+            model_reason("truncated model stream"),
+            "model output incomplete: the connection ended before the finish"
+        );
+        assert_eq!(
+            model_reason("invalid model stream JSON"),
+            "the model returned corrupt or unrecognized data"
+        );
+        assert_eq!(
+            model_reason("model stream error (overloaded_error): Overloaded"),
+            "the provider refused this request"
+        );
+        assert_eq!(
+            model_reason("model response blocked (SAFETY)"),
+            "the provider refused this request"
+        );
+        assert_eq!(
+            model_reason("invalid tool call arguments"),
+            "invalid tool definition or call arguments"
+        );
+        assert_eq!(
+            model_reason("unsupported user input"),
+            "invalid or unsupported image"
+        );
+        assert_eq!(
+            model_reason("invalid native history"),
+            "native history from another provider was ignored"
+        );
+        assert_eq!(
+            model_reason("max_tokens must exceed the thinking budget"),
+            "max_tokens must exceed the thinking budget"
+        );
+        assert_eq!(
+            model_reason("model HTTP 503: overloaded"),
+            "the provider is temporarily unavailable or rate limiting · model HTTP 503: overloaded"
+        );
+        assert_eq!(
+            model_reason("model HTTP 401: bad key"),
+            "the provider refused this request · model HTTP 401: bad key"
+        );
+        assert_eq!(
+            model_reason("model request failed: connection timed out"),
+            "model request failed: connection timed out",
+            "an unrecognized reason is shown as it came"
+        );
+    }
+
+    #[test]
+    fn r48_model_reasons_default_to_simplified_chinese() {
+        assert_eq!(
+            model_reason("truncated model stream"),
+            "模型输出不完整：连接在结束前中断"
+        );
+        assert_eq!(
+            model_reason("model HTTP 429: Rate limit exceeded"),
+            "供应商暂时不可用或已限流 · model HTTP 429: Rate limit exceeded"
+        );
     }
 
     #[test]
@@ -9661,7 +10125,7 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(text.starts_with("\r思考中\r      \r"));
-        assert!(text.contains("  │ 先看文件\r\n▾ Thinking · "));
+        assert!(text.contains("先看文件\r\n") && text.contains("▾ 思考过程 · "));
         assert!(!text.contains('\x1b'));
     }
 
@@ -9957,6 +10421,75 @@ mod tests {
     }
 
     #[test]
+    fn required_argument_commands_complete_on_enter_instead_of_running_empty() {
+        for (typed, full) in [
+            ("/ren", "/rename"),
+            ("/rename", "/rename"),
+            ("/plan", "/plan"),
+            ("/goal", "/goal"),
+            ("/btw", "/btw"),
+            ("/boost", "/boost"),
+            ("/read", "/read"),
+            ("/remember", "/remember"),
+            ("/forget", "/forget"),
+        ] {
+            let mut s = State::default();
+            s.insert(typed);
+            assert!(s.shown().is_some(), "{typed}: menu must be open");
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::None), "{typed}");
+            assert_eq!(s.draft, format!("{full} "), "{typed}");
+            assert_eq!(s.cursor, s.draft.len());
+            assert_eq!(s.shown(), None, "{typed}: menu must close");
+            assert!(s.history.is_empty(), "{typed}: nothing was submitted");
+            s.insert("我的标题");
+            let action = key(&mut s, KeyCode::Enter);
+            let Action::Preview(text) = &action else {
+                panic!("{typed} + argument: unexpected action")
+            };
+            assert_eq!(text.as_str(), format!("{full} 我的标题").as_str(), "{typed}");
+            assert_eq!(
+                s.parse(text),
+                Some((s.parse(&format!("{full} x")).unwrap().0, "我的标题")),
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            State::default().parse("/rename\u{3000}我的标题"),
+            Some((Command::Local("/rename"), "我的标题"))
+        );
+        for typed in ["/rename", "/rename "] {
+            let mut s = State::default();
+            s.insert(typed);
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::None), "{typed:?}");
+            assert_eq!(s.draft, "/rename ", "{typed:?}");
+            assert_eq!(s.cursor, s.draft.len());
+            s.insert("我的标题");
+            assert!(matches!(key(&mut s, KeyCode::Enter), Action::Preview(t) if t == "/rename 我的标题"));
+        }
+    }
+
+    #[test]
+    fn optional_argument_commands_keep_enter_behavior() {
+        assert!(!command_requires_arg(Command::Models));
+        assert!(!command_requires_arg(Command::Resume));
+        assert!(!command_requires_arg(Command::Local("/mode")));
+        assert!(!command_requires_arg(Command::Help));
+        assert!(!command_requires_arg(Command::Exit));
+        let mut s = State::default();
+        s.insert("/mode");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Local("/mode"))));
+        assert_eq!(s.draft, "");
+        s.insert("/help");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Help)));
+        s.insert("/exit");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Exit)));
+        s.insert("/models");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Models)));
+        s.insert("/resume");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Resume)));
+    }
+
+    #[test]
     fn menu_keeps_core_order_and_registers_every_extra_after_quit() {
         let names: Vec<&str> = COMMANDS.iter().map(|(_, name, _)| *name).collect();
         assert_eq!(
@@ -9971,6 +10504,7 @@ mod tests {
                 "/resume",
                 "/history",
                 "/copy",
+                "/copy-mode",
                 "/compact",
                 "/sessions",
                 "/models",
@@ -10359,7 +10893,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 67);
+        assert_eq!(count, 68);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -12280,7 +12814,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(out.writer).unwrap(),
-            "  │ 让我看看\r\n  │ 第二行\r\n▾ Thinking · 0.3s\r\n"
+            "▾ 思考过程 · 0.3s\r\n让我看看\r\n第二行\r\n"
         );
         assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
         assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
@@ -12408,6 +12942,7 @@ mod tests {
                 .replace("\x1b7", "")
         }
         let mut out = Screen::new(Vec::new(), true);
+        out.copy_mode = CopyMode::Classic;
         out.width = 20;
         let mut status = String::new();
         let mut reply = Reply::default();
@@ -12418,10 +12953,13 @@ mod tests {
                 &mut status,
             )
             .unwrap();
+        let colors = ColorTier::detect(true);
+        let rail = |text| colors.thinking("  │ ", text);
+        let first = rail("0123456789ABCDEF") + "\r\n" + &rail("GHIJ");
         assert_eq!(status, "思考中");
         assert_eq!(
             text(&out.writer),
-            "\x1b[2m  │ 0123456789ABCDEF\x1b[0m\r\n\x1b[2m  │ GHIJ\x1b[0m",
+            first,
             "sixteen text cells fill the first row exactly"
         );
         assert_eq!(out.column, 8, "the open line holds the tail");
@@ -12430,7 +12968,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             text(&out.writer),
-            "\x1b[2m  │ 0123456789ABCDEF\x1b[0m\r\n\x1b[2m  │ GHIJ\x1b[0m\x1b[2mKLMN\x1b[0m",
+            first + &colors.thinking("", "KLMN"),
             "a later chunk continues the open line without a new prefix"
         );
         assert_eq!(out.column, 12);
@@ -12445,9 +12983,10 @@ mod tests {
         reply
             .update(&mut out, Update::Thinking("z".into()), &mut status)
             .unwrap();
-        assert!(text(&out.writer).ends_with("\x1b[2m  │ z\x1b[0m"));
+        assert!(text(&out.writer).ends_with(&rail("z")));
 
         let mut wide = Screen::new(Vec::new(), true);
+        wide.copy_mode = CopyMode::Classic;
         wide.width = 20;
         let mut reply = Reply::default();
         reply
@@ -12458,7 +12997,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             text(&wide.writer),
-            "\x1b[2m  │ 中中中中中中中中\x1b[0m\r\n\x1b[2m  │ 中中\x1b[0m\x1b[2m文\x1b[0m",
+            rail("中中中中中中中中") + "\r\n" + &rail("中中") + &colors.thinking("", "文"),
             "CJK cells count double and never split a character"
         );
         assert_eq!(wide.column, 10);
@@ -12467,6 +13006,7 @@ mod tests {
         // the mix of ASCII, CJK, emoji and newlines.
         for width in [6usize, 7, 10, 20, 40] {
             let mut plain = Screen::new(Vec::new(), false);
+            plain.copy_mode = CopyMode::Classic;
             plain.width = width;
             let mut reply = Reply::default();
             let chunk = "a".repeat(width * 2 + 1);
@@ -12507,9 +13047,78 @@ mod tests {
     }
 
     #[test]
+    fn copy_modes_targets_and_transports() {
+        use serde_json::json;
+        let mut out = Screen::new(Vec::new(), true);
+        assert_eq!(out.copy_mode, CopyMode::Clean);
+        for cmd in ["off", "", "on status", "status"] {
+            copy_mode(&mut out.copy_mode, cmd);
+            out.forget();
+            assert_eq!(out.copy_mode, CopyMode::Classic);
+        }
+        copy_mode(&mut out.copy_mode, "on");
+        assert_eq!(out.copy_mode, CopyMode::Clean);
+        let raw = "intro\r\n```sh\r\n\tcmd  \r\n```\r\n";
+        let msgs = [json!({"role":"assistant","content":raw,"lyon_thinking":"old"}),
+            json!({"role":"user","content":"prompt"}),
+            json!({"role":"assistant","lyon_thinking":"plan","tool_calls":[{}]}),
+            json!({"role":"tool","content":"private"}),
+            json!({"role":"assistant","lyon_thinking":"check  ","content":raw}),
+            json!({"role":"assistant","content":"stopped","lyon_interruption":true})];
+        for (arg, expected) in [("last",raw), ("",raw), ("code","\tcmd  "), ("thinking","check  "), ("all",&*format!("plan\n\ncheck  \n\n{raw}"))] {
+            assert_eq!(copy_payload(&msgs, arg, true).unwrap(), expected);
+        }
+        assert_eq!(copy_payload(&msgs, "all", false).unwrap(),raw);
+        for arg in ["thinking", "last code", "0", "+1"] { assert!(copy_payload(&msgs,arg,false).is_err()); }
+        for bad in ["\x1b", "\x00", "\r", "\u{9b}"] {
+            assert!(copy_payload(&[json!({"role":"assistant","content":format!("text{bad}")})],"last",true).is_err());
+        }
+        let mut sink = Vec::new();
+        assert!(copy_to(&mut sink,raw,"off",true,true, |_| panic!()).is_err());
+        copy_to(&mut sink,raw,"auto",true,true, |s| s == raw).unwrap();
+        assert!(sink.is_empty());
+        copy_to(&mut sink,"abc","auto",false,true, |_| panic!()).unwrap();
+        assert!(sink.starts_with(b"\x1b]52;c;YWJj"));
+        sink.clear();
+        assert!(copy_to(&mut sink,&"a".repeat(74001),"auto",true,true, |_| false).is_err());
+        assert!(sink.is_empty());
+        copy_to(&mut sink,&"a".repeat(74000),"auto",true,true, |_| false).unwrap();
+    }
+
+    #[test]
+    fn clean_partial_stream_does_not_save_on_pending_wrap() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 20;
+        let mut reply = Reply::default();
+        let chunk = "a".repeat(20);
+        reply.write(&mut out, &chunk).unwrap();
+        assert_eq!(out.column, 19);
+        reply.write(&mut out, "b  ").unwrap();
+        reply.write(&mut out, "c\n").unwrap();
+        reply.finish(&mut out).unwrap();
+        assert_eq!(out.lines[1], format!("{chunk}b  c\n"));
+        assert!(String::from_utf8(out.writer).unwrap().contains("ab"));
+    }
+
+    #[test]
+    fn clean_thought_header_before_unbroken_body() {
+        let body = "Thinking about ".to_owned() + &"x".repeat(125);
+        let mut out = Screen::new(Vec::new(), true);
+        out.expanded = true;
+        out.width = 20;
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        for c in body.chars() { reply.update(&mut out,Update::Thinking(c.to_string()),&mut status).unwrap(); }
+        reply.update(&mut out, Update::Thought(std::time::Duration::from_millis(3200)), &mut status).unwrap();
+        reply.finish(&mut out).unwrap();
+        let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
+        assert_eq!(ansi.replace_all(&out.lines.iter().cloned().collect::<String>(), ""),format!("▾ 思考过程 · 3.2s\n{body}\n"));
+    }
+
+    #[test]
     fn copy_selects_the_nth_reply_and_rejects_bad_counts() {
         use serde_json::json;
-        let usage = "用法：/copy [N]（N 为倒数第 N 条回复）";
+        let usage = "用法：/copy [last|code|thinking|all|N|file [N]]";
         assert_eq!(copy_index("").unwrap(), 1);
         assert_eq!(copy_index(" 3 ").unwrap(), 3);
         for bad in ["0", "x", "-1", "1.5", "99999999999999999999999"] {
@@ -14173,8 +14782,8 @@ mod tests {
         );
         assert!(inline.inline_drawn && inline.inline_up == 6);
         assert_eq!(
-            inline.inline_menu_widths,
-            [25, 32, 43, 26, APPROVAL_HINT.width(), 0],
+            inline.inline_row_widths,
+            [25, 32, 43, 26, 100, APPROVAL_HINT.width(), 0],
             "every row is booked for a narrowing redraw, the empty status included"
         );
         for at in text.match_indices("\x1b[").map(|(at, _)| at) {
@@ -14184,7 +14793,7 @@ mod tests {
                 .unwrap();
             assert_eq!(tail.as_bytes()[end], b'm', "only SGR codes: {text:?}");
         }
-        inline.restore().unwrap();
+        inline.restore_at(inline.width, 24).unwrap();
         let erased = String::from_utf8(inline.writer).unwrap();
         assert!(
             erased.ends_with("\x1b[?25l\x1b[6A\x1b[1G\x1b[J"),
@@ -14208,10 +14817,10 @@ mod tests {
             "the status row is last: {text:?}"
         );
         assert_eq!(
-            running.inline_menu_widths,
-            [25, 32, 43, 26, APPROVAL_HINT.width(), state.status.width()],
+            running.inline_row_widths,
+            [25, 32, 43, 26, 100, APPROVAL_HINT.width(), state.status.width()],
             "the status row is booked after the hint: {:?}",
-            running.inline_menu_widths
+            running.inline_row_widths
         );
         assert!(
             running.inline_up == 6,
@@ -14754,13 +15363,14 @@ mod tests {
         );
         assert!(inline.inline_drawn && inline.inline_up == 7);
         assert_eq!(
-            inline.inline_menu_widths,
+            inline.inline_row_widths,
             [
                 "? 用哪个方案？".width(),
                 " 1. 方案 A：轻量".width(),
                 "[2. 方案 B：完整]".width(),
                 " 3. 方案 C：延后".width(),
                 format!(" {custom}").width(),
+                100,
                 SINGLE_HINT.width(),
                 0
             ],
@@ -14773,7 +15383,7 @@ mod tests {
                 .unwrap();
             assert_eq!(tail.as_bytes()[end], b'm', "only SGR codes: {text:?}");
         }
-        inline.restore().unwrap();
+        inline.restore_at(inline.width, 24).unwrap();
         let erased = String::from_utf8(inline.writer).unwrap();
         assert!(
             erased.ends_with("\x1b[?25l\x1b[7A\x1b[1G\x1b[J"),
@@ -15148,7 +15758,8 @@ mod tests {
         out.writer.clear();
         draw_scroll(&mut out, 2, 8).unwrap();
         let text = String::from_utf8(out.writer.clone()).unwrap();
-        assert!(text.contains("\x1b[J"), "{text:?}");
+        assert_eq!(text.matches("\x1b[2K").count(), 5, "clear only the transcript");
+        assert!(!text.contains("\x1b[J"));
         for (row, line) in ["L03", "L04", "L05", "L06", "L07"].iter().enumerate() {
             assert!(
                 text.contains(&format!("\x1b[{};1H{line}", row + 1)),
@@ -15176,8 +15787,8 @@ mod tests {
         let text = String::from_utf8(styled_out.writer).unwrap();
         assert!(text.contains("\x1b[1;1H\x1b[2m· 中文"), "{text:?}");
         assert!(
-            text.contains("\x1b[2;1H\x1b[2m字太多") && text.contains("\x1b[3;1H\x1b[2m啦\x1b[4;1H"),
-            "every wrapped row re-opens the dim style: {text:?}"
+            text.contains("· 中文字太多啦\x1b[0m\x1b[4;1H"),
+            "wrapped rows stay contiguous: {text:?}"
         );
         assert!(text.contains("\x1b[1;36mT\x1b[0m plain"), "{text:?}");
         assert_eq!(style_at("\x1b[1;36mabc\x1b[0mdef", 15), "\x1b[0m");
@@ -15210,12 +15821,49 @@ mod tests {
         );
 
         let mut bounded = Screen::new(Vec::new(), true);
-        for index in 0..520 {
+        for index in 0..TRANSCRIPT_MAX_LINES + 8 {
             bounded.append(&format!("{index}\n")).unwrap();
         }
-        assert_eq!(bounded.lines.len(), 512);
-        assert!(bounded.dirty);
+        assert_eq!(bounded.lines.len(), TRANSCRIPT_MAX_LINES);
+        assert_eq!(bounded.lines_bytes, bounded.lines.iter().map(String::len).sum::<usize>());
         assert_eq!(bounded.lines.front().map(String::as_str), Some("8\n"));
+    }
+
+    #[test]
+    fn multi_turn_review_reaches_banner_and_preserves_clipped_anchor() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 80;
+        let mut state = State::default();
+        brand(&mut out,&state,None).unwrap();
+        for i in 0..650 { out.append(&format!("user {i}\nanswer {i}\n")).unwrap(); }
+        let top = scrolled(transcript_rows(&out),20,None,-2000).unwrap();
+        assert_eq!((top,out.base),(0,0));
+        out.writer.clear();
+        draw_scroll(&mut out,top,FOOTER+20).unwrap();
+        let view = String::from_utf8_lossy(&out.writer);
+        assert!(view.contains(out.lines[0].trim_end()) && view.contains("user 0") && view.contains("answer 0"));
+        out.forget();
+        out.width = 20;
+        let cmd = "curl ".to_owned()+&"x".repeat(135);
+        out.append(&cmd).unwrap();
+        out.append("\nafter\n").unwrap();
+        out.writer.clear();
+        draw_scroll(&mut out,0,FOOTER+7).unwrap();
+        assert!(String::from_utf8_lossy(&out.writer).contains(&cmd));
+        state.scroll = Some(2);
+        out.held = true;
+        out.writer.clear();
+        resized(&mut out,&mut state,10,FOOTER+3,true).unwrap();
+        assert_eq!(state.scroll,Some(4));
+        let view = String::from_utf8_lossy(&out.writer);
+        assert!(view.contains(&cmd[40..70]) && !view.contains(&cmd[40..71]) && !view.contains("after"));
+        assert_eq!(line_row_count("e\u{301}👩‍💻中\n",3),2);
+        out.append(&"a".repeat(TRANSCRIPT_MAX_BYTES)).unwrap();
+        assert_eq!((out.lines_bytes,out.lines.len()),(TRANSCRIPT_MAX_BYTES,1));
+        assert_eq!(out.evicted_rows,15);
+        out.forget();
+        assert_eq!(out.lines_bytes,0);
+        assert_eq!(scrolled(15,10,Some(999),-1),Some(4));
     }
 
     fn reply_save(out: &mut Screen<Vec<u8>>) {
@@ -15699,7 +16347,7 @@ mod tests {
         });
 
         let settings = crate::Settings {
-            api_override: None,
+            overrides: crate::Overrides::default(),
             local: true,
             permissions: crate::permissions::Permissions::default(),
             session_policy: false,
@@ -15906,7 +16554,7 @@ mod tests {
                 }
             });
             let settings = crate::Settings {
-                api_override: None,
+                overrides: crate::Overrides::default(),
                 local: true,
                 permissions: crate::permissions::Permissions::default(),
                 session_policy: false,
@@ -16153,6 +16801,98 @@ mod tests {
     }
 
     #[test]
+    fn inline_resize_clears_every_reflowed_row_at_the_bottom() {
+        for widths in [&[200, 80, 50][..], &[200, 160, 120, 80, 200, 50]] {
+            let mut out = Screen::new(Vec::new(), true);
+            out.inline = true;
+            out.inline_row = 21;
+            let mut state = State { status: "s".repeat(165), ..State::default() };
+            for pair in widths.windows(2) {
+                let (old, new) = (pair[0], pair[1]);
+                draw_input_at(&mut out, &mut state, old, 24).unwrap();
+                let divider = usize::from(old - 1);
+                assert_eq!(out.inline_row_widths, [divider, 2, divider.min(165)]);
+                let frame = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
+                assert_eq!(frame.matches('─').count(), divider);
+                let up = divider.div_ceil(usize::from(new));
+                resized(&mut out, &mut state, new, 24, true).unwrap();
+                let erase = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
+                // From the prompt, this reaches the first physical rule row, not
+                // the transcript above or the wrapped status below the cursor.
+                assert!(erase.ends_with(&format!("\x1b[{up}A\x1b[1G\x1b[J")), "{pair:?} {erase:?}");
+                assert!(out.inline_row_widths.is_empty() && !out.inline_drawn);
+                out.inline_row = 21;
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_initial_page_reframes_only_the_owned_banner() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        out.clips_initial_page = true;
+        out.width = 200;
+        out.rows = 24;
+        let mut state = State::default();
+        brand(&mut out, &state, None).unwrap();
+        for cols in [80, 50, 120] {
+            let old = out.width as u16;
+            draw_input_at(&mut out, &mut state, old, 24).unwrap();
+            let up = out.lines.len() + out.inline_up as usize;
+            out.writer.clear();
+            resized(&mut out, &mut state, cols, 24, true).unwrap();
+            let frame = String::from_utf8(out.writer.clone()).unwrap();
+            assert!(frame.contains(&format!("\x1b[{up}A\x1b[1G\x1b[J")));
+            assert_eq!(frame.matches('╯').count(), 1);
+            assert_eq!(out.banner.as_ref().unwrap().width, cols as usize);
+        }
+    }
+
+    #[test]
+    fn inline_resize_counts_only_the_prompt_prefix_and_an_exact_divider() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        let mut state = State { checklist: "短".repeat(12), ..State::default() };
+        state.insert(&"x".repeat(115));
+        draw_input_at(&mut out, &mut state, 200, 24).unwrap();
+        assert_eq!(&out.inline_row_widths[..2], &[24, 117]);
+        out.writer.clear();
+        out.restore_at(50, 24).unwrap();
+        assert!(out.writer.ends_with(b"\x1b[3A\x1b[1G\x1b[J"));
+    }
+
+    #[test]
+    fn resize_alternate_replays_once_and_dividers_stay_off_the_margin() {
+        let mut out = Screen::new(Vec::new(), true);
+        let mut state = State::default();
+        out.append("history\n").unwrap();
+        for cols in [200, 80, 50, 200, 160, 120, 80, 2, 1] {
+            out.writer.clear();
+            resized(&mut out, &mut state, cols, 24, true).unwrap();
+            draw_input_at(&mut out, &mut state, cols, 24).unwrap();
+            let frame = String::from_utf8(out.writer.clone()).unwrap();
+            let (_, page) = frame.split_once("\x1b[1;1H\x1b[J").unwrap();
+            assert_eq!(page.matches('─').count(), usize::from(cols - 1));
+            assert!(page.contains(&"─".repeat(usize::from(cols - 1))));
+            assert_eq!(out.lines.len(), 1);
+        }
+    }
+
+    #[test]
+    fn inline_list_books_the_rule_and_both_hint_rows_before_shrink() {
+        let (mut state, _answer) = question(false, &OPTIONS);
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        draw_input_at(&mut out, &mut state, 100, 24).unwrap();
+        let widths = &out.inline_row_widths;
+        assert!(widths.iter().all(|&w| w < 100));
+        assert_eq!(widths[widths.len() - 3], 99);
+        let up: usize = widths.iter().map(|n| n.div_ceil(32).max(1)).sum::<usize>() - 1;
+        out.restore_at(32, 24).unwrap();
+        assert!(out.writer.ends_with(format!("\x1b[{up}A\x1b[1G\x1b[J").as_bytes()));
+    }
+
+    #[test]
     fn r46_banner_reflows_in_place_when_the_grid_changes() {
         let state = State::default();
         let mut out = Screen::new(Vec::new(), true);
@@ -16201,13 +16941,13 @@ mod tests {
         out.forget();
         assert!(out.banner.is_none() && out.lines.is_empty() && out.base == 0);
         brand(&mut out, &state, None).unwrap();
-        for index in 0..520 {
+        for index in 0..TRANSCRIPT_MAX_LINES + 8 {
             out.append(&format!("{index}\n")).unwrap();
         }
         assert!(out.banner.is_some(), "the mark waits for the reflow");
         out.reflow_banner(120);
         assert!(out.banner.is_none());
-        assert_eq!(out.lines.len(), 512);
+        assert_eq!(out.lines.len(), TRANSCRIPT_MAX_LINES);
         assert_eq!(out.lines.front().map(String::as_str), Some("8\n"));
 
         // A banner appended mid-row (not at a row start) has no mark to reflow.

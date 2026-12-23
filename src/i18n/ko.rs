@@ -27,12 +27,40 @@ pub(super) const KO: &[Row] = &[
         "API Key · $ENV 참조 지원 · {} · Enter 확인 · Esc 취소",
     ),
     (
+        "API 版本无效，需形如 2024-10-21 或 2025-03-01-preview",
+        "API 버전이 잘못되었습니다. 2024-10-21 또는 2025-03-01-preview 형식이어야 합니다",
+    ),
+    (
+        "API 版本（YYYY-MM-DD，可加 -preview）· 留空用默认 {} · Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "API 버전 (YYYY-MM-DD, -preview 가능) · 비워 두면 기본값 {} · Enter 확인 · Ctrl-U 지우기 · Esc 취소",
+    ),
+    ("AWS Bedrock Converse", "AWS Bedrock Converse"),
+    (
+        "AWS 区域无效，需形如 us-east-1",
+        "AWS 리전이 잘못되었습니다. us-east-1 형식이어야 합니다",
+    ),
+    (
+        "AWS 区域（如 us-east-1，留空读取 AWS_REGION）· Enter 确认 · Ctrl-U 清空 · Esc 取消",
+        "AWS 리전 (예: us-east-1, 비워 두면 AWS_REGION 사용) · Enter 확인 · Ctrl-U 지우기 · Esc 취소",
+    ),
+    ("Anthropic Messages", "Anthropic Messages"),
+    ("Azure OpenAI Chat", "Azure OpenAI Chat"),
+    ("Azure OpenAI Responses", "Azure OpenAI Responses"),
+    (
+        "Azure 按部署名路由{query} · 输入部署名后 Enter 保存 · Esc 取消",
+        "Azure는 배포 이름으로 라우팅{query} · 배포 이름을 입력하고 Enter로 저장 · Esc 취소",
+    ),
+    (
         "Base URL · Enter 确认 · Ctrl-U 清空 · Esc 取消",
         "Base URL · Enter 확인 · Ctrl-U 지우기 · Esc 취소",
     ),
     (
-        "Base URL 无效，需形如 https://主机/v1",
-        "Base URL이 올바르지 않습니다. https://host/v1 형식이어야 합니다",
+        "Base URL 无效，需形如 {}",
+        "Base URL이 잘못되었습니다. {} 형식이어야 합니다",
+    ),
+    (
+        "Bearer 令牌 · 支持 $ENV 引用（如 $AWS_BEARER_TOKEN_BEDROCK）· Enter 确认 · Esc 取消",
+        "Bearer 토큰 · $ENV 참조 지원 (예: $AWS_BEARER_TOKEN_BEDROCK) · Enter 확인 · Esc 취소",
     ),
     (
         "Git 工作副本创建失败",
@@ -61,6 +89,7 @@ pub(super) const KO: &[Row] = &[
         "Global · 配置目录不可用",
         "전역 · 설정 디렉터리를 사용할 수 없음",
     ),
+    ("Google Gemini", "Google Gemini"),
     ("HTTP · 仅展示", "HTTP · 표시 전용"),
     ("Language · 选择界面语言", "언어 · 인터페이스 언어 선택"),
     (
@@ -82,7 +111,8 @@ pub(super) const KO: &[Row] = &[
         "Markdown {} 字节，/export 路径 写入文件",
         "Markdown {}바이트, /export 경로로 파일에 씁니다",
     ),
-    ("Ollama 本地", "Ollama(로컬)"),
+    ("Ollama 原生", "Ollama 네이티브"),
+    ("Ollama（OpenAI 兼容）", "Ollama (OpenAI 호환)"),
     (
         "Permission Config Editor · {scope} · ↑/↓ 选择 · Space/←/→ 切换 · Enter 保存并应用 · Esc 返回",
         "Permission Config Editor · {scope} · ↑/↓ 선택 · Space/←/→ 전환 · Enter 저장 및 적용 · Esc 뒤로",
@@ -136,6 +166,10 @@ pub(super) const KO: &[Row] = &[
     (
         "job-object（仅进程树）",
         "job-object (프로세스 트리만 해당)",
+    ),
+    (
+        "max_tokens 必须大于思考预算",
+        "max_tokens는 사고 예산보다 커야 합니다",
     ),
     (
         "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
@@ -320,6 +354,11 @@ pub(super) const KO: &[Row] = &[
         "使用 /permissions 打开权限配置编辑器",
         "/permissions로 권한 설정 편집기 열기",
     ),
+    ("供应商拒绝了本次请求", "공급자가 이 요청을 거부했습니다"),
+    (
+        "供应商暂时不可用或已限流",
+        "공급자가 일시적으로 사용 불가능하거나 속도 제한 중입니다",
+    ),
     (
         "保存即信任此工作区 · {}",
         "저장하면 이 작업 공간을 신뢰합니다 · {}",
@@ -335,6 +374,10 @@ pub(super) const KO: &[Row] = &[
     (
         "写交接记录到 docs/handoff/HANDOFF.md",
         "docs/handoff/HANDOFF.md에 인계 기록 쓰기",
+    ),
+    (
+        "凭据取自 AWS 环境变量（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 或 AWS_BEARER_TOKEN_BEDROCK），不在此输入",
+        "자격 증명은 AWS 환경 변수(AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN 또는 AWS_BEARER_TOKEN_BEDROCK)에서 가져옵니다. 여기서는 입력하지 않습니다",
     ),
     ("分支名无效", "잘못된 브랜치 이름"),
     (
@@ -375,6 +418,11 @@ pub(super) const KO: &[Row] = &[
     ("压缩中", "압축 중"),
     ("压缩会话", "세션 압축"),
     ("压缩已排队。", "압축이 대기열에 추가되었습니다."),
+    ("原文含不安全的控制字符，未复制", "안전하지 않은 제어 문자가 있어 복사하지 않았습니다"),
+    (
+        "原生历史记录与当前供应商不匹配，已忽略",
+        "다른 공급자의 네이티브 기록이라 무시했습니다",
+    ),
     ("发布中缺少 {}", "릴리스에 {}이(가) 없습니다"),
     (
         "发现新版本 Lyon v{}（当前 v{}）",
@@ -417,9 +465,14 @@ pub(super) const KO: &[Row] = &[
         "명령 도움말 {} ←/→/Tab 전환 · Esc 뒤로",
     ),
     ("回复中", "응답 중"),
+    ("回复超过终端复制上限，可用 /copy file 保存完整回复。", "터미널 복사 한도 초과. /copy file로 전체 답변을 저장하세요."),
     (
         "回复超过终端复制上限，请选择文本复制",
         "응답이 터미널 복사 한도를 초과했습니다. 텍스트를 선택해 복사하세요",
+    ),
+    (
+        "图片无效或格式不支持",
+        "이미지가 잘못되었거나 지원되지 않는 형식입니다",
     ),
     ("在 $EDITOR 中编辑当前草稿", "$EDITOR에서 현재 초안 편집"),
     ("填入", "채우기"),
@@ -427,6 +480,8 @@ pub(super) const KO: &[Row] = &[
         "复制倒数第 N 条回复（F6；/copy N；优先系统剪贴板，否则 OSC 52）",
         "뒤에서 N번째 응답 복사 (F6; /copy N; 시스템 클립보드 우선, 아니면 OSC 52)",
     ),
+    ("复制原文：/copy [last|code|thinking|all|N|file [N]]", "원문 복사: /copy [last|code|thinking|all|N|file [N]]"),
+    ("复制失败，可用 /copy file 保存完整回复。", "복사 실패. /copy file로 전체 답변을 저장하세요."),
     (
         "复制最近回复（/copy N 复制倒数第 N 条）",
         "최근 응답 복사(/copy N은 뒤에서 N번째 복사)",
@@ -446,6 +501,8 @@ pub(super) const KO: &[Row] = &[
         "安装包损坏或格式错误",
         "패키지가 손상되었거나 형식이 잘못되었습니다",
     ),
+    ("完整复制排版：/copy-mode [on|off|status]", "깔끔한 복사: /copy-mode [on|off|status]"),
+    ("完整复制排版：开", "깔끔한 복사: 켜짐"),
     ("定时任务 #{id} 触发", "예약 작업 #{id} 실행됨"),
     ("定时任务：", "예약 작업:"),
     (
@@ -489,6 +546,10 @@ pub(super) const KO: &[Row] = &[
     (
         "工作目录：{root}（已丢弃 {n} 个未发送的 -f 附件）",
         "작업 디렉터리: {root}(전송되지 않은 -f 첨부 {n}개 삭제됨)",
+    ),
+    (
+        "工具定义或调用参数无效",
+        "도구 정의 또는 호출 인수가 잘못되었습니다",
     ),
     ("工具执行后回合中止。", "도구 실행 후 턴이 중단되었습니다."),
     ("已{} {name}", "{}됨 {name}"),
@@ -538,6 +599,7 @@ pub(super) const KO: &[Row] = &[
     ("已回答：{text}", "응답됨: {text}"),
     ("已复制到系统剪贴板。", "시스템 클립보드에 복사했습니다."),
     ("已安排 #{id}：{} {}", "예약됨 #{id}: {} {}"),
+    ("已安装到 {path}", "{path}에 설치했습니다"),
     ("已导入 {} 个会话", "세션 {}개를 가져왔습니다"),
     ("已导出：{arg}", "내보냄: {arg}"),
     (
@@ -628,6 +690,7 @@ pub(super) const KO: &[Row] = &[
     ("快捷键", "단축키"),
     ("忽略此版本", "이 버전 무시"),
     ("思考中", "생각 중"),
+    ("思考过程", "생각 과정"),
     ("恢复", "복원"),
     ("恢复会话", "세션 복원"),
     ("恢复已撤销的一轮", "되돌린 한 턴 다시 적용"),
@@ -704,6 +767,7 @@ pub(super) const KO: &[Row] = &[
         "새 실행 파일을 쓸 수 없습니다: {error}",
     ),
     ("无法列出工作树", "작업 트리를 나열할 수 없습니다"),
+    ("无法创建安装目录：{error}", "설치 디렉터리를 만들 수 없습니다: {error}"),
     ("无法创建工作树", "작업 트리를 만들 수 없습니다"),
     (
         "无法初始化更新客户端",
@@ -890,6 +954,10 @@ pub(super) const KO: &[Row] = &[
         "모델 ID는 {}바이트를 초과할 수 없습니다",
     ),
     (
+        "模型 ID 对此协议无效：不能含 / ? # % 等字符",
+        "이 프로토콜에 유효하지 않은 모델 ID입니다: / ? # % 문자는 사용할 수 없습니다",
+    ),
+    (
         "模型 {} · mode {} · effort {} · thinking {}",
         "모델 {} · mode {} · effort {} · thinking {}",
     ),
@@ -901,8 +969,24 @@ pub(super) const KO: &[Row] = &[
         "模型 未连接 · /connect 选择",
         "모델 미연결 · /connect로 선택",
     ),
+    (
+        "模型输出不完整：连接在结束前中断",
+        "모델 출력이 불완전합니다: 종료 전에 연결이 끊어졌습니다",
+    ),
+    (
+        "模型返回的数据损坏或格式无法识别",
+        "모델이 반환한 데이터가 손상되었거나 형식을 인식할 수 없습니다",
+    ),
     ("正在下载并校验更新…", "업데이트 다운로드 및 검증 중…"),
     ("正在发现 MCP 工具…", "MCP 도구 검색 중…"),
+    (
+        "此协议不支持模型列表，请手动填写模型 ID",
+        "이 프로토콜은 모델 목록을 지원하지 않습니다. 모델 ID를 직접 입력하세요",
+    ),
+    (
+        "此协议需要 API Key，可填 $ENV 引用",
+        "이 프로토콜에는 API 키가 필요합니다. $ENV 참조도 가능합니다",
+    ),
     (
         "此命令需要实时会话。请先用 /connect NAME 选择模型。",
         "이 명령은 라이브 세션이 필요합니다. 먼저 /connect NAME으로 모델을 선택하세요.",
@@ -918,6 +1002,8 @@ pub(super) const KO: &[Row] = &[
         "“{query}”에 일치하는 명령이 없습니다.",
     ),
     ("没有可复制的回复", "복사할 응답이 없습니다"),
+    ("没有可复制的完整代码块", "복사할 완전한 코드 블록이 없습니다"),
+    ("没有可复制的思考过程", "복사할 생각 과정이 없습니다"),
     ("没有可恢复的会话", "복원할 세션이 없습니다"),
     ("没有定时任务 #{id}", "예약 작업 #{id} 없음"),
     (
@@ -949,6 +1035,8 @@ pub(super) const KO: &[Row] = &[
         "用法：/copy [N]（N 为倒数第 N 条回复）",
         "사용법: /copy [N](N은 뒤에서 N번째 응답)",
     ),
+    ("用法：/copy [last|code|thinking|all|N|file [N]]", "사용법: /copy [last|code|thinking|all|N|file [N]]"),
+    ("用法：/copy-mode [on|off|status]", "사용법: /copy-mode [on|off|status]"),
     ("用法：/debug", "사용법: /debug"),
     ("用法：/goal 目标", "사용법: /goal 목표"),
     (
@@ -1001,6 +1089,7 @@ pub(super) const KO: &[Row] = &[
         "管理工作树：list · add <分支> [路径]",
         "작업 트리 관리: list · add <브랜치> [경로]",
     ),
+    ("系统剪贴板不可用，可用 /copy file 保存完整回复。", "클립보드 사용 불가. /copy file로 전체 답변을 저장하세요."),
     (
         "纯文本模式不支持 OSC 52 复制",
         "일반 텍스트 모드에서는 OSC 52 복사를 지원하지 않습니다",
@@ -1026,6 +1115,7 @@ pub(super) const KO: &[Row] = &[
         "终端被挂起，已结束。",
         "터미널이 일시 중지된 후 종료되었습니다.",
     ),
+    ("经典边框", "기본 테두리"),
     ("继续最近会话", "최근 세션 계속하기"),
     (
         "编辑内容超过 64 KiB，已截断。",
@@ -1065,6 +1155,10 @@ pub(super) const KO: &[Row] = &[
         "自定义 OpenAI 兼容端点",
         "사용자 정의 OpenAI 호환 엔드포인트",
     ),
+    (
+        "自定义原生协议端点",
+        "사용자 지정 네이티브 프로토콜 엔드포인트",
+    ),
     ("自定义地址", "사용자 정의 주소"),
     ("自定义输入…", "사용자 정의 입력…"),
     (
@@ -1077,10 +1171,19 @@ pub(super) const KO: &[Row] = &[
     ("计划模式 · 只读", "계획 모드 · 읽기 전용"),
     ("计划：{task}", "계획: {task}"),
     (
+        "认证方式{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "인증 방식{query} [{start}-{end}/{}] ↑↓ 선택 · Enter 확인 · Esc 취소",
+    ),
+    (
+        "认证方式{query} · 无匹配 · Esc 取消",
+        "인증 방식{query} · 일치 없음 · Esc 취소",
+    ),
+    (
         "记住一条偏好：/remember 内容",
         "선호 사항 하나 기억: /remember 내용",
     ),
     ("语言保存失败：{error}", "언어 저장 실패: {error}"),
+    ("请从列表中选择一项", "목록에서 항목을 먼저 선택하세요"),
     ("请先启用 --allow-read", "먼저 --allow-read를 활성화하세요"),
     (
         "请先用 /cd 切换到 Git 仓库根目录",
@@ -1098,6 +1201,7 @@ pub(super) const KO: &[Row] = &[
         "请同时配置 LYON_RUST_BASE_URL 和 LYON_RUST_MODEL",
         "LYON_RUST_BASE_URL과 LYON_RUST_MODEL을 모두 설정하세요",
     ),
+    ("请将以下目录加入 PATH：{dir}", "다음 디렉터리를 PATH에 추가하세요: {dir}"),
     (
         "请把本次会话的交接记录写到 {path}：文件已存在就追加一条带时间戳的记录，不存在就创建（父目录不存在时先建好）。内容包括当前任务状态、关键决策及理由、改动的文件、未解决的问题和下一步，必要时参考 git status 和 git log；不要改写已有记录，不要把密钥、令牌、密码等凭据写进记录。最后汇报写入了哪些章节。",
         "이 세션의 인계 기록을 {path}에 작성하세요: 파일이 있으면 타임스탬프가 있는 기록을 추가하고, 없으면 생성하세요(상위 디렉터리가 없으면 먼저 만드세요). 현재 작업 상태, 주요 결정과 이유, 변경한 파일, 미해결 문제와 다음 단계를 포함하고 필요하면 git status와 git log를 참고하세요. 기존 기록은 고쳐 쓰지 말고 키, 토큰, 비밀번호 같은 자격 증명을 기록에 쓰지 마세요. 마지막에 어떤 장을 작성했는지 보고하세요.",
@@ -1126,10 +1230,7 @@ pub(super) const KO: &[Row] = &[
         "请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL",
         "--profile 또는 LYON_RUST_BASE_URL과 LYON_RUST_MODEL을 설정하세요",
     ),
-    (
-        "请输入 Base URL，例如 http://127.0.0.1:11434/v1",
-        "Base URL을 입력하세요. 예: http://127.0.0.1:11434/v1",
-    ),
+    ("请输入 Base URL，例如 {}", "Base URL을 입력하세요 (예: {})"),
     (
         "请阅读并遵循技能 {name}（{path}）：{argument}",
         "스킬 {name}({path})을(를) 읽고 따르세요: {argument}",
@@ -1149,6 +1250,7 @@ pub(super) const KO: &[Row] = &[
         "输入 / 浏览命令 · ? 打印快捷键",
         "/ 입력으로 명령 탐색 · ? 단축키 출력",
     ),
+    ("输入 AWS 区域", "AWS 리전 입력"),
     ("输入不能为空", "입력은 비워 둘 수 없습니다"),
     (
         "输入答案 · Enter 提交 · Esc 返回",
@@ -1174,6 +1276,14 @@ pub(super) const KO: &[Row] = &[
     (
         "选择供应商{query} · 无匹配 · Esc 取消",
         "공급자 선택{query} · 일치 항목 없음 · Esc 취소",
+    ),
+    (
+        "选择协议{query} [{start}-{end}/{}] ↑↓ 选择 · Enter 确认 · Esc 取消",
+        "프로토콜 선택{query} [{start}-{end}/{}] ↑↓ 선택 · Enter 확인 · Esc 취소",
+    ),
+    (
+        "选择协议{query} · 无匹配 · Esc 取消",
+        "프로토콜 선택{query} · 일치 없음 · Esc 취소",
     ),
     (
         "选择已配置模型；/models NAME 切换，同 /connect NAME",

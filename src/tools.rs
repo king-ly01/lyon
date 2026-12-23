@@ -455,7 +455,7 @@ impl Tools {
             specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
             specs.push((
                 "write_file",
-                "Atomically write a UTF-8 file within the root (1 MiB maximum). Missing directories along the path are created.",
+                "Atomically write a UTF-8 file within the root (1 MiB maximum). Missing directories along the path are created. A .ps1 with non-ASCII text gets a UTF-8 BOM so Windows PowerShell 5.1 reads it correctly.",
                 json!({"path":{"type":"string"},"content":{"type":"string"}}),
                 json!(["path","content"]),
             ));
@@ -731,6 +731,17 @@ impl Tools {
                 }
                 let raw_path = text("path");
                 let norm = self.normalize_path(raw_path)?;
+                // Windows PowerShell 5.1 reads a BOM-less script in the legacy ANSI code
+                // page, so non-ASCII text in a .ps1 turns into `Missing closing '}'` and
+                // worse. pwsh 7 tolerates the BOM, so every such script gets one.
+                let content = if raw_path.to_ascii_lowercase().ends_with(".ps1")
+                    && !content.starts_with('\u{feff}')
+                    && !content.is_ascii()
+                {
+                    format!("\u{feff}{content}")
+                } else {
+                    content.to_owned()
+                };
                 let (dir, name) = self.parent(raw_path, true, false)?;
                 let _lock = dir.lock()?;
                 let (before, mode) = match dir.open_file(&name)? {
@@ -3654,6 +3665,22 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("exist"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn write_file_gives_non_ascii_ps1_scripts_a_utf8_bom_for_powershell_5_1() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        call(&tools, "write_file", json!({"path":"Install.PS1","content":"Write-Host '安装完成'\n"})).await.unwrap();
+        assert_eq!(
+            std::fs::read(root.0.join("Install.PS1")).unwrap(),
+            b"\xEF\xBB\xBFWrite-Host '\xE5\xAE\x89\xE8\xA3\x85\xE5\xAE\x8C\xE6\x88\x90'\n"
+        );
+        // Plain ASCII, other extensions and a script that already carries one are left alone.
+        for (path, content) in [("ascii.ps1", "Write-Host 'ok'\n"), ("notes.txt", "安装完成\n"), ("bom.ps1", "\u{feff}Write-Host '完成'\n")] {
+            call(&tools, "write_file", json!({"path":path,"content":content})).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.0.join(path)).unwrap(), content, "{path}");
+        }
     }
 
     #[tokio::test]
