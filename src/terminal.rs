@@ -401,8 +401,13 @@ struct State {
     question_extras: Vec<(String, bool)>,
     scrollable: bool,
     scroll: Option<usize>,
+    scroll_anchor: Option<TextAnchor>,
+    selection: Option<Selection>,
     title: bool,
     title_text: String,
+    last_esc_at: Option<std::time::Instant>,
+    last_ctrl_c_at: Option<std::time::Instant>,
+    ephemeral_hint: Option<(String, std::time::Instant)>,
     /// The custom commands and skills `/` resolves to besides the table above.
     catalog: Catalog,
 }
@@ -2566,6 +2571,57 @@ impl State {
             .unwrap_or(self.theme)
     }
 
+    fn has_modal_or_menu(&self) -> bool {
+        self.update.prompting()
+            || self.approval.is_some()
+            || self.question.is_some()
+            || self.picker.is_some()
+            || self.connect.is_some()
+            || self.mcp.is_some()
+            || self.permissions.is_some()
+            || self.search.is_some()
+            || self.shown().is_some()
+    }
+
+    fn active_ephemeral_hint(&self) -> Option<&str> {
+        let (msg, at) = self.ephemeral_hint.as_ref()?;
+        (at.elapsed() <= std::time::Duration::from_millis(2000)).then_some(msg.as_str())
+    }
+
+    fn handle_ctrl_c_idle(&mut self) -> Action {
+        self.last_esc_at = None;
+        if !self.draft.is_empty() {
+            self.remember();
+            self.draft.clear();
+            self.cursor = 0;
+            self.selected = 0;
+            self.completed = false;
+            self.dismissed = false;
+            self.last_ctrl_c_at = None;
+            self.ephemeral_hint = Some((
+                crate::t!("已清空输入框（已存入输入历史）").to_owned(),
+                std::time::Instant::now(),
+            ));
+            return Action::None;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_ctrl_c_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= std::time::Duration::from_millis(1500))
+        {
+            self.last_ctrl_c_at = None;
+            self.ephemeral_hint = None;
+            Action::Run(Command::Exit)
+        } else {
+            self.last_ctrl_c_at = Some(now);
+            self.ephemeral_hint = Some((
+                crate::t!("再按一次 Ctrl+C 退出").to_owned(),
+                now,
+            ));
+            Action::None
+        }
+    }
+
     fn remember(&mut self) {
         if !self.draft.is_empty() && self.history.last() != Some(&self.draft) {
             if self.history.len() == 256 {
@@ -3100,10 +3156,15 @@ impl State {
                 return Action::Run(Command::History);
             }
             return if key.code == KeyCode::Char('c') {
-                Action::Run(Command::Exit)
+                self.handle_ctrl_c_idle()
             } else {
                 Action::None
             };
+        }
+        if key.code != KeyCode::Esc {
+            self.last_esc_at = None;
+            self.last_ctrl_c_at = None;
+            self.ephemeral_hint = None;
         }
         if self.scroll.is_some() && !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             self.scroll = None;
@@ -3143,17 +3204,50 @@ impl State {
             KeyCode::Esc if visible_count > 0 && matches!(visible, Some(Menu::Mention { .. })) => {
                 self.dismissed = true;
                 self.selected = 0;
+                self.last_esc_at = Some(std::time::Instant::now());
             }
             KeyCode::Esc if matches!(visible, Some(Menu::Slash)) => {
                 self.dismissed = true;
                 self.selected = 0;
+                self.last_esc_at = Some(std::time::Instant::now());
             }
             KeyCode::Esc => {
-                self.draft.clear();
-                self.cursor = 0;
-                self.selected = 0;
-                self.completed = false;
-                self.dismissed = false;
+                self.last_ctrl_c_at = None;
+                let now = std::time::Instant::now();
+                let doubled = self.last_esc_at.is_some_and(|prev| {
+                    now.saturating_duration_since(prev) <= std::time::Duration::from_millis(1200)
+                });
+                if !self.draft.is_empty() {
+                    if doubled {
+                        self.remember();
+                        self.draft.clear();
+                        self.cursor = 0;
+                        self.selected = 0;
+                        self.completed = false;
+                        self.dismissed = false;
+                        self.last_esc_at = None;
+                        self.ephemeral_hint = None;
+                    } else {
+                        self.dismissed = true;
+                        self.last_esc_at = Some(now);
+                        self.ephemeral_hint = Some((
+                            crate::t!("再按一次 Esc 清空输入（并存入历史）").to_owned(),
+                            now,
+                        ));
+                    }
+                } else if doubled {
+                    self.last_esc_at = None;
+                    self.ephemeral_hint = None;
+                    if self.live {
+                        return Action::Run(Command::History);
+                    }
+                } else {
+                    self.last_esc_at = Some(now);
+                    self.ephemeral_hint = Some((
+                        crate::t!("再按一次 Esc 回溯历史").to_owned(),
+                        now,
+                    ));
+                }
             }
             KeyCode::Backspace => {
                 if let Some((previous, _)) = self.draft[..self.cursor].char_indices().next_back() {
@@ -3335,10 +3429,12 @@ enum Job {
         id: String,
         root: std::path::PathBuf,
     },
-    /// One turn at `Effort::High`; the prompt's first line is the task.
+    /// One boosted turn; preserves session effort by default to protect Prompt Cache
+    /// unless the model supports cache-safe effort (Responses/GPT-6) or `--effort` was given.
     Boost {
         id: String,
         prompt: String,
+        effort: Option<crate::Effort>,
     },
 }
 
@@ -3494,6 +3590,7 @@ struct Reply {
     thought_text: String,
     thought_shown: bool,
     edge: String,
+    active_tools: Vec<(Option<String>, String)>,
 }
 
 impl Reply {
@@ -3565,6 +3662,51 @@ impl Reply {
             self.newline = rendered.ends_with('\n');
         }
         out.save()
+    }
+
+    fn active_tool_status(&self, width: usize) -> String {
+        if self.active_tools.is_empty() {
+            return crate::t!("思考中").to_owned();
+        }
+        if self.active_tools.len() == 1 {
+            return crate::t!(
+                "调用工具: {}",
+                clip(
+                    &crate::progress::redact_shapes(&safe(&self.active_tools[0].1)),
+                    width.saturating_sub(46).clamp(8, 72)
+                )
+            );
+        }
+        let names = self
+            .active_tools
+            .iter()
+            .take(2)
+            .map(|(_, title)| crate::progress::redact_shapes(&safe(title)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::t!(
+            "并行工具 ({}): {}",
+            self.active_tools.len(),
+            clip(&names, width.saturating_sub(50).clamp(8, 72))
+        )
+    }
+
+    fn clear_pending_tools(&mut self) {
+        self.active_tools.clear();
+    }
+
+    fn flush_pending_tools(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
+        if self.active_tools.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.active_tools);
+        if out.density.effective(out.width) != Density::Rich {
+            return Ok(());
+        }
+        for (_, title) in pending {
+            progress(out, &format!("┌─ {}", clip(&title, out.width.saturating_sub(4))))?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
@@ -3828,16 +3970,14 @@ impl Reply {
                     ),
                 )
             }
-            Update::ToolStart { title, .. } => {
+            Update::ToolStart { call_id, title, .. } => {
                 self.finish(out)?;
-                *status = crate::t!(
-                    "调用工具: {}",
-                    clip(&crate::progress::redact_shapes(&safe(&title)), out.width.saturating_sub(46).clamp(8, 72))
-                );
-                if out.density.effective(out.width)!=Density::Rich{return Ok(())}
-                progress(out,&format!("┌─ {}",clip(&title,out.width.saturating_sub(4))))
+                self.active_tools.push((call_id, title));
+                *status = self.active_tool_status(out.width);
+                Ok(())
             }
             Update::ToolEnd {
+                call_id,
                 summary,
                 status: tool_status,
                 ok,
@@ -3845,7 +3985,16 @@ impl Reply {
                 preview,
                 ..
             } => {
-                *status = crate::t!("思考中").to_owned();
+                let matched = call_id
+                    .as_deref()
+                    .and_then(|id| {
+                        self.active_tools
+                            .iter()
+                            .position(|(cid, _)| cid.as_deref() == Some(id))
+                    })
+                    .or_else(|| (!self.active_tools.is_empty()).then_some(0))
+                    .map(|idx| self.active_tools.remove(idx));
+                *status = self.active_tool_status(out.width);
                 let mark = match tool_status {
                     crate::progress::ToolStatus::Succeeded => '✓',
                     crate::progress::ToolStatus::Unknown => '?',
@@ -3866,6 +4015,14 @@ impl Reply {
                         eprintln!("{mark} {}", safe(&message));
                     }
                     return Ok(());
+                }
+                if density == Density::Rich
+                    && let Some((_, title)) = matched
+                {
+                    progress(
+                        out,
+                        &format!("┌─ {}", clip(&title, out.width.saturating_sub(4))),
+                    )?;
                 }
                 let label = if density == Density::Rich { "╰─ " } else { "" };
                 let badge = format!("[ {mark} · {time} ]");
@@ -3905,7 +4062,8 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
             .configured(chat.settings.compact_bytes, 4),
         Job::Review { .. } => chat.engine.clone().reviewing(),
         Job::Plan { .. } => chat.engine.clone().planning(),
-        Job::Boost { .. } => chat.engine.clone().effort(crate::Effort::High),
+        Job::Boost { effort: Some(e), .. } => chat.engine.clone().effort(*e),
+        Job::Boost { effort: None, .. } => chat.engine.clone(),
         _ => chat.engine.clone(),
     };
     let engine = engine
@@ -3924,7 +4082,7 @@ fn start_job(chat: &crate::Chat, job: Job) -> Running {
             Job::Compact { id } => engine.compact(&id, tx).await,
             Job::SideQuestion { prompt } => engine.btw(&prompt, tx).await,
             Job::Plan { id, prompt } => engine.turn(&id, &prompt, tx).await,
-            Job::Boost { id, prompt } => engine.turn(&id, &prompt, tx).await,
+            Job::Boost { id, prompt, .. } => engine.turn(&id, &prompt, tx).await,
             Job::Review { id, root } => {
                 let prompt = tokio::task::spawn_blocking(move || crate::commands::review(&root))
                     .await
@@ -4567,39 +4725,112 @@ fn swarm(
     Ok(())
 }
 
-/// `/boost <任务>`: without a task, the usage line. Otherwise the task is queued as one
-/// turn of high effort, shown as `推进：任务`; the session's own effort stays as it was,
-/// and a full queue refuses like the other queued commands, without touching the draft.
-/// An active agent that fixes its own effort has it over the turn's, as for every turn;
-/// the line after the queued one then says that, so `high` is not expected in vain.
+fn parse_boost_args(argument: &str) -> Result<(Option<crate::Effort>, &str)> {
+    let trimmed = argument.trim();
+    if let Some(rest) = trimmed.strip_prefix("--effort")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('='))
+    {
+        let rest = rest.trim_start();
+        let (val, task) = if let Some(after_eq) = rest.strip_prefix('=') {
+            match after_eq.split_once(char::is_whitespace) {
+                Some((v, t)) => (v.trim(), t.trim()),
+                None => (after_eq.trim(), ""),
+            }
+        } else {
+            match rest.split_once(char::is_whitespace) {
+                Some((v, t)) => (v.trim(), t.trim()),
+                None => (rest.trim(), ""),
+            }
+        };
+        let effort = match val.to_ascii_lowercase().as_str() {
+            "none" | "off" => crate::Effort::None,
+            "low" => crate::Effort::Low,
+            "medium" => crate::Effort::Medium,
+            "high" => crate::Effort::High,
+            "max" | "xhigh" => crate::Effort::Max,
+            _ => {
+                return Err(crate::t!(
+                    "用法：/boost [--effort none|low|medium|high|max] <任务>"
+                )
+                .into());
+            }
+        };
+        return Ok((Some(effort), task));
+    }
+    Ok((None, trimmed))
+}
+
+/// `/boost [--effort <level>] <任务>`: protects Prompt Cache by preserving the session's
+/// current reasoning effort by default on models whose effort switch alters prefix/system
+/// prompts (e.g. DeepSeek/Chat), while automatically upgrading to `high` on Responses /
+/// GPT-6 Astra routes that send a stable `prompt_cache_key`.
 fn boost(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
     queue: &mut std::collections::VecDeque<Job>,
     argument: &str,
 ) -> Result<()> {
-    let task = argument.trim();
+    let (explicit_effort, task) = parse_boost_args(argument)?;
     if task.is_empty() {
-        return line(out, crate::t!("用法：/boost <任务>")).map_err(Into::into);
+        return line(
+            out,
+            crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>"),
+        )
+        .map_err(Into::into);
     }
     if queue.len() >= 8 {
         return Err(crate::t!("队列已满（8）").into());
     }
+    let cache_safe = chat.engine.model().supports_cache_safe_effort();
+    let agent_effort = chat.engine.agent().and_then(|agent| agent.effort);
+    let chosen_effort = if agent_effort.is_some() {
+        None
+    } else if let Some(e) = explicit_effort {
+        Some(e)
+    } else if cache_safe {
+        Some(crate::Effort::High)
+    } else {
+        None
+    };
     let prompt = crate::commands::boost_prompt(task);
     queue_job(
         out,
         chat,
         queue,
         crate::t!("推进：{task}", task = task),
-        move |id, _| Job::Boost { id, prompt },
+        move |id, _| Job::Boost {
+            id,
+            prompt,
+            effort: chosen_effort,
+        },
     )?;
-    if let Some(effort) = chat.engine.agent().and_then(|agent| agent.effort) {
+    if let Some(effort) = agent_effort {
         let effort = crate::label(effort);
         line(
             out,
             &crate::t!(
                 "当前 Agent 固定 effort {effort}，本次推进按 {effort} 运行。",
                 effort = effort
+            ),
+        )?;
+    } else if let Some(e) = explicit_effort {
+        if !cache_safe && e != chat.settings.effort {
+            let e_lbl = crate::label(e);
+            line(
+                out,
+                &crate::t!(
+                    "⚠ 当前模型切换推理强度可能破坏 Prompt Cache 并增加计费，已按显式参数使用 --effort {effort}。",
+                    effort = e_lbl
+                ),
+            )?;
+        }
+    } else if !cache_safe {
+        let cur = crate::label(chat.settings.effort);
+        line(
+            out,
+            &crate::t!(
+                "为保护 Prompt Cache，本次 /boost 保留当前推理强度（{effort}）；如需强制提升请用 /boost --effort high <任务>。",
+                effort = cur
             ),
         )?;
     }
@@ -5474,7 +5705,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // The banner opens the page through `brand`, so it is drawn for the width the
     // screen knows and a later repaint at another width can draw it again.
     brand(&mut out, &state, Some(chat))?;
-    if state.scrollable && mouse_enabled(out.copy_mode) {
+    if state.scrollable && alt_mouse_enabled() {
         enable_mouse_capture(&mut out)?;
     }
     if let Some(id) = &chat.id {
@@ -5807,6 +6038,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if running.is_none()
             && let Some(job) = queue.pop_front()
         {
+            reply.clear_pending_tools();
             reply.usage=Default::default();
             let active = start_job(chat, job);
             state.status = active.status_label(queue.len());
@@ -5936,6 +6168,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             state.status = status;
             if done {
+                reply.flush_pending_tools(&mut out)?;
                 reply.finish(&mut out)?;
                 let mut active = running.take().unwrap();
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
@@ -6062,11 +6295,18 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             {
                 let (_, rows) = terminal::size()?;
                 let avail = usize::from(rows.saturating_sub(FOOTER));
-                let top = top.saturating_sub(std::mem::take(&mut out.evicted_rows));
-                state.scroll = scrolled(transcript_rows(&out), avail, Some(top), 0);
+                let anchored_top = state
+                    .scroll_anchor
+                    .and_then(|a| anchor_to_row(&out, a))
+                    .unwrap_or_else(|| top.saturating_sub(std::mem::take(&mut out.evicted_rows)));
+                out.evicted_rows = 0;
+                state.scroll = scrolled(transcript_rows(&out), avail, Some(anchored_top), 0);
                 if let Some(top) = state.scroll {
-                    draw_scroll(&mut out, top, rows)?;
+                    state.scroll_anchor = viewport_top_anchor(&out, top);
+                    draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
                 } else {
+                    state.scroll_anchor = None;
+                    state.selection = None;
                     out.held = false;
                     repaint(&mut out, &mut state)?;
                 }
@@ -6136,10 +6376,22 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 kind: KeyEventKind::Release,
                 ..
             }) => true,
-            Event::Mouse(m) => matches!(
-                m.kind,
-                MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
-            ),
+            Event::Mouse(m) => {
+                if !out.inline
+                    && matches!(
+                        m.kind,
+                        MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    )
+                {
+                    false
+                } else {
+                    matches!(
+                        m.kind,
+                        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+                    )
+                }
+            }
             _ => false,
         };
         if let Event::Resize(cols, rows) = event {
@@ -6251,7 +6503,74 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 if state.search.take().is_some() {
                     continue;
                 }
-                Action::Run(Command::Exit)
+                state.handle_ctrl_c_idle()
+            }
+            Event::Key(key)
+                if key.code == KeyCode::Esc
+                    && key.kind != KeyEventKind::Release
+                    && !state.has_modal_or_menu()
+                    && (running.is_some() || peer.remote_busy()) =>
+            {
+                if let SessionPeer::Attached {
+                    client,
+                    remote_busy: true,
+                    ..
+                } = &peer
+                {
+                    client.cancel();
+                    continue;
+                }
+                if let Some(mut active) = running.take() {
+                    if active.task.is_finished() || !active.job.try_cancel() {
+                        running = Some(active);
+                        continue;
+                    }
+                    to_bottom(&mut out, &mut state)?;
+                    close_menu(&mut out, &mut state)?;
+                    out.restore()?;
+                    reply.clear_pending_tools();
+                    reply.finish(&mut out)?;
+                    match chat.runtime.block_on(&mut active.task) {
+                        Ok(Err(error)) if error != "已取消" => {
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker.publish(crate::broker::WireEvent::Error {
+                                    text: error.clone(),
+                                });
+                            }
+                            failure(&mut out, &error)?;
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            let msg = e.to_string();
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker
+                                    .publish(crate::broker::WireEvent::Error { text: msg.clone() });
+                            }
+                            failure(&mut out, &msg)?;
+                        }
+                        _ => {
+                            let msg = crate::t!("已取消当前任务。").to_owned();
+                            if let SessionPeer::Host { broker, .. } = &peer {
+                                broker
+                                    .publish(crate::broker::WireEvent::Line { text: msg.clone() });
+                            }
+                            line(&mut out, &msg)?;
+                        }
+                    }
+                    if let SessionPeer::Host {
+                        broker,
+                        pending_approval_id,
+                        pending_question_id,
+                    } = &mut peer
+                    {
+                        *pending_approval_id = None;
+                        *pending_question_id = None;
+                        broker.publish(crate::broker::WireEvent::TurnDone);
+                    }
+                    state.status.clear();
+                    state.clear_approval();
+                    state.clear_question();
+                }
+                Action::None
             }
             Event::Key(key) => {
                 let asked = (!color && state.question.is_some()).then(|| {
@@ -6300,12 +6619,105 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 Action::None
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                click_completion(&mut state, mouse.column, mouse.row)?;
+                if state.menu_rows > 0
+                    && state.prompt_top.is_some_and(|top| {
+                        mouse.row >= top && mouse.row < top + state.menu_rows
+                    })
+                {
+                    click_completion(&mut state, mouse.column, mouse.row)?;
+                } else if !out.inline && state.scrollable {
+                    let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
+                    let avail = usize::from(rows.saturating_sub(FOOTER));
+                    if usize::from(mouse.row) < avail {
+                        let top = state
+                            .scroll
+                            .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                        if let Some(anchor) = screen_pos_to_anchor(&out, top, mouse.column, mouse.row) {
+                            state.selection = Some(Selection {
+                                start: anchor,
+                                end: anchor,
+                                dragging: true,
+                            });
+                            state.scroll = Some(top);
+                            state.scroll_anchor = viewport_top_anchor(&out, top);
+                            out.held = true;
+                            draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
+                        }
+                    }
+                } else {
+                    click_completion(&mut state, mouse.column, mouse.row)?;
+                }
+                Action::None
+            }
+            Event::Mouse(mouse)
+                if !out.inline
+                    && state.scrollable
+                    && mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                    && state.selection.is_some_and(|s| s.dragging) =>
+            {
+                let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
+                let avail = usize::from(rows.saturating_sub(FOOTER));
+                if avail > 0 {
+                    let mut top = state
+                        .scroll
+                        .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                    if mouse.row == 0 {
+                        if top == 0 {
+                            let _ = load_older_history_page(&mut out, chat, &mut state, 20);
+                            top = state.scroll.unwrap_or(0);
+                        }
+                        top = top.saturating_sub(2);
+                    } else if usize::from(mouse.row) >= avail.saturating_sub(1) {
+                        let max_top = transcript_rows(&out).saturating_sub(avail);
+                        top = top.saturating_add(2).min(max_top);
+                    }
+                    state.scroll = Some(top);
+                    state.scroll_anchor = viewport_top_anchor(&out, top);
+                    out.held = true;
+                    let clamped_row = mouse.row.min(avail.saturating_sub(1) as u16);
+                    if let Some(anchor) = screen_pos_to_anchor(&out, top, mouse.column, clamped_row)
+                        && let Some(sel) = state.selection.as_mut()
+                    {
+                        sel.end = anchor;
+                    }
+                    draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
+                }
+                Action::None
+            }
+            Event::Mouse(mouse)
+                if !out.inline
+                    && state.scrollable
+                    && mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                    && state.selection.is_some_and(|s| s.dragging) =>
+            {
+                let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
+                let avail = usize::from(rows.saturating_sub(FOOTER));
+                let top = state
+                    .scroll
+                    .unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
+                if let Some(mut sel) = state.selection {
+                    sel.dragging = false;
+                    if sel.start != sel.end {
+                        let text = extract_selection_text(&out, sel);
+                        if !text.is_empty() {
+                            let _ = clipboard(&mut out, &text);
+                            let chars = text.chars().count();
+                            state.ephemeral_hint = Some((
+                                crate::t!("已自动复制选区（{chars} 字符）", chars = chars),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                        state.selection = Some(sel);
+                    } else {
+                        state.selection = None;
+                    }
+                    draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
+                }
                 Action::None
             }
             Event::Mouse(mouse)
                 if state.scrollable
-                    && mouse_enabled(out.copy_mode)
+                    && alt_mouse_enabled()
                     && matches!(
                         mouse.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -6320,10 +6732,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             _ => Action::None,
         };
         if let Action::Scroll(rows) = action {
+            if rows < 0 && state.scroll == Some(0) && !out.inline {
+                let _ = load_older_history_page(&mut out, chat, &mut state, 20);
+            }
             scroll_by(&mut out, &mut state, rows)?;
             continue;
         }
         if scrolled && state.scroll.is_none() {
+            state.scroll_anchor = None;
+            state.selection = None;
             out.held = false;
             repaint(&mut out, &mut state)?;
         }
@@ -7631,13 +8048,27 @@ struct BannerMark {
 const TRANSCRIPT_MAX_LINES: usize = 20_000;
 const TRANSCRIPT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextAnchor {
+    line_abs: usize,
+    byte: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    start: TextAnchor,
+    end: TextAnchor,
+    dragging: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct InlineFooterCache {
     width: usize,
     rows: u16,
     divider: String,
-    prompt: String,
+    prompt_lines: Vec<String>,
     hint: String,
+    cursor_row: usize,
     cursor_col: usize,
 }
 
@@ -7646,6 +8077,7 @@ struct Screen<W> {
     lines_bytes: usize,
     row_cache: std::collections::VecDeque<std::cell::Cell<(usize, usize)>>,
     evicted_rows: usize,
+    history_loaded_from: usize,
     alternate: bool,
     density: Density,
     expanded: bool,
@@ -7709,6 +8141,7 @@ impl<W: Write> Screen<W> {
             lines_bytes: 0,
             row_cache: Default::default(),
             evicted_rows: 0,
+            history_loaded_from: 0,
             alternate: false,
             base: 0,
             banner: None,
@@ -7953,6 +8386,12 @@ static MOUSE_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
 
 fn mouse_enabled(mode: CopyMode) -> bool {
     std::env::var_os("LYON_RUST_MOUSE").map_or(mode == CopyMode::Classic, |v| v != "0")
+}
+
+/// Alternate full-screen mode supports autonomous mouse drag selection, auto-copy,
+/// and wheel scroll, so mouse capture stays enabled unless `LYON_RUST_MOUSE=0`.
+fn alt_mouse_enabled() -> bool {
+    std::env::var_os("LYON_RUST_MOUSE").is_none_or(|v| v != "0")
 }
 
 /// On Windows, `crossterm::event::DisableMouseCapture` fails with
@@ -8583,6 +9022,8 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
         (panel.hint(&entries, height, state.selected, width), "")
     } else if state.paste_overflow {
         (paste_warning().to_owned(), "")
+    } else if let Some(msg) = state.active_ephemeral_hint() {
+        (msg.to_owned(), "")
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -8596,10 +9037,28 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
     if !right.is_empty() {
         hint = status_line(&hint, right, width);
     }
-    if rows >= FOOTER {
+    let (text, cursor) = state.prompt();
+    let max_prompt_rows = usize::from(rows.saturating_sub(FOOTER + height + 2)).clamp(1, 6);
+    let wrapped = wrap_prompt_lines(
+        &text,
+        cursor,
+        width,
+        max_prompt_rows,
+        state.display_theme().prompt(color),
+        color,
+    );
+    let prompt_rows = wrapped.lines.len() as u16;
+    let extra_prompt = prompt_rows.saturating_sub(1);
+    let reserved_above = height + extra_prompt;
+    if state.menu_rows != reserved_above && !list {
+        let scroll_bottom = rows.saturating_sub(FOOTER + reserved_above).max(1);
+        write!(out, "\x1b[1;{scroll_bottom}r")?;
+        state.menu_rows = reserved_above;
+    }
+    if rows >= FOOTER + extra_prompt {
         queue!(
             out,
-            cursor::MoveTo(0, rows - FOOTER),
+            cursor::MoveTo(0, rows - FOOTER - extra_prompt),
             Clear(ClearType::CurrentLine)
         )?;
         write!(out, "{}", state.input_divider(width, color))?;
@@ -8620,50 +9079,117 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
             )
         )?;
     }
-    queue!(
-        out,
-        cursor::MoveTo(0, rows.saturating_sub(2)),
-        Clear(ClearType::CurrentLine)
-    )?;
-    let (text, cursor) = state.prompt();
-    let mut available = width.saturating_sub(2);
-    let mut start = cursor;
-    for (i, c) in text[..cursor].char_indices().rev() {
-        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
-            1
-        } else {
-            c.width().unwrap_or(0)
-        }) else {
-            break;
-        };
-        available = left;
-        start = i;
+    let prompt_start_row = rows.saturating_sub(1 + prompt_rows);
+    for (i, line_str) in wrapped.lines.iter().enumerate() {
+        queue!(
+            out,
+            cursor::MoveTo(0, prompt_start_row + i as u16),
+            Clear(ClearType::CurrentLine)
+        )?;
+        write!(out, "{line_str}")?;
     }
-    let visible = text[start..].replace('\n', "↵").replace('\t', " ");
-
-    if let Some(code) = state.display_theme().prompt(color) {
-        write!(out, "{code}")?;
-    }
-    write!(out, "{}", clip("› ", width))?;
-    if color {
-        write!(out, "\x1b[0m")?;
-    }
-    write!(out, "{}", clip(&visible, width.saturating_sub(2)))?;
-    let cursor_column = 2 + text[start..cursor]
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\t' {
-                1
-            } else {
-                c.width().unwrap_or(0)
-            }
-        })
-        .sum::<usize>();
     execute!(
         out,
-        cursor::MoveTo(cursor_column.min(width) as u16, rows.saturating_sub(2)),
+        cursor::MoveTo(
+            wrapped.cursor_col.min(width) as u16,
+            prompt_start_row + wrapped.cursor_row as u16
+        ),
         cursor::Show
     )
+}
+
+struct WrappedPrompt {
+    lines: Vec<String>,
+    widths: Vec<usize>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+/// Soft-wraps the prompt draft across multiple terminal rows instead of scrolling
+/// horizontally on a single line. Row 0 begins with `› `, continuation rows with `  `.
+fn wrap_prompt_lines(
+    text: &str,
+    cursor: usize,
+    width: usize,
+    max_rows: usize,
+    prompt_color: Option<&str>,
+    color: bool,
+) -> WrappedPrompt {
+    let cursor = cursor.min(text.len());
+    let avail = width.saturating_sub(2).max(1);
+    let prefix_w = 2.min(width);
+    let max_rows = max_rows.max(1);
+
+    let mut plain_rows: Vec<(String, usize)> = vec![(String::new(), 0)];
+    let mut cursor_row = 0usize;
+    let mut cursor_col = prefix_w;
+    let mut cursor_placed = false;
+
+    for (idx, ch) in text.char_indices() {
+        if idx == cursor {
+            cursor_row = plain_rows.len() - 1;
+            cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
+            cursor_placed = true;
+        }
+        if ch == '\n' {
+            plain_rows.push((String::new(), 0));
+            continue;
+        }
+        let disp = if ch == '\t' { ' ' } else { ch };
+        let cw = disp.width().unwrap_or(0);
+        let last = plain_rows.last_mut().unwrap();
+        if last.1 > 0 && last.1 + cw > avail {
+            plain_rows.push((String::new(), 0));
+        }
+        let last = plain_rows.last_mut().unwrap();
+        if last.1 + cw <= avail || last.1 == 0 {
+            last.0.push(disp);
+            last.1 += cw;
+        }
+    }
+    if !cursor_placed {
+        cursor_row = plain_rows.len() - 1;
+        cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
+    }
+
+    let total = plain_rows.len();
+    let (win_start, win_end) = if total <= max_rows {
+        (0, total)
+    } else {
+        let start = cursor_row
+            .saturating_add(1)
+            .saturating_sub(max_rows)
+            .min(total - max_rows);
+        (start, start + max_rows)
+    };
+    let cursor_row = cursor_row.saturating_sub(win_start);
+
+    let mut lines = Vec::with_capacity(win_end - win_start);
+    let mut widths = Vec::with_capacity(win_end - win_start);
+    for (vis_idx, (body, body_w)) in plain_rows[win_start..win_end].iter().enumerate() {
+        let mut rendered = String::new();
+        if win_start + vis_idx == 0 {
+            if let Some(code) = prompt_color {
+                rendered.push_str(code);
+            }
+            rendered.push_str(clip("› ", width));
+            if color {
+                rendered.push_str("\x1b[0m");
+            }
+        } else {
+            rendered.push_str(clip("  ", width));
+        }
+        rendered.push_str(body);
+        lines.push(rendered);
+        widths.push((prefix_w + *body_w).min(width));
+    }
+
+    WrappedPrompt {
+        lines,
+        widths,
+        cursor_row,
+        cursor_col,
+    }
 }
 
 fn inline_hint_text(label: &str, right: &str, width: usize, cjk_safe: bool) -> String {
@@ -8690,63 +9216,41 @@ fn build_inline_plain_footer(
     rows: u16,
     hint_label: &str,
     hint_right: &str,
-) -> (InlineFooterCache, [usize; 3]) {
+) -> (InlineFooterCache, Vec<usize>) {
     let divider = state.input_divider(width, color);
     let divider_w = measure(&divider, usize::MAX, 0, |_| {}).1;
 
     let (text, cursor) = state.prompt();
-    let mut available = width.saturating_sub(2);
-    let mut start_idx = cursor;
-    for (i, c) in text[..cursor].char_indices().rev() {
-        let Some(left) = available.checked_sub(if c == '\n' || c == '\t' {
-            1
-        } else {
-            c.width().unwrap_or(0)
-        }) else {
-            break;
-        };
-        available = left;
-        start_idx = i;
-    }
-    let visible = text[start_idx..].replace('\n', "↵").replace('\t', " ");
-    let draft = clip(&visible, width.saturating_sub(2));
-    let prompt_w = 2.min(width) + draft.width();
-    let mut prompt = String::new();
-    if let Some(code) = state.display_theme().prompt(color) {
-        prompt.push_str(code);
-    }
-    prompt.push_str(clip("› ", width));
-    if color {
-        prompt.push_str("\x1b[0m");
-    }
-    prompt.push_str(draft);
+    let max_prompt_rows = usize::from(rows.saturating_sub(FOOTER + 2)).clamp(1, 6);
+    let wrapped = wrap_prompt_lines(
+        &text,
+        cursor,
+        width,
+        max_prompt_rows,
+        state.display_theme().prompt(color),
+        color,
+    );
 
     let hint_plain = inline_hint_text(hint_label, hint_right, width, cfg!(windows));
     let hint_w = hint_plain.width();
     let hint = styled(&hint_plain, "2", color);
 
-    let cursor_col = (2 + text[start_idx..cursor]
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\t' {
-                1
-            } else {
-                c.width().unwrap_or(0)
-            }
-        })
-        .sum::<usize>())
-    .min(width);
+    let mut widths = Vec::with_capacity(wrapped.widths.len() + 2);
+    widths.push(divider_w);
+    widths.extend_from_slice(&wrapped.widths);
+    widths.push(hint_w);
 
     (
         InlineFooterCache {
             width,
             rows,
             divider,
-            prompt,
+            prompt_lines: wrapped.lines,
             hint,
-            cursor_col,
+            cursor_row: wrapped.cursor_row,
+            cursor_col: wrapped.cursor_col,
         },
-        [divider_w, prompt_w, hint_w],
+        widths,
     )
 }
 
@@ -8800,6 +9304,8 @@ fn try_draw_inline_footer_inplace(
         (panel.hint(&entries, height, state.selected, width), "")
     } else if state.paste_overflow {
         (paste_warning().to_owned(), "")
+    } else if let Some(msg) = state.active_ephemeral_hint() {
+        (msg.to_owned(), "")
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -8813,30 +9319,54 @@ fn try_draw_inline_footer_inplace(
     let Some(prev) = out.inline_footer.as_ref() else {
         return Ok(false);
     };
+    if prev.prompt_lines.len() != next.prompt_lines.len() {
+        return Ok(false);
+    }
     if prev == &next {
         return Ok(true);
     }
     let divider_changed = prev.divider != next.divider;
-    let prompt_changed = prev.prompt != next.prompt;
+    let prompt_changed: Vec<bool> = next
+        .prompt_lines
+        .iter()
+        .enumerate()
+        .map(|(i, line_str)| prev.prompt_lines[i] != *line_str)
+        .collect();
     let hint_changed = prev.hint != next.hint;
+    let mut cur_row: isize = prev.cursor_row as isize; // 0 = first prompt row, -1 = divider, N = hint
+    let move_to_rel = |out: &mut Screen<_>, cur: &mut isize, target: isize| -> io::Result<()> {
+        if target < *cur {
+            queue!(out, cursor::MoveUp((*cur - target) as u16))?;
+        } else if target > *cur {
+            queue!(out, cursor::MoveDown((target - *cur) as u16))?;
+        }
+        *cur = target;
+        Ok(())
+    };
 
     write!(out, "\x1b[?2026h")?;
     queue!(out, cursor::Hide)?;
     if divider_changed {
-        queue!(out, cursor::MoveUp(1), cursor::MoveToColumn(0))?;
-        write!(out, "{}", next.divider)?;
-        queue!(out, Clear(ClearType::UntilNewLine), cursor::MoveDown(1))?;
-    }
-    if prompt_changed {
+        move_to_rel(out, &mut cur_row, -1)?;
         queue!(out, cursor::MoveToColumn(0))?;
-        write!(out, "{}", next.prompt)?;
+        write!(out, "{}", next.divider)?;
         queue!(out, Clear(ClearType::UntilNewLine))?;
     }
-    if hint_changed {
-        queue!(out, cursor::MoveDown(1), cursor::MoveToColumn(0))?;
-        write!(out, "{}", next.hint)?;
-        queue!(out, Clear(ClearType::UntilNewLine), cursor::MoveUp(1))?;
+    for (i, line_str) in next.prompt_lines.iter().enumerate() {
+        if prompt_changed[i] {
+            move_to_rel(out, &mut cur_row, i as isize)?;
+            queue!(out, cursor::MoveToColumn(0))?;
+            write!(out, "{line_str}")?;
+            queue!(out, Clear(ClearType::UntilNewLine))?;
+        }
     }
+    if hint_changed {
+        move_to_rel(out, &mut cur_row, next.prompt_lines.len() as isize)?;
+        queue!(out, cursor::MoveToColumn(0))?;
+        write!(out, "{}", next.hint)?;
+        queue!(out, Clear(ClearType::UntilNewLine))?;
+    }
+    move_to_rel(out, &mut cur_row, next.cursor_row as isize)?;
     queue!(
         out,
         cursor::MoveToColumn(next.cursor_col as u16),
@@ -8846,6 +9376,7 @@ fn try_draw_inline_footer_inplace(
     out.flush()?;
     out.inline_row_widths.clear();
     out.inline_row_widths.extend_from_slice(&widths);
+    out.inline_up = 1 + next.cursor_row as u16;
     out.inline_cursor_col = next.cursor_col;
     out.inline_footer = Some(next);
     Ok(true)
@@ -8966,6 +9497,8 @@ fn draw_input_row_inline(
         (panel.hint(&entries, height, state.selected, width), "")
     } else if state.paste_overflow {
         (paste_warning().to_owned(), "")
+    } else if let Some(msg) = state.active_ephemeral_hint() {
+        (msg.to_owned(), "")
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -8977,20 +9510,24 @@ fn draw_input_row_inline(
     queue!(out, Clear(ClearType::CurrentLine))?;
     out.inline_row_widths.push(widths[0]);
     write!(out, "{}\r\n", footer.divider)?;
-    queue!(out, Clear(ClearType::CurrentLine))?;
-    out.inline_row_widths.push(widths[1]);
-    write!(out, "{}\r\n", footer.prompt)?;
-    out.inline_row_widths.push(widths[2]);
+    for (i, line_str) in footer.prompt_lines.iter().enumerate() {
+        queue!(out, Clear(ClearType::CurrentLine))?;
+        out.inline_row_widths.push(widths[1 + i]);
+        write!(out, "{line_str}\r\n")?;
+    }
+    out.inline_row_widths.push(*widths.last().unwrap_or(&0));
     queue!(out, Clear(ClearType::CurrentLine))?;
     write!(out, "{}", footer.hint)?;
     out.inline_cursor_col = footer.cursor_col;
+    let prompt_rows = footer.prompt_lines.len() as u16;
+    let move_up_from_hint = prompt_rows.saturating_sub(footer.cursor_row as u16);
     execute!(
         out,
-        cursor::MoveUp(1),
+        cursor::MoveUp(move_up_from_hint),
         cursor::MoveToColumn(footer.cursor_col as u16),
         cursor::Show
     )?;
-    out.inline_up = height + 1;
+    out.inline_up = height + 1 + footer.cursor_row as u16;
     out.inline_drawn = true;
     out.inline_footer = if height == 0 && !out.inline_midline {
         Some(footer)
@@ -9681,9 +10218,243 @@ fn style_at(line: &str, offset: usize) -> String {
     style
 }
 
+fn strip_ansi_line(s: &str) -> String {
+    let trimmed = s.strip_suffix('\n').unwrap_or(s);
+    let mut out = String::with_capacity(trimmed.len());
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let ch = trimmed[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn plain_byte_at_visual_col(plain: &str, width: usize, target_subrow: usize, target_col: usize) -> usize {
+    let w = width.max(1);
+    let mut subrow = 0usize;
+    let mut col = 0usize;
+    for (idx, ch) in plain.char_indices() {
+        let cw = ch.width().unwrap_or(0);
+        if col > 0 && col + cw > w {
+            subrow += 1;
+            col = 0;
+        }
+        if subrow == target_subrow && col >= target_col {
+            return idx;
+        }
+        if subrow > target_subrow {
+            return idx;
+        }
+        col += cw;
+    }
+    plain.len()
+}
+
+fn screen_pos_to_anchor<W: Write>(
+    out: &Screen<W>,
+    top: usize,
+    col: u16,
+    row: u16,
+) -> Option<TextAnchor> {
+    let target = top.saturating_add(usize::from(row));
+    let mut cur = 0usize;
+    for (i, line) in out.lines.iter().enumerate() {
+        let count = out.row_count(i).max(1);
+        if target < cur + count {
+            let plain = strip_ansi_line(line);
+            let subrow = target - cur;
+            let byte = plain_byte_at_visual_col(&plain, out.width, subrow, usize::from(col));
+            return Some(TextAnchor {
+                line_abs: out.base + i,
+                byte,
+            });
+        }
+        cur += count;
+    }
+    out.lines.back().map(|last| TextAnchor {
+        line_abs: out.base + out.lines.len().saturating_sub(1),
+        byte: strip_ansi_line(last).len(),
+    })
+}
+
+fn viewport_top_anchor<W: Write>(out: &Screen<W>, top: usize) -> Option<TextAnchor> {
+    screen_pos_to_anchor(out, top, 0, 0)
+}
+
+fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize> {
+    if anchor.line_abs < out.base {
+        return Some(0);
+    }
+    let idx = anchor.line_abs - out.base;
+    if idx >= out.lines.len() {
+        return None;
+    }
+    let mut row = 0usize;
+    for i in 0..idx {
+        row += out.row_count(i);
+    }
+    let plain = strip_ansi_line(&out.lines[idx]);
+    let w = out.width.max(1);
+    let mut subrow = 0usize;
+    let mut col = 0usize;
+    for (b, ch) in plain.char_indices() {
+        let cw = ch.width().unwrap_or(0);
+        if col > 0 && col + cw > w {
+            subrow += 1;
+            col = 0;
+        }
+        if b >= anchor.byte {
+            break;
+        }
+        col += cw;
+    }
+    Some(row + subrow)
+}
+
+/// Extracts selected plain text across logical lines, automatically restoring
+/// soft-wrapped lines (joining only actual logical newlines).
+fn extract_selection_text<W: Write>(out: &Screen<W>, sel: Selection) -> String {
+    let (start, end) = if sel.start <= sel.end {
+        (sel.start, sel.end)
+    } else {
+        (sel.end, sel.start)
+    };
+    if start == end || out.lines.is_empty() {
+        return String::new();
+    }
+    let first_abs = start.line_abs.max(out.base);
+    let last_abs = end
+        .line_abs
+        .min(out.base + out.lines.len().saturating_sub(1));
+    if first_abs > last_abs {
+        return String::new();
+    }
+    let mut parts = Vec::with_capacity(last_abs - first_abs + 1);
+    for abs in first_abs..=last_abs {
+        let plain = strip_ansi_line(&out.lines[abs - out.base]);
+        let lo = if abs == start.line_abs {
+            plain.floor_char_boundary(start.byte.min(plain.len()))
+        } else {
+            0
+        };
+        let hi = if abs == end.line_abs {
+            plain.floor_char_boundary(end.byte.min(plain.len()))
+        } else {
+            plain.len()
+        };
+        if lo <= hi {
+            parts.push(plain[lo..hi].to_owned());
+        }
+    }
+    parts.join("\n")
+}
+
+/// Loads an older page of messages from SQLite session history and prepends them
+/// into the alternate-screen buffer while locking the reader's content anchor.
+fn load_older_history_page(
+    out: &mut Screen<impl Write>,
+    chat: &crate::Chat,
+    state: &mut State,
+    page_messages: usize,
+) -> io::Result<bool> {
+    if out.history_loaded_from == 0 {
+        return Ok(false);
+    }
+    let Some(id) = chat.id.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(messages) = chat.runtime.block_on(chat.store.load(id)) else {
+        return Ok(false);
+    };
+    let end = out.history_loaded_from.min(messages.len());
+    if end == 0 {
+        out.history_loaded_from = 0;
+        return Ok(false);
+    }
+    let start = end.saturating_sub(page_messages.max(1));
+    let mut older_lines: Vec<String> = Vec::new();
+    for msg in &messages[start..end] {
+        let role = msg["role"].as_str().unwrap_or("");
+        let content = msg["content"].as_str().unwrap_or("");
+        if content.trim().is_empty() {
+            continue;
+        }
+        let prefix = if role == "user" { "▎ 你    " } else { "" };
+        for (i, l) in content.lines().enumerate() {
+            let p = if i == 0 { prefix } else if !prefix.is_empty() { "        " } else { "" };
+            older_lines.push(format!("{p}{l}\n"));
+        }
+    }
+    out.history_loaded_from = start;
+    if older_lines.is_empty() {
+        return Ok(false);
+    }
+    let added = older_lines.len();
+    let mut added_rows = 0usize;
+    for line in older_lines.into_iter().rev() {
+        added_rows += line_row_count(&line, out.width);
+        out.lines_bytes += line.len();
+        out.lines.push_front(line);
+        out.row_cache.push_front(std::cell::Cell::new((0, 0)));
+    }
+    if let Some(mark) = out.banner.as_mut() {
+        mark.start += added;
+    }
+    if let Some(top) = state.scroll.as_mut() {
+        *top = top.saturating_add(added_rows);
+    }
+    if let Some(a) = state.scroll_anchor.as_mut() {
+        a.line_abs += added;
+    }
+    if let Some(s) = state.selection.as_mut() {
+        s.start.line_abs += added;
+        s.end.line_abs += added;
+    }
+    Ok(true)
+}
+
 fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Result<()> {
+    draw_scroll_with_selection(out, top, rows, None)
+}
+
+fn highlight_plain_span(plain: &str, lo: usize, hi: usize) -> String {
+    let lo = plain.floor_char_boundary(lo.min(plain.len()));
+    let hi = plain.floor_char_boundary(hi.min(plain.len()));
+    if lo >= hi {
+        return plain.to_owned();
+    }
+    format!("{}\x1b[7m{}\x1b[27m{}", &plain[..lo], &plain[lo..hi], &plain[hi..])
+}
+
+fn draw_scroll_with_selection(
+    out: &mut Screen<impl Write>,
+    top: usize,
+    rows: u16,
+    selection: Option<Selection>,
+) -> io::Result<()> {
     let avail = usize::from(rows.saturating_sub(FOOTER));
     if avail == 0 { return Ok(()); }
+    let norm_sel = selection.and_then(|s| {
+        if s.start == s.end {
+            None
+        } else if s.start <= s.end {
+            Some((s.start, s.end))
+        } else {
+            Some((s.end, s.start))
+        }
+    });
     queue!(out.writer, cursor::Hide)?;
     for y in 0..avail {
         queue!(out.writer, cursor::MoveTo(0, y as u16), Clear(ClearType::CurrentLine))?;
@@ -9696,19 +10467,48 @@ fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Resul
         if row + count > top && count != 0 {
             let skip = top.saturating_sub(row);
             let stop = bottom - row;
-            let mut start = 0;
-            let mut end = line.len() - usize::from(line.ends_with('\n'));
-            if skip != 0 || stop < count {
-                let mut index = 0;
-                measure(line, out.width, 0, |offset| {
-                    index += 1;
-                    if index == skip { start = offset; }
-                    if index == stop { end = offset; }
-                });
-            }
-            // Position once per logical line: cursor motion between its rows breaks selection.
+            let abs = out.base + i;
+            let line_selected = norm_sel.and_then(|(s, e)| {
+                if abs < s.line_abs || abs > e.line_abs {
+                    None
+                } else {
+                    Some((
+                        if abs == s.line_abs { s.byte } else { 0 },
+                        if abs == e.line_abs { e.byte } else { usize::MAX },
+                    ))
+                }
+            });
             queue!(out.writer, cursor::MoveTo(0, row.saturating_sub(top) as u16))?;
-            write!(out.writer, "{}{}\x1b[0m", style_at(line, start), &line[start..end])?;
+            if let Some((sel_lo, sel_hi)) = line_selected {
+                let plain = strip_ansi_line(line);
+                let mut start = 0;
+                let mut end = plain.len();
+                if skip != 0 || stop < count {
+                    let mut index = 0;
+                    measure(&plain, out.width, 0, |offset| {
+                        index += 1;
+                        if index == skip { start = offset; }
+                        if index == stop { end = offset; }
+                    });
+                }
+                let slice = &plain[start..end];
+                let lo = sel_lo.saturating_sub(start).min(slice.len());
+                let hi = sel_hi.saturating_sub(start).min(slice.len());
+                write!(out.writer, "{}\x1b[0m", highlight_plain_span(slice, lo, hi))?;
+            } else {
+                let mut start = 0;
+                let mut end = line.len() - usize::from(line.ends_with('\n'));
+                if skip != 0 || stop < count {
+                    let mut index = 0;
+                    measure(line, out.width, 0, |offset| {
+                        index += 1;
+                        if index == skip { start = offset; }
+                        if index == stop { end = offset; }
+                    });
+                }
+                // Position once per logical line: cursor motion between its rows breaks selection.
+                write!(out.writer, "{}{}\x1b[0m", style_at(line, start), &line[start..end])?;
+            }
         }
         row += count;
     }
@@ -9717,6 +10517,8 @@ fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Resul
 
 fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.scroll.take().is_some() {
+        state.scroll_anchor = None;
+        state.selection = None;
         out.held = false;
         repaint(out, state)?;
     }
@@ -9726,18 +10528,25 @@ fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> 
 fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::Result<()> {
     let (_, height) = terminal::size()?;
     let avail = usize::from(height.saturating_sub(FOOTER));
-    let current = state.scroll.map(|top| top.saturating_sub(std::mem::take(&mut out.evicted_rows)));
+    let current = state
+        .scroll_anchor
+        .and_then(|a| anchor_to_row(out, a))
+        .or_else(|| state.scroll.map(|top| top.saturating_sub(std::mem::take(&mut out.evicted_rows))));
+    out.evicted_rows = 0;
     let next = scrolled(transcript_rows(out), avail, current, rows);
     if next == state.scroll && !out.dirty {
         return Ok(());
     }
     state.scroll = next;
     if let Some(top) = next {
+        state.scroll_anchor = viewport_top_anchor(out, top);
         out.held = true;
         out.dirty = false;
-        draw_scroll(out, top, height)?;
+        draw_scroll_with_selection(out, top, height, state.selection)?;
         draw_input_row(out, state)
     } else {
+        state.scroll_anchor = None;
+        state.selection = None;
         out.held = false;
         repaint(out, state)
     }
@@ -10591,6 +11400,7 @@ mod tests {
         }
         key(&mut s, KeyCode::Up);
         key(&mut s, KeyCode::Esc);
+        key(&mut s, KeyCode::Esc);
         key(&mut s, KeyCode::Down);
         assert!(s.draft.is_empty());
     }
@@ -10612,6 +11422,10 @@ mod tests {
         assert_eq!(s.draft, "/help", "the first Esc only hides the picker");
         key(&mut s, KeyCode::Esc);
         assert!(s.draft.is_empty());
+        assert!(matches!(
+            s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::None
+        ));
         assert!(matches!(
             s.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Run(Command::Exit)
@@ -13627,6 +14441,7 @@ mod tests {
         let boost = Job::Boost {
             id: "x".to_owned(),
             prompt: crate::commands::boost_prompt("整理测试"),
+            effort: None,
         };
         assert_eq!(
             boost.headline(),
@@ -13863,17 +14678,19 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out.writer.clone())?,
-            "· 用法：/boost <任务>\r\n· 用法：/boost <任务>\r\n"
+            "· 用法：/boost [--effort none|low|medium|high|max] <任务>\r\n· 用法：/boost [--effort none|low|medium|high|max] <任务>\r\n"
         );
 
         boost(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
+        let rendered = String::from_utf8(out.writer.clone())?;
         assert!(
-            String::from_utf8(out.writer.clone())?.ends_with("▎ 你    推进：整理测试\r\n"),
-            "the task is shown, trimmed, as the line the user sees"
+            rendered.contains("▎ 你    推进：整理测试\r\n")
+                && rendered.contains("Prompt Cache"),
+            "the task is shown and Prompt Cache preservation is noted: {rendered:?}"
         );
         let job = queue.pop_front().unwrap();
         assert!(
-            matches!(&job, Job::Boost { id, prompt } if *id == chat.id.as_deref().unwrap()
+            matches!(&job, Job::Boost { id, prompt, effort: None } if *id == chat.id.as_deref().unwrap()
                 && *prompt == crate::commands::boost_prompt("整理测试")),
             "{job:?}"
         );
@@ -13906,7 +14723,12 @@ mod tests {
             crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
         let mut queue = std::collections::VecDeque::new();
         let mut out = Screen::new(Vec::new(), false);
-        boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+        boost(&mut out, &mut chat, &mut queue, "--effort high 整理测试")?;
+        let warning = String::from_utf8(out.writer.clone())?;
+        assert!(
+            warning.contains("Prompt Cache") && warning.contains("--effort high"),
+            "explicit --effort on Chat warns about cache invalidation: {warning:?}"
+        );
         let job = queue.pop_front().unwrap();
         let id = chat.id.clone().unwrap();
         let mut active = start_job(&chat, job);
@@ -13985,10 +14807,11 @@ mod tests {
             let mut out = Screen::new(Vec::new(), false);
             boost(&mut out, &mut chat, &mut queue, "整理测试")?;
             assert!(
-                matches!(queue.pop_front(), Some(Job::Boost { .. })),
-                "queued as a boost"
+                matches!(queue.pop_front(), Some(Job::Boost { effort: None, .. })),
+                "queued as a cache-safe boost"
             );
-            assert_eq!(String::from_utf8(out.writer)?, "\r\n▎ 你    推进：整理测试\r\n");
+            let s = String::from_utf8(out.writer)?;
+            assert!(s.contains("▎ 你    推进：整理测试\r\n") && s.contains("Prompt Cache"), "{s:?}");
         }
 
         // An agent with `effort: low`: still a boost, with the line after naming the
@@ -14006,7 +14829,7 @@ mod tests {
         let job = queue.pop_front();
         let id = chat.id.clone().unwrap();
         assert!(
-            matches!(&job, Some(Job::Boost { id: job_id, prompt }) if *job_id == id
+            matches!(&job, Some(Job::Boost { id: job_id, prompt, effort: None }) if *job_id == id
                 && *prompt == crate::commands::boost_prompt("整理测试")),
             "{job:?}"
         );
@@ -15751,6 +16574,7 @@ mod tests {
         assert_eq!(s.cursor, "@src/alpha.rs".len());
         key(&mut s, KeyCode::End);
         key(&mut s, KeyCode::Esc);
+        key(&mut s, KeyCode::Esc);
 
         s.insert("请看@src/a");
         assert_eq!(
@@ -15921,7 +16745,8 @@ mod tests {
             "the first Esc hid the picker and kept the draft"
         );
         key(&mut s, KeyCode::Esc);
-        assert!(s.draft.is_empty(), "the second Esc clears it");
+        key(&mut s, KeyCode::Esc);
+        assert!(s.draft.is_empty(), "double Esc clears it");
 
         s.insert("hello");
         s.scroll = Some(4);
@@ -17293,5 +18118,161 @@ mod tests {
                 line
             );
         }
+    }
+
+    #[test]
+    fn parallel_tool_calls_pair_by_call_id_and_keep_status_until_all_finish() {
+        let mut out = Screen::new(Vec::new(), false);
+        out.width = 100;
+        out.density = Density::Rich;
+        let mut reply = Reply::default();
+        let mut status = String::new();
+
+        reply
+            .update(
+                &mut out,
+                Update::ToolStart {
+                    call_id: Some("c1".into()),
+                    name: "read_file".into(),
+                    title: "Read alpha.rs".into(),
+                },
+                &mut status,
+            )
+            .unwrap();
+        reply
+            .update(
+                &mut out,
+                Update::ToolStart {
+                    call_id: Some("c2".into()),
+                    name: "read_file".into(),
+                    title: "Read beta.rs".into(),
+                },
+                &mut status,
+            )
+            .unwrap();
+        assert!(status.contains("并行工具 (2)"), "status={status}");
+        assert!(
+            out.writer.is_empty(),
+            "parallel headers wait to pair with their matching ToolEnd"
+        );
+
+        // Second tool finishes first: paired header+footer for c2, status stays on c1!
+        reply
+            .update(
+                &mut out,
+                Update::ToolEnd {
+                    call_id: Some("c2".into()),
+                    name: "read_file".into(),
+                    summary: "Read beta.rs · 12 lines".into(),
+                    status: crate::progress::ToolStatus::Succeeded,
+                    ok: true,
+                    elapsed: std::time::Duration::from_millis(9),
+                    preview: Vec::new(),
+                },
+                &mut status,
+            )
+            .unwrap();
+        assert!(
+            status.contains("Read alpha.rs") && !status.contains("思考中"),
+            "status must not revert to Thinking while c1 is still active: {status}"
+        );
+
+        // First tool finishes: paired header+footer for c1, status finally reverts to Thinking!
+        reply
+            .update(
+                &mut out,
+                Update::ToolEnd {
+                    call_id: Some("c1".into()),
+                    name: "read_file".into(),
+                    summary: "Read alpha.rs · 8 lines".into(),
+                    status: crate::progress::ToolStatus::Succeeded,
+                    ok: true,
+                    elapsed: std::time::Duration::from_millis(14),
+                    preview: Vec::new(),
+                },
+                &mut status,
+            )
+            .unwrap();
+        assert_eq!(status, crate::t!("思考中"));
+
+        let rendered = String::from_utf8(out.writer).unwrap();
+        let h2 = rendered.find("┌─ Read beta.rs").unwrap();
+        let t2 = rendered.find("╰─ Read beta.rs").unwrap();
+        let h1 = rendered.find("┌─ Read alpha.rs").unwrap();
+        let t1 = rendered.find("╰─ Read alpha.rs").unwrap();
+        assert!(h2 < t2 && t2 < h1 && h1 < t1, "must render paired头尾: {rendered}");
+    }
+
+    #[test]
+    fn claude_code_esc_and_ctrl_c_semantics() {
+        let mut s = State {
+            live: true,
+            ..State::default()
+        };
+        // Non-empty draft: first Ctrl+C clears draft & saves to history instead of exiting.
+        s.insert("hello world");
+        assert!(matches!(s.handle_ctrl_c_idle(), Action::None));
+        assert!(s.draft.is_empty());
+        assert_eq!(s.history.last().map(String::as_str), Some("hello world"));
+
+        // Empty draft: first Ctrl+C warns, second Ctrl+C exits.
+        assert!(matches!(s.handle_ctrl_c_idle(), Action::None));
+        assert!(s.active_ephemeral_hint().unwrap().contains("Ctrl+C"));
+        assert!(matches!(s.handle_ctrl_c_idle(), Action::Run(Command::Exit)));
+
+        // Non-empty draft: first Esc warns, second Esc clears & saves to history.
+        s.insert("draft two");
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert_eq!(s.draft, "draft two");
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(s.draft.is_empty());
+        assert_eq!(s.history.last().map(String::as_str), Some("draft two"));
+
+        // Empty draft: double Esc opens history recall.
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::Run(Command::History)));
+    }
+
+    #[test]
+    fn multiline_prompt_wraps_instead_of_horizontal_scrolling() {
+        let long = "a".repeat(30);
+        let wrapped = wrap_prompt_lines(&long, 30, 12, 6, None, false);
+        assert_eq!(wrapped.lines.len(), 3, "30 chars at avail=10 wraps to 3 rows");
+        assert!(wrapped.lines[0].starts_with("› "));
+        assert!(wrapped.lines[1].starts_with("  "));
+        assert_eq!(wrapped.cursor_row, 2);
+        assert_eq!(wrapped.cursor_col, 12);
+    }
+
+    #[test]
+    fn alternate_selection_unwraps_soft_wraps_and_anchor_survives_streaming() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 20;
+        out.rows = 12;
+        out.append("first_long_logical_line_that_wraps_across_rows\n").unwrap();
+        out.append("second_line\n").unwrap();
+        let anchor = viewport_top_anchor(&out, 1).unwrap();
+        assert_eq!(anchor.line_abs, 0);
+        let sel = Selection {
+            start: TextAnchor { line_abs: 0, byte: 0 },
+            end: TextAnchor { line_abs: 1, byte: 6 },
+            dragging: false,
+        };
+        assert_eq!(
+            extract_selection_text(&out, sel),
+            "first_long_logical_line_that_wraps_across_rows\nsecond"
+        );
+        // Appending more streaming lines keeps anchor mapped to the exact same visual row.
+        out.append("streamed_later\n").unwrap();
+        assert_eq!(anchor_to_row(&out, anchor), Some(1));
+    }
+
+    #[test]
+    fn ctx_gauge_uses_actual_context_tokens_and_real_model_window() {
+        let g = crate::ctx_gauge(50_000, crate::model::model_context_window("business-gpt-6.3-astra")).unwrap();
+        assert!(g.contains("12%") && g.contains("50.0k/400.0k"), "{g}");
+        let g2 = crate::ctx_gauge(64_000, crate::model::model_context_window("deepseek-v4.1")).unwrap();
+        assert!(g2.contains("50%") && g2.contains("64.0k/128.0k"), "{g2}");
+        assert!(crate::ctx_gauge(0, 200_000).is_none());
     }
 }

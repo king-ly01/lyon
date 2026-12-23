@@ -1,6 +1,6 @@
 {
   "name": "@king-ly01/lyon",
-  "version": "0.31.3",
+  "version": "0.32.0",
   "description": "Lyon — local AI coding CLI (native binary launcher)",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/king-ly01/lyon.git" },
@@ -10,13 +10,13 @@
   "os": ["win32", "darwin", "linux"],
   "cpu": ["x64", "arm64"],
   "optionalDependencies": {
-    "@king-ly01/lyon-linux-x64": "0.31.3",
-    "@king-ly01/lyon-linux-x64-musl": "0.31.3",
-    "@king-ly01/lyon-linux-arm64": "0.31.3",
-    "@king-ly01/lyon-linux-arm64-musl": "0.31.3",
-    "@king-ly01/lyon-darwin-arm64": "0.31.3",
-    "@king-ly01/lyon-darwin-x64": "0.31.3",
-    "@king-ly01/lyon-win32-x64": "0.31.3"
+    "@king-ly01/lyon-linux-x64": "0.32.0",
+    "@king-ly01/lyon-linux-x64-musl": "0.32.0",
+    "@king-ly01/lyon-linux-arm64": "0.32.0",
+    "@king-ly01/lyon-linux-arm64-musl": "0.32.0",
+    "@king-ly01/lyon-darwin-arm64": "0.32.0",
+    "@king-ly01/lyon-darwin-x64": "0.32.0",
+    "@king-ly01/lyon-win32-x64": "0.32.0"
   },
   "keywords": ["ai", "cli", "coding-agent", "lyon"]
 }

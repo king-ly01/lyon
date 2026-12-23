@@ -1367,6 +1367,9 @@ struct Inner {
     unsandboxed_sessions: std::sync::Mutex<HashSet<String>>,
     session_policy: std::sync::Mutex<Option<SessionPolicy>>,
     usage: Mutex<Usage>,
+    /// Actual prompt token count of the most recent model call in the active session
+    /// (current context window occupancy, NOT cumulative across turns).
+    last_context_tokens: std::sync::atomic::AtomicU64,
     model: Model,
     store: Store,
     tool_slots: Semaphore,
@@ -1433,6 +1436,7 @@ impl Engine {
                 unsandboxed_sessions: std::sync::Mutex::default(),
                 session_policy: std::sync::Mutex::default(),
                 usage: Mutex::default(),
+                last_context_tokens: std::sync::atomic::AtomicU64::new(0),
                 model,
                 store,
                 tool_slots: Semaphore::new(16),
@@ -1492,11 +1496,25 @@ impl Engine {
         *self.inner.usage.lock().await
     }
 
+    /// Actual input token occupancy reported by the latest request (current context
+    /// window size, not cumulative session totals).
+    pub fn context_tokens(&self) -> u64 {
+        self.inner.last_context_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Resets the observed context-window occupancy (e.g. when switching/clearing session).
+    pub fn reset_context_tokens(&self) {
+        self.inner.last_context_tokens.store(0, Ordering::Relaxed);
+    }
+
     /// Continues the token count of `previous`: an engine rebuilt by `/models`, `/connect`
     /// or `/cd` belongs to the same run, so its totals do not start over at zero.
     pub async fn inherit_usage(&self, previous: &Engine) {
         let usage = previous.usage().await;
         *self.inner.usage.lock().await = usage;
+        self.inner
+            .last_context_tokens
+            .store(previous.context_tokens(), Ordering::Relaxed);
     }
 
     pub(crate) fn inherit_session(&mut self, previous: &Engine, session: Option<&str>) {
@@ -2947,6 +2965,11 @@ impl Engine {
                 }
                 let mut usage = self.inner.usage.lock().await;
                 *usage = usage.saturating_add(&used);
+                if used.prompt > 0 {
+                    self.inner
+                        .last_context_tokens
+                        .store(used.prompt, Ordering::Relaxed);
+                }
                 assistant
             };
             if think_retry {
@@ -3128,6 +3151,11 @@ impl Engine {
                     Ok((reply, used)) => {
                         let mut usage = self.inner.usage.lock().await;
                         *usage = usage.saturating_add(&used);
+                        if used.prompt > 0 {
+                            self.inner
+                                .last_context_tokens
+                                .store(used.prompt, Ordering::Relaxed);
+                        }
                         reply
                     },
                     Err(_) => {
@@ -4287,6 +4315,17 @@ impl Engine {
         let mut usage = self.inner.usage.lock().await;
         *usage = usage.saturating_add(&used);
         drop(usage);
+        // Compaction shrinks the active context window; approximate the new post-compaction
+        // occupancy from the summary output until the next turn reports exact prompt_tokens.
+        if used.completion > 0 {
+            self.inner
+                .last_context_tokens
+                .store(used.completion, Ordering::Relaxed);
+        } else {
+            self.inner
+                .last_context_tokens
+                .store(0, Ordering::Relaxed);
+        }
         if !tool_calls(&assistant)?.is_empty() {
             return Err("compaction requested tools".into());
         }

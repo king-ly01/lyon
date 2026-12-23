@@ -77,7 +77,8 @@ def check(mode):
             while b"END" not in output and time.monotonic() < deadline:
                 drain()
             assert b"END" in output, output[-400:]
-            send("\x1b")
+            send("\x1b")  # first Esc arms clear
+            send("\x1b")  # second Esc clears the draft
             start = len(output)
             send("/\x1b[A")
             assert b"[/list]" in output[start:]
@@ -176,6 +177,9 @@ process = subprocess.Popen([sys.argv[1]], stdin=slave, stdout=slave, stderr=slav
                            env={'LYON_RUST_NO_UPDATE_CHECK': '1', 'TERM': 'xterm-256color', 'HOME': directory}, preexec_fn=controlling_tty)
 try:
     wait_prompt(master)
+    os.write(master, b"\x03")
+    time.sleep(0.1)
+    assert process.poll() is None, "single Ctrl+C on empty prompt warns instead of exiting"
     os.write(master, b"\x03")
     assert process.wait(timeout=3) == 0
     assert termios.tcgetattr(slave) == before

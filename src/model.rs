@@ -496,6 +496,47 @@ pub struct Model {
     pub(crate) plan: bool,
 }
 
+/// Estimates the real context window (in tokens) of a model from its identifier
+/// so UI gauges reflect actual window capacity instead of byte heuristics.
+pub(crate) fn model_context_window(name: &str) -> u64 {
+    let n = name.trim().to_ascii_lowercase();
+    if n.contains("gemini-3")
+        || n.contains("gemini-2.5")
+        || n.contains("gemini-2.0")
+        || n.contains("gemini-1.5")
+        || n.contains("gpt-4.1")
+        || n.contains("qwen3-coder")
+    {
+        1_000_000
+    } else if n.contains("gpt-6")
+        || n.contains("astra")
+        || n.contains("gpt-5")
+    {
+        400_000
+    } else if n.contains("claude-")
+        || n.contains("o3")
+        || n.contains("o4-")
+        || n.contains("o1")
+        || n.contains("glm-5")
+        || n.contains("kimi-k2")
+    {
+        200_000
+    } else if n.contains("deepseek")
+        || n.contains("gpt-4o")
+        || n.contains("gpt-4-turbo")
+        || n.contains("glm-4")
+        || n.contains("qwen")
+        || n.contains("llama-3")
+        || n.contains("mistral")
+    {
+        128_000
+    } else if n.contains("gpt-4") {
+        128_000
+    } else {
+        128_000
+    }
+}
+
 /// A native protocol that refuses to run without a credential was configured without one.
 const MISSING_CREDENTIAL: &str = "this model protocol requires an API key";
 
@@ -519,6 +560,22 @@ impl Model {
         } else {
             self.api
         }
+    }
+
+    /// Whether switching reasoning effort on this model preserves the provider's
+    /// server-side prompt cache (Responses / Azure Responses send a stable
+    /// `prompt_cache_key` and adjust reasoning effort without rewriting the prefix).
+    pub(crate) fn supports_cache_safe_effort(&self) -> bool {
+        matches!(self.effective_api(), Api::Responses | Api::AzureResponses)
+    }
+
+    /// Real context window capacity (in tokens) for this model, preferring any
+    /// profile-configured `num_ctx` before matching known model capacities.
+    pub(crate) fn context_window(&self) -> u64 {
+        if let Some(n) = self.options.num_ctx {
+            return u64::from(n);
+        }
+        model_context_window(&self.name)
     }
 
     pub(crate) fn same_endpoint(&self, other: &Self) -> bool {

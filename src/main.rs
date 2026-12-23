@@ -1959,6 +1959,7 @@ async fn ask_turn(
     // False while no request of this turn has answered: a refusal then is a startup
     // failure, the one case `-p` answers with alternatives.
     let mut progressed = false;
+    let mut active_text_tools: Vec<(Option<String>, String)> = Vec::new();
     let (answer, output) = tokio::join!(answer, async {
         while let Some(event) = rx.recv().await {
             tools.record(&event);
@@ -1978,11 +1979,23 @@ async fn ask_turn(
                         let mut out = io::stdout().lock();
                         write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
                     }
-                    progress::Event::ToolStart { title, .. } => {
-                        let _ = writeln!(io::stderr(), "[lyon] {title}");
+                    progress::Event::ToolStart { call_id, title, .. } => {
+                        active_text_tools.push((call_id.clone(), title.clone()));
                         Ok(())
                     }
-                    progress::Event::ToolEnd { summary, ok, elapsed, .. } => {
+                    progress::Event::ToolEnd { call_id, summary, ok, elapsed, .. } => {
+                        let pos = call_id
+                            .as_deref()
+                            .and_then(|id| {
+                                active_text_tools
+                                    .iter()
+                                    .position(|(cid, _)| cid.as_deref() == Some(id))
+                            })
+                            .or_else(|| (!active_text_tools.is_empty()).then_some(0));
+                        if let Some(idx) = pos {
+                            let (_, title) = active_text_tools.remove(idx);
+                            let _ = writeln!(io::stderr(), "[lyon] {title}");
+                        }
                         let mark = if *ok { "ok" } else { "err" };
                         let line = format!("[lyon] {summary} ({mark} · {}ms)", elapsed.as_millis());
                         if *ok {
@@ -2240,15 +2253,18 @@ fn directory(chat: Option<&Chat>) -> PathBuf {
     path
 }
 
-fn ctx_gauge(used_tokens: u64, compact_bytes: usize) -> Option<String> {
-    if used_tokens == 0 || compact_bytes == 0 {
+fn ctx_gauge(context_tokens: u64, context_window: u64) -> Option<String> {
+    if context_tokens == 0 || context_window == 0 {
         return None;
     }
-    let budget_tokens = (compact_bytes / 4).max(4096) as u64;
-    let pct = ((used_tokens.saturating_mul(100)) / budget_tokens).min(100) as usize;
+    let pct = ((context_tokens.saturating_mul(100)) / context_window).min(100) as usize;
     let filled = (pct * 8 + 50) / 100;
     let bar: String = "█".repeat(filled.min(8)) + &"░".repeat(8usize.saturating_sub(filled));
-    Some(format!("ctx {bar} {pct}%"))
+    Some(format!(
+        "ctx {bar} {pct}% ({}/{})",
+        format_tokens_short(context_tokens),
+        format_tokens_short(context_window)
+    ))
 }
 
 fn format_tokens_short(n: u64) -> String {
@@ -2275,8 +2291,9 @@ fn idle_label(chat: Option<&Chat>) -> String {
                 label(c.settings.execution),
                 label(c.settings.effort)
             );
-            let used = c.runtime.block_on(c.engine.usage());
-            if let Some(gauge) = ctx_gauge(used.prompt, c.settings.compact_bytes) {
+            let ctx_tokens = c.engine.context_tokens();
+            let ctx_window = c.engine.model().context_window();
+            if let Some(gauge) = ctx_gauge(ctx_tokens, ctx_window) {
                 base.push_str("  │  ");
                 base.push_str(&gauge);
             }
