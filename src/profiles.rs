@@ -623,7 +623,10 @@ pub struct ModelChoice {
     pub api: Api,
     pub current: bool,
     pub default: bool,
+    #[allow(dead_code)]
+    pub ready: bool,
     pub base_url: String,
+    pub host: String,
     pub key: String,
     pub profile: String,
     pub model: String,
@@ -643,21 +646,40 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         .or(config.default.as_deref());
     let mut seen_models = std::collections::HashSet::new();
     let mut rep_by_endpoint: BTreeMap<String, (&str, &Profile)> = BTreeMap::new();
+    let distinct_hosts: std::collections::BTreeSet<String> = config
+        .profiles
+        .values()
+        .map(|p| host(&p.base_url))
+        .filter(|h| !h.is_empty())
+        .collect();
+    let multi_host = distinct_hosts.len() > 1;
     for (name, profile) in &config.profiles {
-        let mut detail = format!("{} · {}", profile.model, host(&profile.base_url));
-        if config.default.as_deref() == Some(name.as_str()) {
-            detail.push_str(" · [默认]");
-        }
+        let host_label = host(&profile.base_url);
         let scope = profile.cache_key();
         let is_ready = scope.is_some();
-        detail.push_str(if is_ready {
-            " · ✓ 可连接"
-        } else {
-            " · ✗ 不可用"
-        });
+        let mut parts = Vec::new();
+        if !profile.model.is_empty() && profile.model != *name {
+            parts.push(format!("→ {}", profile.model));
+        }
+        if multi_host && !host_label.is_empty() {
+            parts.push(host_label.clone());
+        }
+        if config.default.as_deref() == Some(name.as_str()) {
+            parts.push("[默认]".to_owned());
+        }
+        if !is_ready {
+            parts.push("✗ 不可用".to_owned());
+        }
+        let detail = parts.join(" · ");
         out.push(ModelChoice {
-            key: name.clone(), profile: name.clone(), model: profile.model.clone(),
-            display: name.clone(), detail, ..Default::default()
+            key: name.clone(),
+            profile: name.clone(),
+            model: profile.model.clone(),
+            display: name.clone(),
+            detail,
+            host: host_label,
+            ready: is_ready,
+            ..Default::default()
         });
         let Some(endpoint) = scope else { continue };
         seen_models.insert((endpoint.clone(), profile.model.clone()));
@@ -671,18 +693,27 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
             continue;
         };
         let host_label = host(&profile.base_url);
-        let detail = if multi_endpoint {
-            format!("{host_label} · {profile_name}")
+        let detail = if multi_host {
+            if multi_endpoint {
+                format!("{host_label} · {profile_name}")
+            } else {
+                host_label.clone()
+            }
         } else {
-            host_label.clone()
+            String::new()
         };
         for model_id in &entry.models {
             if seen_models.contains(&(endpoint.clone(), model_id.clone())) {
                 continue;
             }
             out.push(ModelChoice {
-                key: format!("{profile_name}/{model_id}"), profile: profile_name.into(),
-                model: model_id.clone(), display: model_id.clone(), detail: detail.clone(),
+                key: format!("{profile_name}/{model_id}"),
+                profile: profile_name.into(),
+                model: model_id.clone(),
+                display: model_id.clone(),
+                detail: detail.clone(),
+                host: host_label.clone(),
+                ready: true,
                 ..Default::default()
             });
         }
@@ -691,9 +722,25 @@ fn build_picker_choices(config: &Config, cache: &ModelCache) -> Vec<ModelChoice>
         && config.last_profile.as_deref() == Some(name)
         && !out.iter().any(|row| row.profile == name && row.model == id)
     {
+        let host_label = config
+            .profiles
+            .get(name)
+            .map(|p| host(&p.base_url))
+            .unwrap_or_default();
+        let detail = if multi_host && !host_label.is_empty() {
+            host_label.clone()
+        } else {
+            String::new()
+        };
         out.push(ModelChoice {
-            key: format!("{name}/{id}"), profile: name.into(), model: id.into(),
-            display: id.into(), detail: name.into(), ..Default::default()
+            key: format!("{name}/{id}"),
+            profile: name.into(),
+            model: id.into(),
+            display: id.into(),
+            detail,
+            host: host_label,
+            ready: true,
+            ..Default::default()
         });
     }
     let ids: std::collections::HashSet<_> = out.iter().map(|row| row.model.clone()).collect();
@@ -4415,6 +4462,76 @@ mod tests {
         assert_eq!(remembered.last_model, None);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_picker_choices_deduplicates_name_and_hides_single_host_and_ready_noise() {
+        let single = parse(json!({
+            "default": "glm-5.4",
+            "profiles": {
+                "business-gpt-6-astra": {
+                    "base_url": "https://tsen.ai-union.club/v1",
+                    "model": "business-gpt-6-astra"
+                },
+                "glm-5.4": {
+                    "base_url": "https://tsen.ai-union.club/v1",
+                    "model": "glm-5.4"
+                },
+                "custom": {
+                    "base_url": "https://tsen.ai-union.club/v1",
+                    "model": "staff-gpt-6.3-astra"
+                },
+                "legacy": {
+                    "base_url": "https://tsen.ai-union.club/v1",
+                    "model": "legacy",
+                    "key_env": "LYON_TEST_UNSET_KEY_FOR_PICKER"
+                }
+            }
+        }))
+        .unwrap();
+        let mut cache = ModelCache::default();
+        cache.insert(
+            "https://tsen.ai-union.club/v1".into(),
+            EndpointCache {
+                updated_at: now_secs(),
+                v1: false,
+                models: vec!["ark-deepseek-v4-flash".into(), "glm-5.4".into()],
+            },
+        );
+        let rows = build_picker_choices(&single, &cache);
+        let by_key = |k: &str| rows.iter().find(|r| r.key == k).unwrap();
+        assert_eq!(by_key("business-gpt-6-astra").detail, "");
+        assert_eq!(by_key("business-gpt-6-astra").host, "tsen.ai-union.club");
+        assert!(by_key("business-gpt-6-astra").ready);
+        assert_eq!(by_key("glm-5.4").detail, "[默认]");
+        assert_eq!(by_key("custom").detail, "→ staff-gpt-6.3-astra");
+        assert_eq!(by_key("legacy").detail, "✗ 不可用");
+        assert!(!by_key("legacy").ready);
+        let cached = rows
+            .iter()
+            .find(|r| r.model == "ark-deepseek-v4-flash")
+            .unwrap();
+        assert_eq!(cached.display, "ark-deepseek-v4-flash");
+        assert_eq!(cached.detail, "");
+        assert_eq!(cached.host, "tsen.ai-union.club");
+
+        let multi = parse(json!({
+            "default": "a",
+            "profiles": {
+                "a": { "base_url": "https://tsen.ai-union.club/v1", "model": "a" },
+                "b": { "base_url": "https://api.example.com/v1", "model": "gpt-6" }
+            }
+        }))
+        .unwrap();
+        let mrows = build_picker_choices(&multi, &ModelCache::default());
+        assert_eq!(
+            mrows.iter().find(|r| r.key == "a").unwrap().detail,
+            "tsen.ai-union.club · [默认]"
+        );
+        assert_eq!(
+            mrows.iter().find(|r| r.key == "b").unwrap().detail,
+            "→ gpt-6 · api.example.com"
+        );
     }
 
     fn env_config(workspace: &str) -> Config {

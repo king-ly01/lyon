@@ -216,6 +216,17 @@ pub fn safe_line(text: &str, key: Option<&str>) -> String {
     line.chars().take(240).collect()
 }
 
+/// Same secret filtering as [`safe_line`] with a generous 2048-char ceiling so
+/// terminal-rendered tool commands and error previews stay complete and reflow
+/// natively when the user zooms or resizes the terminal.
+pub fn safe_display_line(text: &str, key: Option<&str>) -> String {
+    let line: String = text.chars().filter(|&c| printable(c)).collect();
+    if sensitive(&line, key) {
+        return String::new();
+    }
+    line.chars().take(2048).collect()
+}
+
 /// `text` without the characters [`safe_line`] drops and with the key redacted — nothing
 /// else: a question is the model's own wording, shown to the user to answer and returned to
 /// the model as the answer, so it stays as written (a commit id or any other token remains

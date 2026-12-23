@@ -14,7 +14,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 
-use crate::progress::{Event, ToolStatus, safe_line, safe_text};
+use crate::progress::{Event, ToolStatus, safe_display_line, safe_line, safe_text};
 use crate::{
     Result,
     agents::Agent,
@@ -746,10 +746,10 @@ fn first_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Passes untrusted text through `safe_line` (which checks before shortening) and keeps a
+/// Passes untrusted text through `safe_display_line` (which checks before shortening) and keeps a
 /// visible marker when the text was sensitive.
 fn shield(text: &str, key: Option<&str>) -> String {
-    let line = safe_line(text, key);
+    let line = safe_display_line(text, key);
     if line.is_empty() && text.chars().any(|c| !c.is_control()) {
         "[redacted]".into()
     } else {
@@ -762,7 +762,7 @@ fn shield(text: &str, key: Option<&str>) -> String {
 fn protect(lines: impl IntoIterator<Item = String>, key: Option<&str>) -> Vec<String> {
     let safe: Vec<String> = lines
         .into_iter()
-        .map(|line| safe_line(&line, key))
+        .map(|line| safe_display_line(&line, key))
         .filter(|line| !line.is_empty())
         .collect();
     let joined = safe.concat();

@@ -496,11 +496,12 @@ impl Search {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Choice {
     key: String,
     label: String,
     note: String,
+    search: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -572,6 +573,7 @@ const PIN: &str = "\u{1f4cc} ";
 struct Picker {
     kind: Pick,
     query: String,
+    subtitle: String,
     items: Vec<Choice>,
 }
 
@@ -583,6 +585,7 @@ impl Picker {
                 key: String::new(),
                 label: line,
                 note: String::new(),
+                ..Default::default()
             })
             .collect()
     }
@@ -591,6 +594,7 @@ impl Picker {
         Self {
             kind: Pick::Setting(command, title),
             query: String::new(),
+            subtitle: String::new(),
             items: values
                 .iter()
                 .map(|&value| Choice {
@@ -601,6 +605,7 @@ impl Picker {
                     } else {
                         String::new()
                     },
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -610,6 +615,7 @@ impl Picker {
         Self {
             kind: Pick::View(title),
             query: String::new(),
+            subtitle: String::new(),
             items: Self::text(text.lines().map(str::to_owned)),
         }
     }
@@ -627,6 +633,7 @@ impl Picker {
                 tabs: [general, commands, shortcuts],
             },
             query: String::new(),
+            subtitle: String::new(),
             items: Vec::new(),
         };
         picker.show_tab(tab);
@@ -678,16 +685,19 @@ impl Picker {
                     key: id,
                     label,
                     note,
+                    ..Default::default()
                 }
             })
             .collect();
         Self {
             kind: Pick::Session,
             query: String::new(),
+            subtitle: String::new(),
             items,
         }
     }
 
+    #[cfg(test)]
     fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
         let items = choices
             .into_iter()
@@ -696,20 +706,25 @@ impl Picker {
                     .split_once('/')
                     .map(|(_, model_id)| model_id.to_owned())
                     .unwrap_or_else(|| name.clone());
+                let note = if Some(name.as_str()) == current {
+                    crate::t!("[当前] {detail}", detail = detail)
+                        .trim_end()
+                        .to_owned()
+                } else {
+                    detail
+                };
                 Choice {
-                    note: if Some(name.as_str()) == current {
-                        crate::t!("[当前] {detail}", detail = detail)
-                    } else {
-                        detail
-                    },
+                    note,
                     label: display_label,
                     key: name,
+                    search: String::new(),
                 }
             })
             .collect();
         Self {
             kind: Pick::Profile,
             query: String::new(),
+            subtitle: String::new(),
             items,
         }
     }
@@ -729,11 +744,13 @@ impl Picker {
                     },
                     safe(&skill.description).replace(['\n', '\t'], " ")
                 ),
+                ..Default::default()
             })
             .collect();
         Self {
             kind: Pick::Skill,
             query,
+            subtitle: String::new(),
             items,
         }
     }
@@ -742,12 +759,14 @@ impl Picker {
         Self {
             kind: Pick::Profile,
             query: String::new(),
+            subtitle: String::new(),
             items: list
                 .iter()
                 .map(|id| Choice {
                     key: id.clone(),
                     label: id.clone(),
                     note: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -757,6 +776,7 @@ impl Picker {
         Self {
             kind: Pick::Profile,
             query: String::new(),
+            subtitle: String::new(),
             items: crate::profiles::PROVIDERS
                 .iter()
                 .map(|provider| {
@@ -772,6 +792,7 @@ impl Picker {
                         key: provider.id.to_owned(),
                         label: crate::i18n::text(provider.label).to_owned(),
                         note,
+                        ..Default::default()
                     }
                 })
                 .collect(),
@@ -783,6 +804,7 @@ impl Picker {
         Self {
             kind: Pick::Language,
             query: String::new(),
+            subtitle: String::new(),
             items: crate::i18n::ALL
                 .iter()
                 .map(|&lang| Choice {
@@ -793,6 +815,7 @@ impl Picker {
                     } else {
                         String::new()
                     },
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -834,6 +857,7 @@ impl Picker {
                 label_contains.push(index);
             } else if choice.key.to_lowercase().contains(&query)
                 || choice.note.to_lowercase().contains(&query)
+                || choice.search.to_lowercase().contains(&query)
             {
                 other.push(index);
             }
@@ -929,7 +953,13 @@ impl Picker {
         };
         let title: String = match self.kind {
             Pick::Session => crate::t!("恢复会话").to_owned(),
-            Pick::Profile => crate::t!("选择模型").to_owned(),
+            Pick::Profile => {
+                if self.subtitle.is_empty() {
+                    crate::t!("选择模型").to_owned()
+                } else {
+                    format!("{} · {}", crate::t!("选择模型"), self.subtitle)
+                }
+            }
             Pick::Skill => crate::t!("选择技能").to_owned(),
             Pick::Language => crate::t!("Language · 选择界面语言").to_owned(),
             Pick::Setting(_, title) | Pick::View(title) => crate::i18n::text(title).to_owned(),
@@ -3561,20 +3591,23 @@ impl Drop for Running {
 }
 
 fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
-    match out.density.effective(out.width){
- Density::Plain=>return transcript(out,&safe(text)),
- Density::Rich=>{
- let mut result=String::from("\n");
- let mut label="你    ";
- for line in safe(text).lines(){let mut rest=line;loop{
- let head=clip(rest,out.width.saturating_sub(9));
- result+=&crate::render::paint("▎ ",4,out.color);
- result+=&styled(&format!("{label}{head}"),"1;97;40",out.color);
- result.push('\n');label="      ";rest=&rest[head.len()..];if rest.is_empty(){break}
- }}
- return transcript(out,&result)
- },_=>()
- }
+    match out.density.effective(out.width) {
+        Density::Plain => return transcript(out, &safe(text)),
+        Density::Rich => {
+            // Emit one logical line per user newline without hard-splitting at
+            // `out.width`, so zooming or resizing the terminal reflows cleanly.
+            let mut result = String::from("\n");
+            let mut label = "你    ";
+            for line in safe(text).lines() {
+                result += &crate::render::paint("▎ ", 4, out.color);
+                result += &styled(&format!("{label}{line}"), "1;97;40", out.color);
+                result.push('\n');
+                label = "      ";
+            }
+            return transcript(out, &result);
+        }
+        _ => (),
+    }
     let prompt = styled("› ", "94", out.color);
     let body = styled(&safe(text).replace('\n', "\n  "), "1;97", out.color);
     transcript(out, &format!("\n{prompt}{body}"))
@@ -3704,7 +3737,8 @@ impl Reply {
             return Ok(());
         }
         for (_, title) in pending {
-            progress(out, &format!("┌─ {}", clip(&title, out.width.saturating_sub(4))))?;
+            let clean = safe(&title).replace(['\n', '\t'], " ");
+            progress(out, &format!("┌─ {clean}"))?;
         }
         Ok(())
     }
@@ -3819,16 +3853,15 @@ fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -
                             break;
                         }
                         let text = safe(line_text).replace('\t', "    ");
-                        let body = clip(&text, out.width.saturating_sub(5));
                         if is_err {
                             let prefix = if shown == 0 {
                                 colors.error_badge("  ✗ ")
                             } else {
                                 colors.error_gutter("  │ ")
                             };
-                            transcript(out, &(prefix + &colors.error_text(body)))?;
+                            transcript(out, &(prefix + &colors.error_text(&text)))?;
                         } else {
-                            progress(out, &format!("  │ {body}"))?;
+                            progress(out, &format!("  │ {text}"))?;
                         }
                         shown += 1;
                     }
@@ -3900,7 +3933,13 @@ impl Reply {
                 if out.copy_mode == CopyMode::Clean {
                     if self.started { self.finish(out)?; }
                     self.thought_shown = false;
-                    if out.expanded && out.density == Density::Rich { self.thought_text.push_str(&safe(&text)); }
+                    if out.expanded && out.density == Density::Rich {
+                        let chunk = safe(&text);
+                        if self.thought_text.ends_with("**") && chunk.starts_with("**") {
+                            self.thought_text.push('\n');
+                        }
+                        self.thought_text.push_str(&chunk);
+                    }
                     return Ok(());
                 }
                 if !out.expanded || out.density!=Density::Rich{return Ok(())}
@@ -4019,10 +4058,8 @@ impl Reply {
                 if density == Density::Rich
                     && let Some((_, title)) = matched
                 {
-                    progress(
-                        out,
-                        &format!("┌─ {}", clip(&title, out.width.saturating_sub(4))),
-                    )?;
+                    let clean = safe(&title).replace(['\n', '\t'], " ");
+                    progress(out, &format!("┌─ {clean}"))?;
                 }
                 let label = if density == Density::Rich { "╰─ " } else { "" };
                 let badge = format!("[ {mark} · {time} ]");
@@ -4032,12 +4069,12 @@ impl Reply {
                     {
                         let msg = safe(msg).replace('\t', "    ");
                         let gutter = crate::render::paint(if i == 0 { "├─ " } else { "│  " }, 9, out.color);
-                        let text = colors.error_text(clip(&msg, out.width.saturating_sub(4)));
+                        let text = colors.error_text(&msg);
                         transcript(out, &format!("{gutter}{text}"))?;
                     }
                 }
                 let summary = safe(&summary).replace(['\n', '\t'], " ");
-                let body = clip(&summary, out.width.saturating_sub(label.width() + badge.width() + 2));
+                let body = summary.as_str();
                 let row = if ok {
                     format!("{label}{body} {}", crate::render::paint(&badge, 7, out.color))
                 } else {
@@ -5318,22 +5355,78 @@ fn profile_picker(
     current_profile: Option<&str>,
     current_model: Option<&str>,
 ) -> Picker {
-    let mut current = None;
-    let mut items = Vec::new();
+    let hosts: std::collections::BTreeSet<&str> = choices
+        .iter()
+        .map(|row| row.host.as_str())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let subtitle = if hosts.len() == 1 {
+        hosts.into_iter().next().unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    };
+    let mut current_found = false;
+    let mut items = Vec::with_capacity(choices.len() + 1);
     for row in choices {
         // Bind a provider explicitly so a later refresh cannot reinterpret the key as an ID.
-        let key = if row.key.contains('/') { format!("@{}/{}", row.profile, row.model) } else { row.key };
-        if current_profile == Some(&row.profile) && current_model.is_none_or(|m| m == row.model) {
-            current = Some(key.clone());
+        let key = if row.key.contains('/') {
+            format!("@{}/{}", row.profile, row.model)
+        } else {
+            row.key
+        };
+        let is_current = current_profile == Some(&row.profile)
+            && current_model.is_none_or(|m| m == row.model);
+        if is_current {
+            current_found = true;
         }
-        items.push((key, row.detail));
+        let label = if !row.display.is_empty() {
+            row.display
+        } else {
+            key.split_once('/')
+                .map(|(_, model_id)| model_id.to_owned())
+                .unwrap_or_else(|| key.clone())
+        };
+        let note = if is_current {
+            crate::t!("[当前] {detail}", detail = row.detail)
+                .trim_end()
+                .to_owned()
+        } else {
+            row.detail
+        };
+        let search = format!(
+            "{} {} {} {}",
+            row.profile,
+            row.model,
+            row.host,
+            if row.default { "[默认] default" } else { "" }
+        );
+        items.push(Choice {
+            key,
+            label,
+            note,
+            search,
+        });
     }
-    if current.is_none() && let (Some(profile), Some(model)) = (current_profile, current_model) {
+    if !current_found
+        && let (Some(profile), Some(model)) = (current_profile, current_model)
+    {
         let key = format!("@{profile}/{model}");
-        items.push((key.clone(), profile.to_owned()));
-        current = Some(key);
+        let note = crate::t!("[当前] {detail}", detail = "")
+            .trim_end()
+            .to_owned();
+        items.push(Choice {
+            key,
+            label: model.to_owned(),
+            note,
+            search: format!("{profile} {model}"),
+        });
     }
-    Picker::profiles(items, current.as_deref())
+    Picker {
+        kind: Pick::Profile,
+        query: String::new(),
+        subtitle,
+        items,
+    }
 }
 
 /// `/title on|off`: OSC 0 titles follow the status bar once switched on.
@@ -7036,10 +7129,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let mut picker =
                         Picker::setting("/agents", crate::t!("选择 Agent"), &["off"], current);
                     picker.items[0].label = "default".into();
-                    picker.items.push(Choice { label: "Schedule".into(), key: "schedule".into(), note: chat.engine.schedule_status() });
-                    picker.items.push(Choice { label: "Models".into(), key: "model".into(), note: crate::agent_routing::summary().unwrap_or_else(|_| "Invalid agent-routing.json".into()) });
+                    picker.items.push(Choice { label: "Schedule".into(), key: "schedule".into(), note: chat.engine.schedule_status(), ..Default::default() });
+                    picker.items.push(Choice { label: "Models".into(), key: "model".into(), note: crate::agent_routing::summary().unwrap_or_else(|_| "Invalid agent-routing.json".into()), ..Default::default() });
                     for (mode, limit) in [("auto", "4→16"), ("eco", "2"), ("balanced", "4"), ("performance", "8"), ("turbo", "16")] {
-                        picker.items.push(Choice { label: format!("Schedule · {mode}"), key: format!("schedule {mode}"), note: limit.into() });
+                        picker.items.push(Choice { label: format!("Schedule · {mode}"), key: format!("schedule {mode}"), note: limit.into(), ..Default::default() });
                     }
                     picker.items.extend(agents.into_iter().map(|agent| Choice {
                         note: if agent.name == current {
@@ -7049,6 +7142,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                         },
                         label: agent.name.clone(),
                         key: agent.name,
+                        ..Default::default()
                     }));
                     open_picker(&mut state, picker);
                 }
@@ -7071,6 +7165,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             },
                             label: path.clone(),
                             key: path,
+                            ..Default::default()
                         })
                         .collect();
                     if picker.items.is_empty() {
@@ -8969,15 +9064,31 @@ fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, 
         }
         (connect.hint(&entries, start + 1, end), "")
     } else if height > 0 {
-        draw_rows(
-            out,
-            &entries[start..end],
-            top,
-            state.selected - start,
-            color,
-            state.display_theme(),
-            width,
-        )?;
+        if let Some(picker) = &state.picker
+            && picker.kind == Pick::Profile
+        {
+            let col = profile_label_col(picker, width);
+            draw_profile_rows(
+                out,
+                &entries[start..end],
+                top,
+                state.selected - start,
+                col,
+                color,
+                state.display_theme(),
+                width,
+            )?;
+        } else {
+            draw_rows(
+                out,
+                &entries[start..end],
+                top,
+                state.selected - start,
+                color,
+                state.display_theme(),
+                width,
+            )?;
+        }
 
         if let Some(picker) = &state.picker {
             (
@@ -9231,7 +9342,7 @@ fn build_inline_plain_footer(
         color,
     );
 
-    let hint_plain = inline_hint_text(hint_label, hint_right, width, cfg!(windows));
+    let hint_plain = inline_hint_text(hint_label, hint_right, width, true);
     let hint_w = hint_plain.width();
     let hint = styled(&hint_plain, "2", color);
 
@@ -9428,25 +9539,39 @@ fn draw_input_row_inline(
     if height > 0 {
         let selected_idx = state.selected - start;
         let theme = state.display_theme();
-        for (offset, (name, description)) in entries[start..end].iter().enumerate() {
-            let selected = offset == selected_idx;
-            let label = if selected {
-                format!("[{name}]")
-            } else {
-                format!(" {name}")
-            };
-            queue!(out, Clear(ClearType::CurrentLine))?;
-            if selected && let Some(code) = theme.highlight(color) {
-                write!(out, "{code}")?;
+        if let Some(picker) = &state.picker
+            && picker.kind == Pick::Profile
+        {
+            let col = profile_label_col(picker, width);
+            for (offset, (name, description)) in entries[start..end].iter().enumerate() {
+                let selected = offset == selected_idx;
+                let (rendered, row_width) =
+                    format_profile_row(name, description, selected, col, color, theme, width);
+                queue!(out, Clear(ClearType::CurrentLine))?;
+                out.inline_row_widths.push(row_width);
+                write!(out, "{rendered}\r\n")?;
             }
-            let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
-            let row = clip(&row, width);
-            out.inline_row_widths.push(row.width());
-            write!(out, "{row}")?;
-            if selected && color {
-                write!(out, "\x1b[0m")?;
+        } else {
+            for (offset, (name, description)) in entries[start..end].iter().enumerate() {
+                let selected = offset == selected_idx;
+                let label = if selected {
+                    format!("[{name}]")
+                } else {
+                    format!(" {name}")
+                };
+                queue!(out, Clear(ClearType::CurrentLine))?;
+                if selected && let Some(code) = theme.highlight(color) {
+                    write!(out, "{code}")?;
+                }
+                let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
+                let row = clip(&row, width);
+                out.inline_row_widths.push(row.width());
+                write!(out, "{row}")?;
+                if selected && color {
+                    write!(out, "\x1b[0m")?;
+                }
+                write!(out, "\r\n")?;
             }
-            write!(out, "\r\n")?;
         }
     }
     let (hint, right) = if let Some(search) = &state.search {
@@ -10550,6 +10675,133 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
         out.held = false;
         repaint(out, state)
     }
+}
+
+fn clip_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_width - 1;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn profile_label_col(picker: &Picker, width: usize) -> usize {
+    let max_item = picker
+        .items
+        .iter()
+        .map(|item| safe(&item.label).replace(['\n', '\t'], " ").width())
+        .max()
+        .unwrap_or(16);
+    let upper = (width / 2).clamp(16, 36).min(width.saturating_sub(4));
+    max_item.clamp(16.min(upper), upper)
+}
+
+/// Codex-style row for `/model`: fixed `› ` cursor, aligned model column, dim secondary metadata,
+/// and red highlight for unavailable entries. Returns `(styled_row, visible_width)`.
+fn format_profile_row(
+    label: &str,
+    description: &str,
+    selected: bool,
+    label_col: usize,
+    color: bool,
+    theme: Theme,
+    width: usize,
+) -> (String, usize) {
+    let prefix = if selected { "› " } else { "  " };
+    let clean_label = safe(label).replace(['\n', '\t'], " ");
+    let clean_note = safe(description).replace(['\n', '\t'], " ");
+    if clean_note.is_empty() {
+        let full = clip_ellipsis(&format!("{prefix}{clean_label}"), width);
+        let vis_w = full.width();
+        let rendered = if selected && let Some(code) = theme.highlight(color) {
+            format!("{code}{full}\x1b[0m")
+        } else {
+            full
+        };
+        return (rendered, vis_w);
+    }
+    let avail_label = label_col.min(width.saturating_sub(2));
+    let shown_label = clip_ellipsis(&clean_label, avail_label);
+    let pad = avail_label.saturating_sub(shown_label.width()) + 2;
+    let left_vis = 2 + shown_label.width();
+    let rem = width.saturating_sub(left_vis + pad);
+    if rem == 0 {
+        let full = clip_ellipsis(&format!("{prefix}{clean_label}"), width);
+        let vis_w = full.width();
+        let rendered = if selected && let Some(code) = theme.highlight(color) {
+            format!("{code}{full}\x1b[0m")
+        } else {
+            full
+        };
+        return (rendered, vis_w);
+    }
+    let shown_note = clip_ellipsis(&clean_note, rem);
+    let vis_w = left_vis + pad + shown_note.width();
+    if !color {
+        return (
+            format!("{prefix}{shown_label}{}{shown_note}", " ".repeat(pad)),
+            vis_w,
+        );
+    }
+    let left_part = if selected && let Some(code) = theme.highlight(true) {
+        format!("{code}{prefix}{shown_label}\x1b[0m")
+    } else {
+        format!("{prefix}{shown_label}")
+    };
+    let note_style = if shown_note.contains('✗') {
+        "\x1b[31m"
+    } else {
+        "\x1b[2m"
+    };
+    (
+        format!("{left_part}{}{note_style}{shown_note}\x1b[0m", " ".repeat(pad)),
+        vis_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_profile_rows(
+    out: &mut impl Write,
+    entries: &[(impl AsRef<str>, impl AsRef<str>)],
+    top: u16,
+    selected: usize,
+    label_col: usize,
+    color: bool,
+    theme: Theme,
+    width: usize,
+) -> io::Result<()> {
+    for (offset, (label, description)) in entries.iter().enumerate() {
+        let selected_row = offset == selected;
+        let (rendered, _) = format_profile_row(
+            label.as_ref(),
+            description.as_ref(),
+            selected_row,
+            label_col,
+            color,
+            theme,
+            width,
+        );
+        queue!(out, cursor::MoveTo(0, top + offset as u16))?;
+        write!(out, "{rendered}")?;
+    }
+    Ok(())
 }
 
 fn row_text(label: &str, description: &str) -> String {
@@ -12546,6 +12798,158 @@ mod tests {
         picker = Picker::models(&["Model".into(), "model".into()]);
         picker.insert("model");
         assert_eq!(picker.chosen(0).unwrap().key, "model");
+    }
+
+    #[test]
+    fn codex_profile_picker_keeps_hidden_host_searchable_and_renders_aligned_rows() {
+        let picker = profile_picker(
+            vec![
+                crate::profiles::ModelChoice {
+                    key: "business-gpt-6-astra".into(),
+                    profile: "business-gpt-6-astra".into(),
+                    model: "business-gpt-6-astra".into(),
+                    display: "business-gpt-6-astra".into(),
+                    detail: String::new(),
+                    host: "tsen.ai-union.club".into(),
+                    ready: true,
+                    ..Default::default()
+                },
+                crate::profiles::ModelChoice {
+                    key: "custom".into(),
+                    profile: "custom".into(),
+                    model: "staff-gpt-6.3-astra".into(),
+                    display: "custom".into(),
+                    detail: "→ staff-gpt-6.3-astra".into(),
+                    host: "tsen.ai-union.club".into(),
+                    ready: true,
+                    ..Default::default()
+                },
+                crate::profiles::ModelChoice {
+                    key: "legacy".into(),
+                    profile: "legacy".into(),
+                    model: "legacy".into(),
+                    display: "legacy".into(),
+                    detail: "✗ 不可用".into(),
+                    host: "tsen.ai-union.club".into(),
+                    ready: false,
+                    ..Default::default()
+                },
+            ],
+            Some("business-gpt-6-astra"),
+            Some("business-gpt-6-astra"),
+        );
+        // Single-host subtitle appears in the header hint, not repeated per row.
+        let entries = picker.entries();
+        assert_eq!(entries[0], ("business-gpt-6-astra".into(), "[当前]".into()));
+        assert_eq!(entries[1], ("custom".into(), "→ staff-gpt-6.3-astra".into()));
+        assert_eq!(entries[2], ("legacy".into(), "✗ 不可用".into()));
+        assert!(
+            picker
+                .hint(&entries, 1, 3, 3, 0)
+                .contains("选择模型 · tsen.ai-union.club"),
+            "{}",
+            picker.hint(&entries, 1, 3, 3, 0)
+        );
+        // Hidden host and model remain searchable.
+        let mut s = State {
+            picker: Some(picker),
+            ..State::default()
+        };
+        s.insert("tsen.ai-union.club");
+        assert_eq!(s.entries().len(), 3);
+        s.picker.as_mut().unwrap().query.clear();
+        s.insert("staff-gpt-6.3");
+        assert_eq!(s.entries().len(), 1);
+        assert_eq!(s.entries()[0].0, "custom");
+
+        // Codex-style fixed `› ` cursor, aligned columns, dim/red styling, no `[name]` wrapper.
+        let col = profile_label_col(s.picker.as_ref().unwrap(), 80);
+        let (row_sel, _) = format_profile_row(
+            "business-gpt-6-astra",
+            "[当前]",
+            true,
+            col,
+            true,
+            Theme::Default,
+            80,
+        );
+        let (row_err, _) = format_profile_row(
+            "legacy",
+            "✗ 不可用",
+            false,
+            col,
+            true,
+            Theme::Default,
+            80,
+        );
+        assert!(row_sel.contains("› business-gpt-6-astra"), "{row_sel:?}");
+        assert!(!row_sel.contains("[business-gpt-6-astra]"), "{row_sel:?}");
+        assert!(row_sel.contains("\x1b[2m[当前]\x1b[0m"), "{row_sel:?}");
+        assert!(row_err.contains("  legacy"), "{row_err:?}");
+        assert!(row_err.contains("\x1b[31m✗ 不可用\x1b[0m"), "{row_err:?}");
+        // Plain-text column alignment check: note starts at the exact same display column.
+        let (plain_a, _) = format_profile_row("business-gpt-6-astra", "[当前]", true, col, false, Theme::Default, 80);
+        let (plain_b, _) = format_profile_row("custom", "→ staff-gpt-6.3-astra", false, col, false, Theme::Default, 80);
+        let col_a = plain_a[..plain_a.find("[当前]").unwrap()].width();
+        let col_b = plain_b[..plain_b.find("→").unwrap()].width();
+        assert_eq!(
+            col_a, col_b,
+            "columns must align:\n{plain_a}\n{plain_b}"
+        );
+    }
+
+    #[test]
+    fn tool_headers_and_user_lines_emit_full_reflowable_lines_without_width_clipping() {
+        let mut out = Screen::new(Vec::<u8>::new(), false);
+        out.width = 48;
+        out.expanded = true;
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        let long_cmd = format!("Shell set -eo pipefail; {}", "echo arg_segment; ".repeat(20));
+        reply.update(
+            &mut out,
+            Update::Thinking("**Planning Go MCP**".into()),
+            &mut status,
+        ).unwrap();
+        reply.update(
+            &mut out,
+            Update::Thinking("**Designing client**".into()),
+            &mut status,
+        ).unwrap();
+        reply.update(
+            &mut out,
+            Update::Thought(std::time::Duration::from_secs(1)),
+            &mut status,
+        ).unwrap();
+        reply.update(
+            &mut out,
+            Update::ToolStart {
+                call_id: Some("c1".into()),
+                name: "shell".into(),
+                title: long_cmd.clone(),
+            },
+            &mut status,
+        ).unwrap();
+        reply.update(
+            &mut out,
+            Update::ToolEnd {
+                call_id: Some("c1".into()),
+                name: "shell".into(),
+                summary: "exit 1 · very long summary detail that must stay complete across resizes".into(),
+                status: crate::progress::ToolStatus::Failed,
+                ok: false,
+                elapsed: std::time::Duration::from_millis(25),
+                preview: vec!["error preview line exceeding narrow 48-column terminal width completely".into()],
+            },
+            &mut status,
+        ).unwrap();
+        user_line(&mut out, "这是一条很长的用户输入消息，用来验证不会被旧终端宽度硬拆行导致缩放错乱。").unwrap();
+        let rendered = String::from_utf8(out.writer).unwrap();
+        assert!(rendered.contains(&long_cmd), "tool header was clipped:\n{rendered}");
+        assert!(rendered.contains("must stay complete across resizes"), "summary was clipped:\n{rendered}");
+        assert!(rendered.contains("exceeding narrow 48-column terminal width completely"), "preview was clipped:\n{rendered}");
+        assert!(rendered.contains("**Planning Go MCP**\r\n**Designing client**") || rendered.contains("**Planning Go MCP**\n**Designing client**"), "headings glued:\n{rendered}");
+        assert!(rendered.contains("这是一条很长的用户输入消息，用来验证不会被旧终端宽度硬拆行导致缩放错乱。"), "user_line was hard-split:\n{rendered}");
     }
 
     #[test]

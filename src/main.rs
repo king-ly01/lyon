@@ -1265,7 +1265,15 @@ fn run() -> Result<()> {
             println!("(no configured profiles or cached models; run /connect to add a provider)");
         } else {
             for row in choices {
-                println!("{}\t({})\t{}", row.display, row.key, row.detail);
+                if row.detail.is_empty() {
+                    if row.host.is_empty() {
+                        println!("{}\t({})", row.display, row.key);
+                    } else {
+                        println!("{}\t({})\t{}", row.display, row.key, row.host);
+                    }
+                } else {
+                    println!("{}\t({})\t{}", row.display, row.key, row.detail);
+                }
             }
         }
         return Ok(());
