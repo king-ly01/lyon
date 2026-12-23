@@ -4,19 +4,9 @@
 //! shown exactly as written, so the default (`ZhCn`) remains byte-identical and a
 //! missing translation degrades to the source instead of an error.
 
-mod ar;
-mod de;
-mod en;
-mod es;
-mod fr;
-mod hi;
-mod ja;
-mod ko;
-mod pt;
-mod ru;
-mod zh_tw;
-
 use std::{
+    collections::HashMap,
+    sync::OnceLock,
     fmt::Display,
     io::Read,
     path::{Path, PathBuf},
@@ -25,94 +15,44 @@ use std::{
 
 use crate::Result;
 
-/// One of the 12 interface languages, in menu order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lang {
-    ZhCn,
-    ZhTw,
-    En,
-    Ja,
-    Ko,
-    Es,
-    Fr,
-    De,
-    Pt,
-    Ru,
-    Ar,
-    Hi,
+// One declaration keeps the enum discriminants, menu and catalog columns in sync.
+macro_rules! languages {
+    ($($id:ident, $code:literal, $native:literal, $english:literal;)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Lang { $($id,)* }
+
+        pub const ALL: [Lang; 12] = [$(Lang::$id,)*];
+
+        impl Lang {
+            pub const fn code(self) -> &'static str {
+                match self { $(Self::$id => $code,)* }
+            }
+            pub const fn native_name(self) -> &'static str {
+                match self { $(Self::$id => $native,)* }
+            }
+            pub const fn english_name(self) -> &'static str {
+                match self { $(Self::$id => $english,)* }
+            }
+        }
+    };
 }
 
-/// Every language in menu order.
-pub const ALL: [Lang; 12] = [
-    Lang::ZhCn,
-    Lang::ZhTw,
-    Lang::En,
-    Lang::Ja,
-    Lang::Ko,
-    Lang::Es,
-    Lang::Fr,
-    Lang::De,
-    Lang::Pt,
-    Lang::Ru,
-    Lang::Ar,
-    Lang::Hi,
-];
+languages! {
+    ZhCn, "zh-CN", "简体中文", "Simplified Chinese";
+    ZhTw, "zh-TW", "繁體中文", "Traditional Chinese";
+    En, "en", "English", "English";
+    Ja, "ja", "日本語", "Japanese";
+    Ko, "ko", "한국어", "Korean";
+    Es, "es", "Español", "Spanish";
+    Fr, "fr", "Français", "French";
+    De, "de", "Deutsch", "German";
+    Pt, "pt", "Português", "Portuguese";
+    Ru, "ru", "Русский", "Russian";
+    Ar, "ar", "العربية", "Arabic";
+    Hi, "hi", "हिन्दी", "Hindi";
+}
 
 impl Lang {
-    /// The BCP-47-style code stored on disk and accepted by `/language <code>`.
-    pub const fn code(self) -> &'static str {
-        match self {
-            Lang::ZhCn => "zh-CN",
-            Lang::ZhTw => "zh-TW",
-            Lang::En => "en",
-            Lang::Ja => "ja",
-            Lang::Ko => "ko",
-            Lang::Es => "es",
-            Lang::Fr => "fr",
-            Lang::De => "de",
-            Lang::Pt => "pt",
-            Lang::Ru => "ru",
-            Lang::Ar => "ar",
-            Lang::Hi => "hi",
-        }
-    }
-
-    /// The endonym shown in the menu, one line.
-    pub const fn native_name(self) -> &'static str {
-        match self {
-            Lang::ZhCn => "简体中文",
-            Lang::ZhTw => "繁體中文",
-            Lang::En => "English",
-            Lang::Ja => "日本語",
-            Lang::Ko => "한국어",
-            Lang::Es => "Español",
-            Lang::Fr => "Français",
-            Lang::De => "Deutsch",
-            Lang::Pt => "Português",
-            Lang::Ru => "Русский",
-            Lang::Ar => "العربية",
-            Lang::Hi => "हिन्दी",
-        }
-    }
-
-    /// The English name for the language, shown after the endonym.
-    pub const fn english_name(self) -> &'static str {
-        match self {
-            Lang::ZhCn => "Simplified Chinese",
-            Lang::ZhTw => "Traditional Chinese",
-            Lang::En => "English",
-            Lang::Ja => "Japanese",
-            Lang::Ko => "Korean",
-            Lang::Es => "Spanish",
-            Lang::Fr => "French",
-            Lang::De => "German",
-            Lang::Pt => "Portuguese",
-            Lang::Ru => "Russian",
-            Lang::Ar => "Arabic",
-            Lang::Hi => "Hindi",
-        }
-    }
-
     /// `"zh-CN · 简体中文 (Simplified Chinese)"`.
     pub fn label(self) -> String {
         format!(
@@ -162,41 +102,40 @@ pub fn set(lang: Lang) {
     CURRENT.store(index as u8, Ordering::Relaxed);
 }
 
-fn table(lang: Lang) -> &'static [Row] {
-    match lang {
-        Lang::ZhCn => &[],
-        Lang::ZhTw => zh_tw::ZH_TW,
-        Lang::En => en::EN,
-        Lang::Ja => ja::JA,
-        Lang::Ko => ko::KO,
-        Lang::Es => es::ES,
-        Lang::Fr => fr::FR,
-        Lang::De => de::DE,
-        Lang::Pt => pt::PT,
-        Lang::Ru => ru::RU,
-        Lang::Ar => ar::AR,
-        Lang::Hi => hi::HI,
+fn catalog() -> String {
+    let mut tsv = String::new();
+    let data = include_bytes!("i18n/catalog.tsv.gz");
+    flate2::read::GzDecoder::new(&data[..]).read_to_string(&mut tsv).expect("embedded catalog");
+    tsv
+}
+
+fn unescape(field: &str) -> String {
+    if field.contains('\\') {
+        serde_json::from_str(&format!("\"{field}\"")).expect("catalog escape")
+    } else {
+        field.to_owned()
     }
 }
 
-/// The per-language lookup: the source for `ZhCn`, otherwise the table's value for
-/// a row whose key matches `source`, or `source` itself when there is no row.
 pub fn lookup(lang: Lang, source: &str) -> &str {
-    let rows = table(lang);
-    match rows.binary_search_by(|row| row.0.cmp(source)) {
-        Ok(index) => rows[index].1,
-        Err(_) => source,
-    }
+    static TABLES: [OnceLock<HashMap<String, String>>; ALL.len()] = [const { OnceLock::new() }; ALL.len()];
+    if lang == Lang::ZhCn { return source; }
+    let col = lang as usize;
+    let rows = TABLES[col].get_or_init(|| {
+        catalog().lines().skip(1).filter_map(|line| {
+            let mut fields = line.split('\t');
+            let key = fields.next()?;
+            let val = fields.nth(col - 1)?;
+            (!val.is_empty()).then(|| (unescape(key), unescape(val)))
+        }).collect()
+    });
+    rows.get(source).map_or(source, String::as_str)
 }
 
 /// [`lookup`] in the current language.
 pub fn text(source: &str) -> &str {
     lookup(current(), source)
 }
-
-/// A translated template string: source text in one column, its translation in
-/// the language the table speaks in the other.
-pub type Row = (&'static str, &'static str);
 
 /// Renders the translated form of `source`, filling `{}`/`{0}`… from `positional`
 /// and `{name}` from `named`. `{{` and `}}` are literal braces; a missing value or
@@ -409,7 +348,12 @@ mod tests {
 
     #[test]
     fn every_table_is_sorted_has_the_shared_key_list_and_matching_placeholders() {
-        let reference: Vec<&str> = zh_tw::ZH_TW.iter().map(|row| row.0).collect();
+        let data = catalog();
+        let mut lines = data.lines();
+        assert_eq!(lines.next(), Some("zh-CN\tzh-TW\ten\tja\tko\tes\tfr\tde\tpt\tru\tar\thi"));
+        let matrix: Vec<Vec<_>> = lines.map(|l| l.split('\t').map(unescape).collect()).collect();
+        assert!(matrix.iter().all(|row| row.len() == ALL.len()));
+        let reference: Vec<_> = matrix.iter().map(|r| r[0].as_str()).collect();
         for key in [
             "发现新版本 Lyon v{}（当前 v{}）",
             "包含重要修复",
@@ -426,19 +370,14 @@ mod tests {
                 "missing update translation: {key}"
             );
         }
-        for (lang, rows) in [
-            ("zh_tw", zh_tw::ZH_TW),
-            ("en", en::EN),
-            ("ja", ja::JA),
-            ("ko", ko::KO),
-            ("es", es::ES),
-            ("fr", fr::FR),
-            ("de", de::DE),
-            ("pt", pt::PT),
-            ("ru", ru::RU),
-            ("ar", ar::AR),
-            ("hi", hi::HI),
-        ] {
+        for (col, language) in ALL.into_iter().enumerate() {
+            let lang = language.code();
+            let rows: Vec<_> = matrix.iter().map(|r| {
+                let key = r[0].as_str();
+                let value = lookup(language, key);
+                assert_eq!(value.as_bytes(), r[col].as_bytes(), "{lang} {key}");
+                (key, value)
+            }).collect();
             let keys: Vec<&str> = rows.iter().map(|row| row.0).collect();
             for key in [
                 "复制原文：/copy [last|code|thinking|all|N|file [N]]",

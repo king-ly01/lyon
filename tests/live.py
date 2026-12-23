@@ -207,7 +207,7 @@ def check_alternate(binary, server, root, env):
         # Alternate full-screen mode enables SGR mouse capture for autonomous drag
         # selection, auto-copy, and wheel scroll unless LYON_RUST_MOUSE=0.
         assert b'\x1b[?1000h' in s.raw, 'alternate mode enables autonomous mouse selection and wheel'
-        s.send('/copy-mode off\r', '经典边框')
+        s.send('/copy-mode off\r', '完整复制排版：开')
         assert b'\x1b[?1000h' in s.raw, 'the wheel needs the mouse outside menus'
         ask = lambda keys: s.send(keys, '需要授权：')  # noqa: E731
 
@@ -735,12 +735,13 @@ def check(binary, server):
         check_update(binary, root, env)
 
 
-with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
-    server.requests = []
-    server.gates = {}
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        check(str(Path(sys.argv[1]).resolve(strict=True)), server)
-    finally:
-        server.shutdown()
-print('PTY live terminal passed')
+if __name__ == '__main__':
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
+        server.requests = []
+        server.gates = {}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            check(str(Path(sys.argv[1]).resolve(strict=True)), server)
+        finally:
+            server.shutdown()
+    print('PTY live terminal passed')

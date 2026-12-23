@@ -126,12 +126,15 @@ impl Credentials {
 pub(crate) struct Signed {
     pub headers: header::HeaderMap,
     /// Lowercase hex SHA-256 of the exact payload bytes.
+    #[cfg(test)]
     pub payload_hash: String,
     /// Lowercase hex SHA-256 of the canonical request.
+    #[cfg(test)]
     pub canonical_hash: String,
     /// The lowercase hex signature, as it appears in `Authorization`.
     pub signature: String,
     /// `YYYYMMDD'T'HHMMSS'Z'`, the `X-Amz-Date` that was signed.
+    #[cfg(test)]
     pub date: String,
 }
 
@@ -210,9 +213,12 @@ pub(crate) fn sign(
     headers.insert(header::AUTHORIZATION, value(&authorization, true)?);
     Ok(Signed {
         headers,
+        #[cfg(test)]
         payload_hash,
+        #[cfg(test)]
         canonical_hash,
         signature,
+        #[cfg(test)]
         date: amz_date,
     })
 }

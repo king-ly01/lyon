@@ -87,72 +87,44 @@ impl Browser {
     pub async fn text(&self, selector: Option<&str>) -> crate::Result<String> {
         let mut guard = self.session.lock().await;
         let session = ensure_session(&mut guard).await?;
-        match session.text(selector).await {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                if session.broken {
-                    *guard = None;
-                }
-                Err(err)
-            }
-        }
+        let result = session.text(selector).await;
+        checked_result(&mut guard, result)
     }
 
     pub async fn click(&self, selector: &str) -> crate::Result<String> {
         let mut guard = self.session.lock().await;
         let session = ensure_session(&mut guard).await?;
-        match session.click(selector).await {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                if session.broken {
-                    *guard = None;
-                }
-                Err(err)
-            }
-        }
+        let result = session.click(selector).await;
+        checked_result(&mut guard, result)
     }
 
     pub async fn type_text(&self, selector: &str, text: &str) -> crate::Result<String> {
         let mut guard = self.session.lock().await;
         let session = ensure_session(&mut guard).await?;
-        match session.type_text(selector, text).await {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                if session.broken {
-                    *guard = None;
-                }
-                Err(err)
-            }
-        }
+        let result = session.type_text(selector, text).await;
+        checked_result(&mut guard, result)
     }
 
     pub async fn eval(&self, js: &str) -> crate::Result<String> {
         let mut guard = self.session.lock().await;
         let session = ensure_session(&mut guard).await?;
-        match session.eval(js).await {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                if session.broken {
-                    *guard = None;
-                }
-                Err(err)
-            }
-        }
+        let result = session.eval(js).await;
+        checked_result(&mut guard, result)
     }
 
     pub async fn screenshot_png(&self) -> crate::Result<Vec<u8>> {
         let mut guard = self.session.lock().await;
         let session = ensure_session(&mut guard).await?;
-        match session.screenshot_png().await {
-            Ok(bytes) => Ok(bytes),
-            Err(err) => {
-                if session.broken {
-                    *guard = None;
-                }
-                Err(err)
-            }
-        }
+        let result = session.screenshot_png().await;
+        checked_result(&mut guard, result)
     }
+}
+
+fn checked_result<T>(slot: &mut Option<BrowserSession>, result: crate::Result<T>) -> crate::Result<T> {
+    if result.is_err() && slot.as_ref().is_some_and(|s| s.broken) {
+        *slot = None;
+    }
+    result
 }
 
 async fn ensure_session(slot: &mut Option<BrowserSession>) -> crate::Result<&mut BrowserSession> {

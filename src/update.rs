@@ -678,6 +678,7 @@ fn unique_previous(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
+#[cfg(windows)]
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let delays = [100u64, 200, 400, 800, 1000];
     let mut last_err = None;
@@ -975,8 +976,27 @@ mod tests {
             std::process::id(),
             crate::platform::serial()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    // These tests install a full copy of the test executable, even in debug builds.
+    struct InstallDir(PathBuf);
+
+    impl Drop for InstallDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn install_fixture_removes_its_files_on_drop() {
+        let path = scratch();
+        {
+            let dir = InstallDir(path.clone());
+            fs::write(dir.0.join("lyon"), b"installed").unwrap();
+        }
+        assert!(!path.try_exists().unwrap());
     }
 
     /// The PATH hint is only shown for a directory missing from the user `Path`.
@@ -991,17 +1011,18 @@ mod tests {
     /// `install` replaces an older file in place and leaves nothing else behind.
     #[test]
     fn install_replaces_stale_file_and_leaves_no_temp_files() {
-        let dir: PathBuf = scratch();
+        let fixture = InstallDir(scratch());
+        let dir = fixture.0.as_path();
         let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
         let exe = dir.join(name);
         fs::write(&exe, b"old").unwrap();
-        let first = install(&dir).unwrap();
+        let first = install(dir).unwrap();
         assert!(first.contains(&exe.display().to_string()));
         let installed = fs::read(&exe).unwrap();
         assert!(!installed.is_empty() && installed != b"old");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        assert_eq!(install(&dir).unwrap(), first);
-        let mut entries = fs::read_dir(&dir).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert_eq!(install(dir).unwrap(), first);
+        let mut entries = fs::read_dir(dir).unwrap();
         assert_eq!(entries.next().unwrap().unwrap().file_name(), name.as_ref() as &std::ffi::OsStr);
         assert!(entries.next().is_none());
     }
@@ -1009,7 +1030,8 @@ mod tests {
     /// A `--dir` ending in a separator still resolves to a directory.
     #[test]
     fn install_accepts_trailing_separator() {
-        let dir: PathBuf = scratch();
+        let fixture = InstallDir(scratch());
+        let dir = fixture.0.as_path();
         let mut text = dir.display().to_string();
         text.push(std::path::MAIN_SEPARATOR);
         let _ = install(Path::new(&text)).unwrap();

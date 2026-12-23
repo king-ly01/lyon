@@ -151,23 +151,25 @@ def run(root, server):
     try:
         tm('new-session', '-d', '-x', '85', '-y', '38', shlex.join([*args, 'alternate']))
         wait('就绪')
-        # Tool frames and thinking rails here are the classic layout.
+        # An old setting must keep using the modern layout.
         send('/copy-mode off')
-        wait('经典边框')
+        wait('完整复制排版：开')
+        send('/verbose')
+        wait('工具详情：展开')
         tm('pipe-pane', 'cat > wire')
         send('inspect')
-        wait('  │ 先检查文件内容。', '  │ 最后让子任务复核结果', '保留这次检查的失败记录。',
-             '准备运行检查。', '思考中', absent=['● Read'])
+        wait('思考中', absent=['● Read'])
         server.resume.set()
         status = wait('调用工具: Shell', '排队 0', 'Ctrl+C 取消').splitlines()[-1]
         wait('调用工具: Shell', absent=[status])
         wait('回复中', '检查结果')
         server.finish.set()
-        frame = wait('FINAL_OK', '就绪', '▾ Thinking · ', '┌─ Read notes.md', '4 lines',
-                     '┌─ Grep', '4 matches', 'exit 0 · 1 line stdout · 1 line stderr [ ✓ · ',
-                     'exit 7 · no output [ ✗ · ', '┌─ Subagent #1:', '╰─ Subagent #1 · completed', '通过  notes.md',
+        frame = wait('先检查文件内容。', '最后让子任务复核结果', '保留这次检查的失败记录。',
+                     '准备运行检查。', 'FINAL_OK', '就绪', '▾ 思考过程 · ', '● Read notes.md', '4 lines',
+                     '● Grep', '4 matches', 'exit 0 · 1 line stdout · 1 line stderr [ ✓ · ',
+                     'exit 7 · no output [ ✗ · ', '● Subagent #1:', '  Subagent #1 · completed', '通过 notes.md',
                      absent=['notes.md:4: check 4', '第二行不预览'])
-        assert re.search(r'▾ Thinking · \d+\.\ds', frame)
+        assert re.search(r'▾ 思考过程 · \d+\.\ds', frame)
         if len(sys.argv) > 2:
             Path(sys.argv[2]).write_text(frame)
         send('/copy')
@@ -190,7 +192,7 @@ def run(root, server):
         send('/thinking off')
         wait('thinking off')
         send('hidden')
-        wait('▸ Thinking · ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
+        wait('▸ 思考过程 · ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
         send('deny')
         wait('需要授权')
         tm('send-keys', 'n')
@@ -200,8 +202,8 @@ def run(root, server):
         send('/clear')
         wait('就绪', absent=['FINAL_OK'])
         send('silent')
-        silent = wait('▸ Thinking · ', 'FINAL_OK', '就绪')
-        assert silent.index('▸ Thinking · ') < silent.index('检查结果')
+        silent = wait('▸ 思考过程 · ', 'FINAL_OK', '就绪')
+        assert silent.index('▸ 思考过程 · ') < silent.index('检查结果')
         tm('new-window', '-n', 'plain', shlex.join(['env', 'NO_COLOR=1', *args]))
         tm('resize-window', '-x', '25', '-y', '9')
         wait('›')

@@ -2,6 +2,7 @@ import fcntl
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import pty
 import select
@@ -218,8 +219,8 @@ def check(binary, server, mode):
             send('', '› ')
             send('/connect\r', 'OpenAI')
             send('\x1b', '就绪')
-            # The frames this run checks are the classic ones; clean copy has its own below.
-            send('/copy-mode off\r', '经典边框')
+            # Legacy setting still accepts the unified layout.
+            send('/copy-mode off\r', '完整复制排版：开')
             def startup_model(*args):
                 clean = {k: v for k, v in env.items() if k not in ('LYON_RUST_MODEL', 'LYON_RUST_BASE_URL')}
                 output = subprocess.check_output([binary, '--runtime-info', *args], env=clean, cwd=root, timeout=10)
@@ -246,7 +247,7 @@ def check(binary, server, mode):
             send('/forget persistent-note\r', 'plan 模式禁止修改记忆')
             send('/thinking off\r', 'thinking off ·')
             out = send('probe\r', None)
-            assert 'THOUGHT_PROBE' not in out and '▸ Thinking · ' in out and 'ANSWER_probe' in out
+            assert 'THOUGHT_PROBE' not in out and '▸ 思考过程 · ' in out and 'ANSWER_probe' in out
             req = server.requests[-1]
             assert req['model'] == 'beta' and req['reasoning_effort'] == 'high'
             assert json.loads((config / 'profiles.json').read_text())['profiles']['beta']['effort'] == 'high'
@@ -334,10 +335,11 @@ def check(binary, server, mode):
             assert '## user\n\nblocking\n\n## assistant\n\n[已取消]' in text, text
             send('/cd other\r', '工作目录：')
             send('/read note\r', 'NEW_ROOT')
+            send('/verbose\r', '工具详情：展开')
             out = send('read-probe\r', None)
-            assert all(x in out for x in ('┌─ Read note', '╰─ Read note', '[ ✓ ·', 'ANSWER_1: NEW_ROOT')), out[-1200:]
+            assert all(x in re.sub(r'\x1b\[[0-9;]*m', '', out) for x in ('● Read note', '  Read note', '[ ✓ ·', 'ANSWER_1: NEW_ROOT')), out[-1200:]
             out = send('recall-probe\r', None)
-            assert 'ANSWER_1: persistent-note' not in out and '╰─ Recall memory' in out and '[ ✓ ·' in out
+            assert 'ANSWER_1: persistent-note' not in out and '  Recall memory' in out and '[ ✓ ·' in out
             mock = root / 'mock.py'
             mock.write_text('''import json, sys, subprocess, time
 from pathlib import Path

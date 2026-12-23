@@ -222,7 +222,7 @@ impl Layout {
                             && !s.trim_start().starts_with(['#', '|', '>', '~', '-'])))
                         && !s.contains(['`', '*', '[']))
                 {
-                    out.push_str(&s.replace('\t', "    "));
+                    out.push_str(&s.replace('\t', "  "));
                     self.streamed |= !s.is_empty();
                     self.pending.drain(..s.len());
                 }
@@ -360,8 +360,7 @@ impl Layout {
     }
 
     fn rule(&self, width: usize, tag: &str) -> String {
-        let cap = if tag.is_empty() { 40 } else { 40 };
-        let n = width.saturating_sub(1).min(cap);
+        let n = width.saturating_sub(1).min(40);
         if n < 3 {
             return String::new();
         }
@@ -391,7 +390,7 @@ impl Layout {
 
     fn emit(&mut self, out: &mut String, width: usize, eol: bool) {
         let line = std::mem::take(&mut self.pending);
-        let line = line.trim_end_matches([' ', '\t']).replace('\t', "    ");
+        let line = line.trim_end_matches([' ', '\t']).replace('\t', "  ");
         let s = line.as_str();
         let streamed = std::mem::take(&mut self.streamed);
         if self.plain {
@@ -444,7 +443,7 @@ impl Layout {
                         inline(out, rest, self.color);
                     }
                 } else {
-                    if self.color {
+                    if self.color && !q.is_empty() {
                         *out += &paint("▎ ", 1, true);
                     }
                     let rendered = inline_str(q, self.color);

@@ -12,7 +12,7 @@ use std::fmt;
 
 /// The smallest frame that holds a prelude and its message CRC, and the largest
 /// one ever buffered: both checked before a byte of body is kept.
-pub(super) const FRAME_MIN: usize = 16;
+pub(super) const FRAME_MIN: usize = PRELUDE + TRAILER;
 pub(super) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(super) const HEADERS_LIMIT: usize = 128 * 1024;
 /// Total length, headers length and the prelude CRC: 12 bytes, CRC included.
@@ -144,7 +144,7 @@ impl EventStream {
         }
         // Payload = total - prelude (12, CRC included) - headers - message CRC (4).
         if total
-            .checked_sub(PRELUDE + headers_len + TRAILER)
+            .checked_sub(FRAME_MIN + headers_len)
             .is_none()
         {
             return Some(Err(framing("model stream frame out of bounds")));

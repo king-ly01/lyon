@@ -113,7 +113,7 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  let mut out=format!("{}{}{}\n",rail("╭─ "),paint(&title,3,color),rail(&format!(" {}╮","─".repeat(n-5-title.width()))));
  let mut row=|art:&str,body:&str,ready:bool|{
  let room=n-2-art.width()-if ready{8}else{0};
- let body=clip(body,room);
+ let body=middle(body,room);
  out+=&rail("│");
  for (x,c) in art.chars().enumerate(){
  if c==' '{out.push(c);continue}
@@ -125,7 +125,7 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  }
  out+=&tint(&c.to_string(),p,color);
  }
- out+=body;out+=&" ".repeat(room-body.width());
+ out+=&body;out+=&" ".repeat(room-body.width());
  if ready{out+=&paint("● ready ",7,color)}
  out+=&rail("│\n");
  };
@@ -141,7 +141,13 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
  row(&format!("{:18}",b.0),&b.1,a==4)
  }
  }else{
- for (a,b) in edge.iter().zip(["AI Coding Agent".into(),model,middle(&path,26),mode,String::new()]){row(a,&format!("     {b}"),false)}
+ let room=n-7-edge[0].width();
+ let (info,rest)=if mode.width()<=room{(mode.as_str(),"")}else{
+ mode.rsplit_once(" · ").unwrap_or((&mode,""))
+ };
+ let info=info.to_owned();
+ let rest=rest.to_owned();
+ for (a,b) in edge.iter().zip(["AI Coding Agent".into(),model,path,info,rest]){row(a,&format!("     {}",middle(&b,room)),false)}
  }
  row("","",false);if !sigil{row("",&format!("   /model  {}     /resume  {}", crate::t!("选择模型"), crate::t!("恢复会话")),true)}
  }
@@ -173,136 +179,21 @@ fn highlight(s:&str,lang:&str,color:bool)->String{
 /// The columns markdown has at terminal width `w`: two short of the edge, so a
 /// block's frame never touches the margin and a 160-column window wraps at 158.
  pub fn cols(w:usize)->usize{w.saturating_sub(2).max(1)}
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyMode { #[default] Clean, Classic }
-
 mod clean;
 pub use clean::last_code;
 
 #[derive(Default)]
-pub struct Markdown{
- pub mode: CopyMode,
- clean: clean::Layout,
- pending:String,streamed_line:bool,lang:Option<String>,table:Vec<Vec<String>>,heading:usize,callout:Option<(String,usize)>,color:bool,pub density:Density
+pub struct Markdown {
+    clean: clean::Layout,
+    pub density: Density,
 }
-impl Markdown{
- pub fn push(&mut self,text:&str,color:bool,width:usize)->String{
- let text=crate::clean(text);
- if self.mode==CopyMode::Clean{return self.clean.push(&text,width,color,self.density)}
- if self.density.effective(width)==Density::Plain{return text}
- self.color=color;
- let mut out=String::new();
- for part in text.split_inclusive('\n'){
- self.pending.push_str(part.trim_end_matches('\n'));
- if part.ends_with('\n'){
-  let line=std::mem::take(&mut self.pending);
-  if self.streamed_line{self.streamed_line=false;inline(&mut out,&line.replace('\t',"    "),color);out.push('\n');}
-  else{self.emit(&mut out,&line.replace('\t',"    "),width)}
- }else if self.lang.is_none()&&self.table.is_empty(){
-  let trimmed=self.pending.trim_start();
-  let is_block=trimmed.is_empty()||trimmed.starts_with('#')||trimmed.starts_with('|')||trimmed.starts_with('`')||trimmed.starts_with('>')||trimmed.starts_with('-')||trimmed.starts_with('*')||trimmed.starts_with('+')||trimmed.chars().next().is_some_and(|c|c.is_ascii_digit());
-  let has_inline=self.pending.contains('`')||self.pending.contains('*')||self.pending.contains('[');
-  if (self.streamed_line&&!has_inline)||(!is_block&&!has_inline&&self.pending.len()>=8){
-   let chunk=std::mem::take(&mut self.pending);
-   out.push_str(&chunk.replace('\t',"    "));
-   self.streamed_line=true;
-  }
- }
- }
- out
- }
- pub fn finish(&mut self,width:usize)->String{
- if self.mode==CopyMode::Clean{return std::mem::take(&mut self.clean).finish(width)}
- let mut out=String::new();
- if !self.pending.is_empty(){let s=std::mem::take(&mut self.pending);if self.streamed_line{inline(&mut out,&s.replace('\t',"    "),self.color);}else{self.emit(&mut out,&s.replace('\t',"    "),width)}}
- self.flush(&mut out,width);
- if self.lang.is_some(){self.emit(&mut out,"```",width)}
- *self=Self::default();out
- }
- fn flush(&mut self,out:&mut String,width:usize){
- let rows=std::mem::take(&mut self.table);
- if rows.is_empty(){return}
- if rows.len()<2||!rows[1].iter().all(|s|{let v=s.trim_matches(':');!v.is_empty()&&v.chars().all(|c|c=='-')}){
- for row in rows{*out+=&format!("|{}|\n",row.join(" | "))}return
- }
- let count=rows.iter().map(Vec::len).max().unwrap();
- let mut sizes=vec![0;count];let mut right=vec![false;count];
- for (i,row) in rows.iter().enumerate(){for (j,v) in row.iter().enumerate(){
- if i==1{right[j]=v.ends_with(':')}else{sizes[j]=sizes[j].max(v.width())}
- }}
- let compact=self.density.effective(width)!=Density::Rich;
- let wide=sizes.iter().sum::<usize>()+count*3+1>cols(width);
- let border=|a:&str,b:&str,c:&str|paint(&format!("{a}{}{c}\n",sizes.iter().map(|n|"─".repeat(n+2)).collect::<Vec<_>>().join(b)),0,self.color);
- if !wide&&!compact{*out+=&border("╭","┬","╮")}
- for (i,row) in rows.iter().enumerate(){
- if i==1{if !wide&&!compact{*out+=&border("├","┼","┤")}continue}
- if wide{if i>1{for(j,v)in row.iter().enumerate(){*out+=&format!("{}: {v}\n",rows[0].get(j).map_or("?",String::as_str))}}continue}
- if compact{*out+=&row.join(" | ");out.push('\n');continue}
- let bar=paint("│",0,self.color);*out+=&bar;
- for(j,n)in sizes.iter().enumerate(){
- let v=row.get(j).map_or("",String::as_str);
- let pad=" ".repeat(n-v.width());
- let cell=if right[j]||v.parse::<f64>().is_ok(){format!("{pad}{v}")}else{format!("{v}{pad}")};
- *out+=&format!(" {cell} {bar}")
- }out.push('\n')
- }
- if !wide&&!compact{*out+=&border("╰","┴","╯")}
- }
- fn emit(&mut self,out:&mut String,s:&str,width:usize){
- let w=cols(width).max(8);let rich=self.density.effective(width)==Density::Rich;let color=self.color;
- let line=s.trim();
- if self.lang.is_none()&&line.starts_with('|')&&line.ends_with('|')&&line.len()>1{
- self.table.push(line[1..line.len()-1].split('|').map(|v|v.trim().to_string()).collect());return
- }
- self.flush(out,width);
- if let Some(tag)=line.strip_prefix("```"){
- let end=self.lang.take().is_some();
- if !end{self.lang=Some(tag.split_whitespace().next().unwrap_or("").to_lowercase())}
- if !rich{*out+=s}else if end{*out+=&paint(&format!("╰{}╯","─".repeat(w-2)),0,color)}
- else{let tag=clip(tag.trim(),w-6);*out+=&paint(&format!("╭─ {tag} {}╮","─".repeat(w-5-tag.width())),4,color)}
- }else if let Some(lang)=&self.lang{
- if rich{let mut rest=s;loop{let v=clip(rest,w-4);let pad=" ".repeat(w-4-v.width());let bar=paint("│",0,color);
- *out+=&format!("{bar} {}{pad} {bar}",highlight(v,lang,color));rest=&rest[v.len()..];if rest.is_empty(){break}out.push('\n')}}
- else{*out+=s}
- }else if let Some(q)=s.strip_prefix('>'){
- let q=q.trim_start();
- let mut body=q;
- if let Some((tag,v))=q.strip_prefix("[!").and_then(|x|x.split_once(']')){
- if let Some(i)=match tag{"NOTE"=>Some(4),"TIP"=>Some(7),"IMPORTANT"=>Some(10),"WARNING"=>Some(8),"CAUTION"=>Some(9),_=>None}{
- self.callout=Some((tag.into(),i));body=v.trim_start();if body.is_empty(){return}
- }}
- if let Some((tag,i))=&mut self.callout{
- let label=if rich{format!("│  {tag:10}")}else if tag.is_empty(){String::new()}else{format!("{tag}: ")};
- *out+=&paint(&label,*i,color);*out+=body;tag.clear()
- }else{*out+=&paint(&format!("│ {q}"),1,color)}
- }else{
- self.callout=None;
- let h=s.bytes().take_while(|b|*b==b'#').count();
- if (1..=6).contains(&h)&&s[h..].starts_with(' '){
- let title=&s[h+1..];let mut prefix=String::new();
- if rich{match h{1=>prefix="◆  ".into(),2=>{self.heading+=1;if !title.starts_with(|c:char|c.is_ascii_digit()){prefix=format!("{:02}   ",self.heading)}},3=>prefix="── ".into(),_=>()}}
- *out+=&styled(&paint(&format!("{prefix}{title}"),match h{1=>2,2=>4,3=>3,_=>12},color),"1",color);
- if rich&&h==1{*out+=&paint(&format!("\n{}","─".repeat(w)),0,color)}
- }else if line=="---"{*out+=&paint(&"─".repeat(w),0,color)}
- else if !rich&&line.is_empty(){return}
- else{
- let indent=s.len()-s.trim_start().len();
- let mut body=s;
- if let Some(v)=line.strip_prefix("- ").or_else(||line.strip_prefix("* ")){
- *out+=&" ".repeat(indent);*out+=if indent>0{"├─ "}else{"• "};body=v
- }
- inline(out,body,color);
- }
- }
- out.push('\n')
- }
-}
-
-fn inline(out:&mut String,body:&str,color:bool){
- for(i,part)in body.split('`').enumerate(){
- if i%2==1{*out+=&styled(&paint(&format!(" {part} "),11,color),"48;5;236",color)}
- else{for(j,t)in part.split("**").enumerate(){*out+=&styled(t,if j%2==1{"1"}else{""},color)}}
- }
+impl Markdown {
+    pub fn push(&mut self, text: &str, color: bool, width: usize) -> String {
+        self.clean.push(&crate::clean(text), width, color, self.density)
+    }
+    pub fn finish(&mut self, width: usize) -> String {
+        std::mem::take(&mut self.clean).finish(width)
+    }
 }
 
 #[cfg(test)]
@@ -338,24 +229,32 @@ assert!(text.contains("/model  select a model"));
 assert!(text.contains("/resume  resume session"));
 assert!(!text.contains("选择模型")&&!text.contains("恢复会话"));
 }
+#[test]fn banner_keeps_agent_count_with_its_label(){
+ let mode="mode: auto · tools: read/write?/shell?/web? · agents: 4";
+ for width in [96,104,110,120,160]{
+ let rendered=banner(width,false,false,false,"/tmp","matrix",mode);
+ for field in mode.split(" · "){assert!(rendered.contains(field),"{width}: {rendered}")}
+ }
+}
 #[test]fn banner_survives_an_absurd_width(){
  // An unbounded width used to overflow the frame's capacity.
  for sigil in [false,true]{let b=banner(usize::MAX,sigil,false,false,"/tmp","model","auto");assert_eq!(b.lines().count(),if sigil{9}else{10});for l in b.lines(){assert_eq!(l.width(),1022,"{l}")}}
 }
 #[test]fn incremental_markdown(){
 let s="# 中文列已对齐\n## 宽度计算\n```rust\nfn cells() { // 中文\n  let x = 42;\n}\n```\n## 回归测试\n| 样本 | 字节数 | 显示列 | 结果 |\n|---|---:|---:|---|\n| Lyon | 4 | 4 | ✓ 通过 |\n| 中文 | 6 | 4 | ✓ 通过 |\n### 验收步骤\n> [!TIP]\n> 使用 /density compact";
-let mut a=Markdown::default();let mut b=Markdown::default();a.mode=CopyMode::Classic;b.mode=CopyMode::Classic;
+let mut a=Markdown::default();let mut b=Markdown::default();
 let full=a.push(s,false,76)+&a.finish(76);
 let mut pieces=String::new();for c in s.chars(){pieces+=&b.push(&c.to_string(),false,76)}pieces+=&b.finish(76);
 assert_eq!(full,pieces);println!("{full}");
-for v in ["◆  中文","01   宽度","02   回归","── 验收","╭─ rust","│  TIP","┼"]{assert!(full.contains(v))}
-let rows:Vec<_>=full.lines().filter(|l|l.matches('│').count()==5).map(|l|l.match_indices('│').map(|(i,_)|l[..i].width()).collect::<Vec<_>>()).collect();
+for v in ["中文列已对齐","宽度计算","回归测试","验收步骤","─── rust","TIP","使用 /density compact"]{assert!(full.contains(v),"{v}")}
+assert!(!full.contains(['│','╰','┼']));
+let rows:Vec<_>=full.lines().filter_map(|l|["结果","✓"].iter().find_map(|v|l.find(v).map(|i|l[..i].width()))).collect();
 assert_eq!(rows.len(),3);assert!(rows.windows(2).all(|x|x[0]==x[1]));
 }
 #[test]fn fences_keep_literal_code(){
-let mut md=Markdown::default();md.mode=CopyMode::Classic;assert_eq!(md.push("``",true,40),"");
+let mut md=Markdown::default();assert_eq!(md.push("``",true,40),"");
 let s=md.push("`rs\n**x**\n",false,40)+&md.finish(40);
-assert!(s.contains("**x**"));assert!(s.contains("╰─"));
+assert!(s.contains("**x**"));assert!(s.ends_with(&"─".repeat(39)));
 }
 #[test]fn control_sequences_and_plain_text(){
 let mut m=Markdown{density:Density::Plain,..Default::default()};
