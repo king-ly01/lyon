@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.31.0) to re-sync to npm/npmmirror & Aliyun OSS without rebuilding; leave empty to run full build"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -11,7 +16,8 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.asset }}
-    timeout-minutes: 25
+    if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
+    timeout-minutes: 35
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,7 +44,7 @@ jobs:
             asset: lyon-linux-arm64-musl
             archive: tar
             binary: lyon-rust
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: lyon-macos-arm64
             archive: tar
@@ -151,28 +157,43 @@ jobs:
           generate_release_notes: true
 
   npm:
-    name: Offline npm tarballs
+    name: Offline npm tarballs & npmmirror sync
     needs: release
-    if: startsWith(github.ref, 'refs/tags/')
+    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: actions/download-artifact@v4
+          registry-url: 'https://registry.npmjs.org'
+      - name: Download build artifacts (tag push)
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Download release assets (workflow_dispatch re-sync)
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" -D dist --pattern 'lyon-*.tar.gz' --pattern 'lyon-*.zip' --pattern 'SHA256SUMS'
       - name: Verify every archive against its checksum
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          if ls ./*.sha256 >/dev/null 2>&1; then
+            cat ./*.sha256 | sort -k2 > SHA256SUMS
+          fi
           sha256sum -c SHA256SUMS
       - name: Build offline .tgz per platform
         shell: bash
@@ -195,17 +216,83 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${GITHUB_REF_NAME#v}
-        run: gh release upload "$GITHUB_REF_NAME" dist/npm/*.tgz --clobber
-      - name: Publish to npm (only when NPM_TOKEN is configured)
-        if: env.NPM_TOKEN != ''
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" dist/npm/*.tgz --clobber
+      - name: Publish to npm & trigger Aliyun npmmirror sync (when NPM_TOKEN is configured)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN not configured; skipping npmjs & npmmirror publish."
+            exit 0
+          fi
           version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-          for tgz in dist/npm/*.tgz; do
-            case "$tgz" in */lyon-npm-*.tgz) continue ;; esac   # offline bundles stay on the release page
-            npm publish --access public --ignore-scripts --tag "v$version" "$tgz"
+          publish_one() {
+            local tgz="$1"
+            local out
+            if out=$(npm publish --access public --ignore-scripts "$tgz" 2>&1); then
+              echo "$out"
+            elif printf '%s\n' "$out" | grep -qiE 'cannot publish over the previously published|EPUBLISHCONFLICT'; then
+              echo "Already published: $(basename "$tgz"), continuing."
+            else
+              echo "$out" >&2
+              return 1
+            fi
+          }
+          # Publish platform binary subpackages first, then the @king-ly01/lyon launcher.
+          for tgz in dist/npm/king-ly01-lyon-*.tgz; do
+            [ -f "$tgz" ] || continue
+            publish_one "$tgz"
           done
+          publish_one "dist/npm/@king-ly01-lyon-$version.tgz"
+          # Trigger immediate Aliyun npmmirror sync so China users can install right away.
+          for pkg in \
+            @king-ly01/lyon \
+            @king-ly01/lyon-linux-x64 \
+            @king-ly01/lyon-linux-x64-musl \
+            @king-ly01/lyon-linux-arm64 \
+            @king-ly01/lyon-linux-arm64-musl \
+            @king-ly01/lyon-darwin-arm64 \
+            @king-ly01/lyon-darwin-x64 \
+            @king-ly01/lyon-win32-x64; do
+            enc=$(node -e 'console.log(encodeURIComponent(process.argv[1]))' "$pkg")
+            curl -fsS -X PUT --max-time 20 "https://registry-direct.npmmirror.com/${enc}/sync" >/dev/null || true
+          done
+
+  aliyun-oss:
+    name: Sync China Aliyun OSS mirror
+    needs: [release, npm]
+    if: always() && ((startsWith(github.ref, 'refs/tags/') && needs.release.result == 'success' && needs.npm.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && needs.npm.result == 'success'))
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sync release assets & baked installers to Aliyun OSS (when secrets are configured)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          ALIYUN_OSS_ENDPOINT: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ secrets.ALIYUN_OSS_PREFIX }}
+          ALIYUN_OSS_PUBLIC_URL: ${{ secrets.ALIYUN_OSS_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ALIYUN_OSS_ACCESS_KEY_ID:-}" ] || [ -z "${ALIYUN_OSS_ACCESS_KEY_SECRET:-}" ] || [ -z "${ALIYUN_OSS_BUCKET:-}" ] || [ -z "${ALIYUN_OSS_ENDPOINT:-}" ]; then
+            echo "ALIYUN_OSS_* secrets not configured; skipping Aliyun OSS China mirror sync."
+            exit 0
+          fi
+          mkdir -p dist/npm
+          gh release download "$TAG" -D dist --pattern 'lyon-*.tar.gz' --pattern 'lyon-*.zip' --pattern 'SHA256SUMS'
+          gh release download "$TAG" -D dist/npm --pattern '*.tgz' || true
+          node --test scripts/sync-aliyun-oss.test.mjs
+          node scripts/sync-aliyun-oss.mjs dist "$TAG"

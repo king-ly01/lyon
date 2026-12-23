@@ -34,9 +34,25 @@ curl -fsSL https://raw.githubusercontent.com/king-ly01/lyon/main/install.sh | sh
 
 ```sh
 npm i -g @king-ly01/lyon
+# 中国大陆免梯子（阿里云 npmmirror 镜像）：
+npm i -g @king-ly01/lyon --registry=https://registry.npmmirror.com
 ```
 
 `@king-ly01/lyon` 是启动器，按平台通过 `optionalDependencies` 拉取对应二进制包（`linux-x64`、`linux-x64-musl`、`linux-arm64`、`linux-arm64-musl`、`darwin-arm64`、`darwin-x64`、`win32-x64`），无需 Node 之外的语言运行时。
+
+**中国大陆免梯子直连安装（阿里云 OSS 镜像）**
+
+当仓库配置好 `ALIYUN_OSS_*` Secrets 后，每次发布会自动将全平台安装包、`SHA256SUMS` 与内置镜像地址的 `install.sh` / `install.ps1` 同步至阿里云 OSS，无需 Node 或代理即可一行安装：
+
+```sh
+# Linux / macOS / HarmonyOS PC
+curl -fsSL https://<你的OSS域名>/lyon/install.sh | sh
+```
+
+```powershell
+# Windows PowerShell 5.1+ / pwsh
+irm https://<你的OSS域名>/lyon/install.ps1 | iex
+```
 
 **离线安装**
 
