@@ -122,10 +122,44 @@ fn inline_code_in_bold(out: &mut String, mut s: &str, color: bool) {
     }
 }
 
+fn parse_markdown_link(s: &str) -> Option<(&str, &str, &str)> {
+    let rest = s.strip_prefix('[')?;
+    let (label, after_bracket) = rest.split_once("](")?;
+    if label.is_empty() || label.contains(['\n', '\r', '[']) {
+        return None;
+    }
+    let (url, tail) = after_bracket.split_once(')')?;
+    if url.is_empty()
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://"))
+    {
+        return None;
+    }
+    Some((label, url, tail))
+}
+
 fn inline(out: &mut String, mut s: &str, color: bool) {
-    while let Some(i) = s.find(['`', '*']) {
+    while let Some(i) = s.find(['`', '*', '[']) {
         out.push_str(&s[..i]);
         s = &s[i..];
+        if s.starts_with('[') {
+            if let Some((label, url, tail)) = parse_markdown_link(s) {
+                if color {
+                    out.push_str("\x1b]8;;");
+                    out.push_str(url);
+                    out.push_str("\x1b\\");
+                    out.push_str(&styled(&paint(label, 4, true), "4", true));
+                    out.push_str("\x1b]8;;\x1b\\");
+                } else {
+                    out.push_str(label);
+                }
+                s = tail;
+                continue;
+            }
+            out.push('[');
+            s = &s[1..];
+            continue;
+        }
         let mark = if s.starts_with('`') {
             "`"
         } else if s.starts_with("**") {
@@ -186,7 +220,7 @@ impl Layout {
                     || ((self.streamed
                         || (s.len() >= 8
                             && !s.trim_start().starts_with(['#', '|', '>', '~', '-'])))
-                        && !s.contains(['`', '*']))
+                        && !s.contains(['`', '*', '[']))
                 {
                     out.push_str(&s.replace('\t', "    "));
                     self.streamed |= !s.is_empty();
@@ -276,10 +310,10 @@ impl Layout {
                 let cell_w = strip_inline_width(cell);
                 let pad = col_widths[j].saturating_sub(cell_w);
                 let formatted = if i == 0 {
-                    if cell.contains('`') || cell.contains("**") {
+                    if cell.contains('`') || cell.contains("**") || cell.contains('[') {
                         styled(&inline_str(cell, self.color), "1", self.color)
                     } else {
-                        styled(cell, "1", self.color)
+                        styled(&paint(cell, 2, self.color), "1", self.color)
                     }
                 } else {
                     inline_str(cell, self.color)
@@ -302,7 +336,8 @@ impl Layout {
     }
 
     fn rule(&self, width: usize, tag: &str) -> String {
-        let n = width.saturating_sub(1).min(14);
+        let cap = if tag.is_empty() { 40 } else { 40 };
+        let n = width.saturating_sub(1).min(cap);
         if n < 3 {
             return String::new();
         }
@@ -314,8 +349,20 @@ impl Layout {
         if tag.is_empty() {
             paint(&"─".repeat(n), 0, self.color)
         } else {
-            paint(&format!("─── {tag} ───"), 4, self.color)
+            let lead = paint("─── ", 0, self.color);
+            let label = paint(tag, 1, self.color);
+            let tail_len = n.saturating_sub(tag.width() + 5).max(3);
+            let tail = paint(&format!(" {}", "─".repeat(tail_len)), 0, self.color);
+            format!("{lead}{label}{tail}")
         }
+    }
+
+    fn hr(&self, width: usize) -> String {
+        let n = width.saturating_sub(1).min(60);
+        if n < 3 {
+            return String::new();
+        }
+        paint(&"─".repeat(n), 0, self.color)
     }
 
     fn emit(&mut self, out: &mut String, width: usize, eol: bool) {
@@ -356,15 +403,28 @@ impl Layout {
                 if let Some((label, rest)) =
                     q.strip_prefix("[!").and_then(|t| t.split_once(']'))
                 {
-                    *out += &styled(&paint(label, 4, self.color), "1", self.color);
+                    let alert_color = match label {
+                        "TIP" => 7,
+                        "IMPORTANT" => 10,
+                        "WARNING" => 8,
+                        "CAUTION" => 9,
+                        _ => 4,
+                    };
+                    if self.color {
+                        *out += &paint("▎ ", alert_color, true);
+                    }
+                    *out += &styled(&paint(label, alert_color, self.color), "1", self.color);
                     let rest = rest.trim_start();
                     if !rest.is_empty() {
                         out.push(' ');
                         inline(out, rest, self.color);
                     }
                 } else {
+                    if self.color {
+                        *out += &paint("▎ ", 1, true);
+                    }
                     let rendered = inline_str(q, self.color);
-                    if self.color && !q.contains('`') && !q.contains("**") {
+                    if self.color && !q.contains('`') && !q.contains("**") && !q.contains('[') {
                         *out += &paint(&rendered, 1, true);
                     } else {
                         *out += &rendered;
@@ -380,9 +440,32 @@ impl Layout {
                     3 => 3,
                     _ => 12,
                 };
-                *out += &styled(&paint(title, palette_idx, self.color), "1", self.color);
+                if title.contains('`') || title.contains("**") || title.contains('[') {
+                    *out += &styled(&inline_str(title, self.color), "1", self.color);
+                } else {
+                    *out += &styled(&paint(title, palette_idx, self.color), "1", self.color);
+                }
             } else if s == "---" && width > 3 {
-                *out += &self.rule(width, "");
+                *out += &self.hr(width);
+            } else if self.color {
+                let indent = s.len() - s.trim_start_matches(' ').len();
+                let body = &s[indent..];
+                if let Some(item) = body.strip_prefix("- ").or_else(|| body.strip_prefix("* ")) {
+                    *out += &" ".repeat(indent);
+                    let bullet = if indent == 0 { "• " } else { "◦ " };
+                    *out += &paint(bullet, 1, true);
+                    inline(out, item, true);
+                } else if let Some(dot) = body.find(". ")
+                    && dot > 0
+                    && dot <= 3
+                    && body[..dot].bytes().all(|b| b.is_ascii_digit())
+                {
+                    *out += &" ".repeat(indent);
+                    *out += &paint(&body[..dot + 2], 1, true);
+                    inline(out, &body[dot + 2..], true);
+                } else {
+                    inline(out, s, true);
+                }
             } else {
                 inline(out, s, self.color);
             }
@@ -441,10 +524,17 @@ mod tests {
         assert!(rendered.contains("a|b"), "pipe inside backticks broken:\n{rendered}");
         assert!(!rendered.lines().any(|l| l.ends_with(' ')), "trailing space leaked:\n{rendered}");
 
-        // Blockquote inline formatting & nested bold + code.
+        // Blockquote inline formatting, clickable OSC 8 links, AGY bullets & nested bold + code.
         let mut md3 = Markdown::default();
         let rich = "> 包含 **加粗** 和 `code`。\n**粗体里的 `代码`**\n";
         let out3 = md3.push(rich, false, 80) + &md3.finish(80);
         assert_eq!(out3, "包含 加粗 和 code。\n粗体里的 代码\n");
+
+        let mut md4 = Markdown::default();
+        let agy = "- 见 [clean.rs](file:///tmp/clean.rs#L1)\n  - 子项\n> [!TIP] 提示\n";
+        let out4 = md4.push(agy, true, 80) + &md4.finish(80);
+        assert!(out4.contains("\x1b]8;;file:///tmp/clean.rs#L1\x1b\\"), "missing OSC 8 link:\n{out4:?}");
+        assert!(out4.contains("• ") && out4.contains("◦ "), "missing AGY bullets:\n{out4:?}");
+        assert!(out4.contains("▎ "), "missing quote accent bar:\n{out4:?}");
     }
 }

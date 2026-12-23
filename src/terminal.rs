@@ -3595,12 +3595,13 @@ fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
         Density::Plain => return transcript(out, &safe(text)),
         Density::Rich => {
             // Emit one logical line per user newline without hard-splitting at
-            // `out.width`, so zooming or resizing the terminal reflows cleanly.
+            // `out.width` or forcing a harsh solid background box, so zooming
+            // reflows cleanly and matches AGY CLI on both dark and light themes.
             let mut result = String::from("\n");
             let mut label = "你    ";
             for line in safe(text).lines() {
                 result += &crate::render::paint("▎ ", 4, out.color);
-                result += &styled(&format!("{label}{line}"), "1;97;40", out.color);
+                result += &styled(&format!("{label}{line}"), "1", out.color);
                 result.push('\n');
                 label = "      ";
             }
@@ -3649,7 +3650,20 @@ impl Reply {
         if expanded {
             for line in text.split_terminator('\n') {
                 let body = line.trim_end_matches([' ', '\t']).replace('\t', "    ");
-                transcript(out, &colors.thinking("", &body))?;
+                let formatted = if let Some(heading) =
+                    body.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
+                    && !heading.is_empty()
+                    && !heading.contains("**")
+                {
+                    if out.color && out.density != Density::Plain {
+                        styled(&crate::render::paint(heading, 1, true), "1", true)
+                    } else {
+                        heading.to_owned()
+                    }
+                } else {
+                    colors.thinking("", &body)
+                };
+                transcript(out, &formatted)?;
             }
         }
         Ok(())
@@ -3907,6 +3921,19 @@ fn progress(out: &mut Screen<impl Write>, item: &str) -> io::Result<()> {
         let indent = &item[..item.len() - trimmed.len()];
         let error = ColorTier::detect(out.color).error(message.trim_start());
         return transcript(out, &format!("{indent}{error}"));
+    }
+    if out.color
+        && let Some(rest) = trimmed.strip_prefix("┌─ ")
+    {
+        let indent = &item[..item.len() - trimmed.len()];
+        let (verb, detail) = rest.split_once(' ').unwrap_or((rest, ""));
+        let prefix = crate::render::paint("┌─ ", 0, true);
+        let head = styled(&crate::render::paint(verb, 4, true), "1", true);
+        if detail.is_empty() {
+            return transcript(out, &format!("{indent}{prefix}{head}"));
+        }
+        let body = crate::render::paint(detail, 1, true);
+        return transcript(out, &format!("{indent}{prefix}{head} {body}"));
     }
     let style = match trimmed.chars().next() {
         Some('✓' | '☑') => "32",
@@ -13000,7 +13027,8 @@ mod tests {
         assert!(rendered.contains(&long_cmd), "tool header was clipped:\n{rendered}");
         assert!(rendered.contains("must stay complete across resizes"), "summary was clipped:\n{rendered}");
         assert!(rendered.contains("exceeding narrow 48-column terminal width completely"), "preview was clipped:\n{rendered}");
-        assert!(rendered.contains("**Planning Go MCP**\r\n**Designing client**") || rendered.contains("**Planning Go MCP**\n**Designing client**"), "headings glued:\n{rendered}");
+        assert!(rendered.contains("Planning Go MCP\r\nDesigning client") || rendered.contains("Planning Go MCP\nDesigning client"), "headings not cleanly separated:\n{rendered}");
+        assert!(!rendered.contains("**Planning Go MCP**"), "raw ** markers leaked in thinking:\n{rendered}");
         assert!(rendered.contains("这是一条很长的用户输入消息，用来验证不会被旧终端宽度硬拆行导致缩放错乱。"), "user_line was hard-split:\n{rendered}");
     }
 
