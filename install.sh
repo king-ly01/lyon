@@ -22,6 +22,43 @@ report_install() {
     (curl -fsS --max-time 2 "${_ep}?source=${_src}&app=lyon&action=${_act}&from_version=${_from}&version=${_ver}&os=${_os}&arch=${_arch}" >/dev/null 2>&1 || true) &
 }
 
+ensure_path_rc() {
+    _dir=$1
+    case :$PATH: in
+        *:"$_dir":*) return 0 ;;
+    esac
+    if [ "${LYON_NO_PATH_MODIFY:-}" = "1" ]; then
+        printf 'Add %s to your PATH to run lyon.\n' "$_dir"
+        return 0
+    fi
+    case $_dir in
+        "$HOME"/*) ;;
+        *)
+            printf 'Add %s to your PATH to run lyon.\n' "$_dir"
+            return 0
+            ;;
+    esac
+    _line="export PATH=\"$_dir:\$PATH\""
+    _updated=
+    for _rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
+        if [ -f "$_rc" ] || { [ "$_rc" = "$HOME/.zshrc" ] && [ "$(uname -s)" = "Darwin" ]; }; then
+            if ! grep -Fq "$_dir" "$_rc" 2>/dev/null; then
+                printf '\n# Lyon CLI\n%s\n' "$_line" >> "$_rc" 2>/dev/null && _updated="${_updated:+$_updated, }$_rc"
+            fi
+        fi
+    done
+    if [ -n "$_updated" ]; then
+        printf 'Added %s to PATH in %s.\n' "$_dir" "$_updated"
+        if [ "$(uname -s)" = "Darwin" ] || [ "${SHELL##*/}" = "zsh" ]; then
+            printf 'Run: source ~/.zshrc   (or open a new terminal) to use lyon.\n'
+        else
+            printf 'Run: source ~/.bashrc  (or open a new terminal) to use lyon.\n'
+        fi
+    else
+        printf 'Add %s to your PATH to run lyon.\n' "$_dir"
+    fi
+}
+
 install_lyon() {
     # A local archive or bare executable skips detection and download. SHA256SUMS
     # next to the file is verified when present; a directory means "the one
@@ -124,10 +161,7 @@ install_lyon() {
     new_ver=$(printf '%s' "$ver_out" | awk '{print $2}')
     _act=install; [ -n "$prev_ver" ] && _act=update
     report_install "${LYON_INSTALL_SOURCE:-github}" "$_act" "$prev_ver" "${new_ver:-latest}" "$os" "$arch"
-    case :$PATH: in
-        *:"$dir":*) ;;
-        *) printf 'Add %s to your PATH to run lyon.\n' "$dir" ;;
-    esac
+    ensure_path_rc "$dir"
 }
 
 install_from_file() {
@@ -226,10 +260,7 @@ install_from_file() {
     if [ -n "${LYON_INSTALL_SOURCE:-}" ]; then
         report_install "$LYON_INSTALL_SOURCE" "$_act" "$prev_ver" "${new_ver:-latest}" "$_rep_os" "$_rep_arch"
     fi
-    case :$PATH: in
-        *:"$dir":*) ;;
-        *) printf 'Add %s to your PATH to run lyon.\n' "$dir" ;;
-    esac
+    ensure_path_rc "$dir"
 }
 
 install_lyon "$@"

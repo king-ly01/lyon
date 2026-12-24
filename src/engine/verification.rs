@@ -198,8 +198,11 @@ impl Config {
             "independent review", "independent audit", "independently review", "independently audit"]);
         let kind = self.kind.or_else(|| Self::classify(prompt)).or(review_required.then_some(Kind::Review))?;
         let implement = any(&p, &["实现", "开发", "创建", "制作", "修改", "做个", "做一", "写个", "写一", "新增", "修复", "添加", "优化", "改造", "重构", "美化", "implement ", "create ", "make ", "build a ", "write ", "fix ", "add ", "refactor ", "update ", "redesign "]);
+        let web_hint = any(&p, &["网页", "前端", "网站", "浏览器", "website", "web page", "landing page", "web app", "html", "css", "react", "vue", "browser", "chromium", "playwright", "http://", "https://"]);
+        let offline_3d = any(&p, &[".stl", ".obj", ".3mf", "blender", "cad", "3d ", "mesh", "matplotlib", "pil", "pillow", "openscad", "trimesh"]);
+        let offline_visual = self.kind.is_none() && kind == Kind::Visual && offline_3d && !web_hint;
         Some(Check {
-            kind, implement: implement && kind != Kind::Review, left: self.retries, last: None,
+            kind, implement: implement && kind != Kind::Review, offline_visual, left: self.retries, last: None,
             evidence: Evidence::default(), reviewed: false, review_gap: false, unavailable: false,
             review_required, audit_unavailable: false, unbound_pngs: HashSet::new(),
         })
@@ -222,13 +225,16 @@ struct Evidence {
     entry: Option<String>,
     interactions: HashSet<String>,
     captures: HashMap<String, (String, String)>, // normalized path -> (entry, digest)
-    inspected: HashMap<String, String>, // distinct entry -> nonblank digest
+    local_captures: HashMap<String, String>,     // normalized path -> digest (pure HTML/CSS/JS page)
+    inspected: HashMap<String, String>,          // distinct entry -> nonblank digest
+    local_inspected: HashSet<String>,            // nonblank digests matching local_captures
     rejected: bool,
 }
 
 pub(super) struct Check {
     kind: Kind,
     implement: bool,
+    offline_visual: bool,
     left: usize,
     last: Option<usize>,
     evidence: Evidence,
@@ -254,6 +260,7 @@ impl Check {
 
     pub(super) fn availability(&mut self, write: bool, shell: bool, browser: bool, images: bool) {
         self.unavailable = self.implement && !write && !shell || match self.kind {
+            Kind::Visual if self.offline_visual => !(write && images),
             Kind::Game | Kind::Visual => !(browser && write && images),
             Kind::E2e => !browser && !shell,
             Kind::Code => !shell,
@@ -408,8 +415,14 @@ impl Check {
                 "eval" => { e.page = None; e.entry = None; }
                 "screenshot" => {
                     e.captures.remove(&path);
+                    e.local_captures.remove(&path);
                     if let Some(entry) = &e.entry && let Some((_, digest)) = output.rsplit_once(" production=true sha256=") {
                         e.captures.insert(path, (entry.clone(), digest.to_owned()));
+                    } else if self.kind == Kind::Visual
+                        && e.page.is_some()
+                        && let Some((_, digest)) = output.rsplit_once(" production=false sha256=")
+                    {
+                        e.local_captures.insert(path, digest.to_owned());
                     }
                 }
                 _ => {}
@@ -423,6 +436,12 @@ impl Check {
                 if !e.inspected.values().any(|d| d == digest) {
                     e.inspected.insert(entry.clone(), digest.clone());
                 }
+            } else if self.kind == Kind::Visual
+                && let Some(digest) = e.local_captures.get(&path)
+                && image.nonblank
+                && *digest == image.digest
+            {
+                e.local_inspected.insert(digest.clone());
             } else {
                 if image.nonblank { self.unbound_pngs.insert(image.digest.clone()); }
                 if let Some((entry, _)) = capture {
@@ -437,7 +456,9 @@ impl Check {
         let e = &self.evidence;
         (!self.implement || e.changed) && match self.kind {
             Kind::Code => !e.checks.is_empty(), Kind::E2e => e.e2e,
-            Kind::Game | Kind::Visual => e.inspected.len() >= 2,
+            Kind::Game => e.inspected.len() >= 2,
+            Kind::Visual if self.offline_visual => !self.unbound_pngs.is_empty(),
+            Kind::Visual => e.inspected.len() >= 2 || (!e.local_inspected.is_empty() && !e.interactions.is_empty()),
             Kind::Review => false,
         }
     }
@@ -960,5 +981,31 @@ mod tests {
         assert!(g.report().contains("unbound nonblank PNGs=2"));
         g.vision_note("[audit] GAP: empty scene");
         assert_ne!(g.verdict(), "PASS");
+    }
+
+    #[test]
+    fn offline_3d_visual_and_pure_html_local_page_complete_without_web_game_loop() {
+        // 1. Offline 3D CAD render does not require a browser or production=true web assets.
+        let mut cad = Config::new("standard", "auto")
+            .start("Create a 3D bracket.stl mesh, render preview_iso.png for visual verification, and write spec.json")
+            .unwrap();
+        cad.availability(true, true, false, true);
+        assert!(!cad.unavailable);
+        cad.observe("write_file", r#"{"path":"make.py"}"#, true, "ok", None);
+        let img = Picture { digest: "cad1".into(), nonblank: true };
+        cad.observe("view_image", r#"{"path":"preview_iso.png"}"#, true, "ok", Some(&img));
+        assert_eq!(cad.verdict(), "PASS");
+
+        // 2. Pure HTML/CSS/JS local web page with click + nonblank screenshot completes cleanly.
+        let mut web = Config::new("standard", "auto")
+            .start("Fix the CSS layout bug in web/index.html, click button, and take verified.png screenshot")
+            .unwrap();
+        web.observe("write_file", r#"{"path":"web/index.html"}"#, true, "ok", None);
+        web.observe("browser", r#"{"action":"navigate"}"#, true, "URL: http://127.0.0.1:8080/index.html", None);
+        web.observe("browser", r##"{"action":"click","selector":"#go"}"##, true, r#"{"found":true}"#, None);
+        web.observe("browser", r#"{"action":"screenshot","path":"verified.png"}"#, true, "ok production=false sha256=web1", None);
+        let shot = Picture { digest: "web1".into(), nonblank: true };
+        web.observe("view_image", r#"{"path":"verified.png"}"#, true, "ok", Some(&shot));
+        assert_eq!(web.verdict(), "PASS");
     }
 }
