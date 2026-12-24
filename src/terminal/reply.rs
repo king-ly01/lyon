@@ -16,6 +16,18 @@ pub(super) fn tool_time(elapsed: std::time::Duration) -> String {
     }
 }
 
+fn format_tool_title(title: &str, width: usize, verbose: bool) -> String {
+    let clean = safe(title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if verbose {
+        return clean;
+    }
+    let budget = width.saturating_sub(3).max(20);
+    clip(&clean, budget).to_owned()
+}
+
 impl ToolDetail {
     pub(super) fn show(&self, out: &mut Screen<impl Write>) -> io::Result<()> {
         use crate::progress::ToolStatus;
@@ -38,7 +50,7 @@ impl ToolDetail {
             return Ok(());
         }
         if density == Density::Rich && let Some(title) = &self.title {
-            let clean = safe(title).replace(['\n', '\t'], " ");
+            let clean = format_tool_title(title, out.width, out.verbose_tools);
             progress(out, &format!("● {clean}"))?;
         }
         let label = if density == Density::Rich { "  " } else { "" };
@@ -114,7 +126,7 @@ impl Reply {
                         heading.to_owned()
                     }
                 } else {
-                    colors.thinking("", &body)
+                    colors.thinking("  ", &body)
                 };
                 transcript(out, &formatted)?;
             }
@@ -190,7 +202,7 @@ impl Reply {
             return Ok(());
         }
         for (_, title) in pending {
-            let clean = safe(&title).replace(['\n', '\t'], " ");
+            let clean = format_tool_title(&title, out.width, out.verbose_tools);
             progress(out, &format!("● {clean}"))?;
         }
         Ok(())

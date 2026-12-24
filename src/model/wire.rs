@@ -1430,10 +1430,11 @@ pub(crate) fn safe_list_id(id: &str) -> bool { super::safe_id(id) }
 pub(crate) fn thinking_budget(effort: crate::Effort) -> u32 {
     match effort {
         crate::Effort::None => 0,
+        crate::Effort::Minimal => 1024,
         crate::Effort::Low => 1024,
         crate::Effort::Medium => 4096,
         crate::Effort::High => 8192,
-        crate::Effort::Max => 16384,
+        crate::Effort::XHigh | crate::Effort::Max => 16384,
     }
 }
 

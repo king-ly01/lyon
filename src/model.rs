@@ -16,7 +16,7 @@ mod anthropic;
 mod azure;
 mod bedrock;
 mod capabilities;
-pub(crate) use capabilities::{ModelCapabilities, detect_capabilities};
+pub(crate) use capabilities::{EffortMode, ModelCapabilities, detect_capabilities, detect_effort_spec};
 mod eventstream;
 mod gemini;
 mod history;
@@ -890,17 +890,20 @@ impl Model {
         {
             url.set_path(&format!("/v1{}", url.path()));
         }
-        let build_body = |api: Api, mut body: Value| -> Result<Value> {
+        let origin = url.origin().ascii_serialization();
+        let build_body = |api: Api, mut body: Value, effort: crate::Effort| -> Result<Value> {
+            let spec = capabilities::detect_effort_spec(api, &self.name, Some(&origin));
+            let wire_effort = spec.openai_wire(effort);
             match api {
                 Api::Chat | Api::Azure => {
-                    if self.effort != crate::Effort::None {
-                        body["reasoning_effort"] = json!(crate::label(self.effort));
+                    if let Some(level) = wire_effort {
+                        body["reasoning_effort"] = json!(level);
                     }
                     if !tools.is_empty() { body["tools"] = json!(tools); }
                     Ok(azure::body(api, &body))
                 }
                 Api::Responses | Api::AzureResponses => {
-                    responses::convert(&mut body, tools, self.effort, self.cache_key.as_deref())?;
+                    responses::convert_with_wire(&mut body, tools, wire_effort, self.cache_key.as_deref())?;
                     Ok(azure::body(api, &body))
                 }
                 _ => unreachable!("native protocols build their body from the canonical history"),
@@ -908,24 +911,27 @@ impl Model {
         };
         // A native protocol projects the augmented history once; the projection is
         // rebuilt from that same history for every attempt and after any switch.
-        let native_body = |api: Api, body: &Value| -> Result<Value> {
+        let native_body = |api: Api, body: &Value, effort: crate::Effort| -> Result<Value> {
             let groups = history::canonical(body["messages"].as_array().ok_or("invalid model input")?)?;
             let probe_tokens = body.get("max_tokens").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             match api {
-                Api::Anthropic => anthropic::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
-                Api::Gemini => gemini::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
-                Api::Ollama => ollama::encode(&self.name, &groups, tools, self.effort, &self.options, probe_tokens),
-                Api::Bedrock => bedrock::encode(&self.name, &groups, tools, self.effort, &self.options, &source),
+                Api::Anthropic => anthropic::encode(&self.name, &groups, tools, effort, &self.options, &source),
+                Api::Gemini => gemini::encode(&self.name, &groups, tools, effort, &self.options, &source),
+                Api::Ollama => ollama::encode(&self.name, &groups, tools, effort, &self.options, probe_tokens),
+                Api::Bedrock => bedrock::encode(&self.name, &groups, tools, effort, &self.options, &source),
                 _ => unreachable!("native body on an OpenAI codec"),
             }
         };
         let ids = history::Ids::new(api, history);
+        let mut active_effort = self.effort;
+        let retry_base = base_body.clone();
         let mut fallback_base = (api == Api::Responses).then(|| base_body.clone());
-        let mut body = if legacy { build_body(api, base_body)? } else { native_body(api, &base_body)? };
+        let mut body = if legacy { build_body(api, base_body, active_effort)? } else { native_body(api, &base_body, active_effort)? };
         let retry_limit = parse_max_retries(std::env::var("LYON_MAX_RETRIES").ok().as_deref());
         let mut requested;
         let mut attempt = 0;
         let mut fell_back = false;
+        let mut effort_adapted = false;
         loop {
             if let Some(gate) = &self.provider { slots.push(gate.acquire().await); }
             if let Some(gate) = &self.admission { slots.push(gate.acquire().await); }
@@ -1018,13 +1024,45 @@ impl Model {
                 let chat_path = format!("{prefix}/chat/completions");
                 url.set_path(&chat_path);
                 api = Api::Chat;
-                body = build_body(Api::Chat, chat_base)?;
+                body = build_body(Api::Chat, chat_base, active_effort)?;
                 continue;
             }
             let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
             let error_type =
                 response.headers().get("x-amzn-errortype").and_then(|value| value.to_str().ok()).map(str::to_owned);
-            let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &error_body(response).await);
+            let raw_err = error_body(response).await;
+            let raw_err_str = String::from_utf8_lossy(&raw_err);
+            // Layer 3 adaptive reasoning effort: if upstream rejects the effort value with
+            // HTTP 400, learn the real supported enum (or downgrade xhigh/max -> high -> none)
+            // and seamlessly retry once without failing the user's turn.
+            if status.as_u16() == 400 && !effort_adapted && active_effort != crate::Effort::None {
+                let learned = capabilities::learn_effort_from_400(&origin, &self.name, &raw_err_str);
+                let next_effort = if let Some(spec) = learned {
+                    Some(spec.clamp(active_effort))
+                } else {
+                    let lower = raw_err_str.to_ascii_lowercase();
+                    if (lower.contains("reasoning_effort") || lower.contains("reasoning.effort") || lower.contains("thinking"))
+                        && matches!(active_effort, crate::Effort::XHigh | crate::Effort::Max)
+                    {
+                        Some(crate::Effort::High)
+                    } else if lower.contains("reasoning_effort") || lower.contains("reasoning.effort") {
+                        Some(crate::Effort::None)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(downgraded) = next_effort.filter(|&e| e != active_effort) {
+                    effort_adapted = true;
+                    active_effort = downgraded;
+                    body = if legacy {
+                        build_body(api, retry_base.clone(), active_effort)?
+                    } else {
+                        native_body(api, &retry_base, active_effort)?
+                    };
+                    continue;
+                }
+            }
+            let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &raw_err);
             let text = error.text(key, &secrets);
             if error.transient() && attempt < retry_limit {
                 tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text.clone() })

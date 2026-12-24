@@ -145,7 +145,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/undo"), "/undo", "撤销当前会话最后一轮"),
     (Command::Local("/redo"), "/redo", "恢复已撤销的一轮"),
     (Command::Local("/export"), "/export", "导出当前会话；/export 路径 写入文件"),
-    (Command::Local("/effort"), "/effort", "查看或设置推理强度 none|low|medium|high|max"),
+    (Command::Local("/effort"), "/effort", "查看或设置当前模型自适应思考强度"),
     (Command::Local("/thinking"), "/thinking", "查看或设置思考显示 on|off"),
     (Command::Local("/mode"), "/mode", "查看或设置执行模式 auto|accept-edits|plan"),
     (Command::Local("/tasks"), "/tasks", "查看当前任务清单"),
@@ -2054,11 +2054,11 @@ fn resume_session<W: Write>(
             state.question_checked = vec![false; question.options.len()];
             state.question = Some(question);
         }
-        line(out, &format!("已切回运行中会话：{}（后台任务仍在继续）", safe(&id)))?;
+        line(out, &format!("已切回运行中会话：{}（后台任务仍在继续 · {} 条消息）", safe(&id), messages.len()))?;
     } else if !title.is_empty() {
-        line(out, &format!("{} · {}", crate::t!("已恢复：{}", safe(&id)), clip(&title, 40)))?;
+        line(out, &format!("{} · {}（{} 条消息）", crate::t!("已恢复：{}", safe(&id)), clip(&title, 40), messages.len()))?;
     } else {
-        line(out, &crate::t!("已恢复：{}", safe(&id)))?;
+        line(out, &format!("{}（{} 条消息）", crate::t!("已恢复：{}", safe(&id)), messages.len()))?;
     }
     if let Some(notice) = parked { line(out, &notice)?; }
     state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
@@ -2280,6 +2280,12 @@ fn cancel_turn(
 }
 
 impl SessionPeer {
+    fn set_effort(&self, effort: crate::Effort) {
+        if let Self::Attached { client, .. } = self {
+            client.set_effort(effort);
+        }
+    }
+
     fn report_error(&self, out: &mut Screen<impl Write>, text: String) -> io::Result<()> {
         if let Self::Host { broker, .. } = self {
             broker.publish(crate::broker::WireEvent::Error { text: text.clone() });
@@ -2865,7 +2871,7 @@ fn reset_session_page(
             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
             brand(out, state, Some(chat))?;
         } else {
-            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
             queue!(out, cursor::SavePosition)?;
             brand(out, state, Some(chat))?;
         }
@@ -2954,31 +2960,29 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
     Ok(())
 }
 
-fn open_effort_picker(state: &mut State, chat: &crate::Chat) {
-    let current = crate::label(chat.settings.effort);
-    let mut picker = Picker::setting(
-        "/effort",
-        crate::t!("选择思考强度"),
-        &["none", "low", "medium", "high", "max"],
-        &current,
-    );
-    let notes = [
-        crate::t!("关闭深度思考 / 模型默认（最快）"),
-        crate::t!("低强度思考（轻量推理，省 Token）"),
-        crate::t!("中等强度思考（平衡速度与质量）"),
-        crate::t!("高强度思考（复杂编程与排查推荐）"),
-        crate::t!("最高强度思考（xhigh · 深度架构与难题）"),
-    ];
-    let active_idx = picker.items.iter().position(|item| item.key == current).unwrap_or(0);
-    for (item, desc) in picker.items.iter_mut().zip(notes) {
-        item.note = if item.key == current {
+fn open_effort_picker(state: &mut State, chat: &crate::Chat) -> bool {
+    let model = &chat.settings.model;
+    let spec = crate::model::detect_effort_spec(model.api, &model.name, Some(&model.origin()));
+    if !spec.is_configurable() {
+        return false;
+    }
+    let current = spec.clamp(chat.settings.effort);
+    let current_label = spec.display_label(current);
+    let labels: Vec<&'static str> = spec.levels.iter().map(|&e| spec.display_label(e)).collect();
+    let mut picker = Picker::setting("/effort", crate::t!("选择思考强度"), &labels, current_label);
+    picker.subtitle = model.name.clone();
+    let active_idx = spec.levels.iter().position(|&e| e == current).unwrap_or(0);
+    for (item, &level) in picker.items.iter_mut().zip(&spec.levels) {
+        let desc = spec.level_description(level);
+        item.note = if level == current {
             format!("{} · {desc}", crate::t!("[当前]"))
         } else {
-            desc.to_owned()
+            desc
         };
     }
     open_picker(state, picker);
     state.selected = active_idx;
+    true
 }
 
 fn open_profile_picker(
@@ -3278,13 +3282,13 @@ fn harvest_mcp(state: &mut State) -> bool {
     state.mcp.as_mut().is_some_and(|panel| panel.poll(&mut state.selected))
 }
 
-pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat) -> Result<()> {
-    let result = live_loop(mode, color, &mut chat);
+pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat, pick_effort: bool) -> Result<()> {
+    let result = live_loop(mode, color, &mut chat, pick_effort);
     chat.switch_session(None);
     result
 }
 
-fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
+fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool) -> Result<()> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
     let terminate = chat.runtime.block_on(async { crate::platform::terminate() })?;
@@ -3305,6 +3309,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
     // The banner opens the page through `brand`, so it is drawn for the width the
     // screen knows and a later repaint at another width can draw it again.
     brand(&mut out, &state, Some(chat))?;
+    if pick_effort && color {
+        open_effort_picker(&mut state, chat);
+    }
     if state.scrollable && alt_mouse_enabled() { enable_mouse_capture(&mut out)?; }
     if let Some(id) = &chat.id {
         let history = chat.runtime.block_on(chat.store.load(id))?;
@@ -3390,6 +3397,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             reply.finish(&mut out)?;
                             line(&mut out, &note)?;
                             broker.publish(crate::broker::WireEvent::QuestionResolved { id });
+                            redraw = true;
+                        }
+                    }
+                    crate::broker::RemoteCommand::SetEffort { effort } => {
+                        let spec = crate::model::detect_effort_spec(
+                            chat.settings.model.api,
+                            &chat.settings.model.name,
+                            Some(&chat.settings.model.origin()),
+                        );
+                        if spec.is_configurable() {
+                            chat.settings.effort = spec.clamp(effort);
+                            chat.engine = chat.engine.clone().options(&chat.settings);
+                            state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
                             redraw = true;
                         }
                     }
@@ -4324,7 +4344,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     line(&mut out, &text)?;
                 }
                 Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
-                    open_effort_picker(&mut state, chat);
+                    if !open_effort_picker(&mut state, chat) {
+                        extra(&mut out, chat, "/effort", "", busy)?;
+                    }
                 }
                 Command::Local("/thinking") if color && argument.is_empty() => {
                     let next = if chat.settings.thinking { "off" } else { "on" };
@@ -4420,9 +4442,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 // session.
                 Command::Local(name @ ("/effort" | "/variants")) if !argument.is_empty() => {
                     extra(&mut out, chat, name, &argument, busy)?;
-                    if let Err(error) =
-                        crate::profiles::set_effort(chat.settings.model.profile.as_deref(), chat.settings.effort)
-                    {
+                    peer.set_effort(chat.settings.effort);
+                    if let Err(error) = crate::profiles::set_model_effort(
+                        chat.settings.model.profile.as_deref(),
+                        Some(chat.settings.model.name.as_str()),
+                        chat.settings.effort,
+                    ) {
                         failure(&mut out, &error.to_string())?;
                     }
                 }
@@ -4488,8 +4513,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                             out.inline_midline = false;
                             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                             brand(&mut out, &state, Some(chat))?;
+    if pick_effort && color {
+        open_effort_picker(&mut state, chat);
+    }
                         } else {
-                            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                             queue!(out, cursor::SavePosition)?;
                         }
                     } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
@@ -6185,17 +6213,11 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     if let Some(profile) = model.profile.as_deref() {
                         let _ = crate::profiles::remember_last(profile, &model.name);
                     }
-                    // Erase the stale "未连接模型" preview banner before handing off to
-                    // run_live, which draws the single fresh connected banner cleanly.
-                    if out.color && out.inline && out.banner.is_some() {
-                        let up: usize = (0..out.lines.len()).map(|i| out.row_count(i)).sum();
-                        let up = up.min(usize::from(out.rows.saturating_sub(1))) as u16;
-                        write!(out, "\x1b[?2026h")?;
-                        if up > 0 {
-                            queue!(out, cursor::MoveUp(up))?;
-                        }
-                        queue!(out, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-                        write!(out, "\x1b[?2026l")?;
+                    // Purge the stale "未连接模型" preview banner from both viewport and
+                    // scrollback before handing off to run_live, so scrollback never keeps
+                    // two Lyon header cards.
+                    if out.color {
+                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                     }
                     line(
                         &mut out,
@@ -6258,7 +6280,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                         execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                         brand(&mut out, &state, None)?;
                     } else {
-                        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
+                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
                     }
                 } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
             }

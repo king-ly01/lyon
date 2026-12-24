@@ -248,49 +248,6 @@ fn list_item(s: &str) -> Option<(&str, &str)> {
     .then(|| (mark, body.trim_start()))
 }
 
-// SGR and OSC 8 sequences consume no terminal cells; never split a grapheme or link target.
-fn hanging(out: &mut String, mut s: &str, indent: usize, width: usize) {
-    use unicode_segmentation::UnicodeSegmentation;
-    if width < indent + 2 {
-        out.push_str(s);
-        return;
-    }
-    let mut col = indent;
-    let mut spaces = 0;
-    while !s.is_empty() {
-        if s.starts_with('\x1b') {
-            let end = if s.starts_with("\x1b]") {
-                "\x1b\\"
-            } else {
-                "m"
-            };
-            let n = s.find(end).map_or(s.len(), |i| i + end.len());
-            out.push_str(&s[..n]);
-            s = &s[n..];
-            continue;
-        }
-        let n = s.find('\x1b').unwrap_or(s.len());
-        for g in s[..n].graphemes(true) {
-            if g == " " {
-                spaces += 1;
-                continue;
-            }
-            if col > indent && col + spaces + g.width() > width {
-                out.push('\n');
-                col = indent;
-                spaces = indent;
-                out.push_str(&" ".repeat(spaces));
-                spaces = 0;
-            }
-            out.extend(std::iter::repeat_n(' ', spaces));
-            col += spaces + g.width();
-            spaces = 0;
-            out.push_str(g);
-        }
-        s = &s[n..];
-    }
-}
-
 impl Layout {
     pub(super) fn push(
         &mut self,
@@ -469,7 +426,7 @@ impl Layout {
     }
 
     fn rule(&self, width: usize, tag: &str) -> String {
-        let n = width.saturating_sub(1).min(40);
+        let n = width.saturating_sub(2);
         if n < 3 {
             return String::new();
         }
@@ -622,12 +579,7 @@ impl Layout {
                 let pad = pad.min(width.saturating_sub(marker.width() + 3));
                 out.push_str(&" ".repeat(pad));
                 out.push_str(&paint(&format!("{marker} "), 1, self.color));
-                hanging(
-                    out,
-                    &inline_str(item, self.color),
-                    pad + marker.width() + 1,
-                    width,
-                );
+                inline(out, item, self.color);
             } else {
                 inline(out, s, self.color);
             }
@@ -681,7 +633,7 @@ mod tests {
         let s = "\n---\n1. 标题：\n    - 中文中文\n      - ok\n***\n";
         assert_eq!(
             md.push(s, false, 12),
-            "\n  ──────\n  1. 标题：\n      • 中文\n        中文\n        ◦ ok\n  ──────\n"
+            "\n  ──────\n  1. 标题：\n      • 中文中文\n        ◦ ok\n  ──────\n"
         );
     }
 

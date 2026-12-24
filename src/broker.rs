@@ -86,6 +86,7 @@ pub enum RemoteCommand {
     Submit { prompt: String },
     Approve { id: u64, decision: Decision },
     AnswerQuestion { id: u64, answer: Option<String> },
+    SetEffort { effort: crate::Effort },
     Cancel,
 }
 
@@ -341,6 +342,7 @@ impl SessionHost {
             .route("/approve", post(approve_handler))
             .route("/question", post(question_handler))
             .route("/v1/question", post(question_handler))
+            .route("/effort", post(effort_handler))
             .route("/cancel", post(cancel_handler))
             .with_state(state.clone());
 
@@ -602,6 +604,10 @@ impl SessionClient {
     /// Answers a question the host is waiting on; `None` cancels it.
     pub fn answer_question(&self, id: u64, answer: Option<String>) {
         self.post_json("/question", json!({ "id": id, "answer": answer }));
+    }
+
+    pub fn set_effort(&self, effort: crate::Effort) {
+        self.post_json("/effort", json!({ "effort": crate::label(effort) }));
     }
 
     pub fn cancel(&self) {
@@ -880,6 +886,21 @@ async fn question_handler(State(state): State<Arc<BrokerState>>, request: Reques
         Some(_) => return StatusCode::BAD_REQUEST,
     };
     let _ = state.cmd_tx.send(RemoteCommand::AnswerQuestion { id, answer });
+    StatusCode::ACCEPTED
+}
+
+async fn effort_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(effort) = body.get("effort").and_then(Value::as_str).and_then(crate::Effort::parse_flexible) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let _ = state.cmd_tx.send(RemoteCommand::SetEffort { effort });
     StatusCode::ACCEPTED
 }
 

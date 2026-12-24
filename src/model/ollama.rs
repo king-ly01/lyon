@@ -93,7 +93,19 @@ pub(super) fn encode(
         body["tools"] =
             Value::Array(definitions.into_iter().map(|tool| json!({"type": "function", "function": tool})).collect());
     }
-    if wire::thinking_on(effort) { body["think"] = json!(true); }
+    if wire::thinking_on(effort) {
+        if model.to_ascii_lowercase().contains("gpt-oss") {
+            let level = match effort {
+                Effort::Minimal | Effort::Low => "low",
+                Effort::Medium => "medium",
+                Effort::High | Effort::XHigh | Effort::Max => "high",
+                Effort::None => "low",
+            };
+            body["think"] = json!(level);
+        } else {
+            body["think"] = json!(true);
+        }
+    }
     let mut tuning = serde_json::Map::new();
     if let Some(num_ctx) = options.num_ctx { tuning.insert("num_ctx".to_owned(), json!(num_ctx)); }
     if let Some(num_predict) = probe_tokens {

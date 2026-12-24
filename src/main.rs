@@ -78,13 +78,33 @@ enum Execution {
     Plan,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Effort {
     None,
+    Minimal,
     Low,
     Medium,
     High,
+    #[value(name = "xhigh")]
+    XHigh,
     Max,
+}
+
+impl Effort {
+    /// Flexible interactive/config parser accepting canonical names, common vendor
+    /// aliases (`off`/`default`/`min`/`med`/`on`/`xhigh`/`max`), and any ASCII case.
+    pub(crate) fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "default" | "false" | "0" => Some(Self::None),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" | "on" | "true" | "1" => Some(Self::High),
+            "xhigh" | "extra-high" | "extra_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -1360,6 +1380,7 @@ fn run() -> Result<()> {
     } else {
         crate::context::check_files(&std::env::current_dir()?.canonicalize()?, &args.file)?
     };
+    let mut preview_connected = false;
     if args.import.is_none()
         && !lookup
         && args.prompt.is_none()
@@ -1374,6 +1395,7 @@ fn run() -> Result<()> {
         if let Some(selected) = &mut model {
             let pinned = selected.profile.as_deref().is_some_and(profiles::pins_api);
             Overrides::collect(&args)?.apply(selected, pinned)?;
+            preview_connected = true;
         }
         if model.is_none() {
             return Ok(());
@@ -1600,7 +1622,7 @@ fn run() -> Result<()> {
         }
         return result;
     }
-    terminal::run_live(mode, color, chat)
+    terminal::run_live(mode, color, chat, preview_connected && effort_flag.is_none())
 }
 
 /// `--list-models` as JSON: one array under `--output-format json`, one object per line

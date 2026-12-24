@@ -1,5 +1,5 @@
 pub(crate) mod worktree;
-use crate::{Chat, Effort, Execution, Result, label, tools::Tools};
+use crate::{Chat, Execution, Result, label, tools::Tools};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::{
@@ -1295,11 +1295,15 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             // A number keeps setting the subtask limit; every other `/agents` argument
             // selects or clears a custom agent below.
             let s = &mut chat.settings;
+            let spec = crate::model::detect_effort_spec(
+                s.model.api,
+                &s.model.name,
+                Some(&s.model.origin()),
+            );
             if !arg.is_empty() {
                 match name {
                     "/effort" => {
-                        s.effort = Effort::from_str(arg, false)
-                            .map_err(|_| "effort: none|low|medium|high|max")?
+                        s.effort = spec.parse_input(arg)?;
                     }
                     "/mode" => {
                         s.select_execution(Execution::from_str(arg, false).map_err(|_| "mode: auto|accept-edits|plan")?)
@@ -1320,11 +1324,23 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     }
                 }
                 chat.engine = chat.engine.clone().options(s);
+            } else if name == "/effort" && !spec.is_configurable() {
+                return Ok(match spec.mode {
+                    crate::model::EffortMode::FixedOn => {
+                        crate::t!("{} 固定开启深度思考，不支持档位调节。", s.model.name)
+                    }
+                    _ => crate::t!("{} 不支持思考强度调节。", s.model.name),
+                });
             }
+            let shown_effort = if spec.is_configurable() {
+                spec.display_label(s.effort).to_owned()
+            } else {
+                label(s.effort)
+            };
             Ok(crate::t!(
                 "mode {} · effort {} · thinking {} · 子任务上限 {} · 共享并发上限 {}",
                 label(s.execution),
-                label(s.effort),
+                shown_effort,
                 if s.thinking { "on" } else { "off" },
                 s.agents,
                 s.jobs

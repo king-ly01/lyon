@@ -1,7 +1,23 @@
 use super::*;
 
 /// Only the wire format changes. History, persisted messages and the tool loop stay in chat form.
-pub(super) fn convert(body: &mut Value, tools: &[Value], effort: crate::Effort, cache_key: Option<&str>) -> Result<()> {
+#[cfg(test)]
+pub(super) fn convert(
+    body: &mut Value,
+    tools: &[Value],
+    effort: crate::Effort,
+    cache_key: Option<&str>,
+) -> Result<()> {
+    let wire = (effort != crate::Effort::None).then(|| crate::label(effort));
+    convert_with_wire(body, tools, wire.as_deref(), cache_key)
+}
+
+pub(super) fn convert_with_wire(
+    body: &mut Value,
+    tools: &[Value],
+    effort_wire: Option<&str>,
+    cache_key: Option<&str>,
+) -> Result<()> {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     let messages = body.as_object_mut().unwrap().remove("messages").unwrap();
@@ -72,8 +88,8 @@ pub(super) fn convert(body: &mut Value, tools: &[Value], effort: crate::Effort, 
     if !instructions.is_empty() { body["instructions"] = json!(instructions.join("\n\n")); }
     body["store"] = json!(false);
     if let Some(key) = cache_key.filter(|k| !k.is_empty()) { body["prompt_cache_key"] = json!(key); }
-    if effort != crate::Effort::None {
-        body["reasoning"] = json!({"effort":crate::label(effort),"summary":"auto"});
+    if let Some(level) = effort_wire {
+        body["reasoning"] = json!({"effort": level, "summary": "auto"});
     }
     if !tools.is_empty() {
         let mut flat = Vec::new();

@@ -5904,10 +5904,10 @@ fn think_too_long(
 fn lower_effort(effort: crate::Effort) -> crate::Effort {
     use crate::Effort;
     match effort {
-        Effort::Max => Effort::High,
+        Effort::Max | Effort::XHigh => Effort::High,
         Effort::High => Effort::Medium,
         Effort::Medium => Effort::Low,
-        Effort::Low | Effort::None => Effort::None,
+        Effort::Minimal | Effort::Low | Effort::None => Effort::None,
     }
 }
 

@@ -1,5 +1,9 @@
-//! Family defaults, not a probe. Gate image input on vision verification, not this hint.
+//! Family defaults and 3-layer adaptive reasoning effort detection.
+//! Gate image input on vision verification, not this hint.
 use super::Api;
+use crate::Effort;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ModelCapabilities {
@@ -9,6 +13,433 @@ pub(crate) struct ModelCapabilities {
     pub supports_reasoning: bool,
     pub supports_prompt_cache: bool,
     pub prefer_responses: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffortMode {
+    /// Model does not support configurable reasoning effort.
+    Unsupported,
+    /// Model always reasons and exposes no user-tunable levels (e.g. deepseek-reasoner).
+    FixedOn,
+    /// Binary on/off thinking toggle (e.g. Ollama qwen3/deepseek-r1).
+    Binary,
+    /// Discrete vendor-native effort levels.
+    Levels,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffortSpec {
+    pub mode: EffortMode,
+    pub levels: Vec<Effort>,
+    pub default: Effort,
+    pub source: &'static str,
+}
+
+impl EffortSpec {
+    pub(crate) fn unsupported(source: &'static str) -> Self {
+        Self { mode: EffortMode::Unsupported, levels: Vec::new(), default: Effort::None, source }
+    }
+
+    pub(crate) fn fixed_on(source: &'static str) -> Self {
+        Self { mode: EffortMode::FixedOn, levels: Vec::new(), default: Effort::None, source }
+    }
+
+    pub(crate) fn binary(default: Effort, source: &'static str) -> Self {
+        let default = if default == Effort::None { Effort::None } else { Effort::High };
+        Self { mode: EffortMode::Binary, levels: vec![Effort::None, Effort::High], default, source }
+    }
+
+    pub(crate) fn levels(levels: &[Effort], default: Effort, source: &'static str) -> Self {
+        Self { mode: EffortMode::Levels, levels: levels.to_vec(), default, source }
+    }
+
+    pub(crate) fn is_configurable(&self) -> bool {
+        matches!(self.mode, EffortMode::Binary | EffortMode::Levels) && !self.levels.is_empty()
+    }
+
+    pub(crate) fn display_label(&self, effort: Effort) -> &'static str {
+        if self.mode == EffortMode::Binary {
+            return if effort == Effort::None { "off" } else { "on" };
+        }
+        if effort == Effort::None && self.levels.contains(&Effort::Max) {
+            return "off";
+        }
+        match effort {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
+    pub(crate) fn level_description(&self, effort: Effort) -> String {
+        if self.mode == EffortMode::Binary {
+            return if effort == Effort::None {
+                crate::t!("关闭深度思考（最快）").to_owned()
+            } else {
+                crate::t!("开启深度思考").to_owned()
+            };
+        }
+        match effort {
+            Effort::None => crate::t!("关闭深度思考 / 模型默认（最快）").to_owned(),
+            Effort::Minimal => crate::t!("极低思考强度（最低延迟，极少推理 Token）").to_owned(),
+            Effort::Low => crate::t!("低强度思考（轻量推理，省 Token）").to_owned(),
+            Effort::Medium => crate::t!("中等强度思考（平衡速度与质量）").to_owned(),
+            Effort::High => crate::t!("高强度思考（复杂编程与排查推荐）").to_owned(),
+            Effort::XHigh => crate::t!("超高强度思考（深度架构与复杂难题）").to_owned(),
+            Effort::Max => crate::t!("最大思考预算（深度推理上限）").to_owned(),
+        }
+    }
+
+    pub(crate) fn allowed_labels(&self) -> String {
+        self.levels
+            .iter()
+            .map(|&e| self.display_label(e))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// Maps any requested effort to the nearest supported level for this model.
+    pub(crate) fn clamp(&self, requested: Effort) -> Effort {
+        match self.mode {
+            EffortMode::Unsupported | EffortMode::FixedOn => Effort::None,
+            EffortMode::Binary => {
+                if requested == Effort::None { Effort::None } else { Effort::High }
+            }
+            EffortMode::Levels => {
+                if self.levels.is_empty() {
+                    return Effort::None;
+                }
+                if self.levels.contains(&requested) {
+                    return requested;
+                }
+                // Treat XHigh and Max as top-tier equivalents across vendors.
+                if requested == Effort::Max && self.levels.contains(&Effort::XHigh) {
+                    return Effort::XHigh;
+                }
+                if requested == Effort::XHigh && self.levels.contains(&Effort::Max) {
+                    return Effort::Max;
+                }
+                let rank = |e: Effort| -> i32 {
+                    match e {
+                        Effort::None => 0,
+                        Effort::Minimal => 1,
+                        Effort::Low => 2,
+                        Effort::Medium => 3,
+                        Effort::High => 4,
+                        Effort::XHigh => 5,
+                        Effort::Max => 6,
+                    }
+                };
+                let target = rank(requested);
+                *self
+                    .levels
+                    .iter()
+                    .min_by_key(|&&cand| (rank(cand) - target).abs())
+                    .unwrap_or(&self.default)
+            }
+        }
+    }
+
+    /// Parses interactive `/effort <arg>` strictly against this model's supported levels
+    /// (while still accepting friendly synonyms like `off`/`default` for `None`, `on` for
+    /// Binary, and `xhigh`/`max` top-level equivalence).
+    pub(crate) fn parse_input(&self, raw: &str) -> std::result::Result<Effort, String> {
+        match self.mode {
+            EffortMode::Unsupported => {
+                return Err(crate::t!("当前模型不支持思考强度调节").to_owned());
+            }
+            EffortMode::FixedOn => {
+                return Err(crate::t!("当前模型固定开启深度思考，不支持档位调节").to_owned());
+            }
+            EffortMode::Binary => {
+                let lower = raw.trim().to_ascii_lowercase();
+                return match lower.as_str() {
+                    "off" | "none" | "false" | "0" => Ok(Effort::None),
+                    "on" | "true" | "1" | "high" | "medium" | "low" => Ok(Effort::High),
+                    _ => Err(format!("effort: {}", self.allowed_labels())),
+                };
+            }
+            EffortMode::Levels => {}
+        }
+        let Some(parsed) = Effort::parse_flexible(raw) else {
+            return Err(format!("effort: {}", self.allowed_labels()));
+        };
+        if self.levels.contains(&parsed) {
+            return Ok(parsed);
+        }
+        if parsed == Effort::Max && self.levels.contains(&Effort::XHigh) {
+            return Ok(Effort::XHigh);
+        }
+        if parsed == Effort::XHigh && self.levels.contains(&Effort::Max) {
+            return Ok(Effort::Max);
+        }
+        Err(format!("effort: {}", self.allowed_labels()))
+    }
+
+    /// Wire string for OpenAI Chat (`reasoning_effort`) and Responses (`reasoning.effort`).
+    pub(crate) fn openai_wire(&self, effort: Effort) -> Option<&'static str> {
+        if effort == Effort::None || !self.is_configurable() {
+            return None;
+        }
+        let eff = if self.source == "fallback" && matches!(effort, Effort::Max | Effort::XHigh) {
+            effort
+        } else {
+            self.clamp(effort)
+        };
+        match eff {
+            Effort::None => None,
+            Effort::Minimal => Some("minimal"),
+            Effort::Low => Some("low"),
+            Effort::Medium => Some("medium"),
+            Effort::High => Some("high"),
+            Effort::XHigh => Some("xhigh"),
+            Effort::Max => Some("max"),
+        }
+    }
+}
+
+static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(String, String), EffortSpec>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn cache_key(origin: &str, model_id: &str) -> (String, String) {
+    (origin.trim().to_ascii_lowercase(), model_id.trim().to_ascii_lowercase())
+}
+
+pub(crate) fn record_learned_effort(origin: &str, model_id: &str, spec: EffortSpec) {
+    if origin.is_empty() || model_id.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = LEARNED_EFFORTS.write() {
+        guard.insert(cache_key(origin, model_id), spec);
+    }
+}
+
+pub(crate) fn get_learned_effort(origin: &str, model_id: &str) -> Option<EffortSpec> {
+    LEARNED_EFFORTS
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&cache_key(origin, model_id)).cloned())
+}
+
+/// Layer 3: Learns a model's real supported effort levels from an upstream HTTP 400 error.
+pub(crate) fn learn_effort_from_400(origin: &str, model_id: &str, err_text: &str) -> Option<EffortSpec> {
+    let lower = err_text.to_ascii_lowercase();
+    let mentions_effort = lower.contains("reasoning_effort")
+        || lower.contains("reasoning.effort")
+        || (lower.contains("reasoning") && lower.contains("effort"))
+        || (lower.contains("thinking") && lower.contains("not supported"));
+    if !mentions_effort {
+        return None;
+    }
+    // Unsupported parameter / model does not support reasoning effort at all
+    if lower.contains("not supported")
+        || lower.contains("unsupported parameter")
+        || lower.contains("unknown parameter")
+        || lower.contains("unrecognized request argument")
+        || lower.contains("does not support")
+    {
+        if !lower.contains("supported values") && !lower.contains("must be one of") && !lower.contains("valid values") {
+            let spec = EffortSpec::unsupported("learned");
+            record_learned_effort(origin, model_id, spec.clone());
+            return Some(spec);
+        }
+    }
+    // Extract quoted supported values ONLY from the enum clause (never from "Invalid value 'xhigh'")
+    let enum_slice = ["supported values", "must be one of", "valid values", "allowed values"]
+        .iter()
+        .find_map(|marker| lower.find(marker).map(|i| &lower[i..]))
+        .unwrap_or(&lower);
+    let mut found = Vec::new();
+    for (token, eff) in [
+        ("none", Effort::None),
+        ("minimal", Effort::Minimal),
+        ("low", Effort::Low),
+        ("medium", Effort::Medium),
+        ("high", Effort::High),
+        ("xhigh", Effort::XHigh),
+        ("max", Effort::Max),
+    ] {
+        let quoted = [
+            format!("'{token}'"),
+            format!("\"{token}\""),
+            format!("`{token}`"),
+        ];
+        if quoted.iter().any(|q| enum_slice.contains(q)) {
+            found.push(eff);
+        }
+    }
+    if !found.is_empty() {
+        let default = if found.contains(&Effort::Medium) {
+            Effort::Medium
+        } else if found.contains(&Effort::High) {
+            Effort::High
+        } else {
+            found[0]
+        };
+        let spec = EffortSpec::levels(&found, default, "learned");
+        record_learned_effort(origin, model_id, spec.clone());
+        return Some(spec);
+    }
+    None
+}
+
+/// Layer 1 + Layer 2 + Layer 3 adaptive effort profile for `(protocol, model_id, origin)`.
+pub(crate) fn detect_effort_spec(protocol: Api, model_id: &str, origin: Option<&str>) -> EffortSpec {
+    if let Some(orig) = origin
+        && let Some(learned) = get_learned_effort(orig, model_id)
+    {
+        return learned;
+    }
+    let id = model_id.trim().to_ascii_lowercase();
+    let id = id.rsplit('/').next().unwrap_or_default();
+    let id = id.split(':').next().unwrap_or(id);
+    let has = |name| family(id, name);
+    let any = |names: &[&str]| names.iter().any(|name| family(id, name));
+
+    // Ollama local models: gpt-oss supports low/medium/high; reasoning models are binary off/on.
+    if protocol == Api::Ollama {
+        if has("gpt-oss") {
+            return EffortSpec::levels(&[Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+        }
+        if any(&["deepseek-r1", "r1", "qwq", "thinking"])
+            || (has("qwen3") && !any(&["coder", "instruct"]))
+            || any(&["glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "glm4"])
+        {
+            return EffortSpec::binary(Effort::High, "family");
+        }
+        if any(&["llama", "llama2", "llama3", "llama4", "mistral", "mixtral", "gemma", "gemma2", "gemma3", "codellama", "phi", "phi3", "phi4", "starcoder", "qwen2.5", "qwen3-coder"])
+            || id.starts_with("llama")
+            || id.starts_with("gemma")
+            || id.starts_with("phi")
+        {
+            return EffortSpec::unsupported("family");
+        }
+        return EffortSpec::binary(Effort::None, "fallback");
+    }
+
+    // OpenAI GPT-5.2+ / GPT-6.x / Codex / Astra (including enterprise gateway prefixes like `business-gpt-6.3-astra`)
+    let gpt_xhigh = any(&["gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5", "gpt-6", "codex", "astra"]);
+    if gpt_xhigh {
+        return EffortSpec::levels(
+            &[Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh],
+            Effort::High,
+            "family",
+        );
+    }
+    // OpenAI GPT-5 / 5.0 / 5.1 / mini / nano (minimal/low/medium/high)
+    if has("gpt-5") {
+        return EffortSpec::levels(
+            &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+            Effort::High,
+            "family",
+        );
+    }
+    // OpenAI o1 / o3 / o4 reasoning series
+    if any(&["o1-mini", "o1-preview"]) {
+        return EffortSpec::unsupported("family");
+    }
+    if any(&["o1", "o3", "o4"]) {
+        return EffortSpec::levels(&[Effort::Low, Effort::Medium, Effort::High], Effort::High, "family");
+    }
+    // OpenAI non-reasoning models
+    if any(&["gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4", "gpt-3.5"]) {
+        return EffortSpec::unsupported("family");
+    }
+
+    // Anthropic Claude (direct & Bedrock)
+    if any(&["claude", "sonnet", "opus", "haiku"]) {
+        if any(&["4.7", "4-7", "4.6", "4-6", "4.5", "4-5", "4.1", "4-1", "4"]) {
+            return EffortSpec::levels(
+                &[Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Max],
+                Effort::High,
+                "family",
+            );
+        }
+        if any(&["3.7", "3-7"]) {
+            return EffortSpec::levels(
+                &[Effort::None, Effort::Low, Effort::Medium, Effort::High],
+                Effort::Medium,
+                "family",
+            );
+        }
+        return EffortSpec::unsupported("family");
+    }
+
+    // Google Gemini 3 & 2.5
+    if any(&["gemini-3", "gemini-3.0", "gemini-3.1"]) {
+        if has("flash") {
+            return EffortSpec::levels(
+                &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
+                Effort::Medium,
+                "family",
+            );
+        }
+        return EffortSpec::levels(&[Effort::Low, Effort::High], Effort::High, "family");
+    }
+    if has("gemini-2.5") {
+        if has("flash") {
+            return EffortSpec::levels(
+                &[Effort::None, Effort::Low, Effort::Medium, Effort::High],
+                Effort::Medium,
+                "family",
+            );
+        }
+        return EffortSpec::levels(&[Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+    }
+    if any(&["gemini-2.0", "gemini-1.5", "gemini-1.0"]) {
+        return EffortSpec::unsupported("family");
+    }
+
+    // DeepSeek
+    if any(&["deepseek-reasoner", "reasoner", "deepseek-r1", "r1"]) {
+        return EffortSpec::fixed_on("family");
+    }
+    if any(&["deepseek-v3.1", "deepseek-v3.2"]) || (has("deepseek") && any(&["v3.1", "v3.2", "thinking"])) {
+        return EffortSpec::levels(&[Effort::None, Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+    }
+    if has("deepseek") || id == "v3" {
+        return EffortSpec::unsupported("family");
+    }
+
+    // Zhipu GLM / Qwen3 / Kimi / MiniMax hybrid reasoning models
+    if any(&["glm-5", "glm-4.5", "glm-4.5v", "glm-4.6", "glm-4.6v", "glm-4.7", "glm-z1"]) {
+        return EffortSpec::levels(&[Effort::None, Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+    }
+    if any(&["glm-4", "glm-4v"]) {
+        return EffortSpec::unsupported("family");
+    }
+    if has("qwq") || (has("qwen3") && !any(&["coder", "instruct"])) {
+        return EffortSpec::levels(&[Effort::None, Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+    }
+    if any(&["qwen", "qwen2.5", "qwen3-coder"]) {
+        return EffortSpec::unsupported("family");
+    }
+    if (has("kimi-k2") && has("thinking")) || has("minimax-m2") || has("thinking") {
+        return EffortSpec::levels(&[Effort::None, Effort::Low, Effort::Medium, Effort::High], Effort::Medium, "family");
+    }
+
+    // Layer 3 fallback for unknown custom gateway models
+    match protocol {
+        Api::Responses | Api::AzureResponses => EffortSpec::levels(
+            &[Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh],
+            Effort::None,
+            "fallback",
+        ),
+        Api::Anthropic | Api::Bedrock => EffortSpec::levels(
+            &[Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Max],
+            Effort::None,
+            "fallback",
+        ),
+        _ => EffortSpec::levels(
+            &[Effort::None, Effort::Low, Effort::Medium, Effort::High],
+            Effort::None,
+            "fallback",
+        ),
+    }
 }
 
 // Require whole family tokens (o3, not foo3 or o30). Deployment prefixes,
@@ -176,5 +607,63 @@ mod tests {
         for id in ["foo3", "o12", "gpt-50", "codex/team", "🌏-o4x", "azure-deployment"] {
             assert_eq!(detect_capabilities(Chat, id), unknown, "{id}");
         }
+    }
+
+    #[test]
+    fn adaptive_effort_spec_matches_each_vendor_natively() {
+        // OpenAI GPT-5.2+/6.x/Astra -> 5 levels ending in xhigh
+        let astra = detect_effort_spec(Responses, "business-gpt-6.3-astra", None);
+        assert_eq!(astra.levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::XHigh]);
+        assert_eq!(astra.openai_wire(Effort::Max), Some("xhigh"));
+        assert_eq!(astra.openai_wire(Effort::XHigh), Some("xhigh"));
+
+        // OpenAI GPT-5 mini -> minimal/low/medium/high (no xhigh)
+        let gpt5m = detect_effort_spec(Responses, "gpt-5-mini", None);
+        assert_eq!(gpt5m.levels, vec![Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(gpt5m.clamp(Effort::XHigh), Effort::High);
+
+        // OpenAI o3 -> low/medium/high only
+        let o3 = detect_effort_spec(Responses, "openai/o3", None);
+        assert_eq!(o3.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(o3.clamp(Effort::None), Effort::Low);
+
+        // Non-reasoning OpenAI -> unsupported
+        assert!(!detect_effort_spec(Chat, "gpt-4o", None).is_configurable());
+        assert!(!detect_effort_spec(Chat, "o1-mini", None).is_configurable());
+
+        // Anthropic Claude 4.6 -> off/low/medium/high/max
+        let claude46 = detect_effort_spec(Anthropic, "claude-opus-4-6", None);
+        assert_eq!(claude46.levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Max]);
+        assert_eq!(claude46.display_label(Effort::None), "off");
+        assert!(!detect_effort_spec(Anthropic, "claude-3-5-sonnet", None).is_configurable());
+
+        // Google Gemini 3 Pro -> low/high; Gemini 3 Flash -> minimal/low/medium/high; 2.5 Pro -> low/med/high; 2.5 Flash -> none/low/med/high
+        assert_eq!(detect_effort_spec(Gemini, "gemini-3-pro", None).levels, vec![Effort::Low, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-3-flash", None).levels, vec![Effort::Minimal, Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-pro", None).levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Gemini, "gemini-2.5-flash", None).levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
+        assert!(!detect_effort_spec(Gemini, "gemini-2.0-flash", None).is_configurable());
+
+        // DeepSeek R1/Reasoner -> FixedOn; GLM-5.4 & Qwen3 -> none/low/medium/high
+        assert_eq!(detect_effort_spec(Chat, "deepseek-reasoner", None).mode, EffortMode::FixedOn);
+        assert_eq!(detect_effort_spec(Chat, "glm-5.4", None).levels, vec![Effort::None, Effort::Low, Effort::Medium, Effort::High]);
+
+        // Ollama gpt-oss -> low/medium/high; qwen3 -> binary off/on; llama3 -> unsupported
+        assert_eq!(detect_effort_spec(Ollama, "gpt-oss:20b", None).levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Ollama, "qwen3:32b", None).mode, EffortMode::Binary);
+        assert!(!detect_effort_spec(Ollama, "llama3:8b", None).is_configurable());
+
+        // Layer 3 HTTP 400 enum learning
+        let orig = "https://learn-test.example.invalid";
+        let learned = learn_effort_from_400(
+            orig,
+            "custom-acme-model",
+            "Invalid value 'xhigh' for reasoning_effort. Supported values are: 'low', 'medium', and 'high'.",
+        )
+        .expect("should learn enum from 400");
+        assert_eq!(learned.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        let cached = detect_effort_spec(Chat, "custom-acme-model", Some(orig));
+        assert_eq!(cached.source, "learned");
+        assert_eq!(cached.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
     }
 }

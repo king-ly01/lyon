@@ -47,6 +47,16 @@ ensure_path_rc() {
             fi
         fi
     done
+    if [ -z "$_updated" ]; then
+        case ${SHELL:-} in
+            */zsh) _default_rc="$HOME/.zshrc" ;;
+            */bash) _default_rc="$HOME/.bashrc" ;;
+            *) if [ "$(uname -s)" = "Darwin" ]; then _default_rc="$HOME/.zshrc"; else _default_rc="$HOME/.profile"; fi ;;
+        esac
+        if ! grep -Fq "$_dir" "$_default_rc" 2>/dev/null; then
+            printf '# Lyon CLI\n%s\n' "$_line" >> "$_default_rc" 2>/dev/null && _updated="$_default_rc"
+        fi
+    fi
     if [ -n "$_updated" ]; then
         printf 'Added %s to PATH in %s.\n' "$_dir" "$_updated"
         if [ "$(uname -s)" = "Darwin" ] || [ "${SHELL##*/}" = "zsh" ]; then
@@ -194,9 +204,13 @@ install_from_file() {
             esac
         fi
         _preferred="$file/lyon-$_os-$_arch${_libc:+-musl}.tar.gz"
+        _has_pkg=
+        for _cand in "$file"/lyon-*.tar.gz "$file"/lyon-*.zip; do
+            if [ -f "$_cand" ]; then _has_pkg=1; break; fi
+        done
         if [ -n "$_os" ] && [ -n "$_arch" ] && [ -f "$_preferred" ]; then
             file=$_preferred
-        elif [ -n "$_os" ] && [ -n "$_arch" ] && ls "$file"/lyon-*.tar.gz "$file"/lyon-*.zip >/dev/null 2>&1; then
+        elif [ -n "$_os" ] && [ -n "$_arch" ] && [ -n "$_has_pkg" ]; then
             die "No package matching lyon-$_os-$_arch${_libc:+-musl}.tar.gz in $file (mirror may be updating; please retry in 1 minute)"
         else
             file=$(ls "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)

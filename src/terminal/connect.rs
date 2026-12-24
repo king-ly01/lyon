@@ -371,15 +371,16 @@ impl Connect {
             }
             Step::Base => {
                 let clean = super::sanitize_paste(text, false);
-                let trimmed = clean.trim();
+                let normalized = clean_user_base_url(clean.trim());
                 let preset_default = self.provider.map_or("", |p| p.base_url);
-                // Replacing untouched preset default when pasting a full URL avoids
+                // Replacing untouched preset default when pasting a full URL (even with
+                // full-width colons, zero-width spaces, or a bare host) avoids
                 // accidental `https://api.openai.com/v1https://...` concatenation.
                 if !preset_default.is_empty()
                     && self.field.text.trim() == preset_default
-                    && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && (normalized.starts_with("http://") || normalized.starts_with("https://"))
                 {
-                    self.field = Field::new(trimmed);
+                    self.field = Field::new(&normalized);
                 } else {
                     self.field.insert(&clean);
                 }

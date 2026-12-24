@@ -100,6 +100,8 @@ struct Profile {
     no_proxy: bool,
     /// What `/effort` saved for this profile; `None` follows the global preference.
     effort: Option<Effort>,
+    /// Per-model effort overrides under this profile (e.g. different models on one gateway).
+    model_efforts: BTreeMap<String, Effort>,
     /// Model ids on this profile's endpoint that a `-p` turn moves to, in order, when the
     /// main model runs out of quota or cannot be reached.
     fallback: Vec<String>,
@@ -752,8 +754,17 @@ pub fn remove(name: &str) -> Result<()> { edit(name, Config::remove) }
 
 /// The effort saved for the profile a session is connected through, or the preference
 /// of every session without one when `profile` is `None`.
+#[cfg(test)]
 pub fn set_effort(profile: Option<&str>, effort: Effort) -> Result<()> {
-    if let Some(name) = profile { return edit(name, |config, name| config.set_effort(name, effort)); }
+    set_model_effort(profile, None, effort)
+}
+
+/// Saves `effort` for `(profile, model)` (and updates `profile.effort` as fallback),
+/// or saves the global preference when `profile` is `None`.
+pub fn set_model_effort(profile: Option<&str>, model: Option<&str>, effort: Effort) -> Result<()> {
+    if let Some(name) = profile {
+        return edit(name, |config, name| config.set_model_effort(name, model, effort));
+    }
     // The preference is the one setting saved into a configuration that does not exist
     // yet; the lock creates its directory privately and the write stays `0600`.
     edit_config(&config_path()?, |config| {
@@ -1454,6 +1465,7 @@ impl Pending {
                 credential: stored,
                 no_proxy: self.provider.no_proxy,
                 effort: None,
+                model_efforts: BTreeMap::new(),
                 fallback: Vec::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
@@ -1542,7 +1554,7 @@ fn parse_effort(value: &Value, field: &str) -> Result<Effort> {
     value
         .as_str()
         .and_then(|name| Effort::from_str(name, false).ok())
-        .ok_or_else(|| format!("{field} must be none, low, medium, high or max").into())
+        .ok_or_else(|| format!("{field} must be none, minimal, low, medium, high, xhigh or max").into())
 }
 
 /// A `tmpdir` setting: `~`, a path below `~`, a path starting with `{workspace}` or an
@@ -1686,6 +1698,7 @@ impl Config {
                     "no_proxy",
                     "api",
                     "effort",
+                    "model_efforts",
                     "fallback",
                     "env",
                     "tmpdir",
@@ -1741,6 +1754,20 @@ impl Config {
                 None => None,
                 Some(value) => Some(parse_effort(value, "profile effort")?),
             };
+            let model_efforts = match fields.get("model_efforts") {
+                None => BTreeMap::new(),
+                Some(Value::Object(map)) => {
+                    let mut parsed = BTreeMap::new();
+                    for (mid, val) in map {
+                        if mid.trim().is_empty() || mid.chars().any(char::is_control) {
+                            return Err("profile model_efforts keys must be valid model ids".into());
+                        }
+                        parsed.insert(mid.clone(), parse_effort(val, "profile model_efforts")?);
+                    }
+                    parsed
+                }
+                Some(_) => return Err("profile model_efforts must be an object".into()),
+            };
             let fallback = match fields.get("fallback") {
                 None => Vec::new(),
                 Some(Value::Array(list)) => list
@@ -1792,6 +1819,7 @@ impl Config {
                     credential,
                     no_proxy,
                     effort,
+                    model_efforts,
                     fallback,
                     env: profile_env,
                     tmpdir: profile_tmpdir,
@@ -1827,6 +1855,13 @@ impl Config {
             put_options(&mut fields, &profile.options);
             if let Some(effort) = profile.effort {
                 fields.insert("effort".into(), json!(crate::label(effort)));
+            }
+            if !profile.model_efforts.is_empty() {
+                let mut me = Map::new();
+                for (mid, &eff) in &profile.model_efforts {
+                    me.insert(mid.clone(), json!(crate::label(eff)));
+                }
+                fields.insert("model_efforts".into(), Value::Object(me));
             }
             match &profile.credential {
                 Some(Credential::Env(name)) => { fields.insert("key_env".into(), json!(name)); }
@@ -1872,8 +1907,12 @@ impl Config {
         Ok(())
     }
 
-    fn set_effort(&mut self, name: &str, effort: Effort) -> Result<()> {
-        self.profiles.get_mut(name).ok_or("profile not found")?.effort = Some(effort);
+    fn set_model_effort(&mut self, name: &str, model: Option<&str>, effort: Effort) -> Result<()> {
+        let entry = self.profiles.get_mut(name).ok_or("profile not found")?;
+        entry.effort = Some(effort);
+        if let Some(mid) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            entry.model_efforts.insert(mid.to_owned(), effort);
+        }
         Ok(())
     }
 
@@ -1952,11 +1991,16 @@ impl Config {
         }
         let mut model = Model::configure_with(&base, key, chosen_model, profile.no_proxy, api, options)?;
         model.profile = Some(name.to_owned());
-        // The profile's own effort, else the preference, else what the model asks for.
-        model.effort = profile.effort.or(self.effort).unwrap_or_else(|| {
-            if reasoning_model(chosen_model) {
-                Effort::High
-            } else { Effort::None }
+        // Per-model override > profile default > global preference > model's own default.
+        // Wire encoders clamp/translate to what each provider's protocol natively accepts.
+        let explicit = profile
+            .model_efforts
+            .get(chosen_model)
+            .copied()
+            .or(profile.effort)
+            .or(self.effort);
+        model.effort = explicit.unwrap_or_else(|| {
+            if reasoning_model(chosen_model) { Effort::High } else { Effort::None }
         });
         Ok(model)
     }
@@ -2572,6 +2616,7 @@ mod tests {
                 credential: None,
                 no_proxy: false,
                 effort: None,
+                model_efforts: BTreeMap::new(),
                 fallback: Vec::new(),
                 env: BTreeMap::new(),
                 tmpdir: None,
@@ -2747,7 +2792,7 @@ mod tests {
             ] {
                 assert_eq!(
                     parse(document).err().unwrap().to_string(),
-                    format!("{field} must be none, low, medium, high or max"),
+                    format!("{field} must be none, minimal, low, medium, high, xhigh or max"),
                     "{bad}"
                 );
             }

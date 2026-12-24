@@ -63,7 +63,20 @@ pub(super) fn encode(
     if let Some(max) = options.max_tokens { config["maxOutputTokens"] = json!(max); }
     if wire::thinking_on(effort) {
         config["thinkingConfig"] = if strict_signer(model) {
-            json!({"includeThoughts": true, "thinkingLevel": if matches!(effort, Effort::High | Effort::Max) { "HIGH" } else { "LOW" }})
+            let level = if model.to_ascii_lowercase().contains("flash") {
+                match effort {
+                    Effort::Minimal => "MINIMAL",
+                    Effort::Low => "LOW",
+                    Effort::Medium => "MEDIUM",
+                    Effort::High | Effort::XHigh | Effort::Max => "HIGH",
+                    Effort::None => "LOW",
+                }
+            } else if matches!(effort, Effort::High | Effort::XHigh | Effort::Max) {
+                "HIGH"
+            } else {
+                "LOW"
+            };
+            json!({"includeThoughts": true, "thinkingLevel": level})
         } else {
             json!({"includeThoughts": true, "thinkingBudget": wire::thinking_budget(effort)})
         };
