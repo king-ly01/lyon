@@ -253,6 +253,48 @@ pub(super) fn extract_message_text(content: &serde_json::Value) -> String {
     out
 }
 
+fn format_replayed_tool_output(raw: &str, max_w: usize) -> (bool, Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(status) = val.get("status").and_then(serde_json::Value::as_i64)
+    {
+        let stdout = val.get("stdout").and_then(serde_json::Value::as_str).unwrap_or("");
+        let stderr = val.get("stderr").and_then(serde_json::Value::as_str).unwrap_or("");
+        let out_lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+        let err_lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        if status == 0 {
+            let summary = if out_lines.is_empty() {
+                "✓ exit 0".to_owned()
+            } else if out_lines.len() == 1 {
+                let first = safe(out_lines[0]).replace('\t', " ");
+                format!("✓ {}", clip(&first, max_w.saturating_sub(2)))
+            } else {
+                format!("✓ exit 0 · {} lines stdout", out_lines.len())
+            };
+            return (false, vec![summary]);
+        }
+        let mut lines = vec![format!("exit {status}")];
+        if let Some(first) = err_lines.first().or_else(|| out_lines.first()) {
+            let clean = safe(first).replace('\t', " ");
+            lines.push(clip(&clean, max_w).to_owned());
+        }
+        return (true, lines);
+    }
+    let is_err = trimmed.starts_with("error:") || trimmed.starts_with("tool error");
+    let non_empty: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return (is_err, Vec::new());
+    }
+    let first_clean = safe(non_empty[0]).replace('\t', " ");
+    let first = clip(&first_clean, max_w);
+    if non_empty.len() == 1 {
+        (is_err, vec![first.to_owned()])
+    } else {
+        (is_err, vec![format!("{first}  (+{} lines)", non_empty.len() - 1)])
+    }
+}
+
 pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -> io::Result<()> {
     for message in messages {
         match message["role"].as_str() {
@@ -332,29 +374,20 @@ pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json
             Some("tool") => {
                 let text = extract_message_text(&message["content"]);
                 if !text.is_empty() {
-                    let is_err = text.starts_with("error:");
+                    let max_w = out.width.saturating_sub(6).clamp(40, 120);
+                    let (is_err, lines) = format_replayed_tool_output(&text, max_w);
                     let colors = ColorTier::detect(out.color);
-                    let mut shown = 0usize;
-                    for line_text in text.lines() {
-                        if line_text.trim().is_empty() {
-                            continue;
-                        }
-                        if shown >= 3 {
-                            progress(out, "  │ …")?;
-                            break;
-                        }
-                        let text = safe(line_text).replace('\t', "    ");
+                    for (idx, line_text) in lines.into_iter().enumerate() {
                         if is_err {
-                            let prefix = if shown == 0 {
+                            let prefix = if idx == 0 {
                                 colors.error_badge("  ✗ ")
                             } else {
                                 colors.error_gutter("  │ ")
                             };
-                            transcript(out, &(prefix + &colors.error_text(&text)))?;
+                            transcript(out, &(prefix + &colors.error_text(&line_text)))?;
                         } else {
-                            progress(out, &format!("  │ {text}"))?;
+                            progress(out, &format!("  └─ {line_text}"))?;
                         }
-                        shown += 1;
                     }
                 }
             }

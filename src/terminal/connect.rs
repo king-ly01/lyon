@@ -156,6 +156,35 @@ fn ambient_region() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Cleans common clipboard/IME artifacts on macOS/Windows Base URL inputs:
+/// invisible zero-width/BOM/NBSP characters, surrounding quotes/backticks,
+/// Chinese IME full-width colons/slashes, and omitted `https://` on bare hosts.
+fn clean_user_base_url(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .filter(|&c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .map(|c| match c {
+            '\u{00A0}' => ' ',
+            '：' => ':',
+            '／' => '/',
+            _ => c,
+        })
+        .collect();
+    s = s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>')).trim().to_owned();
+    if s.is_empty() || s.contains("://") || s.contains(char::is_whitespace) {
+        return s;
+    }
+    let host_part = s.split('/').next().unwrap_or("");
+    let host_only = host_part.split(':').next().unwrap_or("");
+    if host_only == "localhost" || host_only == "127.0.0.1" {
+        format!("http://{s}")
+    } else if host_only.contains('.') && !host_part.starts_with('.') && !s.starts_with('/') {
+        format!("https://{s}")
+    } else {
+        s
+    }
+}
+
 /// The address shape the Base step suggests: the preset's own, else the protocol's
 /// canonical root.
 fn example(api: Api, provider: &Provider) -> &'static str {
@@ -303,7 +332,7 @@ impl Connect {
             }
             Step::Region | Step::Base | Step::Version | Step::Key => {
                 match key.code {
-                    KeyCode::Enter => {
+                    KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => {
                         return match self.step {
                             Step::Region => self.confirm_region(),
                             Step::Base => self.confirm_base(),
@@ -340,7 +369,23 @@ impl Connect {
             Step::Provider | Step::Protocol | Step::Auth | Step::Model => {
                 self.typed(text, selected)
             }
-            Step::Region | Step::Base | Step::Version | Step::Key => {
+            Step::Base => {
+                let clean = super::sanitize_paste(text, false);
+                let trimmed = clean.trim();
+                let preset_default = self.provider.map_or("", |p| p.base_url);
+                // Replacing untouched preset default when pasting a full URL avoids
+                // accidental `https://api.openai.com/v1https://...` concatenation.
+                if !preset_default.is_empty()
+                    && self.field.text.trim() == preset_default
+                    && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                {
+                    self.field = Field::new(trimmed);
+                } else {
+                    self.field.insert(&clean);
+                }
+                self.notice = None;
+            }
+            Step::Region | Step::Version | Step::Key => {
                 self.field.insert(text);
                 self.notice = None;
             }
@@ -602,7 +647,8 @@ impl Connect {
         let Some(provider) = self.provider else {
             return Outcome::Keep;
         };
-        let typed = crate::model::normalize_base(&self.field.text);
+        let cleaned = clean_user_base_url(&self.field.text);
+        let typed = crate::model::normalize_base(&cleaned);
         let base = if typed.is_empty() {
             provider.base_url
         } else {
@@ -2232,5 +2278,28 @@ mod tests {
                 .hint(&[], 1, 0)
                 .contains("this protocol has no model listing; type the model ID")
         );
+    }
+
+    #[test]
+    fn macos_paste_over_default_and_clean_base_url_enter_advances() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut connect = Connect::start(rt.handle().clone());
+        let mut selected = 0;
+        // Pick openai (pre-filled https://api.openai.com/v1)
+        connect.insert("openai", &mut selected);
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Base);
+        // Pasting a full URL replaces untouched preset default instead of concatenating
+        connect.insert("https://tsen.ai-union.club/v1\n", &mut selected);
+        assert_eq!(connect.field.text, "https://tsen.ai-union.club/v1");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Key);
+        assert_eq!(connect.base, "https://tsen.ai-union.club/v1");
+
+        // Bare host, zero-width spaces, quotes, and full-width Chinese IME colons clean cleanly
+        assert_eq!(clean_user_base_url("tsen.ai-union.club/v1"), "https://tsen.ai-union.club/v1");
+        assert_eq!(clean_user_base_url("`\"https：//api.example.com/v1\u{200B}\"`"), "https://api.example.com/v1");
+        assert_eq!(clean_user_base_url("localhost:11434/v1"), "http://localhost:11434/v1");
+        assert_eq!(clean_user_base_url("ftp://host/v1"), "ftp://host/v1");
     }
 }

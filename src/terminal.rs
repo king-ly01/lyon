@@ -2040,16 +2040,6 @@ fn resume_session<W: Write>(
     };
     chat.switch_session(Some(id.clone()));
     reset_session_page(out, state, chat)?;
-    let short_id: String = id.chars().take(8).collect();
-    if out.inline {
-        let header = if title.is_empty() {
-            format!("─── 已切换至会话 {short_id}（{} 条消息）───", messages.len())
-        } else {
-            format!("─── 已切换至会话：{} · {short_id}（{} 条消息）───", clip(&title, 48), messages.len())
-        };
-        transcript(out, "")?;
-        transcript(out, &crate::render::paint(&header, 1, out.color))?;
-    }
     if messages.is_empty() {
         line(out, crate::t!("该会话暂无历史消息（已切入，下一条消息将在此会话继续）"))?;
     } else {
@@ -2065,7 +2055,11 @@ fn resume_session<W: Write>(
             state.question = Some(question);
         }
         line(out, &format!("已切回运行中会话：{}（后台任务仍在继续）", safe(&id)))?;
-    } else { line(out, &crate::t!("已恢复：{}", safe(&id)))?; }
+    } else if !title.is_empty() {
+        line(out, &format!("{} · {}", crate::t!("已恢复：{}", safe(&id)), clip(&title, 40)))?;
+    } else {
+        line(out, &crate::t!("已恢复：{}", safe(&id)))?;
+    }
     if let Some(notice) = parked { line(out, &notice)?; }
     state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
     out.flush()?;
@@ -2858,11 +2852,23 @@ fn reset_session_page(
     state.board = board::Board::default();
     state.agent_counts = (0, 0);
     out.held = false;
-    if out.color && !out.inline {
+    if out.color {
         out.forget();
-        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-        queue!(out, cursor::SavePosition)?;
-        brand(out, state, Some(chat))?;
+        if out.inline {
+            out.inline_row = 0;
+            out.inline_drawn = false;
+            out.inline_up = 0;
+            out.inline_row_widths.clear();
+            out.inline_cursor_col = 0;
+            out.inline_footer = None;
+            out.inline_midline = false;
+            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            brand(out, state, Some(chat))?;
+        } else {
+            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            queue!(out, cursor::SavePosition)?;
+            brand(out, state, Some(chat))?;
+        }
     }
     Ok(())
 }
@@ -4470,10 +4476,22 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     for text in help_lines(&state, &argument) { line(&mut out, &text)?; }
                 }
                 Command::Clear => {
-                    if color && mode == Mode::Alternate {
+                    if color {
                         out.forget();
-                        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                        queue!(out, cursor::SavePosition)?;
+                        if mode == Mode::Inline {
+                            out.inline_row = 0;
+                            out.inline_drawn = false;
+                            out.inline_up = 0;
+                            out.inline_row_widths.clear();
+                            out.inline_cursor_col = 0;
+                            out.inline_footer = None;
+                            out.inline_midline = false;
+                            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                            brand(&mut out, &state, Some(chat))?;
+                        } else {
+                            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                            queue!(out, cursor::SavePosition)?;
+                        }
                     } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
                 }
                 Command::List => {
@@ -6227,9 +6245,21 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 return Ok(None);
             }
             Command::Clear => {
-                if color && mode == Mode::Alternate {
+                if color {
                     out.forget();
-                    execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
+                    if mode == Mode::Inline {
+                        out.inline_row = 0;
+                        out.inline_drawn = false;
+                        out.inline_up = 0;
+                        out.inline_row_widths.clear();
+                        out.inline_cursor_col = 0;
+                        out.inline_footer = None;
+                        out.inline_midline = false;
+                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                        brand(&mut out, &state, None)?;
+                    } else {
+                        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
+                    }
                 } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
             }
             Command::Help if argument.is_empty() && out.color && !state.snapshot => {
