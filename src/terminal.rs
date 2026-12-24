@@ -234,6 +234,7 @@ struct State {
     idle: String,
     search: Option<Search>,
     picker: Option<Picker>,
+    pick_effort_after_model: bool,
     mcp: Option<McpPanel>,
     permissions: Option<PermissionPanel>,
     connect: Option<Connect>,
@@ -1395,6 +1396,9 @@ impl State {
                         if picker.kind == Pick::Skill {
                             self.fill_draft(skill_prompt(&choice.label, &choice.key, ""));
                             return Action::None;
+                        }
+                        if picker.kind == Pick::Profile {
+                            self.pick_effort_after_model = true;
                         }
                         let text = picker.command(&choice.key);
                         self.draft.clone_from(&text);
@@ -2926,6 +2930,33 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
     Ok(())
 }
 
+fn open_effort_picker(state: &mut State, chat: &crate::Chat) {
+    let current = crate::label(chat.settings.effort);
+    let mut picker = Picker::setting(
+        "/effort",
+        crate::t!("选择思考强度"),
+        &["none", "low", "medium", "high", "max"],
+        &current,
+    );
+    let notes = [
+        crate::t!("关闭深度思考 / 模型默认（最快）"),
+        crate::t!("低强度思考（轻量推理，省 Token）"),
+        crate::t!("中等强度思考（平衡速度与质量）"),
+        crate::t!("高强度思考（复杂编程与排查推荐）"),
+        crate::t!("最高强度思考（xhigh · 深度架构与难题）"),
+    ];
+    let active_idx = picker.items.iter().position(|item| item.key == current).unwrap_or(0);
+    for (item, desc) in picker.items.iter_mut().zip(notes) {
+        item.note = if item.key == current {
+            format!("{} · {desc}", crate::t!("[当前]"))
+        } else {
+            desc.to_owned()
+        };
+    }
+    open_picker(state, picker);
+    state.selected = active_idx;
+}
+
 fn open_profile_picker(
     out: &mut Screen<impl Write>,
     state: &mut State,
@@ -4131,7 +4162,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             }
             if let Action::Connect = action {
                 let model = finish_connect(&mut state)?;
-                return connect_and_remember(&mut out, chat, model, running.is_some());
+                connect_and_remember(&mut out, chat, model, running.is_some())?;
+                if color {
+                    open_effort_picker(&mut state, chat);
+                }
+                return Ok(());
             }
             let (command, argument) = match action {
                 Action::Run(command) => (Some(command), String::new()),
@@ -4265,16 +4300,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     line(&mut out, &text)?;
                 }
                 Command::Local("/effort" | "/variants") if color && argument.is_empty() => {
-                    let current = crate::label(chat.settings.effort);
-                    open_picker(
-                        &mut state,
-                        Picker::setting(
-                            "/effort",
-                            crate::t!("推理强度"),
-                            &["none", "low", "medium", "high", "max"],
-                            &current,
-                        ),
-                    );
+                    open_effort_picker(&mut state, chat);
                 }
                 Command::Local("/thinking") if color && argument.is_empty() => {
                     let next = if chat.settings.thinking { "off" } else { "on" };
@@ -4413,8 +4439,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     state.connect = Some(Connect::start(chat.runtime.clone()));
                 }
                 Command::Connect | Command::Models => {
+                    let pick_effort = std::mem::take(&mut state.pick_effort_after_model);
                     if let Some(model) = profile_argument(&mut out, &argument, chat.engine.model().profile.as_deref())? {
                         connect_and_remember(&mut out, chat, model, running.is_some())?;
+                        if pick_effort && color {
+                            open_effort_picker(&mut state, chat);
+                        }
                     }
                 }
                 Command::Help if color && argument.is_empty() => { open_help(&mut state, Some(chat)); }

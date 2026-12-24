@@ -77,6 +77,11 @@ const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// a job object, not a group.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+/// Prevents child console tools (cmd.exe, powershell.exe, bash.exe) from attaching to
+/// Lyon's live console/ConPTY buffer on Windows, where they would alter ConsoleMode or
+/// wipe/jump the terminal viewport; GUI apps launched via `start ""` still show normally.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `JobObjectExtendedLimitInformation`: the class of information a job's limits go in as.
 #[cfg(windows)]
 #[allow(non_upper_case_globals)]
@@ -1763,7 +1768,7 @@ pub fn own_group(command: &mut tokio::process::Command) {
         use std::os::windows::process::CommandExt;
         command
             .as_std_mut()
-            .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);
+            .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 }
 
@@ -2606,9 +2611,13 @@ pub fn kill(pid: u32) {
         let _ = kill_process(pid, Signal::KILL);
     }
     #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", pid.to_string().as_str(), "/F"])
-        .status();
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", pid.to_string().as_str(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 /// Resolves when the process is asked to terminate: SIGTERM where signals exist; never on
