@@ -1,3 +1,4 @@
+mod activity;
 mod board;
 mod picker;
 use picker::*;
@@ -238,6 +239,7 @@ struct State {
     task_steps: Vec<TaskStep>,
     turn_active: bool,
     board: board::Board,
+    activity: activity::ActivityMarquee,
     running_agent_titles: Vec<String>,
     agent_counts: (usize, usize),
     idle: String,
@@ -2341,6 +2343,7 @@ impl SessionPeer {
         state.turn_active = false;
         state.task_steps.clear();
         state.checklist.clear();
+        state.activity.clear_tools();
         state.clear_approval();
         state.clear_question();
     }
@@ -2899,6 +2902,7 @@ fn reset_session_page(
     state.status.clear();
     state.running_agent_titles.clear();
     state.board = board::Board::default();
+    state.activity.clear_all();
     state.agent_counts = (0, 0);
     out.held = false;
     if out.color {
@@ -3514,6 +3518,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     }
                     crate::broker::WireEvent::Progress(event) => {
                         state.task_progress(&event);
+                        state.record_activity(&event);
                         reply.update(&mut out, event, remote_status)?;
                     }
                     crate::broker::WireEvent::Line { text } => {
@@ -3689,6 +3694,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         broker.publish(crate::broker::WireEvent::Progress(event.clone()));
                     }
                     redraw |= state.task_progress(&event);
+                    redraw |= state.record_activity(&event);
                     reply.update(&mut out, event, &mut active.status)?;
                 }
             }
@@ -3830,7 +3836,21 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         if state.mcp.is_some() { redraw |= harvest_mcp(&mut state); }
         redraw |= state.show_update(running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending());
         if let Some(active) = &running {
-            redraw |= state.board.update(active.job.agent_snapshots());
+            let snaps = active.job.agent_snapshots();
+            state.activity.sync_agents(&snaps);
+            redraw |= state.board.update(snaps);
+        } else {
+            state.activity.sync_agents(&[]);
+        }
+        state.activity.sync_background(
+            background_runs.iter().map(|(id, bg)| {
+                (id.as_str(), bg.running.status.as_str(), bg.running.started.elapsed())
+            }),
+        );
+        redraw |= state.activity.prune();
+        if state.activity.has_live() {
+            state.activity.advance_tick();
+            redraw = true;
         }
         let titles = running.as_ref().map(|active| active.job.running_agent_titles()).unwrap_or_default();
         redraw |= state.set_running_agent_titles(titles);
@@ -3995,6 +4015,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             8
         } else if voice_rec.is_some() || voice_stt.is_some() {
             40
+        } else if state.activity.has_live() {
+            100
         } else if peer.remote_busy() {
             16
         } else if peer.is_attached() {
@@ -5672,6 +5694,20 @@ impl State {
         true
     }
 
+    fn record_activity(&mut self, event: &crate::progress::Event) -> bool {
+        match event {
+            crate::progress::Event::ToolStart { call_id, name, title } => {
+                self.activity.on_tool_start(call_id.as_deref(), name, title);
+                true
+            }
+            crate::progress::Event::ToolEnd { call_id, status, elapsed, summary, .. } => {
+                self.activity.on_tool_done(call_id.as_deref(), Some(summary.as_str()), *status, *elapsed);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn restore_checklist(&mut self, _chat: &crate::Chat, _history: &[serde_json::Value]) {
         // AGY-style ephemeral checklist: never re-pin historical checklists onto an idle dock
         // after /resume or /fork. Full task history remains accessible anytime via `/tasks`.
@@ -5860,7 +5896,7 @@ fn footer_hint(state: &State, entries: &[(String, String)], start: usize, end: u
         (panel.hint(entries, start + 1, end, height, state.selected), "")
     } else if let Some(panel) = &state.permissions {
         (panel.hint(entries, height, state.selected, width), "")
-    } else if height > 0 {
+    } else if height > 0 && !entries.is_empty() {
         let hint = match menu {
             Some(Menu::Mention { .. }) => crate::t!(
                 "[@ {}-{}/{}] ↑↓ 选择  PgUp/PgDn 翻页  Tab 补全  Enter 确认  Esc 关闭", start + 1, end, entries.len()),
@@ -7543,7 +7579,7 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(text.starts_with("\r思考中\r      \r"));
-        assert!(text.contains("先看文件\r\n") && text.contains("▾ 思考过程 · "));
+        assert!(text.contains("先看文件\r\n") && (text.contains("▾ 思考 · ") || text.contains("▾ 思考过程 · ")));
         assert!(!text.contains('\x1b'));
     }
 
@@ -10394,9 +10430,11 @@ mod tests {
         ] {
             reply.update(&mut out, event, &mut status).unwrap();
         }
-        assert_eq!(
-            String::from_utf8(out.writer).unwrap(),
-            "▾ 思考过程 · 0.3s\r\n  让我看看\r\n  第二行\r\n"
+        let rendered = String::from_utf8(out.writer).unwrap();
+        assert!(
+            rendered.starts_with("▾ 思考 · 0.3s · ")
+                && rendered.ends_with("tokens\r\n  让我看看\r\n  第二行\r\n"),
+            "unexpected thought output: {rendered:?}"
         );
         assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
         assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
@@ -10617,7 +10655,12 @@ mod tests {
         reply.update(&mut out, Update::Thought(std::time::Duration::from_millis(3200)), &mut status).unwrap();
         reply.finish(&mut out).unwrap();
         let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
-        assert_eq!(ansi.replace_all(&out.lines.iter().cloned().collect::<String>(), ""),format!("▾ 思考过程 · 3.2s\n  {body}\n"));
+        let joined = out.lines.iter().cloned().collect::<String>();
+        let plain = ansi.replace_all(&joined, "");
+        assert!(
+            plain.starts_with("▾ 思考 · 3.2s · ") && plain.ends_with(&format!("tokens\n  {body}\n")),
+            "unexpected thought block: {plain:?}"
+        );
     }
 
     #[test]
@@ -14653,11 +14696,11 @@ mod tests {
                 status: result, ok: result == Succeeded,
                 elapsed: std::time::Duration::from_millis(1400), preview: vec![format!("note {n}")],
             }, &mut status).unwrap();
-            if n < 2 { assert!(out.lines.is_empty()); }
         }
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
-        assert!(text.contains("已完成 2 项检查（1 项部分完成） · 2.8s"), "{text}");
-        assert!(!text.contains("check 0") && text.contains("check 2") && text.contains("note 2"));
+        assert!(text.contains("● Bash(check 0)") && text.contains("✓ 1.4s"), "{text}");
+        assert!(text.contains("! Bash(check 1)") && text.contains("note 1"), "{text}");
+        assert!(text.contains("✗ Bash(check 2)") && text.contains("note 2"), "{text}");
         toggle_verbose(&mut out).unwrap();
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
         assert!(text.contains("● check 0") && text.contains("  result 1"));
@@ -15050,7 +15093,7 @@ mod display_torture {
         assert!(reply.active_tools.is_empty());
         reply.finish(&mut out).unwrap();
         let text = || out.lines.iter().cloned().collect::<String>();
-        assert!(!text().contains("tool-b"));
+        assert!(strip_ansi_line(&text()).contains("Bash(tool-b)"));
         assert!(strip_ansi_line(&text()).contains("A\nB"));
         assert!(text().contains(&crate::render::paint("!", 8, true)));
         toggle_verbose(&mut out).unwrap();

@@ -38,21 +38,36 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     let size = page_size(rows);
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
-    let board = if !list && entries.is_empty() {
+    let board = if !list && entries.is_empty() && state.board.open {
         state.board.lines(width, rows)
     } else {
         Vec::new()
     };
-    let max_panel = usize::from(rows.saturating_sub(FOOTER + 3)).min(7);
-    let task_panel = if state.turn_active && !list && entries.is_empty() && board.is_empty() && max_panel >= 2 {
-        state.task_panel_lines(width, max_panel, color)
-    } else {
-        Vec::new()
-    };
+    let max_panel = usize::from(rows.saturating_sub(FOOTER + 3)).min(8);
+    let mut dock_panel: Vec<String> = Vec::new();
+    if !list && entries.is_empty() && board.is_empty() && max_panel >= 1 {
+        let has_tasks = state.turn_active && !state.task_steps.is_empty();
+        let has_act = state.activity.has_live();
+        if has_tasks && has_act {
+            let task_budget = (max_panel / 2).max(2);
+            let act_budget = max_panel.saturating_sub(task_budget).max(1);
+            dock_panel.extend(state.task_panel_lines(width, task_budget, color));
+            dock_panel.extend(state.activity.lines(width, act_budget, color));
+        } else if has_tasks && max_panel >= 2 {
+            dock_panel.extend(state.task_panel_lines(width, max_panel.min(6), color));
+        } else if has_act {
+            dock_panel.extend(state.activity.lines(width, max_panel.min(5), color));
+        } else if state.board.active() {
+            dock_panel.extend(state.board.lines(width, rows));
+        }
+        if dock_panel.len() > max_panel {
+            dock_panel.truncate(max_panel);
+        }
+    }
     let interactive_menu = list || !entries.is_empty();
     let height = match (&approval, &prompt) {
         _ if !board.is_empty() => board.len() as u16,
-        _ if !task_panel.is_empty() => task_panel.len() as u16,
+        _ if !dock_panel.is_empty() => dock_panel.len() as u16,
         (Some(view), _) => list_height(view.actions.len(), rows),
         (_, Some((_, items))) => list_height(items.len(), rows),
         _ => (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2)),
@@ -117,8 +132,8 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                 queue!(out, cursor::MoveTo(0, top + i as u16))?;
                 inline_line(out, line, false)?;
             }
-        } else if !task_panel.is_empty() {
-            for (i, line) in task_panel.iter().enumerate() {
+        } else if !dock_panel.is_empty() {
+            for (i, line) in dock_panel.iter().enumerate() {
                 queue!(out, cursor::MoveTo(0, top + i as u16))?;
                 inline_line(out, line, false)?;
             }
@@ -168,7 +183,7 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                 cursor::MoveTo(0, rows - FOOTER - extra_prompt),
                 Clear(ClearType::CurrentLine)
             )?;
-            let divider = if !task_panel.is_empty() {
+            let divider = if !dock_panel.is_empty() {
                 styled(&"─".repeat(width), "2", color)
             } else {
                 state.input_divider(width, color)

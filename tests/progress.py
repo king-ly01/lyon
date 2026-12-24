@@ -165,11 +165,11 @@ def run(root, server):
         wait('回复中', '检查结果')
         server.finish.set()
         frame = wait('先检查文件内容。', '最后让子任务复核结果', '保留这次检查的失败记录。',
-                     '准备运行检查。', 'FINAL_OK', '就绪', '▾ 思考过程 · ', '● Read notes.md', '4 lines',
+                     '准备运行检查。', 'FINAL_OK', '就绪', '▾ 思考 · ', '● Read notes.md', '4 lines',
                      '● Grep', '4 matches', 'exit 0 · 1 line stdout · 1 line stderr [ ✓ · ',
                      'exit 7 · no output [ ✗ · ', '● Subagent #1:', '  Subagent #1 · completed', '通过 notes.md',
                      absent=['notes.md:4: check 4', '第二行不预览'])
-        assert re.search(r'▾ 思考过程 · \d+\.\ds', frame)
+        assert re.search(r'▾ 思考 · \d+\.\ds', frame)
         if len(sys.argv) > 2:
             Path(sys.argv[2]).write_text(frame)
         send('/copy')

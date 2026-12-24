@@ -29,6 +29,66 @@ fn format_tool_title(title: &str, width: usize, verbose: bool) -> String {
 }
 
 impl ToolDetail {
+    /// Option A (AGY-surpassing inline execution marquee): renders every tool call as
+    /// a crisp 1-line semantic event (`● Bash(cargo test)  ✓ 42ms`), showing up to 3
+    /// concise diagnostic lines ONLY when partial or failed.
+    pub(super) fn show_marquee(&self, out: &mut Screen<impl Write>, name: &str) -> io::Result<()> {
+        use crate::progress::ToolStatus;
+        let (dot, mark, palette) = match self.status {
+            ToolStatus::Succeeded => ('●', '✓', 7),
+            ToolStatus::Partial => ('!', '!', 8),
+            ToolStatus::Unknown => ('●', '?', 1),
+            ToolStatus::Failed | ToolStatus::Blocked => ('✗', '✗', 9),
+        };
+        let time = tool_time(self.elapsed);
+        let max_arg = out.width.saturating_sub(24).clamp(16, 120);
+        let headline = activity::format_tool_marquee(
+            name,
+            self.title.as_deref(),
+            &self.summary,
+            max_arg,
+        );
+        let badge = format!("{mark} {time}");
+        let colors = ColorTier::detect(out.color);
+        let row = if out.color {
+            let d = crate::render::paint(&dot.to_string(), palette, true);
+            let h = if mark == '✗' {
+                colors.error_text(&headline)
+            } else {
+                headline
+            };
+            let b = crate::render::paint(&badge, if mark == '✓' { 1 } else { palette }, true);
+            format!("{d} {h}  {b}")
+        } else {
+            format!("{dot} {headline}  {badge}")
+        };
+        transcript(out, &row)?;
+        if self.status != ToolStatus::Succeeded {
+            let start = self.preview.len().saturating_sub(3);
+            let mut shown_diag = false;
+            for (i, msg) in self.preview[start..]
+                .iter()
+                .flat_map(|s| s.lines())
+                .filter(|s| !s.trim().is_empty())
+                .take(3)
+                .enumerate()
+            {
+                shown_diag = true;
+                let msg = safe(msg).replace('\t', "  ");
+                let gutter = crate::render::paint(if i == 0 { "  • " } else { "    " }, palette, out.color);
+                let text = if mark == '✗' { colors.error_text(&msg) } else { msg };
+                transcript(out, &format!("{gutter}{text}"))?;
+            }
+            if !shown_diag && !self.summary.trim().is_empty() {
+                let msg = safe(&self.summary).replace(['\n', '\t'], " ");
+                let gutter = crate::render::paint("  • ", palette, out.color);
+                let text = if mark == '✗' { colors.error_text(&msg) } else { msg };
+                transcript(out, &format!("{gutter}{text}"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn show(&self, out: &mut Screen<impl Write>) -> io::Result<()> {
         use crate::progress::ToolStatus;
         let (mark, palette) = match self.status {
@@ -97,6 +157,23 @@ pub(super) struct Reply {
     pub(super) active_tools: Vec<(Option<String>, String)>,
 }
 
+fn estimate_thought_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            cjk += 1;
+        }
+    }
+    ((cjk * 2 + 2) / 3 + (ascii + 3) / 4).max(1)
+}
+
 impl Reply {
     pub(super) fn flush_thought(&mut self, out: &mut Screen<impl Write>, elapsed: Option<std::time::Duration>) -> io::Result<()> {
         if self.thought_shown || (elapsed.is_none() && self.thought_text.is_empty()) {
@@ -108,8 +185,21 @@ impl Reply {
         let expanded = out.expanded && out.density == Density::Rich && !text.trim().is_empty();
         if out.density != Density::Plain {
             let arrow = if expanded { '▾' } else { '▸' };
-            let time = elapsed.map(|t| format!(" · {:.1}s", t.as_secs_f64())).unwrap_or_default();
-            let title = format!("{arrow} {}{time}", crate::t!("思考过程"));
+            let est_tokens = estimate_thought_tokens(&text);
+            let is_en = crate::i18n::current() == crate::i18n::Lang::En;
+            let title = match (elapsed, est_tokens) {
+                (Some(t), tok) if tok > 0 && is_en => {
+                    format!("{arrow} Thought for {:.1}s, {tok} tokens", t.as_secs_f64())
+                }
+                (Some(t), _) if is_en => format!("{arrow} Thought for {:.1}s", t.as_secs_f64()),
+                (Some(t), tok) if tok > 0 => {
+                    format!("{arrow} 思考 · {:.1}s · {tok} tokens", t.as_secs_f64())
+                }
+                (Some(t), _) => format!("{arrow} {} · {:.1}s", crate::t!("思考过程"), t.as_secs_f64()),
+                (None, tok) if tok > 0 && is_en => format!("{arrow} Thought · {tok} tokens"),
+                (None, tok) if tok > 0 => format!("{arrow} {} · {tok} tokens", crate::t!("思考过程")),
+                (None, _) => format!("{arrow} {}", crate::t!("思考过程")),
+            };
             transcript(out, &colors.thought(&title))?;
         }
         if expanded {
@@ -542,18 +632,16 @@ impl Reply {
                     title: matched.map(|(_, title)| title),
                     summary, status: tool_status, elapsed, preview,
                 };
-                // Answers are part of the conversation, not background checks.
+                // Option A (AGY-surpassing inline execution marquee): emit a crisp 1-line
+                // semantic event per tool call (`● Bash(...)  ✓ 42ms`) instead of burying
+                // calls in an opaque `✓ 已完成 N 项检查` counter; keep full history for `/verbose`.
                 if name != "ask_question" && out.collapse_tools && !out.verbose_tools && out.color
                     && out.density.effective(out.width) == Density::Rich
                 {
-                    use crate::progress::ToolStatus;
-                    if matches!(tool_status, ToolStatus::Succeeded | ToolStatus::Partial) {
-                        self.tools.count += 1;
-                        self.tools.partial += usize::from(tool_status == ToolStatus::Partial);
-                        self.tools.elapsed += elapsed;
-                        out.tool_history.push(detail);
-                        return Ok(());
-                    }
+                    self.flush_tools(out)?;
+                    detail.show_marquee(out, &name)?;
+                    out.tool_history.push(detail);
+                    return Ok(());
                 }
                 self.flush_tools(out)?;
                 detail.show(out)
