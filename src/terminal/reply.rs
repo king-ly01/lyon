@@ -229,12 +229,37 @@ impl Reply {
     }
 }
 
+pub(super) fn extract_message_text(content: &serde_json::Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_owned();
+    }
+    let Some(parts) = content.as_array() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for part in parts {
+        if let Some(text) = part["text"].as_str() {
+            if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(text);
+        } else if matches!(part["type"].as_str(), Some("image_url" | "input_image" | "image")) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("[图片]");
+        }
+    }
+    out
+}
+
 pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json::Value]) -> io::Result<()> {
     for message in messages {
         match message["role"].as_str() {
             Some("user") => {
-                if let Some(text) = message["content"].as_str() {
-                    user_line(out, text)?;
+                let text = extract_message_text(&message["content"]);
+                if !text.is_empty() {
+                    user_line(out, &text)?;
                 }
             }
             Some("assistant") => {
@@ -249,12 +274,12 @@ pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json
                 reply.finish(out)?;
                 // The marker of a turn cancelled before any reply is said by the rule
                 // below; the body stays out of the transcript.
-                if let Some(text) = message["content"].as_str()
-                    && !text.is_empty()
+                let text = extract_message_text(&message["content"]);
+                if !text.is_empty()
                     && !(message["lyon_interruption"] == "cancelled" && text == "[已取消]")
                 {
                     let mut reply = Reply::default();
-                    reply.write(out, text)?;
+                    reply.write(out, &text)?;
                     reply.finish(out)?;
                 }
                 if let Some(reason) = message["lyon_interruption"].as_str() {
@@ -305,9 +330,8 @@ pub(super) fn show_messages(out: &mut Screen<impl Write>, messages: &[serde_json
                 }
             }
             Some("tool") => {
-                if let Some(text) = message["content"].as_str()
-                    && !text.is_empty()
-                {
+                let text = extract_message_text(&message["content"]);
+                if !text.is_empty() {
                     let is_err = text.starts_with("error:");
                     let colors = ColorTier::detect(out.color);
                     let mut shown = 0usize;

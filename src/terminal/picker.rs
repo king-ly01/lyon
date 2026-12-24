@@ -201,6 +201,49 @@ impl Picker {
         }
     }
 
+    pub(super) fn sessions_with_counts(
+        list: Vec<(String, String, usize)>,
+        current: Option<&str>,
+        pinned: &std::collections::BTreeSet<String>,
+        running_ids: &std::collections::HashSet<String>,
+    ) -> Self {
+        let items = list
+            .into_iter()
+            .map(|(id, title, msg_count)| {
+                let title = safe(&title).replace(['\n', '\t'], " ");
+                let mut label = String::new();
+                if pinned.contains(&id) {
+                    label.push_str(PIN);
+                }
+                label.push_str(&title);
+                if running_ids.contains(&id) {
+                    label.push_str(" · ● 运行中");
+                }
+                if Some(id.as_str()) == current {
+                    label.push_str(crate::t!(" · 当前"));
+                }
+                let short: String = id.chars().take(8).collect();
+                let count_label = if msg_count == 0 {
+                    crate::t!("空会话").to_owned()
+                } else {
+                    format!("{msg_count} 条消息")
+                };
+                Choice {
+                    key: id,
+                    label,
+                    note: format!("{count_label} · {short}"),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Self {
+            kind: Pick::Session,
+            query: String::new(),
+            subtitle: String::new(),
+            items,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn profiles(choices: Vec<(String, String)>, current: Option<&str>) -> Self {
         let items = choices

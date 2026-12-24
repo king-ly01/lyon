@@ -583,11 +583,57 @@ pub fn skills(root: &Tools) -> String {
     skills_with_dirs(root, &global_skill_dirs())
 }
 
+const BUILTIN_SKILLS: [(&str, &str, &str); 6] = [
+    (
+        "code-review",
+        "系统化代码审查：正确性、边界条件、安全与性能回归核查",
+        "---\nname: code-review\ndescription: 系统化代码审查：正确性、边界条件、安全与性能回归核查\n---\n# Code Review\n1. 先读完整 diff 与受影响调用链，确认接口契约、错误传播与并发安全。\n2. 核查空值/越界/资源泄漏/编码(UTF-8/BOM)/跨平台路径(Windows/macOS/Linux)与权限边界。\n3. 给出按严重级别排序的编号问题清单（文件行号、根因、1–3 行最小修复），不写空话。\n",
+    ),
+    (
+        "systematic-debugging",
+        "系统化排错：复现、二分定位根因、最小修复与回归测试",
+        "---\nname: systematic-debugging\ndescription: 系统化排错：复现、二分定位根因、最小修复与回归测试\n---\n# Systematic Debugging\n1. 先收集真实报错/日志/状态并构造最小复现，禁止盲猜乱改。\n2. 沿数据流逐层验证假设，锁定根因后再一次性做最小闭环修改。\n3. 补写回归测试并重新验证原复现路径与关联测试全通过。\n",
+    ),
+    (
+        "office-documents",
+        "原生零脚本 DOCX / XLSX（含实时公式）/ PPTX 制作与排版验真",
+        "---\nname: office-documents\ndescription: 原生零脚本 DOCX / XLSX（含实时公式）/ PPTX 制作与排版验真\n---\n# Office Documents\n1. 优先直接调用内置 `office_create` 工具生成规范 OOXML 文档（`.docx` / `.xlsx` / `.pptx`），以及用 `read_file` 原生读取表格/公式/幻灯片与 PDF。\n2. Excel 财务/统计表必须写入真实公式（如 `SUM`、`AVERAGE`、`IF`），禁止硬编码计算结果。\n3. 若本机装有 `soffice`/`pdftoppm`，转 PDF/PNG 后用 `view_image` 实看排版无溢出与乱码。\n",
+    ),
+    (
+        "3d-modeling-verify",
+        "参数化 3D 建模（STL/OBJ/3MF）：尺寸校验、流形检查与多视角着色渲染",
+        "---\nname: 3d-modeling-verify\ndescription: 参数化 3D 建模（STL/OBJ/3MF）：尺寸校验、流形检查与多视角着色渲染\n---\n# 3D Modeling & Visual Verification\n1. 先明确外包尺寸(mm)、坐标系与公差，生成水密闭合三角网格（外法向一致、无退化面）。\n2. 校验包围盒、三角面数与流形边一致性；渲染等轴/正视两张着色 PNG（按面法向光照着色，勿仅画纯线框）。\n3. 用 `view_image` 检查实际渲染图像无空白、错位或倒置。\n",
+    ),
+    (
+        "browser-automation",
+        "Headless Chromium 真实页面交互、CSS 布局定位与端到端验真",
+        "---\nname: browser-automation\ndescription: Headless Chromium 真实页面交互、CSS 布局定位与端到端验真\n---\n# Browser Automation\n1. 启动真实本地或目标页面后，使用 `browser` 工具导航、真实点击/输入并校验 DOM 文本与元素包围盒。\n2. 截屏保存 PNG 并用 `view_image` 核查视觉无遮挡、溢出与报错。\n3. 结束后清理临时本地 HTTP 服务进程，避免挂起。\n",
+    ),
+    (
+        "skill-creator",
+        "在 Lyon 全局或项目目录快速创建、安装并立即启用自定义 SKILL.md",
+        "---\nname: skill-creator\ndescription: 在 Lyon 全局或项目目录快速创建、安装并立即启用自定义 SKILL.md\n---\n# Skill Creator\n1. 项目技能写入 `<workspace>/.lyon/skills/<name>/SKILL.md`；全局技能写入 Lyon 全局配置目录下的 `skills/<name>/SKILL.md`。\n2. 顶部必须包含 YAML frontmatter：`---`、`name: <skill-name>`、`description: <简短用途>`、`---`，正文给出清晰可执行步骤。\n3. 写入后无需重启 Lyon，直接用 `/skills` 或 `load_skill` 即可立即生效。\n",
+    ),
+];
+
 pub fn skill_list(root: &Tools) -> Vec<Skill> {
-    catalog_with_budget_dirs(root, &global_skill_dirs(), usize::MAX)
+    let mut skills: Vec<Skill> = catalog_with_budget_dirs(root, &global_skill_dirs(), usize::MAX)
         .into_iter()
         .map(|found| found.skill)
-        .collect()
+        .collect();
+    let mut seen: HashSet<String> = skills.iter().map(|s| s.name.clone()).collect();
+    for (name, desc, _) in BUILTIN_SKILLS {
+        if seen.insert(name.to_owned()) {
+            skills.push(Skill {
+                name: name.to_owned(),
+                description: desc.to_owned(),
+                location: format!("builtin/{name}/SKILL.md"),
+                global: true,
+                dir: name.to_owned(),
+            });
+        }
+    }
+    skills
 }
 
 fn global_skills() -> Option<PathBuf> {
@@ -600,27 +646,48 @@ fn global_skills() -> Option<PathBuf> {
 /// the same read-only discovery roots as a project, then installed plugins.
 pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(lyon) = global_skills() {
-        dirs.push(lyon);
-    }
-    if let Some(home) = platform::home() {
-        for rel in PROJECT_SKILL_DIRS {
-            let path = home.join(rel);
-            if !dirs.contains(&path) {
-                dirs.push(path);
-            }
-        }
-    }
-    for path in crate::plugins::installed_skill_dirs(&crate::plugins::plugins_root()) {
+    let mut push_unique = |path: PathBuf| {
         if !dirs.contains(&path) {
             dirs.push(path);
         }
+    };
+    if let Some(lyon) = global_skills() {
+        push_unique(lyon);
+    }
+    if let Some(home) = platform::home() {
+        for rel in [
+            SKILL_DIR,
+            ".lyon/skills",
+            ".config/lyon-rust/skills",
+            ".config/lyon/skills",
+            ".agents/skills",
+            ".codex/skills",
+            ".claude/skills",
+            ".gemini/skills",
+            ".gemini/antigravity/skills",
+            ".gemini/antigravity-cli/builtin/skills",
+            ".cursor/skills",
+            ".opencode/skills",
+        ] {
+            push_unique(home.join(rel));
+        }
+    }
+    for path in crate::plugins::installed_skill_dirs(&crate::plugins::plugins_root()) {
+        push_unique(path);
     }
     dirs
 }
 
 pub(crate) fn load_skill(root: &Tools, name: &str) -> crate::Result<String> {
-    load_skill_with_dirs(root, &global_skill_dirs(), name)
+    match load_skill_with_dirs(root, &global_skill_dirs(), name) {
+        Ok(body) => Ok(body),
+        Err(err) => {
+            if let Some((_, _, body)) = BUILTIN_SKILLS.iter().find(|(n, _, _)| *n == name) {
+                return Ok((*body).to_owned());
+            }
+            Err(err)
+        }
+    }
 }
 
 fn load_skill_with_dirs(
@@ -651,11 +718,11 @@ fn load_skill_with_dirs(
             .join(", ");
         return Err(format!("skill not found; available skills: {suggestions}").into());
     };
-    let dir = match &found.source {
-        SkillSource::Project(rel) => root.open_dir(rel)?,
-        SkillSource::Global(path) => platform::open_absolute_dir(path)?,
+    let file = match &found.source {
+        SkillSource::Project(rel) => platform::skill_file(&root.open_dir(rel)?, &found.skill.dir)?,
+        SkillSource::Global(path) => platform::skill_file(&platform::open_absolute_dir(path)?, &found.skill.dir)?,
+        SkillSource::GlobalFile(path) => File::open(path)?,
     };
-    let file = platform::skill_file(&dir, &found.skill.dir)?;
     let (bytes, over) = tools::read_up_to(&file, 1024 * 1024)?;
     if over {
         return Err("skill exceeds 1 MiB".into());
@@ -860,6 +927,7 @@ pub struct Skill {
 enum SkillSource {
     Project(&'static str),
     Global(PathBuf),
+    GlobalFile(PathBuf),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -909,6 +977,12 @@ fn catalog_with_budget_dirs(
                 &mut skills,
                 full_cost,
             );
+            // Also catch symlinked/nested skills (depth 2) inside global dirs.
+            collect_global_fs(global, &mut budget, &mut seen_names, &mut seen_dirs, &mut skills, full_cost);
+        } else if global.is_dir() {
+            // Windows OneDrive / cloud reparse points / directory junctions break open_absolute_dir;
+            // fall back to read-only filesystem discovery for global skill roots.
+            collect_global_fs(global, &mut budget, &mut seen_names, &mut seen_dirs, &mut skills, full_cost);
         }
     }
     skills
@@ -961,6 +1035,9 @@ fn prompt_catalog(root: &Tools, global_dirs: &[PathBuf]) -> (Vec<Skill>, Vec<Ski
                 &mut globals,
                 name_cost,
             );
+            collect_global_fs(global, &mut index_budget, &mut seen_names, &mut seen_dirs, &mut globals, name_cost);
+        } else if global.is_dir() {
+            collect_global_fs(global, &mut index_budget, &mut seen_names, &mut seen_dirs, &mut globals, name_cost);
         }
     }
     (
@@ -1026,6 +1103,123 @@ fn collect(
         skills.push(FoundSkill {
             skill,
             source: source.clone(),
+        });
+    }
+}
+
+/// Read-only fallback collector for global skill directories: handles Windows OneDrive /
+/// junction reparse points, `npx skills` symlinks, and 2-level nested `<group>/<skill>/SKILL.md`.
+#[allow(clippy::too_many_arguments)]
+fn collect_global_fs(
+    root: &Path,
+    budget: &mut usize,
+    seen_names: &mut HashSet<String>,
+    seen_dirs: &mut HashSet<String>,
+    skills: &mut Vec<FoundSkill>,
+    cost: fn(&Skill) -> usize,
+) {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .take(SKILL_FILES)
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            if e.file_type().ok()?.is_symlink() {
+                return None;
+            }
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with('.') || name.chars().any(char::is_control) {
+                return None;
+            }
+            Some((name, e.path()))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let prefix = format!("{}/", platform::display_path(root));
+    let mut visited_canon = HashSet::new();
+    let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
+    for (folder, path) in entries {
+        if !path.is_dir() {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&path) && !visited_canon.insert(canon) {
+            continue;
+        }
+        let direct = path.join("SKILL.md");
+        if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            candidates.push((folder.clone(), format!("{folder}/SKILL.md"), direct));
+            continue;
+        }
+        // Depth-2 nested group (e.g. skills/public/pdf/SKILL.md)
+        if let Ok(sub_rd) = std::fs::read_dir(&path) {
+            let mut sub_entries: Vec<(String, PathBuf)> = sub_rd
+                .take(SKILL_FILES)
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    if e.file_type().ok()?.is_symlink() {
+                        return None;
+                    }
+                    let sub_name = e.file_name().into_string().ok()?;
+                    if sub_name.starts_with('.') || sub_name.chars().any(char::is_control) {
+                        return None;
+                    }
+                    Some((sub_name, e.path()))
+                })
+                .collect();
+            sub_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (sub, sub_path) in sub_entries {
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                if let Ok(canon) = std::fs::canonicalize(&sub_path) && !visited_canon.insert(canon) {
+                    continue;
+                }
+                let nested = sub_path.join("SKILL.md");
+                if std::fs::symlink_metadata(&nested).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+                    candidates.push((sub.clone(), format!("{folder}/{sub}/SKILL.md"), nested));
+                }
+            }
+        }
+    }
+    for (folder, rel_path, file_path) in candidates {
+        let Ok(file) = File::open(&file_path) else {
+            continue;
+        };
+        let Some((name, description)) = read_skill(&file, &folder) else {
+            continue;
+        };
+        if seen_names.contains(&name) || seen_dirs.contains(&folder) {
+            continue;
+        }
+        let description = if description.is_empty() {
+            NO_DESCRIPTION.to_owned()
+        } else {
+            description
+        };
+        let skill = Skill {
+            name,
+            description,
+            location: format!("{prefix}{rel_path}"),
+            global: true,
+            dir: folder,
+        };
+        let price = cost(&skill);
+        seen_names.insert(skill.name.clone());
+        seen_dirs.insert(skill.dir.clone());
+        if price > *budget {
+            continue;
+        }
+        *budget -= price;
+        skills.push(FoundSkill {
+            skill,
+            source: SkillSource::GlobalFile(file_path),
         });
     }
 }

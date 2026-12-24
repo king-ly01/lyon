@@ -2011,19 +2011,21 @@ fn resume_session<W: Write>(
     state: &mut State,
     peer: &mut SessionPeer,
 ) -> Result<()> {
+    let sessions = chat.runtime.block_on(chat.store.list())?;
     let id = if argument.is_empty() || argument == "latest" {
         chat.runtime.block_on(chat.store.latest())?.ok_or_else(|| crate::t!("没有可恢复的会话"))?
+    } else if sessions.iter().any(|(sid, _)| sid == &argument) {
+        argument
     } else {
-        // Allow short prefix matching against existing sessions (e.g. first 8 chars shown in notices)
-        let sessions = chat.runtime.block_on(chat.store.list())?;
-        if sessions.iter().any(|(sid, _)| sid == &argument) {
-            argument
-        } else {
-            let matches: Vec<&str> =
-                sessions.iter().filter(|(sid, _)| sid.starts_with(&argument)).map(|(sid, _)| sid.as_str()).collect();
-            if matches.len() == 1 { matches[0].to_owned() } else { argument }
-        }
+        let matches: Vec<&str> =
+            sessions.iter().filter(|(sid, _)| sid.starts_with(&argument)).map(|(sid, _)| sid.as_str()).collect();
+        if matches.len() == 1 { matches[0].to_owned() } else { argument }
     };
+    let title = sessions
+        .iter()
+        .find(|(sid, _)| sid == &id)
+        .map(|(_, t)| safe(t).replace(['\n', '\t'], " "))
+        .unwrap_or_default();
     if chat.id.as_deref() == Some(id.as_str()) {
         line(out, &format!("当前已在会话：{}", safe(&id)))?;
         return Ok(());
@@ -2038,7 +2040,21 @@ fn resume_session<W: Write>(
     };
     chat.switch_session(Some(id.clone()));
     reset_session_page(out, state, chat)?;
-    show_messages(out, &messages)?;
+    let short_id: String = id.chars().take(8).collect();
+    if out.inline {
+        let header = if title.is_empty() {
+            format!("─── 已切换至会话 {short_id}（{} 条消息）───", messages.len())
+        } else {
+            format!("─── 已切换至会话：{} · {short_id}（{} 条消息）───", clip(&title, 48), messages.len())
+        };
+        transcript(out, "")?;
+        transcript(out, &crate::render::paint(&header, 1, out.color))?;
+    }
+    if messages.is_empty() {
+        line(out, crate::t!("该会话暂无历史消息（已切入，下一条消息将在此会话继续）"))?;
+    } else {
+        show_messages(out, &messages)?;
+    }
     state.restore_checklist(chat, &messages);
     if let Some(bg) = background_runs.remove(&id) {
         *running = Some(bg.running);
@@ -2051,6 +2067,8 @@ fn resume_session<W: Write>(
         line(out, &format!("已切回运行中会话：{}（后台任务仍在继续）", safe(&id)))?;
     } else { line(out, &crate::t!("已恢复：{}", safe(&id)))?; }
     if let Some(notice) = parked { line(out, &notice)?; }
+    state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
+    out.flush()?;
     Ok(())
 }
 
@@ -4484,7 +4502,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )?;
                 }
                 Command::Resume if argument.is_empty() => {
-                    let sessions = chat.runtime.block_on(chat.store.list())?;
+                    let sessions = chat.runtime.block_on(chat.store.list_with_counts())?;
                     if sessions.is_empty() { return Err(crate::t!("没有可恢复的会话").into()); }
                     let pinned = chat.store.pinned()?;
                     let mut running_ids: std::collections::HashSet<String> = background_runs.keys().cloned().collect();
@@ -4493,7 +4511,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     {
                         running_ids.insert(cur.clone());
                     }
-                    state.picker = Some(Picker::sessions_with_running(sessions, chat.id.as_deref(), &pinned, &running_ids));
+                    state.picker = Some(Picker::sessions_with_counts(sessions, chat.id.as_deref(), &pinned, &running_ids));
                 }
                 Command::Resume | Command::Continue => {
                     resume_session(

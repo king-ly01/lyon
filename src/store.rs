@@ -513,6 +513,26 @@ impl Store {
         .await
     }
 
+    pub async fn list_with_counts(&self) -> Result<Vec<(String, String, usize)>> {
+        let root = self.dirfd.clone();
+        self.blocking(move |db, cwd| {
+            let mut stmt = db.prepare(
+                "SELECT s.id, s.title, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                 FROM sessions s WHERE s.cwd = ?1 ORDER BY s.updated DESC, s.id DESC",
+            )?;
+            let sessions: Vec<(String, String, usize)> = stmt
+                .query_map([cwd], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as usize)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let pinned = read_pinned(&root).unwrap_or_default();
+            let (mut head, tail): (Vec<_>, Vec<_>) = sessions
+                .into_iter()
+                .partition(|(id, _, _)| pinned.contains(id));
+            head.extend(tail);
+            Ok(head)
+        })
+        .await
+    }
+
     /// The most recently updated session in the working directory, independent of pin order.
     /// Used by `-c` / `/continue` so pinned sessions do not shadow the latest conversation.
     #[allow(dead_code)]
