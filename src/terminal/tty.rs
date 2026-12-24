@@ -169,6 +169,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        crate::voice_daemon::stop_speaking();
+        crate::voice_daemon::stop_daemon();
         if !self.color {
             if self.paste_active.replace(false) {
                 let _ = execute!(io::stdout(), DisableBracketedPaste);

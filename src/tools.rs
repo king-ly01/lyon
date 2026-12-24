@@ -487,6 +487,28 @@ impl Tools {
                 json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30}}),
                 json!(["command"]),
             ));
+            specs.push((
+                "desktop_windows",
+                "List visible desktop windows (index, process, title, active state) across Windows/macOS/Linux.",
+                json!({}),
+                json!([]),
+            ));
+            specs.push((
+                "desktop_observe",
+                "Observe current desktop state with change-gated SHA-256 frame hashing (active window, visible windows, UI summary, optional screenshot path).",
+                json!({"include_image":{"type":"boolean","default":false}}),
+                json!([]),
+            ));
+            specs.push((
+                "desktop_act",
+                "Execute a desktop reflex/control action through Lyon AutoSafe risk gate. Safe actions (page_down, page_up, zoom_in, zoom_out, reload, next_tab, prev_tab, back, find, focus, open_app, save_note) run immediately; sensitive actions require confirmed=true.",
+                json!({
+                    "action": {"type": "string"},
+                    "target": {"type": "string"},
+                    "confirmed": {"type": "boolean", "default": false}
+                }),
+                json!(["action"]),
+            ));
         }
         specs.into_iter().map(|(name, description, properties, required)| {
             json!({"type":"function", "function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
@@ -505,7 +527,7 @@ impl Tools {
         let allowed = match name {
             "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
             "office_create" | "write_file" | "edit_file" | "apply_patch" => self.write,
-            "shell" => self.shell,
+            "shell" | "desktop_windows" | "desktop_observe" | "desktop_act" => self.shell,
             "web_fetch" | "web_search" | "browser" => self.web,
             _ => return Err("unknown tool".into()),
         };
@@ -523,6 +545,22 @@ impl Tools {
         }
         if name == "browser" {
             return Ok((self.browser_call(&args).await?, Vec::new()));
+        }
+        if name == "desktop_windows" {
+            let wins = crate::desktop::list_windows();
+            return Ok((serde_json::to_string_pretty(&wins)?, Vec::new()));
+        }
+        if name == "desktop_observe" {
+            let include_img = args["include_image"].as_bool().unwrap_or(false);
+            let obs = crate::desktop::observe_screen(include_img);
+            return Ok((serde_json::to_string_pretty(&obs)?, Vec::new()));
+        }
+        if name == "desktop_act" {
+            let action = args["action"].as_str().unwrap_or("");
+            let target = args["target"].as_str().unwrap_or("");
+            let confirmed = args["confirmed"].as_bool().unwrap_or(false);
+            let out = crate::desktop::run_tool_action(action, target, confirmed)?;
+            return Ok((serde_json::to_string_pretty(&out)?, Vec::new()));
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
@@ -1894,6 +1932,12 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
             ],
         ),
         "shell" => (&["command"], &[("timeout_secs", Kind::Timeout)]),
+        "desktop_windows" => (&[], &[]),
+        "desktop_observe" => (&[], &[("include_image", Kind::Flag)]),
+        "desktop_act" => (
+            &["action"],
+            &[("target", Kind::Text), ("confirmed", Kind::Flag)],
+        ),
         "apply_patch" => (&["patch"], &[]),
         "load_skill" => (&["name"], &[]),
         "web_search" => (&["query"], &[("max_results", Kind::Line)]),
@@ -3119,7 +3163,12 @@ mod tests {
                         ]);
                     }
                     if shell {
-                        expected.push("shell");
+                        expected.extend([
+                            "shell",
+                            "desktop_windows",
+                            "desktop_observe",
+                            "desktop_act",
+                        ]);
                     }
                     expected
                 });
@@ -5614,7 +5663,10 @@ mod tests {
                 "office_create",
                 "write_file",
                 "edit_file",
-                "shell"
+                "shell",
+                "desktop_windows",
+                "desktop_observe",
+                "desktop_act"
             ]
             .map(str::to_owned)
         );

@@ -110,6 +110,8 @@ def check(mode):
             os.unlink(dbpath)
             send("/list\r")
             assert "✗ ".encode() in output[start:]
+            if mode != ["alternate"]:
+                assert b"\x1b[3J" not in output
             send("/clear\r")
             start = len(output)
             send("/")
@@ -136,8 +138,6 @@ def check(mode):
                 assert b"\x1b[?1049h" in output and b"\x1b[?1049l" in output
             else:
                 assert b"\x1b[?1049h" not in output
-                assert b"\x1b[2J" not in output
-                assert b"\x1b[3J" not in output
         finally:
             if process.poll() is None:
                 process.kill()

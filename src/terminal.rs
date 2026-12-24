@@ -159,7 +159,8 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/forget"), "/forget", "删除记忆：/forget 关键词"),
     (Command::Local("/skills"), "/skills", "列出可用技能"),
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
-    (Command::Local("/voice"), "/voice", "多国语言高精度语音输入（Alt+V / F8）：/voice [lang|autosend|polish|config|glossary|音频路径]"),
+    (Command::Local("/voice"), "/voice", "实时流式多国语言语音（Alt+V / Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]"),
+    (Command::Local("/desktop"), "/desktop", "Lyonfall 原生桌面反射与屏幕感知：/desktop [windows|observe|reflex <指令>|note <内容>]"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
     (Command::Local("/mcp"), "/mcp", "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）"),
     (Command::Local("/mcp"), "/mcp doctor", "检查连接和工具"),
@@ -450,7 +451,8 @@ enum Action {
 /// Shortcut cheat sheet printed by `?` on an empty draft: key, description.
 const CHEAT_SHEET: &[(&str, &str)] = &[
     ("Shift+Tab", "切换执行模式 auto → accept-edits → plan"),
-    ("Alt+V / F8", "开始/结束多国语言高精度语音输入（/voice）"),
+    ("Alt+V / F8", "开始/结束实时字幕语音输入（/voice）"),
+    ("Alt+L", "开启/关闭免提连续实时语音对话（/voice live）"),
     ("Ctrl+R", "搜索历史输入"),
     ("F6", "复制最近回复（/copy N 复制倒数第 N 条）"),
     ("Tab", "补全命令或 @ 文件引用"),
@@ -739,7 +741,7 @@ impl State {
                             Command::Exit | Command::Clear | Command::Help | Command::CopyMode | Command::Connect |
                             Command::Models | Command::Themes | Command::List | Command::Status |
                             Command::Worktrees | Command::Editor | Command::Terminal |
-                            Command::Local("/update" | "/density" | "/verbose" | "/language" | "/skills" | "/voice")) {
+                            Command::Local("/update" | "/density" | "/verbose" | "/language" | "/skills" | "/voice" | "/desktop")) {
                             text.insert_str(0, rule_book::local("[需连接] ", "[live] "));
                         }
                         if self.draft == "/" && !self.snapshot
@@ -877,6 +879,8 @@ fn command_takes_arg(command: Command) -> bool {
                     | "/thinking"
                     | "/permissions"
                     | "/skills"
+                    | "/voice"
+                    | "/desktop"
                     | "/plugins"
                     | "/plugin"
                     | "/workflow"
@@ -3378,6 +3382,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut model_refresh: Option<ModelRefreshTask> = None;
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
+    let mut voice_preview: Option<tokio::task::JoinHandle<Option<String>>> = None;
+    let mut voice_partial = String::new();
+    let mut voice_last_preview = std::time::Instant::now();
+    let mut voice_live = false;
     let mut voice_tick: usize = 0;
     let mut reply = Reply::default();
     let mut input_changed = true;
@@ -3778,6 +3786,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
                 match chat.runtime.block_on(&mut active.task) {
                     Ok(Ok(())) => {
+                        let spoken_reply = reply.take_spoken();
+                        let vcfg = crate::voice::VoiceConfig::load();
+                        if vcfg.speak_replies && !spoken_reply.is_empty() {
+                            crate::voice_daemon::speak_async(&spoken_reply);
+                        }
                         let used = reply.usage;
                         let d=out.density.effective(out.width);
                         if d!=Density::Plain{
@@ -3881,18 +3894,23 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         if let Some(ref rec) = voice_rec {
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
+                if let Some(p) = voice_preview.take() { p.abort(); }
+                voice_partial.clear();
+                voice_live = false;
                 if running.is_none() { state.status.clear(); }
                 out.restore()?;
                 failure(&mut out, &err)?;
                 redraw = true;
             } else if rec.auto_stopped() {
                 let r = voice_rec.take().unwrap();
+                if let Some(p) = voice_preview.take() { p.abort(); }
+                voice_partial.clear();
                 let cfg = crate::voice::VoiceConfig::load();
                 let model = chat.engine.model();
                 let ws = chat.settings.root.clone();
                 match r.finish() {
                     Ok(samples) => {
-                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        state.status = format!("◌ 正在极速识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                         voice_stt = Some(chat.runtime.spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                         }));
@@ -3905,12 +3923,56 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 redraw = true;
             } else {
-                voice_tick = voice_tick.wrapping_add(1);
+                // Harvest completed live partial subtitle preview (~100-350ms warm daemon!)
+                if voice_preview.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+                    let pt = voice_preview.take().unwrap();
+                    if let Ok(Some(partial)) = chat.runtime.block_on(pt) {
+                        // Instant barge-in detection on live partial stream!
+                        if matches!(crate::desktop::match_reflex(&partial), Some(crate::desktop::ReflexIntent::BargeInStop))
+                            && (running.is_some() || peer.remote_busy() || crate::voice_daemon::is_speaking())
+                        {
+                            crate::voice_daemon::stop_speaking();
+                            if running.is_some() || peer.remote_busy() {
+                                cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
+                            }
+                            if let Some(r) = voice_rec.take() { r.cancel(); }
+                            voice_partial.clear();
+                            out.restore()?;
+                            line(&mut out, "⚡ 语音打断：已立即停止当前任务与播报。")?;
+                            redraw = true;
+                            continue;
+                        }
+                        voice_partial = partial;
+                    }
+                }
+                // Trigger simulated-streaming live subtitle update every ~450ms when speech is active
                 let cfg = crate::voice::VoiceConfig::load();
+                if cfg.streaming_subtitles
+                    && voice_preview.is_none()
+                    && rec.has_speech()
+                    && voice_last_preview.elapsed() >= std::time::Duration::from_millis(450)
+                {
+                    let snap = rec.snapshot_pcm(crate::voice::SAMPLE_RATE as usize * 8);
+                    if !snap.is_empty() {
+                        voice_last_preview = std::time::Instant::now();
+                        let pcfg = cfg.clone();
+                        voice_preview = Some(chat.runtime.spawn(async move {
+                            crate::voice_daemon::preview_partial_warm(&snap, crate::voice::SAMPLE_RATE, &pcfg).await
+                        }));
+                    }
+                }
+                voice_tick = voice_tick.wrapping_add(1);
                 let secs = rec.elapsed_ms() as f32 / 1000.0;
                 let vu = crate::voice::vu_meter(rec.level(), voice_tick);
+                let mode_tag = if voice_live { "LIVE" } else { "录音中" };
+                let sub_snip = if voice_partial.is_empty() {
+                    String::new()
+                } else {
+                    let tail: String = voice_partial.chars().rev().take(28).collect::<String>().chars().rev().collect();
+                    format!(" · 「{tail}」")
+                };
                 state.status = format!(
-                    "🎙 录音中 [{}] {}  {secs:.1}s · Enter/Alt+V 结束 · Esc 取消",
+                    "🎙 {mode_tag} [{}] {} {secs:.1}s{sub_snip} · Enter/Alt+V 结束 · Esc 取消",
                     cfg.lang_badge(),
                     vu
                 );
@@ -3930,33 +3992,98 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         res.stt_ms,
                         if res.polished { " · 精校" } else { "" }
                     );
-                    if cfg.autosend && running.is_none() && !peer.is_attached() {
-                        out.restore()?;
-                        line(&mut out, &badge)?;
-                        enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, res.text)?;
-                        input_changed = true;
-                        continue;
+                    // 1. Check `<10ms` Lyonfall colloquial reflex & barge-in first!
+                    let reflex = if cfg.reflex_enabled || voice_live {
+                        crate::desktop::match_reflex(&res.text)
                     } else {
-                        if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
-                            state.insert(" ");
+                        None
+                    };
+                    match reflex {
+                        Some(crate::desktop::ReflexIntent::BargeInStop) => {
+                            crate::voice_daemon::stop_speaking();
+                            if running.is_some() || peer.remote_busy() {
+                                cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
+                            }
+                            out.restore()?;
+                            line(&mut out, &format!("⚡ 语音打断（{}）：已停止当前任务与播报。", res.text))?;
                         }
-                        state.insert(&res.text);
-                        state.ephemeral_hint = Some((
-                            format!("{badge} · 按 Enter 发送（/voice autosend on 可自动发送）"),
-                            std::time::Instant::now(),
-                        ));
+                        Some(crate::desktop::ReflexIntent::ExitLiveMode) => {
+                            voice_live = false;
+                            crate::voice_daemon::stop_speaking();
+                            out.restore()?;
+                            line(&mut out, "✓ 已退出连续实时语音对话（/voice live）。")?;
+                        }
+                        Some(intent) => {
+                            out.restore()?;
+                            match crate::desktop::execute_reflex(&intent) {
+                                Ok(outcome) => {
+                                    line(&mut out, &format!("⚡ 反射执行 [{}ms]（{}）：{}", outcome.elapsed_ms, res.text, outcome.summary))?;
+                                    if cfg.speak_replies {
+                                        crate::voice_daemon::speak_async(&outcome.summary);
+                                    }
+                                }
+                                Err(e) => failure(&mut out, &format!("反射执行失败（{}）：{e}", res.text))?,
+                            }
+                        }
+                        None => {
+                            if (cfg.autosend || voice_live) && running.is_none() && !peer.is_attached() {
+                                out.restore()?;
+                                line(&mut out, &format!("{badge} · {}", res.text))?;
+                                enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, res.text)?;
+                                input_changed = true;
+                                continue;
+                            } else {
+                                if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
+                                    state.insert(" ");
+                                }
+                                state.insert(&res.text);
+                                state.ephemeral_hint = Some((
+                                    format!("{badge} · 按 Enter 发送（/voice autosend on 或 /voice live 可免提直发）"),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                        }
                     }
                 }
                 Ok(Err(e)) => {
-                    out.restore()?;
-                    failure(&mut out, &e.to_string())?;
+                    if !voice_live {
+                        out.restore()?;
+                        failure(&mut out, &e.to_string())?;
+                    }
                 }
                 Err(e) => {
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
                 }
             }
+            // In continuous `/voice live` mode, immediately re-arm mic once idle!
+            if voice_live && voice_rec.is_none() && voice_stt.is_none() && running.is_none() && !peer.is_attached() {
+                if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
+                    voice_tick = 0;
+                    voice_partial.clear();
+                    voice_rec = Some(rec);
+                } else {
+                    voice_live = false;
+                }
+            }
             redraw = true;
+        }
+        // Auto-rearm mic in `/voice live` mode once an agent turn finishes!
+        if voice_live
+            && voice_rec.is_none()
+            && voice_stt.is_none()
+            && running.is_none()
+            && queue.is_empty()
+            && !peer.is_attached()
+            && !state.has_modal_or_menu()
+        {
+            let cfg = crate::voice::VoiceConfig::load();
+            if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
+                voice_tick = 0;
+                voice_partial.clear();
+                voice_rec = Some(rec);
+                redraw = true;
+            }
         }
         state.turn_active = running.is_some() || peer.remote_busy();
         if !state.turn_active && (!state.task_steps.is_empty() || !state.checklist.is_empty()) {
@@ -4091,11 +4218,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         && key.modifiers.contains(KeyModifiers::ALT)) =>
             {
                 let rec = voice_rec.take().unwrap();
+                if let Some(p) = voice_preview.take() { p.abort(); }
+                voice_partial.clear();
+                crate::voice_daemon::stop_speaking();
                 if key.code == KeyCode::Esc {
                     rec.cancel();
+                    voice_live = false;
                     if running.is_none() { state.status.clear(); }
                     out.restore()?;
-                    line(&mut out, "已取消语音录音。")?;
+                    line(&mut out, "已取消语音录音（已退出连续语音模式）。")?;
                 } else {
                     let cfg = crate::voice::VoiceConfig::load();
                     let model = chat.engine.model();
@@ -4131,6 +4262,14 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
+                    && !state.has_modal_or_menu()
+                    && matches!(key.code, KeyCode::Char('l' | 'L'))
+                    && key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Action::Preview("/voice live".into())
+            }
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
                     && voice_rec.is_none()
                     && voice_stt.is_none()
                     && !state.has_modal_or_menu()
@@ -4158,9 +4297,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(rec) = voice_rec.take() {
                     rec.cancel();
+                    if let Some(p) = voice_preview.take() { p.abort(); }
+                    voice_partial.clear();
+                    voice_live = false;
+                    crate::voice_daemon::stop_speaking();
                     if running.is_none() { state.status.clear(); }
                     out.restore()?;
                     line(&mut out, "已取消语音录音。")?;
+                    continue;
+                }
+                if crate::voice_daemon::is_speaking() {
+                    crate::voice_daemon::stop_speaking();
                     continue;
                 }
                 if let Some(task) = voice_stt.take() {
@@ -4660,11 +4807,15 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         Some(model),
                         &mut voice_rec,
                         &mut voice_stt,
+                        &mut voice_live,
                         &mut voice_tick,
                         running.is_some(),
                         &argument,
                         color,
                     )?;
+                }
+                Command::Local("/desktop") => {
+                    handle_desktop_local(&mut out, &argument)?;
                 }
                 Command::Local("/skills") => {
                     handle_skills_local(
@@ -6545,6 +6696,72 @@ fn handle_skills_local<W: Write>(
     Ok(())
 }
 
+fn handle_desktop_local<W: Write>(out: &mut Screen<W>, argument: &str) -> Result<()> {
+    let arg = argument.trim();
+    let (sub, rest) = split(arg);
+    match sub.to_ascii_lowercase().as_str() {
+        "" | "status" | "observe" => {
+            let obs = crate::desktop::observe_screen(rest.eq_ignore_ascii_case("--image") || rest.eq_ignore_ascii_case("image"));
+            line(out, &format!(
+                "Lyonfall 原生桌面感知 [{} · frame #{} · {} · {}ms]",
+                obs.platform,
+                obs.frame_seq,
+                if obs.frame_changed { "画面已更新" } else { "画面无变化" },
+                obs.elapsed_ms
+            ))?;
+            for l in obs.ui_summary.lines() {
+                line(out, l)?;
+            }
+            if let Some(ref p) = obs.screenshot_path {
+                line(out, &format!("截图已保存：{p}"))?;
+            }
+            line(out, "子命令：/desktop windows · /desktop observe [image] · /desktop reflex <口语指令> · /desktop note <内容>")?;
+        }
+        "windows" | "list" => {
+            let wins = crate::desktop::list_windows();
+            if wins.is_empty() {
+                line(out, "未检测到可见桌面窗口（无头 SSH 环境正常）。")?;
+            } else {
+                line(out, &format!("可见桌面窗口（共 {} 个）：", wins.len()))?;
+                for w in wins.iter().take(20) {
+                    line(out, &format!("  {}. [{}] {}", w.index, w.process, w.title))?;
+                }
+            }
+        }
+        "note" => {
+            if rest.trim().is_empty() {
+                line(out, &format!("本地笔记路径：{}（用法：/desktop note <内容>）", crate::desktop::notes_file_path().display()))?;
+            } else {
+                let path = crate::desktop::save_local_note(rest.trim())?;
+                line(out, &format!("✓ 已保存笔记到 {}：{}", path.display(), rest.trim()))?;
+            }
+        }
+        "reflex" => {
+            if rest.trim().is_empty() {
+                line(out, "用法：/desktop reflex <自然语言指令>（如：往下翻一页 / 列出窗口 / 看看屏幕 / 记一下 明天开会）")?;
+            } else if let Some(intent) = crate::desktop::match_reflex(rest.trim()) {
+                match crate::desktop::execute_reflex(&intent) {
+                    Ok(outcome) => line(out, &format!("⚡ 反射执行 [{}ms]：{}", outcome.elapsed_ms, outcome.summary))?,
+                    Err(e) => failure(out, &e.to_string())?,
+                }
+            } else {
+                line(out, &format!("「{}」不属于本地毫秒反射规则，将交由 Lyon 智能体规划执行。", rest.trim()))?;
+            }
+        }
+        _ => {
+            if let Some(intent) = crate::desktop::match_reflex(arg) {
+                match crate::desktop::execute_reflex(&intent) {
+                    Ok(outcome) => line(out, &format!("⚡ 反射执行 [{}ms]：{}", outcome.elapsed_ms, outcome.summary))?,
+                    Err(e) => failure(out, &e.to_string())?,
+                }
+            } else {
+                line(out, "用法：/desktop [windows | observe [image] | reflex <口语指令> | note <内容>]")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_voice_local<W: Write>(
     out: &mut Screen<W>,
@@ -6554,6 +6771,7 @@ fn handle_voice_local<W: Write>(
     active_model: Option<crate::model::Model>,
     voice_rec: &mut Option<crate::voice::LiveRecorder>,
     voice_stt: &mut Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>>,
+    voice_live: &mut bool,
     voice_tick: &mut usize,
     running: bool,
     argument: &str,
@@ -6603,19 +6821,158 @@ fn handle_voice_local<W: Write>(
                         line(out, &format!("✓ 本地原生小模型 [{nid}] 下载并校验完成。"))?;
                     }
                 }
+                crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
                 match crate::voice::LiveRecorder::start(&cfg) {
                     Ok(rec) => {
                         *voice_tick = 0;
-                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 模式：{}）——说完停顿自动结束，或按 Enter / Alt+V 结束。",
+                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 实时字幕：{} · 模式：{}）——说完停顿自动结束，或按 Enter / Alt+V 结束。",
                             rec.backend(),
                             if cfg.source.eq_ignore_ascii_case("external") { format!("外部({})", cfg.external_profile) } else { format!("本地({})", crate::voice::preferred_native_model_id(&cfg)) },
                             cfg.lang_badge(),
+                            if cfg.streaming_subtitles { "开" } else { "关" },
                             if cfg.autosend { "自动发送" } else { "填入输入框" }
                         ))?;
                         *voice_rec = Some(rec);
                     }
                     Err(e) => failure(out, &e.to_string())?,
                 }
+            }
+        }
+        "live" => {
+            let r = rest.trim().to_ascii_lowercase();
+            let enable = match r.as_str() {
+                "off" | "0" | "false" | "stop" => false,
+                "on" | "1" | "true" | "start" => true,
+                "" => !*voice_live,
+                _ => {
+                    line(out, "用法：/voice live [on|off]（或按 Alt+L 切换免提连续实时对话）")?;
+                    return Ok(());
+                }
+            };
+            if !enable {
+                *voice_live = false;
+                if let Some(rec) = voice_rec.take() {
+                    rec.cancel();
+                }
+                crate::voice_daemon::stop_speaking();
+                if !running { state.status.clear(); }
+                line(out, "✓ 已关闭免提连续实时语音对话（/voice live off）。")?;
+            } else {
+                if cfg.needs_initial_setup() {
+                    cfg.source = "local".into();
+                    let _ = cfg.save();
+                }
+                if cfg.source.eq_ignore_ascii_case("local") {
+                    let nid = crate::voice::preferred_native_model_id(&cfg);
+                    if crate::voice::sherpa_bin_path().is_none() || crate::voice::native_model_dir(nid).is_none() {
+                        line(out, &format!("正在首次下载本地原生小模型 [{nid}]…"))?;
+                        out.flush()?;
+                        if let Err(e) = runtime.block_on(crate::voice::ensure_native_model_installed(nid)) {
+                            failure(out, &e.to_string())?;
+                            return Ok(());
+                        }
+                    }
+                }
+                crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
+                match crate::voice::LiveRecorder::start(&cfg) {
+                    Ok(rec) => {
+                        *voice_live = true;
+                        *voice_tick = 0;
+                        line(out, &format!(
+                            "🎙 已开启免提连续实时语音（LIVE · 采集：{} · 语言：{} · 本地反射：{} · 播报：{}）——直接说话即可，喊「停一下」随时打断，喊「关闭麦克风」或按 Esc 退出。",
+                            rec.backend(),
+                            cfg.lang_badge(),
+                            if cfg.reflex_enabled { "开" } else { "关" },
+                            if cfg.speak_replies { "开" } else { "关" }
+                        ))?;
+                        *voice_rec = Some(rec);
+                    }
+                    Err(e) => failure(out, &e.to_string())?,
+                }
+            }
+        }
+        "speak" | "tts" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("语音结果播报（TTS）：{}（用法：/voice speak on|off|stop）",
+                    if cfg.speak_replies { "开启（精简 1-2 句播报）" } else { "关闭" }
+                ))?,
+                "on" | "1" | "true" => {
+                    cfg.speak_replies = true;
+                    cfg.save()?;
+                    line(out, "已开启低延迟原生语音播报（回复完成时仅播报 1-2 句核心结论，按键或语音打断毫秒静音）。")?;
+                }
+                "off" | "0" | "false" => {
+                    cfg.speak_replies = false;
+                    cfg.save()?;
+                    crate::voice_daemon::stop_speaking();
+                    line(out, "已关闭语音播报。")?;
+                }
+                "stop" | "mute" => {
+                    crate::voice_daemon::stop_speaking();
+                    line(out, "已静音当前语音播报。")?;
+                }
+                _ => line(out, "用法：/voice speak on|off|stop")?,
+            }
+        }
+        "reflex" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("Lyonfall 本地毫秒反射（翻页/窗口/笔记/打断）：{}（用法：/voice reflex on|off）",
+                    if cfg.reflex_enabled { "开启" } else { "关闭" }
+                ))?,
+                "on" | "1" | "true" => {
+                    cfg.reflex_enabled = true;
+                    cfg.save()?;
+                    line(out, "已开启本地毫秒反射：口语控制指令（翻页/缩放/笔记/看屏/停一下）不走大模型 <10ms 直达。")?;
+                }
+                "off" | "0" | "false" => {
+                    cfg.reflex_enabled = false;
+                    cfg.save()?;
+                    line(out, "已关闭本地反射：所有语音文字均按普通消息处理。")?;
+                }
+                _ => line(out, "用法：/voice reflex on|off")?,
+            }
+        }
+        "subtitles" | "stream" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("边说边出实时字幕：{}（用法：/voice subtitles on|off）",
+                    if cfg.streaming_subtitles { "开启" } else { "关闭" }
+                ))?,
+                "on" | "1" | "true" => {
+                    cfg.streaming_subtitles = true;
+                    cfg.save()?;
+                    line(out, "已开启边说边出实时字幕。")?;
+                }
+                "off" | "0" | "false" => {
+                    cfg.streaming_subtitles = false;
+                    cfg.save()?;
+                    line(out, "已关闭实时字幕预览。")?;
+                }
+                _ => line(out, "用法：/voice subtitles on|off")?,
+            }
+        }
+        "daemon" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("常驻热语音引擎：{}", crate::voice_daemon::daemon_status()))?,
+                "start" | "warm" => {
+                    line(out, "正在预热启动常驻本地语音引擎…")?;
+                    out.flush()?;
+                    match runtime.block_on(crate::voice_daemon::ensure_daemon_running(&cfg)) {
+                        Ok((port, model_id)) => line(out, &format!("✓ 常驻语音引擎已热启动：{} @ 127.0.0.1:{}（后续识别 0ms 重载）。", model_id, port))?,
+                        Err(e) => failure(out, &e.to_string())?,
+                    }
+                }
+                "stop" => {
+                    crate::voice_daemon::stop_daemon();
+                    line(out, "✓ 已停止常驻本地语音引擎并释放内存。")?;
+                }
+                "restart" => {
+                    crate::voice_daemon::stop_daemon();
+                    match runtime.block_on(crate::voice_daemon::ensure_daemon_running(&cfg)) {
+                        Ok((port, model_id)) => line(out, &format!("✓ 常驻语音引擎已重启：{} @ 127.0.0.1:{}。", model_id, port))?,
+                        Err(e) => failure(out, &e.to_string())?,
+                    }
+                }
+                _ => line(out, "用法：/voice daemon [status | start | stop | restart]")?,
             }
         }
         "choose" => {
@@ -6873,8 +7230,8 @@ fn handle_voice_local<W: Write>(
             }
         }
         "config" | "status" | "doctor" => {
-            line(out, &format!("Lyon Voice 诊断：{}", crate::voice::diagnose()))?;
-            line(out, "子命令：/voice（录音/首次选模型）· /voice model（切换本地/外部模型）· /voice <音频路径> · /voice lang · /voice translate · /voice autosend on|off · /voice polish on|off · /voice vad · /voice glossary")?;
+            line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
+            line(out, "子命令：/voice（录音）· /voice live（免提连续对话/Alt+L）· /voice model · /voice lang · /voice speak on|off · /voice reflex on|off · /voice subtitles on|off · /voice daemon [start|stop|status] · /voice vad <ms> · /voice glossary · /voice <音频路径>")?;
         }
         _ => {
             let p = Path::new(arg);
@@ -6920,6 +7277,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
+    let mut voice_live = false;
     let mut voice_tick: usize = 0;
     loop {
         if let Some(rt) = &discovery_runtime
@@ -7239,11 +7597,15 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     None,
                     &mut voice_rec,
                     &mut voice_stt,
+                    &mut voice_live,
                     &mut voice_tick,
                     false,
                     &argument,
                     color,
                 )?;
+            }
+            Command::Local("/desktop") if db.is_none() => {
+                handle_desktop_local(&mut out, &argument)?;
             }
             Command::Editor | Command::Terminal => child(&guard, &mut out, &mut state, &std::env::current_dir()?, command)?,
             _ => line(&mut out, crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"))?,
@@ -8004,6 +8366,7 @@ mod tests {
                 "/forget",
                 "/skills",
                 "/voice",
+                "/desktop",
                 "/mcps",
                 "/mcp",
                 "/verbose",
@@ -8356,7 +8719,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 72);
+        assert_eq!(count, 73);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -8379,7 +8742,7 @@ mod tests {
             ]
         );
         s.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-        s.insert("/dep");
+        s.insert("/depl");
         assert_eq!(s.entries(), [("/deploy".to_owned(), "发布".to_owned())]);
         key(&mut s, KeyCode::Tab);
         assert_eq!(s.draft, "/deploy", "Tab completes a custom command");

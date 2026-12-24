@@ -7,6 +7,7 @@ mod cluster;
 mod commands;
 mod commands_catalog;
 mod context;
+mod desktop;
 #[cfg(target_os = "linux")]
 mod detached;
 mod doctor;
@@ -31,6 +32,7 @@ mod tools;
 mod update;
 mod vision;
 mod voice;
+mod voice_daemon;
 mod workflow;
 
 use clap::{Parser, ValueEnum};

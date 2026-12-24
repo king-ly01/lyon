@@ -150,6 +150,14 @@ pub struct VoiceConfig {
     pub local_http_url: String,
     /// Preferred native compact offline model id (`sensevoice-small` | `whisper-base` | `whisper-turbo`).
     pub native_model: String,
+    /// Continuous hands-free voice conversation mode (`/voice live`).
+    pub live_mode: bool,
+    /// Speak concise 1-2 sentence summaries of replies using OS native TTS (off by default).
+    pub speak_replies: bool,
+    /// Enable `<10ms` local colloquial voice/desktop reflex routing (scroll/zoom/notes/windows/barge-in).
+    pub reflex_enabled: bool,
+    /// Show live simulated-streaming partial subtitles in the HUD while speaking.
+    pub streaming_subtitles: bool,
 }
 
 impl Default for VoiceConfig {
@@ -164,7 +172,7 @@ impl Default for VoiceConfig {
             language: "auto".into(),
             translate_to: String::new(),
             vad_auto_stop: true,
-            vad_silence_ms: 1600,
+            vad_silence_ms: 850,
             max_duration_secs: 60,
             polish: false,
             autosend: false,
@@ -172,6 +180,10 @@ impl Default for VoiceConfig {
             local_model_path: String::new(),
             local_http_url: String::new(),
             native_model: "sensevoice-small".into(),
+            live_mode: false,
+            speak_replies: false,
+            reflex_enabled: true,
+            streaming_subtitles: true,
         }
     }
 }
@@ -599,6 +611,7 @@ pub struct LiveRecorder {
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     vad_done: Arc<AtomicBool>,
+    speech_detected: Arc<AtomicBool>,
     level_milli: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU32>,
     samples: Arc<Mutex<Vec<i16>>>,
@@ -612,13 +625,14 @@ impl LiveRecorder {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let vad_done = Arc::new(AtomicBool::new(false));
+        let speech_detected = Arc::new(AtomicBool::new(false));
         let level_milli = Arc::new(AtomicU32::new(0));
         let elapsed_ms = Arc::new(AtomicU32::new(0));
         let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(SAMPLE_RATE as usize * 10)));
         let error = Arc::new(Mutex::new(None));
 
         let vad_auto = cfg.vad_auto_stop;
-        let vad_silence_ms = cfg.vad_silence_ms.clamp(600, 6000);
+        let vad_silence_ms = cfg.vad_silence_ms.clamp(400, 6000);
         let max_ms = cfg.max_duration_secs.clamp(5, 180) * 1000;
 
         let backend_name = platform_capture::probe_capture_backend()
@@ -627,6 +641,7 @@ impl LiveRecorder {
         let s_stop = stop_flag.clone();
         let s_cancel = cancel_flag.clone();
         let s_vad = vad_done.clone();
+        let s_speech = speech_detected.clone();
         let s_level = level_milli.clone();
         let s_elapsed = elapsed_ms.clone();
         let s_buf = samples.clone();
@@ -641,6 +656,7 @@ impl LiveRecorder {
                     s_stop,
                     s_cancel,
                     s_vad,
+                    s_speech,
                     s_level,
                     s_elapsed,
                     s_buf,
@@ -658,6 +674,7 @@ impl LiveRecorder {
             stop_flag,
             cancel_flag,
             vad_done,
+            speech_detected,
             level_milli,
             elapsed_ms,
             samples,
@@ -677,6 +694,22 @@ impl LiveRecorder {
 
     pub fn auto_stopped(&self) -> bool {
         self.vad_done.load(Ordering::Relaxed)
+    }
+
+    pub fn has_speech(&self) -> bool {
+        self.speech_detected.load(Ordering::Relaxed)
+    }
+
+    /// Non-destructively copies the latest `max_samples` PCM16 samples for live partial subtitles.
+    pub fn snapshot_pcm(&self, max_samples: usize) -> Vec<i16> {
+        let Ok(guard) = self.samples.lock() else {
+            return Vec::new();
+        };
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let start = guard.len().saturating_sub(max_samples);
+        guard[start..].to_vec()
     }
 
     pub fn backend(&self) -> &str {
@@ -847,18 +880,26 @@ mod platform_capture {
                 ]);
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let input_fmt = if std::env::var_os("PULSE_SERVER").is_some()
-                        || Path::new("/run/user").exists()
-                    {
-                        "pulse"
+                    let pulse_sock = detect_linux_pulse_server();
+                    let has_alsa = has_linux_alsa_capture();
+                    if let Some(ref ps) = pulse_sock {
+                        if std::env::var_os("PULSE_SERVER").is_none() {
+                            cmd.env("PULSE_SERVER", ps);
+                        }
+                        cmd.args([
+                            "-hide_banner", "-loglevel", "error",
+                            "-f", "pulse", "-i", "default",
+                            "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+                        ]);
+                    } else if has_alsa {
+                        cmd.args([
+                            "-hide_banner", "-loglevel", "error",
+                            "-f", "alsa", "-i", "default",
+                            "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+                        ]);
                     } else {
-                        "alsa"
-                    };
-                    cmd.args([
-                        "-hide_banner", "-loglevel", "error",
-                        "-f", input_fmt, "-i", "default",
-                        "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
-                    ]);
+                        return Err("当前环境未检测到可用麦克风服务（无 PulseAudio/PipeWire/WSLg/ALSA 录音设备，常见于无麦 SSH 服务器）；请在本机终端使用，或直接运行 `/voice <音频路径>`。".into());
+                    }
                 }
             }
             _ => return Err(format!("不支持的录音后端: {backend}").into()),
@@ -869,12 +910,45 @@ mod platform_capture {
         Ok(cmd.spawn()?)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn detect_linux_pulse_server() -> Option<String> {
+        if let Ok(ps) = std::env::var("PULSE_SERVER")
+            && !ps.trim().is_empty()
+        {
+            return Some(ps);
+        }
+        if Path::new("/mnt/wslg/PulseServer").exists() {
+            return Some("unix:/mnt/wslg/PulseServer".into());
+        }
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+            && !xdg.trim().is_empty()
+        {
+            let p = PathBuf::from(&xdg).join("pulse").join("native");
+            if p.exists() {
+                return Some(format!("unix:{}", p.display()));
+            }
+            let pw = PathBuf::from(&xdg).join("pipewire-0");
+            if pw.exists() {
+                return Some(format!("unix:{}", pw.display()));
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn has_linux_alsa_capture() -> bool {
+        std::fs::read_to_string("/proc/asound/pcm")
+            .map(|s| s.contains("capture"))
+            .unwrap_or(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         backend: &str,
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
+        speech_detected: Arc<AtomicBool>,
         level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
@@ -941,6 +1015,9 @@ mod platform_capture {
                         leftover = Some(buf[idx]);
                     }
                     let (rms, trigger) = vad.push(&chunk);
+                    if vad.heard_speech {
+                        speech_detected.store(true, Ordering::Relaxed);
+                    }
                     level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
                     if !cancel_flag.load(Ordering::Relaxed)
                         && let Ok(mut guard) = samples.lock()
@@ -1046,6 +1123,7 @@ mod platform_capture {
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
+        speech_detected: Arc<AtomicBool>,
         level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
@@ -1134,6 +1212,9 @@ mod platform_capture {
                         chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
                     let (rms, trigger) = vad.push(&chunk);
+                    if vad.heard_speech {
+                        speech_detected.store(true, Ordering::Relaxed);
+                    }
                     level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
                     if !cancel_flag.load(Ordering::Relaxed)
                         && let Ok(mut guard) = samples.lock()
@@ -1799,7 +1880,7 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(600))
-        .user_agent("Lyon-Voice/0.37.0")
+        .user_agent("Lyon-Voice/0.38.0")
         .build()?;
 
     let (bin, lib) = if let Some(pair) = sherpa_bin_path() {
@@ -1999,8 +2080,17 @@ async fn try_local_stt(
     language: Option<&str>,
     prompt: &str,
 ) -> Result<(String, String, String)> {
-    // 1. Native built-in compact model (SenseVoice-Small-INT8 / Whisper-Base / Whisper-Turbo via sherpa-onnx)
+    // 1. Native built-in compact model: prefer warm resident WS daemon (~100-350ms, 0ms model reload!)
+    //    and fall back transparently to one-shot `sherpa-onnx-offline` subprocess if unavailable.
     if matches!(cfg.local_engine.as_str(), "auto" | "native" | "sherpa-onnx") {
+        let model_id = preferred_native_model_id(cfg);
+        if crate::voice_daemon::sherpa_ws_server_path().is_some()
+            && native_model_dir(model_id).is_some()
+            && let Some((pcm, sr)) = crate::voice_daemon::extract_pcm16_wav(audio_bytes)
+            && let Ok(res) = crate::voice_daemon::transcribe_pcm_warm(&pcm, sr, cfg).await
+        {
+            return Ok(res);
+        }
         match try_sherpa_native_stt(cfg, audio_bytes, language).await {
             Ok(res) => return Ok(res),
             Err(e) if cfg.local_engine == "native" || cfg.local_engine == "sherpa-onnx" => return Err(e),
@@ -2305,9 +2395,10 @@ pub async fn transcribe_audio_bytes(
         )
     })?;
 
-    // Stage 5: Hallucination & silence-artifact guard
-    let clean = filter_hallucination(&raw_text)
+    // Stage 5: Hallucination & silence-artifact guard + 0ms deterministic offline workspace term restorer
+    let clean_raw = filter_hallucination(&raw_text)
         .ok_or("未检测到有效语音内容（已拦截静音幻觉），请靠近麦克风重试。")?;
+    let clean = crate::voice_daemon::restore_workspace_terms(&clean_raw, workspace);
 
     // Stage 4: Optional semantic & code-term polish (or translation when target != en)
     let needs_polish = (cfg.polish || (!cfg.translate_to.trim().is_empty() && !cfg.translate_to.trim().eq_ignore_ascii_case("en")))
@@ -2362,8 +2453,12 @@ pub fn diagnose() -> String {
         "尚未选择（首次 /voice 或 /voice model 弹出选择）".into()
     };
     format!(
-        "采集: {capture} · 当前语音源: {source_state} · 原生小模型: {native_state} · 语种: {} · 精校: {} · 自动发送: {}",
+        "采集: {capture} · 当前语音源: {source_state} · 常驻热引擎: {} · 原生小模型: {native_state} · 语种: {} · 实时字幕: {} · 本地反射: {} · 语音播报: {} · 精校: {} · 自动发送: {}",
+        crate::voice_daemon::daemon_status(),
         cfg.lang_badge(),
+        if cfg.streaming_subtitles { "开" } else { "关" },
+        if cfg.reflex_enabled { "开" } else { "关" },
+        if cfg.speak_replies { "开" } else { "关" },
         if cfg.polish { "开" } else { "关" },
         if cfg.autosend { "开" } else { "关（填框确认）" }
     )

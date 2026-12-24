@@ -155,6 +155,7 @@ pub(super) struct Reply {
     pub(super) thought_shown: bool,
     pub(super) edge: String,
     pub(super) active_tools: Vec<(Option<String>, String)>,
+    pub(super) spoken_buf: String,
 }
 
 fn estimate_thought_tokens(text: &str) -> usize {
@@ -225,6 +226,9 @@ impl Reply {
     }
 
     pub(super) fn write(&mut self, out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+        if self.spoken_buf.len() < 1600 {
+            self.spoken_buf.push_str(text);
+        }
         self.flush_thought(out, None)?;
         if !self.started {
             self.md.density = out.density;
@@ -325,6 +329,10 @@ impl Reply {
     pub(super) fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
         self.flush_tools(out)?;
         self.finish_text(out)
+    }
+
+    pub(super) fn take_spoken(&mut self) -> String {
+        std::mem::take(&mut self.spoken_buf)
     }
 
     pub(super) fn finish_text(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {

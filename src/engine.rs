@@ -1850,7 +1850,7 @@ impl Engine {
             "remember" | "screenshot" => (permissions.write, "write"),
             "delegate" if Call::parse(args).args["writable"] == true => (permissions.write, "write"),
             "manage_task" if Call::parse(args).text("action") == Some("subagents") => (permissions.read, "read"),
-            "shell" | "background_run" | "manage_task" => (permissions.shell, "shell"),
+            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
             _ => return Ok(Permit::Normal("builtin")),
@@ -2591,7 +2591,7 @@ impl Engine {
         let mut definitions = tools.as_ref().map_or_else(Vec::new, Tools::definitions);
         retain_tools(&mut definitions, permits(levels.read, ask), &READ_TOOLS);
         retain_tools(&mut definitions, edits, &WRITE_TOOLS);
-        retain_tools(&mut definitions, shell, &["shell"]);
+        retain_tools(&mut definitions, shell, &["shell", "desktop_windows", "desktop_observe", "desktop_act"]);
         retain_tools(&mut definitions, web, &["web_fetch", "web_search", "browser"]);
         if detached || plan {
             definitions.retain(|definition| {
