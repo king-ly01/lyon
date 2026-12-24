@@ -5,6 +5,7 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     // ConPTY can wrap as soon as that cell is written.
     let width = usize::from(columns.saturating_sub(1));
     if out.inline {
+        let width = usize::from(columns.saturating_sub(2));
         if try_draw_inline_footer_inplace(out, state, columns, rows, width)? {
             return Ok(());
         }
@@ -201,25 +202,25 @@ pub(super) fn wrap_prompt_lines(
     let mut cursor_col = prefix_w;
     let mut cursor_placed = false;
 
-    for (idx, ch) in text.char_indices() {
+    for (idx, ch) in text.grapheme_indices(true) {
         if idx == cursor {
             cursor_row = plain_rows.len() - 1;
             cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
             cursor_placed = true;
         }
-        if ch == '\n' {
+        if ch == "\n" {
             plain_rows.push((String::new(), 0));
             continue;
         }
-        let disp = if ch == '\t' { ' ' } else { ch };
-        let cw = disp.width().unwrap_or(0);
+        let disp = if ch == "\t" { " " } else { ch };
+        let cw = disp.width();
         let last = plain_rows.last_mut().unwrap();
         if last.1 > 0 && last.1 + cw > avail {
             plain_rows.push((String::new(), 0));
         }
         let last = plain_rows.last_mut().unwrap();
         if last.1 + cw <= avail || last.1 == 0 {
-            last.0.push(disp);
+            last.0.push_str(disp);
             last.1 += cw;
         }
     }
@@ -268,28 +269,37 @@ pub(super) fn wrap_prompt_lines(
     }
 }
 
-pub(super) fn inline_hint_text(label: &str, right: &str, width: usize, cjk_safe: bool) -> String {
-    let slack = if cjk_safe {
-        label.width_cjk().saturating_sub(label.width())
-            + right.width_cjk().saturating_sub(right.width())
-    } else {
-        0
-    };
-    let budget = width.saturating_sub(slack);
-    let raw = if !right.is_empty() {
-        let gap = if budget > right.width() + 4 { 2 } else { 1 };
-        let left_cap = budget.saturating_sub(right.width() + gap);
-        let left = if label.width() > left_cap {
-            clip_ellipsis(label, left_cap)
-        } else {
-            label.to_owned()
-        };
-        status_line(&left, right, budget)
-    } else {
-        label.to_owned()
-    };
-    let cleaned = safe(&raw).replace(['\n', '\t'], " ");
-    clip(&cleaned, budget).to_owned()
+// Hard row boundaries belong outside DECAWM-off. In particular, never leave
+// autowrap disabled while returning to the streaming transcript.
+pub(super) fn inline_line(out: &mut impl Write, text: &str, newline: bool) -> io::Result<()> {
+    write!(out, "\r\x1b[?7l{text}\x1b[?7h")?;
+    if newline { write!(out, "\r\n") } else { queue!(out, Clear(ClearType::UntilNewLine)) }
+}
+
+pub(super) fn inline_clip(text: &str, mut budget: usize) -> &str {
+    for (i, cluster) in text.grapheme_indices(true) {
+        let cells = cluster.width_cjk().max(cluster.width());
+        if cells > budget { return text[..i].trim_end(); }
+        budget -= cells;
+    }
+    text.trim_end()
+}
+
+// Keep the rule short even on a wide display: a terminal can reflow old
+// cells on resize independently of its autowrap setting at write time.
+pub(super) fn inline_rule_width(width: usize) -> usize {
+    width.min(40) / "─".width_cjk()
+}
+
+pub(super) fn inline_hint_text(label: &str, right: &str, width: usize) -> String {
+    let label = safe(label).replace(['\n', '\t'], " ");
+    let right = safe(right).replace(['\n', '\t'], " ");
+    let right = inline_clip(&right, width);
+    if right.is_empty() { return inline_clip(&label, width).to_owned(); }
+    const SEP: &str = "  ·  ";
+    let budget = width.saturating_sub(right.width_cjk() + SEP.width_cjk());
+    let left = inline_clip(&label, budget);
+    if left.is_empty() { right.to_owned() } else { format!("{left}{SEP}{right}") }
 }
 
 pub(super) fn build_inline_plain_footer(
@@ -300,12 +310,14 @@ pub(super) fn build_inline_plain_footer(
     hint_label: &str,
     hint_right: &str,
 ) -> (InlineFooterCache, Vec<usize>) {
-    let div_slack = if !state.checklist.is_empty() {
-        state.checklist.width_cjk().saturating_sub(state.checklist.width())
+    let divider = if !state.checklist.is_empty() {
+        styled(inline_clip(&state.checklist, width), "1", color)
+    } else if state.running_agent_titles.is_empty() {
+        state.input_divider(inline_rule_width(width), color)
     } else {
-        0
+        let line = state.input_divider(width, false);
+        styled(inline_clip(&line, width), "1", color)
     };
-    let divider = state.input_divider(width.saturating_sub(div_slack), color);
     let divider_w = measure(&divider, usize::MAX, 0, |_| {}).1;
 
     let (text, cursor) = state.prompt();
@@ -319,7 +331,7 @@ pub(super) fn build_inline_plain_footer(
         color,
     );
 
-    let hint_plain = inline_hint_text(hint_label, hint_right, width, true);
+    let hint_plain = inline_hint_text(hint_label, hint_right, width);
     let hint_w = hint_plain.width();
     let hint = styled(&hint_plain, "2", color);
 
@@ -409,23 +421,17 @@ pub(super) fn try_draw_inline_footer_inplace(
     queue!(out, cursor::Hide)?;
     if divider_changed {
         move_to_rel(out, &mut cur_row, -1)?;
-        queue!(out, cursor::MoveToColumn(0))?;
-        write!(out, "{}", next.divider)?;
-        queue!(out, Clear(ClearType::UntilNewLine))?;
+        inline_line(out, &next.divider, false)?;
     }
     for (i, line_str) in next.prompt_lines.iter().enumerate() {
         if prompt_changed[i] {
             move_to_rel(out, &mut cur_row, i as isize)?;
-            queue!(out, cursor::MoveToColumn(0))?;
-            write!(out, "{line_str}")?;
-            queue!(out, Clear(ClearType::UntilNewLine))?;
+            inline_line(out, line_str, false)?;
         }
     }
     if hint_changed {
         move_to_rel(out, &mut cur_row, next.prompt_lines.len() as isize)?;
-        queue!(out, cursor::MoveToColumn(0))?;
-        write!(out, "{}", next.hint)?;
-        queue!(out, Clear(ClearType::UntilNewLine))?;
+        inline_line(out, &next.hint, false)?;
     }
     move_to_rel(out, &mut cur_row, next.cursor_row as isize)?;
     queue!(
@@ -499,7 +505,7 @@ pub(super) fn draw_input_row_inline(
                     format_profile_row(name, description, selected, col, color, theme, width);
                 queue!(out, Clear(ClearType::CurrentLine))?;
                 out.inline_row_widths.push(row_width);
-                write!(out, "{rendered}\r\n")?;
+                inline_line(out, &rendered, true)?;
             }
         } else {
             for (offset, (name, description)) in entries[start..end].iter().enumerate() {
@@ -510,17 +516,14 @@ pub(super) fn draw_input_row_inline(
                     format!(" {name}")
                 };
                 queue!(out, Clear(ClearType::CurrentLine))?;
-                if selected && let Some(code) = theme.highlight(color) {
-                    write!(out, "{code}")?;
-                }
                 let row = safe(&row_text(&label, description)).replace(['\n', '\t'], " ");
-                let row = clip(&row, width);
+                let row = inline_clip(&row, width);
                 out.inline_row_widths.push(row.width());
-                write!(out, "{row}")?;
-                if selected && color {
-                    write!(out, "\x1b[0m")?;
+                if selected && let Some(code) = theme.highlight(color) {
+                    inline_line(out, &format!("{code}{row}\x1b[0m"), true)?;
+                } else {
+                    inline_line(out, row, true)?;
                 }
-                write!(out, "\r\n")?;
             }
         }
     }
@@ -528,15 +531,15 @@ pub(super) fn draw_input_row_inline(
     let (footer, widths) = build_inline_plain_footer(state, color, width, rows, &hint, right);
     queue!(out, Clear(ClearType::CurrentLine))?;
     out.inline_row_widths.push(widths[0]);
-    write!(out, "{}\r\n", footer.divider)?;
+    inline_line(out, &footer.divider, true)?;
     for (i, line_str) in footer.prompt_lines.iter().enumerate() {
         queue!(out, Clear(ClearType::CurrentLine))?;
         out.inline_row_widths.push(widths[1 + i]);
-        write!(out, "{line_str}\r\n")?;
+        inline_line(out, line_str, true)?;
     }
     out.inline_row_widths.push(*widths.last().unwrap_or(&0));
     queue!(out, Clear(ClearType::CurrentLine))?;
-    write!(out, "{}", footer.hint)?;
+    inline_line(out, &footer.hint, false)?;
     out.inline_cursor_col = footer.cursor_col;
     let prompt_rows = footer.prompt_lines.len() as u16;
     let move_up_from_hint = prompt_rows.saturating_sub(footer.cursor_row as u16);

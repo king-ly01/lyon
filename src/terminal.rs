@@ -1465,6 +1465,20 @@ impl State {
             return Action::None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('a') => self.cursor = 0,
+                KeyCode::Char('e') => self.cursor = self.draft.len(),
+                KeyCode::Char('w') => {
+                    let prefix = self.draft[..self.cursor].trim_end();
+                    let start = prefix.trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    self.draft.drain(start..self.cursor);
+                    self.cursor = start;
+                    self.history_at = None;
+                    self.selected = 0;
+                    self.dismissed = false;
+                }
+                _ => {}
+            }
             if key.code == KeyCode::Char('u') {
                 self.history_at = None;
                 self.draft.drain(..self.cursor);
@@ -1544,7 +1558,7 @@ impl State {
                 }
             }
             KeyCode::Backspace => {
-                if let Some((previous, _)) = self.draft[..self.cursor].char_indices().next_back() {
+                if let Some((previous, _)) = self.draft[..self.cursor].grapheme_indices(true).next_back() {
                     self.draft.drain(previous..self.cursor);
                     self.cursor = previous;
                 }
@@ -1556,23 +1570,23 @@ impl State {
                 self.selected = 0;
                 self.completed = false;
                 self.dismissed = false;
-                if let Some(c) = self.draft[self.cursor..].chars().next() {
-                    self.draft.drain(self.cursor..self.cursor + c.len_utf8());
+                if let Some(c) = self.draft[self.cursor..].graphemes(true).next() {
+                    self.draft.drain(self.cursor..self.cursor + c.len());
                 }
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
                 let previous = self.cursor;
                 self.cursor = match key.code {
                     KeyCode::Left => self.draft[..self.cursor]
-                        .char_indices()
+                        .grapheme_indices(true)
                         .next_back()
                         .map_or(0, |(i, _)| i),
                     KeyCode::Right => {
                         self.cursor
                             + self.draft[self.cursor..]
-                                .chars()
+                                .graphemes(true)
                                 .next()
-                                .map_or(0, char::len_utf8)
+                                .map_or(0, str::len)
                     }
                     KeyCode::Home => 0,
                     _ => self.draft.len(),
@@ -3676,15 +3690,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         redraw |= counts != state.agent_counts;
         state.agent_counts = counts;
         // Windows Terminal's font zoom (Ctrl+Scroll, Ctrl+Plus/Minus) changes the grid
-        // without a resize event, so the size is asked every tick: a changed grid
-        // repaints at once, the banner and the transcript with it, and the input row
-        // follows on this pass.
+        // without a resize event. Poll through the same erase/debounce path.
         if let Ok((cols, rows)) = terminal::size()
             && grid_changed(&out, cols, rows)
         {
             resized(&mut out, &mut state, cols, rows, color)?;
             if out.inline {
-                inline_resize_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+                inline_resize_until = Some(std::time::Instant::now() + INLINE_RESIZE_QUIET);
             } else { redraw = true; }
         }
         let settling_inline_resize = if out.inline
@@ -3803,7 +3815,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
             if grid_changed(&out, cols, rows) {
                 resized(&mut out, &mut state, cols, rows, color)?;
                 if out.inline {
-                    inline_resize_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+                    inline_resize_until = Some(std::time::Instant::now() + INLINE_RESIZE_QUIET);
                 }
             }
         } else if input_changed { inline_resize_until = None; }
@@ -4745,6 +4757,7 @@ struct Screen<W> {
     inline_footer: Option<InlineFooterCache>,
     // rxvt clips hard-ended lines on the initial page instead of reflowing them.
     clips_initial_page: bool,
+    clips_inline_rows: bool,
     inline_midline: bool,
     inline_row: u16,
     lines: std::collections::VecDeque<String>,
@@ -4786,6 +4799,7 @@ impl<W: Write> Screen<W> {
             inline_cursor_col: 0,
             inline_footer: None,
             clips_initial_page: false,
+            clips_inline_rows: false,
             inline_midline: false,
             inline_row: 0,
             lines: Default::default(),
@@ -4809,6 +4823,10 @@ impl<W: Write> Screen<W> {
         self.inline = mode == Mode::Inline;
         self.alternate = !self.inline;
         self.clips_initial_page = self.inline && std::env::var("TERM").is_ok_and(|t| t.starts_with("rxvt"));
+        // xterm-256color alone is not an identifier: WT/VTE also advertise it.
+        self.clips_inline_rows = self.clips_initial_page || std::env::var_os("TMUX").is_some()
+            || std::env::var_os("XTERM_VERSION").is_some()
+            || std::env::var("TERM").is_ok_and(|t| t.starts_with("screen") || t.starts_with("tmux"));
     }
 
     fn enforce_budget(&mut self) {
@@ -4881,8 +4899,8 @@ impl<W: Write> Screen<W> {
     fn restore_at(&mut self, width: usize, rows: u16) -> io::Result<()> {
         if self.color && self.inline {
             if self.inline_drawn {
-                let menu_rows = self.inline_row_widths.len().saturating_sub(usize::from(FOOTER));
-                let mut anchor = None;
+                let width = width.max(1);
+                let rows = rows.max(1);
                 let clipped_banner = self.clips_initial_page && width != self.width
                     && self.banner.as_ref().is_some_and(|mark| {
                         mark.start == 0 && self.base == 0 && mark.lines == self.lines.len()
@@ -4890,7 +4908,8 @@ impl<W: Write> Screen<W> {
                             && mark.lines + self.inline_row_widths.len() <= usize::from(rows)
                     });
                 let logical_up = self.inline_up;
-                if width < self.width {
+                self.inline_row = self.inline_row.min(rows.saturating_sub(self.inline_row_widths.len() as u16));
+                if width < self.width && !self.clips_inline_rows {
                     // The cursor is on the prompt (the status for a list). Only
                     // preceding rows and the cursor prefix add to MoveUp. ED
                     // clears the suffix and any wrapped status rows below it.
@@ -4906,15 +4925,13 @@ impl<W: Write> Screen<W> {
                     }
                     let top = usize::from(rows).saturating_sub(physical) as u16;
                     self.inline_row = self.inline_row.min(top);
-                } else if width > self.width && !self.inline_midline && menu_rows != 0 {
-                    anchor = Some(rows.saturating_sub(FOOTER + menu_rows as u16));
                 }
                 // A clipped initial banner is still entirely ours. Replace it
                 // together with the prompt, never replay into user scrollback.
                 if clipped_banner {
                     self.inline_up = logical_up + self.lines.len() as u16;
-                    anchor = None;
                 }
+                self.inline_up = self.inline_up.min(rows - 1);
                 self.width = width;
                 queue!(self.writer, cursor::Hide)?;
                 if self.inline_up > 0 { queue!(self.writer, cursor::MoveUp(self.inline_up))?; }
@@ -4926,13 +4943,9 @@ impl<W: Write> Screen<W> {
                     }
                     self.inline_row = self.lines.len() as u16;
                 }
-                // On growth the terminal can merge arbitrary transcript rows.
-                // Re-anchor the cleared menu so hit testing uses physical rows.
-                if let Some(top) = anchor {
-                    queue!(self.writer, cursor::MoveTo(0, top))?;
-                    self.inline_row = top;
-                }
-                if self.inline_midline {
+                // Hard breaks survive growth. Keep the actual cursor anchor;
+                // jumping to a guessed bottom row can leave holes in the transcript.
+                if self.inline_midline && self.inline_up + 1 < rows {
                     queue!(self.writer, cursor::MoveUp(1), cursor::MoveToColumn(self.column.min(self.width) as u16))?;
                 }
                 self.inline_drawn = false;
@@ -5102,6 +5115,8 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
     out.save()
 }
 
+const INLINE_RESIZE_QUIET: std::time::Duration = std::time::Duration::from_millis(320);
+
 /// A changed grid, from a resize event or the size poll that catches a font zoom without
 /// one: the alternate screen is repainted from the cached transcript at the new width,
 /// the banner drawn again to fit; the inline frame is re-anchored by the same repaint;
@@ -5147,6 +5162,12 @@ fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16
     state.scroll = None;
     if color {
         out.held = false;
+        if out.inline && out.inline_drawn {
+            write!(out, "\x1b[?2026h")?;
+            repaint_at(out, state, cols.max(1), rows.max(1))?;
+            write!(out, "\x1b[?2026l")?;
+            return out.flush();
+        }
         return repaint_at(out, state, cols.max(1), rows.max(1));
     }
     // plain_draft counts display cells; a full last row is not another wrap.
@@ -5315,7 +5336,7 @@ impl State {
     }
 
     fn input_divider(&self, width: usize, color: bool) -> String {
-        if !self.checklist.is_empty() { return styled(clip(&self.checklist, width), "1", color); }
+        if !self.checklist.is_empty() { return styled(clip(&self.checklist, width).trim_end(), "1", color); }
         const DOT: &str = " · ";
         const SEP: &str = "  /  ";
         let total = self.running_agent_titles.len();
@@ -10932,6 +10953,13 @@ mod tests {
         assert_eq!(s.draft, "y");
     }
 
+    fn inline_list_text(bytes: &[u8]) -> String {
+        let frame = std::str::from_utf8(bytes).unwrap().strip_suffix("\x1b[K").unwrap();
+        frame.split("\r\n").map(|row| {
+            row.strip_prefix("\r\x1b[?7l").unwrap().strip_suffix("\x1b[?7h").unwrap()
+        }).collect::<Vec<_>>().join("\r\n")
+    }
+
     #[test]
     fn approval_prompt_is_exact_and_wraps_when_plain_and_narrow() {
         assert_eq!(wrap("中文", 1), ["?", "?"]);
@@ -11252,19 +11280,19 @@ mod tests {
             view.status, "",
             "no running status leaves the status row empty"
         );
-        let text = String::from_utf8(inline.writer.clone()).unwrap();
+        let text = inline_list_text(&inline.writer);
         assert_eq!(
             text,
             format!(
                 "\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\r\n 1. 允许一次  本次放行该工具调用\r\n 2. 本会话允许同类 本会话内自动放行同类工具\r\n\x1b[1;36m[3. 拒绝]     拒绝本次调用\x1b[0m\r\n\x1b[2m{}\x1b[0m\r\n\x1b[1m{APPROVAL_HINT}\x1b[0m\r\n",
-                "─".repeat(100)
+                "─".repeat(20)
             ),
             "the highlighted row follows `selected` and the status row is last: {text:?}"
         );
         assert!(inline.inline_drawn && inline.inline_up == 6);
         assert_eq!(
             inline.inline_row_widths,
-            [25, 32, 43, 26, 100, APPROVAL_HINT.width(), 0],
+            [25, 32, 43, 26, 20, APPROVAL_HINT.width(), 0],
             "every row is booked for a narrowing redraw, the empty status included"
         );
         for at in text.match_indices("\x1b[").map(|(at, _)| at) {
@@ -11289,7 +11317,7 @@ mod tests {
         let mut running = Screen::new(Vec::new(), true);
         running.inline = true;
         approval_inline(&mut running, &view, true, Theme::Default, 24, 100).unwrap();
-        let text = String::from_utf8(running.writer.clone()).unwrap();
+        let text = inline_list_text(&running.writer);
         assert!(
             text.ends_with(&format!(
                 "\x1b[1m{APPROVAL_HINT}\x1b[0m\r\n\x1b[2m{}\x1b[0m",
@@ -11299,7 +11327,7 @@ mod tests {
         );
         assert_eq!(
             running.inline_row_widths,
-            [25, 32, 43, 26, 100, APPROVAL_HINT.width(), state.status.width()],
+            [25, 32, 43, 26, 20, APPROVAL_HINT.width(), state.status.width()],
             "the status row is booked after the hint: {:?}",
             running.inline_row_widths
         );
@@ -11833,12 +11861,12 @@ mod tests {
             view.status, "",
             "no running status leaves the status row empty"
         );
-        let text = String::from_utf8(inline.writer.clone()).unwrap();
+        let text = inline_list_text(&inline.writer);
         assert_eq!(
             text,
             format!(
                 "\x1b[1;33m? 用哪个方案？\x1b[0m\r\n 1. 方案 A：轻量\r\n\x1b[1;36m[2. 方案 B：完整]\x1b[0m\r\n 3. 方案 C：延后\r\n {custom}\r\n\x1b[2m{}\x1b[0m\r\n\x1b[1m{SINGLE_HINT}\x1b[0m\r\n",
-                "─".repeat(100)
+                "─".repeat(20)
             ),
             "the highlighted row follows `selected`: {text:?}"
         );
@@ -11851,7 +11879,7 @@ mod tests {
                 "[2. 方案 B：完整]".width(),
                 " 3. 方案 C：延后".width(),
                 format!(" {custom}").width(),
-                100,
+                20,
                 SINGLE_HINT.width(),
                 0
             ],
@@ -13302,6 +13330,53 @@ mod tests {
     }
 
     #[test]
+    fn inline_rows_restore_wrap_and_never_pad_status() {
+        assert_eq!(inline_hint_text("● demo   ", "就绪 ", 238), "● demo  ·  就绪");
+        for width in 0..80 {
+            let line = inline_hint_text("● 中文 · 👩‍💻 ›   ", "就绪", width);
+            assert!(line.width_cjk() <= width && !line.ends_with(' '));
+        }
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        let mut state = State { checklist: "[2/2] ✓".into(), ..State::default() };
+        for (keys, count) in [("", 3), ("👩‍💻", 1)] {
+            state.insert(keys);
+            draw_input_at(&mut out, &mut state, 240, 30).unwrap();
+            let frame = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
+            assert_eq!(frame.matches("\r\x1b[?7l").count(), count);
+            assert_eq!(frame.matches("\x1b[?7h").count(), count);
+            for row in frame.split("\x1b[?7l").skip(1) {
+                let (body, end) = row.split_once("\x1b[?7h").unwrap();
+                assert!(!body.contains(['\r', '\n']));
+                assert!(end.starts_with("\r\n") || end.starts_with("\x1b[K"));
+            }
+        }
+        assert_eq!(out.inline_cursor_col, 4);
+    }
+
+    #[test]
+    fn inline_resize_flushes_once_and_bounds_move_on_height_loss() {
+        for (clipped, rows, up) in [(true, 12, 1), (false, 12, 3), (false, 2, 1), (false, 1, 0)] {
+            let mut out = Screen::new(io::BufWriter::new(Vec::new()), true);
+            out.inline = true;
+            out.clips_inline_rows = clipped;
+            let mut state = State::default();
+            state.insert(&"x".repeat(115));
+            draw_input_at(&mut out, &mut state, 240, 30).unwrap();
+            out.writer.get_mut().clear();
+            resized(&mut out, &mut state, 50, rows, true).unwrap();
+            let frame = std::str::from_utf8(out.writer.get_ref()).unwrap();
+            let movement = if up == 0 { String::new() } else { format!("\x1b[{up}A") };
+            assert_eq!(frame, format!("\x1b[?2026h\x1b[?25l{movement}\x1b[1G\x1b[J\x1b[?2026l"));
+            assert!(!out.inline_drawn);
+            out.writer.get_mut().clear();
+            resized(&mut out, &mut state, 220, 20, true).unwrap();
+            out.flush().unwrap();
+            assert!(out.writer.get_ref().is_empty());
+        }
+    }
+
+    #[test]
     fn inline_resize_clears_every_reflowed_row_at_the_bottom() {
         for widths in [&[200, 80, 50][..], &[200, 160, 120, 80, 200, 50]] {
             let mut out = Screen::new(Vec::new(), true);
@@ -13311,8 +13386,8 @@ mod tests {
             for pair in widths.windows(2) {
                 let (old, new) = (pair[0], pair[1]);
                 draw_input_at(&mut out, &mut state, old, 24).unwrap();
-                let divider = usize::from(old - 1);
-                assert_eq!(out.inline_row_widths, [divider, 2, divider.min(165)]);
+                let divider = inline_rule_width(usize::from(old - 2));
+                assert_eq!(out.inline_row_widths, [divider, 2, usize::from(old - 2).min(165)]);
                 let frame = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
                 assert_eq!(frame.matches('─').count(), divider);
                 let up = divider.div_ceil(usize::from(new));
@@ -13320,7 +13395,7 @@ mod tests {
                 let erase = String::from_utf8(std::mem::take(&mut out.writer)).unwrap();
                 // From the prompt, this reaches the first physical rule row, not
                 // the transcript above or the wrapped status below the cursor.
-                assert!(erase.ends_with(&format!("\x1b[{up}A\x1b[1G\x1b[J")), "{pair:?} {erase:?}");
+                assert!(erase.ends_with(&format!("\x1b[{up}A\x1b[1G\x1b[J\x1b[?2026l")), "{pair:?} {erase:?}");
                 assert!(out.inline_row_widths.is_empty() && !out.inline_drawn);
                 out.inline_row = 21;
             }
@@ -13387,7 +13462,7 @@ mod tests {
         draw_input_at(&mut out, &mut state, 100, 24).unwrap();
         let widths = &out.inline_row_widths;
         assert!(widths.iter().all(|&w| w < 100));
-        assert_eq!(widths[widths.len() - 3], 99);
+        assert_eq!(widths[widths.len() - 3], inline_rule_width(98));
         let up: usize = widths.iter().map(|n| n.div_ceil(32).max(1)).sum::<usize>() - 1;
         out.restore_at(32, 24).unwrap();
         assert!(out.writer.ends_with(format!("\x1b[{up}A\x1b[1G\x1b[J").as_bytes()));
@@ -13534,7 +13609,7 @@ mod tests {
         let label = "● business-gpt-6.3-astra · auto · high · 69406  │  sandbox: workspace-write 不可用 · /doctor";
         let right = "就绪";
         for width in [60usize, 95, 119, 140] {
-            let line = inline_hint_text(label, right, width, true);
+            let line = inline_hint_text(label, right, width);
             assert!(
                 line.width_cjk() <= width,
                 "CJK physical width {} exceeded {} for {:?}",

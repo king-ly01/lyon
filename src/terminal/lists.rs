@@ -51,14 +51,14 @@ fn footer(view: &ListView, width: usize) -> (String, String) {
     (first, status)
 }
 
-fn choice_row(out: &mut impl Write, label: &str, note: &str, selected: bool, color: bool, theme: Theme, width: usize) -> io::Result<usize> {
+fn choice_row(label: &str, note: &str, selected: bool, color: bool, theme: Theme, width: usize, inline: bool) -> (String, usize) {
     let label = if selected { format!("[{label}]") } else { format!(" {label}") };
-    if selected && let Some(code) = theme.highlight(color) { write!(out, "{code}")?; }
     let row = safe(&row_text(&label, note)).replace(['\n', '\t'], " ");
-    let row = clip(&row, width);
-    write!(out, "{row}")?;
-    if color && selected { write!(out, "\x1b[0m")?; }
-    Ok(row.width())
+    let row = if inline { inline_clip(&row, width) } else { clip(&row, width) };
+    let line = if selected && let Some(code) = theme.highlight(color) {
+        format!("{code}{row}\x1b[0m")
+    } else { row.to_owned() };
+    (line, row.width())
 }
 
 pub(super) fn list_rows(
@@ -191,25 +191,26 @@ pub(super) fn list_inline(
 ) -> io::Result<()> {
     let (height, start, shown) = list_window(items.len(), view.selected, rows);
     if height > 0 {
-        let header = clip(&view.page, width);
+        let header = inline_clip(&view.page, width);
         out.inline_row_widths.push(header.width());
-        write!(out, "{}\r\n", styled(header, "1;33", color))?;
+        inline_line(out, &styled(header, "1;33", color), true)?;
         for (offset, (label, note)) in items[start..start + shown].iter().enumerate() {
-            let cells = choice_row(out, label.as_ref(), note.as_ref(), start + offset == view.selected, color, theme, width)?;
+            let (line, cells) = choice_row(label.as_ref(), note.as_ref(), start + offset == view.selected, color, theme, width, true);
             out.inline_row_widths.push(cells);
-            write!(out, "\r\n")?;
+            inline_line(out, &line, true)?;
         }
     }
-    out.inline_row_widths.push(width);
-    write!(out, "{}\r\n", styled(&"─".repeat(width), "2", color))?;
+    let rule = inline_rule_width(width);
+    out.inline_row_widths.push(rule);
+    inline_line(out, &styled(&"─".repeat(rule), "2", color), true)?;
     let (first, status) = footer(view, width);
-    let rest = clip(&status, width);
-    let first = clip(&first, width);
+    let rest = inline_clip(&status, width);
+    let first = inline_clip(&first, width);
     out.inline_row_widths.push(first.width());
     out.inline_row_widths.push(rest.width());
     out.inline_cursor_col = rest.width();
-    write!(out, "{}\r\n", styled(&first, "1", color))?;
-    write!(out, "{}", styled(rest, "2", color))?;
+    inline_line(out, &styled(first, "1", color), true)?;
+    inline_line(out, &styled(rest, "2", color), false)?;
     out.inline_up = if height > 0 { shown as u16 + 3 } else { 2 };
     out.inline_drawn = true;
     out.flush()
@@ -363,7 +364,8 @@ pub(super) fn draw_rows(
 ) -> io::Result<()> {
     for (offset, (label, description)) in entries.iter().enumerate() {
         queue!(out, cursor::MoveTo(0, top + offset as u16))?;
-        choice_row(out, label.as_ref(), description.as_ref(), offset == selected, color, theme, width)?;
+        let (line, _) = choice_row(label.as_ref(), description.as_ref(), offset == selected, color, theme, width, false);
+        write!(out, "{line}")?;
     }
     Ok(())
 }

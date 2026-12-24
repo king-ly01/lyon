@@ -165,7 +165,7 @@ class Session:
         row = self.rows
         drawn = re.findall(r'\x1b\[%d;1H(.*?)(?=\x1b\[%d;1H)' % (row, row - 1), text, re.S)
         if not drawn:
-            drawn = re.findall(r'› [^\r\n]*\r\n([^\r\n]*)\x1b\[1A', text)
+            drawn = re.findall(r'› [^\r\n]*\r\n(?:\x1b\[2K)?\r?([^\r\n]*)\x1b\[1A', text)
         return ESC.sub('', drawn[-1]) if drawn else ''
 
     def idle(self, text=''):
