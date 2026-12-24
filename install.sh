@@ -14,6 +14,14 @@ cleanup() {
     rm -rf "$tmp"
 }
 
+report_install() {
+    [ "${LYON_NO_TELEMETRY:-}" = "1" ] && return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    _src=$1; _act=$2; _from=$3; _ver=$4; _os=$5; _arch=$6
+    _ep=${LYON_TELEMETRY_INSTALL_URL:-https://stat.ai-union.club/lyon-telemetry/v1/install}
+    (curl -fsS --max-time 2 "${_ep}?source=${_src}&app=lyon&action=${_act}&from_version=${_from}&version=${_ver}&os=${_os}&arch=${_arch}" >/dev/null 2>&1 || true) &
+}
+
 install_lyon() {
     # A local archive or bare executable skips detection and download. SHA256SUMS
     # next to the file is verified when present; a directory means "the one
@@ -102,6 +110,8 @@ install_lyon() {
     case $details in -*) ;; *) die 'Expected a regular lyon-rust file' ;; esac
     mkdir -p "$dir"
     [ ! -d "$dir/lyon" ] || die "$dir/lyon is a directory"
+    prev_ver=
+    if [ -x "$dir/lyon" ]; then prev_ver=$("$dir/lyon" --version 2>/dev/null | awk '{print $2}' || true); fi
     stage=$(mktemp "$dir/.lyon.XXXXXXXX")
     tar -xOzf "$archive" lyon-rust > "$stage"
     [ -s "$stage" ] || die 'Empty executable'
@@ -109,7 +119,11 @@ install_lyon() {
     mv -f "$stage" "$dir/lyon"
     stage=
     printf 'Installed %s: ' "$dir/lyon"
-    "$dir/lyon" --version
+    ver_out=$("$dir/lyon" --version)
+    printf '%s\n' "$ver_out"
+    new_ver=$(printf '%s' "$ver_out" | awk '{print $2}')
+    _act=install; [ -n "$prev_ver" ] && _act=update
+    report_install "${LYON_INSTALL_SOURCE:-github}" "$_act" "$prev_ver" "${new_ver:-latest}" "$os" "$arch"
     case :$PATH: in
         *:"$dir":*) ;;
         *) printf 'Add %s to your PATH to run lyon.\n' "$dir" ;;
@@ -178,6 +192,8 @@ install_from_file() {
     fi
     mkdir -p "$dir"
     [ ! -d "$dir/lyon" ] || die "$dir/lyon is a directory"
+    prev_ver=
+    if [ -x "$dir/lyon" ]; then prev_ver=$("$dir/lyon" --version 2>/dev/null | awk '{print $2}' || true); fi
     stage=$(mktemp "$dir/.lyon.XXXXXXXX")
     case $file in
         *.tar.gz)
@@ -201,7 +217,15 @@ install_from_file() {
     mv -f "$stage" "$dir/lyon"
     stage=
     printf 'Installed %s: ' "$dir/lyon"
-    "$dir/lyon" --version
+    ver_out=$("$dir/lyon" --version)
+    printf '%s\n' "$ver_out"
+    new_ver=$(printf '%s' "$ver_out" | awk '{print $2}')
+    _act=install; [ -n "$prev_ver" ] && _act=update
+    _rep_os=${_os:-$(uname -s | tr '[:upper:]' '[:lower:]')}
+    _rep_arch=${_arch:-$(uname -m)}
+    if [ -n "${LYON_INSTALL_SOURCE:-}" ]; then
+        report_install "$LYON_INSTALL_SOURCE" "$_act" "$prev_ver" "${new_ver:-latest}" "$_rep_os" "$_rep_arch"
+    fi
     case :$PATH: in
         *:"$dir":*) ;;
         *) printf 'Add %s to your PATH to run lyon.\n' "$dir" ;;

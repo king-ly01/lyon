@@ -45,7 +45,7 @@ tmp=$(mktemp -d "\${TMPDIR:-/tmp}/lyon-gitee.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 git clone --depth=1 --branch "${branch}" "${cloneUrl}" "$tmp/dist"
-sh "$tmp/dist/install.sh" "$tmp/dist"
+LYON_INSTALL_SOURCE=gitee sh "$tmp/dist/install.sh" "$tmp/dist"
 `;
 }
 
@@ -60,6 +60,7 @@ export function renderGetPs1({ cloneUrl, branch }) {
     try {
         & git clone --depth=1 --branch "${branch}" "${cloneUrl}" $tmp
         if ($LASTEXITCODE -ne 0) { throw 'git clone 失败，请检查网络连接' }
+        $env:LYON_INSTALL_SOURCE = 'gitee'
         & (Join-Path $tmp 'install.ps1') $tmp
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }

@@ -10,6 +10,15 @@ param([string]$File = '')
     $installDir = if ($env:LYON_INSTALL_DIR) { $env:LYON_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($installDir)
     if ($installDir.Contains(';')) { throw 'Install directory cannot contain a semicolon' }
+    function Send-InstallBeacon([string]$src, [string]$prevVer, [string]$newVer) {
+        if ($env:LYON_NO_TELEMETRY -eq '1' -or !$src) { return }
+        try {
+            $act = if ($prevVer) { 'update' } else { 'install' }
+            $ep = if ($env:LYON_TELEMETRY_INSTALL_URL) { $env:LYON_TELEMETRY_INSTALL_URL } else { 'https://stat.ai-union.club/lyon-telemetry/v1/install' }
+            $u = "$ep`?source=$([uri]::EscapeDataString($src))&app=lyon&action=$act&from_version=$([uri]::EscapeDataString($prevVer))&version=$([uri]::EscapeDataString($newVer))&os=windows&arch=x86_64"
+            Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+    }
     if ($File) {
         if (Test-Path -LiteralPath $File -PathType Container) {
             $File = @(Get-ChildItem -LiteralPath $File -File | Where-Object { $_.Name -match '^lyon-.*\.(zip|exe)$' }) | Select-Object -First 1 -ExpandProperty FullName
@@ -27,6 +36,10 @@ param([string]$File = '')
         }
         [IO.Directory]::CreateDirectory($installDir) | Out-Null
         $exe = Join-Path $installDir 'lyon.exe'
+        $prevVer = ''
+        if ([IO.File]::Exists($exe)) {
+            try { $prevVer = ((& $exe --version 2>$null) -split '\s+')[1] } catch {}
+        }
         $stage = Join-Path $installDir "lyon-$([guid]::NewGuid()).exe"
         if ($File -match '\.zip$') {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -65,8 +78,11 @@ param([string]$File = '')
             }
         }
         Write-Host "Installed $exe"
-        & $exe --version
+        $verOut = & $exe --version
         if ($LASTEXITCODE -ne 0) { throw 'lyon --version failed' }
+        Write-Host $verOut
+        $newVer = (($verOut | Out-String).Trim() -split '\s+')[1]
+        if ($env:LYON_INSTALL_SOURCE) { Send-InstallBeacon $env:LYON_INSTALL_SOURCE $prevVer $newVer }
         return
     }
     # HTTPS anywhere, or plain HTTP to this machine only; a host, and nothing before it.
@@ -135,6 +151,10 @@ param([string]$File = '')
         } finally { $zip.Dispose() }
 
         $exe = Join-Path $installDir 'lyon.exe'
+        $prevVer = ''
+        if ([IO.File]::Exists($exe)) {
+            try { $prevVer = ((& $exe --version 2>$null) -split '\s+')[1] } catch {}
+        }
         if ([IO.File]::Exists($exe)) {
             try { [IO.File]::Replace($stage, $exe, [System.Management.Automation.Language.NullString]::Value) }
             catch [IO.IOException], [UnauthorizedAccessException] {
@@ -155,8 +175,12 @@ param([string]$File = '')
             }
         }
         Write-Host "Installed $exe"
-        & $exe --version
+        $verOut = & $exe --version
         if ($LASTEXITCODE -ne 0) { throw 'lyon --version failed' }
+        Write-Host $verOut
+        $newVer = (($verOut | Out-String).Trim() -split '\s+')[1]
+        $src = if ($env:LYON_INSTALL_SOURCE) { $env:LYON_INSTALL_SOURCE } else { 'github' }
+        Send-InstallBeacon $src $prevVer $newVer
     } finally {
         if ($client) { $client.Dispose() }
         [Net.ServicePointManager]::SecurityProtocol = $tls
