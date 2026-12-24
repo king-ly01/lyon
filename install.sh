@@ -196,8 +196,10 @@ install_from_file() {
         _preferred="$file/lyon-$_os-$_arch${_libc:+-musl}.tar.gz"
         if [ -n "$_os" ] && [ -n "$_arch" ] && [ -f "$_preferred" ]; then
             file=$_preferred
+        elif [ -n "$_os" ] && [ -n "$_arch" ] && ls "$file"/lyon-*.tar.gz "$file"/lyon-*.zip >/dev/null 2>&1; then
+            die "No package matching lyon-$_os-$_arch${_libc:+-musl}.tar.gz in $file (mirror may be updating; please retry in 1 minute)"
         else
-            file=$(ls "$file"/lyon-*.zip "$file"/lyon-*.tar.gz "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)
+            file=$(ls "$file"/lyon "$file"/lyon.exe 2>/dev/null | head -n 1)
         fi
     fi
     [ -f "$file" ] || die "No such file: $1"

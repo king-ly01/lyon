@@ -163,6 +163,7 @@ impl Picker {
         Self::sessions_with_running(list, current, pinned, &std::collections::HashSet::new())
     }
 
+    #[cfg(test)]
     pub(super) fn sessions_with_running(
         list: Vec<(String, String)>,
         current: Option<&str>,

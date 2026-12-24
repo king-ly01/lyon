@@ -173,18 +173,20 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
     ];
     const redact = [token, encodeURIComponent(token)];
 
-    // 1. Force-push a fresh orphan root commit with scripts + SHA256SUMS (~15 KB)
-    //    so auth/connectivity is verified in seconds and old releases are pruned.
+    // 1. Push incrementally to a staging ref so `main` stays 100% atomic (never half-synced
+    //    missing macOS/Windows archives while Gitee is uploading). Once all archives land,
+    //    atomically flip `refs/heads/${branch}` in <1s and delete the staging ref.
+    const stagingRef = `refs/heads/staging-sync`;
     runGit(['init', '-b', branch], { cwd: stageDir });
     runGit(['config', 'user.name', 'Lyon Release Bot'], { cwd: stageDir });
     runGit(['config', 'user.email', 'release-bot@users.noreply.github.com'], { cwd: stageDir });
     runGit(['add', '-A'], { cwd: stageDir });
     runGit(['commit', '-m', `release: Lyon ${tag} (installers & checksums)`], { cwd: stageDir });
     let t0 = Date.now();
-    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
-    console.log(`  pushed scripts & SHA256SUMS in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:${stagingRef}`], { cwd: stageDir, redact });
+    console.log(`  staged scripts & SHA256SUMS in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
-    // 2. Push one platform archive (~5-8 MB) per commit so Gitee never throttles a single 45 MB POST.
+    // 2. Push one platform archive (~5-8 MB) per commit to stagingRef so Gitee never throttles.
     for (const name of archives) {
       const src = path.join(distDir, name);
       const mb = (statSync(src).size / (1024 * 1024)).toFixed(1);
@@ -192,9 +194,19 @@ export function syncGiteeDist({ repoRoot, distDir, tag, env = process.env }) {
       runGit(['add', name], { cwd: stageDir });
       runGit(['commit', '-m', `release: Lyon ${tag} (${name})`], { cwd: stageDir });
       t0 = Date.now();
-      runGit([...pushBaseArgs, pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
-      console.log(`  pushed ${name} (${mb} MiB) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+      runGit([...pushBaseArgs, pushUrl, `HEAD:${stagingRef}`], { cwd: stageDir, redact });
+      console.log(`  staged ${name} (${mb} MiB) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     }
+
+    // 3. Atomic swap: publish complete tree (all platforms + scripts) to `branch` in one instant ref update.
+    t0 = Date.now();
+    runGit([...pushBaseArgs, '--force', pushUrl, `HEAD:refs/heads/${branch}`], { cwd: stageDir, redact });
+    try {
+      runGit([...pushBaseArgs, pushUrl, `:${stagingRef}`], { cwd: stageDir, redact });
+    } catch {
+      // Non-fatal if remote disallows deleting staging branch
+    }
+    console.log(`  published complete ${tag} to ${branch} atomically in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
     return {
       slug,
