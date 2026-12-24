@@ -673,7 +673,7 @@ fn load_model_cache_at(path: &Path) -> ModelCache {
     if file.take(MODEL_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MODEL_CACHE_LIMIT {
         return ModelCache::new();
     }
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+    let Some(value) = crate::platform::config_json::<Value>(&bytes) else {
         return ModelCache::new();
     };
     let Some(endpoints) = value.get("endpoints").and_then(Value::as_object) else {
@@ -1212,7 +1212,7 @@ fn load_probe_cache_at(path: &Path) -> ProbeCache {
     if file.take(PROBE_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > PROBE_CACHE_LIMIT {
         return cache;
     }
-    let Ok(Value::Object(records)) = serde_json::from_slice::<Value>(&bytes) else {
+    let Some(Value::Object(records)) = crate::platform::config_json::<Value>(&bytes) else {
         return cache;
     };
     for (name, value) in records {
@@ -1644,7 +1644,7 @@ impl Config {
 
     fn parse(bytes: &[u8]) -> Result<Self> {
         let value: Value =
-            serde_json::from_slice(bytes).map_err(|_| "invalid profiles JSON; expected default and profiles fields")?;
+            platform::config_json(bytes).ok_or("invalid profiles JSON; expected default and profiles fields")?;
         let root = object(&value, &["default", "last_profile", "last_model", "effort", "profiles", "env", "tmpdir"])?;
         let env = match root.get("env") {
             None => BTreeMap::new(),
@@ -1987,6 +1987,18 @@ mod tests {
         #[cfg(not(unix))]
         let _ = mode;
         path.to_path_buf()
+    }
+
+    #[test]
+    fn profiles_load_utf8_bom() {
+        let root = key_dir("bom");
+        let path = root.join("profiles.json");
+        let data = json!({"default":"local", "profiles":{
+            "local":{"base_url":"http://127.0.0.1:11434/v1", "model":"a"}
+        }});
+        std::fs::write(&path, format!("\u{FEFF}{data}")).unwrap();
+        assert_eq!(read(&path).unwrap().default.as_deref(), Some("local"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

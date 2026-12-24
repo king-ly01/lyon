@@ -38,7 +38,13 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     let size = page_size(rows);
     let start = state.selected / size * size;
     let end = (start + size).min(entries.len());
+    let board = if !list && entries.is_empty() {
+        state.board.lines(width, rows)
+    } else {
+        Vec::new()
+    };
     let height = match (&approval, &prompt) {
+        _ if !board.is_empty() => board.len() as u16,
         (Some(view), _) => list_height(view.actions.len(), rows),
         (_, Some((_, items))) => list_height(items.len(), rows),
         _ => (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2)),
@@ -73,7 +79,12 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     if let Some((view, items)) = &prompt {
         return list_rows(out, view, items, color, state.display_theme(), rows, width);
     }
-    if state.search.is_none() && height > 0 {
+    if !board.is_empty() {
+        for (i, line) in board.iter().enumerate() {
+            queue!(out, cursor::MoveTo(0, top + i as u16))?;
+            inline_line(out, line, false)?;
+        }
+    } else if state.search.is_none() && height > 0 {
         if let Some(picker) = &state.picker
             && picker.kind == Pick::Profile
         {
@@ -312,6 +323,8 @@ pub(super) fn build_inline_plain_footer(
 ) -> (InlineFooterCache, Vec<usize>) {
     let divider = if !state.checklist.is_empty() {
         styled(inline_clip(&state.checklist, width), "1", color)
+    } else if state.board.active() {
+        styled(&"─".repeat(inline_rule_width(width)), "2", color)
     } else if state.running_agent_titles.is_empty() {
         state.input_divider(inline_rule_width(width), color)
     } else {
@@ -361,7 +374,8 @@ pub(super) fn try_draw_inline_footer_inplace(
     rows: u16,
     width: usize,
 ) -> io::Result<bool> {
-    if !out.inline_drawn
+    if state.board.active()
+        || !out.inline_drawn
         || out.inline_midline
         || state.menu_rows != 0
         || out.width != usize::from(columns)
@@ -527,8 +541,26 @@ pub(super) fn draw_input_row_inline(
             }
         }
     }
+    let board = if height == 0 {
+        state.board.lines(width, rows)
+    } else {
+        Vec::new()
+    };
+    for row in &board {
+        queue!(out, Clear(ClearType::CurrentLine))?;
+        out.inline_row_widths.push(row.width());
+        inline_line(out, row, true)?;
+    }
     let (hint, right) = footer_hint(state, &entries, start, end, height, width, menu);
-    let (footer, widths) = build_inline_plain_footer(state, color, width, rows, &hint, right);
+    let height = height + board.len() as u16;
+    let (footer, widths) = build_inline_plain_footer(
+        state,
+        color,
+        width,
+        rows.saturating_sub(height),
+        &hint,
+        right,
+    );
     queue!(out, Clear(ClearType::CurrentLine))?;
     out.inline_row_widths.push(widths[0]);
     inline_line(out, &footer.divider, true)?;

@@ -161,8 +161,14 @@ impl BrowserSession {
         cmd.arg("--headless")
             .arg("--disable-gpu")
             .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("about:blank")
+            .arg(format!("--user-data-dir={}", user_data_dir.display()));
+        if matches!(
+            std::env::var("LYON_BROWSER_NO_SANDBOX").ok().as_deref(),
+            Some("1" | "true" | "TRUE")
+        ) {
+            cmd.arg("--no-sandbox");
+        }
+        cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

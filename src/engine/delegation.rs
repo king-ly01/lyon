@@ -396,6 +396,7 @@ pub(super) async fn round(
             _ = &mut deadline => return Err(TIMED_OUT),
             result = &mut work => return Ok(result),
             Some(event) = rx.recv() => {
+                if let Event::Delta(delta) = &event { engine.agent_delta(delta); }
                 if let Event::Retry { .. } = event {
                     let _ = tx.try_send(event);
                 }

@@ -1,6 +1,8 @@
 mod assertions;
 mod background;
 mod delegation;
+mod swarm;
+pub(crate) use swarm::Snapshot;
 mod subagent_record;
 mod verification;
 mod turn_feedback;
@@ -79,7 +81,7 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 fn tool_content(name: &str, result: String) -> String {
-    if result.len() <= TOOL_BYTES || name == "delegate" {
+    if result.len() <= TOOL_BYTES || matches!(name, "delegate" | "orchestrate") {
         return result;
     }
     if matches!(name, "shell" | "manage_task")
@@ -112,7 +114,7 @@ const READ_TOOLS: [&str; 7] = [
     "grep_search",
     "load_skill",
 ];
-const WRITE_TOOLS: [&str; 3] = ["write_file", "edit_file", "apply_patch"];
+const WRITE_TOOLS: [&str; 4] = ["office_create", "write_file", "edit_file", "apply_patch"];
 const BUDGET_REMIND_NOTE: &str = "[lyon guard] 已用掉一半以上工具调用额度且尚未修改任何文件。立即开始修改：基于已读内容直接调用 edit_file / write_file / apply_patch，不要再读取。";
 const LEDGER_LIMIT: usize = 1500;
 
@@ -1339,6 +1341,7 @@ fn tool_status(name: &str, allowed: bool, result: &Result<String>, ok: bool) -> 
 
 #[derive(Default)]
 struct RunningAgents {
+    history: Vec<Snapshot>,
     queued: usize,
     completed: usize,
     next_id: u64,
@@ -1346,6 +1349,12 @@ struct RunningAgents {
 }
 
 struct AgentActivity {
+    role: String,
+    model: String,
+    tools_done: usize,
+    status: &'static str,
+    tail: String,
+    stop: Arc<Notify>,
     title: String,
     started: Instant,
     tools: BTreeMap<String, String>,
@@ -1353,16 +1362,25 @@ struct AgentActivity {
 
 struct RunningAgent<'a> {
     registry: &'a std::sync::Mutex<RunningAgents>,
+    stop: Arc<Notify>,
     id: u64,
 }
 
 impl Drop for RunningAgent<'_> {
     fn drop(&mut self) {
-        self.registry
+        let mut state = self
+            .registry
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .titles
-            .remove(&self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut a) = state.titles.remove(&self.id) {
+            if a.status == "running" {
+                a.status = "cancelled";
+            }
+            if state.history.len() == 64 {
+                state.history.remove(0);
+            }
+            state.history.push(a.snapshot(self.id));
+        }
     }
 }
 
@@ -1399,6 +1417,7 @@ pub struct Engine {
     cancel: Arc<Notify>,
     running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     running_id: Option<u64>,
+    swarm_role: Option<(String, Arc<crate::model::Model>)>,
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
     max_tool_calls: usize,
@@ -1499,6 +1518,7 @@ impl Engine {
             cancel: Arc::new(Notify::new()),
             running_agents: None,
             running_id: None,
+            swarm_role: None,
             status: None,
             compact_bytes: 0,
             agents: 0,
@@ -1925,7 +1945,7 @@ impl Engine {
             _ => "path",
         };
         let key = self.inner.model.key.as_deref();
-        let summary = if name.starts_with("mcp__") || name == "delegate" {
+        let summary = if name.starts_with("mcp__") || matches!(name, "delegate" | "orchestrate") {
             redact_arguments(&mut data);
             data.to_string()
         } else if name == "web_fetch" {
@@ -2146,15 +2166,27 @@ impl Engine {
         }
     }
 
-    fn track_agent(&self, title: &str) -> Option<RunningAgent<'_>> {
+    fn track_agent(&self, title: &str, role: &str, model: &str) -> Option<RunningAgent<'_>> {
         let registry = self.running_agents.as_deref()?;
         let mut agents = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = agents.next_id;
         agents.next_id += 1;
-        agents.titles.insert(id, AgentActivity {
-            title: title.to_owned(), started: Instant::now(), tools: BTreeMap::new(),
-        });
-        Some(RunningAgent { registry, id })
+        let stop = Arc::new(Notify::new());
+        agents.titles.insert(
+            id,
+            AgentActivity {
+                stop: stop.clone(),
+                role: role.into(),
+                model: model.into(),
+                status: "running",
+                tools_done: 0,
+                tail: String::new(),
+                title: title.to_owned(),
+                started: Instant::now(),
+                tools: BTreeMap::new(),
+            },
+        );
+        Some(RunningAgent { registry, id, stop })
     }
 
     fn update_agent_tool(&self, call: &str, tool: Option<&str>) {
@@ -2164,7 +2196,7 @@ impl Engine {
             if let Some(tool) = tool {
                 agent.tools.insert(call.to_owned(), tool.to_owned());
             } else {
-                agent.tools.remove(call);
+                agent.tools_done += usize::from(agent.tools.remove(call).is_some());
             }
         }
     }
@@ -2613,6 +2645,7 @@ impl Engine {
                 for (key, value) in delegation::delegate_properties().as_object().into_iter().flatten() {
                     properties[key] = value.clone();
                 }
+                definitions.push(swarm::schema(self.agents));
                 definitions.push(definition("delegate", "For simple work, act directly. Batch independent tasks in one call. Use 1-2 for investigation, 3-4 for multi-module changes, more only for large independent tasks. Include an independent review when warranted. Avoid duplicate reads and overlapping edits. Supply all context. Read-only by default. Retry only failed items. No recursive delegation.", properties));
             }
         }
@@ -3273,7 +3306,10 @@ impl Engine {
             }
             let mut read_thrash_note: Option<&'static str> = None;
             let batch_has_edit = pending.iter().any(|(_, n, _)| {
-                matches!(n.as_str(), "write_file" | "edit_file" | "apply_patch")
+                matches!(
+                    n.as_str(),
+                    "office_create" | "write_file" | "edit_file" | "apply_patch"
+                )
             });
             if batch_has_edit {
                 seen_read_calls.clear();
@@ -3343,7 +3379,7 @@ impl Engine {
             let parallel_write_path = |name: &str, args: &str| -> Option<String> {
                 if !self.hooks.is_empty()
                     || !write_preapproved
-                    || !matches!(name, "write_file" | "edit_file")
+                    || !matches!(name, "office_create" | "write_file" | "edit_file")
                 {
                     return None;
                 }
@@ -3588,6 +3624,8 @@ impl Engine {
                             }
                             result.text
                         })
+                } else if name == "orchestrate" {
+                    self.orchestrate(&args, progress, track).await
                 } else if name == "delegate" {
                     self.delegate(&args, progress, track, write && !plan, &mut *reports.lock().await).await
                 } else if name == "read_tasks" {
@@ -3603,17 +3641,23 @@ impl Engine {
                             .map(|saved| latest_tasks(&saved).unwrap_or(json!([])).to_string())
                     }
                 } else if matches!(name.as_str(), "read_file" | "view_image")
-                    && let Some(path) = call.text("path")
                     && let Some(workspace) = tools.as_ref()
                 {
-                    match workspace.image_call(&name, &serde_json::from_str::<Value>(&args).unwrap_or_default()) {
-                        Ok(Some((mime, data))) => {
-                            if !key.is_some_and(|k| !k.is_empty() && data.contains(k)) {
-                                images.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}));
+                    let root = workspace.clone();
+                    let request = call.args.clone();
+                    let tool = name.clone();
+                    match tokio::task::spawn_blocking(move || root.media_call(&tool, &request))
+                        .await?
+                    {
+                        Ok(Some((mut summary, attachments))) => {
+                            for url in attachments {
+                                if !key.is_some_and(|k| !k.is_empty() && url.contains(k)) {
+                                    images
+                                        .push(json!({"type":"image_url","image_url":{"url":url}}));
+                                    summary.push_str(" attached for visual inspection.");
+                                }
                             }
-                            Ok(format!(
-                                "Image {path} ({mime}) attached for visual inspection."
-                            ))
+                            Ok(summary)
                         }
                         Ok(None) => {
                             self.call_tool(
@@ -3807,7 +3851,14 @@ impl Engine {
                     self.hooks.run(HookEvent::PostTool, &name, &args, key).await;
                     if succeeded
                         && let Some(track) = track
-                        && matches!(name.as_str(), "read_file" | "view_image" | "write_file" | "edit_file")
+                        && matches!(
+                            name.as_str(),
+                            "read_file"
+                                | "view_image"
+                                | "office_create"
+                                | "write_file"
+                                | "edit_file"
+                        )
                         && let Some(path) = call.text("path")
                     {
                         self.touch(track, path).await;
@@ -4003,7 +4054,12 @@ impl Engine {
                             failed_checks.insert(command.trim().to_owned());
                         }
                     }
-                } else if ok && matches!(sig.0.as_str(), "write_file" | "edit_file" | "apply_patch") {
+                } else if ok
+                    && matches!(
+                        sig.0.as_str(),
+                        "office_create" | "write_file" | "edit_file" | "apply_patch"
+                    )
+                {
                     wrote_code = true;
                     verified_since_edit = false;
                 }
@@ -4572,6 +4628,11 @@ impl Engine {
         let delegated = &delegated;
         let options = &options;
         let agent = &agent;
+        let system = if let Some((role, _)) = &self.swarm_role {
+            format!("{system}\nAssigned role: {role}")
+        } else {
+            system
+        };
         let system = system.as_str();
         let mut pending = FuturesUnordered::new();
         for (index, task) in tasks.iter().enumerate() {
@@ -4599,7 +4660,10 @@ impl Engine {
                 let mut delegated = delegated.clone();
                 let budget = delegation::CallBudget::new(child_limit, self.max_tool_calls);
                 delegated.child_budget = Some(budget.clone());
-                let model = crate::agent_routing::route(&self.inner.model, task, writable)?;
+                let model = match &self.swarm_role {
+                    Some((_, model)) => model.as_ref().clone(),
+                    None => crate::agent_routing::route(&self.inner.model, task, writable)?,
+                };
                 let attempt = next_attempt();
                 let model_hash = short_prefix_hash(&model.name);
                 let task_hash = short_prefix_hash(task);
@@ -4652,7 +4716,10 @@ impl Engine {
                 let number = index + 1;
                 let started = Instant::now();
                 let title = shield(&shield(first_line(task), child_key), key);
-                let running = self.track_agent(&title);
+                let role = self.swarm_role.as_ref().map(|(name,_)|name.as_str())
+                    .or_else(||agent.as_ref().map(|a|a.name.as_str())).unwrap_or(if writable {"core"} else {"explore"});
+                let model_name = delegated.routed.as_ref().unwrap().name.as_str();
+                let running = self.track_agent(&title, role, &shield(model_name, child_key));
                 delegated.running_id = running.as_ref().map(|agent| agent.id);
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
@@ -4670,7 +4737,14 @@ impl Engine {
                 let mut outcome = delegation::Outcome::default();
                 let completion: std::result::Result<String, String> = loop {
                     let child_track = if writable { None } else { track };
-                    let text = match delegation::round(&delegated, &mut messages, tx, child_track, deadline).await {
+                    let round = delegation::round(&delegated, &mut messages, tx, child_track, deadline);
+                    let result = if let Some(a) = &running {
+                        tokio::select! {
+                            _ = a.stop.notified() => break Err("cancelled".into()),
+                            r = round => r,
+                        }
+                    } else { round.await };
+                    let text = match result {
                         Err(_) => {
                             outcome.timed_out = true;
                             break Err(delegation::TIMED_OUT.to_owned());
@@ -4792,6 +4866,14 @@ impl Engine {
                     "tool_calls":budget.used(),"worktree":retained.is_some()
                 })).is_err() { self.notice("子任务终态审计失败，请核对工作区"); }
                 let ok = result.is_ok() && outcome.passed() != Some(false);
+                if let Some(a) = &running {
+                    let (status, text) = match &result {
+                        Ok(s) => (if ok {"done"} else {"partial"}, s),
+                        Err(s) if s == "cancelled" => ("cancelled",s),
+                        Err(s) => ("failed",s),
+                    };
+                    a.finish(status, &shield(&shield(text, key),child_key));
+                }
                 let (summary, preview) = match &result {
                     Ok(text) if verified_run => (
                         format!("Subagent #{number} · verification {}", if ok { "PASS" } else { "FAIL" }),
@@ -4830,7 +4912,7 @@ impl Engine {
         }
         self.agent_slots.check_pressure();
         if let Some(registry) = &self.running_agents {
-            registry.lock().unwrap().queued = pending.len();
+            registry.lock().unwrap().queued += pending.len();
         }
         let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         let mut remaining = 4 * 1024 * 1024usize;
@@ -9841,6 +9923,92 @@ mod tests {
         parent.answer(answer("done"));
         task.await.unwrap().unwrap();
         drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn orchestrate_parallel_inspection_and_targeted_cancellation() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("orchestrate").await.unwrap();
+        let engine = fixture.engine(2, true).configured(0, 2).cancellable_job();
+        let task = start(&engine, &id, "inspect");
+        let parent = fixture.request().await;
+        assert!(
+            parent.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "orchestrate")
+        );
+        parent.answer(call(
+            "orchestrate",
+            json!({"mode":"parallel","tasks":[
+                {"role":"explore","prompt":"check"},{"role":"audit","prompt":"review"}
+            ]}),
+        ));
+        let a = fixture.request().await;
+        let b = fixture.request().await;
+        let agents = engine.agent_snapshots();
+        assert_eq!(agents.len(), 2);
+        assert!(engine.cancel_agent(agents.iter().find(|a| a.role == "audit").unwrap().id));
+        let check = if a.body["messages"][1]["content"] == "check" {
+            a
+        } else {
+            b
+        };
+        assert!(
+            !check.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| matches!(
+                    tool["function"]["name"].as_str(),
+                    Some("orchestrate" | "office_create" | "delegate")
+                ))
+        );
+        check.answer(answer("found"));
+        let parent = fixture.request().await;
+        let report: Value =
+            serde_json::from_str(parent.body["messages"][2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(report["results"][0]["result"], "found");
+        assert_eq!(report["results"][1]["status"], "cancelled");
+        assert!(
+            engine
+                .agent_snapshots()
+                .iter()
+                .any(|a| a.tail == "found" && a.status == "done")
+        );
+        parent.answer(answer("ok"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn orchestrate_pipeline_uses_prior_result_and_confines_workspace() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("pipeline").await.unwrap();
+        let engine = fixture.engine(2, true).configured(0, 2);
+        let (tx, _rx) = mpsc::channel(4);
+        let bad = json!({"mode":"pipeline","tasks":[{"role":"planner","workspace":"../","prompt":"plan"}]});
+        assert!(
+            engine
+                .orchestrate(&bad.to_string(), &tx, None)
+                .await
+                .is_err()
+        );
+        let task = start(&engine, &id, "plan");
+        fixture.request().await.answer(call("orchestrate", json!({"mode":"pipeline","tasks":[
+            {"role":"planner","prompt":"plan"},{"role":"reviewer","model":"parent","prompt":"check"}
+        ]})));
+        fixture.request().await.answer(answer("first result"));
+        let review = fixture.request().await;
+        assert!(
+            review.body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("first result")
+        );
+        review.answer(answer("approved"));
+        fixture.request().await.answer(answer("ok"));
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

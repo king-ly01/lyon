@@ -1,0 +1,165 @@
+use super::*;
+#[derive(Default)]
+pub(super) struct Board {
+    pub rows: Vec<crate::engine::Snapshot>,
+    pub open: bool,
+    selected: usize,
+    detail: bool,
+    pub cancel: Option<u64>,
+}
+impl Board {
+    pub fn active(&self) -> bool {
+        self.open || self.rows.iter().any(|a| a.status == "running")
+    }
+    pub fn update(&mut self, rows: Vec<crate::engine::Snapshot>) -> bool {
+        if rows == self.rows {
+            return false;
+        }
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.rows = rows;
+        true
+    }
+    pub fn key(&mut self, k: KeyEvent) -> bool {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('a') {
+            self.open = !self.open;
+            self.detail = false;
+            return true;
+        }
+        if !self.open {
+            return false;
+        }
+        match k.code {
+            KeyCode::Esc => self.open = false,
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1))
+            }
+            KeyCode::Enter => self.detail = !self.detail,
+            KeyCode::Char('x') => {
+                self.cancel = self
+                    .rows
+                    .get(self.selected)
+                    .filter(|a| a.status == "running")
+                    .map(|a| a.id)
+            }
+            _ => (),
+        }
+        true
+    }
+    pub fn lines(&self, width: usize, rows: u16) -> Vec<String> {
+        let budget = usize::from(rows.saturating_sub(FOOTER + 2));
+        if !self.active() || budget == 0 {
+            return vec![];
+        }
+        let count = |status: &str| self.rows.iter().filter(|s| s.status == status).count();
+        let hint = if self.open {
+            "↑↓ Enter · x 取消 · Esc"
+        } else {
+            "Ctrl+A 看板"
+        };
+        let mut lines = vec![format!(
+            "Agents · {} running · {} done  [{hint}]",
+            count("running"),
+            count("done")
+        )];
+        let detail = self.open && self.detail;
+        let n = budget
+            .saturating_sub(1 + usize::from(detail) * 2)
+            .max(1)
+            .min(if self.open { 10 } else { 3 });
+        let start = if self.open {
+            (self.selected + 1).saturating_sub(n)
+        } else {
+            0
+        };
+        let mut items: Vec<_> = self.rows.iter().enumerate().collect();
+        if !self.open {
+            items.sort_by_key(|(_, a)| a.status != "running");
+        }
+        for (pos, (i, a)) in items.into_iter().skip(start).take(n).enumerate() {
+            let branch = if self.open && i == self.selected {
+                "▶ "
+            } else if pos + 1 == n.min(self.rows.len()) {
+                "└─"
+            } else {
+                "├─"
+            };
+            let spin =
+                ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][((a.elapsed_secs * 10.) as usize) % 8];
+            let status = if a.status == "running" {
+                spin
+            } else {
+                a.status
+            };
+            let phase = a.current_tool.as_deref().unwrap_or(a.phase);
+            lines.push(format!(
+                "{branch} {status} {}   {}   {phase}   {} tools · {:.1}s",
+                a.role, a.model, a.tools_done, a.elapsed_secs
+            ));
+        }
+        if detail && let Some(a) = self.rows.get(self.selected) {
+            lines.push(format!("#{} · {} · {}", a.id, a.status, a.phase));
+            let tail = a.tail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let offset = tail
+                .grapheme_indices(true)
+                .rev()
+                .scan(0, |used, (i, g)| {
+                    *used += g.width_cjk();
+                    (*used <= width).then_some(i)
+                })
+                .last()
+                .unwrap_or(tail.len());
+            lines.push(tail[offset..].to_owned());
+        }
+        lines
+            .into_iter()
+            .take(budget)
+            .map(|line| {
+                inline_clip(&safe(&line).replace(['\n', '\t', '\r'], " "), width).to_owned()
+            })
+            .collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn board_keys_and_inline_resize() {
+        let mut state = State::default();
+        state.board.update(
+            (0..3)
+                .map(|id| crate::engine::Snapshot {
+                    id,
+                    role: format!("review{id}"),
+                    model: "local".into(),
+                    phase: "tool",
+                    current_tool: Some("read_file".into()),
+                    tools_done: 1,
+                    elapsed_secs: 12.3,
+                    status: "running",
+                    tail: "unsafe\x1b[2J tail".into(),
+                })
+                .collect(),
+        );
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        state.key(key(KeyCode::Down));
+        state.key(key(KeyCode::Enter));
+        for w in [100, 17, 66] {
+            draw_input_at(&mut out, &mut state, w, 18).unwrap();
+            assert!(out.inline_row_widths.len() >= 6);
+        }
+        let bytes = String::from_utf8(out.writer).unwrap();
+        assert!(
+            bytes.contains("\r\x1b[?7lAgents · 3 running")
+                && bytes.contains("#1 · running")
+                && !bytes.contains("unsafe\x1b[2J")
+        );
+        state.key(key(KeyCode::Char('x')));
+        assert_eq!(state.board.cancel, Some(1));
+        state.key(key(KeyCode::Esc));
+        assert!(!state.board.open);
+    }
+}

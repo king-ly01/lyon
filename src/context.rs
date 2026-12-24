@@ -529,7 +529,7 @@ pub fn check_files(root: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
 }
 
 /// Standard base64 (RFC 4648, with `=` padding).
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -1169,7 +1169,15 @@ fn attach(root: &Tools, path: &str) -> Result<Attached> {
 /// Reads a local image file through the workspace `openat`/`NOFOLLOW` boundary when `path`
 /// has a supported image extension (`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`, up to 4 MiB).
 /// Returns `Ok(None)` for non-image paths so text `read_file` handles them as usual.
+#[cfg(test)]
 pub(crate) fn read_image(root: &Tools, path: &str) -> Result<Option<(&'static str, String)>> {
+    Ok(read_image_details(root, path)?.map(|(mime, data, _)| (mime, data)))
+}
+
+pub(crate) fn read_image_details(
+    root: &Tools,
+    path: &str,
+) -> Result<Option<(&'static str, String, Option<(u32, u32)>)>> {
     let Some((mime, matches_magic)) = image_kind(path) else {
         return Ok(None);
     };
@@ -1181,7 +1189,11 @@ pub(crate) fn read_image(root: &Tools, path: &str) -> Result<Option<(&'static st
     if !matches_magic(&bytes) {
         return Err("unsupported image data".into());
     }
-    Ok(Some((mime, base64(&bytes))))
+    Ok(Some((
+        mime,
+        base64(&bytes),
+        tools::multimodal::dimensions(&bytes),
+    )))
 }
 
 /// The data URIs of the image parts in a composed user message, in attachment order.
@@ -2278,9 +2290,16 @@ mod tests {
         root.write("fake.png", "not an image");
         let ranged = serde_json::json!({"path":"shot.png","start_line":1,"end_line":3});
         let view = serde_json::json!({"path":"shot.png"});
-        assert_eq!(tools.image_call("read_file", &ranged).unwrap(), tools.image_call("view_image", &view).unwrap());
+        assert_eq!(
+            tools.media_call("read_file", &ranged).unwrap(),
+            tools.media_call("view_image", &view).unwrap()
+        );
         for path in ["fake.png", "notes.txt", "../shot.png"] {
-            assert!(tools.image_call("view_image", &serde_json::json!({"path":path})).is_err());
+            assert!(
+                tools
+                    .media_call("view_image", &serde_json::json!({"path":path}))
+                    .is_err()
+            );
         }
         root.write("huge.jpg", vec![0xffu8; IMAGE_LIMIT + 1]);
         for sig in ["GIF87a", "GIF89a"] {

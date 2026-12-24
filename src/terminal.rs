@@ -1,3 +1,4 @@
+mod board;
 mod picker;
 use picker::*;
 mod mcp_panel;
@@ -227,6 +228,7 @@ struct State {
     saved_draft: String,
     status: String,
     checklist: String,
+    board: board::Board,
     running_agent_titles: Vec<String>,
     agent_counts: (usize, usize),
     idle: String,
@@ -1006,7 +1008,8 @@ impl State {
     }
 
     fn has_modal_or_menu(&self) -> bool {
-        self.update.prompting()
+        self.board.open
+            || self.update.prompting()
             || self.approval.is_some()
             || self.question.is_some()
             || self.picker.is_some()
@@ -1310,9 +1313,21 @@ impl State {
         if key.kind == KeyEventKind::Release || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter) {
             return Action::None;
         }
-        if self.approval.is_some() { return self.approve(key); }
-        if self.question.is_some() { return self.answer(key); }
-        if self.update.prompting() { return self.update.key(key); }
+        if self.approval.is_some() {
+            return self.approve(key);
+        }
+        if self.question.is_some() {
+            return self.answer(key);
+        }
+        if self.update.prompting() {
+            return self.update.key(key);
+        }
+        if (self.board.open
+            || (!self.has_modal_or_menu() && (self.draft.is_empty() || self.board.active())))
+            && self.board.key(key)
+        {
+            return Action::None;
+        }
         if std::mem::take(&mut self.paste_overflow) && key.code == KeyCode::Enter {
             return Action::None;
         }
@@ -2809,20 +2824,25 @@ fn brand(out:&mut Screen<impl Write>,state:&State,chat:Option<&crate::Chat>)->io
 /// stale status or agent rows. In the alternate screen the transcript starts over on a
 /// banner drawn for the page at the current width, so nothing of the previous session
 /// stays above it; inline and plain modes keep the scrollback the terminal owns.
-fn reset_session_page(out:&mut Screen<impl Write>,state:&mut State,chat:&crate::Chat)->io::Result<()>{
- state.scroll=None;
- state.checklist.clear();
- state.status.clear();
- state.running_agent_titles.clear();
- state.agent_counts=(0,0);
- out.held=false;
- if out.color&&!out.inline{
-  out.forget();
-  execute!(out,Clear(ClearType::All),cursor::MoveTo(0,0))?;
-  queue!(out,cursor::SavePosition)?;
-  brand(out,state,Some(chat))?;
- }
- Ok(())
+fn reset_session_page(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    chat: &crate::Chat,
+) -> io::Result<()> {
+    state.scroll = None;
+    state.checklist.clear();
+    state.status.clear();
+    state.running_agent_titles.clear();
+    state.board = board::Board::default();
+    state.agent_counts = (0, 0);
+    out.held = false;
+    if out.color && !out.inline {
+        out.forget();
+        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+        queue!(out, cursor::SavePosition)?;
+        brand(out, state, Some(chat))?;
+    }
+    Ok(())
 }
 fn idle_status(mut idle: String, sandbox: &str) -> String {
     if sandbox.contains("不可用") || sandbox.to_ascii_lowercase().contains("unavailable") {
@@ -3624,6 +3644,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                 reply.flush_pending_tools(&mut out)?;
                 reply.finish(&mut out)?;
                 let mut active = running.take().unwrap();
+                state.board.update(active.job.agent_snapshots());
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
                 match chat.runtime.block_on(&mut active.task) {
                     Ok(Ok(())) => {
@@ -3684,6 +3705,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
         if state.connect.is_some() { redraw |= harvest_connect(&mut out, &mut state)?; }
         if state.mcp.is_some() { redraw |= harvest_mcp(&mut state); }
         redraw |= state.show_update(running.is_some() || !queue.is_empty() || discovery.is_some() || schedule.has_pending());
+        if let Some(active) = &running {
+            redraw |= state.board.update(active.job.agent_snapshots());
+        }
         let titles = running.as_ref().map(|active| active.job.running_agent_titles()).unwrap_or_default();
         redraw |= state.set_running_agent_titles(titles);
         let counts = running.as_ref().map(|active| active.job.agent_counts()).unwrap_or_default();
@@ -3883,6 +3907,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     )
                 });
                 let action = state.key(key);
+                if let Some(id) = state.board.cancel.take()
+                    && let Some(active) = &running
+                {
+                    active.job.cancel_agent(id);
+                }
                 if !color && state.approval.is_some() && state.approval_selected != highlighted {
                     // The plain transcript cannot redraw the list, so the row the
                     // highlight moved to is printed instead.
@@ -4251,6 +4280,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat) -> Result<()> {
                     let next = if chat.settings.thinking { "off" } else { "on" };
                     extra(&mut out, chat, "/thinking", next, busy)?;
                     out.expanded=chat.settings.thinking;
+                }
+                Command::Local("/agents")
+                    if color
+                        && argument.is_empty()
+                        && (state.board.open || !state.board.rows.is_empty() || busy) =>
+                {
+                    state.board.open = !state.board.open;
                 }
                 Command::Local("/agents") if color && argument.is_empty() => {
                     let agents = crate::commands::agent_list(chat, crate::agents::global_dir().ok().as_deref())?;
@@ -5960,7 +5996,15 @@ fn draw_scroll_with_selection(
                     });
                 }
                 // Position once per logical line: cursor motion between its rows breaks selection.
-                write!(out.writer, "{}{}\x1b[0m", style_at(line, start), &line[start..end])?;
+                let text = &line[start..end];
+                // In compact history, omit only the display gutter of unwrapped prose.
+                let text = if out.held && count == 1 && selection.is_none() {
+                    text.strip_prefix(crate::render::PROSE_GUTTER)
+                        .unwrap_or(text)
+                } else {
+                    text
+                };
+                write!(out.writer, "{}{}\x1b[0m", style_at(line, start), text)?;
                 if line.contains("\x1b]8;") { write!(out.writer, "\x1b]8;;\x1b\\")?; }
             }
         }
@@ -6074,6 +6118,18 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 Ok(model) => {
                     if let Some(profile) = model.profile.as_deref() {
                         let _ = crate::profiles::remember_last(profile, &model.name);
+                    }
+                    // Erase the stale "未连接模型" preview banner before handing off to
+                    // run_live, which draws the single fresh connected banner cleanly.
+                    if out.color && out.inline && out.banner.is_some() {
+                        let up: usize = (0..out.lines.len()).map(|i| out.row_count(i)).sum();
+                        let up = up.min(usize::from(out.rows.saturating_sub(1))) as u16;
+                        write!(out, "\x1b[?2026h")?;
+                        if up > 0 {
+                            queue!(out, cursor::MoveUp(up))?;
+                        }
+                        queue!(out, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+                        write!(out, "\x1b[?2026l")?;
                     }
                     line(
                         &mut out,
@@ -9583,13 +9639,14 @@ mod tests {
         let mut out = Screen::new(Vec::new(), true);
         out.width = 20;
         let mut reply = Reply::default();
-        let chunk = "a".repeat(20);
+        let chunk = "a".repeat(18);
         reply.write(&mut out, &chunk).unwrap();
         assert_eq!(out.column, 19);
         reply.write(&mut out, "b  ").unwrap();
         reply.write(&mut out, "c\n").unwrap();
         reply.finish(&mut out).unwrap();
-        assert_eq!(out.lines[1], format!("{chunk}b  c\n"));
+        assert!(out.lines[1].ends_with('\n'));
+        assert_eq!(strip_ansi_line(&out.lines[1]), format!("  {chunk}b  c"));
         assert!(String::from_utf8(out.writer).unwrap().contains("ab"));
     }
 
@@ -13906,10 +13963,12 @@ mod display_torture {
                 let whole = render(&src, w, color, usize::MAX);
                 for step in [1, 3, 11, 29] { assert_eq!(render(&src, w, color, step), whole); }
                 let plain = strip_ansi_line(&whole);
-                assert!(!plain.contains(['│','`','*','\t','\x1b']));
-                for part in [shell,"粗体含 code","abcdefgh  Z","链接","a|b|c","甲🙂"] {
+                assert!(!plain.contains(['│', '`', '*', '\t', '\x1b']));
+                for part in [shell, "abcdefgh  Z", "链接", "a|b|c", "甲🙂"] {
                     assert_eq!(plain.matches(part).count(), 1, "{w} {plain}");
                 }
+                let joined: String = plain.split_whitespace().collect();
+                assert_eq!(joined.matches("粗体含code").count(), 1);
                 for a in alerts { assert_eq!(plain.matches(a).count(), 1); }
                 assert_eq!(whole.matches("\x1b]8;").count(), if color { 2 } else { 0 });
                 for line in whole.lines() {

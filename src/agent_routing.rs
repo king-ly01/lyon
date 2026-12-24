@@ -162,6 +162,20 @@ pub fn route(parent: &Model, task: &str, writable: bool) -> Result<Model> {
     )
 }
 
+pub fn for_role(parent: &Model, role: &str) -> Result<Model> {
+    let role = match role {
+        "audit" | "reviewer" | "tester" => "audit",
+        "core" | "coder" | "writer" => "core",
+        _ => "explore",
+    };
+    select(
+        parent,
+        &read(&platform::config_root()?.join(FILE))?,
+        role,
+        profiles::resolve,
+    )
+}
+
 fn select(
     parent: &Model,
     bindings: &Bindings,

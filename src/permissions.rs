@@ -387,7 +387,7 @@ pub fn read(path: &Path) -> Result<Change> {
         return Err(invalid(path, crate::t!("超过 64 KiB")));
     }
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| invalid(path, crate::t!("不是合法 JSON")))?;
+        crate::platform::config_json(&bytes).ok_or_else(|| invalid(path, crate::t!("不是合法 JSON")))?;
     Change::parse(value).map_err(|reason| invalid(path, &reason.to_string()))
 }
 
@@ -453,7 +453,7 @@ fn trust_set(path: &Path) -> Result<BTreeSet<PathBuf>> {
         return Err(invalid(path, crate::t!("超过 64 KiB")));
     }
     let roots: BTreeSet<PathBuf> =
-        serde_json::from_slice(&bytes).map_err(|_| invalid(path, crate::t!("不是合法 JSON")))?;
+        crate::platform::config_json(&bytes).ok_or_else(|| invalid(path, crate::t!("不是合法 JSON")))?;
     if roots.iter().any(|root| !root.is_absolute()) {
         return Err(invalid(path, crate::t!("工作区路径必须是绝对路径")));
     }
@@ -608,6 +608,18 @@ mod tests {
             ],
             ["allow", "ask", "deny"]
         );
+    }
+
+    #[test]
+    fn permissions_and_trust_load_utf8_bom() {
+        let dir = Dir::new("bom");
+        let path = file(&dir.0.join(FILE), "\u{FEFF}{\"write\":\"deny\"}");
+        assert_eq!(read(&path).unwrap().write, Some(Level::Deny));
+        file(&path, b"{\"write\":\"\xff\"}");
+        assert!(read(&path).is_err());
+        let roots = serde_json::json!([dir.0]);
+        let trust = file(&dir.0.join("trust.json"), format!("\u{FEFF}{roots}"));
+        assert!(trust_set(&trust).unwrap().contains(&dir.0));
     }
 
     #[test]

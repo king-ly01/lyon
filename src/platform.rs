@@ -458,6 +458,12 @@ pub(crate) fn is_link_or_gone(error: &Errno) -> bool {
     *error == Errno::LOOP || *error == Errno::NOENT || *error == Errno::NXIO
 }
 
+/// Windows PowerShell 5.1 writes a UTF-8 BOM even for JSON configuration files.
+pub(crate) fn config_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let text = std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{FEFF}');
+    serde_json::from_str(text).ok()
+}
+
 /// Why a path could not be opened: nothing of that name, a link (or something that is
 /// not the directory it should be) where a plain directory or file was required, or a
 /// file that is not a single-link regular one where one was required.

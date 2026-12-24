@@ -1551,7 +1551,7 @@ pub(crate) fn boost_prompt(task: &str) -> String {
 /// collaboration, so the queue can headline it by the task alone.
 pub(crate) fn swarm_prompt(task: &str) -> String {
     crate::t!(
-        "{task}\n请以多代理协作方式完成上述任务：先拆解出可独立并行的子任务，再用 delegate 工具并行委派（需要在隔离工作树中写入时设置 writable: true）；随后汇总各子任务结果并验证关键改动，最后汇报完成情况与剩余事项。",
+        "{task}\n请以多代理协作方式完成上述任务：先拆解出可独立并行的子任务，优先用 orchestrate 工具（mode: parallel，tasks 含 role 和 prompt）并行委派；需要在隔离工作树中写入时用 delegate 设置 writable: true；随后汇总各子任务结果并验证关键改动，最后汇报完成情况与剩余事项。",
         task = task
     )
 }

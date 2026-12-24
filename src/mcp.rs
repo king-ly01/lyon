@@ -321,12 +321,12 @@ fn string<'a>(value: Option<&'a Value>, error: &'static str) -> crate::Result<&'
 }
 
 fn parse(bytes: &[u8]) -> crate::Result<Vec<ServerConfig>> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid MCP configuration")?;
+    let value: Value = crate::platform::config_json(bytes).ok_or("invalid MCP configuration")?;
     parse_servers(&value)
 }
 
 fn parse_source(bytes: &[u8], kind: &str, path: &Path) -> crate::Result<Vec<ServerConfig>> {
-    let document: Value = serde_json::from_slice(bytes).map_err(|_| "invalid MCP configuration")?;
+    let document: Value = crate::platform::config_json(bytes).ok_or("invalid MCP configuration")?;
     let mut configs = parse_servers(&document)?;
     for config in &mut configs {
         let server = &document["mcpServers"][&config.name];
@@ -471,7 +471,7 @@ pub(crate) struct McpRow {
 }
 
 fn rows(data: &[u8], registry: Option<&Registry>) -> crate::Result<Vec<McpRow>> {
-    let value: Value = serde_json::from_slice(data).map_err(|_| crate::t!("MCP 配置格式错误"))?;
+    let value: Value = crate::platform::config_json(data).ok_or_else(|| crate::t!("MCP 配置格式错误"))?;
     let enabled = parse_servers(&value)?;
     let tools = registry.map(Registry::tools_by_server);
     let mut rows = Vec::new();
@@ -645,7 +645,7 @@ fn update_servers(
         None => json!({"mcpServers": {}}),
         Some(bytes) => {
             let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| "invalid MCP configuration")?;
+                crate::platform::config_json(&bytes).ok_or("invalid MCP configuration")?;
             parse_servers(&value)?;
             value
         }
@@ -3143,6 +3143,21 @@ for line in sys.stdin:
 
     fn saved(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mcp_load_list_and_edit_utf8_bom() {
+        let root = scratch("bom");
+        let path = root.join("mcp.json");
+        let body = json!({"mcpServers":{"local":{"command":"fixture"}}});
+        std::fs::write(&path, format!("\u{FEFF}{body}")).unwrap();
+        assert_eq!(load(Ok(path.clone())).unwrap()[0].name, "local");
+        let bytes = read(&path).unwrap().unwrap();
+        assert_eq!(parse_source(&bytes, "global", &path).unwrap()[0].name, "local");
+        assert_eq!(rows(&bytes, None).unwrap()[0].name, "local");
+        add(&path, "more", "fixture", &[]).unwrap();
+        assert_eq!(saved(&path)["mcpServers"]["local"], body["mcpServers"]["local"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

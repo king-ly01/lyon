@@ -184,6 +184,8 @@ fn highlight(s:&str,lang:&str,color:bool)->String{
  pub fn cols(w:usize)->usize{w.saturating_sub(2).max(1)}
 mod clean;
 pub use clean::last_code;
+// An SGR reset keeps the live gutter neutral and distinguishes it from code indentation.
+pub(crate) const PROSE_GUTTER: &str = "\x1b[0m  ";
 
 #[derive(Default)]
 pub struct Markdown {

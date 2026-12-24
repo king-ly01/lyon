@@ -1,3 +1,5 @@
+pub(crate) mod multimodal;
+mod office_write;
 mod patch;
 mod search;
 #[cfg(unix)]
@@ -397,11 +399,11 @@ impl Tools {
             (
                 "read_file",
                 if self.spill_capture {
-                    "Read a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
+                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 file within the opted-in root, optionally by inclusive 1-based start_line/end_line or full=true. Lines are numbered N: content. Large results include anchors and a read_tool_output reference when available. Local PNG/JPEG/WebP/GIF images up to 4 MiB are attached directly."
                 } else {
-                    "Read a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file."
+                    "Read Office/ODF, XLSX (sheet_index, visible_cells A1:D20, content_layers data/formulas), PDF (page_text/page_image), media (frames 1-6), or a UTF-8 text file within the opted-in root (256 KiB maximum, optional 1-based inclusive start_line/end_line), or view a local image (.png/.jpg/.jpeg/.webp/.gif, up to 4 MiB) directly. Text is returned as `line_number: content`, one line per line, so edit targets and follow-up ranges can quote the same numbers. Without a range, a file longer than 400 lines answers with an outline instead of the full text: the total line count, the first 60 lines and up to 200 declaration or heading lines (fn, struct, impl, class, function, def, export, ## ...) with their numbers. Then read just the part you need with start_line/end_line; pass full=true for the whole file."
                 },
-                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"}}),
+                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"full":{"type":"boolean"},"sheet_index":{"type":"integer","minimum":1},"visible_cells":{"type":"string"},"start_page":{"type":"integer","minimum":1},"end_page":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":6},"content_layers":{"type":"array","items":{"type":"string","enum":["data","formulas","page_text","page_image","frames"]}}}),
                 json!(["path"]),
             ),
             (
@@ -459,6 +461,8 @@ impl Tools {
         }
         if self.write {
             specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
+            specs.push(("office_create", "Write native Office: docx title, sections [{type: heading|paragraph|callout,text,level?},{type:bullets,items},{type:table,headers,rows}]; xlsx sheets [{name,rows}] (strings starting with = are formulas); pptx slides [{title,subtitle?,bullets?,table?:{headers,rows},notes?}].",
+                json!({"path":{"type":"string"},"format":{"type":"string","enum":["docx","xlsx","pptx"]},"title":{"type":"string"},"sections":{"type":"array","items":{"type":"object"}},"sheets":{"type":"array","items":{"type":"object"}},"slides":{"type":"array","items":{"type":"object"}}}),json!(["path","format"])));
             specs.push((
                 "write_file",
                 "Atomically write a UTF-8 file within the root (1 MiB maximum). Missing directories along the path are created. A .ps1 with non-ASCII text gets a UTF-8 BOM so Windows PowerShell 5.1 reads it correctly.",
@@ -500,7 +504,7 @@ impl Tools {
     ) -> crate::Result<(String, Vec<FileChange>)> {
         let allowed = match name {
             "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
-            "write_file" | "edit_file" | "apply_patch" => self.write,
+            "office_create" | "write_file" | "edit_file" | "apply_patch" => self.write,
             "shell" => self.shell,
             "web_fetch" | "web_search" | "browser" => self.web,
             _ => return Err("unknown tool".into()),
@@ -534,9 +538,11 @@ impl Tools {
             ));
         }
         let permit = FILE_SLOTS.acquire().await?;
-        if matches!(name, "write_file" | "edit_file" | "apply_patch")
-            && tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread
+        if matches!(
+            name,
+            "office_create" | "write_file" | "edit_file" | "apply_patch"
+        ) && tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
         {
             return tokio::task::block_in_place(|| self.file_call_recording(name, &args));
         }
@@ -669,6 +675,19 @@ impl Tools {
         Ok(dir.open_file(&name)?.map(|(file, _)| file))
     }
 
+    pub(crate) fn agent_subdir(&self, path: &str) -> crate::Result<Self> {
+        let relative = self.normalize_path(path)?;
+        if relative.is_empty() || path.starts_with('@') || Path::new(path).is_absolute() {
+            return Err("invalid agent workspace".into());
+        }
+        let mut tools = self.clone();
+        tools.root = Arc::new(self.open_dir(&relative)?);
+        tools.root_path.push(relative);
+        tools.extra.clear();
+        tools.skills_roots.clear();
+        Ok(tools)
+    }
+
     pub(crate) fn open_dir(&self, path: &str) -> crate::Result<Dir> {
         let (dir, name) = self.parent(path, false, true)?;
         dir.child(&name)
@@ -730,24 +749,25 @@ impl Tools {
                     Vec::new(),
                 ));
             }
-            "write_file" => {
-                let content = text("content");
+            "write_file" | "office_create" => {
+                let raw_path = text("path");
+                let norm = self.normalize_path(raw_path)?;
+                let content = if tool == "office_create" {
+                    office_write::create(args)?
+                } else {
+                    let content = text("content");
+                    // Windows PowerShell 5.1 needs a BOM for non-ASCII scripts.
+                    if raw_path.to_ascii_lowercase().ends_with(".ps1")
+                        && !content.starts_with('\u{feff}') && !content.is_ascii()
+                    {
+                        format!("\u{feff}{content}").into_bytes()
+                    } else {
+                        content.as_bytes().to_vec()
+                    }
+                };
                 if content.len() > WRITE_LIMIT {
                     return Err("file exceeds write limit".into());
                 }
-                let raw_path = text("path");
-                let norm = self.normalize_path(raw_path)?;
-                // Windows PowerShell 5.1 reads a BOM-less script in the legacy ANSI code
-                // page, so non-ASCII text in a .ps1 turns into `Missing closing '}'` and
-                // worse. pwsh 7 tolerates the BOM, so every such script gets one.
-                let content = if raw_path.to_ascii_lowercase().ends_with(".ps1")
-                    && !content.starts_with('\u{feff}')
-                    && !content.is_ascii()
-                {
-                    format!("\u{feff}{content}")
-                } else {
-                    content.to_owned()
-                };
                 let (dir, name) = self.parent(raw_path, true, false)?;
                 let _lock = dir.lock()?;
                 let (before, mode) = match dir.open_file(&name)? {
@@ -758,23 +778,23 @@ impl Tools {
                     }
                     None => (None, None),
                 };
-                dir.write(&name, content.as_bytes(), default_workspace_file_mode(mode))?;
+                dir.write(&name, &content, default_workspace_file_mode(mode))?;
                 return Ok((
                     "File written.".into(),
                     vec![FileChange {
                         path: norm,
                         before,
-                        after: Some(content.as_bytes().to_vec()),
+                        after: Some(content),
                     }],
                 ));
             }
             _ => (),
         }
         let raw_path = text("path");
-        if (tool == "view_image" || (tool == "read_file" && crate::context::image_path(raw_path)))
-            && let Some((mime, _)) = self.image_call(tool, args)?
+        if matches!(tool, "read_file" | "view_image")
+            && let Some((summary, _)) = self.media_call(tool, args)?
         {
-            return Ok((format!("Image {raw_path} ({mime})"), Vec::new()));
+            return Ok((summary, Vec::new()));
         }
         let (dir, name) = self.parent(raw_path, false, tool != "edit_file")?;
         match tool {
@@ -827,13 +847,13 @@ impl Tools {
         }
     }
 
-    pub(crate) fn image_call(&self, tool: &str, args: &Value) -> crate::Result<Option<(&'static str, String)>> {
+    pub(crate) fn media_call(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> crate::Result<Option<(String, Vec<String>)>> {
         validate(tool, args.as_object().ok_or("arguments must be an object")?)?;
-        let image = crate::context::read_image(self, args["path"].as_str().ok_or("missing path")?)?;
-        if tool == "view_image" && image.is_none() {
-            return Err("view_image requires a supported image file".into());
-        }
-        Ok(image)
+        multimodal::read(self, tool, args)
     }
 
     fn edit(&self, dir: &Dir, name: &str, args: &Value) -> crate::Result<(String, Vec<u8>, Vec<u8>)> {
@@ -1783,12 +1803,14 @@ enum Kind {
     Line,
     Timeout,
     Chars,
+    Array,
     Edits,
 }
 
 impl Kind {
     fn check(self, value: &Value) -> bool {
         match self {
+            Kind::Array => value.is_array(),
             Kind::Text => value.is_string(),
             Kind::Flag => value.is_boolean(),
             Kind::Line => value.as_u64().is_some_and(|line| line >= 1),
@@ -1813,6 +1835,7 @@ impl Kind {
 
     fn expect(self) -> String {
         match self {
+            Kind::Array => "an array".into(),
             Kind::Text => "a string".into(),
             Kind::Flag => "a boolean".into(),
             Kind::Line => "a positive integer".into(),
@@ -1831,6 +1854,12 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("start_line", Kind::Line),
                 ("end_line", Kind::Line),
                 ("full", Kind::Flag),
+                ("frames", Kind::Line),
+                ("sheet_index", Kind::Line),
+                ("visible_cells", Kind::Text),
+                ("content_layers", Kind::Array),
+                ("start_page", Kind::Line),
+                ("end_page", Kind::Line),
             ],
         ),
         "list_dir" | "view_image" => (&["path"], &[]),
@@ -1842,6 +1871,15 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("case_insensitive", Kind::Flag),
                 ("regex", Kind::Flag),
                 ("symbol", Kind::Flag),
+            ],
+        ),
+        "office_create" => (
+            &["path", "format"],
+            &[
+                ("title", Kind::Text),
+                ("sections", Kind::Array),
+                ("sheets", Kind::Array),
+                ("slides", Kind::Array),
             ],
         ),
         "write_file" => (&["path", "content"], &[]),
@@ -2754,6 +2792,226 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[tokio::test]
+    async fn multimodal_odf_shared_strings_and_frames() -> crate::Result<()> {
+        use std::process::Command;
+        let root = Root::new();
+        let tools = root.tools(false, false);
+        let package = |path: &str, parts: &[(&str, &str)]| -> crate::Result<()> {
+            let mut zip = zip::ZipWriter::new(File::create(root.0.join(path))?);
+            for (name, xml) in parts {
+                zip.start_file(*name, zip::write::FileOptions::default())?;
+                std::io::Write::write_all(&mut zip, xml.as_bytes())?;
+            }
+            zip.finish()?;
+            Ok(())
+        };
+        for path in ["example.odt", "example.ods", "example.odp"] {
+            package(
+                path,
+                &[(
+                    "content.xml",
+                    "<office:body><text:h>标题</text:h><text:p>A &amp; B</text:p><table:table><table:table-row><table:table-cell><text:p>42</text:p></table:table-cell></table:table-row></table:table></office:body>",
+                )],
+            )?;
+            let data = call(&tools, "read_file", json!({"path":path})).await?;
+            assert!(data.contains("标题") && data.contains("A & B") && data.contains("| 42 |"));
+        }
+        package(
+            "r.xlsx",
+            &[
+                (
+                    "xl/workbook.xml",
+                    "<workbook><sheets><sheet name='Budget' r:id='rId2'/></sheets></workbook>",
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    "<Relationships><Relationship Id='rId2' Target='worksheets/sheet7.xml'/></Relationships>",
+                ),
+                (
+                    "xl/sharedStrings.xml",
+                    "<sst><si><r><t>Tea</t></r><r><t>m</t></r></si></sst>",
+                ),
+                (
+                    "xl/worksheets/sheet7.xml",
+                    "<worksheet><sheetData><row><c r='A1' t='s'><v>0</v></c><c r='B1'><f>2+2</f><v>4</v></c></row></sheetData></worksheet>",
+                ),
+            ],
+        )?;
+        let data = call(
+            &tools,
+            "read_file",
+            json!({"path":"r.xlsx","content_layers":["data"]}),
+        )
+        .await?;
+        assert!(data.contains("A1: Team") && data.contains("B1: 4") && !data.contains("2+2"));
+        if ["ffmpeg", "ffprobe"]
+            .iter()
+            .any(|cmd| Command::new(cmd).arg("-version").output().is_err())
+        {
+            return Ok(());
+        }
+        let status = Command::new("ffmpeg")
+            .current_dir(&root.0)
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:size=96x64:duration=1",
+                "-an",
+                "-vcodec",
+                "mpeg4",
+                "-movflags",
+                "+faststart",
+                "video.mp4",
+            ])
+            .status()?;
+        assert!(status.success());
+        let (info, images) = tools
+            .media_call("read_file", &json!({"path":"video.mp4","frames":1}))?
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&info)?["streams"][0]["width"],
+            96
+        );
+        assert_eq!(images.len(), 1);
+        assert!(images[0].starts_with("data:image/png;base64,iVBOR"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn office_create_multimodal_roundtrip_and_recalculation() -> crate::Result<()> {
+        use std::process::Command;
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let table = json!({"headers":["Name","Units"],"rows":[["R&D",42]]});
+        let doc = json!({"path":"a.docx","format":"docx","title":"Report","sections":[{"type":"heading","level":2,"text":"Overview"},{"paragraph":"A < B"},{"bullets":["first"]},{"table":table},{"callout":"Important"}]});
+        let xls = json!({"path":"b.xlsx","format":"xlsx","sheets":[{"name":"Expenses","rows":[["Item","Price","Units","Total"],["Alpha",2,3,"=B2*C2"],["Beta",3,5,"=B3*C3"],["Gamma",7,8,"=B4*C4"],[true,null,null,"=SUM(D2:D4)"]]},{"name":"Copy","rows":[["=Expenses!D5"]]}]});
+        let ppt = json!({"path":"c.pptx","format":"pptx","slides":[{"title":"Overview","subtitle":"Quarterly","bullets":["Alpha"],"table":table,"notes":"private summary"},{"title":"Conclusion","notes":"next steps"}]});
+        assert!(
+            call(&root.tools(false, false), "office_create", doc.clone())
+                .await
+                .is_err()
+        );
+        let mut bad = doc.clone();
+        bad["path"] = json!("../escape.docx");
+        assert!(call(&tools, "office_create", bad).await.is_err());
+        symlink("..", root.0.join("link"))?;
+        bad = doc.clone();
+        bad["path"] = json!("link/escape.docx");
+        assert!(call(&tools, "office_create", bad).await.is_err());
+        let external = ["soffice", "pdftotext"]
+            .iter()
+            .all(|c| Command::new(c).arg("--version").output().is_ok());
+        for (args, expected, pdf, check) in [
+            (
+                doc,
+                vec!["## Overview", "- first", "| R&D | 42 |", "A < B"],
+                "a.pdf",
+                "Overview",
+            ),
+            (
+                xls,
+                vec!["=SUM(D2:D4)", "=Expenses!D5", "A5: TRUE"],
+                "b.pdf",
+                "77",
+            ),
+            (
+                ppt,
+                vec![
+                    "# Overview",
+                    "private summary",
+                    "| R&D | 42 |",
+                    "next steps",
+                ],
+                "c.pdf",
+                "Overview",
+            ),
+        ] {
+            let path = args["path"].as_str().unwrap();
+            let start = Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(office_write::create(&args)?);
+            }
+            eprintln!("OOXML {path}: {:?} mean (100 runs)", start.elapsed() / 100);
+            let start = Instant::now();
+            call(&tools, "office_create", args.clone()).await?;
+            eprintln!("office_create {path}: {:?}", start.elapsed());
+            let read = call(
+                &tools,
+                "read_file",
+                json!({"path":path,"content_layers":["data","formulas"]}),
+            )
+            .await?;
+            for text in expected {
+                assert!(read.contains(text), "{read}");
+            }
+            if !external {
+                continue;
+            }
+            if path.ends_with(".xlsx")
+                && cfg!(target_os = "linux")
+                && !Path::new("/usr/lib/libreoffice/program/libsclo.so").exists()
+            {
+                continue;
+            }
+            let output = Command::new("soffice")
+                .current_dir(&root.0)
+                .arg(format!(
+                    "-env:UserInstallation=file://{}/office",
+                    root.0.display()
+                ))
+                .args(["--headless", "--convert-to", "pdf", path])
+                .output()?;
+            let calc_missing = path.ends_with(".xlsx")
+                && !root.0.join(pdf).is_file()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("source file could not be loaded");
+            if calc_missing {
+                let mut z = zip::ZipArchive::new(std::fs::File::open(root.0.join(path))?)?;
+                let mut s1 = String::new();
+                std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml")?, &mut s1)?;
+                assert!(s1.contains("<f>SUM(D2:D4)</f>"), "{s1}");
+                continue;
+            }
+            assert!(
+                output.status.success() && root.0.join(pdf).is_file(),
+                "{output:?}"
+            );
+            let body = call(
+                &tools,
+                "read_file",
+                json!({"path":pdf,"content_layers":["page_text"]}),
+            )
+            .await?;
+            eprintln!("{pdf}: {body}");
+            assert!(body.contains(check), "{body}");
+            if pdf == "b.pdf" {
+                assert_eq!(
+                    body.split_whitespace().filter(|word| *word == "77").count(),
+                    2,
+                    "{body}"
+                );
+            }
+            if Command::new("pdftoppm").arg("-v").output().is_err() {
+                continue;
+            }
+            let (_,images)=tools.media_call("read_file",&json!({"path":pdf,"start_page":1,"end_page":1,"content_layers":["page_image"]}))?.unwrap();
+            assert!(images[0].starts_with("data:image/png;base64,iVBOR"));
+            if let Ok(dir) = std::env::var("LYON_TEST_OFFICE_ARTIFACTS") {
+                std::fs::copy(root.0.join(pdf), PathBuf::from(dir).join(pdf))?;
+            }
+        }
+        let range=call(&tools,"read_file",json!({"path":"b.xlsx","visible_cells":"D5:D5","sheet_index":1,"content_layers":["data","formulas"]})).await?;
+        assert!(
+            range.contains("D5: =SUM(D2:D4)")
+                && !range.contains("A5:")
+                && !range.contains("=Expenses")
+        );
+        Ok(())
+    }
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
     }
@@ -2853,7 +3111,12 @@ mod tests {
                         "load_skill",
                     ];
                     if write {
-                        expected.extend(["apply_patch", "write_file", "edit_file"]);
+                        expected.extend([
+                            "apply_patch",
+                            "office_create",
+                            "write_file",
+                            "edit_file",
+                        ]);
                     }
                     if shell {
                         expected.push("shell");
@@ -5348,6 +5611,7 @@ mod tests {
                 "web_fetch",
                 "browser",
                 "apply_patch",
+                "office_create",
                 "write_file",
                 "edit_file",
                 "shell"

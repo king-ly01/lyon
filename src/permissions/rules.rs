@@ -107,7 +107,7 @@ fn exact(action: &str, value: &str) -> Option<String> {
                 words.join(" ")
             }
         }
-        "read_file" | "write_file" | "edit_file" | "view_image" | "list_dir" => {
+        "read_file" | "office_create" | "write_file" | "edit_file" | "view_image" | "list_dir" => {
             let normalized = Tools::parts(value).ok()?.join("/");
             if normalized.starts_with('@') || normalized.contains('?') {
                 return None;
@@ -195,7 +195,7 @@ pub fn target(name: &str, args: &str) -> Option<String> {
         "web_fetch" => exact(name, data.get("url")?.as_str()?),
         _ if name.starts_with("mcp__") => exact("mcp", name),
         "list_dir" if !data.contains_key("path") => exact(name, "."),
-        "read_file" | "write_file" | "edit_file" | "view_image" | "list_dir" => {
+        "read_file" | "office_create" | "write_file" | "edit_file" | "view_image" | "list_dir" => {
             exact(name, data.get("path")?.as_str()?)
         }
         _ => None,
@@ -237,7 +237,7 @@ fn read(path: &Path) -> Result<Rules> {
         return Err(invalid(path, "Exceeded 64 KiB"));
     }
     let mut rules: Rules =
-        serde_json::from_slice(&bytes).map_err(|_| invalid(path, "Invalid rules JSON"))?;
+        crate::platform::config_json(&bytes).ok_or_else(|| invalid(path, "Invalid rules JSON"))?;
     for (level, entries) in &mut rules {
         Level::parse(level).ok_or_else(|| invalid(path, "Unknown rule level"))?;
         for entry in entries.iter_mut() {
@@ -389,7 +389,7 @@ impl Call {
         };
         let operation = match name {
             "read_file" | "view_image" => "read",
-            "write_file" | "edit_file" | "apply_patch" | "screenshot" => "write",
+            "office_create" | "write_file" | "edit_file" | "apply_patch" | "screenshot" => "write",
             "grep_search" => "grep",
             "find_files" => "find",
             "list_dir" => "list",
@@ -453,7 +453,7 @@ impl Call {
         let Some((kind, path)) = entry.strip_suffix(')').and_then(|s| s.split_once('(')) else { return false };
         let applies = match kind {
             "read_file" | "view_image" => matches!(self.operation, "read" | "grep"),
-            "write_file" | "edit_file" => self.operation == "write",
+            "office_create" | "write_file" | "edit_file" => self.operation == "write",
             "list_dir" => matches!(self.operation, "list" | "grep" | "find"),
             _ => false,
         };
@@ -943,6 +943,16 @@ mod tests {
             .strictest(&files(deny_git, None)),
             None
         );
+    }
+
+    #[test]
+    fn rules_load_utf8_bom() {
+        let dir = Dir::new("bom");
+        let root = Some(dir.0.as_path());
+        let file = path(root).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "\u{FEFF}{\"deny\":[\"command_prefix(git push)\"]}").unwrap();
+        assert_eq!(list(root, Level::Deny).unwrap(), ["command_prefix(git push)"]);
     }
 
     #[test]
