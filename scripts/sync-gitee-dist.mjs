@@ -61,7 +61,8 @@ export function renderGetPs1({ cloneUrl, branch }) {
         & git clone --depth=1 --branch "${branch}" "${cloneUrl}" $tmp
         if ($LASTEXITCODE -ne 0) { throw 'git clone 失败，请检查网络连接' }
         $env:LYON_INSTALL_SOURCE = 'gitee'
-        & (Join-Path $tmp 'install.ps1') $tmp
+        $installScript = [IO.File]::ReadAllText((Join-Path $tmp 'install.ps1'), [Text.Encoding]::UTF8)
+        & ([scriptblock]::Create($installScript)) $tmp
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }
     }
