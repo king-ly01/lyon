@@ -479,7 +479,9 @@ def check_alternate(binary, server, root, env):
 
 
 def check_inline(binary, server, root, env):
-    s = Session(binary, root, env)
+    # Test the unpinned relative-cursor inline fallback explicitly here; the default
+    # primary-screen bottom-pinned DECSTBM dock is verified by dedicated DECSTBM tests.
+    s = Session(binary, root, {**env, 'LYON_PINNED_DOCK': '0'})
     try:
         first = s.send('', '› ')
         assert '\x1b[?1049h' not in first and b'\x1b[?1000h' not in s.raw, 'inline keeps native scrolling'

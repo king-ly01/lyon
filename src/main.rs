@@ -30,6 +30,7 @@ mod terminal;
 mod tools;
 mod update;
 mod vision;
+mod voice;
 mod workflow;
 
 use clap::{Parser, ValueEnum};

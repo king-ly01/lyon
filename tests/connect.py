@@ -148,7 +148,8 @@ def run(binary, root, server, mode):
         send('anthropic\r', 'Base URL')
         send(base + '\r', 'API Key')
         send(KEY + '\r', 'a-first')
-        send('a-first\r', '就绪')
+        send('a-first\r', '选择思考强度')
+        send('\x1b', '就绪')
         entries = profiles()['profiles']
         name, = set(entries) - {first}
         entry = entries[name]
@@ -185,7 +186,8 @@ def run(binary, root, server, mode):
         send('\x1b[200~' + KEY + '\x1b[201~', '•' * len(KEY))
         send('\r', 'a-first')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + KEY, None)
-        send('z-last\r', version, ready=True)
+        send('z-last\r', '选择思考强度')
+        send('\r', '就绪')
         first = profiles()['default']
         entry = profiles()['profiles'][first]
         assert entry['model'] == 'z-last' and entry['base_url'] == base
@@ -209,7 +211,8 @@ def run(binary, root, server, mode):
         assert b'MOCK_TOKEN' not in output
         send('\r', '404')
         assert server.gets[-1] == ('/v1/models', 'Bearer ' + ENV_KEY, None)
-        send('manual/model\r', '已选择')
+        send('manual/model\r', '选择思考强度')
+        send('\x1b', '就绪')
         entries = profiles()['profiles']
         second, = set(entries) - {first}
         assert entries[second]['key_env'] == 'MOCK_TOKEN' and 'key_file' not in entries[second]
@@ -225,7 +228,8 @@ def run(binary, root, server, mode):
         assert b'$MOCK_TOKEN' not in output
         send('\x1b', '就绪')
         send('/models\r', '[当前]')
-        send('z-last\r', '已选择 ' + entry['model'])
+        send('z-last\r', '选择思考强度')
+        send('\r', '就绪')
         send('picker-message\r', 'reply-z-last', ready=True)
         assert server.chats[-1][1] == 'Bearer ' + KEY
         send('/connect default ' + second + '\r', '就绪')

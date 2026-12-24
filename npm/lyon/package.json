@@ -1,6 +1,6 @@
 {
   "name": "@king-ly01/lyon",
-  "version": "0.36.5",
+  "version": "0.37.0",
   "description": "Lyon — local AI coding CLI (native binary launcher)",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/king-ly01/lyon.git" },

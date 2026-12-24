@@ -4,7 +4,7 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     // Reserve the rightmost cell even for a selected menu row or a full hint:
     // ConPTY can wrap as soon as that cell is written.
     let width = usize::from(columns.saturating_sub(1));
-    if out.inline {
+    if out.inline && !out.pinned_dock {
         let width = usize::from(columns.saturating_sub(2));
         if try_draw_inline_footer_inplace(out, state, columns, rows, width)? {
             return Ok(());
@@ -43,88 +43,20 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
     } else {
         Vec::new()
     };
+    let max_panel = usize::from(rows.saturating_sub(FOOTER + 3)).min(7);
+    let task_panel = if state.turn_active && !list && entries.is_empty() && board.is_empty() && max_panel >= 2 {
+        state.task_panel_lines(width, max_panel, color)
+    } else {
+        Vec::new()
+    };
+    let interactive_menu = list || !entries.is_empty();
     let height = match (&approval, &prompt) {
         _ if !board.is_empty() => board.len() as u16,
+        _ if !task_panel.is_empty() => task_panel.len() as u16,
         (Some(view), _) => list_height(view.actions.len(), rows),
         (_, Some((_, items))) => list_height(items.len(), rows),
         _ => (end.saturating_sub(start) as u16).min(rows.saturating_sub(FOOTER + 2)),
     };
-    if state.menu_rows != height {
-        close_menu(out, state)?;
-        if height > 0 {
-            if mouse_enabled() {
-                queue_enable_mouse_capture(out)?;
-            }
-            // Make room below the saved transcript cursor without overwriting native scrollback.
-            queue!(out, cursor::RestorePosition)?;
-            for _ in 0..height {
-                writeln!(out)?;
-            }
-            queue!(out, cursor::MoveUp(height), cursor::SavePosition)?;
-            write!(out, "\x1b[1;{}r", rows - FOOTER - height)?;
-            state.menu_rows = height;
-        }
-    }
-    let top = rows.saturating_sub(FOOTER + height);
-    state.prompt_top = Some(top);
-    queue!(
-        out,
-        cursor::Hide,
-        cursor::MoveTo(0, top),
-        Clear(ClearType::FromCursorDown)
-    )?;
-    if let Some(view) = &approval {
-        return approval_rows(out, view, color, state.display_theme(), rows, width);
-    }
-    if let Some((view, items)) = &prompt {
-        return list_rows(out, view, items, color, state.display_theme(), rows, width);
-    }
-    if !board.is_empty() {
-        for (i, line) in board.iter().enumerate() {
-            queue!(out, cursor::MoveTo(0, top + i as u16))?;
-            inline_line(out, line, false)?;
-        }
-    } else if state.search.is_none() && height > 0 {
-        if let Some(picker) = &state.picker
-            && picker.kind == Pick::Profile
-        {
-            let col = profile_label_col(picker, width);
-            draw_profile_rows(
-                out,
-                &entries[start..end],
-                top,
-                state.selected - start,
-                col,
-                color,
-                state.display_theme(),
-                width,
-            )?;
-        } else {
-            draw_rows(
-                out,
-                &entries[start..end],
-                top,
-                state.selected - start,
-                color,
-                state.display_theme(),
-                width,
-            )?;
-        }
-
-    }
-    let (mut hint, mut right) = footer_hint(state, &entries, start, end, height, width, menu);
-    if state.scroll.is_some() {
-        let review = crate::i18n::text(SCROLL_HINT);
-        right = if out.new_output || out.dirty {
-            hint = review.to_owned();
-            "↓ 新输出 · End 回到底部"
-        } else {
-            review
-        };
-    }
-    if !right.is_empty() {
-        hint = status_line(&hint, right, width);
-    }
     let (text, cursor) = state.prompt();
     let max_prompt_rows = usize::from(rows.saturating_sub(FOOTER + height + 2)).clamp(1, 6);
     let wrapped = wrap_prompt_lines(
@@ -136,54 +68,147 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
         color,
     );
     let prompt_rows = wrapped.lines.len() as u16;
-    let extra_prompt = prompt_rows.saturating_sub(1);
+    let extra_prompt = if list { 0 } else { prompt_rows.saturating_sub(1) };
     let reserved_above = height + extra_prompt;
-    if state.menu_rows != reserved_above && !list {
-        let scroll_bottom = rows.saturating_sub(FOOTER + reserved_above).max(1);
-        write!(out, "\x1b[1;{scroll_bottom}r")?;
-        state.menu_rows = reserved_above;
-    }
-    if rows >= FOOTER + extra_prompt {
+
+    write!(out, "\x1b[?2026h")?;
+    let draw_result = (|| -> io::Result<()> {
+        if state.menu_rows != reserved_above {
+            let old_reserved = state.menu_rows;
+            if old_reserved != 0 && !interactive_menu && mouse_enabled() && !state.scrollable {
+                queue_disable_mouse_capture(out)?;
+            }
+            if reserved_above > old_reserved {
+                let grow = reserved_above - old_reserved;
+                if interactive_menu && mouse_enabled() {
+                    queue_enable_mouse_capture(out)?;
+                }
+                // Make room below the saved transcript cursor without overwriting native scrollback.
+                queue!(out, cursor::RestorePosition)?;
+                for _ in 0..grow {
+                    writeln!(out)?;
+                }
+                queue!(out, cursor::MoveUp(grow), cursor::SavePosition)?;
+            } else {
+                // Shrinking the dock: clear freed rows cleanly before redrawing.
+                let old_top = rows.saturating_sub(FOOTER + old_reserved);
+                queue!(out, cursor::MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
+            }
+            let scroll_bottom = rows.saturating_sub(FOOTER + reserved_above).max(1);
+            write!(out, "\x1b[1;{scroll_bottom}r")?;
+            state.menu_rows = reserved_above;
+        }
+        let top = rows.saturating_sub(FOOTER + reserved_above);
+        state.prompt_top = Some(top);
         queue!(
             out,
-            cursor::MoveTo(0, rows - FOOTER - extra_prompt),
-            Clear(ClearType::CurrentLine)
+            cursor::Hide,
+            cursor::MoveTo(0, top),
+            Clear(ClearType::FromCursorDown)
         )?;
-        write!(out, "{}", state.input_divider(width, color))?;
-    }
-    if rows >= 2 {
-        queue!(
-            out,
-            cursor::MoveTo(0, rows - 1),
-            Clear(ClearType::CurrentLine)
-        )?;
-        write!(
-            out,
-            "{}",
-            styled(
+        if let Some(view) = &approval {
+            return approval_rows(out, view, color, state.display_theme(), rows, width);
+        }
+        if let Some((view, items)) = &prompt {
+            return list_rows(out, view, items, color, state.display_theme(), rows, width);
+        }
+        if !board.is_empty() {
+            for (i, line) in board.iter().enumerate() {
+                queue!(out, cursor::MoveTo(0, top + i as u16))?;
+                inline_line(out, line, false)?;
+            }
+        } else if !task_panel.is_empty() {
+            for (i, line) in task_panel.iter().enumerate() {
+                queue!(out, cursor::MoveTo(0, top + i as u16))?;
+                inline_line(out, line, false)?;
+            }
+        } else if state.search.is_none() && height > 0 {
+            if let Some(picker) = &state.picker
+                && picker.kind == Pick::Profile
+            {
+                let col = profile_label_col(picker, width);
+                draw_profile_rows(
+                    out,
+                    &entries[start..end],
+                    top,
+                    state.selected - start,
+                    col,
+                    color,
+                    state.display_theme(),
+                    width,
+                )?;
+            } else {
+                draw_rows(
+                    out,
+                    &entries[start..end],
+                    top,
+                    state.selected - start,
+                    color,
+                    state.display_theme(),
+                    width,
+                )?;
+            }
+        }
+        let (mut hint, mut right) = footer_hint(state, &entries, start, end, height, width, menu);
+        if state.scroll.is_some() {
+            let review = crate::i18n::text(SCROLL_HINT);
+            right = if out.new_output || out.dirty {
+                hint = review.to_owned();
+                "↓ 新输出 · End 回到底部"
+            } else {
+                review
+            };
+        }
+        if !right.is_empty() {
+            hint = status_line(&hint, right, width);
+        }
+        if rows >= FOOTER + extra_prompt {
+            queue!(
+                out,
+                cursor::MoveTo(0, rows - FOOTER - extra_prompt),
+                Clear(ClearType::CurrentLine)
+            )?;
+            let divider = if !task_panel.is_empty() {
+                styled(&"─".repeat(width), "2", color)
+            } else {
+                state.input_divider(width, color)
+            };
+            inline_line(out, &divider, false)?;
+        }
+        if rows >= 2 {
+            queue!(
+                out,
+                cursor::MoveTo(0, rows - 1),
+                Clear(ClearType::CurrentLine)
+            )?;
+            let status_rendered = styled(
                 clip(&safe(&hint).replace(['\n', '\t'], " "), width),
                 "2",
-                color
-            )
-        )?;
-    }
-    let prompt_start_row = rows.saturating_sub(1 + prompt_rows);
-    for (i, line_str) in wrapped.lines.iter().enumerate() {
-        queue!(
+                color,
+            );
+            inline_line(out, &status_rendered, false)?;
+        }
+        let prompt_start_row = rows.saturating_sub(1 + prompt_rows);
+        for (i, line_str) in wrapped.lines.iter().enumerate() {
+            queue!(
+                out,
+                cursor::MoveTo(0, prompt_start_row + i as u16),
+                Clear(ClearType::CurrentLine)
+            )?;
+            inline_line(out, line_str, false)?;
+        }
+        execute!(
             out,
-            cursor::MoveTo(0, prompt_start_row + i as u16),
-            Clear(ClearType::CurrentLine)
-        )?;
-        write!(out, "{line_str}")?;
-    }
-    execute!(
-        out,
-        cursor::MoveTo(
-            wrapped.cursor_col.min(width) as u16,
-            prompt_start_row + wrapped.cursor_row as u16
-        ),
-        cursor::Show
-    )
+            cursor::MoveTo(
+                wrapped.cursor_col.min(width) as u16,
+                prompt_start_row + wrapped.cursor_row as u16
+            ),
+            cursor::Show
+        )
+    })();
+    let _ = write!(out, "\x1b[?2026l");
+    let _ = out.flush();
+    draw_result
 }
 
 pub(super) struct WrappedPrompt {

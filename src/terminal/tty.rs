@@ -20,6 +20,15 @@ pub(super) fn try_enable_bracketed_paste(out: &mut impl Write) -> io::Result<boo
     }
 }
 
+pub(super) fn pinned_dock_enabled() -> bool {
+    std::env::var("LYON_PINNED_DOCK")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "0" | "false" | "off" | "no")
+        })
+        .unwrap_or(true)
+}
+
 impl Terminal {
     pub(super) fn enter(mode: Mode, color: bool, live: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
@@ -67,6 +76,20 @@ impl Terminal {
             write!(out, "\x1b[?7h")?;
             reserve_prompt(&mut out)?;
             execute!(out, cursor::SavePosition)?;
+        } else if pinned_dock_enabled() {
+            // Primary-screen DECSTBM bottom-pinned dock: keeps native scrollback
+            // (top margin = 1 pushes scrolled lines into terminal scrollback)
+            // while locking the input/status/task dock strictly to the bottom rows.
+            execute!(
+                out,
+                Clear(ClearType::All),
+                cursor::MoveTo(0, 0),
+                cursor::Hide
+            )?;
+            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
+            write!(out, "\x1b[?7h")?;
+            reserve_prompt(&mut out)?;
+            execute!(out, cursor::SavePosition)?;
         } else {
             execute!(out, cursor::Hide)?;
             self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
@@ -93,6 +116,9 @@ impl Terminal {
                 // A transcript line still in progress stays; the child starts below it.
                 write!(out, "\r\n")?;
             }
+            if out.pinned_dock {
+                write!(out, "\x1b[r")?;
+            }
             queue!(
                 out.writer,
                 cursor::MoveToColumn(0),
@@ -102,7 +128,7 @@ impl Terminal {
         out.flush()?;
         if self.color {
             let mut stdout = io::stdout();
-            if self.mode == Mode::Alternate {
+            if self.mode == Mode::Alternate || pinned_dock_enabled() {
                 write!(stdout, "\x1b[r")?;
             }
             if self.paste_active.replace(false) {
@@ -153,6 +179,11 @@ impl Drop for Terminal {
         let mut out = io::stdout();
         if self.mode == Mode::Alternate {
             let _ = write!(out, "\x1b[r");
+        } else if pinned_dock_enabled() {
+            let rows = terminal::size().map(|(_, r)| r).unwrap_or(24);
+            let _ = write!(out, "\x1b[r");
+            let _ = execute!(out, cursor::MoveTo(0, rows.saturating_sub(1)));
+            let _ = write!(out, "\r\n");
         }
         if self.paste_active.replace(false) {
             let _ = execute!(out, DisableBracketedPaste);

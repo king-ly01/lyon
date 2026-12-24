@@ -1,0 +1,92 @@
+name: Sync Voice Models to Gitee
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag hosting voice model archives"
+        required: false
+        default: "voice-models-v1"
+
+permissions:
+  contents: read
+
+jobs:
+  sync-gitee-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download voice-models release and push <=45MB chunks to Gitee
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VOICE_TAG: ${{ inputs.tag || 'voice-models-v1' }}
+          GITEE_DIST_REPO: ${{ secrets.GITEE_DIST_REPO }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_DIST_REPO:-}" ] || [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_DIST_REPO / GITEE_TOKEN not configured"
+            exit 1
+          fi
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          cd "$STAGE"
+          gh release download "$VOICE_TAG" -R "${{ github.repository }}" -D "$STAGE"
+          sha256sum -c SHA256SUMS
+
+          mkdir -p tree
+          cp SHA256SUMS tree/
+          for f in *.tar.bz2; do
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 47185920 ]; then
+              split -b 45m -d "$f" "tree/${f}.part"
+            else
+              cp "$f" tree/
+            fi
+          done
+          ls -lh tree/
+
+          cd tree
+          git init -q
+          git config user.name "Lyon Release Bot"
+          git config user.email "release@lyon.local"
+          git config http.postBuffer 524288000
+          git checkout -q --orphan "$VOICE_TAG"
+
+          set +x
+          SLUG=$(echo "$GITEE_DIST_REPO" | sed -E 's#^https?://gitee\.com/##; s#\.git$##')
+          USER_PART="${GITEE_USERNAME:-${SLUG%%/*}}"
+          cat > "$STAGE/askpass.sh" <<'AP'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "$LYON_GUSER" ;;
+            *) printf '%s\n' "$LYON_GTOK" ;;
+          esac
+          AP
+          chmod 700 "$STAGE/askpass.sh"
+          export LYON_GUSER="$USER_PART" LYON_GTOK="$GITEE_TOKEN" GIT_ASKPASS="$STAGE/askpass.sh" GIT_TERMINAL_PROMPT=0
+          REMOTE="https://gitee.com/${SLUG}.git"
+
+          push_retry() {
+            local extra="$1"
+            for i in 1 2 3 4; do
+              if git push $extra "$REMOTE" "${VOICE_TAG}:refs/heads/${VOICE_TAG}"; then
+                return 0
+              fi
+              sleep 4
+            done
+            return 1
+          }
+
+          git add SHA256SUMS
+          git commit -q -m "${VOICE_TAG}: SHA256SUMS"
+          push_retry "--force"
+
+          for f in *.tar.bz2 *.part*; do
+            [ -f "$f" ] || continue
+            echo "Pushing $f ($(du -h "$f" | cut -f1))..."
+            git add "$f"
+            git commit -q -m "${VOICE_TAG}: add $f"
+            push_retry ""
+          done
+          echo "Gitee ${VOICE_TAG} branch synced cleanly!"

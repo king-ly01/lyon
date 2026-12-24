@@ -158,6 +158,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/forget"), "/forget", "删除记忆：/forget 关键词"),
     (Command::Local("/skills"), "/skills", "列出可用技能"),
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
+    (Command::Local("/voice"), "/voice", "多国语言高精度语音输入（Alt+V / F8）：/voice [lang|autosend|polish|config|glossary|音频路径]"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
     (Command::Local("/mcp"), "/mcp", "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）"),
     (Command::Local("/mcp"), "/mcp doctor", "检查连接和工具"),
@@ -210,6 +211,12 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Exit, "/q", "退出（/exit 别名）"),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TaskStep {
+    pub(super) text: String,
+    pub(super) status: String,
+}
+
 #[derive(Default)]
 struct State {
     update: StartupUpdate,
@@ -228,6 +235,8 @@ struct State {
     saved_draft: String,
     status: String,
     checklist: String,
+    task_steps: Vec<TaskStep>,
+    turn_active: bool,
     board: board::Board,
     running_agent_titles: Vec<String>,
     agent_counts: (usize, usize),
@@ -439,6 +448,7 @@ enum Action {
 /// Shortcut cheat sheet printed by `?` on an empty draft: key, description.
 const CHEAT_SHEET: &[(&str, &str)] = &[
     ("Shift+Tab", "切换执行模式 auto → accept-edits → plan"),
+    ("Alt+V / F8", "开始/结束多国语言高精度语音输入（/voice）"),
     ("Ctrl+R", "搜索历史输入"),
     ("F6", "复制最近回复（/copy N 复制倒数第 N 条）"),
     ("Tab", "补全命令或 @ 文件引用"),
@@ -727,7 +737,7 @@ impl State {
                             Command::Exit | Command::Clear | Command::Help | Command::CopyMode | Command::Connect |
                             Command::Models | Command::Themes | Command::List | Command::Status |
                             Command::Worktrees | Command::Editor | Command::Terminal |
-                            Command::Local("/update" | "/density" | "/verbose" | "/language")) {
+                            Command::Local("/update" | "/density" | "/verbose" | "/language" | "/skills" | "/voice")) {
                             text.insert_str(0, rule_book::local("[需连接] ", "[live] "));
                         }
                         if self.draft == "/" && !self.snapshot
@@ -1394,7 +1404,7 @@ impl State {
                 KeyCode::Enter if !reading => {
                     if let Some(choice) = picker.chosen(self.selected).cloned() {
                         if picker.kind == Pick::Skill {
-                            self.fill_draft(skill_prompt(&choice.label, &choice.key, ""));
+                            self.fill_draft(format!("/{} ", choice.label));
                             return Action::None;
                         }
                         if picker.kind == Pick::Profile {
@@ -1853,7 +1863,7 @@ fn user_line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
             // `out.width` or forcing a harsh solid background box, so zooming
             // reflows cleanly and matches AGY CLI on both dark and light themes.
             let mut result = String::from("\n");
-            let mut label = "你    ";
+            let mut label = if crate::i18n::current() == crate::i18n::Lang::En { "You   " } else { "你    " };
             for line in safe(text).lines() {
                 result += &crate::render::paint("▎ ", 4, out.color);
                 result += &styled(&format!("{label}{line}"), "1", out.color);
@@ -2181,8 +2191,36 @@ fn unknown(name: &str, table: &[(Command, &str, &str)], catalog: &Catalog) -> St
 
 /// The prompt `/skills` and `/<skill>` fill the draft with or send: the skill's name and
 /// its file, then the arguments.
-fn skill_prompt(name: &str, path: &str, argument: &str) -> String {
-    crate::t!("请阅读并遵循技能 {name}（{path}）：{argument}", name = name, path = path, argument = argument)
+fn skill_prompt(name: &str, _path: &str, argument: &str) -> String {
+    let arg = argument.trim();
+    if arg.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {arg}")
+    }
+}
+
+fn expand_skill_turn(chat: &crate::Chat, skill: &crate::context::Skill, argument: &str) -> String {
+    let tools = chat
+        .settings
+        .tools
+        .clone()
+        .unwrap_or_else(|| crate::tools::Tools::new(&chat.settings.root, false, false).unwrap());
+    let arg = argument.trim();
+    let task_line = if arg.is_empty() {
+        crate::t!("请直接按此技能规范协助处理当前工作区任务。").to_owned()
+    } else {
+        arg.to_owned()
+    };
+    match crate::context::load_skill(&tools, &skill.name) {
+        Ok(body) => format!(
+            "[Skill: {}]\n{}\n\n{}",
+            skill.name,
+            body.trim(),
+            task_line
+        ),
+        Err(_) => format!("/{} {}", skill.name, task_line),
+    }
 }
 
 /// What a command says when there is no session yet, in place of the failure each one
@@ -2300,6 +2338,9 @@ impl SessionPeer {
             broker.publish(crate::broker::WireEvent::TurnDone);
         }
         state.status.clear();
+        state.turn_active = false;
+        state.task_steps.clear();
+        state.checklist.clear();
         state.clear_approval();
         state.clear_question();
     }
@@ -2853,6 +2894,8 @@ fn reset_session_page(
 ) -> io::Result<()> {
     state.scroll = None;
     state.checklist.clear();
+    state.task_steps.clear();
+    state.turn_active = false;
     state.status.clear();
     state.running_agent_titles.clear();
     state.board = board::Board::default();
@@ -2860,7 +2903,7 @@ fn reset_session_page(
     out.held = false;
     if out.color {
         out.forget();
-        if out.inline {
+        if out.inline && !out.pinned_dock {
             out.inline_row = 0;
             out.inline_drawn = false;
             out.inline_up = 0;
@@ -2871,7 +2914,9 @@ fn reset_session_page(
             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
             brand(out, state, Some(chat))?;
         } else {
+            write!(out, "\x1b[r")?;
             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            reserve_prompt(out)?;
             queue!(out, cursor::SavePosition)?;
             brand(out, state, Some(chat))?;
         }
@@ -3298,6 +3343,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     out.collapse_tools = true;
     out.expanded = chat.settings.thinking;
     out.set_mode(mode);
+    out.pinned_dock = mode == Mode::Inline && color && tty::pinned_dock_enabled();
     let mut state = State {
         live: true,
         update: StartupUpdate::Checking(chat.runtime.spawn(crate::update::startup_check())),
@@ -3326,6 +3372,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     type ModelRefreshTask = (tokio::task::JoinHandle<Result<(usize, usize)>>, bool);
     let mut discovery: Option<tokio::task::JoinHandle<Result<String>>> = None;
     let mut model_refresh: Option<ModelRefreshTask> = None;
+    let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
+    let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
+    let mut voice_tick: usize = 0;
     let mut reply = Reply::default();
     let mut input_changed = true;
     let mut loading_throttle = LoadingThrottle::default();
@@ -3794,11 +3843,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             && grid_changed(&out, cols, rows)
         {
             resized(&mut out, &mut state, cols, rows, color)?;
-            if out.inline {
+            if out.inline && !out.pinned_dock {
                 inline_resize_until = Some(std::time::Instant::now() + INLINE_RESIZE_QUIET);
             } else { redraw = true; }
         }
-        let settling_inline_resize = if out.inline
+        let settling_inline_resize = if out.inline && !out.pinned_dock
             && let Some(until) = inline_resize_until
         {
             if std::time::Instant::now() >= until {
@@ -3809,6 +3858,92 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         } else {
             false
         };
+        if let Some(ref rec) = voice_rec {
+            if let Some(err) = rec.failed() {
+                if let Some(r) = voice_rec.take() { r.cancel(); }
+                if running.is_none() { state.status.clear(); }
+                out.restore()?;
+                failure(&mut out, &err)?;
+                redraw = true;
+            } else if rec.auto_stopped() {
+                let r = voice_rec.take().unwrap();
+                let cfg = crate::voice::VoiceConfig::load();
+                let model = chat.engine.model();
+                let ws = chat.settings.root.clone();
+                match r.finish() {
+                    Ok(samples) => {
+                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt = Some(chat.runtime.spawn(async move {
+                            crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
+                        }));
+                    }
+                    Err(e) => {
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        failure(&mut out, &e.to_string())?;
+                    }
+                }
+                redraw = true;
+            } else {
+                voice_tick = voice_tick.wrapping_add(1);
+                let cfg = crate::voice::VoiceConfig::load();
+                let secs = rec.elapsed_ms() as f32 / 1000.0;
+                let vu = crate::voice::vu_meter(rec.level(), voice_tick);
+                state.status = format!(
+                    "🎙 录音中 [{}] {}  {secs:.1}s · Enter/Alt+V 结束 · Esc 取消",
+                    cfg.lang_badge(),
+                    vu
+                );
+                redraw = true;
+            }
+        }
+        if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
+            let task = voice_stt.take().unwrap();
+            if running.is_none() { state.status.clear(); }
+            let cfg = crate::voice::VoiceConfig::load();
+            match chat.runtime.block_on(task) {
+                Ok(Ok(res)) => {
+                    let badge = format!(
+                        "✓ 语音识别 [{} · {:.1}s · {}ms{}]",
+                        res.detected_language,
+                        res.audio_ms as f32 / 1000.0,
+                        res.stt_ms,
+                        if res.polished { " · 精校" } else { "" }
+                    );
+                    if cfg.autosend && running.is_none() && !peer.is_attached() {
+                        out.restore()?;
+                        line(&mut out, &badge)?;
+                        enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, res.text)?;
+                        input_changed = true;
+                        continue;
+                    } else {
+                        if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
+                            state.insert(" ");
+                        }
+                        state.insert(&res.text);
+                        state.ephemeral_hint = Some((
+                            format!("{badge} · 按 Enter 发送（/voice autosend on 可自动发送）"),
+                            std::time::Instant::now(),
+                        ));
+                    }
+                }
+                Ok(Err(e)) => {
+                    out.restore()?;
+                    failure(&mut out, &e.to_string())?;
+                }
+                Err(e) => {
+                    out.restore()?;
+                    failure(&mut out, &e.to_string())?;
+                }
+            }
+            redraw = true;
+        }
+        state.turn_active = running.is_some() || peer.remote_busy();
+        if !state.turn_active && (!state.task_steps.is_empty() || !state.checklist.is_empty()) {
+            state.task_steps.clear();
+            state.checklist.clear();
+            redraw = true;
+        }
         if redraw && !settling_inline_resize {
             if running.is_none() {
                 state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
@@ -3836,6 +3971,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
             }
             let streaming_inline = out.inline
+                && !out.pinned_dock
                 && running.is_some()
                 && reply.started
                 && state.draft.is_empty()
@@ -3857,6 +3993,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         input_changed = false;
         let wait = if running.is_some() {
             8
+        } else if voice_rec.is_some() || voice_stt.is_some() {
+            40
         } else if peer.remote_busy() {
             16
         } else if peer.is_attached() {
@@ -3913,7 +4051,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             // does anything, so neither path repaints twice.
             if grid_changed(&out, cols, rows) {
                 resized(&mut out, &mut state, cols, rows, color)?;
-                if out.inline {
+                if out.inline && !out.pinned_dock {
                     inline_resize_until = Some(std::time::Instant::now() + INLINE_RESIZE_QUIET);
                 }
             }
@@ -3921,6 +4059,65 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
         let action = match event {
+            Event::Key(key)
+                if voice_rec.is_some()
+                    && key.kind == KeyEventKind::Press
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::F(8))
+                    || (voice_rec.is_some()
+                        && key.kind == KeyEventKind::Press
+                        && matches!(key.code, KeyCode::Char('v' | 'V'))
+                        && key.modifiers.contains(KeyModifiers::ALT)) =>
+            {
+                let rec = voice_rec.take().unwrap();
+                if key.code == KeyCode::Esc {
+                    rec.cancel();
+                    if running.is_none() { state.status.clear(); }
+                    out.restore()?;
+                    line(&mut out, "已取消语音录音。")?;
+                } else {
+                    let cfg = crate::voice::VoiceConfig::load();
+                    let model = chat.engine.model();
+                    let ws = chat.settings.root.clone();
+                    match rec.finish() {
+                        Ok(samples) => {
+                            state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                            voice_stt = Some(chat.runtime.spawn(async move {
+                                crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
+                            }));
+                        }
+                        Err(e) => {
+                            if running.is_none() { state.status.clear(); }
+                            out.restore()?;
+                            failure(&mut out, &e.to_string())?;
+                        }
+                    }
+                }
+                input_changed = true;
+                Action::None
+            }
+            Event::Key(key)
+                if voice_stt.is_some()
+                    && key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Esc =>
+            {
+                if let Some(t) = voice_stt.take() { t.abort(); }
+                if running.is_none() { state.status.clear(); }
+                out.restore()?;
+                line(&mut out, "已取消语音识别。")?;
+                input_changed = true;
+                Action::None
+            }
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && voice_rec.is_none()
+                    && voice_stt.is_none()
+                    && !state.has_modal_or_menu()
+                    && (key.code == KeyCode::F(8)
+                        || (matches!(key.code, KeyCode::Char('v' | 'V'))
+                            && key.modifiers.contains(KeyModifiers::ALT))) =>
+            {
+                Action::Preview("/voice".into())
+            }
             Event::Key(key) if key.code == KeyCode::Char('o')
                 && key.modifiers.contains(KeyModifiers::CONTROL)
                 && key.kind == KeyEventKind::Press => { Action::Preview("/verbose".into()) }
@@ -3935,6 +4132,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if state.approval.is_none() && (state.mcp.take().is_some() || state.permissions.take().is_some()) {
                     state.selected = 0;
+                    continue;
+                }
+                if let Some(rec) = voice_rec.take() {
+                    rec.cancel();
+                    if running.is_none() { state.status.clear(); }
+                    out.restore()?;
+                    line(&mut out, "已取消语音录音。")?;
+                    continue;
+                }
+                if let Some(task) = voice_stt.take() {
+                    task.abort();
+                    if running.is_none() { state.status.clear(); }
+                    out.restore()?;
+                    line(&mut out, "已取消语音识别。")?;
                     continue;
                 }
                 if running.is_some() || peer.remote_busy() {
@@ -4226,10 +4437,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         return Ok(());
                     }
                     Resolved::Skill(skill, argument) => {
-                        let prompt = skill_prompt(&skill.name, &skill.location, argument);
                         if argument.is_empty() {
-                            state.fill_draft(prompt);
-                        } else { enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?; }
+                            state.fill_draft(format!("/{} ", skill.name));
+                        } else {
+                            let body = expand_skill_turn(chat, &skill, argument);
+                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, body)?;
+                        }
                         return Ok(());
                     }
                     Resolved::Unknown(name) => {
@@ -4415,18 +4628,31 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let text = crate::commands::execute(chat, name, &argument, busy)?;
                     open_picker(&mut state, Picker::view(title, text));
                 }
-                Command::Local("/skills") if color => {
-                    let tools = chat.settings.tools.clone().map_or_else(
-                        || crate::tools::Tools::new(&chat.settings.root, false, false),
-                        Ok,
+                Command::Local("/voice") => {
+                    let model = chat.engine.model();
+                    handle_voice_local(
+                        &mut out,
+                        &mut state,
+                        &chat.settings.root,
+                        &chat.runtime,
+                        Some(model),
+                        &mut voice_rec,
+                        &mut voice_stt,
+                        &mut voice_tick,
+                        running.is_some(),
+                        &argument,
+                        color,
                     )?;
-                    let list = crate::context::skill_list(&tools);
-                    if list.is_empty() {
-                        line(&mut out, crate::t!("未找到 SKILL.md"))?;
-                    } else {
-                        state.picker = Some(Picker::skills(list, argument));
-                        state.selected = 0;
-                    }
+                }
+                Command::Local("/skills") => {
+                    handle_skills_local(
+                        &mut out,
+                        &mut state,
+                        &chat.settings.root,
+                        chat.settings.tools.as_ref(),
+                        argument,
+                        color,
+                    )?;
                 }
                 Command::Local("/reload") => match reload(chat, &mut state.catalog) {
                     Ok(text) => line(&mut out, &text)?,
@@ -4503,7 +4729,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Command::Clear => {
                     if color {
                         out.forget();
-                        if mode == Mode::Inline {
+                        if mode == Mode::Inline && !out.pinned_dock {
                             out.inline_row = 0;
                             out.inline_drawn = false;
                             out.inline_up = 0;
@@ -4513,12 +4739,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             out.inline_midline = false;
                             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                             brand(&mut out, &state, Some(chat))?;
-    if pick_effort && color {
-        open_effort_picker(&mut state, chat);
-    }
                         } else {
+                            write!(out, "\x1b[r")?;
                             execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                            reserve_prompt(&mut out)?;
                             queue!(out, cursor::SavePosition)?;
+                            brand(&mut out, &state, Some(chat))?;
                         }
                     } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
                 }
@@ -4723,6 +4949,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         let next_scope = ScheduleScope::of(chat);
         if next_scope != last_scope {
             state.checklist.clear();
+            state.task_steps.clear();
             if let Some(id) = &chat.id && let Ok(history) = chat.runtime.block_on(chat.store.load(id)) {
                 state.restore_checklist(chat, &history);
             }
@@ -4878,6 +5105,7 @@ struct Screen<W> {
     writer: W,
     color: bool,
     inline: bool,
+    pinned_dock: bool,
     inline_drawn: bool,
     inline_up: u16,
     // In draw order, including the divider, prompt and status. The cursor may
@@ -4923,6 +5151,7 @@ impl<W: Write> Screen<W> {
             expanded: true,
             color,
             inline: false,
+            pinned_dock: false,
             inline_drawn: false,
             inline_up: 0,
             inline_row_widths: Vec::new(),
@@ -5011,14 +5240,18 @@ impl<W: Write> Screen<W> {
         self.write_all(text.replace('\n', "\r\n").as_bytes())
     }
 
+    fn uses_decstbm(&self) -> bool {
+        !self.inline || self.pinned_dock
+    }
+
     fn save(&mut self) -> io::Result<()> {
-        if self.color && !self.inline && !self.held { queue!(self.writer, cursor::SavePosition)?; }
+        if self.color && self.uses_decstbm() && !self.held { queue!(self.writer, cursor::SavePosition)?; }
         Ok(())
     }
 
     fn restore(&mut self) -> io::Result<()> {
         // A redraw can arrive before the resize event.
-        let (width, rows) = if self.inline_drawn {
+        let (width, rows) = if self.inline_drawn && !self.pinned_dock {
             terminal::size().map(|(w, h)| (usize::from(w.max(1)), h.max(1))).unwrap_or((self.width, self.rows))
         } else {
             (self.width, self.rows)
@@ -5027,7 +5260,7 @@ impl<W: Write> Screen<W> {
     }
 
     fn restore_at(&mut self, width: usize, rows: u16) -> io::Result<()> {
-        if self.color && self.inline {
+        if self.color && self.inline && !self.pinned_dock {
             if self.inline_drawn {
                 let width = width.max(1);
                 let rows = rows.max(1);
@@ -5202,7 +5435,7 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
     }
     state.menu_rows = 0;
     state.prompt_top = None;
-    if out.inline {
+    if out.inline && !out.pinned_dock {
         let width = usize::from(columns);
         out.restore_at(width, rows)?;
         out.width = width;
@@ -5292,7 +5525,7 @@ fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16
     state.scroll = None;
     if color {
         out.held = false;
-        if out.inline && out.inline_drawn {
+        if (out.inline && out.inline_drawn) || out.pinned_dock {
             write!(out, "\x1b[?2026h")?;
             repaint_at(out, state, cols.max(1), rows.max(1))?;
             write!(out, "\x1b[?2026l")?;
@@ -5329,7 +5562,7 @@ fn page_size(rows: u16) -> usize { usize::from(rows.saturating_sub(FOOTER + 2).c
 fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.menu_rows != 0 {
         if mouse_enabled() && !state.scrollable { queue_disable_mouse_capture(out)?; }
-        if out.inline {
+        if out.inline && !out.pinned_dock {
             out.restore()?;
             state.menu_rows = 0;
             return Ok(());
@@ -5439,15 +5672,33 @@ impl State {
         true
     }
 
-    fn restore_checklist(&mut self, chat: &crate::Chat, history: &[serde_json::Value]) {
-        if let Some(tasks) = crate::engine::latest_tasks(history) {
-            self.task_progress(&crate::engine::task_event(&tasks, chat.settings.model.key.as_deref()));
-        }
+    fn restore_checklist(&mut self, _chat: &crate::Chat, _history: &[serde_json::Value]) {
+        // AGY-style ephemeral checklist: never re-pin historical checklists onto an idle dock
+        // after /resume or /fork. Full task history remains accessible anytime via `/tasks`.
+        self.task_steps.clear();
+        self.checklist.clear();
+        self.turn_active = false;
     }
 
     fn task_progress(&mut self, event: &crate::progress::Event) -> bool {
         let crate::progress::Event::TasksUpdated { tasks, done } = event else { return false };
         let total = tasks.len();
+        self.task_steps = tasks
+            .iter()
+            .filter_map(|t| {
+                let text = safe(t["text"].as_str().unwrap_or_default())
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let status = t["status"].as_str().unwrap_or("pending").to_owned();
+                if text.is_empty() && status.is_empty() {
+                    None
+                } else {
+                    Some(TaskStep { text, status })
+                }
+            })
+            .collect();
+        self.turn_active = !self.task_steps.is_empty();
         self.checklist = if total == 0 {
             String::new()
         } else if *done == total {
@@ -5463,6 +5714,67 @@ impl State {
             }
         };
         true
+    }
+
+    pub(super) fn task_panel_lines(&self, width: usize, max_rows: usize, color: bool) -> Vec<String> {
+        if self.task_steps.is_empty() || width < 12 || max_rows < 2 {
+            return Vec::new();
+        }
+        let total = self.task_steps.len();
+        let done = self.task_steps.iter().filter(|s| s.status == "completed").count();
+        let mut out = Vec::new();
+        let header_plain = if done == total {
+            format!("  ✓ 任务清单 · {done}/{total}")
+        } else {
+            format!("  ▸ 任务清单 · {done}/{total}")
+        };
+        let header = styled(inline_clip(&header_plain, width), if done == total { "1;32" } else { "1;36" }, color);
+        out.push(header);
+
+        // Center sliding window on the active `in_progress` (or next `pending`) step so
+        // short terminals NEVER truncate off the currently running task row.
+        let avail = max_rows.saturating_sub(1);
+        let max_visible = avail.min(5);
+        let (start, end) = if total <= max_visible {
+            (0, total)
+        } else {
+            let step_slots = if max_visible >= 2 { max_visible - 1 } else { max_visible };
+            let focus = self
+                .task_steps
+                .iter()
+                .position(|s| s.status == "in_progress")
+                .or_else(|| self.task_steps.iter().position(|s| s.status == "pending"))
+                .unwrap_or(total.saturating_sub(1));
+            let s = if step_slots <= 1 {
+                focus
+            } else {
+                focus.saturating_sub(1).min(total - step_slots)
+            };
+            (s, (s + step_slots).min(total))
+        };
+        for step in &self.task_steps[start..end] {
+            let (glyph, g_style, t_style) = match step.status.as_str() {
+                "completed" => ("✓", "32", "2"),
+                "in_progress" => ("▸", "1;36", "1"),
+                "failed" => ("✗", "1;31", "31"),
+                "skipped" => ("–", "2", "2"),
+                _ => ("○", "2", ""),
+            };
+            let title = inline_clip(&step.text, width.saturating_sub(6));
+            let line = if color {
+                let g = styled(glyph, g_style, true);
+                let t = if t_style.is_empty() { title.to_owned() } else { styled(title, t_style, true) };
+                format!("    {g} {t}")
+            } else {
+                format!("    {glyph} {title}")
+            };
+            out.push(line);
+        }
+        if end < total && out.len() < max_rows {
+            let more = format!("    … +{} 项", total - end);
+            out.push(styled(inline_clip(&more, width), "2", color));
+        }
+        out
     }
 
     fn input_divider(&self, width: usize, color: bool) -> String {
@@ -5989,7 +6301,11 @@ fn load_older_history_page(
         let role = msg["role"].as_str().unwrap_or("");
         let content = msg["content"].as_str().unwrap_or("");
         if content.trim().is_empty() { continue; }
-        let prefix = if role == "user" { "▎ 你    " } else { "" };
+        let prefix = if role == "user" {
+            if crate::i18n::current() == crate::i18n::Lang::En { "▎ You   " } else { "▎ 你    " }
+        } else {
+            ""
+        };
         for (i, l) in content.lines().enumerate() {
             let p = if i == 0 { prefix } else if !prefix.is_empty() { "        " } else { "" };
             older_lines.push(format!("{p}{l}\n"));
@@ -6143,6 +6459,409 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_skills_local<W: Write>(
+    out: &mut Screen<W>,
+    state: &mut State,
+    root: &Path,
+    existing_tools: Option<&crate::tools::Tools>,
+    argument: String,
+    color: bool,
+) -> Result<()> {
+    let trimmed = argument.trim();
+    if let Some(rest) = trimmed.strip_prefix("external") {
+        let sub = rest.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "" | "status" => {
+                let on = crate::context::external_skills_enabled();
+                line(out, &format!("外部第三方工具技能（.codex/.claude/.cursor/.gemini）：{}（用法：/skills external on|off）", if on { "已开启" } else { "已关闭（仅显示 Lyon 自有技能）" }))?;
+            }
+            "on" | "1" | "true" => {
+                crate::context::set_external_skills(true)?;
+                state.catalog = Catalog::load(root, existing_tools);
+                line(out, "已开启外部第三方工具技能发现（将在 Lyon 自有技能之后显示并标注来源）。")?;
+            }
+            "off" | "0" | "false" => {
+                crate::context::set_external_skills(false)?;
+                state.catalog = Catalog::load(root, existing_tools);
+                line(out, "已关闭外部第三方工具技能发现（/skills 仅显示 Lyon 自有与内置技能）。")?;
+            }
+            _ => line(out, "用法：/skills external [on|off|status]")?,
+        }
+        return Ok(());
+    }
+    let tools = existing_tools.cloned().map_or_else(
+        || crate::tools::Tools::new(root, false, false),
+        Ok,
+    )?;
+    let list = crate::context::skill_list(&tools);
+    if list.is_empty() {
+        line(out, crate::t!("未找到 SKILL.md"))?;
+    } else if color {
+        state.picker = Some(Picker::skills(list, argument));
+        state.selected = 0;
+    } else {
+        for s in list {
+            let desc = if s.description.is_empty() { String::new() } else { format!(" — {}", s.description) };
+            line(out, &format!("/{} [{}]{desc}", s.name, s.source_badge()))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_voice_local<W: Write>(
+    out: &mut Screen<W>,
+    state: &mut State,
+    root: &Path,
+    runtime: &tokio::runtime::Handle,
+    active_model: Option<crate::model::Model>,
+    voice_rec: &mut Option<crate::voice::LiveRecorder>,
+    voice_stt: &mut Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>>,
+    voice_tick: &mut usize,
+    running: bool,
+    argument: &str,
+    color: bool,
+) -> Result<()> {
+    let arg = argument.trim();
+    let (sub, rest) = split(arg);
+    let sub_low = sub.to_ascii_lowercase();
+    let mut cfg = crate::voice::VoiceConfig::load();
+    match sub_low.as_str() {
+        "" => {
+            if let Some(rec) = voice_rec.take() {
+                let ws = root.to_path_buf();
+                match rec.finish() {
+                    Ok(samples) => {
+                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        *voice_stt = Some(runtime.spawn(async move {
+                            crate::voice::transcribe_pcm(samples, &cfg, active_model.as_ref(), Some(&ws)).await
+                        }));
+                    }
+                    Err(e) => {
+                        if !running { state.status.clear(); }
+                        failure(out, &e.to_string())?;
+                    }
+                }
+            } else if voice_stt.is_some() {
+                line(out, "语音正在识别中，请稍候或按 Esc 取消。")?;
+            } else if cfg.needs_initial_setup() {
+                if color {
+                    state.picker = Some(Picker::voice_source(&cfg.source));
+                    state.selected = 0;
+                } else {
+                    line(out, "首次启用语音，请先选择语音模型来源：")?;
+                    line(out, "  1. 本地原生小模型（离线免费）：/voice choose local")?;
+                    line(out, "  2. 外部语音模型（来自 /connect）：/voice choose external")?;
+                }
+            } else {
+                if cfg.source.eq_ignore_ascii_case("local") {
+                    let nid = crate::voice::preferred_native_model_id(&cfg);
+                    if crate::voice::sherpa_bin_path().is_none() || crate::voice::native_model_dir(nid).is_none() {
+                        line(out, &format!("正在首次下载本地原生小模型 [{nid}]（优先从 Gitee / GitHub 镜像拉取，一次下载永久离线可用）…"))?;
+                        out.flush()?;
+                        if let Err(e) = runtime.block_on(crate::voice::ensure_native_model_installed(nid)) {
+                            failure(out, &e.to_string())?;
+                            return Ok(());
+                        }
+                        line(out, &format!("✓ 本地原生小模型 [{nid}] 下载并校验完成。"))?;
+                    }
+                }
+                match crate::voice::LiveRecorder::start(&cfg) {
+                    Ok(rec) => {
+                        *voice_tick = 0;
+                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 模式：{}）——说完停顿自动结束，或按 Enter / Alt+V 结束。",
+                            rec.backend(),
+                            if cfg.source.eq_ignore_ascii_case("external") { format!("外部({})", cfg.external_profile) } else { format!("本地({})", crate::voice::preferred_native_model_id(&cfg)) },
+                            cfg.lang_badge(),
+                            if cfg.autosend { "自动发送" } else { "填入输入框" }
+                        ))?;
+                        *voice_rec = Some(rec);
+                    }
+                    Err(e) => failure(out, &e.to_string())?,
+                }
+            }
+        }
+        "choose" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "local" => {
+                    if color {
+                        state.picker = Some(Picker::voice_local_models(&cfg.native_model));
+                        state.selected = 0;
+                    } else {
+                        for spec in crate::voice::NATIVE_MODELS {
+                            line(out, &format!("  /voice use-local {}  (~{} MiB · {})", spec.id, spec.size_mb, spec.label))?;
+                        }
+                    }
+                }
+                "external" => {
+                    if color {
+                        state.picker = Some(Picker::voice_external_models(&cfg.external_profile));
+                        state.selected = 0;
+                    } else {
+                        let list = crate::profiles::picker_choices().unwrap_or_default();
+                        if list.is_empty() {
+                            line(out, "尚未在 /connect 接入任何外部模型，请先运行 `/connect` 接入后再回到 `/voice model` 选用。")?;
+                        } else {
+                            for c in list.iter().take(20) {
+                                line(out, &format!("  /voice use-external {}  ({} · {})", c.key, c.profile, c.host))?;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if color {
+                        state.picker = Some(Picker::voice_source(&cfg.source));
+                        state.selected = 0;
+                    } else {
+                        line(out, "用法：/voice choose local | external")?;
+                    }
+                }
+            }
+        }
+        "use-local" | "setup" | "install" => {
+            let target_id = if rest.trim().is_empty() {
+                crate::voice::preferred_native_model_id(&cfg).to_owned()
+            } else {
+                rest.trim().to_ascii_lowercase()
+            };
+            if let Some(spec) = crate::voice::find_native_spec(&target_id) {
+                cfg.source = "local".into();
+                cfg.native_model = spec.id.to_owned();
+                cfg.save()?;
+                if crate::voice::sherpa_bin_path().is_some() && crate::voice::native_model_dir(spec.id).is_some() {
+                    line(out, &format!("✓ 已切换本地原生语音小模型 [{}]（已就绪，离线可用）。按 Alt+V / F8 或输入 /voice 开始录音。", spec.id))?;
+                } else {
+                    line(out, &format!("正在下载本地原生语音小模型 [{}]（约 {} MiB，优先从你的 Gitee / GitHub 镜像拉取，一次下载永久离线可用）…", spec.id, spec.size_mb))?;
+                    out.flush()?;
+                    match runtime.block_on(crate::voice::ensure_native_model_installed(spec.id)) {
+                        Ok((_, _, dir)) => {
+                            line(out, &format!("✓ 本地原生语音小模型 [{}] 已就绪：{}。按 Alt+V / F8 或输入 /voice 即可开始录音。", spec.id, dir.display()))?;
+                        }
+                        Err(e) => failure(out, &e.to_string())?,
+                    }
+                }
+            } else {
+                failure(out, &format!("未知本地原生模型：{target_id}（可选：sensevoice-small | whisper-base | whisper-turbo）"))?;
+            }
+        }
+        "use-external" => {
+            let choice = rest.trim();
+            if choice.is_empty() || choice == "__connect__" {
+                line(out, "正在打开 `/connect` 接入外部模型（接入完成后运行 `/voice model` 即可看到并选用）…")?;
+                state.connect = Some(Connect::start(runtime.clone()));
+            } else {
+                match crate::profiles::resolve_spec(choice, None) {
+                    Ok(m) => {
+                        cfg.source = "external".into();
+                        cfg.external_profile = choice.to_owned();
+                        cfg.model = m.name.clone();
+                        cfg.base_url.clear();
+                        cfg.api_key.clear();
+                        cfg.backend = "auto".into();
+                        cfg.save()?;
+                        line(out, &format!("✓ 已选用 /connect 外部语音模型：{}（{} · 外部不可用时自动回落本地小模型）。按 Alt+V / F8 或 /voice 开始录音。", choice, m.name))?;
+                    }
+                    Err(e) => failure(out, &format!("无法从 /connect 解析外部模型 {choice}：{e}（请先通过 /connect 接入）"))?,
+                }
+            }
+        }
+        "lang" | "language" => {
+            if rest.trim().is_empty() {
+                if color {
+                    state.picker = Some(Picker::voice_languages(&cfg.language));
+                    state.selected = 0;
+                } else {
+                    line(out, &format!("当前语音语言：{}（用法：/voice lang auto|zh|en|ja|ko|fr|de|es|...）", cfg.lang_badge()))?;
+                }
+            } else {
+                let norm = crate::voice::normalize_language(rest);
+                if !crate::voice::is_valid_language_code(&norm) {
+                    failure(out, &format!("无效的语言代码：{rest}（示例：auto / zh / en / ja / ko / fr / de / es / ru）"))?;
+                } else {
+                    cfg.language = norm;
+                    cfg.save()?;
+                    line(out, &format!("已设置语音识别语言：{}", cfg.lang_badge()))?;
+                }
+            }
+        }
+        "translate" => {
+            let target = rest.trim();
+            if target.is_empty() {
+                line(out, &format!("语音翻译目标：{}（用法：/voice translate off|zh|en|<lang>）",
+                    if cfg.translate_to.is_empty() { "关闭（保留原语种）" } else { &cfg.translate_to }
+                ))?;
+            } else if matches!(target.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "false") {
+                cfg.translate_to.clear();
+                cfg.save()?;
+                line(out, "已关闭语音翻译（保持说话原语种输出）。")?;
+            } else {
+                let norm = crate::voice::normalize_language(target);
+                if !crate::voice::is_valid_language_code(&norm) || norm == "auto" {
+                    failure(out, &format!("无效的目标语言：{target}"))?;
+                } else {
+                    cfg.translate_to = norm;
+                    cfg.save()?;
+                    line(out, &format!("已开启语音翻译目标：{}", cfg.lang_badge()))?;
+                }
+            }
+        }
+        "autosend" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("语音自动发送：{}（用法：/voice autosend on|off）",
+                    if cfg.autosend { "开启（识别后直接发送）" } else { "关闭（填入输入框待确认）" }
+                ))?,
+                "on" | "1" | "true" => {
+                    cfg.autosend = true;
+                    cfg.save()?;
+                    line(out, "已开启语音自动发送：识别完成后直接发送消息。")?;
+                }
+                "off" | "0" | "false" => {
+                    cfg.autosend = false;
+                    cfg.save()?;
+                    line(out, "已关闭语音自动发送：识别完成后填入输入框，按 Enter 发送。")?;
+                }
+                _ => line(out, "用法：/voice autosend on|off")?,
+            }
+        }
+        "polish" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => line(out, &format!("语音二阶段代码术语精校：{}（用法：/voice polish on|off）",
+                    if cfg.polish { "开启" } else { "关闭" }
+                ))?,
+                "on" | "1" | "true" => {
+                    cfg.polish = true;
+                    cfg.save()?;
+                    line(out, "已开启语音二阶段代码术语精校（注意：开启后识别文字将发送至当前聊天模型精校，严格保留原语种与原意）。")?;
+                }
+                "off" | "0" | "false" => {
+                    cfg.polish = false;
+                    cfg.save()?;
+                    line(out, "已关闭语音二阶段精校（直出 STT 原始转写）。")?;
+                }
+                _ => line(out, "用法：/voice polish on|off")?,
+            }
+        }
+        "vad" => {
+            let r = rest.trim().to_ascii_lowercase();
+            if r == "on" || r == "true" {
+                cfg.vad_auto_stop = true;
+                cfg.save()?;
+                line(out, &format!("已开启语音停顿自动结束（静音 {}ms）。", cfg.vad_silence_ms))?;
+            } else if r == "off" || r == "false" {
+                cfg.vad_auto_stop = false;
+                cfg.save()?;
+                line(out, "已关闭语音停顿自动结束（需手动按 Enter/Alt+V 结束）。")?;
+            } else if let Ok(ms) = r.parse::<u32>() {
+                cfg.vad_auto_stop = true;
+                cfg.vad_silence_ms = ms.clamp(600, 6000);
+                cfg.save()?;
+                line(out, &format!("已设置停顿自动结束时长：{}ms。", cfg.vad_silence_ms))?;
+            } else {
+                line(out, &format!("VAD 自动结束：{}（{}ms，用法：/voice vad on|off|<ms>）",
+                    if cfg.vad_auto_stop { "开" } else { "关" }, cfg.vad_silence_ms
+                ))?;
+            }
+        }
+        "backend" => {
+            let b = rest.trim().to_ascii_lowercase();
+            if matches!(b.as_str(), "auto" | "local" | "native" | "external" | "multimodal") {
+                cfg.backend = b;
+                cfg.save()?;
+                line(out, &format!("已设置语音识别策略：{}", cfg.backend))?;
+            } else {
+                line(out, &format!("当前策略：{}（可选：auto | local | external | multimodal）", cfg.backend))?;
+            }
+        }
+        "model" | "models" => {
+            let target = rest.trim();
+            if target.is_empty() {
+                if color {
+                    state.picker = Some(Picker::voice_source(&cfg.source));
+                    state.selected = 0;
+                } else {
+                    let active_native = crate::voice::preferred_native_model_id(&cfg);
+                    line(out, "【本地原生小模型】（离线免费 · 零 API Key）：")?;
+                    for spec in crate::voice::NATIVE_MODELS {
+                        let ready = crate::voice::native_model_dir(spec.id).is_some()
+                            && crate::voice::sherpa_bin_path().is_some();
+                        let mark = if cfg.source == "local" && spec.id == active_native { "▸" } else { " " };
+                        line(out, &format!("  {mark} {:<17} [{}] ~{} MiB · {}", spec.id, if ready { "已安装" } else { "未安装" }, spec.size_mb, spec.label))?;
+                    }
+                    line(out, "【外部云端模型】（统一由 /connect 接入）：")?;
+                    let ext = crate::profiles::picker_choices().unwrap_or_default();
+                    if ext.is_empty() {
+                        line(out, "  暂无已接入模型，请运行 /connect 接入后即可在此查看选用。")?;
+                    } else {
+                        for c in ext.iter().take(12) {
+                            let mark = if cfg.source == "external" && cfg.external_profile == c.key { "▸" } else { " " };
+                            line(out, &format!("  {mark} {} ({} · {})", c.key, c.profile, c.host))?;
+                        }
+                    }
+                    line(out, "切换用法：/voice use-local <模型名>  或  /voice use-external <profile/model>")?;
+                }
+            } else if let Some(spec) = crate::voice::find_native_spec(target) {
+                cfg.source = "local".into();
+                cfg.native_model = spec.id.to_owned();
+                cfg.save()?;
+                line(out, &format!("已切换为本地原生小模型：{}（首次录音或 /voice setup 自动下载）。", spec.id))?;
+            } else if crate::profiles::resolve_spec(target, None).is_ok() {
+                cfg.source = "external".into();
+                cfg.external_profile = target.to_owned();
+                cfg.save()?;
+                line(out, &format!("已切换为 /connect 外部语音模型：{target}。"))?;
+            } else {
+                failure(out, &format!("未找到本地或 /connect 语音模型：{target}（运行 /voice model 交互选择，或 /connect 接入新模型）"))?;
+            }
+        }
+        "glossary" => {
+            let (gcmd, gval) = split(rest);
+            match gcmd.to_ascii_lowercase().as_str() {
+                "" | "list" => {
+                    let list = crate::voice::load_glossary();
+                    if list.is_empty() {
+                        line(out, "自定义语音热词表为空（用法：/voice glossary add 词1,词2）")?;
+                    } else {
+                        line(out, &format!("自定义语音热词（{} 项）：{}", list.len(), list.join(" · ")))?;
+                    }
+                }
+                "add" if !gval.trim().is_empty() => {
+                    let n = crate::voice::add_glossary_terms(gval)?;
+                    line(out, &format!("已新增 {n} 条语音热词（将自动注入 STT 上下文提升识别精度）。"))?;
+                }
+                "clear" => {
+                    crate::voice::clear_glossary()?;
+                    line(out, "已清空自定义语音热词表。")?;
+                }
+                _ => line(out, "用法：/voice glossary [list | add 词1,词2 | clear]")?,
+            }
+        }
+        "config" | "status" | "doctor" => {
+            line(out, &format!("Lyon Voice 诊断：{}", crate::voice::diagnose()))?;
+            line(out, "子命令：/voice（录音/首次选模型）· /voice model（切换本地/外部模型）· /voice <音频路径> · /voice lang · /voice translate · /voice autosend on|off · /voice polish on|off · /voice vad · /voice glossary")?;
+        }
+        _ => {
+            let p = Path::new(arg);
+            let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+            if !full.is_file() {
+                failure(out, &format!("未找到音频文件或未知子命令：{arg}（输入 /voice config 查看用法）"))?;
+            } else {
+                match crate::voice::load_audio_file(&full) {
+                    Ok((bytes, fname, mime, audio_ms)) => {
+                        let ws = root.to_path_buf();
+                        state.status = format!("◌ 正在高精度识别音频 [{}]… (Esc 取消)", cfg.lang_badge());
+                        *voice_stt = Some(runtime.spawn(async move {
+                            crate::voice::transcribe_audio_bytes(&bytes, fname, mime, audio_ms, &cfg, active_model.as_ref(), Some(&ws)).await
+                        }));
+                    }
+                    Err(e) => failure(out, &e.to_string())?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
@@ -6150,6 +6869,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded=false;
     out.set_mode(mode);
+    out.pinned_dock = mode == Mode::Inline && color && tty::pinned_dock_enabled();
     let mut state = State {
         snapshot: db.is_some(),
         idle: crate::idle_label(None),
@@ -6162,12 +6882,82 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     // another width.
     brand(&mut out, &state, None)?;
     let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
+    let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
+    let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
+    let mut voice_tick: usize = 0;
     loop {
         if let Some(rt) = &discovery_runtime
             && let Some(result) = state.update.poll(rt.handle())
         {
             out.restore()?;
             update_result(&mut out, result)?;
+        }
+        if let Some(ref rec) = voice_rec {
+            if let Some(err) = rec.failed() {
+                if let Some(r) = voice_rec.take() { r.cancel(); }
+                state.status.clear();
+                out.restore()?;
+                failure(&mut out, &err)?;
+            } else if rec.auto_stopped() {
+                let r = voice_rec.take().unwrap();
+                let cfg = crate::voice::VoiceConfig::load();
+                let ws = std::env::current_dir()?;
+                if discovery_runtime.is_none() {
+                    discovery_runtime = Some(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?);
+                }
+                match r.finish() {
+                    Ok(samples) => {
+                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt = Some(discovery_runtime.as_ref().unwrap().spawn(async move {
+                            crate::voice::transcribe_pcm(samples, &cfg, None, Some(&ws)).await
+                        }));
+                    }
+                    Err(e) => {
+                        state.status.clear();
+                        out.restore()?;
+                        failure(&mut out, &e.to_string())?;
+                    }
+                }
+            } else {
+                voice_tick = voice_tick.wrapping_add(1);
+                let cfg = crate::voice::VoiceConfig::load();
+                let secs = rec.elapsed_ms() as f32 / 1000.0;
+                let vu = crate::voice::vu_meter(rec.level(), voice_tick);
+                state.status = format!("🎙 录音中 [{}] {}  {secs:.1}s · Enter/Alt+V 结束 · Esc 取消", cfg.lang_badge(), vu);
+            }
+        }
+        if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            && let Some(rt) = &discovery_runtime
+        {
+            let task = voice_stt.take().unwrap();
+            state.status.clear();
+            match rt.block_on(task) {
+                Ok(Ok(res)) => {
+                    let badge = format!(
+                        "✓ 语音识别 [{} · {:.1}s · {}ms{}]",
+                        res.detected_language,
+                        res.audio_ms as f32 / 1000.0,
+                        res.stt_ms,
+                        if res.polished { " · 精校" } else { "" }
+                    );
+                    if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
+                        state.insert(" ");
+                    }
+                    state.insert(&res.text);
+                    state.ephemeral_hint = Some((
+                        format!("{badge} · 已填入输入框（连接模型后按 Enter 发送）"),
+                        std::time::Instant::now(),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    out.restore()?;
+                    failure(&mut out, &e.to_string())?;
+                }
+                Err(e) => {
+                    out.restore()?;
+                    failure(&mut out, &e.to_string())?;
+                }
+            }
         }
         // The grid is asked every tick: a font zoom changes it without a resize event.
         if let Ok((cols, rows)) = terminal::size()
@@ -6177,7 +6967,13 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         }
         draw_input_row(&mut out, &mut state)?;
         if harvest_connect(&mut out, &mut state)? { continue; }
-        let wait = if state.connect.as_ref().is_some_and(Connect::discovering) { 8 } else { 200 };
+        let wait = if state.connect.as_ref().is_some_and(Connect::discovering) {
+            8
+        } else if voice_rec.is_some() || voice_stt.is_some() {
+            40
+        } else {
+            200
+        };
         #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
         #[cfg(windows)]
@@ -6193,6 +6989,22 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
         }
         let action = match event {
+            Event::Key(key) if key.code == KeyCode::Esc && (voice_rec.is_some() || voice_stt.is_some()) => {
+                if let Some(rec) = voice_rec.take() { rec.cancel(); }
+                if let Some(task) = voice_stt.take() { task.abort(); }
+                state.status.clear();
+                out.restore()?;
+                line(&mut out, "已取消语音录音/识别。")?;
+                continue;
+            }
+            Event::Key(key)
+                if ((key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::ALT))
+                    || key.code == KeyCode::F(8))
+                    && key.kind == KeyEventKind::Press
+                    && !state.snapshot =>
+            {
+                Action::Preview("/voice".into())
+            }
             Event::Key(key) => state.key(key),
             Event::Paste(text) => {
                 state.insert(&text);
@@ -6269,7 +7081,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             Command::Clear => {
                 if color {
                     out.forget();
-                    if mode == Mode::Inline {
+                    if mode == Mode::Inline && !out.pinned_dock {
                         out.inline_row = 0;
                         out.inline_drawn = false;
                         out.inline_up = 0;
@@ -6280,7 +7092,11 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                         execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
                         brand(&mut out, &state, None)?;
                     } else {
-                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::SavePosition)?;
+                        write!(out, "\x1b[r")?;
+                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+                        reserve_prompt(&mut out)?;
+                        queue!(out, cursor::SavePosition)?;
+                        brand(&mut out, &state, None)?;
                     }
                 } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
             }
@@ -6363,6 +7179,35 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     Ok(text) => line(&mut out, &text)?,
                     Err(error) => failure(&mut out, &error.to_string())?,
                 }
+            }
+            Command::Local("/skills") if db.is_none() => {
+                let root = std::env::current_dir()?;
+                handle_skills_local(&mut out, &mut state, &root, None, argument, color)?;
+            }
+            Command::Local("/voice") if db.is_none() => {
+                let root = std::env::current_dir()?;
+                let handle = match &discovery_runtime {
+                    Some(rt) => rt.handle().clone(),
+                    None => {
+                        let built = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+                        let handle = built.handle().clone();
+                        discovery_runtime = Some(built);
+                        handle
+                    }
+                };
+                handle_voice_local(
+                    &mut out,
+                    &mut state,
+                    &root,
+                    &handle,
+                    None,
+                    &mut voice_rec,
+                    &mut voice_stt,
+                    &mut voice_tick,
+                    false,
+                    &argument,
+                    color,
+                )?;
             }
             Command::Editor | Command::Terminal => child(&guard, &mut out, &mut state, &std::env::current_dir()?, command)?,
             _ => line(&mut out, crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"))?,
@@ -7122,6 +7967,7 @@ mod tests {
                 "/remember",
                 "/forget",
                 "/skills",
+                "/voice",
                 "/mcps",
                 "/mcp",
                 "/verbose",
@@ -7414,11 +8260,11 @@ mod tests {
         );
         assert_eq!(
             skill_prompt("Demo Skill", ".lyon/skills/demo/SKILL.md", ""),
-            "请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）："
+            "/Demo Skill"
         );
         assert_eq!(
             skill_prompt("Demo Skill", ".lyon/skills/demo/SKILL.md", "请这样做"),
-            "请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）：请这样做"
+            "/Demo Skill 请这样做"
         );
     }
 
@@ -7474,7 +8320,7 @@ mod tests {
         s.insert("/");
         let rows = s.entries();
         let count = COMMANDS.iter().filter(|(_, name, _)| primary(name)).count();
-        assert_eq!(count, 71);
+        assert_eq!(count, 72);
         assert_eq!(rows.len(), count + 2);
         assert!(rows[1].1.contains("/quit, /q"));
         assert_eq!(
@@ -8209,7 +9055,9 @@ mod tests {
         ).unwrap();
         user_line(&mut out, "这是一条很长的用户输入消息，用来验证不会被旧终端宽度硬拆行导致缩放错乱。").unwrap();
         let rendered = String::from_utf8(out.writer).unwrap();
-        assert!(rendered.contains(&long_cmd), "tool header was clipped:\n{rendered}");
+        // AGY style clips the ● Shell header cleanly to a single row while keeping
+        // summary, error preview, thinking headings and user input complete & reflowable.
+        assert!(rendered.contains("● Shell set -eo pipefail;"), "tool header missing:\n{rendered}");
         assert!(rendered.contains("must stay complete across resizes"), "summary was clipped:\n{rendered}");
         assert!(rendered.contains("exceeding narrow 48-column terminal width completely"), "preview was clipped:\n{rendered}");
         assert!(rendered.contains("Planning Go MCP\r\nDesigning client") || rendered.contains("Planning Go MCP\nDesigning client"), "headings not cleanly separated:\n{rendered}");
@@ -8294,7 +9142,7 @@ mod tests {
         s.insert("AAA");
         assert_eq!(s.entries()[s.selected].0, "aaa");
         key(&mut s, KeyCode::Enter);
-        assert_eq!(s.draft, "请阅读并遵循技能 aaa（aaa/SKILL.md）：");
+        assert_eq!(s.draft, "/aaa ");
     }
 
     fn mcp_row(
@@ -9548,7 +10396,7 @@ mod tests {
         }
         assert_eq!(
             String::from_utf8(out.writer).unwrap(),
-            "▾ 思考过程 · 0.3s\r\n让我看看\r\n第二行\r\n"
+            "▾ 思考过程 · 0.3s\r\n  让我看看\r\n  第二行\r\n"
         );
         assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
         assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
@@ -9685,7 +10533,14 @@ mod tests {
             }
             reply.finish(&mut out).unwrap();
             let body = String::from_utf8(out.writer).unwrap().replace("\r\n", "\n");
-            assert!(body.ends_with(&expected), "{width}: {body:?}");
+            let unindented: String = body
+                .lines()
+                .skip(1)
+                .map(|l| l.strip_prefix("  ").unwrap_or(l))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            assert_eq!(unindented, expected, "{width}: {body:?}");
             assert!(!body.contains('│'));
             for line in expected.lines() {
                 let (count, starts) = line_rows(line, width);
@@ -9762,7 +10617,7 @@ mod tests {
         reply.update(&mut out, Update::Thought(std::time::Duration::from_millis(3200)), &mut status).unwrap();
         reply.finish(&mut out).unwrap();
         let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
-        assert_eq!(ansi.replace_all(&out.lines.iter().cloned().collect::<String>(), ""),format!("▾ 思考过程 · 3.2s\n{body}\n"));
+        assert_eq!(ansi.replace_all(&out.lines.iter().cloned().collect::<String>(), ""),format!("▾ 思考过程 · 3.2s\n  {body}\n"));
     }
 
     #[test]
@@ -10559,9 +11414,11 @@ mod tests {
         s.open_approval(request);
         let hint = approval_view(&mut s, 80).unwrap().hint;
         let footer = approval_cells(&hint, 80, 2).concat().replace(' ', "");
-        for option in ["/permissionsmodefull-access", "--sandboxoff"] {
-            assert_eq!(footer.contains(option), crate::permissions::global_auto(), "{footer}");
-        }
+        assert_eq!(
+            footer.contains("全局自动批准保留可用沙箱"),
+            crate::permissions::global_auto(),
+            "{footer}"
+        );
         assert_eq!(s.approval_selected, 1, "opens on 3. 拒绝");
         assert!(matches!(key(&mut s, KeyCode::Enter), Action::Approve(Decision::Deny)));
         assert!(matches!(key(&mut s, KeyCode::Char('5')), Action::None));
@@ -14018,6 +14875,78 @@ mod display_torture {
         }
         out += &md.push(&src[start..], color, width);
         out + &md.finish(width)
+    }
+
+    #[test]
+    fn pinned_dock_and_live_task_panel_render_cleanly() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.set_mode(Mode::Inline);
+        out.pinned_dock = true;
+        out.width = 80;
+        out.rows = 24;
+        let mut state = State {
+            live: true,
+            idle: "business-gpt-6.3-astra · high · ~ · auto".into(),
+            ..State::default()
+        };
+        state.task_progress(&Update::TasksUpdated {
+            tasks: vec![
+                serde_json::json!({"status":"completed","text":"步骤一：调研代码"}),
+                serde_json::json!({"status":"in_progress","text":"步骤二：修复 Dock"}),
+                serde_json::json!({"status":"pending","text":"步骤三：跑全量回归"}),
+            ],
+            done: 1,
+        });
+        let panel = state.task_panel_lines(79, 7, true);
+        assert_eq!(panel.len(), 4);
+        assert!(strip_ansi_line(&panel[0]).contains("任务清单 · 1/3"));
+        assert!(strip_ansi_line(&panel[1]).contains("✓ 步骤一：调研代码"));
+        assert!(strip_ansi_line(&panel[2]).contains("▸ 步骤二：修复 Dock"));
+        assert!(strip_ansi_line(&panel[3]).contains("○ 步骤三：跑全量回归"));
+
+        // Short terminal (max_rows=3) with 4 steps where step 3 is in_progress MUST keep
+        // the active `▸` step visible instead of truncating from the bottom.
+        state.task_progress(&Update::TasksUpdated {
+            tasks: vec![
+                serde_json::json!({"status":"completed","text":"步骤一"}),
+                serde_json::json!({"status":"completed","text":"步骤二"}),
+                serde_json::json!({"status":"in_progress","text":"步骤三：当前执行"}),
+                serde_json::json!({"status":"pending","text":"步骤四"}),
+            ],
+            done: 2,
+        });
+        let short_panel = state.task_panel_lines(79, 3, true);
+        assert!(short_panel.len() <= 3, "exceeded max_rows=3: {short_panel:?}");
+        assert!(
+            short_panel.iter().any(|l| strip_ansi_line(l).contains("▸ 步骤三：当前执行")),
+            "short terminal truncated active step: {short_panel:?}"
+        );
+
+        // AGY-style ephemeral clear: finishing a turn at 2/4 MUST unconditionally clear
+        // the floating checklist so stale rows never hang above the prompt.
+        let mut peer = SessionPeer::None;
+        peer.finish_turn(&mut state);
+        assert!(state.task_steps.is_empty() && state.checklist.is_empty() && !state.turn_active);
+
+        // Re-populate for DECSTBM frame assertion below.
+        state.task_progress(&Update::TasksUpdated {
+            tasks: vec![
+                serde_json::json!({"status":"completed","text":"步骤一：调研代码"}),
+                serde_json::json!({"status":"in_progress","text":"步骤二：修复 Dock"}),
+                serde_json::json!({"status":"pending","text":"步骤三：跑全量回归"}),
+            ],
+            done: 1,
+        });
+
+        draw_input_at(&mut out, &mut state, 80, 24).unwrap();
+        let raw = String::from_utf8(out.writer).unwrap();
+        assert!(raw.contains("\x1b[?2026h") && raw.contains("\x1b[?2026l"), "missing DEC 2026 sync");
+        // 4 task panel rows + 3 footer rows = 7 dock rows -> scroll region 1..17
+        assert!(raw.contains("\x1b[1;17r"), "missing primary-screen DECSTBM: {raw:?}");
+        // Status bar locked strictly to physical bottom row 24 (1-indexed)
+        assert!(raw.contains("\x1b[24;1H"), "status bar not pinned to row 24: {raw:?}");
+        assert!(strip_ansi_line(&raw).contains("任务清单 · 1/3"));
+        assert_eq!(state.menu_rows, 4);
     }
 
     #[test]

@@ -433,7 +433,7 @@ pub struct Model {
     client: Client,
     idle_read_timeout: Duration,
     /// The normalized root every route of this model is built from.
-    base: Url,
+    pub(crate) base: Url,
     /// The base as it was given, before the protocol normalized it: what an `auto`
     /// selection is re-detected from after a model or protocol switch.
     given: String,

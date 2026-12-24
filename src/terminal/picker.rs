@@ -277,22 +277,136 @@ impl Picker {
         }
     }
 
+    pub(super) fn voice_source(current_source: &str) -> Self {
+        Self {
+            kind: Pick::Setting("/voice choose", "选择语音模型来源"),
+            query: String::new(),
+            subtitle: "外部模型统一在 /connect 中接入，接入后这里可直接查看并选用".into(),
+            items: vec![
+                Choice {
+                    key: "local".into(),
+                    label: "本地原生小模型".into(),
+                    note: format!(
+                        "{}离线免费 · 零 API Key · SenseVoice-Small (156 MiB) / Whisper 99+ 语种",
+                        if current_source.eq_ignore_ascii_case("local") { "[当前] " } else { "" }
+                    ),
+                    ..Default::default()
+                },
+                Choice {
+                    key: "external".into(),
+                    label: "外部云端语音模型（来自 /connect）".into(),
+                    note: format!(
+                        "{}从 /connect 已接入的供应商与模型中选用（或跳转 /connect 接入新模型）",
+                        if current_source.eq_ignore_ascii_case("external") { "[当前] " } else { "" }
+                    ),
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    pub(super) fn voice_local_models(current: &str) -> Self {
+        Self {
+            kind: Pick::Setting("/voice use-local", "选择本地原生语音小模型"),
+            query: String::new(),
+            subtitle: "选中未安装模型将自动从 Gitee / GitHub 镜像下载到共享目录，一次安装永久离线可用".into(),
+            items: crate::voice::NATIVE_MODELS
+                .iter()
+                .map(|spec| {
+                    let installed = crate::voice::native_model_dir(spec.id).is_some()
+                        && crate::voice::sherpa_bin_path().is_some();
+                    let cur = if spec.id.eq_ignore_ascii_case(current) { "[当前] " } else { "" };
+                    let st = if installed { "已安装" } else { "将自动下载" };
+                    Choice {
+                        key: spec.id.into(),
+                        label: spec.id.into(),
+                        note: format!("{cur}[{st} · ~{} MiB] {}", spec.size_mb, spec.label),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn voice_external_models(current_key: &str) -> Self {
+        let mut choices = crate::profiles::picker_choices().unwrap_or_default();
+        // Put voice/audio/whisper/transcribe/sensevoice/gemini/gpt-4o candidates first!
+        choices.sort_by_key(|c| {
+            let low = c.model.to_ascii_lowercase();
+            let is_voice = low.contains("whisper")
+                || low.contains("transcrib")
+                || low.contains("sensevoice")
+                || low.contains("audio")
+                || low.contains("speech")
+                || low.contains("paraformer")
+                || low.contains("gemini")
+                || low.contains("gpt-4o");
+            (!is_voice, !c.ready)
+        });
+        let mut items: Vec<Choice> = choices
+            .into_iter()
+            .map(|c| {
+                let cur = if c.key == current_key { "[当前] " } else { "" };
+                let avail = if c.ready { "✓" } else { "✗" };
+                Choice {
+                    key: c.key.clone(),
+                    label: c.model,
+                    note: format!("{cur}{} · {} · {avail}", c.profile, c.host),
+                    search: c.key,
+                }
+            })
+            .collect();
+        items.push(Choice {
+            key: "__connect__".into(),
+            label: "+ 前往 /connect 接入新的外部供应商/模型".into(),
+            note: "所有外部模型统一在 /connect 接入，接完后回到 /voice model 即可选用".into(),
+            ..Default::default()
+        });
+        Self {
+            kind: Pick::Setting("/voice use-external", "选择外部语音模型（来自 /connect）"),
+            query: String::new(),
+            subtitle: "仅展示 /connect 已接入的模型；外部不可用时自动回落本地原生小模型".into(),
+            items,
+        }
+    }
+
+    pub(super) fn voice_languages(current: &str) -> Self {
+        let cur = crate::voice::normalize_language(current);
+        Self {
+            kind: Pick::Setting("/voice lang", "语音识别语言"),
+            query: String::new(),
+            subtitle: "默认 auto 支持多国语言自动识别与中英混说；也可锁定指定语种".into(),
+            items: crate::voice::VOICE_LANGUAGES
+                .iter()
+                .map(|&(code, desc)| Choice {
+                    key: code.into(),
+                    label: code.into(),
+                    note: if code.eq_ignore_ascii_case(&cur) {
+                        format!("[当前] {desc}")
+                    } else {
+                        desc.into()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn skills(list: Vec<crate::context::Skill>, query: String) -> Self {
         let items = list
             .into_iter()
-            .map(|skill| Choice {
-                key: skill.location,
-                label: skill.name,
-                note: format!(
-                    "{} · {}",
-                    if skill.global {
-                        crate::t!("全局")
-                    } else {
-                        crate::t!("项目")
-                    },
-                    safe(&skill.description).replace(['\n', '\t'], " ")
-                ),
-                ..Default::default()
+            .map(|skill| {
+                let badge = skill.source_badge();
+                Choice {
+                    key: skill.name.clone(),
+                    label: skill.name,
+                    note: format!(
+                        "[{}] {}",
+                        badge,
+                        safe(&skill.description).replace(['\n', '\t'], " ")
+                    ),
+                    ..Default::default()
+                }
             })
             .collect();
         Self {

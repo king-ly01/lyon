@@ -211,13 +211,25 @@ impl Reply {
     pub(super) fn flush_tools(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {
         let batch = std::mem::take(&mut self.tools);
         if batch.count == 0 { return Ok(()); }
+        let is_en = crate::i18n::current() == crate::i18n::Lang::En;
         let (mark, extra) = if batch.partial == 0 {
             (crate::render::paint("✓", 7, out.color), String::new())
+        } else if is_en {
+            (crate::render::paint("!", 8, out.color), format!(" ({} partial)", batch.partial))
         } else {
             (crate::render::paint("!", 8, out.color), format!("（{} 项部分完成）", batch.partial))
         };
-        let hint = crate::render::paint("(/verbose 展开)", 1, out.color);
-        transcript(out, &format!("{mark} 已完成 {} 项检查{extra} · {} {hint}", batch.count, tool_time(batch.elapsed)))
+        let hint = crate::render::paint(
+            if is_en { "(/verbose for details)" } else { "(/verbose 展开)" },
+            1,
+            out.color,
+        );
+        let summary = if is_en {
+            format!("{mark} Checks completed: {}{extra} · {} {hint}", batch.count, tool_time(batch.elapsed))
+        } else {
+            format!("{mark} 已完成 {} 项检查{extra} · {} {hint}", batch.count, tool_time(batch.elapsed))
+        };
+        transcript(out, &summary)
     }
 
     pub(super) fn finish(&mut self, out: &mut Screen<impl Write>) -> io::Result<()> {

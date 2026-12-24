@@ -583,7 +583,7 @@ pub fn skills(root: &Tools) -> String {
     skills_with_dirs(root, &global_skill_dirs())
 }
 
-const BUILTIN_SKILLS: [(&str, &str, &str); 6] = [
+const BUILTIN_SKILLS: [(&str, &str, &str); 9] = [
     (
         "code-review",
         "系统化代码审查：正确性、边界条件、安全与性能回归核查",
@@ -593,6 +593,21 @@ const BUILTIN_SKILLS: [(&str, &str, &str); 6] = [
         "systematic-debugging",
         "系统化排错：复现、二分定位根因、最小修复与回归测试",
         "---\nname: systematic-debugging\ndescription: 系统化排错：复现、二分定位根因、最小修复与回归测试\n---\n# Systematic Debugging\n1. 先收集真实报错/日志/状态并构造最小复现，禁止盲猜乱改。\n2. 沿数据流逐层验证假设，锁定根因后再一次性做最小闭环修改。\n3. 补写回归测试并重新验证原复现路径与关联测试全通过。\n",
+    ),
+    (
+        "plan",
+        "复杂任务架构设计：先调研影响面、列可执行方案与验收标准，再分步落地",
+        "---\nname: plan\ndescription: 复杂任务架构设计：先调研影响面、列可执行方案与验收标准，再分步落地\n---\n# Plan\n1. 先只读调研受影响模块、数据流与现有测试，明确约束与风险。\n2. 拆解为清晰有序的最小可验证步骤，标注待用户确认的关键决策。\n3. 获批后按步骤逐项落地并同步更新任务进度与回归验证结果。\n",
+    ),
+    (
+        "refactor",
+        "安全重构：保持外部行为零回归的前提下消除重复、降低复杂度",
+        "---\nname: refactor\ndescription: 安全重构：保持外部行为零回归的前提下消除重复、降低复杂度\n---\n# Refactor\n1. 先确认现有测试覆盖率，对关键路径补齐保护性测试。\n2. 每次小步提取或化简后立即跑测试与静态检查，确保零警告、零行为漂移。\n3. 清理死代码与冗余依赖，输出清晰变更摘要。\n",
+    ),
+    (
+        "test-suite",
+        "补齐高价值单元测试、边界/并发竞态测试与真实端到端回归测试",
+        "---\nname: test-suite\ndescription: 补齐高价值单元测试、边界/并发竞态测试与真实端到端回归测试\n---\n# Test Suite\n1. 覆盖核心正常路径、边界空值、错误恢复与并发安全。\n2. 优先用隔离临时目录与本地回环服务，不污染用户真实环境。\n3. 跑通全部新增与既有测试，确认 100% 稳定通过。\n",
     ),
     (
         "office-documents",
@@ -616,6 +631,35 @@ const BUILTIN_SKILLS: [(&str, &str, &str); 6] = [
     ),
 ];
 
+fn external_skills_flag_path() -> Option<PathBuf> {
+    crate::profiles::config_path()
+        .ok()
+        .map(|path| path.with_file_name("external-skills"))
+}
+
+/// Whether external third-party tool skill directories (`.codex`, `.claude`, `.cursor`,
+/// `.gemini`, `.opencode`, `.agents`) are included. Default is `false` so Lyon only
+/// presents its own project, global, and built-in skills unless explicitly opted in.
+pub fn external_skills_enabled() -> bool {
+    if let Ok(val) = std::env::var("LYON_EXTERNAL_SKILLS") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+    }
+    external_skills_flag_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+pub fn set_external_skills(on: bool) -> crate::Result<()> {
+    let path = external_skills_flag_path().ok_or("cannot resolve Lyon config directory")?;
+    platform::atomic_config(&path, if on { b"on\n" } else { b"off\n" })
+}
+
 pub fn skill_list(root: &Tools) -> Vec<Skill> {
     let mut skills: Vec<Skill> = catalog_with_budget_dirs(root, &global_skill_dirs(), usize::MAX)
         .into_iter()
@@ -633,6 +677,8 @@ pub fn skill_list(root: &Tools) -> Vec<Skill> {
             });
         }
     }
+    // Always sort Lyon-owned skills first: Project -> Lyon Global -> Lyon Builtin -> External.
+    skills.sort_by_key(|s| s.sort_rank());
     skills
 }
 
@@ -642,8 +688,8 @@ fn global_skills() -> Option<PathBuf> {
         .map(|path| path.with_file_name("skills"))
 }
 
-/// Global skill directories in priority order: Lyon's own global directory first, then
-/// the same read-only discovery roots as a project, then installed plugins.
+/// Global skill directories in priority order: Lyon's own global directory and plugins
+/// first; external third-party tool directories only when explicitly enabled.
 pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -660,16 +706,22 @@ pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
             ".lyon/skills",
             ".config/lyon-rust/skills",
             ".config/lyon/skills",
-            ".agents/skills",
-            ".codex/skills",
-            ".claude/skills",
-            ".gemini/skills",
-            ".gemini/antigravity/skills",
-            ".gemini/antigravity-cli/builtin/skills",
-            ".cursor/skills",
-            ".opencode/skills",
         ] {
             push_unique(home.join(rel));
+        }
+        if external_skills_enabled() {
+            for rel in [
+                ".agents/skills",
+                ".codex/skills",
+                ".claude/skills",
+                ".gemini/skills",
+                ".gemini/antigravity/skills",
+                ".gemini/antigravity-cli/builtin/skills",
+                ".cursor/skills",
+                ".opencode/skills",
+            ] {
+                push_unique(home.join(rel));
+            }
         }
     }
     for path in crate::plugins::installed_skill_dirs(&crate::plugins::plugins_root()) {
@@ -923,6 +975,55 @@ pub struct Skill {
     pub dir: String,
 }
 
+impl Skill {
+    pub fn external_vendor(&self) -> Option<&'static str> {
+        let loc = self.location.replace('\\', "/").to_ascii_lowercase();
+        if loc.contains("/.codex/") || loc.starts_with(".codex/") {
+            Some("Codex")
+        } else if loc.contains("/.claude/") || loc.starts_with(".claude/") {
+            Some("Claude")
+        } else if loc.contains("/.cursor/") || loc.starts_with(".cursor/") {
+            Some("Cursor")
+        } else if loc.contains("/.gemini/") || loc.starts_with(".gemini/") {
+            Some("Gemini")
+        } else if loc.contains("/.opencode/") || loc.starts_with(".opencode/") {
+            Some("OpenCode")
+        } else if loc.contains("/.agents/") || loc.starts_with(".agents/") {
+            Some("Agents")
+        } else {
+            None
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.location.starts_with("builtin/")
+    }
+
+    pub fn sort_rank(&self) -> u8 {
+        if self.external_vendor().is_some() {
+            3
+        } else if self.is_builtin() {
+            2
+        } else if self.global {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn source_badge(&self) -> String {
+        if let Some(vendor) = self.external_vendor() {
+            format!("外部·{vendor}")
+        } else if self.is_builtin() {
+            crate::t!("Lyon 内置").to_owned()
+        } else if self.global {
+            "Lyon".to_owned()
+        } else {
+            crate::t!("项目").to_owned()
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum SkillSource {
     Project(&'static str),
@@ -951,7 +1052,12 @@ fn catalog_with_budget_dirs(
     let mut skills = Vec::new();
     let mut seen_names = HashSet::new();
     let mut seen_dirs = HashSet::new();
-    for rel in PROJECT_SKILL_DIRS {
+    let project_dirs: &[&str] = if external_skills_enabled() {
+        &PROJECT_SKILL_DIRS
+    } else {
+        &[SKILL_DIR]
+    };
+    for &rel in project_dirs {
         if let Ok(dir) = root.open_dir(rel) {
             collect(
                 &dir,
@@ -1009,7 +1115,12 @@ fn prompt_catalog(root: &Tools, global_dirs: &[PathBuf]) -> (Vec<Skill>, Vec<Ski
     let mut seen_dirs = HashSet::new();
     let mut full_budget = SKILL_LIMIT - "Available skills:\n".len();
     let mut index_budget = GLOBAL_INDEX_LIMIT;
-    for rel in PROJECT_SKILL_DIRS {
+    let project_dirs: &[&str] = if external_skills_enabled() {
+        &PROJECT_SKILL_DIRS
+    } else {
+        &[SKILL_DIR]
+    };
+    for &rel in project_dirs {
         if let Ok(dir) = root.open_dir(rel) {
             collect(
                 &dir,
@@ -2881,10 +2992,24 @@ mod tests {
         for name in ["lyon", "agents", "claude", "codex"] {
             root.write(&format!(".{name}/skills/{name}/SKILL.md"), "local skill");
         }
-        let index = skills_with_dirs(&root.tools(), &[]);
-        for name in ["lyon", "agents", "claude", "codex"] {
-            assert!(index.contains(&format!(".{name}/skills/{name}/SKILL.md")), "{index}");
+        // Default (external skills disabled): only Lyon-owned project skills are indexed.
+        // Note: use a clean env override via explicit external_skills_enabled check only when unset.
+        let default_index = skills_with_dirs(&root.tools(), &[]);
+        assert!(default_index.contains(".lyon/skills/lyon/SKILL.md"), "{default_index}");
+        if !external_skills_enabled() {
+            for name in ["agents", "claude", "codex"] {
+                assert!(
+                    !default_index.contains(&format!(".{name}/skills/{name}/SKILL.md")),
+                    "external skill {name} should be excluded by default: {default_index}"
+                );
+            }
         }
+        // Built-in skills are always available in skill_list and sorted ahead of any external skills.
+        let list = skill_list(&root.tools());
+        assert!(list.iter().any(|s| s.name == "code-review"));
+        assert!(list.iter().any(|s| s.name == "plan"));
+        assert_eq!(list[0].name, "lyon");
+        assert_eq!(list[0].source_badge(), "项目");
     }
 
     #[test]
@@ -2990,7 +3115,6 @@ mod tests {
                 "proj-lyon",
                 "shared",
                 "agents-over-global",
-                "proj-agents",
                 "g-lyon",
                 "global-shared",
                 "g-agents",
@@ -3005,43 +3129,45 @@ mod tests {
         );
 
         let listing = skills_with_dirs(&tools, &global_dirs);
-        assert!(listing.starts_with("技能 9 项\n"), "{listing}");
-        assert!(listing.contains(
-            "proj-agents · project agents skill · 项目 .agents/skills/proj-agents/SKILL.md"
-        ));
+        assert!(listing.starts_with("技能 8 项\n"), "{listing}");
+        assert!(
+            !listing.contains("proj-agents"),
+            "project .agents skill must stay excluded when external skills are off: {listing}"
+        );
         assert!(listing.contains("g-codex · global codex skill · 全局 "));
-        assert!(!listing.contains("shadowed"));
+        assert!(!listing.contains("shadowed by lyon project"));
+        assert!(!listing.contains("shadowed by higher global"));
         assert!(!listing.contains(".system"));
 
         let prompt = system_with_dirs(&tools, Some(&global_dirs[0]), &global_dirs);
-        assert!(prompt.contains(
-            "- proj-agents: project agents skill (.agents/skills/proj-agents/SKILL.md)\n"
-        ));
+        assert!(
+            !prompt.contains("proj-agents"),
+            "project .agents skill must stay excluded from prompt by default: {prompt}"
+        );
         // Every global skill is in the name index, in discovery order, shadows dropped.
         assert!(
             prompt.contains(
-                "Global skills (5): g-lyon, global-shared, g-agents, g-codex, g-claude. Use load_skill(name) or /skills for full instructions.\n"
+                "Global skills (6): agents-over-global, g-lyon, global-shared, g-agents, g-codex, g-claude. Use load_skill(name) or /skills for full instructions.\n"
             ),
             "{prompt}"
         );
         assert!(!prompt.contains("global codex skill"), "{prompt}");
-        assert!(!prompt.contains("shadowed"));
+        assert!(!prompt.contains("shadowed by lyon project"));
 
-        // load_skill_with_dirs reads from every single source directory and respects priority
+        // load_skill_with_dirs reads from every active source directory and respects priority
         assert!(
             load_skill_with_dirs(&tools, &global_dirs, "shared")
                 .unwrap()
                 .contains("body from lyon project")
         );
         assert!(
-            load_skill_with_dirs(&tools, &global_dirs, "proj-agents")
-                .unwrap()
-                .contains("body proj-agents")
+            load_skill_with_dirs(&tools, &global_dirs, "proj-agents").is_err(),
+            "excluded external project dir should not load by default"
         );
         assert!(
             load_skill_with_dirs(&tools, &global_dirs, "agents-over-global")
                 .unwrap()
-                .contains("body project agents override")
+                .contains("shadowed global")
         );
         assert!(
             load_skill_with_dirs(&tools, &global_dirs, "global-shared")

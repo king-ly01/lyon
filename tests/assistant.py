@@ -226,7 +226,8 @@ def check(binary, server, mode):
                 output = subprocess.check_output([binary, '--runtime-info', *args], env=clean, cwd=root, timeout=10)
                 return json.loads(output)['model']
             send('/models\r', 'alpha')
-            send('\x1b[B\r', '已选择 beta')
+            send('\x1b[B\r', '选择思考强度')
+            send('\r', '就绪')
             assert startup_model() == 'beta'
             send('/connect alpha\r', '已选择 alpha')
             assert startup_model() == 'alpha'
@@ -286,7 +287,7 @@ def check(binary, server, mode):
             send('/mcps\r', 'fixture')
             send('\x1b', '就绪')
             send('/skills\r', '选择技能')
-            send('\r', 'check/SKILL.md')
+            send('\r', '/check ')
             send('\x15', '› ')
             send('/btw aside\r', None)
             system, user = server.requests[-1]['messages']

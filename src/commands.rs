@@ -1,5 +1,7 @@
 pub(crate) mod worktree;
 use crate::{Chat, Execution, Result, label, tools::Tools};
+#[cfg(test)]
+use crate::Effort;
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::{
@@ -2040,7 +2042,7 @@ mod tests {
         };
         for (name, arg) in [
             ("/agents", "2048"),
-            ("/effort", "max"),
+            ("/effort", "high"),
             ("/thinking", "off"),
             ("/mode", "accept-edits"),
         ] {
@@ -2056,7 +2058,7 @@ mod tests {
         }
         assert!(execute(&mut chat, "/mode", "plan", true).is_err());
         let result = execute(&mut chat, "/settings", "", false)?;
-        assert!(result.contains("mode accept-edits · effort max · thinking off"));
+        assert!(result.contains("mode accept-edits · effort high · thinking off"));
         assert!(result.contains(&chat.settings.sandbox_status()));
         assert!(execute(&mut chat, "/debug", "", false)?.contains(&chat.settings.sandbox_status()));
         assert!(
@@ -2065,7 +2067,7 @@ mod tests {
         assert!(result.ends_with("使用 /permissions 打开权限配置编辑器"));
         execute(&mut chat, "/mode", "plan", false)?;
         let result = execute(&mut chat, "/permissions", "", false)?;
-        assert!(result.contains("mode plan · effort max"));
+        assert!(result.contains("mode plan · effort high"));
         assert!(result.contains("\n计划模式 · 只读\n"));
         assert!(result.contains("read allow · write deny · shell deny · web deny · mcp deny"));
         assert!(result.contains(&format!(

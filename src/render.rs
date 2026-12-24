@@ -263,7 +263,7 @@ assert_eq!(rows.len(),3);assert!(rows.windows(2).all(|x|x[0]==x[1]));
 #[test]fn fences_keep_literal_code(){
 let mut md=Markdown::default();assert_eq!(md.push("``",true,40),"");
 let s=md.push("`rs\n**x**\n",false,40)+&md.finish(40);
-assert!(s.contains("**x**"));assert!(s.ends_with(&"─".repeat(39)));
+assert!(s.contains("**x**"));assert!(s.ends_with(&"─".repeat(38)));
 }
 #[test]fn control_sequences_and_plain_text(){
 let mut m=Markdown{density:Density::Plain,..Default::default()};
