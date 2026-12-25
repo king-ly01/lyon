@@ -250,10 +250,35 @@ impl Drop for EditorFile {
     }
 }
 
+/// `text` with every line break a bare `\n`: `\r\n` and a lone `\r` become `\n`, and no
+/// other character changes; a text without `\r` is the text itself. An editor that
+/// writes `\r\n` would otherwise leave a draft the prompt cannot wrap: `\r\n` is one
+/// grapheme cluster, which the prompt's line breaking takes for a character of the row,
+/// and that row goes out with a raw `\r\n` in it. The line breaks are the input's, as
+/// `sanitize_paste` has them.
+fn lf_only(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// `/editor` after the editor returned: `result` is how it ended. A clean exit makes
-/// the file the draft, minus one trailing newline, and an emptied file an empty draft;
-/// a file that is gone leaves the draft as it was, since nothing was edited, as does
-/// anything but a clean exit, which says why.
+/// the file the draft, minus one trailing newline and with every line break a `\n`, and
+/// an emptied file an empty draft; a file that is gone leaves the draft as it was,
+/// since nothing was edited, as does anything but a clean exit, which says why.
 pub(super) fn edited(
     out: &mut Screen<impl Write>,
     state: &mut State,
@@ -266,7 +291,7 @@ pub(super) fn edited(
             // purpose.
             Left::Nothing => line(out, crate::t!("编辑器没有留下文件；草稿未改动。")),
             Left::Text(text, truncated) => {
-                state.fill_draft(text);
+                state.fill_draft(lf_only(text));
                 if truncated {
                     line(out, crate::t!("编辑内容超过 64 KiB，已截断。"))?;
                 }
@@ -280,5 +305,61 @@ pub(super) fn edited(
         #[cfg(unix)]
         Ok(Exited::Stopped) => line(out, crate::t!("编辑器被挂起，已结束；草稿保持不变。")),
         Err(error) => failure(out, &crate::t!("无法启动编辑器：{error}", error = error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The state after the editor exited cleanly over a file holding `written`.
+    fn accepted(written: &str) -> io::Result<State> {
+        let mut state = State::default();
+        state.insert("旧草稿");
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("x")?;
+        std::fs::write(file.path(), written)?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        Ok(state)
+    }
+
+    #[test]
+    fn edited_draft_has_lf_line_breaks_and_keeps_its_last_line() -> io::Result<()> {
+        // What the editor wrote, and the draft: one trailing newline is dropped, whether
+        // written `\n` or `\r\n`, and only one, so the last line stays and so does an
+        // empty line left under it; every other line break is a `\n`.
+        for (written, draft) in [
+            ("第一行\n第二行\n", "第一行\n第二行"),
+            ("第一行\n第二行\n\n", "第一行\n第二行\n"),
+            ("第一行\r\n第二行\r\n", "第一行\n第二行"),
+            ("第一行\r\n第二行\r\n\r\n", "第一行\n第二行\n"),
+            ("第一行\r\n\r\n第二行\r\n", "第一行\n\n第二行"),
+        ] {
+            let state = accepted(written)?;
+            assert_eq!(state.draft, draft, "{written:?}");
+            assert_eq!(state.cursor, draft.len(), "{written:?}");
+        }
+        // A lone `\r` is a line break too, as it is to the input.
+        assert_eq!(accepted("一\r二\r\n")?.draft, "一\n二");
+        // Nothing else changes: a tab, wide characters and an emoji are the editor's.
+        assert_eq!(accepted("\t中文🙂\r\n")?.draft, "\t中文🙂");
+        // So the prompt wraps a line to a row.
+        let state = accepted("第一行\r\n第二行\r\n")?;
+        let wrapped = wrap_prompt_lines(&state.draft, state.cursor, 40, 6, None, false);
+        assert_eq!(wrapped.lines.len(), 2, "one row a line");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_editor_leaves_the_draft_as_it_was() -> io::Result<()> {
+        let mut state = State::default();
+        state.insert("旧草稿");
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("x")?;
+        std::fs::write(file.path(), "第一行\r\n第二行\r\n")?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(1)))?;
+        assert_eq!(state.draft, "旧草稿", "nothing of a failed run reaches the draft");
+        assert_eq!(state.cursor, "旧草稿".len());
+        Ok(())
     }
 }
