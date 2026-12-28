@@ -1408,6 +1408,792 @@ impl VadTracker {
     }
 }
 
+#[cfg(any(windows, test))]
+mod winmm_capture {
+    use super::*;
+    use std::collections::VecDeque;
+
+    pub(crate) const WAVE_FORMAT_PCM: u16 = 1;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const WHDR_DONE: u32 = 0x0000_0001;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) const CALLBACK_NULL: u32 = 0;
+    pub(crate) const BUF_COUNT: usize = 4;
+    pub(crate) const BUF_BYTES: usize = 1600;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct WaveFormatEx {
+        pub w_format_tag: u16,
+        pub n_channels: u16,
+        pub n_samples_per_sec: u32,
+        pub n_avg_bytes_per_sec: u32,
+        pub n_block_align: u16,
+        pub w_bits_per_sample: u16,
+        pub cb_size: u16,
+    }
+
+    impl WaveFormatEx {
+        pub(crate) fn pcm16_mono() -> Self {
+            Self {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: CHANNELS,
+                n_samples_per_sec: SAMPLE_RATE,
+                n_avg_bytes_per_sec: SAMPLE_RATE * u32::from(CHANNELS) * 2,
+                n_block_align: CHANNELS * 2,
+                w_bits_per_sample: BITS_PER_SAMPLE,
+                cb_size: 0,
+            }
+        }
+    }
+
+    /// WinMM's `WAVEHDR` ABI with atomics for the fields the driver updates while
+    /// it owns the buffer. The layout is unchanged; polling uses acquire loads.
+    #[repr(C)]
+    pub(crate) struct WaveHdr {
+        pub lp_data: *mut u8,
+        pub dw_buffer_length: u32,
+        pub dw_bytes_recorded: AtomicU32,
+        pub dw_user: usize,
+        pub dw_flags: AtomicU32,
+        pub dw_loops: u32,
+        pub lp_next: *mut WaveHdr,
+        pub reserved: usize,
+    }
+
+    pub(crate) trait WinmmDriver {
+        fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32>;
+        fn prepare(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn start(&mut self) -> std::result::Result<(), u32>;
+        fn reset(&mut self) -> std::result::Result<(), u32>;
+        fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32>;
+        fn close(&mut self) -> std::result::Result<(), u32>;
+        /// Copies a completed buffer into `out` and returns the driver's recorded
+        /// byte count, or `None` while the buffer is still owned by the driver.
+        fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize>;
+        fn sleep(&mut self, duration: Duration);
+        fn elapsed_ms(&mut self) -> u32;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct WinmmFailure {
+        pub operation: String,
+        pub code: u32,
+    }
+
+    impl std::fmt::Display for WinmmFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} failed (winmm error {})", self.operation, self.code)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct WinmmSessionError {
+        pub first: WinmmFailure,
+        pub additional: Vec<WinmmFailure>,
+    }
+
+    impl std::fmt::Display for WinmmSessionError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.first)?;
+            for failure in &self.additional {
+                write!(f, "; {failure}")?;
+            }
+            Ok(())
+        }
+    }
+
+    impl std::error::Error for WinmmSessionError {}
+
+    fn failure(operation: impl Into<String>, code: u32) -> WinmmFailure {
+        WinmmFailure {
+            operation: operation.into(),
+            code,
+        }
+    }
+
+    pub(crate) fn record_capture<D: WinmmDriver>(
+        driver: &mut D,
+        stop_flag: &AtomicBool,
+        cancel_flag: &AtomicBool,
+        vad_done: &AtomicBool,
+        level_milli: &AtomicU32,
+        elapsed_ms: &AtomicU32,
+        samples: &Mutex<Vec<i16>>,
+        vad_auto: bool,
+        vad_silence_ms: u32,
+        max_ms: u32,
+    ) -> std::result::Result<(), WinmmSessionError> {
+        let format = WaveFormatEx::pcm16_mono();
+        let mut prepared = [false; BUF_COUNT];
+        let mut order: VecDeque<usize> = VecDeque::with_capacity(BUF_COUNT);
+        let mut opened = false;
+        let mut started = false;
+        let mut first: Option<WinmmFailure> = None;
+
+        if let Err(code) = driver.open(&format) {
+            first = Some(failure("waveInOpen", code));
+        } else {
+            opened = true;
+            for index in 0..BUF_COUNT {
+                if let Err(code) = driver.prepare(index) {
+                    first = Some(failure(format!("waveInPrepareHeader[{index}]"), code));
+                    break;
+                }
+                prepared[index] = true;
+                if let Err(code) = driver.add_buffer(index) {
+                    first = Some(failure(format!("waveInAddBuffer[{index}]"), code));
+                    break;
+                }
+                order.push_back(index);
+            }
+            if first.is_none() {
+                match driver.start() {
+                    Ok(()) => started = true,
+                    Err(code) => first = Some(failure("waveInStart", code)),
+                }
+            }
+        }
+
+        if opened && first.is_none() {
+            let mut vad = VadTracker::new(vad_auto, vad_silence_ms);
+            let mut scratch = [0u8; BUF_BYTES];
+            'outer: loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ms = driver.elapsed_ms();
+                elapsed_ms.store(ms, Ordering::Relaxed);
+                if ms >= max_ms {
+                    vad_done.store(true, Ordering::Relaxed);
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let mut processed_any = false;
+                while let Some(&index) = order.front() {
+                    let Some(recorded) = driver.completed(index, &mut scratch) else {
+                        break;
+                    };
+                    order.pop_front();
+                    processed_any = true;
+                    let valid = recorded.min(BUF_BYTES);
+                    let mut chunk = Vec::with_capacity(valid / 2);
+                    for pair in scratch[..valid].chunks_exact(2) {
+                        chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                    let (rms, trigger) = vad.push(&chunk);
+                    level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
+                    if !cancel_flag.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = samples.lock()
+                    {
+                        guard.extend_from_slice(&chunk);
+                    }
+                    if trigger {
+                        vad_done.store(true, Ordering::Relaxed);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        break 'outer;
+                    }
+                    if stop_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    let ms = driver.elapsed_ms();
+                    elapsed_ms.store(ms, Ordering::Relaxed);
+                    if ms >= max_ms {
+                        vad_done.store(true, Ordering::Relaxed);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        break 'outer;
+                    }
+                    match driver.add_buffer(index) {
+                        Ok(()) => order.push_back(index),
+                        Err(code) => {
+                            first = Some(failure(format!("waveInAddBuffer[{index}]"), code));
+                            break 'outer;
+                        }
+                    }
+                }
+                if !processed_any {
+                    driver.sleep(Duration::from_millis(12));
+                }
+            }
+        }
+
+        let mut cleanup = Vec::new();
+        if opened {
+            let any_queued = !order.is_empty();
+            let mut reset_ok = true;
+            if started || any_queued {
+                match driver.reset() {
+                    Ok(()) => order.clear(),
+                    Err(code) => {
+                        reset_ok = false;
+                        cleanup.push(failure("waveInReset", code));
+                    }
+                }
+            }
+            if reset_ok {
+                for index in 0..BUF_COUNT {
+                    if prepared[index] {
+                        match driver.unprepare(index) {
+                            Ok(()) => prepared[index] = false,
+                            Err(code) => cleanup.push(failure(
+                                format!("waveInUnprepareHeader[{index}]"),
+                                code,
+                            )),
+                        }
+                    }
+                }
+            }
+            if let Err(code) = driver.close() {
+                cleanup.push(failure("waveInClose", code));
+            }
+        }
+
+        let mut failures = first.into_iter().chain(cleanup).collect::<Vec<_>>();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            stop_flag.store(true, Ordering::SeqCst);
+            let first = failures.remove(0);
+            Err(WinmmSessionError {
+                first,
+                additional: failures,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::VecDeque;
+
+        #[derive(Clone)]
+        struct Frame {
+            data: Vec<u8>,
+            reported: Option<usize>,
+        }
+
+        impl Frame {
+            fn pcm(amplitude: i16, samples: usize) -> Self {
+                let mut data = Vec::with_capacity(samples * 2);
+                for _ in 0..samples {
+                    data.extend_from_slice(&amplitude.to_le_bytes());
+                }
+                Self {
+                    data,
+                    reported: None,
+                }
+            }
+        }
+
+        struct FakeWinmm {
+            frames: VecDeque<Frame>,
+            indexed_frames: Option<Vec<VecDeque<Frame>>>,
+            release_wave: Option<(usize, Vec<(usize, Frame)>)>,
+            in_driver: [bool; BUF_COUNT],
+            calls: Vec<String>,
+            submissions: usize,
+            add_attempts: usize,
+            frames_done: usize,
+            elapsed: u32,
+            frame_ms: u32,
+            format_seen: Option<WaveFormatEx>,
+            fail_open: Option<u32>,
+            fail_prepare: Option<(usize, u32)>,
+            fail_add_at: Option<(usize, u32)>,
+            fail_start: Option<u32>,
+            fail_reset: Option<u32>,
+            fail_unprepare: Option<(usize, u32)>,
+            fail_close: Option<u32>,
+            stop_on_frame: Option<usize>,
+            cancel_on_frame: Option<usize>,
+            stop: Arc<AtomicBool>,
+            cancel: Arc<AtomicBool>,
+            max_sleeps: usize,
+        }
+
+        impl FakeWinmm {
+            fn new(frames: Vec<Frame>) -> Self {
+                Self {
+                    frames: frames.into(),
+                    indexed_frames: None,
+                    release_wave: None,
+                    in_driver: [false; BUF_COUNT],
+                    calls: Vec::new(),
+                    submissions: 0,
+                    add_attempts: 0,
+                    frames_done: 0,
+                    elapsed: 0,
+                    frame_ms: 50,
+                    format_seen: None,
+                    fail_open: None,
+                    fail_prepare: None,
+                    fail_add_at: None,
+                    fail_start: None,
+                    fail_reset: None,
+                    fail_unprepare: None,
+                    fail_close: None,
+                    stop_on_frame: None,
+                    cancel_on_frame: None,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    max_sleeps: 10_000,
+                }
+            }
+
+            fn schedule_indexed(&mut self, index: usize, frame: Frame) {
+                let queues = self.indexed_frames.get_or_insert_with(|| {
+                    (0..BUF_COUNT).map(|_| VecDeque::new()).collect()
+                });
+                queues[index].push_back(frame);
+            }
+
+            fn schedule_wave_after(&mut self, after: usize, frames: Vec<(usize, Frame)>) {
+                self.release_wave = Some((after, frames));
+            }
+        }
+
+        impl WinmmDriver for FakeWinmm {
+            fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32> {
+                self.calls.push("open".into());
+                self.format_seen = Some(*format);
+                if let Some(code) = self.fail_open {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn prepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("prepare[{index}]"));
+                if let Some((fail_index, code)) = self.fail_prepare
+                    && fail_index == index
+                {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("add[{index}]"));
+                self.add_attempts += 1;
+                if let Some((at, code)) = self.fail_add_at
+                    && self.add_attempts == at
+                {
+                    return Err(code);
+                }
+                self.in_driver[index] = true;
+                self.submissions += 1;
+                Ok(())
+            }
+
+            fn start(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("start".into());
+                if let Some(code) = self.fail_start {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn reset(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("reset".into());
+                if let Some(code) = self.fail_reset {
+                    return Err(code);
+                }
+                self.in_driver = [false; BUF_COUNT];
+                Ok(())
+            }
+
+            fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+                self.calls.push(format!("unprepare[{index}]"));
+                if let Some((fail_index, code)) = self.fail_unprepare
+                    && fail_index == index
+                {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn close(&mut self) -> std::result::Result<(), u32> {
+                self.calls.push("close".into());
+                if let Some(code) = self.fail_close {
+                    return Err(code);
+                }
+                Ok(())
+            }
+
+            fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize> {
+                if !self.in_driver[index] {
+                    return None;
+                }
+                let frame = if let Some(queues) = self.indexed_frames.as_mut() {
+                    queues[index].pop_front()?
+                } else {
+                    self.frames.pop_front()?
+                };
+                self.in_driver[index] = false;
+                self.frames_done += 1;
+                self.elapsed += self.frame_ms;
+                if matches!(self.release_wave.as_ref(), Some((after, _)) if *after == self.frames_done)
+                {
+                    let (_, pending) = self.release_wave.take().expect("wave matched");
+                    let queues = self.indexed_frames.get_or_insert_with(|| {
+                        (0..BUF_COUNT).map(|_| VecDeque::new()).collect()
+                    });
+                    for (queued_index, pending_frame) in pending {
+                        queues[queued_index].push_back(pending_frame);
+                    }
+                }
+                let valid = frame.data.len().min(out.len());
+                out[..valid].copy_from_slice(&frame.data[..valid]);
+                if self.stop_on_frame == Some(self.frames_done) {
+                    self.stop.store(true, Ordering::SeqCst);
+                }
+                if self.cancel_on_frame == Some(self.frames_done) {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                Some(frame.reported.unwrap_or(frame.data.len()))
+            }
+
+            fn sleep(&mut self, duration: Duration) {
+                self.calls.push("sleep".into());
+                self.elapsed += duration.as_millis() as u32;
+                self.max_sleeps = self.max_sleeps.saturating_sub(1);
+                assert!(self.max_sleeps > 0, "capture loop failed to terminate");
+            }
+
+            fn elapsed_ms(&mut self) -> u32 {
+                self.elapsed
+            }
+        }
+
+        struct FakeRun {
+            result: std::result::Result<(), WinmmSessionError>,
+            stop: bool,
+            cancel: bool,
+            vad_done: bool,
+            elapsed: u32,
+            samples: Vec<i16>,
+            calls: Vec<String>,
+            submissions: usize,
+            frames_done: usize,
+            format: WaveFormatEx,
+        }
+
+        fn run_fake(
+            fake: &mut FakeWinmm,
+            vad_auto: bool,
+            vad_silence_ms: u32,
+            max_ms: u32,
+        ) -> FakeRun {
+            let stop = fake.stop.clone();
+            let cancel = fake.cancel.clone();
+            let vad_done = Arc::new(AtomicBool::new(false));
+            let level = Arc::new(AtomicU32::new(0));
+            let elapsed = Arc::new(AtomicU32::new(0));
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            let result = record_capture(
+                fake,
+                &stop,
+                &cancel,
+                &vad_done,
+                &level,
+                &elapsed,
+                &samples,
+                vad_auto,
+                vad_silence_ms,
+                max_ms,
+            );
+            let samples = std::mem::take(&mut *samples.lock().unwrap());
+            FakeRun {
+                result,
+                stop: stop.load(Ordering::SeqCst),
+                cancel: cancel.load(Ordering::SeqCst),
+                vad_done: vad_done.load(Ordering::SeqCst),
+                elapsed: elapsed.load(Ordering::SeqCst),
+                samples,
+                calls: fake.calls.clone(),
+                submissions: fake.submissions,
+                frames_done: fake.frames_done,
+                format: fake.format_seen.expect("open called"),
+            }
+        }
+
+        #[test]
+        fn wavehdr_abi_and_format_are_preserved() {
+            let format = WaveFormatEx::pcm16_mono();
+            assert_eq!(format.w_format_tag, WAVE_FORMAT_PCM);
+            assert_eq!(format.n_channels, 1);
+            assert_eq!(format.n_samples_per_sec, 16_000);
+            assert_eq!(format.n_avg_bytes_per_sec, 32_000);
+            assert_eq!(format.n_block_align, 2);
+            assert_eq!(format.w_bits_per_sample, 16);
+            assert_eq!(format.cb_size, 0);
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert_eq!(std::mem::size_of::<WaveHdr>(), 48);
+                assert_eq!(std::mem::align_of::<WaveHdr>(), 8);
+                assert_eq!(std::mem::offset_of!(WaveHdr, lp_data), 0);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_buffer_length), 8);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_bytes_recorded), 12);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_user), 16);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_flags), 24);
+                assert_eq!(std::mem::offset_of!(WaveHdr, dw_loops), 28);
+                assert_eq!(std::mem::offset_of!(WaveHdr, lp_next), 32);
+                assert_eq!(std::mem::offset_of!(WaveHdr, reserved), 40);
+            }
+        }
+
+        #[test]
+        fn win_p1_15_vad_fake_driver_contract_captures_13600_samples_in_20_submissions() {
+            let mut frames = vec![Frame::pcm(1200, 800); 5];
+            frames.extend((0..12).map(|_| Frame::pcm(0, 800)));
+            let mut fake = FakeWinmm::new(frames);
+            let run = run_fake(&mut fake, true, 600, 30_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.format, WaveFormatEx::pcm16_mono());
+            assert_eq!(run.samples.len(), 13_600);
+            assert!(run.samples[..4000].iter().all(|&s| s == 1200));
+            assert!(run.samples[4000..].iter().all(|&s| s == 0));
+            assert_eq!(run.frames_done, 17);
+            assert_eq!(run.submissions, 20, "4 initial + 16 requeues, trigger buffer not requeued");
+            assert!(run.vad_done);
+            assert!(run.stop);
+            assert_eq!(run.calls.iter().filter(|c| *c == "reset").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+            for idx in 0..BUF_COUNT {
+                assert_eq!(
+                    run.calls.iter().filter(|c| *c == &format!("unprepare[{idx}]")).count(),
+                    1
+                );
+            }
+            let reset_pos = run.calls.iter().position(|c| c == "reset").unwrap();
+            let unprepare_first = run
+                .calls
+                .iter()
+                .position(|c| c == "unprepare[0]")
+                .unwrap();
+            let close_pos = run.calls.iter().position(|c| c == "close").unwrap();
+            assert!(reset_pos < unprepare_first && unprepare_first < close_pos);
+        }
+
+        #[test]
+        fn win_p1_15_startup_failures_report_first_error_and_clean_partial_init() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_open = Some(10);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInOpen", 10));
+            assert_eq!(run.calls, ["open"]);
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_prepare = Some((2, 11));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInPrepareHeader[2]", 11));
+            assert_eq!(run.submissions, 2);
+            assert_eq!(
+                run.calls,
+                [
+                    "open",
+                    "prepare[0]",
+                    "add[0]",
+                    "prepare[1]",
+                    "add[1]",
+                    "prepare[2]",
+                    "reset",
+                    "unprepare[0]",
+                    "unprepare[1]",
+                    "close"
+                ]
+            );
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_add_at = Some((2, 12));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[1]", 12));
+            assert_eq!(run.submissions, 1);
+            assert!(!run.calls.contains(&"start".to_string()));
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert!(run.calls.contains(&"unprepare[1]".to_string()));
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.fail_start = Some(13);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInStart", 13));
+            assert_eq!(run.submissions, 4);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+        }
+
+        #[test]
+        fn win_p1_15_requeue_failure_preserves_first_error_and_cleanup_failures_follow() {
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.fail_add_at = Some((5, 33));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[0]", 33));
+            assert_eq!(run.samples.len(), 800);
+            assert_eq!(run.frames_done, 1);
+            assert_eq!(run.submissions, 4);
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.fail_add_at = Some((5, 33));
+            fake.fail_reset = Some(21);
+            fake.fail_close = Some(22);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInAddBuffer[0]", 33));
+            assert_eq!(
+                error.additional,
+                vec![failure("waveInReset", 21), failure("waveInClose", 22)]
+            );
+            assert_eq!(
+                run.calls.iter().filter(|c| c.starts_with("unprepare")).count(),
+                0,
+                "reset failure means buffers may still be owned by WinMM"
+            );
+        }
+
+        #[test]
+        fn win_p1_15_cleanup_failures_are_reported_and_unprepare_attempts_continue() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.stop.store(true, Ordering::SeqCst);
+            fake.fail_reset = Some(21);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInReset", 21));
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 0);
+
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.stop.store(true, Ordering::SeqCst);
+            fake.fail_unprepare = Some((1, 31));
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            let error = run.result.unwrap_err();
+            assert_eq!(error.first, failure("waveInUnprepareHeader[1]", 31));
+            assert_eq!(
+                run.calls
+                    .iter()
+                    .filter(|c| c.starts_with("unprepare"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                [
+                    "unprepare[0]",
+                    "unprepare[1]",
+                    "unprepare[2]",
+                    "unprepare[3]"
+                ]
+            );
+            assert_eq!(run.calls.last().map(String::as_str), Some("close"));
+        }
+
+        #[test]
+        fn win_p1_15_cancel_stop_odd_lengths_max_duration_and_vad_disabled() {
+            let mut fake = FakeWinmm::new(vec![Frame::pcm(1200, 800); 6]);
+            fake.cancel_on_frame = Some(2);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples, vec![1200; 800], "canceled in-flight chunk not retained");
+            assert_eq!(run.submissions, 5, "first frame requeued, canceled frame not");
+            assert!(run.cancel);
+            assert!(run.calls.contains(&"reset".to_string()));
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+
+            let odd = Frame {
+                data: vec![0x34, 0x12, 0x7f],
+                reported: None,
+            };
+            let mut data = Vec::with_capacity(BUF_BYTES);
+            for _ in 0..(BUF_BYTES / 2) {
+                data.extend_from_slice(&4660i16.to_le_bytes());
+            }
+            let oversized = Frame {
+                data,
+                reported: Some(99_999),
+            };
+            let mut fake = FakeWinmm::new(vec![odd, oversized]);
+            fake.stop_on_frame = Some(2);
+            let run = run_fake(&mut fake, true, 600, 5_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 801);
+            assert!(run.samples.iter().all(|&sample| sample == 4660));
+
+            let mut fake = FakeWinmm::new((0..40).map(|_| Frame::pcm(1200, 800)).collect());
+            let run = run_fake(&mut fake, true, 600, 200);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 3200);
+            assert_eq!(run.submissions, 7);
+            assert_eq!(run.elapsed, 200);
+            assert!(run.vad_done);
+            assert!(run.stop);
+
+            let mut fake = FakeWinmm::new(vec![
+                Frame::pcm(1200, 800);
+                5
+            ]
+            .into_iter()
+            .chain((0..15).map(|_| Frame::pcm(0, 800)))
+            .collect());
+            fake.stop_on_frame = Some(20);
+            let run = run_fake(&mut fake, false, 600, 30_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert_eq!(run.samples.len(), 16_000);
+            assert!(!run.vad_done, "manual mode must ignore trailing silence");
+            assert!(run.stop);
+            assert_eq!(run.submissions, 23);
+        }
+
+        #[test]
+        fn win_p1_15_completed_buffers_are_consumed_in_fifo_order_across_ring_wrap() {
+            let mut fake = FakeWinmm::new(vec![]);
+            fake.schedule_indexed(0, Frame::pcm(111, 10));
+            fake.schedule_indexed(1, Frame::pcm(222, 10));
+            fake.schedule_wave_after(
+                2,
+                vec![
+                    (2, Frame::pcm(333, 10)),
+                    (3, Frame::pcm(444, 10)),
+                    (0, Frame::pcm(555, 10)),
+                    (1, Frame::pcm(666, 10)),
+                ],
+            );
+            fake.stop_on_frame = Some(6);
+            let run = run_fake(&mut fake, false, 600, 60_000);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            let chunks: Vec<Vec<i16>> = run.samples.chunks_exact(10).map(|chunk| chunk.to_vec()).collect();
+            assert_eq!(chunks.len(), 6, "{:?}", run.samples);
+            for (chunk, expected) in chunks.iter().zip([111, 222, 333, 444, 555, 666]) {
+                assert!(chunk.iter().all(|&sample| sample == expected), "{chunks:?}");
+            }
+        }
+
+        #[test]
+        fn win_p1_15_no_completed_buffers_reaches_max_duration_and_releases_cleanly() {
+            let mut fake = FakeWinmm::new(vec![]);
+            let run = run_fake(&mut fake, true, 600, 48);
+            assert!(run.result.is_ok(), "{:?}", run.result);
+            assert!(run.samples.is_empty());
+            assert_eq!(run.submissions, 4);
+            assert_eq!(run.elapsed, 48);
+            assert!(run.vad_done);
+            assert!(run.stop);
+            assert_eq!(run.calls.iter().filter(|c| *c == "reset").count(), 1);
+            assert_eq!(run.calls.iter().filter(|c| c.starts_with("unprepare")).count(), 4);
+            assert_eq!(run.calls.iter().filter(|c| *c == "close").count(), 1);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod platform_capture {
     use super::*;
@@ -2131,35 +2917,12 @@ exit 1
 #[cfg(windows)]
 mod platform_capture {
     use super::*;
+    use super::winmm_capture::{
+        BUF_BYTES, BUF_COUNT, CALLBACK_NULL, WAVE_MAPPER, WaveFormatEx, WaveHdr, WHDR_DONE,
+        WinmmDriver,
+    };
+    use std::cell::UnsafeCell;
     use std::ffi::c_void;
-
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
-    const WHDR_DONE: u32 = 0x0000_0001;
-    const CALLBACK_NULL: u32 = 0;
-
-    #[repr(C)]
-    struct WaveFormatEx {
-        w_format_tag: u16,
-        n_channels: u16,
-        n_samples_per_sec: u32,
-        n_avg_bytes_per_sec: u32,
-        n_block_align: u16,
-        w_bits_per_sample: u16,
-        cb_size: u16,
-    }
-
-    #[repr(C)]
-    struct WaveHdr {
-        lp_data: *mut u8,
-        dw_buffer_length: u32,
-        dw_bytes_recorded: u32,
-        dw_user: usize,
-        dw_flags: u32,
-        dw_loops: u32,
-        lp_next: *mut WaveHdr,
-        reserved: usize,
-    }
 
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -2193,137 +2956,245 @@ mod platform_capture {
         "Windows 未检测到可用麦克风输入设备（waveInGetNumDevs = 0）。请检查系统声音输入设置，或使用 `/voice <音频路径>` 转写本地文件。".into()
     }
 
+    struct RealWinmm {
+        hwi: *mut c_void,
+        backing: Option<Vec<Box<UnsafeCell<[u8; BUF_BYTES]>>>>,
+        hdrs: Option<Vec<Box<UnsafeCell<WaveHdr>>>>,
+        hdr_size: u32,
+        opened: bool,
+        prepared: usize,
+        any_added: bool,
+        reset_ok: bool,
+        closed: bool,
+        started: Option<Instant>,
+    }
+
+    impl RealWinmm {
+        fn new() -> Self {
+            let backing: Vec<Box<UnsafeCell<[u8; BUF_BYTES]>>> = (0..BUF_COUNT)
+                .map(|_| Box::new(UnsafeCell::new([0u8; BUF_BYTES])))
+                .collect();
+            let hdrs = backing
+                .iter()
+                .map(|buffer| {
+                    Box::new(UnsafeCell::new(WaveHdr {
+                        lp_data: buffer.get().cast::<u8>(),
+                        dw_buffer_length: BUF_BYTES as u32,
+                        dw_bytes_recorded: AtomicU32::new(0),
+                        dw_user: 0,
+                        dw_flags: AtomicU32::new(0),
+                        dw_loops: 0,
+                        lp_next: std::ptr::null_mut(),
+                        reserved: 0,
+                    }))
+                })
+                .collect();
+            Self {
+                hwi: std::ptr::null_mut(),
+                backing: Some(backing),
+                hdrs: Some(hdrs),
+                hdr_size: std::mem::size_of::<WaveHdr>() as u32,
+                opened: false,
+                prepared: 0,
+                any_added: false,
+                reset_ok: false,
+                closed: false,
+                started: None,
+            }
+        }
+
+        // The driver owns the headers while buffers are queued; hand it raw pointers
+        // only after clearing completion fields through atomics, never a live &mut.
+        fn hdr_ptr(&self, index: usize) -> *mut WaveHdr {
+            self.hdrs
+                .as_ref()
+                .map(|headers| headers[index].get())
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+
+    impl WinmmDriver for RealWinmm {
+        fn open(&mut self, format: &WaveFormatEx) -> std::result::Result<(), u32> {
+            let mut hwi: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                waveInOpen(
+                    &mut hwi,
+                    WAVE_MAPPER,
+                    format as *const WaveFormatEx,
+                    0,
+                    0,
+                    CALLBACK_NULL,
+                )
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+            if hwi.is_null() {
+                return Err(0);
+            }
+            self.hwi = hwi;
+            self.opened = true;
+            Ok(())
+        }
+
+        fn prepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            let rc = unsafe { waveInPrepareHeader(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.prepared += 1;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn add_buffer(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            if header.is_null() {
+                return Err(0);
+            }
+            unsafe {
+                (*header).dw_bytes_recorded.store(0, Ordering::Release);
+                let flags = (*header).dw_flags.load(Ordering::Acquire);
+                (*header).dw_flags.store(flags & !WHDR_DONE, Ordering::Release);
+            }
+            let rc = unsafe { waveInAddBuffer(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.any_added = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn start(&mut self) -> std::result::Result<(), u32> {
+            let rc = unsafe { waveInStart(self.hwi) };
+            if rc == 0 {
+                self.started = Some(Instant::now());
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn reset(&mut self) -> std::result::Result<(), u32> {
+            let rc = unsafe { waveInReset(self.hwi) };
+            if rc == 0 {
+                self.reset_ok = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn unprepare(&mut self, index: usize) -> std::result::Result<(), u32> {
+            let header = self.hdr_ptr(index);
+            let rc = unsafe { waveInUnprepareHeader(self.hwi, header, self.hdr_size) };
+            if rc == 0 {
+                self.prepared = self.prepared.saturating_sub(1);
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn close(&mut self) -> std::result::Result<(), u32> {
+            if self.hwi.is_null() {
+                self.closed = true;
+                return Ok(());
+            }
+            let rc = unsafe { waveInClose(self.hwi) };
+            if rc == 0 {
+                self.hwi = std::ptr::null_mut();
+                self.closed = true;
+                Ok(())
+            } else {
+                Err(rc)
+            }
+        }
+
+        fn completed(&mut self, index: usize, out: &mut [u8]) -> Option<usize> {
+            if self.hwi.is_null() || index >= BUF_COUNT {
+                return None;
+            }
+            let headers = self.hdrs.as_ref()?;
+            let header = headers[index].get();
+            if unsafe { (*header).dw_flags.load(Ordering::Acquire) } & WHDR_DONE == 0 {
+                return None;
+            }
+            let recorded =
+                unsafe { (*header).dw_bytes_recorded.load(Ordering::Acquire) } as usize;
+            let valid = recorded.min(BUF_BYTES).min(out.len());
+            let backing = self.backing.as_ref()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    backing[index].get().cast::<u8>(),
+                    out.as_mut_ptr(),
+                    valid,
+                );
+            }
+            Some(recorded)
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            std::thread::sleep(duration);
+        }
+
+        fn elapsed_ms(&mut self) -> u32 {
+            self.started
+                .map(|started| started.elapsed().as_millis() as u32)
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for RealWinmm {
+        fn drop(&mut self) {
+            // If WinMM never released the headers, freeing their memory could let the
+            // driver write into freed buffers. Leak the allocations deliberately.
+            let safe_to_free = !self.opened
+                || (self.closed
+                    && self.prepared == 0
+                    && (!self.any_added || self.reset_ok));
+            if !safe_to_free {
+                if let Some(headers) = self.hdrs.take() {
+                    std::mem::forget(headers);
+                }
+                if let Some(backing) = self.backing.take() {
+                    std::mem::forget(backing);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         _backend: &str,
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
-            level_milli: Arc<AtomicU32>,
+        level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
         vad_auto: bool,
         vad_silence_ms: u32,
         max_ms: u32,
     ) -> Result<()> {
-        let fmt = WaveFormatEx {
-            w_format_tag: WAVE_FORMAT_PCM,
-            n_channels: CHANNELS,
-            n_samples_per_sec: SAMPLE_RATE,
-            n_avg_bytes_per_sec: SAMPLE_RATE * u32::from(CHANNELS) * 2,
-            n_block_align: CHANNELS * 2,
-            w_bits_per_sample: BITS_PER_SAMPLE,
-            cb_size: 0,
-        };
-        let mut hwi: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
-        if rc != 0 || hwi.is_null() {
-            return Err(format!(
-                "无法打开 Windows 麦克风（winmm 错误码 {rc}），请检查系统麦克风权限。"
-            )
-            .into());
-        }
-
-        // 4 rotating 50ms buffers = 800 samples = 1600 bytes each
-        const BUF_COUNT: usize = 4;
-        const BUF_BYTES: usize = 1600;
-        let mut backing: Vec<Box<[u8; BUF_BYTES]>> =
-            (0..BUF_COUNT).map(|_| Box::new([0u8; BUF_BYTES])).collect();
-        let mut hdrs: Vec<Box<WaveHdr>> = backing
-            .iter_mut()
-            .map(|b| {
-                Box::new(WaveHdr {
-                    lp_data: b.as_mut_ptr(),
-                    dw_buffer_length: BUF_BYTES as u32,
-                    dw_bytes_recorded: 0,
-                    dw_user: 0,
-                    dw_flags: 0,
-                    dw_loops: 0,
-                    lp_next: std::ptr::null_mut(),
-                    reserved: 0,
-                })
-            })
-            .collect();
-
-        let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-        for h in &mut hdrs {
-            unsafe {
-                let _ = waveInPrepareHeader(hwi, h.as_mut(), hdr_size);
-                let _ = waveInAddBuffer(hwi, h.as_mut(), hdr_size);
-            }
-        }
-        let start_rc = unsafe { waveInStart(hwi) };
-        if start_rc != 0 {
-            unsafe {
-                let _ = waveInReset(hwi);
-                for h in &mut hdrs {
-                    let _ = waveInUnprepareHeader(hwi, h.as_mut(), hdr_size);
-                }
-                let _ = waveInClose(hwi);
-            }
-            return Err(format!("启动 Windows 麦克风失败（错误码 {start_rc}）。").into());
-        }
-
-        let started = Instant::now();
-        let mut vad = VadTracker::new(vad_auto, vad_silence_ms);
-
-        'outer: loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let ms = started.elapsed().as_millis() as u32;
-            elapsed_ms.store(ms, Ordering::Relaxed);
-            if ms >= max_ms {
-                vad_done.store(true, Ordering::Relaxed);
-                stop_flag.store(true, Ordering::SeqCst);
-                break;
-            }
-            let mut processed_any = false;
-            for (idx, h) in hdrs.iter_mut().enumerate() {
-                if (h.dw_flags & WHDR_DONE) != 0 {
-                    processed_any = true;
-                    let n = (h.dw_bytes_recorded as usize).min(BUF_BYTES);
-                    let raw = &backing[idx][..n];
-                    let mut chunk = Vec::with_capacity(n / 2);
-                    for pair in raw.chunks_exact(2) {
-                        chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
-                    }
-                    let (rms, trigger) = vad.push(&chunk);
-                    level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
-                    if !cancel_flag.load(Ordering::Relaxed)
-                        && let Ok(mut guard) = samples.lock()
-                    {
-                        guard.extend_from_slice(&chunk);
-                    }
-                    h.dw_bytes_recorded = 0;
-                    h.dw_flags &= !WHDR_DONE;
-                    unsafe {
-                        let _ = waveInAddBuffer(hwi, h.as_mut(), hdr_size);
-                    }
-                    if trigger {
-                        vad_done.store(true, Ordering::Relaxed);
-                        stop_flag.store(true, Ordering::SeqCst);
-                        break 'outer;
-                    }
-                }
-            }
-            if !processed_any {
-                std::thread::sleep(Duration::from_millis(12));
-            }
-        }
-
-        unsafe {
-            let _ = waveInReset(hwi);
-            for h in &mut hdrs {
-                let _ = waveInUnprepareHeader(hwi, h.as_mut(), hdr_size);
-            }
-            let _ = waveInClose(hwi);
-        }
-        Ok(())
+        let mut driver = RealWinmm::new();
+        winmm_capture::record_capture(
+            &mut driver,
+            &stop_flag,
+            &cancel_flag,
+            &vad_done,
+            &level_milli,
+            &elapsed_ms,
+            &samples,
+            vad_auto,
+            vad_silence_ms,
+            max_ms,
+        )
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
 }
-
-// ============================================================================
 // Stage 4 & 5: Multi-Backend Multilingual STT, Hallucination Guard & Polish
 // ============================================================================
 
@@ -2496,6 +3367,323 @@ fn runtime_archive_for_host() -> Option<(&'static str, &'static str)> {
     )))]
     {
         None
+    }
+}
+
+/// Shared launch-path planning for Sherpa's C++ entry points. On Windows the
+/// runtime's `main(argv)` receives ANSI arguments, so every model/tokens/WAV
+/// argument must be ASCII while the child working directory keeps the native
+/// Unicode path (CreateProcessW current_dir). No 8.3 short names are consulted.
+pub(crate) mod sherpa_launch {
+    use std::path::{Component, Path, PathBuf};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct SherpaLaunchPlan {
+        pub cwd: PathBuf,
+        pub relative: Vec<String>,
+    }
+
+    pub(crate) fn resolve_native_path(path: &Path) -> std::result::Result<PathBuf, String> {
+        let absolute = std::path::absolute(path)
+            .map_err(|error| format!("无法解析绝对路径 {}：{error}", path.display()))?;
+        if !cfg!(windows) {
+            return Ok(absolute);
+        }
+        let mut clean: Vec<Component<'_>> = Vec::new();
+        for component in absolute.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(clean.last(), Some(Component::Normal(_))) {
+                        clean.pop();
+                    } else if !matches!(
+                        clean.last(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    ) {
+                        clean.push(component);
+                    }
+                }
+                _ => clean.push(component),
+            }
+        }
+        let mut resolved = PathBuf::new();
+        for component in clean {
+            resolved.push(component.as_os_str());
+        }
+        Ok(resolved)
+    }
+
+    fn relative_ascii(from: &Path, to: &Path) -> Option<String> {
+        let from_components: Vec<Component<'_>> = from.components().collect();
+        let to_components: Vec<Component<'_>> = to.components().collect();
+        let mut common = 0;
+        while common < from_components.len()
+            && common < to_components.len()
+            && from_components[common] == to_components[common]
+        {
+            common += 1;
+        }
+        if common == 0 {
+            return None;
+        }
+        // Moving up from the working directory only needs `..`; the skipped
+        // directory names may be Unicode because they never enter argv.
+        for component in &from_components[common..] {
+            if !matches!(component, Component::Normal(_)) {
+                return None;
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for _ in &from_components[common..] {
+            parts.push("..".into());
+        }
+        for component in &to_components[common..] {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let text = name.to_str()?;
+            if text.is_empty() || !text.is_ascii() {
+                return None;
+            }
+            parts.push(text.to_owned());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    }
+
+    fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+        let first = paths.first()?;
+        let mut common: Vec<Component<'_>> = first.components().collect();
+        for path in &paths[1..] {
+            let components: Vec<Component<'_>> = path.components().collect();
+            let mut same = 0;
+            while same < common.len()
+                && same < components.len()
+                && common[same] == components[same]
+            {
+                same += 1;
+            }
+            common.truncate(same);
+        }
+        if common.is_empty() {
+            return None;
+        }
+        let mut ancestor = PathBuf::new();
+        for component in common {
+            ancestor.push(component.as_os_str());
+        }
+        Some(ancestor)
+    }
+
+    fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    pub(crate) fn plan_sherpa_launch(
+        targets: &[&Path],
+        extra_cwd_candidates: &[&Path],
+    ) -> std::result::Result<SherpaLaunchPlan, String> {
+        if targets.is_empty() {
+            return Err("原生语音引擎启动计划缺少文件参数".into());
+        }
+        let resolved = targets
+            .iter()
+            .map(|path| resolve_native_path(path))
+            .collect::<std::result::Result<Vec<PathBuf>, String>>()?;
+        let mut candidates = Vec::new();
+        for target in &resolved {
+            if let Some(parent) = target.parent() {
+                push_unique(&mut candidates, parent.to_path_buf());
+            }
+        }
+        for extra in extra_cwd_candidates {
+            push_unique(&mut candidates, resolve_native_path(extra)?);
+        }
+        if let Some(ancestor) = common_ancestor(&resolved) {
+            push_unique(&mut candidates, ancestor);
+        }
+        let mut rejected = Vec::new();
+        for candidate in candidates {
+            if !candidate.is_dir() {
+                rejected.push(format!("{}（不是目录）", candidate.display()));
+                continue;
+            }
+            let mut relative = Vec::with_capacity(resolved.len());
+            let mut ok = true;
+            for target in &resolved {
+                match relative_ascii(&candidate, target) {
+                    Some(path) => relative.push(path),
+                    None => {
+                        rejected.push(format!(
+                            "{} 相对 {} 含非 ASCII 分量或不在同一根目录",
+                            target.display(),
+                            candidate.display()
+                        ));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(SherpaLaunchPlan {
+                    cwd: candidate,
+                    relative,
+                });
+            }
+        }
+        Err(format!(
+            "无法为原生语音引擎构造纯 ASCII 相对参数路径（不依赖 8.3 短名或 ANSI 转换）：{}",
+            rejected.join("; ")
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn test_root(tag: &str) -> PathBuf {
+            let root = std::env::temp_dir().join(format!(
+                "lyon-sherpa-plan-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        }
+
+        #[test]
+        fn win_p1_16_planner_uses_unicode_cwd_and_ascii_relative_paths() {
+            let root = test_root("unicode");
+            let voice = root.join("张三 with space").join("voice");
+            let model_dir = voice.join("models").join("sensevoice-small");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            let model = model_dir.join("model.int8.onnx");
+            let tokens = model_dir.join("tokens.txt");
+            let wav = voice.join(".lyon-recording-1.wav");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&tokens, b"t").unwrap();
+            std::fs::write(&wav, b"w").unwrap();
+
+            let plan = plan_sherpa_launch(&[&model, &tokens, &wav], &[]).unwrap();
+            assert!(plan.cwd.ends_with("sensevoice-small"));
+            assert!(plan.cwd.to_string_lossy().contains("张三 with space"));
+            assert_eq!(
+                plan.relative,
+                [
+                    "model.int8.onnx".to_owned(),
+                    "tokens.txt".to_owned(),
+                    "../../.lyon-recording-1.wav".to_owned()
+                ]
+            );
+            assert!(plan.relative.iter().all(|arg| arg.is_ascii()));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn win_p1_16_planner_fails_explicitly_when_both_roots_need_non_ascii_names() {
+            let root = test_root("nonascii");
+            let model_dir = root.join("模型目录");
+            let wav_dir = root.join("临时目录");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::create_dir_all(&wav_dir).unwrap();
+            let model = model_dir.join("model.int8.onnx");
+            let wav = wav_dir.join("record.wav");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&wav, b"w").unwrap();
+
+            let error = plan_sherpa_launch(&[&model, &wav], &[]).unwrap_err();
+            assert!(error.contains("ASCII"), "{error}");
+            assert!(error.contains("8.3"), "{error}");
+            assert!(error.contains("ANSI"), "{error}");
+
+            // A writable private directory inside the model dir would still work:
+            // moving up out of a Unicode cwd only needs `..`.
+            let local_wav = root.join("临时目录").join("记录.wav");
+            assert!(plan_sherpa_launch(&[&model, &local_wav], &[]).is_err());
+            let inside = model_dir.join("record.wav");
+            std::fs::write(&inside, b"w").unwrap();
+            let plan = plan_sherpa_launch(&[&model, &inside], &[]).unwrap();
+            assert_eq!(plan.cwd, model_dir);
+            assert_eq!(plan.relative, ["model.int8.onnx", "record.wav"]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn win_p1_16_relative_paths_resolve_before_planning() {
+            let root = test_root("relative");
+            let model_dir = root.join("models").join("sensevoice-small");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            let model = model_dir.join("model.onnx");
+            let tokens = model_dir.join("tokens.txt");
+            std::fs::write(&model, b"m").unwrap();
+            std::fs::write(&tokens, b"t").unwrap();
+
+            let resolved = resolve_native_path(Path::new("some/../relative/model.onnx")).unwrap();
+            assert!(resolved.is_absolute());
+            #[cfg(windows)]
+            assert_eq!(
+                resolved,
+                std::env::current_dir().unwrap().join("relative/model.onnx")
+            );
+            #[cfg(not(windows))]
+            assert_eq!(
+                resolved,
+                std::path::absolute(Path::new("some/../relative/model.onnx")).unwrap()
+            );
+
+            #[cfg(windows)]
+            {
+                let cwd = std::env::current_dir().unwrap();
+                let depth = cwd
+                    .components()
+                    .filter(|component| matches!(component, Component::Normal(_)))
+                    .count();
+                let mut relative = PathBuf::new();
+                for _ in 0..depth {
+                    relative.push("..");
+                }
+                let absolute_model = std::path::absolute(&model).unwrap();
+                let stripped = absolute_model.strip_prefix("/").unwrap();
+                relative.push(stripped);
+                let plan = plan_sherpa_launch(&[&relative, &tokens], &[]).unwrap();
+                assert_eq!(plan.cwd, model_dir);
+                assert_eq!(plan.relative, ["model.onnx", "tokens.txt"]);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn win_p1_16_unix_resolve_preserves_symlink_parent_component() {
+            let root = test_root("symlink");
+            let actual = root.join("actual");
+            let selected = root.join("selected");
+            std::fs::create_dir_all(actual.join("deep")).unwrap();
+            std::fs::create_dir_all(&selected).unwrap();
+            let validated = actual.join("model.onnx");
+            let shadow = selected.join("model.onnx");
+            std::fs::write(&validated, b"validated-model").unwrap();
+            std::fs::write(&shadow, b"shadow-model").unwrap();
+            std::os::unix::fs::symlink(actual.join("deep"), selected.join("link")).unwrap();
+
+            let path = selected.join("link").join("..").join("model.onnx");
+            let resolved = resolve_native_path(&path).unwrap();
+            assert!(resolved.is_absolute());
+            assert_eq!(resolved, std::path::absolute(&path).unwrap());
+            assert!(
+                resolved.to_string_lossy().contains("link/.."),
+                "lexical parent collapse would bypass the symlink: {}",
+                resolved.display()
+            );
+            assert_ne!(resolved, shadow, "the shadow model must not be selected");
+            assert_eq!(std::fs::read(&resolved).unwrap(), b"validated-model");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
@@ -4681,7 +5869,8 @@ pub fn strip_sensevoice_tags(raw: &str) -> String {
 /// (0600) at creation, independent of the umask.
 pub(crate) struct TempRecording {
     path: std::path::PathBuf,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
+    deleted: bool,
 }
 
 impl TempRecording {
@@ -4705,7 +5894,13 @@ impl TempRecording {
                 options.mode(0o600);
             }
             match options.open(&path) {
-                Ok(file) => return Ok(Self { path, file }),
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        deleted: false,
+                    })
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -4718,7 +5913,31 @@ impl TempRecording {
 
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
-        self.file.write_all(bytes)
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("recording already closed"))?
+            .write_all(bytes)
+    }
+
+    fn close(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            drop(file);
+        }
+        Ok(())
+    }
+
+    /// Closes the writer, then removes the scratch file with bounded retries for
+    /// transient Windows sharing violations. Returns the last error instead of
+    /// silently ignoring a failed cleanup.
+    fn delete(&mut self) -> std::io::Result<()> {
+        if self.deleted {
+            return Ok(());
+        }
+        let result = self.close().and_then(|()| remove_recording_file(&self.path));
+        self.deleted = true;
+        result
     }
 
     fn path(&self) -> &Path {
@@ -4728,7 +5947,279 @@ impl TempRecording {
 
 impl Drop for TempRecording {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Err(error) = self.delete() {
+            eprintln!(
+                "warning: failed to remove temporary recording {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn remove_recording_file(path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..40 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(32)
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                last = Some(error);
+                if attempt + 1 < 40 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("recording removal failed")))
+}
+
+fn native_recording_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(root) = voice_data_dir_checked() {
+        dirs.push(root);
+    }
+    let temp = std::env::temp_dir();
+    if !dirs.contains(&temp) {
+        dirs.push(temp);
+    }
+    dirs
+}
+
+/// Writes `audio_bytes` into a private recording inside the first usable
+/// candidate directory. A read-only or unusable preferred root falls through to
+/// the next candidate; every failed candidate's scratch file is removed by its
+/// guard before moving on.
+fn create_private_recording(
+    audio_bytes: &[u8],
+    candidate_dirs: &[PathBuf],
+) -> Result<TempRecording> {
+    let mut last_error: Option<String> = None;
+    for candidate in candidate_dirs {
+        let dir = match sherpa_launch::resolve_native_path(candidate) {
+            Ok(dir) => dir,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            last_error = Some(format!(
+                "无法创建录音临时文件：无法准备目录 {}：{error}",
+                dir.display()
+            ));
+            continue;
+        }
+        if !dir.is_dir() {
+            last_error = Some(format!(
+                "无法创建录音临时文件：{} 不是目录",
+                dir.display()
+            ));
+            continue;
+        }
+        let mut guard = match TempRecording::create(&dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                last_error = Some(format!("无法创建录音临时文件：{error}"));
+                continue;
+            }
+        };
+        if let Err(error) = guard.write(audio_bytes) {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        if let Err(error) = guard.close() {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        return Ok(guard);
+    }
+    Err(last_error
+        .unwrap_or_else(|| "无法创建录音临时文件：无可用的临时目录".into())
+        .into())
+}
+
+#[cfg(any(windows, test))]
+fn create_recording_with_plan_in(
+    audio_bytes: &[u8],
+    model_files: &[PathBuf],
+    candidate_dirs: &[PathBuf],
+) -> std::result::Result<(TempRecording, sherpa_launch::SherpaLaunchPlan), String> {
+    if model_files.is_empty() {
+        return Err("原生语音模型缺少文件路径".into());
+    }
+    let mut last_error: Option<String> = None;
+    for candidate in candidate_dirs {
+        let dir = match sherpa_launch::resolve_native_path(candidate) {
+            Ok(dir) => dir,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            last_error = Some(format!(
+                "无法创建录音临时文件：无法准备目录 {}：{error}",
+                dir.display()
+            ));
+            continue;
+        }
+        if !dir.is_dir() {
+            last_error = Some(format!(
+                "无法创建录音临时文件：{} 不是目录",
+                dir.display()
+            ));
+            continue;
+        }
+        let mut guard = match TempRecording::create(&dir) {
+            Ok(guard) => guard,
+            Err(error) => {
+                last_error = Some(format!("无法创建录音临时文件：{error}"));
+                continue;
+            }
+        };
+        if let Err(error) = guard.write(audio_bytes) {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        if let Err(error) = guard.close() {
+            last_error = Some(format!("无法写入录音临时文件：{error}"));
+            continue;
+        }
+        let wav_path = match sherpa_launch::resolve_native_path(guard.path()) {
+            Ok(path) => path,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let mut targets: Vec<&Path> = model_files.iter().map(PathBuf::as_path).collect();
+        targets.push(&wav_path);
+        match sherpa_launch::plan_sherpa_launch(&targets, &[]) {
+            Ok(plan) => return Ok((guard, plan)),
+            Err(error) => {
+                last_error = Some(error);
+                drop(guard);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "无法创建录音临时文件：无可用的临时目录".into()))
+}
+
+struct NativeDecoderGuard {
+    child: Option<tokio::process::Child>,
+    recording: Option<TempRecording>,
+}
+
+impl Drop for NativeDecoderGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Err(error) = child.start_kill() {
+                eprintln!("warning: failed to kill native decoder child: {error}");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(None) => {
+                        eprintln!("warning: native decoder child did not exit after kill");
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("warning: native decoder child wait failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut recording) = self.recording.take() {
+            if let Err(error) = recording.delete() {
+                eprintln!(
+                    "warning: failed to remove temporary recording {}: {error}",
+                    recording.path().display()
+                );
+            }
+        }
+    }
+}
+
+async fn run_native_decoder(
+    mut cmd: tokio::process::Command,
+    recording: TempRecording,
+) -> std::result::Result<std::process::Output, String> {
+    use tokio::io::AsyncReadExt;
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("启动原生离线语音引擎失败：{error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "原生离线语音引擎缺少 stdout 管道".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "原生离线语音引擎缺少 stderr 管道".to_string())?;
+    let mut guard = NativeDecoderGuard {
+        child: Some(child),
+        recording: Some(recording),
+    };
+    let result = async {
+        let child = guard
+            .child
+            .as_mut()
+            .ok_or_else(|| "native decoder child missing".to_string())?;
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        let (status, stdout, stderr) = tokio::try_join!(
+            async { child.wait().await.map_err(|e| format!("等待原生离线语音引擎失败：{e}")) },
+            async {
+                let mut bytes = Vec::new();
+                stdout
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| format!("读取原生离线语音输出失败：{e}"))?;
+                Ok::<_, String>(bytes)
+            },
+            async {
+                let mut bytes = Vec::new();
+                stderr
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|e| format!("读取原生离线语音输出失败：{e}"))?;
+                Ok::<_, String>(bytes)
+            }
+        )?;
+        Ok::<_, String>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+    .await;
+    match result {
+        Ok(output) => {
+            guard.child = None;
+            let mut recording = guard
+                .recording
+                .take()
+                .ok_or_else(|| "recording guard missing".to_string())?;
+            recording
+                .delete()
+                .map_err(|error| format!("删除录音临时文件失败：{error}"))?;
+            Ok(output)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -4741,33 +6232,65 @@ async fn try_sherpa_native_stt(
     let spec = find_native_spec(model_id).ok_or("未知原生语音模型")?;
     let (bin, lib) = sherpa_bin_path()
         .ok_or("本地原生语音模型未安装：缺少 sherpa-onnx 运行时（请显式运行 /voice setup）")?;
+    let bin = sherpa_launch::resolve_native_path(&bin)?;
+    let lib = sherpa_launch::resolve_native_path(&lib)?;
     let model_dir = native_model_dir(model_id)
         .ok_or_else(|| format!("本地原生语音模型 {model_id} 未安装（请显式运行 /voice setup）"))?;
+    let model_dir = sherpa_launch::resolve_native_path(&model_dir)?;
+
+    let sense_files = if spec.kind == "sensevoice" {
+        Some((
+            sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?,
+            sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?,
+        ))
+    } else {
+        None
+    };
+    let whisper_files = if spec.kind == "sensevoice" {
+        None
+    } else {
+        Some(
+            whisper_model_files(&model_dir)
+                .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?,
+        )
+    };
+    let mut model_targets: Vec<PathBuf> = Vec::new();
+    if let Some((model_file, tokens_file)) = &sense_files {
+        model_targets.push(model_file.clone());
+        model_targets.push(tokens_file.clone());
+    }
+    if let Some((encoder, decoder, tokens)) = &whisper_files {
+        model_targets.push(encoder.clone());
+        model_targets.push(decoder.clone());
+        model_targets.push(tokens.clone());
+    }
+    let candidate_dirs = native_recording_candidate_dirs();
 
     // The recording is private microphone audio: it goes to a fresh file created
     // exclusively (a planted symlink or an old recording is never written through)
     // with owner-only permissions fixed at creation, not left to the umask, in the
     // per-user voice directory when it is trusted and in the system temp dir
     // otherwise (macOS sandbox and containers without a writable home). The guard
-    // removes the file on every exit path, including a cancelled future.
-    let wav_dir = voice_data_dir_checked()
-        .ok()
-        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
-        .unwrap_or_else(std::env::temp_dir);
-    let mut _wav = match TempRecording::create(&wav_dir) {
-        Ok(guard) => guard,
-        Err(error) => return Err(format!("无法创建录音临时文件：{error}").into()),
-    };
-    if let Err(error) = _wav.write(audio_bytes) {
-        return Err(format!("无法写入录音临时文件：{error}").into());
-    }
-    let tmp_wav = _wav.path();
+    // removes the file on every exit path, including a cancelled future. On Windows
+    // the launch plan keeps only ASCII relative model/tokens/WAV arguments in the
+    // child while the Unicode working directory stays native.
+    #[cfg(windows)]
+    let (recording, plan) =
+        create_recording_with_plan_in(audio_bytes, &model_targets, &candidate_dirs)?;
+    #[cfg(not(windows))]
+    let recording = create_private_recording(audio_bytes, &candidate_dirs)?;
 
     // A decoder that never exits must not hold the caller's finalization open
     // for good: dropping the future (cancellation, a timeout in the caller) kills
     // the child instead of leaving it running without a reader.
     let mut cmd = tokio::process::Command::new(&bin);
-    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        cmd.current_dir(&plan.cwd);
+    }
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -4791,8 +6314,13 @@ async fn try_sherpa_native_stt(
         }
         #[cfg(windows)]
         {
-            let existing = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{existing}", lib.display()));
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = lib.as_os_str().to_os_string();
+            if !existing.is_empty() {
+                joined.push(";");
+                joined.push(existing);
+            }
+            cmd.env("PATH", joined);
         }
     }
 
@@ -4802,10 +6330,31 @@ async fn try_sherpa_native_stt(
         .to_string();
     cmd.arg(format!("--num-threads={threads}"));
 
-    if spec.kind == "sensevoice" {
-        let model_file = sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
-        let tokens_file =
-            sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
+    #[cfg(windows)]
+    let (path_args, wav_arg) = {
+        if plan.relative.len() != model_targets.len() + 1 {
+            return Err(format!(
+                "原生语音引擎启动计划参数数量不匹配：期望 {}，实际 {}",
+                model_targets.len() + 1,
+                plan.relative.len()
+            )
+            .into());
+        }
+        (
+            plan.relative[..model_targets.len()].to_vec(),
+            std::ffi::OsString::from(plan.relative[model_targets.len()].as_str()),
+        )
+    };
+    #[cfg(not(windows))]
+    let (path_args, wav_arg) = {
+        let args: Vec<String> = model_targets
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        (args, recording.path().as_os_str().to_os_string())
+    };
+
+    if sense_files.is_some() {
         let sv_lang = match normalize_language(&cfg.language).as_str() {
             "zh" | "zh-TW" => "zh",
             "en" => "en",
@@ -4814,16 +6363,14 @@ async fn try_sherpa_native_stt(
             "yue" => "yue",
             _ => "auto",
         };
-        cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-            .arg(format!("--tokens={}", tokens_file.display()))
+        cmd.arg(format!("--sense-voice-model={}", path_args[0]))
+            .arg(format!("--tokens={}", path_args[1]))
             .arg(format!("--sense-voice-language={sv_lang}"))
             .arg("--sense-voice-use-itn=true");
     } else {
-        let (enc, dec, tok) = whisper_model_files(&model_dir)
-            .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?;
-        cmd.arg(format!("--whisper-encoder={}", enc.display()))
-            .arg(format!("--whisper-decoder={}", dec.display()))
-            .arg(format!("--tokens={}", tok.display()));
+        cmd.arg(format!("--whisper-encoder={}", path_args[0]))
+            .arg(format!("--whisper-decoder={}", path_args[1]))
+            .arg(format!("--tokens={}", path_args[2]));
         if let Some(l) = language {
             cmd.arg(format!("--whisper-language={l}"));
         }
@@ -4831,10 +6378,9 @@ async fn try_sherpa_native_stt(
             cmd.arg("--whisper-task=translate");
         }
     }
-    cmd.arg(&tmp_wav);
+    cmd.arg(wav_arg);
 
-    let out = cmd.output().await;
-    let o = out.map_err(|e| format!("启动原生离线语音引擎失败：{e}"))?;
+    let o = run_native_decoder(cmd, recording).await?;
     let stdout = String::from_utf8_lossy(&o.stdout);
     let stderr = String::from_utf8_lossy(&o.stderr);
     if let Some((text, lang)) = parse_sherpa_output(&stdout, &stderr) {
@@ -11085,6 +12631,253 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn win_p1_16_private_recording_plan_falls_back_across_readonly_and_failing_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lyon-p1-16-recordings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("model")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = root.join("model").join("model.int8.onnx");
+        let tokens = root.join("model").join("tokens.txt");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&tokens, b"t").unwrap();
+        let model_files = vec![model, tokens];
+
+        let not_a_dir = root.join("blocked");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        let readonly = root.join("readonly");
+        let fallback = root.join("fallback");
+        std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let (guard, plan) = create_recording_with_plan_in(
+            b"audio-bytes",
+            &model_files,
+            &[not_a_dir, readonly.clone(), fallback.clone()],
+        )
+        .expect("fallback recording is planned");
+        if euid != 0 {
+            assert_eq!(guard.path().parent(), Some(fallback.as_path()));
+            assert!(std::fs::read_dir(&readonly).unwrap().next().is_none());
+        }
+        assert_eq!(plan.relative.len(), 3);
+        assert_eq!(plan.relative[0], "model.int8.onnx");
+        assert_eq!(plan.relative[1], "tokens.txt");
+        assert!(plan.relative[2].is_ascii());
+        assert!(plan.relative[2].starts_with("../"));
+        assert_eq!(std::fs::read(guard.path()).unwrap(), b"audio-bytes");
+        let recorded = guard.path().to_path_buf();
+        drop(guard);
+        assert!(!recorded.exists(), "fallback recording is removed on drop");
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Every candidate's scratch file is cleaned when planning fails because
+        // both roots need non-ASCII path names and 8.3 aliases are not used.
+        let unicode_model = root.join("模型目录");
+        let unicode_candidate = root.join("临时目录");
+        std::fs::create_dir_all(&unicode_model).unwrap();
+        std::fs::create_dir_all(&unicode_candidate).unwrap();
+        let unicode_target = unicode_model.join("model.int8.onnx");
+        std::fs::write(&unicode_target, b"m").unwrap();
+        let error = create_recording_with_plan_in(
+            b"secret",
+            &[unicode_target],
+            &[unicode_candidate.clone()],
+        )
+        .err()
+        .expect("unreachable ASCII-relative plan must fail");
+        assert!(error.contains("ASCII"), "{error}");
+        assert!(error.contains("8.3"), "{error}");
+        assert!(
+            std::fs::read_dir(&unicode_candidate).unwrap().next().is_none(),
+            "failed planning removes the scratch recording"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn win_p1_16_fake_sherpa_reads_relative_wav_from_unicode_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lyon-p1-16-fake-{}-张三 with space",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let voice = root.join("voice");
+        let model_dir = voice.join("models").join("sensevoice-small");
+        let runtime_bin_dir = root.join("runtime").join("bin");
+        let out_dir = root.join("out");
+        for dir in [&model_dir, &runtime_bin_dir, &out_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let model = model_dir.join("model.int8.onnx");
+        let tokens = model_dir.join("tokens.txt");
+        std::fs::write(&model, b"model-data").unwrap();
+        std::fs::write(&tokens, b"token-data").unwrap();
+        let exe = runtime_bin_dir.join("sherpa-onnx-offline");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nout=\"{}\"\npwd > \"$out/cwd.txt\"\n\
+             : > \"$out/args.txt\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$out/args.txt\"; done\n\
+             for last do :; done\ncp \"$last\" \"$out/read.wav\"\n\
+             printf '%s\\n' '{{\"text\":\"<|zh|>你好 世界<|nospeech|>\",\"lang\":\"zh\"}}'\n",
+            out_dir.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let audio = b"RIFF-private-fixed-wav-bytes";
+        let (guard, plan) = create_recording_with_plan_in(
+            audio,
+            &[model, tokens],
+            &[voice.clone()],
+        )
+        .expect("unicode root recording is planned");
+        assert!(plan.cwd.ends_with("sensevoice-small"));
+        assert!(plan.relative.iter().all(|arg| arg.is_ascii()));
+        assert_eq!(plan.relative[0], "model.int8.onnx");
+        assert_eq!(plan.relative[1], "tokens.txt");
+        assert!(plan.relative[2].ends_with(".wav"));
+
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.current_dir(&plan.cwd);
+        cmd.env("LYON_TEST_SHREPA_OUT", &out_dir);
+        cmd.arg("--num-threads=2")
+            .arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]))
+            .arg(&plan.relative[2]);
+        let recording_path = guard.path().to_path_buf();
+        let output = run_native_decoder(cmd, guard)
+            .await
+            .expect("fake sherpa runs through the production decoder runner");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (text, lang) = parse_sherpa_output(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+        .expect("deterministic recognition output");
+        assert_eq!(text, "你好 世界");
+        assert_eq!(lang, "zh");
+
+        let cwd_seen = std::fs::read_to_string(out_dir.join("cwd.txt")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd_seen.trim()).unwrap(),
+            std::fs::canonicalize(&plan.cwd).unwrap(),
+            "child cwd is the Unicode model directory"
+        );
+        let args_seen = std::fs::read_to_string(out_dir.join("args.txt")).unwrap();
+        let args: Vec<&str> = args_seen.lines().collect();
+        assert_eq!(
+            args,
+            [
+                "--num-threads=2",
+                "--sense-voice-model=model.int8.onnx",
+                "--tokens=tokens.txt",
+                plan.relative[2].as_str()
+            ]
+        );
+        assert!(args.iter().all(|arg| arg.is_ascii()));
+        assert_eq!(std::fs::read(out_dir.join("read.wav")).unwrap(), audio);
+        assert!(
+            !recording_path.exists(),
+            "completed decode deletes the scratch recording"
+        );
+
+        // Cancellation while a real blocking child has the WAV open kills and
+        // reaps the child before the recording is removed (important on Windows,
+        // where an open reader causes a sharing violation).
+        let names_before = std::fs::read_dir(&voice).unwrap().count();
+        let model_files = vec![
+            model_dir.join("model.int8.onnx"),
+            model_dir.join("tokens.txt"),
+        ];
+        let blocking_exe = runtime_bin_dir.join("sherpa-blocking");
+        let blocking_script = format!(
+            "#!/bin/sh\nset -eu\nout=\"{}\"\nfor last do :; done\n\
+             exec 9<\"$last\"\n\
+             cat \"$last\" > \"$out/cancel-read.wav\"\n\
+             printf '%s\\n' \"$$\" > \"$out/cancel-pid.txt\"\n\
+             : > \"$out/cancel-ready\"\nexec sleep 60\n",
+            out_dir.display()
+        );
+        std::fs::write(&blocking_exe, blocking_script).unwrap();
+        std::fs::set_permissions(&blocking_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (recording, plan) = create_recording_with_plan_in(
+            b"secret",
+            &model_files,
+            &[voice.clone()],
+        )
+        .expect("planned before cancellation");
+        let cancelled_path = recording.path().to_path_buf();
+        let mut cmd = tokio::process::Command::new(&blocking_exe);
+        cmd.current_dir(&plan.cwd);
+        cmd.env("LYON_TEST_SHREPA_OUT", &out_dir);
+        cmd.arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]))
+            .arg(&plan.relative[2]);
+        let mut future = Box::pin(run_native_decoder(cmd, recording));
+        let ready = out_dir.join("cancel-ready");
+        tokio::select! {
+            result = &mut future => {
+                panic!(
+                    "blocking fake decoder unexpectedly finished: {:?}",
+                    result.map(|output| output.status)
+                );
+            }
+            _ = async {
+                for _ in 0..1000 {
+                    if ready.exists() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("blocking fake decoder never opened the WAV");
+            } => {}
+        }
+        assert_eq!(
+            std::fs::read(out_dir.join("cancel-read.wav")).unwrap(),
+            b"secret",
+            "blocking decoder opened and read the WAV before cancellation"
+        );
+        assert_eq!(
+            std::fs::read_dir(&voice).unwrap().count(),
+            names_before + 1,
+            "scratch recording exists while the child blocks"
+        );
+        let pid = std::fs::read_to_string(out_dir.join("cancel-pid.txt"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        drop(future);
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "cancelled decode left child {pid} running"
+        );
+        assert!(
+            !cancelled_path.exists(),
+            "cancelled decode removed the recording after terminating the child"
+        );
+        assert_eq!(
+            std::fs::read_dir(&voice).unwrap().count(),
+            names_before,
+            "cancelled decode leaves no recording"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// F6: the legacy engine and model path are normalised away with the rest of
     /// the stale shape, so a migrated config is capture-ready as soon as the
     /// native assets exist instead of being locked out forever.
@@ -11113,6 +12906,32 @@ mod tests {
         assert_eq!(current.local_engine, "native");
         assert_eq!(current.model, BUILTIN_MODEL_ID);
         assert_eq!(current.schema_version, VOICE_SCHEMA_VERSION);
+    }
+
+    /// WIN-P1-15: the `UnsafeCell` import belongs to the module that uses it, so the
+    /// Windows build compiles without a sibling-only import inside `winmm_capture`.
+    #[test]
+    fn voice_r64_unsafecell_import_lives_in_the_consuming_capture_module() {
+        let source = include_str!("voice.rs");
+        let production = &source[..source.find("\nmod tests {").expect("tests module")];
+        let winmm = production.find("mod winmm_capture").expect("winmm_capture");
+        let platform = production
+            .rfind("mod platform_capture")
+            .expect("platform_capture");
+        assert!(winmm < platform, "winmm_capture precedes platform_capture");
+        assert!(
+            !production[winmm..platform].contains("UnsafeCell"),
+            "winmm_capture must not carry the UnsafeCell import"
+        );
+        let import = production
+            .rfind("use std::cell::UnsafeCell;")
+            .expect("UnsafeCell import");
+        assert!(import > platform, "the import must live in platform_capture");
+        assert_eq!(
+            production.matches("use std::cell::UnsafeCell;").count(),
+            1,
+            "exactly one UnsafeCell import"
+        );
     }
 
     #[test]

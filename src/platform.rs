@@ -285,6 +285,29 @@ mod raw {
             info: *mut c_void,
             size: u32,
         ) -> i32;
+
+        #[link_name = "GetSystemDirectoryW"]
+        fn get_system_directory_w(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    /// The Windows system directory (`C:\Windows\System32`), via the wide API.
+    pub(super) fn system_directory() -> std::io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = vec![0u16; 261];
+        loop {
+            let written = unsafe {
+                get_system_directory_w(buffer.as_mut_ptr(), buffer.len() as u32)
+            } as usize;
+            if written == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written < buffer.len() {
+                return Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &buffer[..written],
+                )));
+            }
+            buffer.resize(written + 1, 0);
+        }
     }
 
     fn file_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -3364,7 +3387,171 @@ impl Drop for Group {
     }
 }
 
-/// Ends the process `pid` at once, whatever state it is in.
+/// How long `taskkill.exe` may take to end a process tree before the helper itself
+/// is killed and the operation reported as failed.
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Exact executable and arguments for ending a Windows process tree. Portable so
+/// the argument order and fail-closed PID validation are unit-tested on Linux.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskkillInvocation {
+    exe: std::path::PathBuf,
+    args: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+fn taskkill_invocation(
+    system_dir: &std::path::Path,
+    pid: u32,
+) -> std::result::Result<TaskkillInvocation, String> {
+    if pid == 0 {
+        return Err("refusing to terminate pid 0".into());
+    }
+    if !system_dir.is_absolute() {
+        return Err(format!(
+            "system directory is not absolute: {}",
+            system_dir.display()
+        ));
+    }
+    Ok(TaskkillInvocation {
+        exe: system_dir.join("taskkill.exe"),
+        args: vec!["/PID".into(), pid.to_string(), "/T".into(), "/F".into()],
+    })
+}
+
+#[cfg(any(windows, test))]
+fn build_taskkill_invocation(
+    resolve_system_dir: impl FnOnce() -> std::result::Result<std::path::PathBuf, String>,
+    pid: u32,
+) -> std::result::Result<TaskkillInvocation, String> {
+    if pid == 0 {
+        return Err("refusing to terminate pid 0".into());
+    }
+    let system_dir = resolve_system_dir()?;
+    taskkill_invocation(&system_dir, pid)
+}
+
+/// Waits for a bounded helper process, killing it on timeout, and reports a
+/// nonzero exit as a helper failure distinct from a successful termination.
+#[cfg(any(windows, test))]
+fn wait_taskkill_child(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("taskkill helper failed (exit status {status})"));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let cleanup = terminate_taskkill_child(&mut child, deadline, timeout);
+                let mut message = format!(
+                    "taskkill helper timed out after {} ms",
+                    timeout.as_millis()
+                );
+                if let Err(error) = cleanup {
+                    message.push_str(&format!("; {error}"));
+                }
+                return Err(message);
+            }
+            Err(error) => {
+                let cleanup = terminate_taskkill_child(&mut child, deadline, timeout);
+                let mut message = format!("taskkill helper wait failed: {error}");
+                if let Err(cleanup_error) = cleanup {
+                    message.push_str(&format!("; {cleanup_error}"));
+                }
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Kills a helper and reaps it before the one absolute `deadline` the caller has
+/// already waited to, reporting either a failed kill (when the child is still
+/// running) or a reap that could not finish in the time left.
+#[cfg(any(windows, test))]
+fn terminate_taskkill_child(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+    timeout: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let kill_error = child.kill().err();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Some(error) = kill_error {
+                    return Err(format!("kill reported failure: {error}"));
+                }
+                return Ok(());
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                return Err(match kill_error {
+                    Some(error) => format!(
+                        "kill failed ({error}) and helper did not exit before the {} ms deadline",
+                        timeout.as_millis()
+                    ),
+                    None => format!(
+                        "helper did not exit before the {} ms deadline after kill",
+                        timeout.as_millis()
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(match kill_error {
+                    Some(kill_error) => {
+                        format!("wait failed ({error}) after kill failed ({kill_error})")
+                    }
+                    None => format!("wait failed after kill: {error}"),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_windows_tree(pid: u32) -> std::result::Result<(), String> {
+    let invocation = build_taskkill_invocation(
+        || {
+            raw::system_directory()
+                .map_err(|error| format!("GetSystemDirectoryW failed: {error}"))
+        },
+        pid,
+    )?;
+    let metadata = std::fs::metadata(&invocation.exe)
+        .map_err(|error| format!("cannot resolve {}: {error}", invocation.exe.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(format!(
+            "resolved taskkill helper is not an executable file: {}",
+            invocation.exe.display()
+        ));
+    }
+    use std::os::windows::process::CommandExt;
+    let child = std::process::Command::new(&invocation.exe)
+        .args(&invocation.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", invocation.exe.display()))?;
+    wait_taskkill_child(child, TASKKILL_TIMEOUT)
+}
+
+/// Ends the process `pid` and its descendants at once, whatever state it is in.
+/// On Windows this resolves the absolute system `taskkill.exe` via the wide API
+/// and fails closed: it never falls back to PATH, the current directory or the
+/// executable's tree flag alone. Managed job objects (`Group::kill`) remain the
+/// path for children Lyon launches itself.
 pub fn kill(pid: u32) {
     #[cfg(unix)]
     if let Some(pid) = Pid::from_raw(pid as i32) {
@@ -3372,11 +3559,110 @@ pub fn kill(pid: u32) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", pid.to_string().as_str(), "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        if let Err(error) = kill_windows_tree(pid) {
+            eprintln!("cannot terminate process tree {pid}: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod taskkill_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_uses_absolute_system_taskkill_and_tree_force_flags() {
+        #[cfg(windows)]
+        let system_dir = std::path::Path::new(r"C:\Windows\System32");
+        #[cfg(not(windows))]
+        let system_dir = std::path::Path::new("/Windows/System32");
+        let invocation = taskkill_invocation(system_dir, 4321).unwrap();
+        assert_eq!(invocation.exe, system_dir.join("taskkill.exe"));
+        assert_eq!(invocation.args, ["/PID", "4321", "/T", "/F"]);
+
+        let error = taskkill_invocation(system_dir, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pid 0"), "{error}");
+        let error = taskkill_invocation(std::path::Path::new("Windows/System32"), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute"), "{error}");
+        let error = taskkill_invocation(std::path::Path::new(""), 7)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn invalid_pid_and_resolver_failure_are_fail_closed() {
+        let error = build_taskkill_invocation(
+            || panic!("resolver must not run for pid 0"),
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("pid 0"), "{error}");
+
+        let error =
+            build_taskkill_invocation(|| Err("GetSystemDirectoryW failed: 5".into()), 99)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("GetSystemDirectoryW"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_nonzero_exit_and_timeout_are_reported_as_failures() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let error = wait_taskkill_child(child, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exit status"), "{error}");
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let error = wait_taskkill_child(child, Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "cleanup must share the one deadline, took {:?}",
+            started.elapsed()
+        );
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_taskkill_child(child, Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn source_never_invokes_bare_taskkill_from_path() {
+        let source = include_str!("platform.rs");
+        let bare = format!("Command::new({}taskkill{})", '"', '"');
+        assert!(!source.contains(&bare), "bare taskkill lookup would inherit CWD/PATH");
+        assert!(source.contains("get_system_directory_w"));
+        assert!(source.contains("\"/T\".into()"));
     }
 }
 

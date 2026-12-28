@@ -364,7 +364,16 @@ fn build_ws_server_command(
     model_dir: &Path,
     lang: &str,
 ) -> Result<Command> {
-    let mut cmd = Command::new(bin);
+    let bin = voice::sherpa_launch::resolve_native_path(bin)?;
+    let lib = voice::sherpa_launch::resolve_native_path(lib)?;
+    let model_dir = voice::sherpa_launch::resolve_native_path(model_dir)?;
+    let mut cmd = Command::new(&bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -388,11 +397,13 @@ fn build_ws_server_command(
         }
         #[cfg(windows)]
         {
-            let existing = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{existing}", lib.display()));
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = lib.as_os_str().to_os_string();
+            if !existing.is_empty() {
+                joined.push(";");
+                joined.push(existing);
+            }
+            cmd.env("PATH", joined);
         }
     }
 
@@ -406,16 +417,26 @@ fn build_ws_server_command(
         .arg(format!("--log-file={null_log}"));
 
     let model_file =
-        voice::sense_voice_model_file(model_dir).ok_or("未找到 SenseVoice 模型文件")?;
+        voice::sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
     let tokens_file =
-        voice::sense_voice_tokens_file(model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
+        voice::sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
     let sv_lang = match lang {
         "zh" | "en" | "ja" | "ko" | "yue" => lang,
         _ => "auto",
     };
-    cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-        .arg(format!("--tokens={}", tokens_file.display()))
-        .arg(format!("--sense-voice-language={sv_lang}"))
+    #[cfg(windows)]
+    {
+        let plan = voice::sherpa_launch::plan_sherpa_launch(&[&model_file, &tokens_file], &[])?;
+        cmd.current_dir(&plan.cwd)
+            .arg(format!("--sense-voice-model={}", plan.relative[0]))
+            .arg(format!("--tokens={}", plan.relative[1]));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(format!("--sense-voice-model={}", model_file.display()))
+            .arg(format!("--tokens={}", tokens_file.display()));
+    }
+    cmd.arg(format!("--sense-voice-language={sv_lang}"))
         .arg("--sense-voice-use-itn=true");
     Ok(cmd)
 }
@@ -1550,11 +1571,141 @@ mod tests {
             args.iter().any(|a| a.starts_with("--tokens=") && a.ends_with("tokens.txt")),
             "{args:?}"
         );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                cmd.get_current_dir(),
+                Some(dir.as_path()),
+                "resident server runs in the model directory"
+            );
+            assert!(
+                args.contains(&"--sense-voice-model=model.int8.onnx".to_owned()),
+                "Windows-safe relative model argument: {args:?}"
+            );
+            assert!(
+                args.contains(&"--tokens=tokens.txt".to_owned()),
+                "Windows-safe relative tokens argument: {args:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                cmd.get_current_dir(),
+                None,
+                "Unix keeps the caller working directory and passes resolved paths"
+            );
+            assert!(args.contains(&format!(
+                "--sense-voice-model={}",
+                dir.join("model.int8.onnx").display()
+            )));
+            assert!(args.contains(&format!("--tokens={}", dir.join("tokens.txt").display())));
+        }
         assert!(args.contains(&"--sense-voice-language=zh".to_owned()), "{args:?}");
         assert!(args.contains(&"--sense-voice-use-itn=true".to_owned()), "{args:?}");
         assert!(
             !args.iter().any(|a| a.contains("whisper")),
             "daemon must never spawn whisper flags: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_server_command_keeps_unicode_cwd_native_and_args_ascii() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-ws-cmd-{}-张三 with space",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.int8.onnx"), b"fake-int8").unwrap();
+        std::fs::write(dir.join("tokens.txt"), b"fake-tokens").unwrap();
+        let cmd = build_ws_server_command(
+            Path::new("/usr/local/bin/sherpa-onnx-offline-websocket-server"),
+            Path::new("/nonexistent/lib"),
+            18422,
+            3,
+            &dir,
+            "en",
+        )
+        .expect("unicode model dir command builds");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        #[cfg(windows)]
+        {
+            assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+            assert!(args.contains(&"--sense-voice-model=model.int8.onnx".to_owned()));
+            assert!(args.contains(&"--tokens=tokens.txt".to_owned()));
+            assert!(args.iter().all(|arg| arg.is_ascii()), "model/tokens args stay ASCII: {args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("张三")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cmd.get_current_dir(), None);
+            assert!(args.contains(&format!(
+                "--sense-voice-model={}",
+                dir.join("model.int8.onnx").display()
+            )));
+            assert!(args.contains(&format!("--tokens={}", dir.join("tokens.txt").display())));
+        }
+        assert!(args.contains(&"--port=18422".to_owned()));
+        assert!(
+            args.iter().all(|arg| !arg.starts_with("--address")),
+            "v2.0.4 still rejects --address: {args:?}"
+        );
+        assert!(cmd.get_args().any(|arg| arg.to_string_lossy().ends_with("model.int8.onnx")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ws_server_command_preserves_unix_symlink_parent_component() {
+        let dir = std::env::temp_dir().join(format!("lyon-ws-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let actual = dir.join("actual");
+        let selected = dir.join("selected");
+        std::fs::create_dir_all(actual.join("deep")).unwrap();
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::write(actual.join("model.int8.onnx"), b"validated").unwrap();
+        std::fs::write(actual.join("tokens.txt"), b"validated-tokens").unwrap();
+        std::fs::write(selected.join("model.int8.onnx"), b"shadow").unwrap();
+        std::fs::write(selected.join("tokens.txt"), b"shadow-tokens").unwrap();
+        std::os::unix::fs::symlink(actual.join("deep"), selected.join("link")).unwrap();
+
+        let model_dir = selected.join("link").join("..");
+        let cmd = build_ws_server_command(
+            Path::new("/usr/local/bin/sherpa-onnx-offline-websocket-server"),
+            Path::new("/nonexistent/lib"),
+            18423,
+            2,
+            &model_dir,
+            "zh",
+        )
+        .expect("symlink model directory command builds");
+        assert_eq!(cmd.get_current_dir(), None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let expected_model = format!(
+            "--sense-voice-model={}",
+            model_dir.join("model.int8.onnx").display()
+        );
+        let expected_tokens = format!("--tokens={}", model_dir.join("tokens.txt").display());
+        assert!(args.contains(&expected_model), "{args:?}");
+        assert!(args.contains(&expected_tokens), "{args:?}");
+        assert!(
+            expected_model.contains("link/.."),
+            "path must remain un-collapsed across the symlink: {expected_model}"
+        );
+        let collapsed = format!(
+            "--sense-voice-model={}",
+            selected.join("model.int8.onnx").display()
+        );
+        assert!(
+            !args.contains(&collapsed),
+            "lexically collapsed shadow model must not be used: {args:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

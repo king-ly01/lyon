@@ -34,9 +34,13 @@ struct Run {
     answered: Vec<bool>,
     multiline: bool,
     continuing: bool,
+    continuation_inferred: bool,
     pasted: bool,
     crowded: bool,
     truncated: bool,
+    /// Plain draft Enter presses provisionally read as auto-repeat; kept as text
+    /// unless a release of the original press proves they were a held key.
+    tentative_enters: usize,
     /// When the last distinct key was pressed, for spotting distinct keys read as one burst.
     burst_at: Option<Instant>,
     /// For each press, when it was last pressed down; a repeat moves only its own entry.
@@ -64,9 +68,11 @@ impl Run {
 
     /// Whether the run's outcome is settled: it folds as a paste, comes out as typed keys,
     /// or is a lone key. A run still waiting for a release is not settled.
-    fn decided(&self, guarded: bool, require_evidence: bool) -> bool {
-        if !guarded
-            || self.presses.is_empty()
+    fn decided(&self, guarded: bool, require_evidence: bool, at: Instant) -> bool {
+        if !guarded {
+            return self.draft_enter_index(at).is_none();
+        }
+        if self.presses.is_empty()
             || self.pasted
             || self.continuing
             || self.crowded
@@ -77,11 +83,128 @@ impl Run {
         }
         self.presses.len() < 2 && (self.multiline || !require_evidence)
     }
+
+    /// Structure of a draft run whose trailing keyboard Enter can be split from the
+    /// inferred single-line burst (or continuation chunk) before it. Returns the Enter
+    /// press index and the text before its `\r`.
+    fn draft_enter_prefix(&self) -> Option<(usize, &str)> {
+        if self.pasted || self.truncated {
+            return None;
+        }
+        if self.continuing && !self.continuation_inferred {
+            return None;
+        }
+        let index = self.presses.len().checked_sub(1)?;
+        let Event::Key(key) = &self.presses[index] else {
+            return None;
+        };
+        if key.kind != KeyEventKind::Press
+            || key.code != KeyCode::Enter
+            || !key.modifiers.is_empty()
+        {
+            return None;
+        }
+        let prefix = self.text.strip_suffix('\r')?;
+        if prefix.contains(|c| c == '\r' || c == '\n') {
+            return None;
+        }
+        if prefix.is_empty() && !self.continuing && !self.multiline {
+            return None;
+        }
+        Some((index, prefix))
+    }
+
+    /// Index of a trailing plain Enter still waiting inside its bounded release window.
+    fn draft_enter_index(&self, at: Instant) -> Option<usize> {
+        let (index, _) = self.draft_enter_prefix()?;
+        if self.answered.get(index).copied().unwrap_or(false) {
+            return None;
+        }
+        let deadline = self.held_at[index] + Duration::from_millis(RELEASE_WAIT);
+        (at <= deadline).then_some(index)
+    }
+
+    /// Trailing draft Enter with release evidence, ready to become a queued key.
+    fn draft_enter_submit(&self) -> Option<(usize, String)> {
+        let (index, prefix) = self.draft_enter_prefix()?;
+        self.answered
+            .get(index)
+            .copied()
+            .unwrap_or(false)
+            .then(|| (index, prefix.to_owned()))
+    }
+
+    fn answer_draft_enter(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        at: Instant,
+    ) -> bool {
+        if code != KeyCode::Enter || !modifiers.is_empty() {
+            return false;
+        }
+        let Some((index, _)) = self.draft_enter_prefix() else {
+            return false;
+        };
+        if self.answered[index]
+            || at > self.held_at[index] + Duration::from_millis(RELEASE_WAIT)
+        {
+            return false;
+        }
+        self.answered[index] = true;
+        self.tentative_enters = 0;
+        true
+    }
+
+    /// Hold an auto-repeat of a draft Enter aside without moving the release deadline:
+    /// a release collapses it onto the original press, while a release-less burst keeps
+    /// every spaced Enter as text once the absolute deadline settles the run.
+    fn repeat_draft_enter(&mut self, code: KeyCode, modifiers: KeyModifiers, at: Instant) -> bool {
+        if code != KeyCode::Enter || !modifiers.is_empty() {
+            return false;
+        }
+        let Some((index, _)) = self.draft_enter_prefix() else {
+            return false;
+        };
+        if self.answered[index]
+            || at.saturating_duration_since(self.held_at[index])
+                < Duration::from_millis(REPEAT_GAP)
+        {
+            return false;
+        }
+        self.tentative_enters = self.tentative_enters.saturating_add(1);
+        true
+    }
+
+    fn materialize_tentative_enters(&mut self) {
+        if self.tentative_enters == 0 {
+            return;
+        }
+        let room = (2 * 65_536usize + 1).saturating_sub(self.text.len());
+        let added = self.tentative_enters.min(room);
+        for _ in 0..added {
+            self.text.push('\r');
+        }
+        if added < self.tentative_enters {
+            self.truncated = true;
+        }
+        self.tentative_enters = 0;
+        self.multiline = true;
+    }
 }
 
 /// Events the confirmation reader ignores: they do not answer a key.
 fn ignored(event: &Event) -> bool {
     matches!(event, Event::Mouse(_) | Event::Resize(..) | Event::FocusGained | Event::FocusLost)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Continuation {
+    /// A plain single-line unpaired key burst, eligible for a following physical
+    /// Enter press/release to be split off as a queued key.
+    Inferred,
+    /// Explicit paste or multiline text; a following Enter is paste content only.
+    Paste,
 }
 
 #[derive(Default)]
@@ -90,7 +213,7 @@ pub(super) struct Input {
     held: Option<Run>,
     guarded: bool,
     require_evidence: bool,
-    paste_until: Option<Instant>,
+    paste_until: Option<(Instant, Continuation)>,
     trailing_cr: bool,
 }
 
@@ -186,19 +309,37 @@ impl Input {
                     break;
                 }
                 timeout = timeout.min(remaining.as_millis() as u64);
+            } else if !self.guarded {
+                let at = now();
+                if let Some(index) = run.draft_enter_index(at) {
+                    let deadline = run.held_at[index] + Duration::from_millis(RELEASE_WAIT);
+                    let remaining = deadline.saturating_duration_since(at);
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    timeout = timeout.min(remaining.as_millis() as u64);
+                }
             }
             let Some(event) = poll(timeout)? else { break };
             if run.presses.is_empty()
                 && !run.multiline
                 && !matches!(&event, Event::Key(k) if k.kind == KeyEventKind::Release)
             {
-                run.continuing = self.paste_until.is_some_and(|until| now() < until);
+                run.continuing = false;
+                run.continuation_inferred = false;
+                if let Some((until, continuation)) = self.paste_until
+                    && now() < until
+                {
+                    run.continuing = true;
+                    run.continuation_inferred = continuation == Continuation::Inferred;
+                }
             }
             let ch = match &event {
                 Event::Paste(chunk) => {
                     run.multiline = true;
                     run.pasted = true;
                     // Two bytes per normalized newline plus an overflow sentinel.
+                    run.materialize_tentative_enters();
                     let room = (2 * 65_536usize + 1).saturating_sub(run.text.len());
                     run.text.push_str(&chunk[..chunk.floor_char_boundary(room.min(chunk.len()))]);
                     timeout = 50;
@@ -216,10 +357,20 @@ impl Input {
                     }
                     if self.guarded {
                         timeout = quiet(&run);
+                    } else if run.answer_draft_enter(key.code, key.modifiers, now()) {
+                        timeout = 0;
                     }
                     continue;
                 }
                 Event::Key(key) => match key.code {
+                    KeyCode::Enter
+                        if key.kind == KeyEventKind::Press
+                            && key.modifiers == KeyModifiers::SHIFT
+                            && run.continuing =>
+                    {
+                        deferred = Some(event);
+                        break;
+                    }
                     KeyCode::Enter
                         if key.kind == KeyEventKind::Press
                             && (key.modifiers.is_empty()
@@ -233,7 +384,7 @@ impl Input {
                     // Enter key so the terminal can route it to follow-up queueing.
                     KeyCode::Enter
                         if key.modifiers == KeyModifiers::CONTROL
-                            && (run.pasted || run.continuing) =>
+                            && run.pasted =>
                     {
                         '\n'
                     }
@@ -258,6 +409,14 @@ impl Input {
                 }
             };
             let at = now();
+            if !self.guarded
+                && let Event::Key(key) = &event
+                && key.kind == KeyEventKind::Press
+                && run.repeat_draft_enter(key.code, key.modifiers, at)
+            {
+                timeout = RELEASE_WAIT;
+                continue;
+            }
             if self.guarded {
                 run.deadline.get_or_insert_with(|| at + Duration::from_millis(RUN_DEADLINE));
             }
@@ -288,6 +447,9 @@ impl Input {
                 run.multiline |= run.continuing
                     || matches!(&event, Event::Key(k) if matches!(k.code, KeyCode::Char('\r' | '\n')));
             }
+            // A spaced repeat of a draft Enter is already text: it must stay in
+            // front of whatever arrives after it, not pile up at the end.
+            run.materialize_tentative_enters();
             run.multiline |= (newline && burst) || run.text.ends_with('\r') || ch == '\n';
             if run.text.len() <= 2 * 65_536 {
                 run.text.push(ch);
@@ -300,7 +462,13 @@ impl Input {
                 run.truncated = true;
             }
             timeout = if !self.guarded {
-                if newline || run.multiline {
+                if run.draft_enter_submit().is_some() {
+                    0
+                } else if run.draft_enter_prefix().is_some()
+                    && run.answered.last().copied() == Some(false)
+                {
+                    RELEASE_WAIT
+                } else if newline || run.multiline {
                     50
                 } else if burst {
                     15
@@ -313,13 +481,35 @@ impl Input {
         }
         let all_answered = run.all_answered();
         if deferred.as_ref().is_some_and(ignored)
-            && !run.decided(self.guarded, self.require_evidence)
+            && !run.decided(self.guarded, self.require_evidence, now())
         {
             // An ignored event came ahead of the release: hand it over and keep the run,
             // still waiting for the release, for the next read.
             let event = deferred.take().unwrap();
             self.held = Some(run);
             return Ok(Some(event));
+        }
+        if !self.guarded
+            && let Some((index, prefix)) = run.draft_enter_submit()
+        {
+            // [WIN-P1-1] IME commit keys arrive without releases, then a physical Enter
+            // press/release. Keep the burst as draft text and preserve Enter as a queued
+            // key so ordinary draft input submits once; release-less markerless paste
+            // stays folded at the conservative branch below.
+            let enter = run.presses.remove(index);
+            self.paste_until = None;
+            self.trailing_cr = false;
+            if prefix.is_empty() {
+                if let Some(event) = deferred {
+                    self.pending.push_back(event);
+                }
+                return Ok(Some(enter));
+            }
+            self.pending.push_back(enter);
+            if let Some(event) = deferred {
+                self.pending.push_back(event);
+            }
+            return Ok(Some(Event::Paste(prefix)));
         }
         let typed = self.guarded
             && !run.pasted
@@ -348,12 +538,21 @@ impl Input {
         if let Some(event) = deferred {
             self.pending.push_back(event);
         }
+        run.materialize_tentative_enters();
         if run.multiline || run.text.chars().nth(1).is_some() || ambiguous {
             if self.trailing_cr && run.text.starts_with('\n') && run.continuing {
                 run.text.remove(0);
             }
             self.trailing_cr = run.text.ends_with('\r');
-            self.paste_until = Some(now() + Duration::from_millis(120));
+            let inferred = !run.pasted
+                && !(run.continuing && !run.continuation_inferred)
+                && !run.text.contains(['\r', '\n']);
+            let continuation = if inferred {
+                Continuation::Inferred
+            } else {
+                Continuation::Paste
+            };
+            self.paste_until = Some((now() + Duration::from_millis(120), continuation));
             Ok(Some(Event::Paste(run.text)))
         } else {
             Ok(run.presses.into_iter().next().or_else(|| self.pending.pop_front()))
@@ -498,6 +697,250 @@ mod tests {
                 }
                 assert_eq!(pasted, format!("周报{ending}"));
             }
+        }
+    }
+
+    fn draft_outcome(out: &[Event]) -> (String, Vec<String>) {
+        let mut draft = String::new();
+        let mut submitted = Vec::new();
+        for event in out {
+            match event {
+                Event::Paste(text) => draft.push_str(text),
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && k.modifiers.is_empty()
+                        && let KeyCode::Char(c) = k.code =>
+                {
+                    draft.push(c);
+                }
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press
+                        && k.code == KeyCode::Enter
+                        && k.modifiers.is_empty() =>
+                {
+                    submitted.push(std::mem::take(&mut draft));
+                }
+                Event::Key(_)
+                | Event::Mouse(_)
+                | Event::Resize(..)
+                | Event::FocusGained
+                | Event::FocusLost => {}
+            }
+        }
+        (draft, submitted)
+    }
+
+    #[test]
+    fn win_p1_1_ime_commit_and_physical_enter_submits_exact_draft_once() {
+        for commit in ["a", "好", "周报", "张三 abc 123", "混合输入 abc"] {
+            for offset in [0, 12, 15, 50, 80, 119, 120, 121] {
+                for hold in [0, 12, 60, 121] {
+                    let mut events: Vec<(u64, Event)> =
+                        keys(commit).map(|event| (0, event)).collect();
+                    events.push((offset, key(KeyCode::Enter)));
+                    events.push((offset + hold, release(KeyCode::Enter)));
+                    let out = replay(false, events);
+                    assert_eq!(
+                        draft_outcome(&out),
+                        (String::new(), vec![commit.to_string()]),
+                        "commit {commit:?} offset {offset} hold {hold} out {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn win_p1_1_release_window_is_bounded_and_ambiguous_paste_stays_in_draft() {
+        let commit: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+        let mut exact = commit.clone();
+        exact.extend([(50, key(KeyCode::Enter)), (250, release(KeyCode::Enter))]);
+        assert_eq!(
+            draft_outcome(&replay(false, exact)),
+            (String::new(), vec!["周报".to_string()])
+        );
+
+        let mut late = commit.clone();
+        late.extend([(50, key(KeyCode::Enter)), (251, release(KeyCode::Enter))]);
+        let out = replay(false, late);
+        assert_eq!(
+            draft_outcome(&out),
+            ("周报\r".to_string(), vec![]),
+            "late release must stay markerless paste: {out:?}"
+        );
+        assert!(!out.iter().any(|event| matches!(
+            event,
+            Event::Key(k) if k.code == KeyCode::Enter && k.kind == KeyEventKind::Press
+        )));
+
+        for commit in ["a", "周报"] {
+            let events: Vec<(u64, Event)> = keys(&format!("{commit}\r"))
+                .map(|event| (0, event))
+                .collect();
+            assert_eq!(
+                draft_outcome(&replay(false, events)),
+                (format!("{commit}\r"), vec![]),
+                "release-less paste must stay draft"
+            );
+        }
+    }
+
+    #[test]
+    fn win_p1_1_resize_focus_and_cancel_preserve_pending_enter_evidence() {
+        let mut events: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+        events.extend([
+            (20, key(KeyCode::Enter)),
+            (30, Event::Resize(80, 24)),
+            (40, Event::FocusLost),
+            (50, Event::FocusGained),
+            (70, release(KeyCode::Enter)),
+        ]);
+        let out = replay(false, events);
+        assert!(out.iter().any(|event| matches!(event, Event::Resize(80, 24))));
+        assert!(out.iter().any(|event| matches!(event, Event::FocusGained)));
+        assert_eq!(draft_outcome(&out), (String::new(), vec!["周报".into()]));
+
+        let mut cancelled: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+        cancelled.extend([(20, key(KeyCode::Enter)), (40, key(KeyCode::Esc))]);
+        let out = replay(false, cancelled);
+        assert!(out.iter().any(|event| matches!(
+            event,
+            Event::Key(k) if k.code == KeyCode::Esc && k.kind == KeyEventKind::Press
+        )));
+        assert_eq!(draft_outcome(&out), ("周报\r".into(), vec![]));
+    }
+
+    #[test]
+    fn win_p1_1_held_enter_repeat_and_modified_enter_never_double_submit() {
+        let mut held: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+        held.extend([
+            (20, key(KeyCode::Enter)),
+            (60, key(KeyCode::Enter)),
+            (90, key(KeyCode::Enter)),
+            (120, key(KeyCode::Enter)),
+            (150, release(KeyCode::Enter)),
+        ]);
+        let out = replay(false, held);
+        assert_eq!(draft_outcome(&out), (String::new(), vec!["周报".into()]));
+        assert_eq!(
+            out.iter()
+                .filter(|event| matches!(event, Event::Key(k) if k.code == KeyCode::Enter))
+                .count(),
+            1
+        );
+
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SHIFT,
+        ] {
+            let modified = Event::Key(KeyEvent::new(KeyCode::Enter, modifiers));
+            let with_release = Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                modifiers,
+                KeyEventKind::Release,
+            ));
+            for at in [40, 80, 120, 200] {
+                let mut events: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+                events.extend([(at, modified.clone()), (at + 60, with_release.clone())]);
+                let out = replay(false, events);
+                let (_, submitted) = draft_outcome(&out);
+                assert!(
+                    submitted.is_empty(),
+                    "{modifiers:?} at {at} ms must not submit: {out:?}"
+                );
+                assert!(out.iter().any(|event| matches!(
+                    event,
+                    Event::Key(k) if k.code == KeyCode::Enter && k.modifiers == modifiers
+                )), "{modifiers:?} at {at} ms must stay a modified key: {out:?}");
+                assert!(
+                    !out.iter().any(|event| matches!(
+                        event,
+                        Event::Key(k) if k.code == KeyCode::Enter
+                            && k.modifiers.is_empty()
+                            && k.kind == KeyEventKind::Press
+                    )),
+                    "{modifiers:?} at {at} ms became a plain Enter: {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win_p1_1_spaced_release_less_enters_are_replayed_without_refreshing_deadline() {
+        let mut events: Vec<(u64, Event)> = keys("周报\r").map(|event| (0, event)).collect();
+        events.push((40, key(KeyCode::Enter)));
+        let out = replay(false, events);
+        let pasted: String = out
+            .iter()
+            .filter_map(|event| match event {
+                Event::Paste(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pasted, "周报\r\r", "{out:?}");
+        assert!(!out.iter().any(|event| matches!(
+            event,
+            Event::Key(k) if k.code == KeyCode::Enter && k.modifiers.is_empty()
+        )));
+
+        let mut held = Vec::new();
+        for n in 0..=10 {
+            held.push((20 + n * 40, key(KeyCode::Enter)));
+        }
+        let mut events: Vec<(u64, Event)> = keys("周报").map(|event| (0, event)).collect();
+        events.extend(held);
+        events.sort_by_key(|(at, _)| *at);
+        let (first, waited) = first_answer_at(false, false, events);
+        assert!(matches!(first, Some(Event::Paste(_))), "{first:?}");
+        assert!(
+            waited <= 240,
+            "repeats extended the deadline: waited {waited} ms"
+        );
+    }
+
+    #[test]
+    fn win_p1_1_release_less_enter_repeats_stay_before_later_text() {
+        let mut events: Vec<(u64, Event)> = keys("周报\r").map(|event| (0, event)).collect();
+        events.extend([(40, key(KeyCode::Enter)), (60, key(KeyCode::Char('X')))]);
+        let out = replay(false, events);
+        assert_eq!(draft_outcome(&out), ("周报\r\rX".into(), vec![]), "{out:?}");
+        assert!(
+            !out.iter().any(|event| matches!(
+                event,
+                Event::Key(k) if k.code == KeyCode::Enter && k.modifiers.is_empty()
+            )),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn win_p1_1_explicit_or_multiline_continuation_does_not_promote_enter() {
+        for continuation in ["pasted", "lines"] {
+            let mut events: Vec<(u64, Event)> = if continuation == "pasted" {
+                vec![(0, Event::Paste("周报".into()))]
+            } else {
+                keys("周报\r第二").map(|event| (0, event)).collect()
+            };
+            events.extend([
+                (80, key(KeyCode::Enter)),
+                (140, release(KeyCode::Enter)),
+            ]);
+            let out = replay(false, events);
+            let (draft, submitted) = draft_outcome(&out);
+            assert!(submitted.is_empty(), "{continuation} submitted: {out:?}");
+            assert!(!out.iter().any(|event| matches!(
+                event,
+                Event::Key(k) if k.code == KeyCode::Enter && k.kind == KeyEventKind::Press
+            )));
+            let pasted: String = out
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Paste(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(pasted, draft, "{continuation}");
         }
     }
 
