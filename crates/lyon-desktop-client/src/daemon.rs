@@ -756,14 +756,15 @@ impl WinJobGuard {
             fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         }
         if !self.handle.is_null() {
-            let h = self.handle;
-            self.handle = core::ptr::null_mut();
             unsafe {
-                let _ = TerminateJobObject(h, 1);
-                if CloseHandle(h) == 0 {
+                if TerminateJobObject(self.handle, 1) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if CloseHandle(self.handle) == 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
+            self.handle = core::ptr::null_mut();
         }
         Ok(())
     }
@@ -902,9 +903,14 @@ impl ManagedDesktopClient {
         let mut errors = Vec::<String>::new();
 
         #[cfg(windows)]
-        if let Some(mut job) = state.job.take() {
-            if let Err(e) = job.terminate_and_close() {
-                errors.push(e.to_string());
+        if let Some(job) = state.job.as_mut() {
+            match job.terminate_and_close() {
+                Ok(()) => {
+                    state.job = None;
+                }
+                Err(e) => {
+                    errors.push(e.to_string());
+                }
             }
         }
 
@@ -973,7 +979,11 @@ impl ManagedDesktopClient {
         if let Some(client) = &state.ipc {
             return Ok(Arc::clone(client));
         }
-        if state.child.is_some() || has_armed_pgid {
+        #[cfg(windows)]
+        let has_live_job = state.job.is_some();
+        #[cfg(not(windows))]
+        let has_live_job = false;
+        if state.child.is_some() || has_armed_pgid || has_live_job {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "lyon-desktopd has an unreaped managed daemon; retry shutdown() before reconnecting",
