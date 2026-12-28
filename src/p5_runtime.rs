@@ -87,6 +87,23 @@ pub fn get_or_init_routine_engine(
     Ok(eng)
 }
 
+/// Shuts down ONLY the routine engine belonging to `cwd`'s canonical workspace (#14).
+/// Never touches any other workspace's routine engine OR any workspace's active meeting session!
+pub async fn shutdown_workspace_routine_engine_async(cwd: &Path) -> io::Result<bool> {
+    let canon_ws = std::fs::canonicalize(cwd)?;
+    let ws_id = workspace_id_for_root(&canon_ws)?;
+    let taken = engines_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ws_id);
+    if let Some(eng) = taken {
+        eng.shutdown().await;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Cleanly shuts down ALL workspace M6 Meeting sessions and Local Routine engines asynchronously
 /// on the owning Tokio runtime (cancellation-safe, zero deadlock!).
 pub async fn shutdown_p5_runtime_async() {
@@ -304,6 +321,14 @@ pub async fn handle_slash_command_async(
                     } else {
                         "desktopd=local_only".into()
                     };
+                    if let Some(eng) = engines_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                    {
+                        let _ = eng.dispatch_desktop_event("meeting", rest);
+                    }
                     Ok(format!(
                         "已记录会议片段 seq={} (provider={wire_provider}, reflex={action:?}, channel={:?}, {remote_status})",
                         frame.seq, frame.channel
@@ -406,28 +431,75 @@ pub async fn handle_slash_command_async(
             let store = LocalRoutineStore::open_for_workspace(state.join("routines"), cwd)?;
             match sub {
                 "add" => {
+                    // Supports ALL 3 personal trigger types:
+                    //   /routine add <rt_id> <interval_secs> <prompt>
+                    //   /routine add <rt_id> interval <secs> <prompt>
+                    //   /routine add <rt_id> watch <rel_path[,rel_path2]> <prompt>
+                    //   /routine add <rt_id> desktop <surface> <contains_text> <prompt>
                     let mut args = rest.splitn(3, char::is_whitespace);
                     let id = args
                         .next()
                         .filter(|s| !s.is_empty())
-                        .ok_or("用法：/routine add <rt_id> <interval_secs> <prompt>")?;
-                    let secs: u64 = args
+                        .ok_or("用法：/routine add <rt_id> <interval <secs>|watch <paths>|desktop <surface> <text>> <prompt>")?;
+                    let kind_or_secs = args
                         .next()
-                        .ok_or("缺少 interval_secs")?
-                        .parse()
-                        .map_err(|_| "interval_secs 必须为正整数")?;
-                    let prompt = args
+                        .filter(|s| !s.is_empty())
+                        .ok_or("缺少触发类型或间隔秒数")?;
+                    let tail = args
                         .next()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or("缺少 prompt")?;
+                        .ok_or("缺少触发参数或 prompt")?;
+
+                    let (trigger, prompt) = match kind_or_secs {
+                        "interval" => {
+                            let mut p2 = tail.splitn(2, char::is_whitespace);
+                            let secs: u64 = p2
+                                .next()
+                                .ok_or("缺少 interval secs")?
+                                .parse()
+                                .map_err(|_| "interval_secs 必须为正整数")?;
+                            let pr = p2.next().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少 prompt")?;
+                            (RoutineTrigger::Interval { interval_secs: secs }, pr.to_owned())
+                        }
+                        "watch" => {
+                            let mut p2 = tail.splitn(2, char::is_whitespace);
+                            let paths_raw = p2.next().filter(|s| !s.is_empty()).ok_or("缺少 watch 路径")?;
+                            let pr = p2.next().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少 prompt")?;
+                            let rel_paths: Vec<String> = paths_raw
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            (RoutineTrigger::FileWatch { rel_paths }, pr.to_owned())
+                        }
+                        "desktop" => {
+                            let mut p3 = tail.splitn(3, char::is_whitespace);
+                            let surface = p3.next().filter(|s| !s.is_empty()).ok_or("缺少 desktop surface")?;
+                            let contains = p3.next().filter(|s| !s.is_empty()).ok_or("缺少 contains_text")?;
+                            let pr = p3.next().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少 prompt")?;
+                            (
+                                RoutineTrigger::DesktopEvent {
+                                    surface: surface.to_owned(),
+                                    contains_text: contains.to_owned(),
+                                },
+                                pr.to_owned(),
+                            )
+                        }
+                        secs_str => {
+                            let secs: u64 = secs_str
+                                .parse()
+                                .map_err(|_| "触发器须为 interval|watch|desktop 或正整数秒数")?;
+                            (RoutineTrigger::Interval { interval_secs: secs }, tail.to_owned())
+                        }
+                    };
+
                     let spec = RoutineSpec {
                         id: id.to_owned(),
                         name: id.to_owned(),
-                        trigger: RoutineTrigger::Interval {
-                            interval_secs: secs,
-                        },
-                        prompt: prompt.to_owned(),
+                        trigger: trigger.clone(),
+                        prompt,
                         enabled: true,
                         requires_write: false,
                         timeout_ms: 30_000,
@@ -436,14 +508,38 @@ pub async fn handle_slash_command_async(
                         run_count: 0,
                     };
                     let saved = store.upsert(spec)?;
-                    // #11: Schedule real on-demand trigger task!
                     let eng = get_or_init_routine_engine(cwd, allow_write)?;
                     eng.schedule_routine(saved.clone(), make_store_recorder_callback(store))
                         .await?;
                     let active = eng.active_task_count().await;
                     Ok(format!(
-                        "已保存并启动本地 Routine：{} (every {}s, enabled={}, active_bg={active})",
-                        saved.id, secs, saved.enabled
+                        "已保存并启动本地 Routine：{} (trigger={trigger:?}, enabled={}, active_bg={active})",
+                        saved.id, saved.enabled
+                    ))
+                }
+                "event" => {
+                    let mut p2 = rest.splitn(2, char::is_whitespace);
+                    let surface = p2
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("用法：/routine event <surface> <observed_text>")?;
+                    let text = p2
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("缺少 observed_text")?;
+                    let receivers = if let Some(eng) = engines_map()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ws_id)
+                        .cloned()
+                    {
+                        eng.dispatch_desktop_event(surface, text)
+                    } else {
+                        0
+                    };
+                    Ok(format!(
+                        "已派发桌面事件 (surface={surface}, subscribers={receivers})"
                     ))
                 }
                 "enable" | "disable" => {
@@ -770,6 +866,75 @@ mod tests {
                     .await
                     .unwrap()
                     .contains("active_bg=0")
+            );
+
+            // 5b. #11: Register FileWatch + DesktopEvent triggers via CLI and fire via `/routine event`!
+            std::fs::write(ws_a.join("watch_me.txt"), "hello").unwrap();
+            assert!(
+                handle_slash_command_async(
+                    "/routine",
+                    "add rt_fw watch watch_me.txt check watch_me",
+                    &ws_a,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap()
+                .contains("FileWatch")
+            );
+            assert!(
+                handle_slash_command_async(
+                    "/routine",
+                    "add rt_de desktop WeCom DEPLOY_DONE notify user",
+                    &ws_a,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap()
+                .contains("DesktopEvent")
+            );
+            assert!(
+                handle_slash_command_async(
+                    "/routine",
+                    "event WeCom CI DEPLOY_DONE",
+                    &ws_a,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap()
+                .contains("subscribers=")
+            );
+
+            // 5c. #14: Workspace-scoped `shutdown_workspace_routine_engine_async(&ws_a)` shuts down ONLY ws_a's
+            //     routine engine — leaving ws_a's active meeting session AND ws_b's routine engine untouched!
+            assert!(
+                handle_slash_command_async(
+                    "/routine",
+                    "add rt_ws_b 60 keep b alive",
+                    &ws_b,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap()
+                .contains("active_bg=1")
+            );
+            assert!(shutdown_workspace_routine_engine_async(&ws_a).await.unwrap());
+            assert!(
+                handle_slash_command_async("/meeting", "status", &ws_a, false, None)
+                    .await
+                    .unwrap()
+                    .contains("gemini_live"),
+                "workspace routine shutdown must NOT stop active meeting sessions"
+            );
+            assert!(
+                handle_slash_command_async("/routine", "list", &ws_b, false, None)
+                    .await
+                    .unwrap()
+                    .contains("active_bg=1"),
+                "shutting down ws_a routine engine must NOT stop ws_b routine engine"
             );
 
             // 6. Async shutdown on current-thread runtime with LIVE scheduled routine (zero deadlock!)

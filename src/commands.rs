@@ -1363,8 +1363,14 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 if !allow_write {
                     return Err("当前权限或模式禁止关闭本地 Routine 引擎".into());
                 }
-                rt.block_on(crate::p5_runtime::shutdown_p5_runtime_async());
-                return Ok("本地 Routine 引擎与 M6 会议会话已优雅关闭。".into());
+                let stopped = rt.block_on(
+                    crate::p5_runtime::shutdown_workspace_routine_engine_async(&settings.root),
+                )?;
+                return Ok(if stopped {
+                    "当前工作区本地 Routine 引擎已优雅关闭。".into()
+                } else {
+                    "当前工作区无运行中的本地 Routine 引擎。".into()
+                });
             }
             rt.block_on(crate::p5_runtime::handle_slash_command_async(
                 name,

@@ -163,12 +163,15 @@ struct ExecBudget {
 }
 
 impl ExecBudget {
-    fn new(fuel: u64, timeout: Duration) -> Self {
-        Self {
+    fn new(fuel: u64, timeout: Duration) -> Result<Self, WasmTrap> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| WasmTrap::Contract("wasm execution timeout overflow".into()))?;
+        Ok(Self {
             fuel,
             ticks: 0,
-            deadline: Instant::now() + timeout,
-        }
+            deadline,
+        })
     }
 
     #[inline]
@@ -381,7 +384,7 @@ impl WasmPluginInstance {
                 "export `{export_name}` is not a function"
             )));
         }
-        let mut budget = ExecBudget::new(self.limits.max_fuel, self.limits.timeout);
+        let mut budget = ExecBudget::new(self.limits.max_fuel, self.limits.timeout)?;
         let module = Arc::clone(&self.module);
         self.exec_func(&module, func_idx, args, &mut budget, 0)
     }
@@ -404,7 +407,7 @@ impl WasmPluginInstance {
         }
         static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
         let req_id = format!("wasm_{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
-        let timeout_ms = self.limits.timeout.as_millis().min(u32::MAX as u128) as u32;
+        let timeout_ms = self.limits.timeout.as_millis().clamp(1, 600_000) as u32;
 
         // #7: Route ALL execution/decode/OOB failures through the unified `outcome` so negative
         // `PluginToolInvoke` receipts are always emitted & contract-validated!
@@ -1072,9 +1075,18 @@ fn decode_wasm_module(bytes: &[u8], max_mem_pages: u32) -> Result<DecodedModule,
     let mut bodies = Vec::new();
     let mut data_segments = Vec::new();
 
+    let mut last_non_custom_sec: u8 = 0;
     while pos < bytes.len() {
         let sec_id = bytes[pos];
         pos += 1;
+        if sec_id != 0 {
+            if sec_id <= last_non_custom_sec {
+                return Err(WasmTrap::InvalidModule(format!(
+                    "duplicate or out-of-order non-custom wasm section id {sec_id}"
+                )));
+            }
+            last_non_custom_sec = sec_id;
+        }
         let sec_len = read_leb_u32(bytes, &mut pos)? as usize;
         let sec_end = pos
             .checked_add(sec_len)
@@ -1645,6 +1657,32 @@ mod tests {
         assert_eq!(bj_receipt.ok, Some(false));
         assert!(bj_receipt.result.is_none());
         assert!(bj_receipt.error.unwrap().contains("JSON"));
+
+        // 8. #5: Duplicate non-custom section MUST fail closed!
+        let mut dup_sec = b" asm   ".to_vec();
+        wasm_builder::section(1, &[1, 0x60, 0, 0], &mut dup_sec);
+        wasm_builder::section(1, &[1, 0x60, 0, 0], &mut dup_sec);
+        assert!(
+            decode_wasm_module(&dup_sec, 16).is_err(),
+            "duplicate non-custom WASM sections must be rejected"
+        );
+
+        // 9. #7: Overflowing `Duration::MAX` timeout MUST NOT panic — returns negative receipt!
+        let ov_path = dir.join("add_ov.wasm");
+        std::fs::write(&ov_path, wasm_builder::build_add_module()).unwrap();
+        let ov_m = test_manifest("add", vec![]);
+        let ov_e = pin_entry(&ov_m.name, &ov_m.version, TEST_COMMIT, PluginRuntime::Wasm, &[], &ov_path).unwrap();
+        let ov_l = PluginLockfile { lockfile_version: 1, plugins: vec![ov_e] };
+        let mut ov_inst = WasmPluginInstance::load_verified(
+            ov_m,
+            &ov_l,
+            &ov_path,
+            WasmLimits { timeout: Duration::MAX, ..WasmLimits::default() },
+        )
+        .unwrap();
+        let ov_rec = ov_inst.invoke_tool("add", &json!({"a": 1, "b": 2})).unwrap();
+        assert_eq!(ov_rec.ok, Some(false));
+        assert!(ov_rec.error.unwrap().contains("overflow"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

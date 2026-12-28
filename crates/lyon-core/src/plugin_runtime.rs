@@ -175,17 +175,8 @@ fn read_regular_nofollow_and_hash_bounded(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK so symlinks fail atomically and FIFOs cannot block before fstat!
-        #[cfg(target_os = "linux")]
-        const NOFOLLOW_NONBLOCK: i32 = 0o400_000 | 0o4_000;
-        #[cfg(target_os = "macos")]
-        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        return Err(PluginError::Io(
-            "unsupported Unix OS without verified O_NOFOLLOW|O_NONBLOCK".into(),
-        ));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        opts.custom_flags(NOFOLLOW_NONBLOCK);
+        // Arch-safe POSIX constants via `libc` (correct on x86_64, AArch64, macOS, BSD, etc.)!
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {

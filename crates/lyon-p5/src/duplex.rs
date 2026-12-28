@@ -590,14 +590,18 @@ impl PersonalMeetingSession {
             None
         };
 
-        let elapsed_us = started.elapsed().as_micros() as u64;
-        let elapsed_ms = (elapsed_us / 1000).max(1) as u32;
-        if elapsed_ms > MAX_BARGE_IN_CANCEL_MS {
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(u64::from(MAX_BARGE_IN_CANCEL_MS)) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("barge-in exceeded {MAX_BARGE_IN_CANCEL_MS}ms budget ({elapsed_ms}ms)"),
+                format!(
+                    "barge-in exceeded strict <{MAX_BARGE_IN_CANCEL_MS}ms budget ({:.3}ms)",
+                    elapsed.as_secs_f64() * 1000.0
+                ),
             ));
         }
+        let elapsed_us = elapsed.as_micros() as u64;
+        let elapsed_ms = (elapsed_us / 1000).max(1) as u32;
         let frame = DuplexFrame {
             session_id: self.session_id.clone(),
             channel: DuplexChannel::BargeIn,

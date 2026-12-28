@@ -919,6 +919,7 @@ dependencies = [
 name = "lyon-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lyon-ai",
  "lyon-contracts",
  "lyon-protocol",

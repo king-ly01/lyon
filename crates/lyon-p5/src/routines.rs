@@ -22,7 +22,8 @@ use lyon_codeintel::read_confined_file_bytes;
 use lyon_memory::{ensure_path_outside_workspace_before_create, sha256_hex, workspace_id_for_root};
 use lyon_sandbox::{Operation, RiskPolicy, RiskPolicyEngine, RiskTier};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+use std::sync::Mutex as StdMutex;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
 pub const MAX_ROUTINES_PER_WORKSPACE: usize = 64;
@@ -411,7 +412,7 @@ struct EngineState {
 /// cancelled/timed-out while awaiting a drained task handle, the handle is placed back into
 /// `draining` and any waiting `shutdown()` callers are woken immediately!
 struct RequeueOnDrop {
-    state: Arc<AsyncMutex<EngineState>>,
+    state: Arc<StdMutex<EngineState>>,
     wakeup: Arc<tokio::sync::Notify>,
     handle: Option<JoinHandle<()>>,
     accounted: bool,
@@ -421,14 +422,13 @@ impl Drop for RequeueOnDrop {
     fn drop(&mut self) {
         if self.accounted {
             self.accounted = false;
-            if let Ok(mut st) = self.state.try_lock() {
-                st.in_flight_drains = st.in_flight_drains.saturating_sub(1);
-                if let Some(h) = self.handle.take() {
-                    st.draining.push(h);
-                }
-            } else if let Some(h) = self.handle.take() {
-                h.abort();
+            // std::sync::Mutex is NEVER held across `.await`, so locking here is always deterministic!
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight_drains = st.in_flight_drains.saturating_sub(1);
+            if let Some(h) = self.handle.take() {
+                st.draining.push(h);
             }
+            drop(st);
             self.wakeup.notify_waiters();
         }
     }
@@ -442,7 +442,7 @@ pub struct LocalRoutineEngine {
     allow_write: bool,
     max_concurrency: usize,
     slots: Arc<Semaphore>,
-    state: Arc<AsyncMutex<EngineState>>,
+    state: Arc<StdMutex<EngineState>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     drain_wakeup: Arc<tokio::sync::Notify>,
@@ -469,7 +469,7 @@ impl LocalRoutineEngine {
             allow_write,
             max_concurrency: cap,
             slots: Arc::new(Semaphore::new(cap)),
-            state: Arc::new(AsyncMutex::new(EngineState::default())),
+            state: Arc::new(StdMutex::new(EngineState::default())),
             shutdown_tx,
             shutdown_rx,
             drain_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -488,7 +488,7 @@ impl LocalRoutineEngine {
 
     /// Returns number of active background routine tasks (strictly `0` when idle!).
     pub async fn active_task_count(&self) -> usize {
-        self.state.lock().await.tasks.len()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.len()
     }
 
     /// Broadcasts a desktop surface observation to any active `DesktopEvent` routine triggers.
@@ -533,7 +533,7 @@ impl LocalRoutineEngine {
         Fut: Future<Output = io::Result<String>>,
     {
         validate_routine_spec(spec)?;
-        if self.state.lock().await.closed {
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "routine engine is shut down",
@@ -600,7 +600,7 @@ impl LocalRoutineEngine {
         // #12: Enforce RiskPolicyEngine & allow_write BEFORE spawning!
         self.enforce_policy(&spec, &self.workspace_root, self.allow_write)?;
 
-        let mut st = self.state.lock().await;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -640,7 +640,7 @@ impl LocalRoutineEngine {
         }
         self.enforce_policy(&spec, &self.workspace_root, self.allow_write)?;
 
-        let mut st = self.state.lock().await;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -711,7 +711,7 @@ impl LocalRoutineEngine {
     /// when the last enabled routine stops.
     pub async fn cancel_routine(&self, id: &str) -> bool {
         let handle = {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.tasks.remove(id)
         };
         if let Some(h) = handle {
@@ -731,7 +731,7 @@ impl LocalRoutineEngine {
     pub async fn shutdown(&self) {
         self.slots.close();
         {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             let drained: Vec<JoinHandle<()>> = st.tasks.drain().map(|(_, h)| h).collect();
             for h in drained {
@@ -746,7 +746,7 @@ impl LocalRoutineEngine {
         loop {
             let notified = self.drain_wakeup.notified();
             let next = {
-                let mut st = self.state.lock().await;
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(h) = st.draining.pop() {
                     st.in_flight_drains += 1;
                     Some(h)
@@ -770,7 +770,7 @@ impl LocalRoutineEngine {
                     guard.handle = None;
                 }
                 {
-                    let mut st = self.state.lock().await;
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight_drains = st.in_flight_drains.saturating_sub(1);
                     guard.accounted = false;
                     if st.tasks.is_empty() && st.draining.is_empty() && st.in_flight_drains == 0 {
