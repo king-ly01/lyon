@@ -9,7 +9,7 @@ use lyon_contracts::msghub_reme::{InterruptRequest, InterruptResume};
 use lyon_contracts::steering::{SteeringItem, SteeringPriority};
 use lyon_contracts::validate::msghub_rules as validate_mh;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::cas::now_ms;
@@ -117,6 +117,7 @@ struct RunningActor {
 #[derive(Default)]
 struct ActorRegistry {
     closed: bool,
+    shutdown_started: bool,
     actors: HashMap<String, RunningActor>,
 }
 
@@ -128,6 +129,8 @@ pub struct LocalActorPool {
     max_concurrency: usize,
     slots: Arc<Semaphore>,
     registry: Arc<AsyncMutex<ActorRegistry>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     wal: Mutex<Connection>,
 }
 
@@ -144,10 +147,13 @@ impl LocalActorPool {
         conn.execute_batch(ACTOR_WAL_SCHEMA).map_err(sql_err)?;
         ensure_actor_wal_migrations(&conn);
         let cap = max_concurrency.max(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Ok(Self {
             max_concurrency: cap,
             slots: Arc::new(Semaphore::new(cap)),
             registry: Arc::new(AsyncMutex::new(ActorRegistry::default())),
+            shutdown_tx,
+            shutdown_rx,
             wal: Mutex::new(conn),
         })
     }
@@ -157,10 +163,13 @@ impl LocalActorPool {
         conn.execute_batch(ACTOR_WAL_SCHEMA).map_err(sql_err)?;
         ensure_actor_wal_migrations(&conn);
         let cap = max_concurrency.max(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Ok(Self {
             max_concurrency: cap,
             slots: Arc::new(Semaphore::new(cap)),
             registry: Arc::new(AsyncMutex::new(ActorRegistry::default())),
+            shutdown_tx,
+            shutdown_rx,
             wal: Mutex::new(conn),
         })
     }
@@ -457,20 +466,32 @@ impl LocalActorPool {
     }
 
     /// Closes the pool (rejecting any new spawns), closes the semaphore, and cancels/aborts/awaits
-    /// all live actors cleanly (zero leftover tasks).
+    /// all live actors cleanly. Concurrent `shutdown()` callers share a completion barrier so NO
+    /// caller returns until every live actor has finished exiting!
     pub async fn shutdown(&self) {
         self.slots.close();
-        let drained: Vec<RunningActor> = {
+        let (is_leader, drained): (bool, Vec<RunningActor>) = {
             let mut reg = self.registry.lock().await;
             reg.closed = true;
-            reg.actors.drain().map(|(_, v)| v).collect()
-        };
-        for actor in drained {
-            actor.steering.request_cancel();
-            if let Some(h) = actor.handle {
-                h.abort();
-                let _ = h.await;
+            if !reg.shutdown_started {
+                reg.shutdown_started = true;
+                (true, reg.actors.drain().map(|(_, v)| v).collect())
+            } else {
+                (false, Vec::new())
             }
+        };
+        if is_leader {
+            for actor in drained {
+                actor.steering.request_cancel();
+                if let Some(h) = actor.handle {
+                    h.abort();
+                    let _ = h.await;
+                }
+            }
+            let _ = self.shutdown_tx.send(true);
+        } else {
+            let mut rx = self.shutdown_rx.clone();
+            let _ = rx.wait_for(|done| *done).await;
         }
     }
 }

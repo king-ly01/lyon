@@ -1343,6 +1343,10 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             if is_mutating && !allow_write {
                 return Err(format!("当前权限或模式禁止执行写操作命令 {name}").into());
             }
+            if name == "/actors" && arg.trim() == "shutdown" {
+                rt.block_on(crate::p4_runtime::shutdown_p4_runtime_async());
+                return Ok("本地 Actor 池已优雅关闭。".into());
+            }
             crate::p4_runtime::handle_slash_command_with_store(
                 name,
                 arg,

@@ -90,24 +90,31 @@ pub fn get_or_init_actor_pool(cwd: &Path) -> io::Result<Arc<LocalActorPool>> {
     Ok(pool)
 }
 
-/// Shuts down a `LocalActorPool` safely from ANY runtime context — including synchronous code,
-/// multi-threaded Tokio runtimes, AND current-thread Tokio runtimes (never panics on `block_in_place`!).
+/// Cleanly shuts down any lazily created local Actor pool asynchronously on the owning Tokio
+/// runtime (zero deadlock on both multi-threaded and `Builder::new_current_thread()` runtimes!).
+pub async fn shutdown_p4_runtime_async() {
+    let Some(slot) = ACTOR_POOL.get() else {
+        return;
+    };
+    let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((_ws_id, pool)) = taken {
+        pool.shutdown().await;
+    }
+}
+
+/// Shuts down a `LocalActorPool` safely from synchronous exit paths (`Drop` / `fn main`).
+/// For async / current-thread Tokio callers, call `shutdown_p4_runtime_async().await` directly.
 fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| h.block_on(pool.shutdown()));
         }
-        Ok(_) => {
-            // Current-thread Tokio runtime: offload to a dedicated OS thread with its own runtime!
-            let _ = std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    rt.block_on(pool.shutdown());
-                }
-            })
-            .join();
+        Ok(h) => {
+            // Inside a current-thread Tokio runtime: schedule shutdown directly on the owning
+            // runtime (NEVER block an OS thread waiting on tasks owned by this blocked thread!).
+            h.spawn(async move {
+                pool.shutdown().await;
+            });
         }
         Err(_) => {
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -120,7 +127,7 @@ fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
     }
 }
 
-/// Cleanly shuts down any lazily created local Actor pool on process exit.
+/// Cleanly shuts down any lazily created local Actor pool on synchronous process exit.
 /// Does ZERO work if no local actor pool was ever initialized.
 pub fn shutdown_p4_runtime() {
     let Some(slot) = ACTOR_POOL.get() else {
@@ -349,71 +356,43 @@ pub fn handle_slash_command_with_store(
             ))
         }
         "/tree" => {
-            // Pure read-only path when `!allow_write` (NEVER creates dirs, DBs, or snapshots!).
+            // Strictly read-only ALWAYS (even when `allow_write == true`): NEVER creates state
+            // dirs, NEVER captures CAS snapshots, NEVER initializes or syncs DAG, NEVER mutates disk!
             let (ws_id, state_path) = resolve_p4_workspace_state_dir(cwd)?;
-            if !allow_write {
-                let cas_dir = state_path.join("cas");
-                let pending_warning = if cas_dir.exists() {
-                    let jpath = cas_dir.join("journals").join(format!("{ws_id}.journal.json"));
-                    if jpath.exists() {
-                        let raw = std::fs::read(&jpath)?;
-                        let j: lyon_memory::RewindJournal = serde_json::from_slice(&raw)?;
-                        format!(
-                            "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；只读模式未修改任何文件，请在可写模式下执行 `/rewind recover`。",
-                            j.tx_id, j.phase
-                        )
-                    } else {
-                        String::new()
-                    }
+            let cas_dir = state_path.join("cas");
+            let pending_warning = if cas_dir.exists() {
+                let jpath = cas_dir.join("journals").join(format!("{ws_id}.journal.json"));
+                if jpath.exists() {
+                    let raw = std::fs::read(&jpath)?;
+                    let j: lyon_memory::RewindJournal = serde_json::from_slice(&raw)?;
+                    format!(
+                        "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；`/tree` 为严格只读命令未修改任何文件，请执行 `/rewind recover`。",
+                        j.tx_id, j.phase
+                    )
                 } else {
                     String::new()
-                };
-                let db_path = state_path.join("dag.db");
-                if !db_path.exists() {
-                    return Ok(format!(
-                        "DAG 会话树 (ws={ws_id}, session={sid})：尚未初始化（只读模式未写入磁盘）。{pending_warning}"
-                    ));
                 }
-                let dag = DagSessionStore::open_read_only(&db_path)?;
-                let (_nodes, branches, current, rendered) = dag.tree(sid)?;
-                return Ok(format!(
-                    "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{pending_warning}",
-                    branches.len()
-                ));
-            }
-
-            // Writable `/tree`: still NEVER mutates workspace files or runs recovery!
-            let (ws_id, state) = p4_workspace_state_dir(cwd)?;
-            let cas = CasStore::open_for_workspace(state.join("cas"), cwd)?;
-            let pending_journal = cas.pending_journal_for_workspace(cwd)?;
-            let dag = DagSessionStore::open(&state.join("dag.db"))?;
-            let snap = cas.capture_snapshot(cwd, None)?;
-            let _ = dag.ensure_session_for_workspace(sid, &ws_id, &snap.snapshot_ref)?;
-            if let (Some(st), Some(real_sid)) = (store, session_id) {
-                let msgs = st.snapshot_session_messages(real_sid)?;
-                let tasks_json = crate::engine::latest_tasks(&msgs)
-                    .and_then(|v| serde_json::to_string(&v).ok());
-                let _ = dag.sync_external_messages(
-                    sid,
-                    &ws_id,
-                    &snap.snapshot_ref,
-                    &msgs,
-                    tasks_json.as_deref(),
-                )?;
-            }
-            let (_nodes, branches, current, rendered) = dag.tree(sid)?;
-            let warning = if let Some(j) = pending_journal {
-                format!(
-                    "\n[WARNING] 检测到未完成的原子回溯日志 (tx_id={}, phase={})；未自动修改工作区文件，请执行 `/rewind recover`。",
-                    j.tx_id, j.phase
-                )
             } else {
                 String::new()
             };
-            Ok(format!(
-                "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{warning}",
-                branches.len()
-            ))
+            let db_path = store
+                .map(|st| st.db_path().to_path_buf())
+                .unwrap_or_else(|| state_path.join("dag.db"));
+            if !db_path.exists() {
+                return Ok(format!(
+                    "DAG 会话树 (ws={ws_id}, session={sid})：尚未初始化（`/tree` 严格只读，未写入磁盘）。{pending_warning}"
+                ));
+            }
+            let dag = DagSessionStore::open_read_only(&db_path)?;
+            match dag.tree(sid) {
+                Ok((_nodes, branches, current, rendered)) => Ok(format!(
+                    "DAG 会话树 (ws={ws_id}, session={sid}, current={current}, branches={}):\n{rendered}{pending_warning}",
+                    branches.len()
+                )),
+                Err(_) => Ok(format!(
+                    "DAG 会话树 (ws={ws_id}, session={sid})：当前会话尚未建立 DAG 节点（使用 `/branch` 初始化）。{pending_warning}"
+                )),
+            }
         }
         "/branch" | "/merge-branch" | "/rewind" => {
             if !allow_write {
@@ -421,7 +400,10 @@ pub fn handle_slash_command_with_store(
             }
             let (ws_id, state) = p4_workspace_state_dir(cwd)?;
             let cas = CasStore::open_for_workspace(state.join("cas"), cwd)?;
-            let dag = DagSessionStore::open(&state.join("dag.db"))?;
+            let dag_db_path = store
+                .map(|st| st.db_path().to_path_buf())
+                .unwrap_or_else(|| state.join("dag.db"));
+            let dag = DagSessionStore::open(&dag_db_path)?;
 
             // Acquire ONE continuous per-workspace exclusive lock spanning recovery, snapshot capture,
             // DAG sync, file apply, unified SQLite commit, and rollback (zero unlocked gap!).
@@ -525,20 +507,14 @@ pub fn handle_slash_command_with_store(
                         expected_current_node: None,
                     };
                     let receipt = if let (Some(st), Some(real_sid)) = (store, session_id) {
-                        st.with_locked_db_path(real_sid, |ext_db| {
-                            dag.atomic_rewind_with_lock(
-                                lock,
-                                &req,
-                                &cas,
-                                cwd,
-                                None,
-                                false,
-                                Some(ext_db),
-                            )
-                            .map_err(Into::into)
+                        // Hold Store mutex while single-DB `dag` (opened on `st.db_path()`) commits
+                        // `dag_*` + `messages` + `sessions` in ONE single-DB crash-atomic WAL tx!
+                        st.with_locked_db_path(real_sid, |_single_db| {
+                            dag.atomic_rewind_with_lock(lock, &req, &cas, cwd, None, false)
+                                .map_err(Into::into)
                         })?
                     } else {
-                        dag.atomic_rewind_with_lock(lock, &req, &cas, cwd, None, false, None)?
+                        dag.atomic_rewind_with_lock(lock, &req, &cas, cwd, None, false)?
                     };
                     if !receipt.ok {
                         return Err(receipt
@@ -595,7 +571,7 @@ mod tests {
         // 1. Pure read-only /tree does NOT create state dir when uninitialized
         let tree_ro =
             handle_slash_command_with_store("/tree", "", &ws, Some(&sid), false, None).unwrap();
-        assert!(tree_ro.contains("只读模式"));
+        assert!(tree_ro.contains("严格只读"));
 
         // 2. Read-only mode MUST refuse ALL mutating commands (/rewind, /branch, /merge-branch, /compile-skill <name>, /actors)
         for (cmd, arg) in [
@@ -611,13 +587,20 @@ mod tests {
             );
         }
 
-        // 3. Writable /tree + /branch succeed
-        let tree_out =
+        // 3. `/tree` is strictly read-only even when `allow_write == true` (creates ZERO dirs/DB!)
+        let (_, expected_state) = resolve_p4_workspace_state_dir(&ws).unwrap();
+        let tree_ro_even_writable =
             handle_slash_command_with_store("/tree", "", &ws, Some(&sid), true, None).unwrap();
-        assert!(tree_out.contains("b_main"));
+        assert!(tree_ro_even_writable.contains("严格只读"));
+        assert!(!expected_state.exists(), "/tree must NEVER create state dir even when allow_write=true");
+
+        // `/branch` initializes DAG, then strictly read-only `/tree` displays b_main + b_alt
         let br_out =
             handle_slash_command_with_store("/branch", "alt", &ws, Some(&sid), true, None).unwrap();
         assert!(br_out.contains("b_alt"));
+        let tree_out =
+            handle_slash_command_with_store("/tree", "", &ws, Some(&sid), true, None).unwrap();
+        assert!(tree_out.contains("b_main"));
 
         // 4. Real /compile-skill compiles repeated trajectories & persists with CAS (Some(0) -> v1, Some(1) -> v2)
         let t1 = TrajectoryTrace {
@@ -664,14 +647,32 @@ mod tests {
                 .unwrap();
         assert!(list_out.contains("read_hello"));
 
-        // 5. Current-thread Tokio runtime MUST NOT panic when calling shutdown_p4_runtime()!
-        let _pool = get_or_init_actor_pool(&ws).unwrap();
+        // 5. Current-thread Tokio runtime with a LIVE running actor shuts down cleanly via
+        //    `shutdown_p4_runtime_async().await` with ZERO deadlock or panic!
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
-            shutdown_p4_runtime();
+            let pool = get_or_init_actor_pool(&ws).unwrap();
+            let ws_c = ws.clone();
+            let _h = pool
+                .spawn_actor("live_ct_actor", ws_c, |ctx| async move {
+                    loop {
+                        if ctx.steering.is_cancelled() {
+                            return Ok("cancelled".into());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                shutdown_p4_runtime_async(),
+            )
+            .await
+            .expect("shutdown_p4_runtime_async must not deadlock on current-thread runtime with live actor");
         });
 
         let _ = std::fs::remove_dir_all(&base);

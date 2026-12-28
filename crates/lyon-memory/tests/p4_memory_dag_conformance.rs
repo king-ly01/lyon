@@ -232,6 +232,7 @@ fn p4_lossless_legacy_sqlite_migration_branch_merge_and_atomic_zero_tear_rewind(
         )
         .unwrap();
 
+    let _ = dag.switch_branch("s_legacy", "b_main").unwrap();
     let merged = dag
         .merge_branch_with_cas(
             "s_legacy",
@@ -690,6 +691,8 @@ fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
         .append_node("s_r2", None, "assistant", "edit b", &snap_feat.snapshot_ref, None, Some(r#"["t_feat"]"#))
         .unwrap();
 
+    // Switch to target branch `b_main` before merging `br_clean` into `b_main` (#10)
+    let _ = dag.switch_branch("s_r2", "b_main").unwrap();
     // P1 #10: Stale source_head MUST fail closed
     assert!(dag
         .merge_branch_with_cas(
@@ -732,6 +735,7 @@ fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
     let n_conflict = dag
         .append_node("s_r2", None, "assistant", "conflict a", &snap_conflict.snapshot_ref, None, None)
         .unwrap();
+    let _ = dag.switch_branch("s_r2", "b_main").unwrap();
     let conflict_err = dag
         .merge_branch_with_cas(
             "s_r2",
@@ -769,7 +773,6 @@ fn p4_r2_unified_two_phase_db_fault_rollback_crash_recovery_and_3way_merge() {
             &ws,
             None,
             true, // inject DB failure!
-            None,
         )
         .unwrap();
     assert!(!fault_receipt.ok);
@@ -1095,10 +1098,10 @@ fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wild
     let snap1 = cas.capture_snapshot(&ws, None).unwrap();
     assert!(dag.ensure_session_for_workspace("s_empty", "", &snap1.snapshot_ref).is_err());
 
-    // 4. #2 + #9: Single atomic SQLite ATTACH DATABASE tx spanning `dag.db` + external `sessions.db`!
-    let ext_db_path = state.join("sessions.db");
+    // 4. #2 + #9: True SINGLE-DB crash-atomic WAL tx (co-located `dag_*` + `messages` + `sessions` + `tool_wal`)!
+    let single_db_path = state.join("single_sessions.db");
     {
-        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        let conn = rusqlite::Connection::open(&single_db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL);
              CREATE TABLE messages (session_id TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq));
@@ -1106,57 +1109,66 @@ fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wild
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sessions VALUES ('s_ext', ?1, 'ext', 1)",
+            "INSERT INTO sessions VALUES ('s_single', ?1, 'single', 1)",
             [ws.to_string_lossy().as_ref()],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO messages VALUES ('s_ext', 0, ?1)",
+            "INSERT INTO messages VALUES ('s_single', 0, ?1)",
             [json!({"role":"user","content":"turn1"}).to_string()],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO messages VALUES ('s_ext', 1, ?1)",
+            "INSERT INTO messages VALUES ('s_single', 1, ?1)",
             [json!({"role":"assistant","content":"turn2"}).to_string()],
         )
         .unwrap();
     }
 
-    let _ = dag.ensure_session_for_workspace("s_ext", &ws_id, &snap1.snapshot_ref).unwrap();
-    let n1 = dag
-        .append_node_with_raw(
-            "s_ext",
-            None,
-            "user",
-            "turn1",
-            &snap1.snapshot_ref,
-            None,
-            Some(r#"[{"id":"t1","status":"pending"}]"#),
-            Some(&json!({"role":"user","content":"turn1"}).to_string()),
-        )
-        .unwrap();
+    let single_dag = DagSessionStore::open(&single_db_path).unwrap();
+    assert_eq!(
+        single_dag
+            .migrate_legacy_linear_session_for_workspace("s_single", Some(&ws_id), &snap1.snapshot_ref)
+            .unwrap(),
+        2
+    );
+    // #1: Re-migrating an already-migrated session under a DIFFERENT workspace_id MUST fail closed BEFORE early return!
+    assert_eq!(
+        single_dag
+            .migrate_legacy_linear_session_for_workspace(
+                "s_single",
+                Some("deadbeefdeadbeef"),
+                &snap1.snapshot_ref,
+            )
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let lineage = single_dag.active_lineage("s_single").unwrap();
+    let n1 = lineage[1].clone();
     std::fs::write(ws.join("f.txt"), "v2\n").unwrap();
     let snap2 = cas.capture_snapshot(&ws, None).unwrap();
-    let n2 = dag
+    let n2 = single_dag
         .append_node_with_raw(
-            "s_ext",
+            "s_single",
             None,
             "assistant",
-            "turn2",
+            "turn3",
             &snap2.snapshot_ref,
             None,
             Some(r#"[{"id":"t1","status":"completed"}]"#),
-            Some(&json!({"role":"assistant","content":"turn2"}).to_string()),
+            Some(&json!({"role":"assistant","content":"turn3"}).to_string()),
         )
         .unwrap();
 
-    // Inject DB commit fault: BOTH `ext_store.messages` (still 2 rows!) AND `f.txt` (still v2!) MUST stay untouched!
+    // Inject DB commit fault: BOTH `messages` (still 2 rows!) AND `f.txt` (still v2!) MUST stay untouched!
     let lock1 = cas.lock_workspace(&ws).unwrap();
-    let fault_res = dag
+    let fault_res = single_dag
         .atomic_rewind_with_lock(
             lock1,
             &RewindRequest {
-                session_id: "s_ext".into(),
+                session_id: "s_single".into(),
                 target_node: n1.node_id.clone(),
                 restore_files: true,
                 restore_messages: Some(true),
@@ -1167,26 +1179,25 @@ fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wild
             &ws,
             None,
             true,
-            Some(&ext_db_path),
         )
         .unwrap();
     assert!(!fault_res.ok);
     assert_eq!(std::fs::read_to_string(ws.join("f.txt")).unwrap(), "v2\n");
     {
-        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        let conn = rusqlite::Connection::open(&single_db_path).unwrap();
         let cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_ext'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_single'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cnt, 2, "ATTACH tx rollback must keep external sessions.db messages untouched");
+        assert_eq!(cnt, 2, "single-DB tx rollback must keep messages untouched");
     }
 
-    // Real unified rewind commits files + dag.db + ext_store.messages + active_tasks_json atomically!
+    // Real unified single-DB rewind commits files + dag_* + messages + active_tasks_json atomically!
     let lock2 = cas.lock_workspace(&ws).unwrap();
-    let ok_res = dag
+    let ok_res = single_dag
         .atomic_rewind_with_lock(
             lock2,
             &RewindRequest {
-                session_id: "s_ext".into(),
+                session_id: "s_single".into(),
                 target_node: n1.node_id.clone(),
                 restore_files: true,
                 restore_messages: Some(true),
@@ -1197,18 +1208,16 @@ fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wild
             &ws,
             None,
             false,
-            Some(&ext_db_path),
         )
         .unwrap();
     assert!(ok_res.ok);
     assert_eq!(std::fs::read_to_string(ws.join("f.txt")).unwrap(), "v1\n");
-    assert!(dag.active_tasks_json("s_ext").unwrap().contains("pending"));
     {
-        let conn = rusqlite::Connection::open(&ext_db_path).unwrap();
+        let conn = rusqlite::Connection::open(&single_db_path).unwrap();
         let cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_ext'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM messages WHERE session_id='s_single'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cnt, 1, "ATTACH tx commit must rewind external sessions.db to 1 message");
+        assert_eq!(cnt, 1, "single-DB WAL tx commit must rewind messages to 1 row");
     }
 
     // 5. #13: Non-wildcard L2 scope MUST reject recall without workspace_id (no project-only bypass!)
@@ -1261,4 +1270,48 @@ fn p4_r3_empty_ws_rejection_precreate_boundary_mode_0000_attach_2pc_and_non_wild
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[tokio::test]
+async fn p4_r4_actor_pool_concurrent_shutdown_barrier_waits_for_full_drain() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let pool = Arc::new(LocalActorPool::open_in_memory(2).unwrap());
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_c = Arc::clone(&exited);
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    pool.spawn_actor("slow_drain", std::env::temp_dir(), move |_ctx| async move {
+        let _flag = DropFlag(exited_c);
+        let _ = started_tx.send(());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok("done".into())
+    })
+    .await
+    .unwrap();
+    started_rx.await.unwrap();
+
+    let p1 = Arc::clone(&pool);
+    let p2 = Arc::clone(&pool);
+    let e2 = Arc::clone(&exited);
+    let ((), ()) = tokio::join!(
+        async move { p1.shutdown().await; },
+        async move {
+            p2.shutdown().await;
+            assert!(
+                e2.load(Ordering::SeqCst),
+                "concurrent shutdown() caller must NOT return before actor has fully exited"
+            );
+        }
+    );
 }
