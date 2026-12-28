@@ -38,6 +38,9 @@ const RING_LIMIT: usize = 256;
 const BROADCAST_CAP: usize = 512;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Server-side admission deadline for `POST /steer`, strictly shorter than `CMD_TIMEOUT`
+/// so the host gate expires and fails closed BEFORE the HTTP client can time out.
+const STEER_ADMIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WireEvent {
@@ -87,24 +90,33 @@ pub enum WireEvent {
 
 #[derive(Debug)]
 enum SteerGate {
-    Pending(tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>),
+    Pending {
+        tx: tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>,
+        deadline: std::time::Instant,
+    },
     TimedOut,
     Responded,
 }
 
 /// Atomic admission + acknowledgment gate shared between `POST /steer` and the host loop.
-/// Holding the internal mutex across timeout cancellation and host admission guarantees
-/// that a timed-out HTTP request can NEVER enqueue a late duplicate steer.
+/// Holding the internal mutex across deadline enforcement, HTTP drop cancellation, and host
+/// admission guarantees that a timed-out or disconnected HTTP request can NEVER enqueue late.
 #[derive(Clone, Debug)]
 pub struct SteerResponder(Arc<Mutex<SteerGate>>);
 
 impl SteerResponder {
-    fn new_pair() -> (
+    fn new_pair(
+        timeout: Duration,
+    ) -> (
         Self,
         tokio::sync::oneshot::Receiver<lyon_contracts::steering::SteerHttpResponse>,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self(Arc::new(Mutex::new(SteerGate::Pending(tx)))), rx)
+        let deadline = std::time::Instant::now() + timeout;
+        (
+            Self(Arc::new(Mutex::new(SteerGate::Pending { tx, deadline }))),
+            rx,
+        )
     }
 
     #[cfg(test)]
@@ -112,23 +124,27 @@ impl SteerResponder {
         Self,
         tokio::sync::oneshot::Receiver<lyon_contracts::steering::SteerHttpResponse>,
     ) {
-        Self::new_pair()
+        Self::new_pair(STEER_ADMIT_TIMEOUT)
     }
 
-    /// Returns `true` if the HTTP caller already timed out, dropped, or received a response.
+    /// Returns `true` if the admission deadline elapsed or the HTTP caller timed out, dropped,
+    /// or already received a response.
     pub fn is_closed(&self) -> bool {
         let guard = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*guard {
-            SteerGate::Pending(tx) => tx.is_closed(),
+            SteerGate::Pending { tx, deadline } => {
+                std::time::Instant::now() >= *deadline || tx.is_closed()
+            }
             SteerGate::TimedOut | SteerGate::Responded => true,
         }
     }
 
-    /// Atomically runs `admit` and delivers its response ONLY if the HTTP caller has not
-    /// timed out or disconnected. Returns `None` without calling `admit` if abandoned.
+    /// Atomically runs `admit` and delivers its response ONLY if the admission deadline has not
+    /// elapsed and the HTTP caller has not timed out or disconnected. Returns `None` without
+    /// calling `admit` if expired or abandoned.
     pub fn admit_and_respond(
         &self,
         admit: impl FnOnce() -> lyon_contracts::steering::SteerHttpResponse,
@@ -138,23 +154,26 @@ impl SteerResponder {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let closed = match &*guard {
-            SteerGate::Pending(tx) => tx.is_closed(),
+            SteerGate::Pending { tx, deadline } => {
+                std::time::Instant::now() >= *deadline || tx.is_closed()
+            }
             SteerGate::TimedOut | SteerGate::Responded => true,
         };
         if closed {
-            if matches!(*guard, SteerGate::Pending(_)) {
+            if matches!(*guard, SteerGate::Pending { .. }) {
                 *guard = SteerGate::TimedOut;
             }
             return None;
         }
         let resp = admit();
         let prev = std::mem::replace(&mut *guard, SteerGate::Responded);
-        if let SteerGate::Pending(tx) = prev {
+        if let SteerGate::Pending { tx, .. } = prev {
             let _ = tx.send(resp.clone());
         }
         Some(resp)
     }
 
+    #[cfg(test)]
     pub fn respond(&self, response: lyon_contracts::steering::SteerHttpResponse) {
         let _ = self.admit_and_respond(|| response);
     }
@@ -165,13 +184,23 @@ impl SteerResponder {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *guard {
-            SteerGate::Pending(_) => {
+            SteerGate::Pending { .. } => {
                 *guard = SteerGate::TimedOut;
                 true
             }
             SteerGate::TimedOut => true,
             SteerGate::Responded => false,
         }
+    }
+}
+
+/// Cancels `SteerResponder` atomically if `steer_handler_with_timeout` is dropped early
+/// (e.g. HTTP client disconnects or cancels the request before receiving a reply).
+struct SteerCancelGuard(SteerResponder);
+
+impl Drop for SteerCancelGuard {
+    fn drop(&mut self) {
+        let _ = self.0.cancel_on_timeout();
     }
 }
 
@@ -1244,7 +1273,7 @@ async fn steer_handler(
     State(state): State<Arc<BrokerState>>,
     request: Request,
 ) -> axum::response::Response {
-    steer_handler_with_timeout(state, request, CMD_TIMEOUT).await
+    steer_handler_with_timeout(state, request, STEER_ADMIT_TIMEOUT).await
 }
 
 async fn steer_handler_with_timeout(
@@ -1307,7 +1336,8 @@ async fn steer_handler_with_timeout(
             error: Some("steering text and turn_id must not be blank".to_owned()),
         });
     }
-    let (responder, mut reply_rx) = SteerResponder::new_pair();
+    let (responder, mut reply_rx) = SteerResponder::new_pair(timeout);
+    let _drop_guard = SteerCancelGuard(responder.clone());
     let cmd = RemoteCommand::Steer {
         turn_id: parsed.turn_id,
         prompt: parsed.text,
@@ -2850,4 +2880,101 @@ fn steer_handler_timeout_prevents_post_timeout_late_enqueue() {
     }
     assert!(!admit_ran, "admit closure must never execute after timeout");
     assert_eq!(ch.counts().0, 0, "no late duplicate steer may enter SteeringChannel");
+}
+
+
+#[test]
+fn steer_gate_blocks_expired_deadline_and_dropped_http_handler() {
+    use lyon_contracts::generated::steering as cs;
+
+    // 1. Server admission timeout must stay strictly shorter than client HTTP timeout.
+    assert!(
+        STEER_ADMIT_TIMEOUT < CMD_TIMEOUT,
+        "server admission deadline ({STEER_ADMIT_TIMEOUT:?}) must be strictly shorter than client CMD_TIMEOUT ({CMD_TIMEOUT:?})"
+    );
+
+    // 2. Expired gate deadline refuses admission even while reply_rx is still alive.
+    let (responder, _live_rx) = SteerResponder::new_pair(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(responder.is_closed(), "expired deadline must report is_closed()==true");
+    let ch = crate::engine::SteeringChannel::new(crate::engine::DeliveryMode::OneAtATime);
+    let mut ran = false;
+    let res = responder.admit_and_respond(|| {
+        ran = true;
+        let item = ch.push_steer("late", crate::engine::SteeringSource::Broker).unwrap();
+        cs::SteerHttpResponse {
+            status: 200,
+            accepted: true,
+            item_id: Some(item.id),
+            queue_depth: Some(1),
+            fallback: None,
+            error: None,
+        }
+    });
+    assert!(res.is_none(), "expired gate must refuse admission");
+    assert!(!ran, "admit closure must not execute after deadline expiry");
+    assert_eq!(ch.counts().0, 0);
+
+    // 3. Dropped/cancelled HTTP handler future triggers SteerCancelGuard and blocks late enqueue.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (tx_ev, _) = broadcast::channel(4);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(BrokerState {
+            session_id: "drop-sess".into(),
+            token: "tok".into(),
+            tx: tx_ev,
+            cmd_tx,
+            snapshot: Mutex::new(HostSnapshot::default()),
+            next_seq: AtomicU64::new(1),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/steer")
+            .header("authorization", "Bearer tok")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"turn_id": "turn_9", "text": "client disconnected"}).to_string(),
+            ))
+            .unwrap();
+
+        let mut handler_fut = Box::pin(steer_handler_with_timeout(
+            state,
+            req,
+            Duration::from_secs(30),
+        ));
+        // Poll handler until it enqueues RemoteCommand::Steer and parks awaiting reply_rx, then drop it.
+        let cmd = tokio::select! {
+            _ = &mut handler_fut => panic!("handler should stay pending before host responds"),
+            received = cmd_rx.recv() => received.expect("command enqueued before client drop"),
+        };
+        drop(handler_fut); // simulates client TCP disconnect / cancellation
+
+        let ch2 = crate::engine::SteeringChannel::new(crate::engine::DeliveryMode::OneAtATime);
+        let mut ran2 = false;
+        match cmd {
+            RemoteCommand::Steer { prompt, reply, .. } => {
+                assert!(reply.is_closed(), "dropped HTTP handler must mark gate closed");
+                let out = reply.admit_and_respond(|| {
+                    ran2 = true;
+                    let item = ch2.push_steer(prompt, crate::engine::SteeringSource::Broker).unwrap();
+                    cs::SteerHttpResponse {
+                        status: 200,
+                        accepted: true,
+                        item_id: Some(item.id),
+                        queue_depth: Some(1),
+                        fallback: None,
+                        error: None,
+                    }
+                });
+                assert!(out.is_none(), "dropped HTTP handler must prevent late enqueue");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(!ran2, "admit closure must not execute after handler drop");
+        assert_eq!(ch2.counts().0, 0);
+    });
 }
