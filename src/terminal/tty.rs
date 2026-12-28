@@ -59,6 +59,13 @@ mod abort_restore {
         pub(super) fn arm(&self, active: bool) {
             self.active.store(active, Ordering::Release);
         }
+
+        /// A guard that owns no hook and is never armed: for tests that build a `Terminal`
+        /// without a tty, where the real one has nothing to restore.
+        #[cfg(test)]
+        pub(super) fn disarmed() -> Self {
+            Self { previous: None, active: Arc::new(AtomicBool::new(false)) }
+        }
     }
 
     impl Drop for Guard {
@@ -80,6 +87,8 @@ pub(super) struct Terminal {
     pub(super) mode: Mode,
     pub(super) color: bool,
     pub(super) paste_wanted: bool,
+    /// Whether raw escape sequences may be written at all (see `vt_sequences`).
+    pub(super) vt: bool,
     pub(super) paste_active: std::cell::Cell<bool>,
 }
 
@@ -213,8 +222,75 @@ fn reset_terminal_on_exit(
     Ok(())
 }
 
+/// Whether the console parses ANSI escape sequences itself. A raw sequence written outside a
+/// crossterm command needs this (crossterm's own commands fall back to the Win32 console API
+/// without it, consulting the same `supports_ansi`); a legacy console (`cmd` or Windows
+/// PowerShell 5.1 without VT processing) would print one as text.
+#[cfg(not(windows))]
+pub(super) fn vt_sequences() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn vt_sequences() -> bool {
+    crossterm::ansi_support::supports_ansi()
+}
+
+/// What `enter` keeps of the caller's wishes on a console without VT processing: no color
+/// (every color frame is raw escape sequences) and the setup that color would have written.
+/// Bracketed paste stays wanted: crossterm reports it unsupported there and it is left off.
+fn plan(color: bool, live: bool, vt: bool) -> (bool, bool) {
+    (color && vt, (color && vt) || live)
+}
+
+/// `setup` on a given writer. The raw sequences (`?7h`, the scroll-region reservation)
+/// are written only where the console parses escape sequences: `enter` turns color off
+/// on a console without VT processing, and this keeps the promise even for a caller that
+/// asked for color anyway. crossterm's commands are written either way; they fall back to
+/// the console API themselves.
+fn write_setup(
+    out: &mut impl Write,
+    mode: Mode,
+    color: bool,
+    paste_wanted: bool,
+    vt: bool,
+    paste_active: &std::cell::Cell<bool>,
+) -> io::Result<()> {
+    if !color {
+        if paste_wanted {
+            paste_active.set(try_enable_bracketed_paste(out)?);
+        }
+        return Ok(());
+    }
+    if mode == Mode::Alternate {
+        execute!(out, EnterAlternateScreen, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+        if vt {
+            write!(out, "\x1b[?7h")?;
+            reserve_prompt(out)?;
+        }
+        execute!(out, cursor::SavePosition)?;
+    } else if pinned_dock_enabled() {
+        // Primary-screen DECSTBM bottom-pinned dock: keeps native scrollback
+        // (top margin = 1 pushes scrolled lines into terminal scrollback)
+        // while locking the input/status/task dock strictly to the bottom rows.
+        execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0), cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+        if vt {
+            reserve_prompt(out)?;
+        }
+        execute!(out, cursor::SavePosition)?;
+    } else {
+        execute!(out, cursor::Hide)?;
+        paste_active.set(try_enable_bracketed_paste(out)?);
+    }
+    Ok(())
+}
+
 impl Terminal {
     pub(super) fn enter(mode: Mode, color: bool, live: bool) -> io::Result<Self> {
+        let vt = vt_sequences();
+        let (color, paste_wanted) = plan(color, live, vt);
         #[cfg(all(unix, any(panic = "abort", test)))]
         let abort_restore = abort_restore::Guard::install(mode, color)?;
         terminal::enable_raw_mode()?;
@@ -223,7 +299,8 @@ impl Terminal {
             abort_restore,
             mode,
             color,
-            paste_wanted: color || live,
+            paste_wanted,
+            vt,
             paste_active: std::cell::Cell::new(false),
         };
         guard.setup()?;
@@ -243,45 +320,17 @@ impl Terminal {
     /// The sequences that put the terminal in Lyon's hands: `enter` and the return
     /// from `suspend` both go through here.
     pub(super) fn setup(&self) -> io::Result<()> {
-        if !self.color {
-            if self.paste_wanted {
-                let mut stdout = io::stdout();
-                self.paste_active
-                    .set(try_enable_bracketed_paste(&mut stdout)?);
-            }
-            return Ok(());
-        }
         let mut out = io::stdout();
-        if self.mode == Mode::Alternate {
-            execute!(
-                out,
-                EnterAlternateScreen,
-                Clear(ClearType::All),
-                cursor::MoveTo(0, 0),
-                cursor::Hide
-            )?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-            write!(out, "\x1b[?7h")?;
-            reserve_prompt(&mut out)?;
-            execute!(out, cursor::SavePosition)?;
-        } else if pinned_dock_enabled() {
-            // Primary-screen DECSTBM bottom-pinned dock: keeps native scrollback
-            // (top margin = 1 pushes scrolled lines into terminal scrollback)
-            // while locking the input/status/task dock strictly to the bottom rows.
-            execute!(
-                out,
-                Clear(ClearType::All),
-                cursor::MoveTo(0, 0),
-                cursor::Hide
-            )?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-            reserve_prompt(&mut out)?;
-            execute!(out, cursor::SavePosition)?;
-        } else {
-            execute!(out, cursor::Hide)?;
-            self.paste_active.set(try_enable_bracketed_paste(&mut out)?);
-        }
-        Ok(())
+        self.setup_into(&mut out)
+    }
+
+    /// `setup` on a given writer. The raw sequences (`?7h`, the scroll-region reservation)
+    /// are written only where the console parses escape sequences: `enter` turns color off
+    /// on a console without VT processing, and this keeps the promise even for a caller that
+    /// asked for color anyway. crossterm's commands are written either way; they fall back to
+    /// the console API themselves.
+    fn setup_into(&self, out: &mut impl Write) -> io::Result<()> {
+        write_setup(out, self.mode, self.color, self.paste_wanted, self.vt, &self.paste_active)
     }
 
     /// Hands the terminal to a child for `run`: the prompt row is cleared and the
@@ -1557,5 +1606,113 @@ impl Drop for Terminal {
             let _ = execute!(out, LeaveAlternateScreen);
         }
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+// Runs on every platform, Windows included: the decision and the bytes are the same
+// code paths there (`vt_sequences` is `supports_ansi()` on Windows, which is what a
+// legacy `cmd` or Windows PowerShell 5.1 console answers).
+#[cfg(test)]
+mod vt_fallback_tests {
+    use super::*;
+
+    // [WIN-P0-1] A console without VT processing (`cmd`, Windows PowerShell 5.1 on a legacy
+    // host) prints a raw escape sequence as text. The setup must then write none of Lyon's
+    // own: color is dropped on entry, and even a caller that keeps it gets only crossterm's
+    // commands (which fall back to the console API there), never `?7h` nor a scroll region.
+    #[test]
+    fn win_p0_1_setup_without_vt_writes_no_raw_escape_sequences() {
+        assert_eq!(plan(true, false, false), (false, false));
+        assert_eq!(plan(true, true, false), (false, true));
+        assert_eq!(plan(true, false, true), (true, true));
+        for (mode, color) in [(Mode::Alternate, false), (Mode::Alternate, true), (Mode::Inline, true)] {
+            let mut out: Vec<u8> = Vec::new();
+            let paste_active = std::cell::Cell::new(false);
+            write_setup(&mut out, mode, color, color, false, &paste_active).unwrap();
+            let text = String::from_utf8_lossy(&out);
+            let inline = matches!(mode, Mode::Inline);
+            assert!(!text.contains("\x1b[?7h"), "inline={inline} color={color}: {text:?}");
+            let decstbm = regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap();
+            assert!(!decstbm.is_match(&text), "scroll region: {text:?}");
+            if !color {
+                assert!(out.is_empty(), "inline={inline}: {text:?}");
+            } else {
+                assert!(text.contains("\x1b[?1049h") || text.contains("\x1b[2J") || text.contains("\x1b[?25l"), "{text:?}");
+            }
+        }
+        // With VT the same setup writes them: `reserve_prompt` reads the real terminal size,
+        // so that half is exercised through `Terminal::enter` by the tty tests above.
+    }
+
+    // [WIN-P0-1] The same promise through the real `Terminal` path `enter` and `suspend`
+    // use (`setup_into`), not only through `write_setup` directly: a guard built the way
+    // `enter` builds one on a console without VT processing writes no raw sequence, in
+    // every mode, however the caller set color. On Windows this is exactly the guard
+    // `enter` builds when `supports_ansi()` is false.
+    #[test]
+    fn win_p0_1_terminal_setup_without_vt_writes_no_raw_escape_sequences() {
+        for mode in [Mode::Alternate, Mode::Inline] {
+            for caller_color in [false, true] {
+                let (color, paste_wanted) = plan(caller_color, false, false);
+                assert!(!color, "color is dropped on entry without VT");
+                let guard = Terminal {
+                    #[cfg(all(unix, any(panic = "abort", test)))]
+                    abort_restore: abort_restore::Guard::disarmed(),
+                    mode,
+                    color,
+                    paste_wanted,
+                    vt: false,
+                    paste_active: std::cell::Cell::new(false),
+                };
+                let mut out: Vec<u8> = Vec::new();
+                guard.setup_into(&mut out).unwrap();
+                assert!(out.is_empty(), "mode {} caller_color {caller_color}: {:?}", if matches!(mode, Mode::Alternate) { "alternate" } else { "inline" }, String::from_utf8_lossy(&out));
+            }
+        }
+        // A guard that kept color on a console without VT (the way `suspend` rebuilds one
+        // from `self.color`) still writes none of the sequences that console would print as
+        // text; what it does write is crossterm's, which the console API carries there.
+        let guard = Terminal {
+            #[cfg(all(unix, any(panic = "abort", test)))]
+            abort_restore: abort_restore::Guard::disarmed(),
+            mode: Mode::Alternate,
+            color: true,
+            paste_wanted: true,
+            vt: false,
+            paste_active: std::cell::Cell::new(false),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        guard.setup_into(&mut out).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("\x1b[?7h"), "autowrap is Lyon's own and VT-only: {text:?}");
+        assert!(!regex::Regex::new(r"\x1b\[(?:1;\d+)?r").unwrap().is_match(&text), "scroll region: {text:?}");
+    }
+
+    // [WIN-P0-1] The decision table itself, platform-independent, so the Windows branch of
+    // `vt_sequences` (`supports_ansi`) is the only thing left to the host and the fallback
+    // it selects is pinned here: without VT, color is always dropped; `live` still asks for
+    // bracketed paste, which crossterm then refuses through the console API on a legacy
+    // host (see `win_p0_1_terminal_setup_without_vt_writes_no_raw_escape_sequences`).
+    #[test]
+    fn win_p0_1_plan_drops_color_and_live_setup_without_vt() {
+        assert_eq!(plan(true, true, false), (false, true));
+        assert_eq!(plan(false, true, false), (false, true));
+        assert_eq!(plan(false, false, false), (false, false));
+        assert_eq!(plan(true, false, false), (false, false));
+        assert_eq!(plan(true, false, true), (true, true));
+        assert_eq!(plan(true, true, true), (true, true));
+        assert_eq!(plan(false, true, true), (false, true));
+        assert_eq!(plan(false, false, true), (false, false));
+    }
+
+    // [WIN-P0-1] On Windows the decision is the host's answer, and a legacy `cmd` or
+    // Windows PowerShell 5.1 console answers false. `vt_sequences` must agree with
+    // `supports_ansi` exactly, so the fallback above is the one that console gets.
+    #[cfg(windows)]
+    #[test]
+    fn win_p0_1_windows_vt_sequences_follows_ansi_support() {
+        assert_eq!(vt_sequences(), crossterm::ansi_support::supports_ansi());
+        let (color, _) = plan(true, false, vt_sequences());
+        assert_eq!(color, crossterm::ansi_support::supports_ansi());
     }
 }

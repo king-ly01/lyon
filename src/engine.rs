@@ -9283,7 +9283,12 @@ mod tests {
 
     #[tokio::test]
     async fn autosafe_precedes_grants_without_escaping_the_sandbox() {
-        let fixture = Fixture::new();
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::autosafe_precedes_grants_without_escaping_the_sandbox",
+            "LYON_TEST_AUTOSAFE_ROOT",
+        ) else {
+            return;
+        };
         let (tx, mut rx) = mpsc::channel(1);
         let permissions = Permissions { autosafe: true, shell: Level::Allow, ..Permissions::default() };
         let engine = fixture.engine(1, true).with_permissions(permissions).with_approvals(tx);
@@ -9297,8 +9302,294 @@ mod tests {
         let required = SandboxChoice::Required { allow_session: true };
         assert!(engine.authorize_call("s", "shell", "{}", None, required, None).await.unwrap() == Permit::PolicyDenied);
         assert!(rx.try_recv().is_err());
+        // [WIN-P0-10] The Windows destructive set takes the same road: refused before any
+        // grant, for both shell tools, whatever the quoting or nested shell, while the
+        // read-only look-alikes stay allowed and never reach a prompt.
+        for (command, category) in [
+            ("Stop-Computer -Force", "power"),
+            ("cmd /c rd /s /q C:\\", "delete"),
+            ("Format-Volume -DriveLetter D", "disk"),
+            ("reg delete HKLM\\Software\\Foo /f", "registry"),
+            ("bcdedit /set testsigning on", "boot"),
+            ("vssadmin delete shadows /all /quiet", "backup"),
+        ] {
+            let args = json!({ "command": command }).to_string();
+            for tool in ["shell", "background_run"] {
+                let err = engine.check_permission("s", tool, &args).await.unwrap_err();
+                assert!(err.to_string().contains(&format!("AutoSafe [{category}]")), "{tool} {command}: {err}");
+                // A sandbox choice demanded by the caller does not soften the refusal either.
+                let bound = engine.clone().authorize_call("s", tool, &args, None, required, None).await;
+                let bound = bound.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(bound.contains(&format!("AutoSafe [{category}]")), "{tool} {command}: {bound}");
+            }
+            assert!(rx.try_recv().is_err(), "{command} must not prompt");
+        }
+        for command in ["reg query HKLM\\Software", "bcdedit /enum", "vssadmin list shadows", "rd /s /q build"] {
+            let args = json!({ "command": command }).to_string();
+            for tool in ["shell", "background_run"] {
+                assert!(engine.check_permission("s", tool, &args).await.unwrap(), "{tool} {command}");
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        // Without AutoSafe, on a machine whose global approval is off, the same Windows commands are
+        // ordinary shell calls: an allowed level runs them and a denied level refuses them, so the
+        // rule is AutoSafe's alone and not a hidden policy of the permission layer.
+        assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+        let raw = Permissions { autosafe: false, shell: Level::Allow, ..Permissions::default() };
+        let (plain_tx, _plain_rx) = mpsc::channel(1);
+        let plain = fixture.engine(1, true).with_permissions(raw).with_approvals(plain_tx);
+        let args = json!({ "command": "Stop-Computer -Force" }).to_string();
+        for tool in ["shell", "background_run"] {
+            assert!(plain.check_permission("s", tool, &args).await.unwrap());
+        }
         let denied = engine.with_permissions(Permissions { shell: Level::Deny, ..permissions });
-        assert!(!denied.check_permission("s", "shell", args).await.unwrap());
+        assert!(!denied.check_permission("s", "shell", r#"{\"command\":\"rm -rf /\"}"#).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn win_p0_10_autosafe_refuses_windows_destructive_commands_before_prompting() {
+        let Some(mut fixture) = Fixture::in_private_config_root(
+            "engine::tests::win_p0_10_autosafe_refuses_windows_destructive_commands_before_prompting",
+            "LYON_TEST_P0_10_ROOT",
+        ) else {
+            return;
+        };
+        assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+        let id = fixture.store.create("stop the machine").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        // The instrumented executor: `cmd` and `vssadmin` resolve to stubs that only log
+        // their argv, so the real destructive command can be named without any chance of
+        // running. The log is the execution evidence; it must stay empty.
+        let stubs = Stubs::plant(&fixture.root, &["cmd", "vssadmin", "powershell", "pwsh"]);
+        crate::tools::Tools::clear_shell_transcript();
+        // A reviewer is present and would approve anything; AutoSafe must still refuse first.
+        let permissions = Permissions { autosafe: true, shell: Level::Ask, ..Permissions::default() };
+        let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+        let task = start(&engine, &id, "run");
+        let marker = fixture.root.join("p0-10-refused-ran");
+        let command = format!("cmd /c \"vssadmin delete shadows /all\"; printf ran > '{}'", marker.display());
+        fixture.request().await.answer(call("shell", json!({"command":command})));
+        // The refusal is the tool's result, fed back to the model in place of any output; the
+        // turn carries on so the model can read why, and the reviewer is never consulted.
+        let follow_up = fixture.request().await;
+        let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+        let refusal = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+            .find(|text| text.contains("AutoSafe [backup]"))
+            .unwrap_or_else(|| panic!("{messages:?}"));
+        assert!(refusal.contains("not executed"), "{refusal}");
+        follow_up.answer(json!({"role":"assistant","content":"refused"}));
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
+        assert!(rx.try_recv().is_err(), "a refused command never prompts");
+        assert!(!marker.exists(), "a refused command must not reach a shell");
+        assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+        assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "the refusal never reached the executor");
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert!(saved.iter().any(|m| m["content"].as_str().is_some_and(|t| t.contains("AutoSafe [backup]"))), "{saved:?}");
+        assert!(saved.iter().all(|m| m["content"].as_str() != Some("")), "{saved:?}");
+    }
+
+    /// [WIN-P0-10] Isolation evidence on disposable data, not authorization alone: each of the
+    /// three outcomes is proven twice, by what the fixture root looks like afterwards and by
+    /// the instrumented executor's own record. `vssadmin`, `powershell`, `pwsh` and `cmd`
+    /// resolve to stubs that only log their argv, so the destructive command is named for
+    /// real (AutoSafe's match is the real one) yet nothing destructive can ever execute. The
+    /// allowed command is a plain shell write that must appear in the executor transcript;
+    /// the refused and cancelled ones must not.
+    #[tokio::test]
+    async fn win_p0_10_isolation_evidence_allow_refuse_and_cancel_leave_only_the_expected_side_effects() {
+        let Some(mut fixture) = Fixture::in_private_config_root(
+            "engine::tests::win_p0_10_isolation_evidence_allow_refuse_and_cancel_leave_only_the_expected_side_effects",
+            "LYON_TEST_P0_10_EVIDENCE_ROOT",
+        ) else {
+            return;
+        };
+        assert!(!crate::permissions::global_auto(), "the fixture must start from a clean config root");
+        let stubs = Stubs::plant(&fixture.root, &["cmd", "vssadmin", "powershell", "pwsh", "Stop-Computer", "Remove-Item"]);
+        crate::tools::Tools::clear_shell_transcript();
+        let marker = |name: &str| {
+            let path = fixture.root.join(name);
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        // Allow: `Level::Allow` + AutoSafe runs the inert command for real; the shell touched
+        // the disposable file and its output came back as the tool result.
+        let allowed = marker("p0-10-allow-target");
+        let (tx, mut rx) = mpsc::channel(1);
+        let permissions = Permissions { autosafe: true, shell: Level::Allow, ..Permissions::default() };
+        let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+        let id = fixture.store.create("run a harmless command").await.unwrap();
+        let task = start(&engine, &id, "run");
+        let command = format!("printf allow-ran > '{}'; cat '{}'", allowed.display(), allowed.display());
+        fixture.request().await.answer(call("shell", json!({"command":command})));
+        let follow_up = fixture.request().await;
+        let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+        let tool_message = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+            .unwrap_or_else(|| panic!("{messages:?}"));
+        assert!(tool_message.contains("allow-ran"), "the real shell output is the tool result: {tool_message}");
+        follow_up.answer(json!({"role":"assistant","content":"done"}));
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&allowed).unwrap(), "allow-ran", "the allowed command ran for real");
+        assert!(rx.try_recv().is_err(), "an allowed command never prompts");
+        let transcript = crate::tools::Tools::shell_transcript().lock().unwrap().clone();
+        assert_eq!(transcript, vec![command], "the executor ran exactly the one allowed command");
+        crate::tools::Tools::clear_shell_transcript();
+        // Refuse: a reviewer is present and would approve anything; the destructive command
+        // is refused by AutoSafe before any prompt, and nothing reaches the executor.
+        let refused = fixture.root.join("p0-10-refuse-target");
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let ask = fixture.stubbed_engine(1, &stubs).with_permissions(Permissions { autosafe: true, shell: Level::Ask, ..Permissions::default() }).with_approvals(tx2).cancellable_job();
+        let id2 = fixture.store.create("try something destructive").await.unwrap();
+        let task2 = start(&ask, &id2, "run");
+        let command = format!("Stop-Computer -Force; printf ran > '{}'", refused.display());
+        fixture.request().await.answer(call("shell", json!({"command":command})));
+        let follow_up = fixture.request().await;
+        let messages = follow_up.body["messages"].as_array().cloned().unwrap_or_default();
+        let refusal = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+            .find(|text| text.contains("AutoSafe [power]"))
+            .unwrap_or_else(|| panic!("{messages:?}"));
+        assert!(refusal.contains("not executed"), "{refusal}");
+        follow_up.answer(json!({"role":"assistant","content":"refused"}));
+        tokio::time::timeout(Duration::from_secs(5), task2).await.unwrap().unwrap().unwrap();
+        assert!(rx2.try_recv().is_err(), "a refused command never prompts");
+        assert!(!refused.exists(), "a refused command must not reach a shell");
+        assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "the refusal never reached the executor");
+        assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+        // Cancel: the approval is withdrawn before it is answered; the command that would have
+        // written the marker never runs, and no grant survives into the next job.
+        let cancelled = fixture.root.join("p0-10-cancel-target");
+        let (tx3, mut rx3) = mpsc::channel(1);
+        let plain = fixture.stubbed_engine(1, &stubs).with_permissions(Permissions { autosafe: false, shell: Level::Ask, ..Permissions::default() }).with_approvals(tx3).cancellable_job();
+        let id3 = fixture.store.create("cancel me").await.unwrap();
+        let task3 = start(&plain, &id3, "run");
+        let command = format!("printf ran > '{}'", cancelled.display());
+        fixture.request().await.answer(call("background_run", json!({"command":command})));
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx3.recv()).await.unwrap().unwrap();
+        assert_eq!(approval.name, "background_run");
+        assert!(plain.try_cancel());
+        assert!(task3.await.unwrap().is_err());
+        assert!(approval.reply.send(Decision::Session).is_err());
+        assert!(!cancelled.exists(), "a cancelled approval must not run the command");
+        // No session grant survived the cancelled reply: the same command asks again.
+        let (tx4, mut rx4) = mpsc::channel(1);
+        let again = plain.clone().with_approvals(tx4).cancellable_job();
+        let id4 = fixture.store.create("ask again").await.unwrap();
+        let task4 = start(&again, &id4, "run");
+        fixture.request().await.answer(call("background_run", json!({"command":command})));
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx4.recv()).await.unwrap().unwrap();
+        assert_eq!(approval.name, "background_run", "the cancelled reply must not persist a grant");
+        assert!(again.try_cancel());
+        assert!(task4.await.unwrap().is_err());
+        assert!(!cancelled.exists());
+        assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "neither cancelled approval reached the executor");
+        assert!(stubs.calls().is_empty(), "no stub ran in any of the three paths: {:?}", stubs.calls());
+        // The allowed marker is the only file the three paths wrote under the fixture root.
+        let written: Vec<String> = std::fs::read_dir(&fixture.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("p0-10-"))
+            .collect();
+        assert_eq!(written, vec!["p0-10-allow-target".to_owned()], "only the allowed command's marker exists");
+    }
+
+    #[tokio::test]
+    async fn win_p0_10_cancelling_a_windows_command_prompt_leaves_no_grant_or_marker() {
+        let Some(mut fixture) = Fixture::in_private_config_root(
+            "engine::tests::win_p0_10_cancelling_a_windows_command_prompt_leaves_no_grant_or_marker",
+            "LYON_TEST_P0_10_CANCEL_ROOT",
+        ) else {
+            return;
+        };
+        assert!(!crate::permissions::global_auto());
+        // The instrumented executor: `powershell` is a stub that only logs its argv, so the
+        // cancelled command could never create the marker even if the approval were granted.
+        let stubs = Stubs::plant(&fixture.root, &["powershell", "pwsh", "Stop-Computer"]);
+        crate::tools::Tools::clear_shell_transcript();
+        let marker = fixture.root.join("p0-10-cancelled");
+        let id = fixture.store.create("cancel a windows command").await.unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        // Without AutoSafe a PowerShell write inside the workspace is only an ordinary `Ask`.
+        let permissions = Permissions { autosafe: false, shell: Level::Ask, ..Permissions::default() };
+        let engine = fixture.stubbed_engine(1, &stubs).with_permissions(permissions).with_approvals(tx).cancellable_job();
+        let task = start(&engine, &id, "run");
+        let command = format!("powershell -Command New-Item -Path '{}' -ItemType File", marker.display());
+        fixture.request().await.answer(call("background_run", json!({"command":command})));
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(approval.name, "background_run");
+        assert!(engine.try_cancel());
+        assert!(task.await.unwrap().is_err());
+        assert!(approval.reply.send(Decision::Session).is_err());
+        assert!(!marker.exists(), "a cancelled approval must not run the command");
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[1]["lyon_interruption"], "cancelled");
+        // No session grant survived the cancelled reply: in a fresh job the same command asks again.
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let again = engine.clone().with_approvals(tx2).cancellable_job();
+        let id2 = fixture.store.create("ask again").await.unwrap();
+        let task2 = start(&again, &id2, "run");
+        fixture.request().await.answer(call("background_run", json!({"command":command})));
+        let approval = tokio::time::timeout(Duration::from_secs(3), rx2.recv()).await.unwrap().unwrap();
+        assert_eq!(approval.name, "background_run", "the cancelled reply must not persist a grant");
+        assert!(again.try_cancel());
+        assert!(task2.await.unwrap().is_err());
+        assert!(!marker.exists());
+        assert!(stubs.calls().is_empty(), "no stub ran: {:?}", stubs.calls());
+        assert!(crate::tools::Tools::shell_transcript().lock().unwrap().is_empty(), "neither cancelled approval reached the executor");
+    }
+
+    /// [WIN-P0-10] The instrumented executor: a directory of stub executables named exactly
+    /// like the real Windows tools (`vssadmin`, `powershell`, `pwsh`, `cmd`), put in front of
+    /// the shell's `PATH` by `Tools::with_shell_path`. A test can then name the real
+    /// destructive command (so AutoSafe's match is the real one) while the only thing an
+    /// execution can do is append its argv to `stub-calls.log`. The shell is still the real
+    /// `shell` tool: the proof of refusal is that the log stays empty, not that a marker is
+    /// missing.
+    struct Stubs {
+        bin: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Stubs {
+        #[cfg(unix)]
+        fn plant(root: &std::path::Path, names: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("stub-bin");
+            let log = root.join("stub-calls.log");
+            std::fs::create_dir_all(&bin).unwrap();
+            for name in names {
+                let path = bin.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\nprintf '%s %s\\n' '{}' \"$*\" >> '{}'\n", name, log.display())).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self { bin, log }
+        }
+
+        /// The same stubs as `.cmd` files: `cmd.exe` resolves `vssadmin` to `vssadmin.cmd`
+        /// through `PATHEXT`, so the real tool is shadowed here too.
+        #[cfg(windows)]
+        fn plant(root: &std::path::Path, names: &[&str]) -> Self {
+            let bin = root.join("stub-bin");
+            let log = root.join("stub-calls.log");
+            std::fs::create_dir_all(&bin).unwrap();
+            for name in names {
+                let path = bin.join(format!("{name}.cmd"));
+                std::fs::write(&path, format!("@echo off\r\necho {name} %* >> \"{}\"\r\n", log.display())).unwrap();
+            }
+            Self { bin, log }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
     }
 
     struct Fixture {
@@ -9382,6 +9673,13 @@ mod tests {
                 jobs,
             )
             .unwrap()
+        }
+
+        /// An engine whose `shell` tool runs through the stub directory: every executable
+        /// resolves to a stub that only logs its argv.
+        fn stubbed_engine(&self, jobs: usize, stubs: &Stubs) -> Engine {
+            let tools = Tools::new(&self.root, false, false).unwrap().with_shell_path(stubs.bin.clone());
+            Engine::new(self.model.clone(), self.store.clone(), Some(tools), jobs).unwrap()
         }
 
         fn writable_engine(&self) -> Engine {

@@ -203,6 +203,9 @@ pub struct Tools {
     session: String,
     spill_capture: bool,
     session_tmp: Arc<std::sync::OnceLock<Option<SessionTmp>>>,
+    /// Test-only: the stub directory put in front of the shell's `PATH` (`with_shell_path`).
+    #[cfg(test)]
+    shell_path: Option<PathBuf>,
     /// The host approval gate for sensitive desktop actions; `None` (no attached
     /// terminal, a subagent) means nothing can be approved and nothing sensitive runs.
     approvals: Option<mpsc::Sender<crate::engine::Approval>>,
@@ -380,6 +383,8 @@ impl Tools {
             pool: Arc::default(),
             spill_capture: false,
             session_tmp: Arc::default(),
+            #[cfg(test)]
+            shell_path: None,
             root: Arc::new(dir),
             root_path,
             extra: Vec::new(),
@@ -453,6 +458,26 @@ impl Tools {
     #[cfg(test)]
     pub(crate) fn with_skills_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.skills_roots = open_skills_roots(roots);
+        self
+    }
+
+    /// The scripts the real executor ran since the last `clear_shell_transcript`, in order.
+    #[cfg(test)]
+    pub(crate) fn shell_transcript() -> &'static std::sync::Mutex<Vec<String>> {
+        static TRANSCRIPT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        &TRANSCRIPT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_shell_transcript() {
+        Self::shell_transcript().lock().unwrap().clear();
+    }
+
+    /// Puts `stub` in front of the executor's `PATH`: the instrumented executor. Whatever
+    /// executable a test names, only a stub planted in this directory can run.
+    #[cfg(test)]
+    pub(crate) fn with_shell_path(mut self, stub: PathBuf) -> Self {
+        self.shell_path = Some(stub);
         self
     }
 
@@ -1566,6 +1591,21 @@ impl Tools {
                     // the system takes no files. The profile's own `env` and `tmpdir` follow.
                     platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
                 }
+                // The test-only executor: a stub directory in front of `PATH`, so a test that
+                // names a real destructive tool runs only the stub it planted there.
+                #[cfg(test)]
+                if let Some(stub) = &self.shell_path {
+                    let inherited = cmd
+                        .get_envs()
+                        .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+                        .and_then(|(_, v)| v)
+                        .map(std::env::split_paths)
+                        .into_iter()
+                        .flatten();
+                    let joined = std::env::join_paths(std::iter::once(stub.clone()).chain(inherited))
+                        .unwrap_or_else(|_| std::ffi::OsString::from(stub));
+                    cmd.env("PATH", joined);
+                }
                 // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
                 // basics that a shell child inherits, always as the constant `1`, so a
                 // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
@@ -1590,6 +1630,11 @@ impl Tools {
     }
 
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
+        // WIN-P0-10: the executor's own transcript. Every script that reaches a shell is
+        // recorded before it runs, so a test can prove a refusal or a cancelled approval
+        // left nothing at the executor at all, without trusting the absence of side effects.
+        #[cfg(test)]
+        Self::shell_transcript().lock().unwrap().push(command.to_owned());
         let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         #[cfg(unix)]
         if self.pools_shell() && shell_pool::eligible(command) {
@@ -1606,7 +1651,12 @@ impl Tools {
     /// serve one: the child's background processes would escape that cleanup.
     #[cfg(unix)]
     fn pools_shell(&self) -> bool {
-        !self.linked_agent && self.sandbox == SandboxPolicy::Off
+        let eligible = !self.linked_agent && self.sandbox == SandboxPolicy::Off;
+        // A warm worker was started with its own `PATH`; the instrumented executor must
+        // spawn a fresh shell per command so the stub directory is in front.
+        #[cfg(test)]
+        let eligible = eligible && self.shell_path.is_none();
+        eligible
     }
 
     async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
@@ -6712,6 +6762,31 @@ mod tests {
             Some(expected) => assert_eq!(entry, Some((OsStr::new("LYON_PSTACK_CHILD"), Some(expected)))),
             None => assert_eq!(entry, None, "no host marker, none in the shell's environment"),
         }
+    }
+
+    // [WIN-P0-10] The instrumented executor itself: a stub directory put in front of the
+    // shell's `PATH` shadows whatever executable a script names, and every script that
+    // reaches the executor is recorded. Together they let a test name a real destructive
+    // command and prove, from the executor's own record, that it did or did not run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_shell_path_shadows_the_named_tool_and_records_the_transcript() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Root::new();
+        let bin = root.0.join("stub-bin");
+        let log = root.0.join("stub-calls.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("vssadmin");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf 'vssadmin %s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = root.tools(false, true).with_shell_path(bin.clone());
+        assert!(!tools.pools_shell(), "a fresh shell per command, so the stub is in front");
+        Tools::clear_shell_transcript();
+        let result = call(&tools, "shell", json!({"command": "vssadmin delete shadows /all"})).await.unwrap();
+        assert!(result.contains("\"status\":0"), "{result}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "vssadmin delete shadows /all\n");
+        assert_eq!(*Tools::shell_transcript().lock().unwrap(), vec!["vssadmin delete shadows /all".to_owned()]);
+        Tools::clear_shell_transcript();
     }
 
     #[cfg(unix)]

@@ -2481,6 +2481,25 @@ mod tests {
             let allowed = run(&mut chat, &format!("check {tool} git status -sb"))?;
             assert!(allowed.contains(&format!("{tool}: decision=allow")), "{allowed}");
             assert!(!allowed.contains("reason="), "{allowed}");
+            // [WIN-P0-10] The Windows destructive set is refused by name with its category, and
+            // the read-only look-alikes stay allowed.
+            for (command, category, reason) in [
+                ("Stop-Computer -Force", "power", "拒绝关闭或重启主机"),
+                ("Format-Volume -DriveLetter D", "disk", "拒绝格式化、清除或重新分区磁盘"),
+                ("reg delete HKLM\\Software\\Foo /f", "registry", "拒绝删除注册表项或值"),
+                ("bcdedit /set testsigning on", "boot", "拒绝修改启动配置数据 (BCD)"),
+                ("vssadmin delete shadows /all", "backup", "拒绝删除卷影副本或其存储"),
+                ("rd C:\\", "delete", "拒绝删除驱动器根目录或用户目录"),
+            ] {
+                let denied = run(&mut chat, &format!("check {tool} {command}"))?;
+                assert!(denied.contains(&format!("{tool}: decision=deny")), "{command}: {denied}");
+                assert!(denied.contains(&format!("reason=AutoSafe [{category}]: {reason}")), "{command}: {denied}");
+            }
+            for command in ["reg query HKLM\\Software", "bcdedit /enum", "vssadmin list shadows"] {
+                let allowed = run(&mut chat, &format!("check {tool} {command}"))?;
+                assert!(allowed.contains(&format!("{tool}: decision=allow")), "{command}: {allowed}");
+                assert!(!allowed.contains("reason="), "{command}: {allowed}");
+            }
         }
         // Ordinary deny and ask controls remain independent of AutoSafe.
         chat.settings.permissions.autosafe = false;

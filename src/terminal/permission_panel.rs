@@ -947,6 +947,125 @@ mod confirmation_tests {
         assert!(!confirm_with(vec![Event::Paste("onfirm\r".into())]));
     }
 
+    // [WIN-P0-3] The old unconditional 50 ms fold is gone, but the edges it used to get wrong
+    // stay pinned: presses 49, 50 and 51 ms apart each keep their own release and confirm, a
+    // release that lands before the next press or inside its gap both count, and a fast roll
+    // inside 8 ms (one batch) is pre-typing and never confirms, whatever its releases.
+    #[test]
+    fn win_p0_3_presses_around_the_old_fold_window_keep_their_releases() {
+        for step in [49, 50, 51] {
+            for hold in [20, step - 1, step + 10] {
+                assert!(
+                    confirmation_from_windows_input(typed_events("confirm\r", step, hold)),
+                    "step {step} hold {hold}"
+                );
+            }
+        }
+        for step in [8, 9, 12, 16] {
+            assert!(
+                confirmation_from_windows_input(typed_events("confirm\r", step, 3)),
+                "batch boundary step {step}"
+            );
+        }
+    }
+
+    // [WIN-P0-3] Presses less than 8 ms apart were queued before the prompt (the adapter
+    // stamps keys when it reads them), so a whole word read that way is not a typed
+    // confirmation whatever its releases say: it folds, and the prompt cancels.
+    #[test]
+    fn win_p0_3_presses_inside_the_batch_gap_never_confirm() {
+        for step in [0, 1, 4, 7] {
+            assert!(
+                !confirmation_from_windows_input(typed_events("confirm\r", step, 1)),
+                "presses {step} ms apart with their releases are a batch, not typing"
+            );
+        }
+        // Keys read in one batch without their releases are a paste whatever their spacing,
+        // and one key of a typed word kept held turns the whole run into a paste.
+        for step in [0, 1, 4, 7, 8, 20, 60] {
+            assert!(
+                !confirmation_from_windows_input(press_events("confirm\r", step)),
+                "presses {step} ms apart without releases are a paste"
+            );
+        }
+        let mut mixed = vec![(0, key(KeyCode::Char('c'))), (0, key(KeyCode::Char('o')))];
+        mixed.extend(typed_events("nfirm\r", 60, 20).into_iter().map(|(at, e)| (at + 100, e)));
+        mixed.extend([(5, release(KeyCode::Char('c')))]);
+        mixed.sort_by_key(|(at, _)| *at);
+        assert!(!confirmation_from_windows_input(mixed), "a batched pair with one key held is a paste");
+
+        // The same batched pair, both released, followed by the typed rest still cancels: a
+        // batch delivered together is pre-typing, not evidence of a keyboard.
+        let mut batched = vec![(0, key(KeyCode::Char('c'))), (0, key(KeyCode::Char('o')))];
+        batched.extend(typed_events("nfirm\r", 60, 20).into_iter().map(|(at, e)| (at + 100, e)));
+        batched.extend([(5, release(KeyCode::Char('c'))), (5, release(KeyCode::Char('o')))]);
+        batched.sort_by_key(|(at, _)| *at);
+        assert!(!confirmation_from_windows_input(batched), "a released batched pair is still a batch");
+        // Keys 8 ms apart or more, each with its release, confirm.
+        for step in [8, 20, 60] {
+            assert!(
+                confirmation_from_windows_input(typed_events("confirm\r", step, 1)),
+                "presses {step} ms apart with their releases are typing"
+            );
+        }
+    }
+
+    // A confirmation interrupted by an Esc, a resize or a mouse move is over; the next prompt
+    // starts clean, so a typed answer after the interruption confirms on its own evidence and a
+    // paste after it still cancels.
+    #[test]
+    fn win_p0_3_interrupted_confirmation_then_a_fresh_one() {
+        let mut interrupted = typed_events("confi", 60, 20);
+        interrupted.push((350, key(KeyCode::Esc)));
+        assert!(!confirmation_from_windows_input(interrupted), "Esc cancels the pending prompt");
+
+        // A fresh confirmation after the interruption: the first attempt's keys are not reused.
+        let mut again = typed_events("confirm\r", 60, 20);
+        for (at, _) in again.iter_mut() {
+            *at += 1_000;
+        }
+        assert!(confirmation_from_windows_input(again), "a fresh prompt confirms typing");
+
+        let mut pasted_later = press_events("confirm\r", 20);
+        for (at, _) in pasted_later.iter_mut() {
+            *at += 1_000;
+        }
+        assert!(!confirmation_from_windows_input(pasted_later), "a fresh prompt still cancels a paste");
+
+        // Evidence mixed with a paste in either order: the typed part is real, the paste is not,
+        // and the combination can never stand in for a whole typed confirmation.
+        let mut typed_then_paste = typed_events("con", 60, 20);
+        typed_then_paste.push((250, Event::Paste("firm\r".into())));
+        assert!(!confirmation_from_windows_input(typed_then_paste), "typed then pasted tail");
+        let mut paste_then_typed = vec![(0, Event::Paste("con".into()))];
+        paste_then_typed.extend(typed_events("firm\r", 60, 20).into_iter().map(|(at, e)| (at + 100, e)));
+        assert!(!confirmation_from_windows_input(paste_then_typed), "pasted head then typed");
+
+        // The reader itself ends on Esc and on an ended input; neither authorizes.
+        let mut cut = typed_events("confirm\r", 60, 20).into_iter().map(|(_, e)| e);
+        let _ = cut.next();
+        assert!(!PermissionPanel::read_confirmation(|| Ok(cut.next().unwrap())).unwrap());
+    }
+
+    // A held key's release after the 600 ms sensitive wait is too late: the run has folded
+    // already. Inside it, a release up to the wait still confirms.
+    #[test]
+    fn win_p0_3_sensitive_wait_boundary() {
+        let slow = typed_events("confirm", 60, 20);
+        // Enter held for 599 ms then released confirms; held past 600 ms without a release does not.
+        let enter_at = 60 * 7;
+        let mut held_ok = slow.clone();
+        held_ok.push((enter_at, key(KeyCode::Enter)));
+        held_ok.push((enter_at + 599, release(KeyCode::Enter)));
+        held_ok.sort_by_key(|(at, _)| *at);
+        assert!(confirmation_from_windows_input(held_ok), "release inside the sensitive wait");
+
+        let mut held_long = slow;
+        held_long.push((enter_at, key(KeyCode::Enter)));
+        held_long.sort_by_key(|(at, _)| *at);
+        assert!(!confirmation_from_windows_input(held_long), "Enter never released folds");
+    }
+
     fn panel(global_auto: bool) -> PermissionPanel {
         PermissionPanel {
             book: None,

@@ -9622,6 +9622,7 @@ mod tests {
         assert!(update.contains("install_builtin_voice"), "lyon install bundles the voice model");
         // A voice runtime failure after the executable is installed must not propagate.
         let install = update.split("fn install_with<").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(install.contains("skip_voice_env: Option<&OsStr>"), "install_with takes injected skip_voice_env:\n{install}");
         assert!(install.contains("Err(error) => crate::t!("), "voice errors fold into the report:\n{install}");
         assert!(!install.contains("?"), "no `?` after the executable copy:\n{install}");
     }

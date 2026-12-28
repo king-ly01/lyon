@@ -18,6 +18,11 @@ const TYPED_GAP: u64 = 8;
 const REPEAT_GAP: u64 = 30;
 /// Presses kept for a typed run; a longer untyped run is pasted text.
 const PRESS_CAP: usize = 256;
+/// The longest a guarded run waits for releases at all, from its first press: a stream of
+/// events (repeats of a held key, releases that answer nothing, a slow markerless paste)
+/// can keep re-arming the per-event wait, and the prompt must still settle. A run cut off
+/// here is one whose keys never all answered, so it folds as a paste and the prompt cancels.
+const RUN_DEADLINE: u64 = 3000;
 
 /// A run of key presses held while it waits for its releases. A guarded prompt keeps it
 /// across ignored events (mouse, resize, focus) so a typed key is not decided before its
@@ -36,6 +41,8 @@ struct Run {
     burst_at: Option<Instant>,
     /// For each press, when it was last pressed down; a repeat moves only its own entry.
     held_at: Vec<Instant>,
+    /// When the run stops waiting for releases, however many events keep arriving.
+    deadline: Option<Instant>,
 }
 
 impl Run {
@@ -152,24 +159,35 @@ impl Input {
         let resuming = self.held.is_some();
         let mut run = self.held.take().unwrap_or_default();
         let mut deferred = None;
+        // How long to wait for the next event of a guarded run. While any press is still
+        // unanswered the full release wait holds, whatever the press count: a queued press
+        // never shortens the wait for the releases already owed ([WIN-P0-3]). Only a run
+        // that owes nothing (all answered), or one already folding (paste, continuing,
+        // crowded), settles quickly; the run deadline bounds the total.
         let quiet = |run: &Run| -> u64 {
             let wait = if self.require_evidence { SENSITIVE_WAIT } else { RELEASE_WAIT };
-            if run.pasted || run.continuing || run.crowded {
+            if run.pasted || run.continuing {
                 50
-            } else if run.presses.len() < 2 && !run.multiline {
-                if self.require_evidence && !run.all_answered() {
-                    wait
-                } else {
-                    50
-                }
-            } else if run.all_answered() {
+            } else if run.crowded {
+                // [WIN-P0-3] Keys queued less than 8 ms apart still owe their releases: the
+                // batch settles quickly only once every key of it has answered.
+                if run.all_answered() { 50 } else { wait }
+            } else if run.presses.is_empty() || run.all_answered() {
                 50
             } else {
                 wait
             }
         };
         let mut timeout = if resuming && self.guarded { quiet(&run) } else { wait };
-        while let Some(event) = poll(timeout)? {
+        loop {
+            if self.guarded && let Some(deadline) = run.deadline {
+                let remaining = deadline.saturating_duration_since(now());
+                if remaining.is_zero() {
+                    break;
+                }
+                timeout = timeout.min(remaining.as_millis() as u64);
+            }
+            let Some(event) = poll(timeout)? else { break };
             if run.presses.is_empty()
                 && !run.multiline
                 && !matches!(&event, Event::Key(k) if k.kind == KeyEventKind::Release)
@@ -187,10 +205,16 @@ impl Input {
                     continue;
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Release => {
+                    // [WIN-P0-2] A release is a key event of the run too: a stream of only
+                    // releases (none answering a press) must still meet the run deadline,
+                    // so it is stamped here exactly as a press is below.
+                    if self.guarded {
+                        run.deadline.get_or_insert_with(|| now() + Duration::from_millis(RUN_DEADLINE));
+                    }
                     if self.guarded && !run.continuing && !run.pasted && !run.truncated {
                         answer(&run.presses, &mut run.answered, key.code);
                     }
-                    if self.guarded && !run.presses.is_empty() {
+                    if self.guarded {
                         timeout = quiet(&run);
                     }
                     continue;
@@ -234,6 +258,9 @@ impl Input {
                 }
             };
             let at = now();
+            if self.guarded {
+                run.deadline.get_or_insert_with(|| at + Duration::from_millis(RUN_DEADLINE));
+            }
             if self.guarded
                 && self.require_evidence
                 && let Event::Key(key) = &event
@@ -393,6 +420,37 @@ mod tests {
         out
     }
 
+    /// Drives one `read` to its first answer and returns it with the simulated clock then:
+    /// how long the prompt waited before settling the run in front of it.
+    fn first_answer_at(guarded: bool, evidence: bool, events: Vec<(u64, Event)>) -> (Option<Event>, u64) {
+        let mut input = Input::default();
+        input.guard(guarded);
+        input.require_evidence(evidence);
+        let start = Instant::now();
+        let ms = Cell::new(0);
+        let mut events = events.into_iter().peekable();
+        let answer = input
+            .read(
+                500,
+                || start + Duration::from_millis(ms.get()),
+                |wait| {
+                    let end = ms.get() + wait;
+                    match events.next_if(|(at, _)| *at <= end) {
+                        Some((at, event)) => {
+                            ms.set(at.max(ms.get()));
+                            Ok(Some(event))
+                        }
+                        None => {
+                            ms.set(end);
+                            Ok(None)
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        (answer, ms.get())
+    }
+
     #[test]
     fn chunked_chinese_crlf_only_inserts_paste() {
         let mut events = Vec::new();
@@ -543,15 +601,46 @@ mod tests {
         assert_eq!(replay(true, events), [Event::Paste("confirm\r".into())]);
     }
 
+    // [WIN-P0-3] Keys pre-typed before a sensitive prompt, then delivered as one batch with
+    // their releases, are not a typed confirmation: the crowded fold stands even when every
+    // key has answered. Only keys read apart (8 ms or more) with their releases are typing.
     #[test]
-    fn guarded_keys_read_together_fold_as_a_paste_even_with_releases() {
-        let mut events = Vec::new();
+    fn win_p0_3_released_batch_is_not_a_typed_confirmation() {
+        let mut batched = Vec::new();
         for c in "confirm\r".chars() {
             let code = if c == '\r' { KeyCode::Enter } else { KeyCode::Char(c) };
-            events.push((0, key(code)));
-            events.push((0, release(code)));
+            batched.push((0, key(code)));
+            batched.push((2, release(code)));
         }
-        assert_eq!(replay(true, events), [Event::Paste("confirm\r".into())]);
+        for evidence in [false, true] {
+            assert_cannot_confirm(replay_with(true, evidence, batched.clone()), "released batch");
+        }
+        // Batched presses whose releases come one read later fold the same way.
+        let mut late = Vec::new();
+        for c in "confirm\r".chars() {
+            let code = if c == '\r' { KeyCode::Enter } else { KeyCode::Char(c) };
+            late.push((0, key(code)));
+        }
+        for c in "confirm\r".chars() {
+            let code = if c == '\r' { KeyCode::Enter } else { KeyCode::Char(c) };
+            late.push((2, release(code)));
+        }
+        assert_cannot_confirm(replay_with(true, true, late), "released batch, late releases");
+        // The same batch with a release missing stays a paste too.
+        let mut missing = Vec::new();
+        for c in "confirm\r".chars() {
+            let code = if c == '\r' { KeyCode::Enter } else { KeyCode::Char(c) };
+            missing.push((0, key(code)));
+            if c != 'f' {
+                missing.push((0, release(code)));
+            }
+        }
+        assert_eq!(replay(true, missing), [Event::Paste("confirm\r".into())]);
+        // Keys read apart with their releases are typing, and a non-word batch is harmless.
+        assert_eq!(
+            replay(true, typed("ok\r", 8, 1)),
+            keys("ok\r").collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -578,6 +667,98 @@ mod tests {
             !matches!(event, Event::Key(key) if key.code == KeyCode::Char('f') && key.kind == KeyEventKind::Release)
         });
         assert_eq!(replay(true, missing), [Event::Paste("confirm\r".into())]);
+    }
+
+    // Nothing the adapter emitted can finish a confirmation on key evidence alone: the text
+    // carried as individual key presses is strictly shorter than `confirm\r`, and a paste is
+    // still a paste, which the reader cancels on.
+    fn assert_cannot_confirm(out: Vec<Event>, case: &str) {
+        let mut typed = String::new();
+        for event in &out {
+            match event {
+                Event::Paste(_) => (),
+                Event::Key(k) if k.kind == KeyEventKind::Press => typed.push(match k.code {
+                    KeyCode::Char(c) => c,
+                    KeyCode::Enter => '\r',
+                    _ => '?',
+                }),
+                other => panic!("{case}: unexpected {other:?}"),
+            }
+        }
+        assert!(typed != "confirm\r", "{case}: keys alone read {typed:?}");
+    }
+
+    // [WIN-P0-3] Keys are judged by the gaps the adapter reads them at. Keys queued less
+    // than 8 ms apart were pre-typed before the prompt, so they fold whatever their
+    // releases say; 8 ms apart or more with their releases they are typing, without their
+    // releases they fold whatever the gap, and a 49/50/51 ms roll stays individual keys.
+    #[test]
+    fn win_p0_3_batch_gap_boundary_is_eight_milliseconds() {
+        for step in [0, 1, 7] {
+            for evidence in [false, true] {
+                assert_eq!(
+                    replay_with(true, evidence, typed("ok\r", step, 1)),
+                    [Event::Paste("ok\r".into())],
+                    "step {step} evidence {evidence}"
+                );
+            }
+        }
+        for step in [0, 1, 7, 8, 9, 49, 50, 51] {
+            assert_eq!(
+                replay_with(true, true, keys("ok\r").enumerate().map(|(n, e)| (n as u64 * step, e))),
+                [Event::Paste("ok\r".into())],
+                "unreleased step {step}"
+            );
+        }
+        for step in [8, 9, 49, 50, 51] {
+            assert_eq!(replay(true, typed("ok\r", step, 1)), keys("ok\r").collect::<Vec<_>>(), "step {step}");
+        }
+        // A release that arrives before the next press does not make the next press a batch.
+        let mut gapped = typed("ab", 8, 7);
+        gapped.push((16, release(KeyCode::Char('b'))));
+        gapped.sort_by_key(|(at, _)| *at);
+        assert_eq!(replay(true, gapped), keys("ab").collect::<Vec<_>>());
+    }
+
+    // Pasted text can never become a confirmation: a paste chunk carrying `confirm\r`, a paste
+    // before typed letters, typed letters before a paste, and a paste whose Enter is followed by
+    // a real Enter press all stay a paste, with or without the sensitive wait.
+    #[test]
+    fn win_p0_3_paste_cannot_authorize_in_any_order() {
+        for guarded_sensitive in [(true, false), (true, true)] {
+            let paste = [(0, Event::Paste("confirm\r".into()))];
+            assert_eq!(replay_with(guarded_sensitive.0, guarded_sensitive.1, paste), [Event::Paste("confirm\r".into())]);
+            let mut before = vec![(0, Event::Paste("con".into()))];
+            before.extend(typed("firm\r", 60, 20).into_iter().map(|(at, e)| (at + 100, e)));
+            assert_cannot_confirm(replay_with(guarded_sensitive.0, guarded_sensitive.1, before), "paste then typing");
+            let mut after = typed("con", 60, 20);
+            after.push((250, Event::Paste("firm\r".into())));
+            assert_cannot_confirm(replay_with(guarded_sensitive.0, guarded_sensitive.1, after), "typing then paste");
+        }
+        // A pasted Enter followed by a pressed Enter with its release: still a paste.
+        let mut enter_twice = typed("confirm", 45, 80);
+        enter_twice.push((320, Event::Paste("\r".into())));
+        enter_twice.push((400, key(KeyCode::Enter)));
+        enter_twice.push((420, release(KeyCode::Enter)));
+        enter_twice.sort_by_key(|(at, _)| *at);
+        assert_eq!(replay(true, enter_twice), [Event::Paste("confirm\r\r".into())]);
+    }
+
+    // Missing releases never authorize: one key of the word without its release, the Enter
+    // without its release, and a release for a key that was never pressed all fold or cancel.
+    #[test]
+    fn win_p0_3_missing_releases_never_authorize() {
+        for missing_code in [KeyCode::Char('c'), KeyCode::Char('f'), KeyCode::Enter] {
+            let mut events = typed("confirm\r", 45, 80);
+            events.retain(|(_, event)| {
+                !matches!(event, Event::Key(k) if k.code == missing_code && k.kind == KeyEventKind::Release)
+            });
+            assert_eq!(replay_with(true, true, events), [Event::Paste("confirm\r".into())], "missing {missing_code:?}");
+        }
+        // A stray release before anything is pressed does not count as evidence for what follows.
+        let mut stray = vec![(0, release(KeyCode::Char('c')))];
+        stray.extend(keys("confirm\r").enumerate().map(|(n, e)| (10 + n as u64 * 60, e)));
+        assert_eq!(replay_with(true, true, stray), [Event::Paste("confirm\r".into())]);
     }
 
     fn mouse() -> Event {
@@ -815,5 +996,134 @@ mod tests {
         let paste = replay(false, keys("line one\rline two\r").map(|e| (0, e)));
         assert_eq!(paste, [Event::Paste("line one\rline two\r".into())]);
         assert!(paste.iter().all(|e| !matches!(e, Event::Key(k) if k.code == KeyCode::Enter)));
+    }
+
+    // [WIN-P0-2] A guarded run has an absolute deadline from its first press. Each release
+    // or repeat re-arms the per-event wait, so without one a stream of them keeps the prompt
+    // polling forever (every poll returns at once, so it spins too). Past the deadline the run
+    // settles as what it is, a paste, whatever comes after: the prompt is cancelled and the
+    // late events are handed over on the following reads.
+    #[test]
+    fn win_p0_2_repeated_releases_cannot_stall_a_guarded_run() {
+        for evidence in [false, true] {
+            let mut events = vec![(0, key(KeyCode::Char('o'))), (10, key(KeyCode::Char('k')))];
+            // A release for a key that was never pressed every 40 ms (inside both waits), for 20 s.
+            for n in 1..=500 {
+                events.push((n * 40, release(KeyCode::Char('x'))));
+            }
+            let out = replay_with(true, evidence, events.clone());
+            assert_eq!(out, [Event::Paste("ok".into())], "evidence {evidence}");
+            // The stream runs for 20 s; the prompt settled at the deadline, not at its end.
+            let (first, waited) = first_answer_at(true, evidence, events);
+            assert_eq!(first, Some(Event::Paste("ok".into())), "evidence {evidence}");
+            assert!(waited <= super::RUN_DEADLINE + 1, "evidence {evidence}: waited {waited} ms");
+        }
+    }
+
+    #[test]
+    fn win_p0_2_deadline_counts_from_the_first_press_and_cuts_a_slow_paste() {
+        // Presses without releases 150 ms apart, for 10 s (evidence mode: a lone press waits
+        // 600 ms): the run folds 3 s after the first press with the keys read by then, and the
+        // rest comes as further pastes.
+        let events: Vec<(u64, Event)> = (0..68)
+            .map(|n| (n * 150, key(KeyCode::Char((b'a' + (n % 26) as u8) as char))))
+            .collect();
+        let out = replay_with(true, true, events);
+        assert!(out.len() >= 2, "{out:?}");
+        assert!(out.iter().all(|e| matches!(e, Event::Paste(_))), "{out:?}");
+        let total: String = out.iter().map(|e| match e { Event::Paste(t) => t.clone(), _ => unreachable!() }).collect();
+        assert_eq!(total.chars().count(), 68);
+        // A held key that keeps repeating is bounded too: 10 s of repeats of Enter ends as
+        // three pastes of a lone Enter, each cut off 3 s after its first press, rather than a
+        // confirmation that waits for a release that never comes.
+        let mut held = vec![(0, key(KeyCode::Enter))];
+        for n in 1..=300 {
+            held.push((n * 30, key(KeyCode::Enter)));
+        }
+        let lone = Event::Paste("\r".into());
+        assert_eq!(replay_with(true, true, held), vec![lone; 3]);
+    }
+
+    // [WIN-P0-2] A stream that begins with releases only: the run has no press to stamp, so
+    // the deadline was never set and each release re-armed the wait. The prompt must settle
+    // at the deadline from the first release, as a paste of nothing (an empty run), not
+    // poll for as long as releases keep coming.
+    #[test]
+    fn win_p0_2_release_only_stream_meets_the_run_deadline() {
+        for evidence in [false, true] {
+            // Releases answering nothing, every 40 ms for 20 s, then a key typed afterwards.
+            let mut events: Vec<(u64, Event)> = (1..=500).map(|n| (n * 40, release(KeyCode::Char('x')))).collect();
+            events.push((20_100, key(KeyCode::Char('k'))));
+            events.push((20_180, release(KeyCode::Char('k'))));
+            // The deadline is stamped at the first release (40 ms) and the last poll before
+            // it may overshoot by one 50 ms wait; 20 s of releases must not be replayed.
+            let (first, waited) = first_answer_at(true, evidence, events);
+            assert!(waited <= 40 + super::RUN_DEADLINE + 100, "evidence {evidence}: waited {waited} ms, first {first:?}");
+            // Nothing was pressed, so nothing is owed: the settled run is empty (no event)
+            // and the next read delivers the late key, not a stale paste.
+            assert!(first.is_none(), "evidence {evidence}: {first:?}");
+        }
+    }
+
+    // [WIN-P0-3] A guarded prompt that does not require evidence (an ordinary question) used
+    // to wait only 50 ms for the release of a lone press: a key typed deliberately, whose
+    // release comes 100 ms later, read as a paste of one key. A queued press must never
+    // shorten the wait for the releases already owed.
+    #[test]
+    fn win_p0_3_a_lone_press_keeps_the_full_release_wait() {
+        let (first, waited) = first_answer_at(true, false, vec![(0, key(KeyCode::Char('y'))), (100, release(KeyCode::Char('y')))]);
+        assert_eq!(first, Some(key(KeyCode::Char('y'))), "the release inside RELEASE_WAIT pairs");
+        assert!(waited >= 100, "the prompt waited for the release: {waited} ms");
+        // Two presses queued closely, each released later: both waits are the full ones.
+        let events = vec![(0, key(KeyCode::Char('y'))), (10, key(KeyCode::Enter)), (120, release(KeyCode::Char('y'))), (230, release(KeyCode::Enter))];
+        assert_eq!(replay(true, events), vec![key(KeyCode::Char('y')), key(KeyCode::Enter)]);
+    }
+
+    // [WIN-P0-3] A crowded run (presses less than 8 ms apart) used to settle after 50 ms
+    // even while some of its keys still owed a release, cutting off releases that arrive
+    // later and ending the run before its keys have answered. Crowding ends the wait only
+    // once every key of the run has answered; the run still folds as a paste.
+    #[test]
+    fn win_p0_3_crowded_run_keeps_the_full_release_wait() {
+        for evidence in [false, true] {
+            let events = vec![
+                (0, key(KeyCode::Char('y'))),
+                (5, key(KeyCode::Char('n'))),
+                (100, release(KeyCode::Char('y'))),
+                (160, release(KeyCode::Char('n'))),
+            ];
+            let (first, waited) = first_answer_at(true, evidence, events);
+            assert_eq!(first, Some(Event::Paste("yn".into())), "evidence {evidence}");
+            assert!(waited >= 160, "evidence {evidence}: the prompt waited {waited} ms");
+        }
+    }
+
+    // [WIN-P0-3] The deadline, not the queued presses, bounds a stream of presses whose
+    // releases never come in a prompt that does not require evidence.
+    #[test]
+    fn win_p0_3_unanswered_presses_settle_at_the_deadline_without_evidence() {
+        let events: Vec<(u64, Event)> = (0..=400).map(|n| (n * 40, key(KeyCode::Char('a')))).collect();
+        let (first, waited) = first_answer_at(true, false, events);
+        assert!(waited <= super::RUN_DEADLINE + 1, "waited {waited} ms");
+        assert!(matches!(first, Some(Event::Paste(_))), "{first:?}");
+    }
+
+    #[test]
+    fn win_p0_2_a_run_within_the_deadline_is_unaffected() {
+        // A key held under the deadline, repeating all the while, still confirms once released.
+        let mut events = typed("confirm", 45, 80);
+        events.retain(|(_, event)| {
+            !matches!(event, Event::Key(key) if key.code == KeyCode::Char('m') && key.kind == KeyEventKind::Release)
+        });
+        let mut held = vec![];
+        for n in 1..=20 {
+            held.push((270 + n * 100, key(KeyCode::Char('m'))));
+        }
+        held.push((2500, release(KeyCode::Char('m'))));
+        held.push((2520, key(KeyCode::Enter)));
+        held.push((2650, release(KeyCode::Enter)));
+        events.extend(held);
+        events.sort_by_key(|(at, _)| *at);
+        assert_eq!(replay_with(true, true, events), keys("confirm\r").collect::<Vec<_>>());
     }
 }
