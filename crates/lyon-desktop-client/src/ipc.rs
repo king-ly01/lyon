@@ -146,7 +146,8 @@ fn verify_peer_credentials(stream: &tokio::net::UnixStream) -> io::Result<()> {
 }
 
 /// Normalizes and validates a local-only Windows Named Pipe path (`\\.\pipe\<name>`),
-/// rejecting remote UNC pipes (`\\server\pipe\...`), parent traversal, and empty names.
+/// rejecting remote UNC pipes (`\\server\pipe\...`), `..` traversal, drive prefixes, and any
+/// path separators BEFORE normalization.
 #[cfg(any(windows, test))]
 pub fn normalize_local_windows_pipe_name(path: &Path) -> io::Result<String> {
     let raw = path.to_string_lossy();
@@ -154,9 +155,21 @@ pub fn normalize_local_windows_pipe_name(path: &Path) -> io::Result<String> {
     if trimmed.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty Windows pipe name"));
     }
+    if trimmed.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing traversal in Windows pipe name: {trimmed}"),
+        ));
+    }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix(r"\\.\pipe\") {
-        if rest.is_empty() || rest.contains('\\') || rest.contains('/') || rest.contains("..") {
+        if rest.is_empty()
+            || rest == "."
+            || rest.contains('\\')
+            || rest.contains('/')
+            || rest.contains(':')
+            || rest.contains('\0')
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid Windows local pipe name: {trimmed}"),
@@ -164,33 +177,24 @@ pub fn normalize_local_windows_pipe_name(path: &Path) -> io::Result<String> {
         }
         return Ok(trimmed.to_owned());
     }
-    if trimmed.starts_with(r"\\") {
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing remote UNC named pipe: {trimmed}"),
         ));
     }
-    let clean = trimmed
-        .file_name_like()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pipe path: {trimmed}")))?;
-    Ok(format!(r"\\.\pipe\{clean}"))
-}
-
-#[cfg(any(windows, test))]
-trait PipeNameHelper {
-    fn file_name_like(&self) -> Option<&str>;
-}
-
-#[cfg(any(windows, test))]
-impl PipeNameHelper for str {
-    fn file_name_like(&self) -> Option<&str> {
-        let base = self.rsplit(['\\', '/']).next()?;
-        if base.is_empty() || base == "." || base == ".." {
-            None
-        } else {
-            Some(base)
-        }
+    if trimmed == "."
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing separator/traversal in bare Windows pipe name: {trimmed}"),
+        ));
     }
+    Ok(format!(r"\\.\pipe\{trimmed}"))
 }
 
 #[cfg(unix)]

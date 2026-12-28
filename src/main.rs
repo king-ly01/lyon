@@ -2517,7 +2517,18 @@ fn run_acp_stdio(args: &Args) -> Result<()> {
     acp::run_stdio(db_path, model, perms)
 }
 
+struct DesktopdExitGuard;
+
+impl Drop for DesktopdExitGuard {
+    fn drop(&mut self) {
+        if let Err(e) = desktop::shutdown_desktopd_client() {
+            eprintln!("Lyon: desktopd shutdown error: {e}");
+        }
+    }
+}
+
 fn main() {
+    let _desktopd_guard = DesktopdExitGuard;
     if let Ok(exe) = std::env::current_exe() {
         update::cleanup(&exe);
     }
@@ -2529,6 +2540,9 @@ fn main() {
             return;
         }
         report_error(&format!("Lyon: {error}"));
+        if let Err(e) = desktop::shutdown_desktopd_client() {
+            eprintln!("Lyon: desktopd shutdown error: {e}");
+        }
         std::process::exit(1);
     }
 }

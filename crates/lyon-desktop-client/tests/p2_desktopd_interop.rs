@@ -375,3 +375,52 @@ async fn p2_live_e2e_desktopd_uds_rtt_probes_safety_and_zero_residue_shutdown() 
     assert!(dead, "lyon-desktopd pid {daemon_pid} survived shutdown!");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_r2_concurrent_call_and_shutdown_never_panics_and_permission_denied_never_spawns() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let desktopd_bin = find_compiled_desktopd();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("lyon-p2-r2-{}-{ts:x}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. PermissionDenied on non-private/symlink socket MUST fail closed WITHOUT spawning or unlinking!
+    let bad_dir = base.join("world_dir");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let decoy = bad_dir.join("decoy.sock");
+    std::fs::write(&decoy, b"not-a-socket").unwrap();
+    let c_bad = ManagedDesktopClient::new(DesktopClientConfig::simulated(&decoy, &desktopd_bin));
+    let err = c_bad.health().await.unwrap_err();
+    assert!(matches!(err, ClientError::Io(_)), "expected Io(PermissionDenied), got {err}");
+    assert!(!c_bad.has_spawned_daemon(), "must NOT spawn on PermissionDenied");
+    assert!(decoy.exists(), "must NOT unlink a non-owned decoy file");
+    let _ = c_bad.shutdown().await;
+    assert!(decoy.exists(), "shutdown must NOT unlink a non-owned decoy file");
+
+    // 2. Concurrent health() + shutdown() under unified lifecycle lock must NEVER panic!
+    let sock = base.join("race").join("daemon.sock");
+    let client = Arc::new(ManagedDesktopClient::new(DesktopClientConfig::simulated(&sock, &desktopd_bin)));
+    let _ = client.health().await.unwrap();
+    let c1 = Arc::clone(&client);
+    let c2 = Arc::clone(&client);
+    let t1 = tokio::spawn(async move {
+        for _ in 0..10 {
+            let _ = c1.health().await;
+        }
+    });
+    let t2 = tokio::spawn(async move {
+        let _ = c2.shutdown().await;
+    });
+    t1.await.expect("concurrent health task panicked");
+    t2.await.expect("concurrent shutdown task panicked");
+    client.shutdown().await.expect("idempotent post-race shutdown");
+    assert!(client.armed_pgid().is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}

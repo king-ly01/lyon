@@ -676,21 +676,37 @@ fn get_or_init_desktopd_client(
 }
 
 /// Cleanly shuts down any cached lazy `lyon-desktopd` client & managed daemon (zero leftover process).
-#[allow(dead_code)]
-pub fn shutdown_desktopd_client() {
-    let taken = desktopd_client_slot()
+/// Keeps the cached client in place if shutdown fails so a subsequent call can retry cleanup.
+pub fn shutdown_desktopd_client() -> Result<()> {
+    let candidate = {
+        let guard = desktopd_client_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|c| (c.socket_path.clone(), std::sync::Arc::clone(&c.client)))
+    };
+    let Some((sock_path, client)) = candidate else {
+        return Ok(());
+    };
+    let client_run = std::sync::Arc::clone(&client);
+    run_desktopd_sync(async move {
+        client_run
+            .shutdown()
+            .await
+            .map_err(lyon_desktop_client::ClientError::Io)
+    })
+    .map_err(Into::<Box<dyn std::error::Error + Send + Sync>>::into)?;
+    let mut guard = desktopd_client_slot()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(cached) = taken {
-        let _ = run_desktopd_sync(async move {
-            cached
-                .client
-                .shutdown()
-                .await
-                .map_err(lyon_desktop_client::ClientError::Io)
-        });
+        .unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|c| c.socket_path == sock_path && std::sync::Arc::ptr_eq(&c.client, &client))
+    {
+        *guard = None;
     }
+    Ok(())
 }
 
 fn run_desktopd_sync<T, F>(fut: F) -> std::result::Result<T, String>
@@ -769,7 +785,11 @@ fn map_shortcut_to_hotkey(name: &str) -> Option<&'static str> {
     }
 }
 
-fn try_desktopd_hotkey(name: &str, cancel: &DesktopCancel) -> Option<Result<String>> {
+fn try_desktopd_hotkey(
+    name: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Option<Result<String>> {
     if cancel.is_cancelled() {
         return Some(Err(DESKTOP_CANCELLED.into()));
     }
@@ -782,14 +802,12 @@ fn try_desktopd_hotkey(name: &str, cancel: &DesktopCancel) -> Option<Result<Stri
     spec.hotkey = Some(hk.to_owned());
     spec.surface_id = Some("main".into());
     spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
-    let ctx = lyon_desktop_client::SafetyContext::user_direct(
-        lyon_contracts::desktop::RiskLevel::ReversibleUi,
-    );
+    let ctx_owned = ctx.clone();
     let name_owned = name.to_owned();
     let client = get_or_init_desktopd_client(cfg);
     Some(
         run_desktopd_sync(async move {
-            let receipt = client.act(&spec, &ctx).await?;
+            let receipt = client.act(&spec, &ctx_owned).await?;
             Ok(format!(
                 "已通过 lyon-desktopd 执行快捷键：{name_owned} (tier={:?}, {:.2}ms)",
                 receipt.stealth_tier, receipt.latency_ms
@@ -799,37 +817,68 @@ fn try_desktopd_hotkey(name: &str, cancel: &DesktopCancel) -> Option<Result<Stri
     )
 }
 
-fn try_desktopd_focus(query: &str, cancel: &DesktopCancel) -> Option<Result<String>> {
+/// Strictly selects a unique `window`-role node matching `query` (case-insensitive substring).
+/// Rejects non-window nodes, misses, and ambiguous multi-window matches — NEVER falls back to root.
+fn find_unique_window_ref(
+    root: &lyon_contracts::desktop::UiNode,
+    query: &str,
+) -> std::result::Result<String, String> {
+    fn collect_matching_windows(
+        node: &lyon_contracts::desktop::UiNode,
+        q_lower: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if node.role == "window" && node.name.to_ascii_lowercase().contains(q_lower) {
+            out.push((node.ref_id.clone(), node.name.clone()));
+        }
+        if let Some(children) = &node.children {
+            for child in children {
+                collect_matching_windows(child, q_lower, out);
+            }
+        }
+    }
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Err("窗口名称不能为空".into());
+    }
+    let mut matches = Vec::new();
+    collect_matching_windows(root, &q_lower, &mut matches);
+    match matches.len() {
+        0 => Err(format!(
+            "未找到匹配的 window 角色窗口「{query}」（拒绝点击根节点或非窗口控件）"
+        )),
+        1 => Ok(matches.remove(0).0),
+        n => Err(format!(
+            "窗口「{query}」匹配不唯一（共 {n} 个 window 候选），拒绝盲目激活"
+        )),
+    }
+}
+
+fn try_desktopd_focus(
+    query: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Option<Result<String>> {
     if cancel.is_cancelled() {
         return Some(Err(DESKTOP_CANCELLED.into()));
     }
     let cfg = desktopd_ipc_config()?;
     let q = query.trim().to_owned();
+    let ctx_owned = ctx.clone();
     let client = get_or_init_desktopd_client(cfg);
     Some(
         run_desktopd_sync(async move {
             let snap = client.snapshot("main", "skeleton", None).await?;
-            let q_lower = q.to_ascii_lowercase();
-            let target_ref = snap
-                .root
-                .children
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .find(|n| n.name.to_ascii_lowercase().contains(&q_lower))
-                .map(|n| n.ref_id.clone())
-                .unwrap_or_else(|| snap.root.ref_id.clone());
+            let target_ref = find_unique_window_ref(&snap.root, &q)
+                .map_err(lyon_desktop_client::ClientError::SafetyBlocked)?;
             let mut spec = lyon_contracts::desktop::ActionSpec::empty();
-            spec.primitive = "click".into();
+            spec.primitive = "invoke".into();
             spec.ref_id = Some(target_ref);
             spec.snapshot_id = Some(snap.snapshot_id);
             spec.surface_id = Some("main".into());
             spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
-            let ctx = lyon_desktop_client::SafetyContext::user_direct(
-                lyon_contracts::desktop::RiskLevel::ReversibleUi,
-            );
-            let _ = client.act(&spec, &ctx).await?;
-            Ok(format!("已通过 lyon-desktopd 切换到窗口：{q}"))
+            let _ = client.act(&spec, &ctx_owned).await?;
+            Ok(format!("已通过 lyon-desktopd 语义激活窗口：{q}"))
         })
         .map_err(Into::into),
     )
@@ -1506,9 +1555,13 @@ fn capture_screenshot(
     }
 }
 
-fn send_key_shortcut(name: &str, cancel: &DesktopCancel) -> Result<String> {
+fn send_key_shortcut(
+    name: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Result<String> {
     cancel.check()?;
-    if let Some(res) = try_desktopd_hotkey(name, cancel) {
+    if let Some(res) = try_desktopd_hotkey(name, ctx, cancel) {
         return res;
     }
     if !allow_legacy_subprocess_fallback() {
@@ -1622,6 +1675,12 @@ fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     let Some(app) = benign_app(app) else {
         return Err(format!("不支持自动打开的应用：{app}").into());
     };
+    if !allow_legacy_subprocess_fallback() {
+        return Err(format!(
+            "lyon-desktopd 协议未授权本地 OS 子进程启动应用 `{app}`，生产模式已 fail-closed 拦截"
+        )
+        .into());
+    }
     #[cfg(windows)]
     let mut command = match app {
         "notepad" => Command::new("notepad.exe"),
@@ -1671,13 +1730,17 @@ fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     Ok(format!("已打开 {app}"))
 }
 
-fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> {
+fn focus_window_by_query(
+    query: &str,
+    ctx: &lyon_desktop_client::SafetyContext,
+    cancel: &DesktopCancel,
+) -> Result<String> {
     cancel.check()?;
     let q = query.trim();
     if q.is_empty() {
         return Err("窗口名称不能为空".into());
     }
-    if let Some(res) = try_desktopd_focus(q, cancel) {
+    if let Some(res) = try_desktopd_focus(q, ctx, cancel) {
         return res;
     }
     if !allow_legacy_subprocess_fallback() {
@@ -1736,13 +1799,18 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     }
 }
 
-/// Executes a matched safe reflex intent locally in milliseconds (zero LLM round-trip).
+/// Executes a matched safe reflex intent triggered DIRECTLY by the local human operator
+/// (keyboard `/desktop` slash command or live voice reflex), carrying genuine `UserDirect` provenance.
 pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
-    execute_reflex_inner(intent, &DesktopCancel::new(), true)
+    let ctx = lyon_desktop_client::SafetyContext::user_direct(
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    execute_reflex_inner(intent, &ctx, &DesktopCancel::new(), true)
 }
 
 fn execute_reflex_inner(
     intent: &ReflexIntent,
+    ctx: &lyon_desktop_client::SafetyContext,
     cancel: &DesktopCancel,
     allow_bridge: bool,
 ) -> Result<ReflexOutcome> {
@@ -1763,30 +1831,30 @@ fn execute_reflex_inner(
         ReflexIntent::PageDown => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageDown);
-            send_key_shortcut("page_down", cancel)?
+            send_key_shortcut("page_down", ctx, cancel)?
         }
         ReflexIntent::PageUp => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageUp);
-            send_key_shortcut("page_up", cancel)?
+            send_key_shortcut("page_up", ctx, cancel)?
         }
         ReflexIntent::ZoomIn => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomIn);
-            send_key_shortcut("zoom_in", cancel)?
+            send_key_shortcut("zoom_in", ctx, cancel)?
         }
         ReflexIntent::ZoomOut => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomOut);
-            send_key_shortcut("zoom_out", cancel)?
+            send_key_shortcut("zoom_out", ctx, cancel)?
         }
         ReflexIntent::Shortcut(name) => {
             cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::Shortcut(name));
-            send_key_shortcut(name, cancel)?
+            send_key_shortcut(name, ctx, cancel)?
         }
         ReflexIntent::OpenApp(app) => open_benign_app(app, cancel)?,
-        ReflexIntent::FocusWindow(q) => focus_window_by_query(q, cancel)?,
+        ReflexIntent::FocusWindow(q) => focus_window_by_query(q, ctx, cancel)?,
         ReflexIntent::ListWindows => {
             cancel.check()?;
             let wins = list_windows_cancellable(cancel);
@@ -1836,10 +1904,48 @@ pub fn run_tool_action(action: &str, target: &str, confirmed: bool) -> Result<Va
     run_tool_action_cancellable(action, target, confirmed, &DesktopCancel::new())
 }
 
+/// LLM-invoked `desktop_act` tool entrypoint: carries untrusted (`ScreenUntrusted`) provenance
+/// by default and NEVER forges `UserDirect`, so untrusted mutating actions fail closed at the firewall.
 pub(crate) fn run_tool_action_cancellable(
     action: &str,
     target: &str,
     confirmed: bool,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    let ctx = lyon_desktop_client::SafetyContext::screen_untrusted(
+        format!("tool:{action}:{target}"),
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    run_action_with_provenance(action, target, confirmed, &ctx, cancel)
+}
+
+/// Direct local human-operator desktop action entrypoint (trusted UI/slash/voice caller only).
+#[allow(dead_code)]
+pub(crate) fn run_operator_action(
+    action: &str,
+    target: &str,
+    confirmed: bool,
+    grant_id: Option<&str>,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    let risk = match classify_action_risk(action, target) {
+        RiskLevel::Safe => lyon_contracts::desktop::RiskLevel::ReversibleUi,
+        RiskLevel::Confirm | RiskLevel::Blocked => {
+            lyon_contracts::desktop::RiskLevel::IrreversibleCommit
+        }
+    };
+    let mut ctx = lyon_desktop_client::SafetyContext::user_direct(risk);
+    if let Some(g) = grant_id {
+        ctx = ctx.with_grant(g);
+    }
+    run_action_with_provenance(action, target, confirmed, &ctx, cancel)
+}
+
+fn run_action_with_provenance(
+    action: &str,
+    target: &str,
+    confirmed: bool,
+    ctx: &lyon_desktop_client::SafetyContext,
     cancel: &DesktopCancel,
 ) -> Result<Value> {
     cancel.check()?;
@@ -1863,15 +1969,15 @@ pub(crate) fn run_tool_action_cancellable(
     }
     let started = Instant::now();
     let result_text = match action.trim().to_ascii_lowercase().as_str() {
-        "page_down" | "scroll_down" => send_key_shortcut("page_down", cancel)?,
-        "page_up" | "scroll_up" => send_key_shortcut("page_up", cancel)?,
-        "zoom_in" => send_key_shortcut("zoom_in", cancel)?,
-        "zoom_out" => send_key_shortcut("zoom_out", cancel)?,
+        "page_down" | "scroll_down" => send_key_shortcut("page_down", ctx, cancel)?,
+        "page_up" | "scroll_up" => send_key_shortcut("page_up", ctx, cancel)?,
+        "zoom_in" => send_key_shortcut("zoom_in", ctx, cancel)?,
+        "zoom_out" => send_key_shortcut("zoom_out", ctx, cancel)?,
         "reload" | "next_tab" | "prev_tab" | "back" | "find" => {
-            send_key_shortcut(&action.trim().to_ascii_lowercase(), cancel)?
+            send_key_shortcut(&action.trim().to_ascii_lowercase(), ctx, cancel)?
         }
         "open_app" => open_benign_app(target, cancel)?,
-        "focus" => focus_window_by_query(target, cancel)?,
+        "focus" => focus_window_by_query(target, ctx, cancel)?,
         "save_note" => {
             let p = save_local_note_cancellable(target, cancel)?;
             format!("已保存笔记到 {}", p.display())
@@ -1935,7 +2041,11 @@ fn run_reflex_command_inner(
             "summary": "Sensitive desktop reflex requires confirmed=true"
         }));
     }
-    let outcome = execute_reflex_inner(&intent, cancel, allow_bridge)?;
+    let tool_ctx = lyon_desktop_client::SafetyContext::screen_untrusted(
+        format!("desktop_reflex:{trimmed}"),
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    let outcome = execute_reflex_inner(&intent, &tool_ctx, cancel, allow_bridge)?;
     Ok(json!({
         "executed": outcome.executed,
         "matched": true,
@@ -3075,11 +3185,46 @@ esac
         let delta = run_tool_action_cancellable("delta", "main", false, &cancel).unwrap();
         assert_eq!(delta["transport"], "lyon-desktopd-ipc");
 
-        let hk = run_tool_action_cancellable("reload", "", false, &cancel).unwrap();
+        // Blocker 1: Untrusted LLM `desktop_act` MUST be blocked fail-closed (never forging UserDirect!).
+        let untrusted_err = run_tool_action_cancellable("reload", "", false, &cancel)
+            .expect_err("LLM tool call without UserDirect provenance must be blocked");
+        assert!(
+            untrusted_err.to_string().contains("BLOCKED_BY_SAFETY"),
+            "expected BLOCKED_BY_SAFETY, got {untrusted_err}"
+        );
+
+        // Genuine direct-operator action succeeds over live `lyon-desktopd` UDS.
+        let hk = run_operator_action("reload", "", false, None, &cancel).unwrap();
         assert_eq!(hk["executed"], true);
         assert!(hk["result"].as_str().unwrap().contains("lyon-desktopd"));
 
-        shutdown_desktopd_client();
+        // Blocker 2: `focus` must reject non-window controls, misses, and ambiguous matches (never clicking root!).
+        let non_win = run_operator_action("focus", "nonexistent_window_xyz", false, None, &cancel)
+            .expect_err("focus must reject non-matching window instead of clicking root");
+        assert!(non_win.to_string().contains("window"), "got: {non_win}");
+
+        let mut win_a = lyon_contracts::desktop::UiNode::empty();
+        win_a.ref_id = "@smain:e1".into();
+        win_a.role = "window".into();
+        win_a.name = "Editor A".into();
+        let mut win_b = lyon_contracts::desktop::UiNode::empty();
+        win_b.ref_id = "@smain:e2".into();
+        win_b.role = "window".into();
+        win_b.name = "Editor B".into();
+        let mut btn = lyon_contracts::desktop::UiNode::empty();
+        btn.ref_id = "@smain:e3".into();
+        btn.role = "button".into();
+        btn.name = "Delete All".into();
+        let mut tree = lyon_contracts::desktop::UiNode::empty();
+        tree.ref_id = "@smain:e0".into();
+        tree.role = "desktop".into();
+        tree.name = "root".into();
+        tree.children = Some(vec![win_a, win_b, btn]);
+        assert!(find_unique_window_ref(&tree, "Delete All").is_err(), "button must never match focus");
+        assert!(find_unique_window_ref(&tree, "Editor").is_err(), "ambiguous windows must be rejected");
+        assert_eq!(find_unique_window_ref(&tree, "Editor B").unwrap(), "@smain:e2");
+
+        shutdown_desktopd_client().expect("clean cached desktopd client shutdown");
         rt.block_on(client.shutdown()).expect("clean desktopd shutdown");
         assert!(!sock.exists());
     }

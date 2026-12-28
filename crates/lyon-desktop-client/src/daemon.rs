@@ -1,10 +1,12 @@
-//! Lazy `lyon-desktopd` lifecycle manager: zero startup cost, hardened process spawning,
-//! Unix `-pgid` + Windows `CREATE_SUSPENDED` Job Object containment, and retryable confirmed reap.
+//! Lazy `lyon-desktopd` lifecycle manager: zero startup cost, hardened binary/ACL trust checks,
+//! unified serialized lifecycle lock (zero connect/shutdown races), `(dev, ino)`-verified Unix
+//! socket unlink, Unix `-pgid` + Windows `CREATE_SUSPENDED` Job Object containment, and retryable reap.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
@@ -37,7 +39,7 @@ pub struct DesktopClientConfig {
     pub binary_path: Option<PathBuf>,
     /// Native backend is default (`false`). Simulated backend is strictly opt-in (`true`) for tests/headless CI.
     pub simulated: bool,
-    /// Whether to lazily auto-spawn `lyon-desktopd` if the socket is not yet listening.
+    /// Whether to lazily auto-spawn `lyon-desktopd` on recoverable connect errors (`NotFound`/`ConnectionRefused`).
     pub auto_spawn: bool,
     pub rpc_timeout: Duration,
     pub spawn_timeout: Duration,
@@ -87,7 +89,6 @@ impl DesktopClientConfig {
     }
 }
 
-
 #[cfg(any(windows, test))]
 pub(crate) fn is_valid_windows_pe(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
@@ -106,7 +107,199 @@ pub(crate) fn is_valid_windows_pe(path: &Path) -> bool {
     f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
 }
 
-/// Validates that `path` is a canonical non-symlink executable regular file safe to launch.
+/// Validates owner SID (current user, LocalSystem, or Administrators) AND verifies no ACE in the
+/// DACL grants write/modify/take-ownership rights to `Everyone` (`WinWorldSid`) or `Authenticated Users`.
+#[cfg(windows)]
+fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+    #[repr(C)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut core::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut core::ffi::c_void,
+            token_info_class: u32,
+            token_info: *mut core::ffi::c_void,
+            token_info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut core::ffi::c_void,
+            ppsid_group: *mut *mut core::ffi::c_void,
+            pp_dacl: *mut *mut core::ffi::c_void,
+            pp_sacl: *mut *mut core::ffi::c_void,
+            pp_security_descriptor: *mut *mut core::ffi::c_void,
+        ) -> u32;
+        fn EqualSid(sid1: *mut core::ffi::c_void, sid2: *mut core::ffi::c_void) -> i32;
+        fn IsWellKnownSid(sid: *mut core::ffi::c_void, well_known_sid_type: u32) -> i32;
+        fn GetAclInformation(
+            acl: *mut core::ffi::c_void,
+            acl_info: *mut core::ffi::c_void,
+            acl_info_len: u32,
+            acl_info_class: u32,
+        ) -> i32;
+        fn GetAce(acl: *mut core::ffi::c_void, ace_index: u32, ace: *mut *mut core::ffi::c_void) -> i32;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const ACL_SIZE_INFORMATION: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const WIN_WORLD_SID: u32 = 1;
+    const WIN_AUTHENTICATED_USER_SID: u32 = 17;
+    const WIN_LOCAL_SYSTEM_SID: u32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
+    const WRITE_DANGEROUS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let mut token: *mut core::ffi::c_void = core::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "OpenProcessToken failed while verifying Windows binary trust",
+            ));
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER, core::ptr::null_mut(), 0, &mut needed);
+        let mut buf = vec![0u8; (needed as usize).max(64)];
+        if GetTokenInformation(
+            token,
+            TOKEN_USER,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut needed,
+        ) == 0
+        {
+            let _ = CloseHandle(token);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "GetTokenInformation(TokenUser) failed",
+            ));
+        }
+        let current_user_sid: *mut core::ffi::c_void = *(buf.as_ptr() as *const *mut core::ffi::c_void);
+
+        let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut sd: *mut core::ffi::c_void = core::ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            core::ptr::null_mut(),
+            &mut dacl,
+            core::ptr::null_mut(),
+            &mut sd,
+        );
+        if status != 0 {
+            let _ = CloseHandle(token);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("GetNamedSecurityInfoW failed ({status}) on {}", path.display()),
+            ));
+        }
+
+        let owner_trusted = !owner_sid.is_null()
+            && (EqualSid(owner_sid, current_user_sid) != 0
+                || IsWellKnownSid(owner_sid, WIN_LOCAL_SYSTEM_SID) != 0
+                || IsWellKnownSid(owner_sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0);
+
+        let mut dacl_safe = !dacl.is_null();
+        if dacl_safe {
+            let mut size_info = AclSizeInformation {
+                ace_count: 0,
+                acl_bytes_in_use: 0,
+                acl_bytes_free: 0,
+            };
+            if GetAclInformation(
+                dacl,
+                (&mut size_info as *mut AclSizeInformation).cast(),
+                core::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION,
+            ) == 0
+            {
+                dacl_safe = false;
+            } else {
+                for idx in 0..size_info.ace_count {
+                    let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                    if GetAce(dacl, idx, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                        dacl_safe = false;
+                        break;
+                    }
+                    let hdr = &*(ace_ptr as *const AceHeader);
+                    if hdr.ace_type == ACCESS_ALLOWED_ACE_TYPE {
+                        let ace = &*(ace_ptr as *const AccessAllowedAce);
+                        let sid_ptr = (&ace.sid_start as *const u32) as *mut core::ffi::c_void;
+                        let is_broad = IsWellKnownSid(sid_ptr, WIN_WORLD_SID) != 0
+                            || IsWellKnownSid(sid_ptr, WIN_AUTHENTICATED_USER_SID) != 0;
+                        if is_broad && (ace.mask & WRITE_DANGEROUS_MASK) != 0 {
+                            dacl_safe = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = LocalFree(sd);
+        let _ = CloseHandle(token);
+
+        if !owner_trusted || !dacl_safe {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Windows binary/directory trust check failed (owner_trusted={owner_trusted}, dacl_safe={dacl_safe}) on {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates that `path` is a canonical non-symlink executable regular file with trusted ownership
+/// and safe permissions on BOTH the binary and its parent directory.
 pub fn validate_desktopd_binary(path: &Path) -> io::Result<PathBuf> {
     let lmeta = std::fs::symlink_metadata(path)?;
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
@@ -123,6 +316,17 @@ pub fn validate_desktopd_binary(path: &Path) -> io::Result<PathBuf> {
             format!("canonical lyon-desktopd binary is not a regular file: {}", canon.display()),
         ));
     }
+    let parent = canon.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::PermissionDenied, "lyon-desktopd binary has no parent directory")
+    })?;
+    let pmeta = std::fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlink or non-directory binary parent: {}", parent.display()),
+        ));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -134,18 +338,41 @@ pub fn validate_desktopd_binary(path: &Path) -> io::Result<PathBuf> {
         if !owner_ok || (mode & 0o111) == 0 || (mode & 0o002) != 0 || group_write_unsafe {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("unsafe lyon-desktopd ownership/permissions (uid={}, mode={:o}) on {}", meta.uid(), mode & 0o777, canon.display()),
+                format!(
+                    "unsafe lyon-desktopd ownership/permissions (uid={}, mode={:o}) on {}",
+                    meta.uid(),
+                    mode & 0o777,
+                    canon.display()
+                ),
+            ));
+        }
+        let pmode = pmeta.permissions().mode();
+        let p_owner_ok = pmeta.uid() == me || pmeta.uid() == 0;
+        let p_group_write_unsafe = (pmode & 0o020) != 0 && pmeta.gid() != my_gid;
+        if !p_owner_ok || (pmode & 0o002) != 0 || p_group_write_unsafe {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "unsafe lyon-desktopd parent directory ownership/permissions (uid={}, mode={:o}) on {}",
+                    pmeta.uid(),
+                    pmode & 0o777,
+                    parent.display()
+                ),
             ));
         }
     }
+
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0100;
+        if (meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_TEMPORARY)) != 0
+            || (pmeta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_TEMPORARY)) != 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("refusing reparse-point lyon-desktopd binary: {}", canon.display()),
+                format!("refusing reparse-point or temporary lyon-desktopd binary/parent: {}", canon.display()),
             ));
         }
         let is_exe = canon
@@ -157,6 +384,9 @@ pub fn validate_desktopd_binary(path: &Path) -> io::Result<PathBuf> {
                 format!("lyon-desktopd must be a valid .exe PE binary on Windows: {}", canon.display()),
             ));
         }
+        // Fail closed unless BOTH binary and parent directory have trusted owner SID and non-world-writable DACL.
+        verify_windows_owner_and_dacl(&canon)?;
+        verify_windows_owner_and_dacl(parent)?;
     }
     Ok(canon)
 }
@@ -228,6 +458,52 @@ fn ensure_private_socket_parent(socket_path: &Path) -> io::Result<()> {
             b.recursive(true).mode(0o700);
             b.create(parent)
         }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct OwnedSocketIdentity {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn capture_socket_identity(path: &Path) -> Option<OwnedSocketIdentity> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return None;
+    }
+    Some(OwnedSocketIdentity {
+        path: path.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// Unlinks a Unix socket ONLY if the current inode on disk matches the exact `(dev, ino)` created
+/// by our spawned daemon and is still a non-symlink Unix socket.
+#[cfg(unix)]
+fn unlink_verified_owned_socket(owned: &OwnedSocketIdentity) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = match std::fs::symlink_metadata(&owned.path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_socket()
+        || meta.dev() != owned.dev
+        || meta.ino() != owned.ino
+    {
+        return Ok(());
+    }
+    match std::fs::remove_file(&owned.path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -425,7 +701,10 @@ async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Durati
     #[cfg(unix)]
     if let Some(pg) = pgid.or_else(|| child.id()) {
         let _ = signal_pgid(pg, libc::SIGTERM);
-        if timeout(Duration::from_millis(250), child.wait()).await.is_ok_and(|r| r.is_ok()) {
+        if timeout(Duration::from_millis(250), child.wait())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             let _ = signal_pgid(pg, libc::SIGKILL);
             return Ok(());
         }
@@ -459,15 +738,23 @@ async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Durati
     }
 }
 
-/// Lazy-connecting, lazy-spawning client to `lyon-desktopd` with zero idle overhead.
+#[derive(Default)]
+struct DaemonLifecycle {
+    ipc: Option<Arc<DesktopIpcClient>>,
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<WinJobGuard>,
+    shutting_down: bool,
+}
+
+/// Lazy-connecting, lazy-spawning client to `lyon-desktopd` with a unified serialized lifecycle lock.
 pub struct ManagedDesktopClient {
     config: DesktopClientConfig,
-    ipc: Mutex<Option<DesktopIpcClient>>,
-    child: Mutex<Option<Child>>,
+    lifecycle: Mutex<DaemonLifecycle>,
     #[cfg(unix)]
     pgid: AtomicU32,
-    #[cfg(windows)]
-    job: Mutex<Option<WinJobGuard>>,
+    #[cfg(unix)]
+    owned_socket: std::sync::Mutex<Option<OwnedSocketIdentity>>,
     spawned_by_us: AtomicBool,
 }
 
@@ -476,12 +763,11 @@ impl ManagedDesktopClient {
     pub fn new(config: DesktopClientConfig) -> Self {
         Self {
             config,
-            ipc: Mutex::new(None),
-            child: Mutex::new(None),
+            lifecycle: Mutex::new(DaemonLifecycle::default()),
             #[cfg(unix)]
             pgid: AtomicU32::new(0),
-            #[cfg(windows)]
-            job: Mutex::new(None),
+            #[cfg(unix)]
+            owned_socket: std::sync::Mutex::new(None),
             spawned_by_us: AtomicBool::new(false),
         }
     }
@@ -490,7 +776,6 @@ impl ManagedDesktopClient {
         &self.config
     }
 
-    /// Returns true if this client has lazily spawned a managed `lyon-desktopd` child process.
     pub fn has_spawned_daemon(&self) -> bool {
         self.spawned_by_us.load(Ordering::Acquire)
     }
@@ -507,25 +792,97 @@ impl ManagedDesktopClient {
     }
 
     pub async fn daemon_pid(&self) -> Option<u32> {
-        self.child.lock().await.as_ref().and_then(|c| c.id())
+        self.lifecycle.lock().await.child.as_ref().and_then(|c| c.id())
     }
 
-    /// Lazily connects to `lyon-desktopd`, auto-spawning it ONLY on first use if configured.
-    pub async fn ensure_connected(&self) -> io::Result<()> {
-        let mut ipc_guard = self.ipc.lock().await;
-        if ipc_guard.is_some() {
-            return Ok(());
+    async fn cleanup_locked(&self, state: &mut DaemonLifecycle) -> io::Result<()> {
+        if let Some(client) = state.ipc.take() {
+            client.close().await;
         }
+        let mut errors = Vec::<String>::new();
+
+        #[cfg(windows)]
+        if let Some(mut job) = state.job.take() {
+            if let Err(e) = job.terminate_and_close() {
+                errors.push(e.to_string());
+            }
+        }
+
+        #[cfg(unix)]
+        let pgid_opt = self.armed_pgid();
+        #[cfg(not(unix))]
+        let pgid_opt: Option<u32> = None;
+
+        if let Some(child) = state.child.as_mut() {
+            match kill_and_reap(child, pgid_opt, Duration::from_secs(2)).await {
+                Ok(()) => {
+                    state.child = None;
+                    #[cfg(unix)]
+                    self.disarm_pgid();
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some(pg) = pgid_opt {
+                match signal_pgid(pg, libc::SIGKILL) {
+                    Ok(()) => self.disarm_pgid(),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if self.armed_pgid().is_none() {
+            let owned = self
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(ident) = owned {
+                if let Err(e) = unlink_verified_owned_socket(&ident) {
+                    errors.push(e.to_string());
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::Other, errors.join("; ")))
+        }
+    }
+
+    async fn ensure_connected_arc(&self) -> io::Result<Arc<DesktopIpcClient>> {
+        let mut state = self.lifecycle.lock().await;
+        if state.shutting_down {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "lyon-desktopd client is shutting down",
+            ));
+        }
+        if let Some(client) = &state.ipc {
+            return Ok(Arc::clone(client));
+        }
+
+        // Only auto-spawn on recoverable connect errors (`NotFound`/`ConnectionRefused`).
+        // Security/permission errors (`PermissionDenied`, bad peer_cred, symlink) fail closed immediately!
         match DesktopIpcClient::connect(&self.config.socket_path).await {
             Ok(client) => {
-                *ipc_guard = Some(client);
-                return Ok(());
+                let arc = Arc::new(client);
+                state.ipc = Some(Arc::clone(&arc));
+                return Ok(arc);
             }
-            Err(_) if self.config.auto_spawn => {}
+            Err(e)
+                if self.config.auto_spawn
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
             Err(e) => return Err(e),
         }
 
-        // Lazy spawn `lyon-desktopd --socket <path> [--simulate]`
+        // Lazy spawn `lyon-desktopd --socket <path> [--simulate]` under the unified lifecycle lock.
         let bin = resolve_desktopd_binary(self.config.binary_path.as_deref())?;
         #[cfg(unix)]
         ensure_private_socket_parent(&self.config.socket_path)?;
@@ -583,23 +940,20 @@ impl ManagedDesktopClient {
             job
         };
 
+        state.child = Some(child);
+        #[cfg(unix)]
+        self.pgid.store(spawned_pid, Ordering::Release);
+        #[cfg(windows)]
         {
-            *self.child.lock().await = Some(child);
-            #[cfg(unix)]
-            self.pgid.store(spawned_pid, Ordering::Release);
-            #[cfg(windows)]
-            {
-                *self.job.lock().await = Some(win_job);
-            }
-            self.spawned_by_us.store(true, Ordering::Release);
+            state.job = Some(win_job);
         }
+        self.spawned_by_us.store(true, Ordering::Release);
 
-        // Poll until local IPC socket accepts connections + passes peer_cred + answers Health
         let deadline = Instant::now() + self.config.spawn_timeout;
-        let mut last_err = io::Error::new(io::ErrorKind::TimedOut, "lyon-desktopd did not become ready");
+        let mut last_err =
+            io::Error::new(io::ErrorKind::TimedOut, "lyon-desktopd did not become ready");
         while Instant::now() < deadline {
-            // Fail fast if daemon exited prematurely.
-            if let Some(ch) = self.child.lock().await.as_mut() {
+            if let Some(ch) = state.child.as_mut() {
                 if let Ok(Some(st)) = ch.try_wait() {
                     last_err = io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -618,8 +972,17 @@ impl ManagedDesktopClient {
                     );
                     match client.call_timeout(&req, Duration::from_millis(500)).await {
                         Ok(resp) if resp.ok => {
-                            *ipc_guard = Some(client);
-                            return Ok(());
+                            #[cfg(unix)]
+                            {
+                                *self
+                                    .owned_socket
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    capture_socket_identity(&self.config.socket_path);
+                            }
+                            let arc = Arc::new(client);
+                            state.ipc = Some(Arc::clone(&arc));
+                            return Ok(arc);
                         }
                         Ok(resp) => {
                             last_err = io::Error::new(
@@ -635,8 +998,16 @@ impl ManagedDesktopClient {
             sleep(Duration::from_millis(15)).await;
         }
 
-        drop(ipc_guard);
-        let cleanup_res = self.shutdown().await;
+        // Cleanup while STILL holding the unified lifecycle lock so no concurrent spawn/shutdown can interleave!
+        #[cfg(unix)]
+        {
+            *self
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                capture_socket_identity(&self.config.socket_path);
+        }
+        let cleanup_res = self.cleanup_locked(&mut state).await;
         if let Err(ce) = cleanup_res {
             Err(io::Error::new(
                 last_err.kind(),
@@ -647,74 +1018,33 @@ impl ManagedDesktopClient {
         }
     }
 
-    /// Executes a raw RPC against `lyon-desktopd` (lazily connecting/spawning first).
+    pub async fn ensure_connected(&self) -> io::Result<()> {
+        let _ = self.ensure_connected_arc().await?;
+        Ok(())
+    }
+
+    /// Executes a raw RPC against `lyon-desktopd` (lazily connecting/spawning under unified lock).
     pub async fn call_raw(
         &self,
         method: DesktopMethod,
         params: serde_json::Value,
         safety_context: SafetyContext,
     ) -> io::Result<DesktopRpcResponse> {
-        self.ensure_connected().await?;
-        let guard = self.ipc.lock().await;
-        let client = guard.as_ref().expect("ensure_connected guarantees ipc");
+        let client = self.ensure_connected_arc().await?;
         let req = DesktopRpcRequest::new(client.alloc_id(), method, params, safety_context);
         client.call_timeout(&req, self.config.rpc_timeout).await
     }
 
     /// Cleanly terminates any managed `lyon-desktopd` daemon, confirms reap before disarming
-    /// `child`/`pgid`, and removes our private socket file. Safe to retry if reap fails.
+    /// `child`/`pgid`, and unlinks ONLY our `(dev, ino)`-verified Unix socket. Safe to retry.
     pub async fn shutdown(&self) -> io::Result<()> {
-        if let Some(client) = self.ipc.lock().await.take() {
-            client.close().await;
+        let mut state = self.lifecycle.lock().await;
+        state.shutting_down = true;
+        let res = self.cleanup_locked(&mut state).await;
+        if res.is_ok() {
+            state.shutting_down = false;
         }
-        let mut errors = Vec::<String>::new();
-
-        #[cfg(windows)]
-        if let Some(mut job) = self.job.lock().await.take() {
-            if let Err(e) = job.terminate_and_close() {
-                errors.push(e.to_string());
-            }
-        }
-
-        {
-            let mut child_guard = self.child.lock().await;
-            #[cfg(unix)]
-            let pgid_opt = self.armed_pgid();
-            #[cfg(not(unix))]
-            let pgid_opt: Option<u32> = None;
-
-            if let Some(child) = child_guard.as_mut() {
-                match kill_and_reap(child, pgid_opt, Duration::from_secs(2)).await {
-                    Ok(()) => {
-                        *child_guard = None;
-                        #[cfg(unix)]
-                        self.disarm_pgid();
-                    }
-                    Err(e) => errors.push(e.to_string()),
-                }
-            } else {
-                #[cfg(unix)]
-                if let Some(pg) = pgid_opt {
-                    match signal_pgid(pg, libc::SIGKILL) {
-                        Ok(()) => self.disarm_pgid(),
-                        Err(e) => errors.push(e.to_string()),
-                    }
-                }
-            }
-        }
-
-        if self.spawned_by_us.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            if self.armed_pgid().is_none() {
-                let _ = std::fs::remove_file(&self.config.socket_path);
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::Other, errors.join("; ")))
-        }
+        res
     }
 }
 
@@ -727,14 +1057,21 @@ impl Drop for ManagedDesktopClient {
                 let _ = signal_pgid(pg, libc::SIGKILL);
             }
         }
-        if let Ok(mut guard) = self.child.try_lock() {
-            if let Some(child) = guard.as_mut() {
+        if let Ok(mut guard) = self.lifecycle.try_lock() {
+            if let Some(child) = guard.child.as_mut() {
                 let _ = child.start_kill();
             }
         }
-        if self.spawned_by_us.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            let _ = std::fs::remove_file(&self.config.socket_path);
+        #[cfg(unix)]
+        {
+            let owned = self
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(ident) = owned {
+                let _ = unlink_verified_owned_socket(&ident);
+            }
         }
     }
 }

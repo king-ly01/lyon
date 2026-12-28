@@ -292,5 +292,10 @@ mod tests {
         );
         assert!(ipc::normalize_local_windows_pipe_name(Path::new(r"\\evil-host\pipe\lyon")).is_err());
         assert!(ipc::normalize_local_windows_pipe_name(Path::new(r"\\.\pipe\a\..\b")).is_err());
+        assert!(ipc::normalize_local_windows_pipe_name(Path::new(r"foo\..\bar")).is_err());
+        assert!(ipc::normalize_local_windows_pipe_name(Path::new("../evil")).is_err());
+        assert!(ipc::normalize_local_windows_pipe_name(Path::new("dir/pipe")).is_err());
+        assert!(ipc::normalize_local_windows_pipe_name(Path::new(r"dir\pipe")).is_err());
+        assert!(ipc::normalize_local_windows_pipe_name(Path::new(r"\\.\pipe\sub\name")).is_err());
     }
 }
