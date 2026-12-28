@@ -339,7 +339,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     fn symbol(tools: &Tools, query: &str) -> String {
-        tools.grep_search(query, None, false, false, true).unwrap()
+        tools.grep_search(query, None, false, false, true, false).unwrap()
     }
 
     #[tokio::test]

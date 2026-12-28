@@ -3079,7 +3079,7 @@ impl Engine {
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
         let mut messages = vec![self.user_message(prompt, &[], None).0];
         let snapshot = self.request_snapshot();
-        self.supervise(self.run_messages(&mut messages, &tx, None, None, None, snapshot))
+        self.supervise(Box::pin(self.run_messages(&mut messages, &tx, None, None, None, snapshot)))
             .await
     }
 
@@ -3579,11 +3579,11 @@ impl Engine {
                 };
                 let (write, ..) = turn.insert((write, user, compacted));
                 self.begin_turn_checkpoint(id);
-                self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id), snapshot)
+                Box::pin(self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id), snapshot))
                     .await
             })
             .await;
-        let Some((_guard, mut write, user, compacted)) = turn else {
+        let Some((mut write, user, compacted)) = turn else {
             let (state, reason) = turn_diag_state(&result, None);
             finish_turn_diag(&self.inner, id, state, &reason, started);
             diag_guard.done = true;

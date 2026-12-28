@@ -1610,7 +1610,7 @@ impl Tools {
         // names a real destructive tool runs only the stub it planted there.
         #[cfg(test)]
         if let Some(stub) = &self.shell_path {
-            let inherited =                 .get_envs()
+            let inherited = cmd.get_envs()
                 .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
                 .and_then(|(_, v)| v)
                 .map(std::env::split_paths)

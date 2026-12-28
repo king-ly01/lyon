@@ -5092,6 +5092,8 @@ mod w4_02_failure_tests {
                 })),
                 ..crate::scheduler::Spend::default()
             })),
+            Arc::default(),
+            None,
         );
         model.budget = Some(budget.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -5136,6 +5138,8 @@ mod w4_02_failure_tests {
                     })),
                     ..crate::scheduler::Spend::default()
                 })),
+                Arc::default(),
+                None,
             );
             model.budget = Some(budget.clone());
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -5165,6 +5169,8 @@ mod w4_02_failure_tests {
                 })),
                 ..crate::scheduler::Spend::default()
             })),
+            Arc::default(),
+            None,
         );
         model.budget = Some(budget.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -5214,6 +5220,8 @@ mod w4_02_failure_tests {
                     })),
                     ..crate::scheduler::Spend::default()
                 })),
+                Arc::default(),
+                None,
             );
             model.budget = Some(budget.clone());
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -5263,6 +5271,8 @@ mod w4_02_failure_tests {
                 })),
                 ..crate::scheduler::Spend::default()
             })),
+            Arc::default(),
+            None,
         );
         model.budget = Some(budget.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(16);

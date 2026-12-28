@@ -1244,7 +1244,7 @@ mod w4_02_tests {
 
     #[tokio::test]
     async fn model06_unsent_refunds_token_and_request_while_dispatched_keeps_request() {
-        let budget = Budget(Policy { tokens: 100, requests: 10, ..Policy::default() }, Arc::default());
+        let budget = Budget(Policy { tokens: 100, requests: 10, ..Policy::default() }, Arc::default(), Arc::default(), None);
         let unsent = budget.request(40).unwrap();
         assert_eq!(budget.1.lock().unwrap().requests, 1);
         assert_eq!(budget.1.lock().unwrap().in_flight, 40);
@@ -1266,6 +1266,8 @@ mod w4_02_tests {
                 persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
                 ..Spend::default()
             })),
+            Arc::default(),
+            None,
         );
         let error = budget.request(10).unwrap().settle(5).unwrap_err().to_string();
         assert!(error.contains("turn budget ledger error: disk full"), "{error}");
@@ -1277,6 +1279,8 @@ mod w4_02_tests {
                 persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
                 ..Spend::default()
             })),
+            Arc::default(),
+            None,
         );
         let error = budget.request(10).unwrap().release().unwrap_err().to_string();
         assert!(error.contains("turn budget ledger error: disk full"), "{error}");
