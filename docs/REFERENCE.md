@@ -303,7 +303,7 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 
 `/permissions mode` 查看当前会话。`plan` 限制为计划，`read-only` 禁止文件写入和 Shell，`auto` 在工作区内自动批准普通读写和 Shell。`full-access` 需在主终端另行输入 `confirm`，可能关闭文件沙箱并允许所有工具，仍受显式拒绝、强制询问和配置底线约束。`reset` 恢复原策略。预设不写入权限文件。
 
-启动前设置 `LYON_SHELL_NETWORK=deny` 可限制命令及其子进程，即便选择 `5` 或 `off` 也保留此限制。Linux x86-64、ARM64 用 seccomp 阻止新建套接字和连接本机 Unix 域服务，保留内部 `socketpair`。启动时用 `close_range(CLOEXEC)` 隔离额外描述符；标准输入输出或错误流为套接字时拒绝启动。文件、管道等仍可与其他进程交换数据。macOS 使用 Seatbelt。无法实施时拒绝启动。留空或 `allow` 沿用原策略。`--runtime-info` 中 `shell_network_policy` 表示请求的策略。此选项不控制模型或 Web 工具。
+启动前设置 `LYON_SHELL_NETWORK=deny` 可限制命令及其子进程，即便选择 `5` 或 `off` 也保留此限制；`read-only` 模式始终拒绝网络，无需设置该变量。Linux x86-64、ARM64 用 seccomp 阻止新建套接字和连接本机 Unix 域服务，保留内部 `socketpair`。启动时对描述符 3 及以上设置 close-on-exec：优先使用 `close_range(CLOSE_RANGE_CLOEXEC)`，内核不支持或 seccomp 策略拒绝（`ENOSYS`、`EINVAL`、`EPERM`）时回退为枚举 `/proc/self/fd` 并设置 `FD_CLOEXEC`，其他错误或枚举不完整则拒绝启动；标准输入输出或错误流为套接字时拒绝启动。文件、管道等仍可与其他进程交换数据。macOS 使用 Seatbelt。无法实施时拒绝启动。留空或 `allow` 沿用原策略。`--runtime-info` 中 `shell_network_policy` 和 `execution_report` 的 `network` 表示实际生效的策略（`read-only` 下为 `deny`）。此选项不控制模型或 Web 工具。
 
 如果已开启自动批准或记住了命令，输入 `/permissions once`，再要求执行命令。下一次工具调用——无论是 Shell、后台命令还是文件写入——都会先显示给你确认，即使全局自动批准已开启；确认一次后该标记即消耗。`/permissions once cancel` 撤销额外询问。不会自动重跑失败的命令。计划、只读、拒绝、子代理和非交互任务不提供这个选项。
 
@@ -312,13 +312,13 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 | `sandbox` | Linux 和 macOS 上的写入范围 |
 |---|---|
 | `workspace-write`（默认） | 工作目录、`--add-dir` 和 `/add-dir` 注册的目录及必要设备。Linux 默认使用工作区内的私有临时目录，不开放整个 `/tmp`；macOS 也允许系统临时目录。 |
-| `read-only` | 禁止写入普通文件，包括工作区和临时目录。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
+| `read-only` | 禁止写入普通文件，包括工作区和临时目录，并拒绝网络。允许使用 `/dev/null` 等设备。`plan` 强制只读，并禁用 Shell 工具。 |
 | `off` | 显式关闭 Shell 文件系统限制。 |
 
 - **Windows**：Job Object 可以管理进程树，不能隔离工作目录。旧版在默认 `workspace-write` 下会在普通命令审批前报告缺少隔离后端，需模型申请单次授权或用户启用 `/permissions once` 才能按 **5**。当前版本在缺少后端时可直接显示无沙箱审批，默认拒绝，`Esc` 取消。用 ↑/↓ 选择、Enter 确认；**5** 只放行一次，**6. 本会话无沙箱自动允许** 可放行后续符合条件的命令。两者均以当前用户权限执行，可访问工作区外的文件。普通允许规则不等于无沙箱授权。`/permissions global on` 跨项目持久生效，也可能自动批准此类调用；每次询问规则和 `/permissions once` 仍要求逐次确认。只读、计划、显式拒绝及非交互运行均不提供此例外。启动独立桌面应用请用前台 `shell` 的 `start "" "C:\路径\应用.exe" <NUL >NUL 2>&1`；`background_run` 会在启动器退出时清理子进程。
 
 输入 `/doctor` 查看当前工作目录、审批默认值及来源、沙箱后端与网络策略。`lyon --doctor` 默认显示文本，`lyon --doctor --output-format json` 可离线查看 JSON 中的 `execution_report`：`sources` 标明权限来源，`process` 给出 UID、有效 UID、宿主和前台命令的 NoNewPrivs 状态，`background_group_guard` 单列后台限制。Linux 下还会提示 Landlock、固定 `/tmp` 路径和显示变量；变量存在不能证明桌面可用。
-- **Linux**：受限 Shell 要求 Landlock ABI >= 3，才能限制文件截断。Landlock 不可用或 ABI 过低时尝试 `bwrap`（Bubblewrap）；无法建立沙箱就拒绝启动，不会自动切换到 `off`。这两种受限模式都**不保证断网**，不要把 `read-only` 当作网络隔离。
+- **Linux**：受限 Shell 要求 Landlock ABI >= 3，才能限制文件截断。Landlock 不可用或 ABI 过低时尝试 `bwrap`（Bubblewrap），通过固定目录描述符的 `--bind-fd` 只开放已验证的写入目录，并仅对这些描述符清除 close-on-exec；无法建立沙箱就拒绝启动，不会自动切换到 `off`。`read-only` 同时由 seccomp 拒绝网络；`workspace-write` 不限制网络，除非设置 `LYON_SHELL_NETWORK=deny`。
 - **macOS**：使用 Seatbelt，`read-only` 还禁止网络访问，`workspace-write` 不限制网络。沙箱初始化失败时拒绝启动命令。
 
 `-p` 和 `--batch` 默认关闭模型工具，不弹出审批。以下参数授予相应权限。`--yolo` 是 `--dangerously-skip-permissions` 的别名，仅本进程生效，不写入权限配置、不关闭沙箱，`--mode plan` 仍为只读。该选项把五类工具全部设为 `allow`，并允许实时会话和 `-p` 直接调用已配置的 MCP 工具。计划模式始终禁止写入、Shell、联网工具和 MCP。批量任务结束时，无论成功或失败，Lyon 都会清理该任务启动的后台进程。集群 Worker 只调用模型。

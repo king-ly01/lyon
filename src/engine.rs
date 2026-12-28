@@ -4626,7 +4626,7 @@ impl Engine {
                         "stage":stage,"outcome":outcome,"source":source,"requested_escalation":escalated,
                         "policy":isolation.label(),"unsandboxed_once":source.as_deref() == Some("review_unsandboxed_once"),
                         "unsandboxed_session":matches!(source.as_deref(), Some("review_unsandboxed_session" | "session_unsandboxed" | "global_auto_unsandboxed")),
-                        "network":crate::sandbox::SandboxPolicy::network_policy()})
+                        "network":isolation.effective_network()})
                 };
                 let audit = |stage: &str, outcome: &str, source: Option<&str>| {
                     let event = execution_event(stage.to_owned(), outcome.to_owned(), source.map(str::to_owned));
@@ -12554,6 +12554,111 @@ mod tests {
         assert_eq!(allowed["unsandboxed_session"], true);
         assert!(rows.iter().all(|row| row["stage"] != "review"), "{rows:?}");
         crate::permissions::set_global_auto(false).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn readonly_execution_audits_effective_network_denial() {
+        let mut fixture = Fixture::new();
+        let Some(config) = std::env::var_os("LYON_TEST_READONLY_NETWORK_AUDIT") else {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::tests::readonly_execution_audits_effective_network_denial",
+                ])
+                .env("LYON_TEST_READONLY_NETWORK_AUDIT", &fixture.root)
+                .env("XDG_CONFIG_HOME", &fixture.root)
+                .env("APPDATA", &fixture.root)
+                .env("LYON_SHELL_NETWORK", "allow")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert_eq!(crate::platform::config_root().unwrap(), PathBuf::from(config).join("lyon-rust"));
+        assert_eq!(crate::sandbox::SandboxPolicy::network_policy(), "allow");
+        let engine = fixture
+            .engine(1, false)
+            .with_workspace(Tools::new(&fixture.root, false, true).unwrap())
+            .with_permissions(Permissions {
+                shell: Level::Allow,
+                sandbox: crate::sandbox::SandboxPolicy::ReadOnly,
+                ..Permissions::default()
+            });
+        let id = fixture.store.create("readonly").await.unwrap();
+        let task = start(&engine, &id, "readonly");
+        fixture
+            .request()
+            .await
+            .answer(call("shell", json!({"command": "true"})));
+        let parent = fixture.request().await;
+        parent.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        let rows = r39_audit_rows(&fixture.store);
+        let network_rows: Vec<_> = rows.iter().filter(|row| row.get("network").is_some()).collect();
+        assert!(!network_rows.is_empty(), "{rows:?}");
+        assert!(network_rows.iter().all(|row| row["network"] == "deny"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn restrictive_and_ambiguous_shell_rules_need_review_despite_grants() {
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::restrictive_and_ambiguous_shell_rules_need_review_despite_grants",
+            "LYON_TEST_RESTRICTIVE_RULES_ROOT",
+        ) else {
+            return;
+        };
+        let root = Some(fixture.root.as_path());
+        rules::change(root, Level::Ask, None, Some("command_prefix(mysql)")).unwrap();
+        rules::change(root, Level::Deny, None, Some("command_prefix(rm -rf)")).unwrap();
+        let engine = fixture
+            .engine(1, true)
+            .with_tools(Tools::new(&fixture.root, true, false).unwrap());
+        engine
+            .inner
+            .grants
+            .lock()
+            .unwrap()
+            .insert(("s".into(), "shell".into()));
+        let permit = |args: Value| {
+            let engine = &engine;
+            async move {
+                engine
+                    .authorize_call("s", "shell", &args.to_string(), None, SandboxChoice::None, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(permit(json!({"command": "$LYON_CMD"})).await == Permit::NoReviewer);
+        assert!(permit(json!({"command": "mysql -u root"})).await == Permit::NoReviewer);
+        assert!(permit(json!({"command": "rm -rf /"})).await == Permit::PolicyDenied);
+        engine.inner.grants.lock().unwrap().clear();
+        assert_eq!(Permissions::default().shell, Level::Ask);
+        assert!(permit(json!({"command": "mysql -u root"})).await == Permit::NoReviewer);
+        assert!(permit(json!({"command": "rm -rf /"})).await == Permit::PolicyDenied);
+        assert!(permit(json!({"command": "$LYON_CMD"})).await == Permit::NoReviewer);
+        let allowing = fixture
+            .engine(1, true)
+            .with_tools(Tools::new(&fixture.root, true, false).unwrap())
+            .with_permissions(Permissions {
+                shell: Level::Allow,
+                ..Permissions::default()
+            });
+        for (command, permit) in [
+            ("mysql -u root", Permit::NoReviewer),
+            ("rm -rf /", Permit::PolicyDenied),
+            ("$LYON_CMD", Permit::NoReviewer),
+            ("echo safe", Permit::Normal("effective_policy")),
+        ] {
+            assert!(
+                allowing
+                    .authorize_call("s", "shell", &json!({ "command": command }).to_string(), None, SandboxChoice::None, None)
+                    .await
+                    .unwrap()
+                    == permit,
+                "{command}"
+            );
+        }
     }
 
     #[tokio::test]

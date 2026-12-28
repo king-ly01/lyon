@@ -43,7 +43,7 @@ impl Tree {
                     c"/proc/thread-self/children".as_ptr(),
                     libc::O_RDONLY | libc::O_CLOEXEC,
                 );
-                if children < 0 || libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) < 0 {
+                if children < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
@@ -56,7 +56,9 @@ impl Tree {
                     0usize,
                 );
                 if pid < 0 {
-                    return Err(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    libc::close(children);
+                    return Err(err);
                 }
                 if pid == 0 {
                     if libc::setpgid(0, 0) < 0
@@ -67,15 +69,67 @@ impl Tree {
                     return Ok(());
                 }
                 // Don't retain any pipes (including another task's lease), cwd
-                // grants or the exec handshake in the supervisor.
-                libc::dup2(reader.as_raw_fd(), 0);
-                libc::dup2(children, 1);
-                libc::syscall(libc::SYS_close_range, 2u32, u32::MAX, 0);
+                // grants or the exec handshake in the supervisor. The grandchild
+                // keeps its own copies for exec and the error handshake.
+                let failed = libc::dup2(reader.as_raw_fd(), 0) < 0
+                    || libc::dup2(children, 1) < 0
+                    || crate::sandbox::seccomp::close_from_two().is_err();
+                if failed {
+                    // Supervision cannot be established: never leave the grandchild
+                    // unmanaged or unreaped.
+                    libc::kill(pid as i32, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(pid as i32, &mut status, libc::__WALL) < 0
+                        && *libc::__errno_location() == libc::EINTR
+                    {}
+                    libc::_exit(1);
+                }
                 supervise(pid as i32)
             });
         }
         Ok(Self { _lease: writer })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropping_lease_kills_background_descendants() {
+    let dir = std::env::temp_dir().join(format!(
+        "lyon-tree-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let ready = dir.join("ready");
+    let late = dir.join("late");
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        &format!(
+            "(sleep 1; echo late > {}) & touch {} && wait",
+            late.display(),
+            ready.display()
+        ),
+    ]);
+    let tree = Tree::prepare(&mut command, crate::sandbox::SandboxPolicy::Off).unwrap();
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !ready.exists() {
+        assert!(std::time::Instant::now() < deadline, "background tree never became ready");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(tree);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+        .await
+        .expect("supervisor survived lease cancellation")
+        .unwrap();
+    assert!(!status.success());
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(!late.exists(), "a descendant survived supervisor cancellation");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 // Single-threaded subreaper: direct child PIDs cannot be recycled until we

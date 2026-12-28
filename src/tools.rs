@@ -1467,6 +1467,9 @@ impl Tools {
             {
                 let configured = crate::profiles::extra_env();
                 let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
+                // Workspace-write under bubblewrap writes temporary files into a private
+                // tmpfs mounted at /tmp, so no .lyon-tmp directory is created in the workspace.
+                let private_tmp = self.sandbox.private_tmp_namespace();
                 let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
                     let path = PathBuf::from(value);
                     let dir = platform::open_absolute_dir(&path)?;
@@ -1483,7 +1486,7 @@ impl Tools {
                         .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
                 )?;
                 cmd.env_clear();
-                if custom.is_none() && (self.sandbox == SandboxPolicy::WorkspaceWrite
+                if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
                     || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
                     self.session_tmp.get_or_init(|| {
                         SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
@@ -1510,7 +1513,14 @@ impl Tools {
                 if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
                     cmd.env("LYON_PSTACK_CHILD", marker);
                 }
-                if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
+                if private_tmp {
+                    // Default to the namespace /tmp; an explicit profile setting stays.
+                    for key in ["TMPDIR", "TEMP", "TMP"] {
+                        if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                            cmd.env(key, "/tmp");
+                        }
+                    }
+                } else if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
                     for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
                 }
                 cmd
@@ -6367,6 +6377,85 @@ mod tests {
         std::fs::rename(&workspace, fixture.0.join("old-workspace")).unwrap();
         symlink(&fixture.0, &workspace).unwrap();
         assert!(tools.shell_command("true").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_write_uses_private_tmp_and_leaves_no_residue() {
+        let root = Root::new();
+        let tools = root.tools(true, true).with_sandbox(SandboxPolicy::WorkspaceWrite);
+        if SandboxPolicy::WorkspaceWrite.backend() == "unavailable" {
+            return;
+        }
+        let sentinel = std::env::temp_dir().join(format!("lyon-host-sentinel-{}", std::process::id()));
+        std::fs::write(&sentinel, "host").unwrap();
+        let value: Value = serde_json::from_str(
+            &call(
+                &tools,
+                "shell",
+                json!({"command": "echo private > \"$TMPDIR/private.txt\" && test \"$(cat \"$TMPDIR/private.txt\")\" = private && printf %s \"$TMPDIR\""}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["status"], 0, "{value}");
+        if SandboxPolicy::WorkspaceWrite.private_tmp_namespace() {
+            assert_eq!(value["stdout"], "/tmp", "{value}");
+            assert!(std::fs::read_to_string(&sentinel).unwrap() == "host");
+            assert!(!root.0.join(".lyon-tmp").exists(), "workspace temp directory was created");
+            assert!(!std::env::temp_dir().join("private.txt").exists());
+            let again: Value = serde_json::from_str(
+                &call(&tools, "shell", json!({"command": "test ! -e /tmp/private.txt"}))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(again["status"], 0, "{again}");
+        }
+        let ro: Value = serde_json::from_str(
+            &call(
+                &tools.clone().with_sandbox(SandboxPolicy::ReadOnly),
+                "shell",
+                json!({"command": "touch /tmp/ro-blocked"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(ro["status"], 0, "{ro}");
+        assert!(!std::env::temp_dir().join("ro-blocked").exists());
+        std::fs::write(&sentinel, "host").unwrap();
+        let task = tokio::spawn({
+            let tools = tools.clone();
+            async move {
+                call(
+                    &tools,
+                    "shell",
+                    json!({"command": "(sleep 1; echo late > /tmp/lyon-late) & touch ready && wait"}),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.0.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!std::env::temp_dir().join("lyon-late").exists(), "delayed descendant wrote host /tmp");
+        drop(tools);
+        if SandboxPolicy::WorkspaceWrite.private_tmp_namespace() {
+            assert!(!root.0.join(".lyon-tmp").exists(), "workspace temp directory was created");
+        } else if let Ok(entries) = std::fs::read_dir(root.0.join(".lyon-tmp")) {
+            assert_eq!(entries.count(), 0, "cancellation left session temp files");
+        }
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "host");
+        let _ = std::fs::remove_file(sentinel);
     }
 
     #[tokio::test]

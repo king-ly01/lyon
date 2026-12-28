@@ -1091,7 +1091,7 @@ fn execution_report(policy: permissions::Permissions, root: &std::path::Path, ex
     let auto = permissions::global_auto();
     let sandbox = policy.effective_sandbox();
     let backend = sandbox.backend();
-    let network = sandbox::SandboxPolicy::network_policy();
+    let network = sandbox.effective_network();
     let sources = sources(policy, root, execution, &origin);
     let mut approvals = serde_json::Map::new();
     for (name, field, level) in [
@@ -1185,7 +1185,7 @@ fn runtime_json(
         "sandbox_backend": sandbox_backend,
         "sandbox_assurance": sandbox_assurance,
         "execution_report": execution_report(policy, &std::env::current_dir().and_then(|p| p.canonicalize()).unwrap_or_default(), execution, origin),
-        "shell_network_policy": sandbox::SandboxPolicy::network_policy(),
+        "shell_network_policy": sandbox.effective_network(),
         "permissions": {
             "read": policy.read.label(), "write": policy.write.label(),
             "shell": mutable(policy.shell), "web": mutable(policy.web), "mcp": mutable(policy.mcp),
@@ -3337,6 +3337,42 @@ mod tests {
         assert_eq!(info["sandbox_assurance"], if backend == "unavailable" { "UNAVAILABLE" } else { "PARTIAL" });
         assert_eq!(info["permissions"]["write"], "deny");
         assert_eq!(info["permissions"]["shell"], "deny");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readonly_report_uses_effective_network_denial() -> Result<()> {
+        let marker = "LYON_TEST_READONLY_NETWORK_CHILD";
+        if std::env::var_os(marker).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::readonly_report_uses_effective_network_denial"])
+                .env("LYON_SHELL_NETWORK", "allow")
+                .env(marker, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return Ok(());
+        }
+        assert_eq!(sandbox::SandboxPolicy::network_policy(), "allow");
+        let options = Verification::resolve(None, None, "standard".into(), "auto".into(), true)?;
+        let read_only = permissions::Permissions {
+            sandbox: sandbox::SandboxPolicy::ReadOnly,
+            ..permissions::Permissions::default()
+        };
+        let report = execution_report(read_only, std::path::Path::new("/"), Execution::Auto, Origin::default());
+        assert_eq!(report["network"], "deny");
+        let info = runtime_json(None, &options, read_only, Execution::Auto, vision::Status::Unknown, Origin::default());
+        assert_eq!(info["shell_network_policy"], "deny");
+        assert_eq!(info["execution_report"]["network"], "deny");
+        let off = permissions::Permissions {
+            sandbox: sandbox::SandboxPolicy::Off,
+            ..permissions::Permissions::default()
+        };
+        assert_eq!(
+            execution_report(off, std::path::Path::new("/"), Execution::Auto, Origin::default())["network"],
+            "allow"
+        );
         Ok(())
     }
 

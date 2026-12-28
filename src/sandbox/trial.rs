@@ -94,6 +94,32 @@ fn export_target(chat: &Chat, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
+fn identity_key(file: &File, path: &std::path::Path) -> Result<String> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err("trial worker must be a regular non-reparse file".into());
+    }
+    let (volume, index) = crate::platform::file_key(file)?;
+    Ok(format!("{}:{volume}:{index}:{}", path.display(), meta.file_size()))
+}
+
+fn hash_handle(file: &mut File) -> Result<String> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn current_identity(file: &mut File, path: &std::path::Path) -> Result<super::approval::Identity> {
+    let key = identity_key(file, path)?;
+    Ok(super::approval::Identity {
+        key,
+        digest: hash_handle(file)?,
+    })
+}
+
 pub(super) fn pin_workspace(root: &std::path::Path) -> Result<Vec<File>> {
     use std::os::windows::fs::MetadataExt;
     let mut pins = Vec::new();
@@ -199,16 +225,14 @@ fn run_checked(
     // Every pinned or exported path below is checked in its long form first; the root is
     // ours (canonicalised at startup, verbatim on Windows), the worker path is input.
     super::boundary::trusted(&s.root)?;
-    let _pins = if apply {
+    // Every mode pins the workspace ancestors while the child can still be started.
+    let _pins = pin_workspace(&s.root)?;
+    if apply {
         super::apply::require_write(policy)?;
-        pin_workspace(&s.root)?
-    } else if let Some(name) = export {
-        let pins = pin_workspace(&chat.settings.root)?;
+    }
+    if let Some(name) = export {
         export_target(chat, name)?;
-        pins
-    } else {
-        Vec::new()
-    };
+    }
     let path = PathBuf::from(
         env::var_os("LYON_TRIAL_WORKER")
             .ok_or("set LYON_TRIAL_WORKER to a trusted Lyonex executable")?,
@@ -227,16 +251,28 @@ fn run_checked(
     if path.starts_with(&root) {
         return Err("trial worker must be an absolute path outside the workspace".into());
     }
-    let _worker_pins = if apply {
-        pin_workspace(path.parent().ok_or("missing worker directory")?)?
-    } else {
-        Vec::new()
+    // Worker ancestors are pinned for trial and export too, and the executable handle is
+    // locked without write or delete sharing and held through spawn.
+    let _worker_pins = pin_workspace(path.parent().ok_or("missing worker directory")?)?;
+    let mut file = File::options()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x00200000)
+        .open(&path)?;
+    let worker_key = identity_key(&file, &path)?;
+    let expected = super::approval::Identity {
+        key: worker_key,
+        digest: env::var("LYON_TRIAL_SHA256")?,
     };
-    let mut file = File::options().read(true).share_mode(1).open(&path)?;
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&env::var("LYON_TRIAL_SHA256")?) {
-        return Err("trial worker digest mismatch".into());
+    let requested = match mode {
+        Mode::Trial => super::approval::Operation::Spawn,
+        Mode::Export(_) => super::approval::Operation::Export,
+        Mode::Apply => super::approval::Operation::Apply,
+    };
+    let mut gate = super::approval::Gate::new(expected, requested);
+    let observed = current_identity(&mut file, &path)?;
+    if let Err(reason) = gate.verify(&observed) {
+        return Err(reason.into());
     }
     let action = export.map_or_else(
         || "discard changes".to_owned(),
@@ -256,10 +292,24 @@ fn run_checked(
         chat.settings.root, command
     );
     if !confirm(&prompt)? {
+        let _ = gate.confirm(false);
         return Ok("Trial cancelled".into());
     }
+    if let Err(reason) = gate.confirm(true) {
+        return Err(reason.into());
+    }
     check(chat, command)?;
-    let mut worker = Command::new(path);
+    if let Some(name) = export {
+        export_target(chat, name)?;
+    }
+    let current = current_identity(&mut file, &path)?;
+    if let Err(reason) = gate.approve_handshake(true, &current) {
+        return Err(reason.into());
+    }
+    if let Err(reason) = gate.execute(super::approval::Operation::Spawn) {
+        return Err(reason.into());
+    }
+    let mut worker = Command::new(&path);
     if apply {
         worker.args(["--internal-container-apply-v4", command]);
     } else if let Some(name) = export {
@@ -299,6 +349,10 @@ fn run_checked(
         if let Some(name) = export {
             export_target(chat, name)?;
         }
+        let current = current_identity(&mut file, &path)?;
+        if let Err(reason) = gate.recheck(&current) {
+            return Err(reason.into());
+        }
         child.stdin.as_mut().unwrap().write_all(&[1])?;
         Ok(())
     })();
@@ -326,6 +380,9 @@ fn run_checked(
     }
     if apply {
         check(chat, command)?;
+        if let Err(reason) = gate.execute(super::approval::Operation::Apply) {
+            return Err(reason.into());
+        }
         let (code, output) = super::apply::run(
             &bytes,
             &s.root,
@@ -351,6 +408,9 @@ fn run_checked(
         if code == 0 {
             check(chat, command)?;
             let target = export_target(chat, name)?;
+            if let Err(reason) = gate.execute(super::approval::Operation::Export) {
+                return Err(reason.into());
+            }
             audit_export("creating")?;
             let mut output = File::options()
                 .write(true)

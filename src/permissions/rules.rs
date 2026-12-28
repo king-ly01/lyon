@@ -172,6 +172,21 @@ fn plain(command: &str) -> bool {
 }
 
 /// Normalize literal quoting for restrictive rules only. Allows require the original plain text.
+/// Case semantics for restrictive path comparisons. Allow rules never use folding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fold {
+    Sensitive,
+    Insensitive,
+}
+
+fn platform_fold() -> Fold {
+    if cfg!(any(windows, target_os = "macos")) {
+        Fold::Insensitive
+    } else {
+        Fold::Sensitive
+    }
+}
+
 fn prefixes(command: &str) -> Vec<String> {
     let mut keys = Vec::new();
     let mut words = String::new();
@@ -186,6 +201,357 @@ fn prefixes(command: &str) -> Vec<String> {
         }
     }
     keys
+}
+
+fn is_assignment(token: &str) -> bool {
+    token
+        .split_once('=')
+        .is_some_and(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        && !token.starts_with('-')
+}
+
+fn basename(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn push_prefix(words: &[String], keys: &mut Vec<String>) {
+    let mut line = String::new();
+    for word in words.iter().take(WORDS) {
+        if !plain_word(word) || line.len() + word.len() > 4096 {
+            break;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+        keys.push(format!("{PREFIX}{line})"));
+    }
+}
+
+/// Splits one shell segment into literal tokens. Expansions, globs, escapes ending in
+/// nothing and unbalanced quotes mark the segment ambiguous.
+fn lex_segment(part: &str) -> (Vec<String>, bool) {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut ambiguous = false;
+    let mut chars = part.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        ambiguous = true;
+                    }
+                } else {
+                    if matches!(c, '$' | '`') {
+                        ambiguous = true;
+                    }
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                '\\' | '^' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        ambiguous = true;
+                    }
+                    started = true;
+                }
+                '$' | '`' | '~' | '*' | '?' | '[' | ']' | '{' | '}' => {
+                    ambiguous = true;
+                    current.push(c);
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        tokens.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        ambiguous = true;
+    }
+    if started {
+        tokens.push(current);
+    }
+    (tokens, ambiguous)
+}
+
+fn restricted_prefixes(command: &str) -> (Vec<String>, bool) {
+    let mut keys = Vec::new();
+    let mut review = false;
+    restricted_segments(command, 0, &mut keys, &mut review);
+    keys.sort();
+    keys.dedup();
+    if keys.len() > 512 {
+        keys.truncate(512);
+        review = true;
+    }
+    (keys, review)
+}
+
+fn restricted_segments(command: &str, depth: usize, keys: &mut Vec<String>, review: &mut bool) {
+    for part in command.split([';', '|', '&', '<', '>', '\n', '\r', '(', ')', '`']) {
+        let (tokens, ambiguous) = lex_segment(part);
+        *review |= ambiguous;
+        restricted_segment(&tokens, depth, keys, review);
+    }
+}
+
+fn restricted_segment(tokens: &[String], depth: usize, keys: &mut Vec<String>, review: &mut bool) {
+    let Some(start) = tokens.iter().position(|token| !is_assignment(token)) else {
+        return;
+    };
+    let mut words = tokens[start..].to_vec();
+    let mut depth = depth;
+    loop {
+        if words.is_empty() {
+            return;
+        }
+        push_prefix(&words, keys);
+        let base = basename(&words[0]).to_owned();
+        if base != words[0] {
+            let mut rewritten = words.clone();
+            rewritten[0] = base.clone();
+            push_prefix(&rewritten, keys);
+        }
+        if depth >= 3 {
+            if matches!(
+                base.as_str(),
+                "env" | "command" | "exec" | "sudo" | "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash"
+            ) {
+                *review = true;
+            }
+            return;
+        }
+        let args = &words[1..];
+        let inner = match base.as_str() {
+            "env" => env_inner(args, review),
+            "command" => command_inner(args, review),
+            "exec" => exec_inner(args, review),
+            "sudo" => sudo_inner(args, review),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
+                if let Some(script) = shell_script(args, review) {
+                    restricted_segments(&script, depth + 1, keys, review);
+                }
+                return;
+            }
+            _ => return,
+        };
+        match inner {
+            Some(next) if !next.is_empty() => {
+                words = next;
+                depth += 1;
+            }
+            _ => return,
+        }
+    }
+}
+
+fn env_inner(args: &[String], review: &mut bool) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt == "--" {
+            i += 1;
+            break;
+        }
+        if opt == "-u" || opt == "--unset" || opt == "-C" || opt == "--chdir" {
+            i += 2;
+            continue;
+        }
+        if opt == "-S"
+            || opt == "--split-string"
+            || opt.starts_with("--split-string=")
+            || (opt.starts_with("-S") && opt.len() > 2)
+        {
+            *review = true;
+            return None;
+        }
+        if opt.starts_with('-') && opt.len() > 1 {
+            if opt.starts_with("--") {
+                if opt.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                *review = true;
+                return None;
+            }
+            if opt.bytes().skip(1).all(|b| b.is_ascii_alphabetic()) {
+                i += 1;
+                continue;
+            }
+            *review = true;
+            return None;
+        }
+        break;
+    }
+    while i < args.len() && is_assignment(&args[i]) {
+        i += 1;
+    }
+    (i < args.len()).then(|| args[i..].to_vec())
+}
+
+fn command_inner(args: &[String], review: &mut bool) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt == "--" {
+            i += 1;
+            break;
+        }
+        if opt.starts_with('-') && opt.len() > 1 {
+            if opt == "-v" || opt == "-V" {
+                return None;
+            }
+            if opt == "-p" {
+                i += 1;
+                continue;
+            }
+            *review = true;
+            return None;
+        }
+        break;
+    }
+    (i < args.len()).then(|| args[i..].to_vec())
+}
+
+fn exec_inner(args: &[String], review: &mut bool) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt == "--" {
+            i += 1;
+            break;
+        }
+        if opt.starts_with('-') && opt.len() > 1 {
+            if opt == "-a" {
+                i += 2;
+            } else if opt == "-c" || opt == "-l" {
+                i += 1;
+            } else {
+                *review = true;
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+    (i < args.len()).then(|| args[i..].to_vec())
+}
+
+fn sudo_inner(args: &[String], review: &mut bool) -> Option<Vec<String>> {
+    const WITH_ARG: &[&str] = &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "-D", "-R"];
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt == "--" {
+            i += 1;
+            break;
+        }
+        if !opt.starts_with('-') || opt.len() == 1 {
+            break;
+        }
+        if WITH_ARG.contains(&opt.as_str()) {
+            i += 2;
+            continue;
+        }
+        if opt.starts_with("--") {
+            if opt == "--preserve-env"
+                || opt == "--set-home"
+                || opt == "--non-interactive"
+                || opt == "--background"
+                || opt == "--stdin"
+                || opt == "--askpass"
+                || opt == "--login"
+                || opt == "--shell"
+                || opt == "--reset-timestamp"
+                || opt == "--validate"
+                || opt == "--version"
+                || opt == "--list"
+                || opt == "--edit"
+                || opt.contains('=')
+            {
+                i += 1;
+                continue;
+            }
+            *review = true;
+            return None;
+        }
+        if opt.bytes().skip(1).all(|b| b"nEHkKSPbAiBlvVse".contains(&b)) {
+            i += 1;
+            continue;
+        }
+        *review = true;
+        return None;
+    }
+    while i < args.len() && is_assignment(&args[i]) {
+        i += 1;
+    }
+    (i < args.len()).then(|| args[i..].to_vec())
+}
+
+fn shell_script(args: &[String], review: &mut bool) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt == "--" {
+            break;
+        }
+        if !opt.starts_with('-') || opt == "-" {
+            break;
+        }
+        if opt.starts_with("--") {
+            if opt == "--command" || opt.starts_with("--command=") {
+                if let Some(script) = opt.strip_prefix("--command=") {
+                    return Some(script.to_owned());
+                }
+                let Some(script) = args.get(i + 1) else {
+                    *review = true;
+                    return None;
+                };
+                return Some(script.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if opt[1..].contains('c') {
+            let Some(script) = args.get(i + 1) else {
+                *review = true;
+                return None;
+            };
+            return Some(script.clone());
+        }
+        if opt == "-o" || opt == "+o" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 pub fn target(name: &str, args: &str) -> Option<String> {
@@ -361,20 +727,48 @@ pub(crate) fn resolve(root: Option<&Path>, rule: &str) -> Result<Option<Level>> 
 pub struct Call {
     exact: Option<String>,
     prefixes: Vec<String>,
+    /// Restrictive prefix candidates: normalized quoting, executable basenames,
+    /// assignments and bounded literal wrapper chains. Matched against Deny/Ask only.
+    restricted: Vec<String>,
+    /// An execution form could not be resolved literally; a matching grant becomes Ask.
+    ambiguous: bool,
     plain: bool,
     paths: Vec<String>,
     operation: &'static str,
+    fold: Fold,
 }
 
-fn path_key(path: &str) -> Option<String> {
+fn path_key_fold(path: &str, fold: Fold) -> Option<String> {
     let parts = Tools::parts(path).ok()?;
-    #[cfg(windows)]
-    let parts: Vec<_> = parts.iter().map(|s| s.split(':').next().unwrap_or_default().trim_end_matches([' ', '.']).to_lowercase()).collect();
-    Some(parts.join("/"))
+    let fold_part = |part: &str| -> String {
+        #[cfg(windows)]
+        let part = part
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.']);
+        match fold {
+            Fold::Insensitive => part.to_lowercase(),
+            Fold::Sensitive => part.to_owned(),
+        }
+    };
+    Some(parts.iter().map(|part| fold_part(part)).collect::<Vec<_>>().join("/"))
 }
 
-fn below(path: &str, root: &str) -> bool {
-    root.is_empty() || path == root || path.strip_prefix(root).is_some_and(|s| s.starts_with('/'))
+fn below_fold(path: &str, root: &str, fold: Fold) -> bool {
+    if root.is_empty() {
+        return true;
+    }
+    match fold {
+        Fold::Sensitive => {
+            path == root || path.strip_prefix(root).is_some_and(|s| s.starts_with('/'))
+        }
+        Fold::Insensitive => {
+            let path = path.to_lowercase();
+            let root = root.to_lowercase();
+            path == root || path.strip_prefix(&root).is_some_and(|s| s.starts_with('/'))
+        }
+    }
 }
 
 impl Call {
@@ -384,6 +778,16 @@ impl Call {
     }
 
     pub fn for_tools(name: &str, args: &str, exact: Option<String>, tools: Option<&Tools>) -> Self {
+        Self::for_tools_folded(name, args, exact, tools, platform_fold())
+    }
+
+    fn for_tools_folded(
+        name: &str,
+        args: &str,
+        exact: Option<String>,
+        tools: Option<&Tools>,
+        fold: Fold,
+    ) -> Self {
         let data: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         let command = match name {
             "shell" | "background_run" => data["command"].as_str().unwrap_or(""),
@@ -400,11 +804,32 @@ impl Call {
         let key = |path: &str| {
             if let Some(tools) = tools
                 && (path.starts_with('@') || Path::new(path).is_absolute())
-                && let Ok(relative) = tool_path(tools, path).strip_prefix(tools.root_path())
             {
-                return path_key(relative.to_str()?);
+                let target = tool_path(tools, path);
+                if let Ok(relative) = target.strip_prefix(tools.root_path()) {
+                    return path_key_fold(relative.to_str()?, fold);
+                }
+                if fold == Fold::Insensitive
+                    && let (Ok(target_parts), Ok(root_parts)) = (
+                        Tools::parts(target.to_str()?),
+                        Tools::parts(tools.root_path().to_str()?),
+                    )
+                    && target_parts.len() >= root_parts.len()
+                    && target_parts
+                        .iter()
+                        .zip(&root_parts)
+                        .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+                {
+                    let relative = target_parts[root_parts.len()..]
+                        .iter()
+                        .map(|part| part.to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    return path_key_fold(&relative, fold);
+                }
+                return path_key_fold(target.to_str()?, fold);
             }
-            path_key(path)
+            path_key_fold(path, fold)
         };
         let paths = match name {
             "apply_patch" => Tools::patch_targets(data["patch"].as_str().unwrap_or_default()).filter_map(key).collect(),
@@ -415,12 +840,16 @@ impl Call {
             }
             _ => Vec::new(),
         };
+        let (restricted, ambiguous) = restricted_prefixes(command);
         Self {
             paths,
             operation,
             exact,
             prefixes: prefixes(command),
+            restricted,
+            ambiguous,
             plain: plain(command),
+            fold,
         }
     }
 
@@ -428,7 +857,12 @@ impl Call {
     /// before `Allow`, or `None` when none does. An allow prefix counts only for a plain
     /// command and never from an untrusted project; an exact rule behaves as [`resolve`].
     pub fn resolve(&self, root: Option<&Path>) -> Result<Option<Level>> {
-        if self.exact.is_none() && self.prefixes.is_empty() && self.paths.is_empty() {
+        if self.exact.is_none()
+            && self.prefixes.is_empty()
+            && self.paths.is_empty()
+            && self.restricted.is_empty()
+            && !self.ambiguous
+        {
             return Ok(None);
         }
         Ok(self.strictest(&Files::read(root)?))
@@ -444,11 +878,23 @@ impl Call {
                 }
             }
         }
-        self.exact
+        let granted = self
+            .exact
             .iter()
             .chain(&self.prefixes)
             .filter_map(|key| files.level(key, self.plain))
-            .max()
+            .max();
+        let restricted = self
+            .restricted
+            .iter()
+            .filter_map(|key| files.restricted(key))
+            .max();
+        let level = granted.max(restricted);
+        if self.ambiguous && files.has_restrictive_shell_rule() {
+            Some(level.unwrap_or(Level::Ask).max(Level::Ask))
+        } else {
+            level
+        }
     }
 
     fn restricted_by(&self, entry: &str) -> bool {
@@ -460,8 +906,12 @@ impl Call {
             _ => false,
         };
         if !applies { return false; }
-        let Some(root) = path_key(path) else { return false };
-        self.paths.iter().any(|path| below(path, &root) || (matches!(self.operation, "grep" | "find") && below(&root, path)))
+        let Some(root) = path_key_fold(path, self.fold) else { return false };
+        let fold = self.fold;
+        self.paths.iter().any(|path| {
+            below_fold(path, &root, fold)
+                || (matches!(self.operation, "grep" | "find") && below_fold(&root, path, fold))
+        })
     }
 }
 
@@ -473,6 +923,20 @@ struct Files {
 }
 
 impl Files {
+    fn has_restrictive_shell_rule(&self) -> bool {
+        let has_in = |rules: &Rules| {
+            [Level::Allow, Level::Deny, Level::Ask].into_iter().any(|level| {
+                rules.get(level.label()).is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.starts_with(PREFIX)
+                            || entry.starts_with("shell(")
+                    })
+                })
+            })
+        };
+        has_in(&self.global) || self.project.as_ref().is_some_and(|(rules, _)| has_in(rules))
+    }
+
     fn read(root: Option<&Path>) -> Result<Self> {
         Ok(Self {
             global: match path(None) {
@@ -484,6 +948,22 @@ impl Files {
                 None => None,
             },
         })
+    }
+
+    /// Strictest Deny/Ask rule naming `key`, ignoring every Allow rule.
+    fn restricted(&self, key: &str) -> Option<Level> {
+        let mut level: Option<Level> = None;
+        for rules in std::iter::once(&self.global).chain(self.project.iter().map(|(rules, _)| rules)) {
+            for candidate in [Level::Deny, Level::Ask] {
+                if rules
+                    .get(candidate.label())
+                    .is_some_and(|entries| entries.iter().any(|entry| entry == key))
+                {
+                    level = Some(level.map_or(candidate, |current: Level| current.max(candidate)));
+                }
+            }
+        }
+        level
     }
 
     /// The level of `key`: the stricter of both files, except that an untrusted project
@@ -576,6 +1056,90 @@ mod tests {
         project: Option<(&[(&str, &[&str])], bool)>,
     ) -> Option<Level> {
         call("shell", command).strictest(&files(global, project))
+    }
+
+    #[test]
+    fn injected_case_folding_governs_restrictions_without_broadening_grants() {
+        let rules = files(
+            &[
+                ("deny", &["read_file(.env)", "edit_file(secrets)"]),
+                ("allow", &["read_file(public)", "edit_file(open)"]),
+            ],
+            None,
+        );
+        let read = |fold, path: &str| {
+            let args = json!({"path": path}).to_string();
+            Call::for_tools_folded("read_file", &args, target("read_file", &args), None, fold)
+                .strictest(&rules)
+        };
+        assert_eq!(read(Fold::Sensitive, ".ENV"), None);
+        assert_eq!(read(Fold::Insensitive, ".ENV"), Some(Level::Deny));
+        assert_eq!(read(Fold::Insensitive, ".env"), Some(Level::Deny));
+        let write = |fold, path: &str| {
+            let args = json!({"path": path}).to_string();
+            Call::for_tools_folded("write_file", &args, target("write_file", &args), None, fold)
+                .strictest(&rules)
+        };
+        assert_eq!(write(Fold::Sensitive, "SECRETS/token"), None);
+        assert_eq!(write(Fold::Insensitive, "SECRETS/token"), Some(Level::Deny));
+        assert_eq!(write(Fold::Insensitive, "secretsible"), None);
+        // An Allow grant is not case-folded by injected comparison semantics.
+        assert_eq!(read(Fold::Insensitive, "PUBLIC"), None);
+        assert_eq!(read(Fold::Insensitive, "public"), Some(Level::Allow));
+        assert_eq!(write(Fold::Insensitive, "OPEN"), None);
+        // Absolute paths resolve beneath the workspace root with the same folding.
+        let root = Dir::new("fold-abs");
+        let tools = Tools::from_absolute(root.0.clone(), true, false).unwrap();
+        let args = json!({"path": root.0.join("SECRETS/token")}).to_string();
+        let call = Call::for_tools_folded("write_file", &args, None, Some(&tools), Fold::Insensitive);
+        assert_eq!(call.strictest(&rules), Some(Level::Deny));
+        let call = Call::for_tools_folded("write_file", &args, None, Some(&tools), Fold::Sensitive);
+        assert_eq!(call.strictest(&rules), None);
+    }
+
+    #[test]
+    fn restrictive_prefixes_cover_literal_wrappers_without_expanding_allow() {
+        let rules = files(
+            &[
+                ("deny", &["command_prefix(rm -rf /)", "command_prefix(curl)", "command_prefix(git push)"]),
+                ("ask", &["command_prefix(mysql)"]),
+                ("allow", &["command_prefix(env)", "command_prefix(python3)"]),
+            ],
+            None,
+        );
+        for tool in ["shell", "background_run"] {
+            let level = |command: &str| {
+                let args = json!({"command": command}).to_string();
+                Call::new(tool, &args, target(tool, &args)).strictest(&rules)
+            };
+            for denied in [
+                "/bin/rm -rf /",
+                "FOO=1 BAR=2 rm -rf /",
+                "env FOO=1 /bin/rm -rf /",
+                "env -u HOME rm -rf /",
+                "sudo -u root rm -rf /",
+                "command -p curl http://x",
+                "exec curl http://x",
+                "sh -c 'rm -rf /'",
+                "bash -lc \"git push origin\"",
+                "FOO=1 git push origin; echo done",
+                "echo ok | /usr/bin/curl http://x",
+            ] {
+                assert_eq!(level(denied), Some(Level::Deny), "{tool}: {denied}");
+            }
+            assert_eq!(level("mysql -u root"), Some(Level::Ask));
+            assert_eq!(level("env mysql -u root"), Some(Level::Ask));
+            // Near-miss words and arguments do not inherit a restrictive prefix.
+            assert_eq!(level("rm -rf /tmp/build"), None);
+            assert_eq!(level("curly http://x"), None);
+            assert_eq!(level("echo git push origin"), None);
+            // An unresolved literal wrapper requires review instead of granting Allow.
+            assert_eq!(level("env -S echo hi"), Some(Level::Ask));
+            assert_eq!(level("env echo hi"), Some(Level::Allow));
+            // Quoting keeps the conservative candidates but still cannot grant.
+            assert_eq!(level("env 'FOO=1' echo hi"), None);
+            assert_eq!(level("python3 -c 'print(1)'"), Some(Level::Ask));
+        }
     }
 
     #[test]
@@ -883,9 +1447,17 @@ mod tests {
             "git status\nrm -rf /",
             "git \"status\"",
         ] {
+            let expected = if matches!(
+                command,
+                "echo $(git status)" | "git status $(rm -rf /)" | "git status > ~/.bashrc"
+            ) {
+                Some(Level::Ask)
+            } else {
+                None
+            };
             assert_eq!(
                 level(command, &[("allow", &["command_prefix(git status)"])], None),
-                None,
+                expected,
                 "{command:?}"
             );
             assert_eq!(
@@ -1084,12 +1656,13 @@ mod tests {
             "git status | sh",
             "git status; rm -rf /",
             "git status\nrm -rf /",
-            "git status $(rm -rf /)",
-            "git status > ~/.bashrc",
             "git statusx",
             "git stash",
         ] {
             assert_eq!(level(command), None, "{command:?}");
+        }
+        for command in ["git status $(rm -rf /)", "git status > ~/.bashrc"] {
+            assert_eq!(level(command), Some(Level::Ask), "{command:?}");
         }
         // Deny and ask prefixes meet sensitive and compound commands in both tools.
         change(root, Level::Deny, None, Some("command_prefix(git push)")).unwrap();
@@ -1145,5 +1718,32 @@ mod tests {
             Some("command(git status -sb)")
         );
         assert_eq!(call("shell", "mysql -pSecret dump").exact, None);
+    }
+
+    #[test]
+    fn restrictive_and_ambiguous_commands_survive_early_resolve_paths() {
+        let dir = Dir::new("resolve-restrictions");
+        let root = Some(dir.0.as_path());
+        change(root, Level::Ask, None, Some("command_prefix(mysql)")).unwrap();
+        change(root, Level::Deny, None, Some("command_prefix(rm -rf)")).unwrap();
+
+        let mut ask = call("shell", "mysql -u root");
+        ask.exact = None;
+        ask.prefixes.clear();
+        assert_eq!(ask.resolve(root).unwrap(), Some(Level::Ask));
+
+        let mut deny = call("shell", "rm -rf /");
+        deny.exact = None;
+        deny.prefixes.clear();
+        assert_eq!(deny.resolve(root).unwrap(), Some(Level::Deny));
+
+        let ambiguous = Call::new(
+            "shell",
+            &json!({"command": "$LYON_CMD"}).to_string(),
+            None,
+        );
+        assert_eq!(ambiguous.exact, None);
+        assert!(ambiguous.prefixes.is_empty() && ambiguous.restricted.is_empty());
+        assert_eq!(ambiguous.resolve(root).unwrap(), Some(Level::Ask));
     }
 }
