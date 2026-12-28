@@ -1406,23 +1406,24 @@ impl LspPool {
         if slot.client.is_some() || slot.has_unreaped_process() {
             if let Some(dl) = abs_deadline {
                 let _ = rem_or_timeout(Some(dl), "pending cleanup")?;
-                match timeout_at(tokio::time::Instant::from_std(dl), slot.cleanup(Some(dl))).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        let dying_gen = slot.generation;
-                        slot.cleanup_pending = true;
-                        drop(slot);
-                        let bg = Arc::clone(&slot_arc);
-                        tokio::spawn(async move {
-                            let mut g = bg.lock().await;
-                            let _ = g.cleanup_if_generation(dying_gen, None).await;
-                        });
-                        return Err(io::Error::new(
+                let res =
+                    timeout_at(tokio::time::Instant::from_std(dl), slot.cleanup(Some(dl))).await;
+                if !matches!(res, Ok(Ok(()))) {
+                    let dying_gen = slot.generation;
+                    slot.cleanup_pending = true;
+                    drop(slot);
+                    let bg = Arc::clone(&slot_arc);
+                    tokio::spawn(async move {
+                        let mut g = bg.lock().await;
+                        let _ = g.cleanup_if_generation(dying_gen, None).await;
+                    });
+                    return match res {
+                        Ok(Err(e)) => Err(e),
+                        _ => Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "LSP budget exhausted during pending slot cleanup",
-                        ));
-                    }
+                        )),
+                    };
                 }
             } else {
                 slot.cleanup(None).await?;
@@ -1490,7 +1491,10 @@ impl LspPool {
                     if let Some(dl) = abs_deadline {
                         let tok_dl = tokio::time::Instant::from_std(dl);
                         if Instant::now() >= dl
-                            || timeout_at(tok_dl, slot.cleanup(Some(dl))).await.is_err()
+                            || !matches!(
+                                timeout_at(tok_dl, slot.cleanup(Some(dl))).await,
+                                Ok(Ok(()))
+                            )
                         {
                             let dying_gen = slot.generation;
                             slot.cleanup_pending = true;
@@ -1572,7 +1576,12 @@ impl LspPool {
                 {
                     if let Some(dl) = abs_deadline {
                         let tok_dl = tokio::time::Instant::from_std(dl);
-                        if Instant::now() >= dl || timeout_at(tok_dl, slot.cleanup(Some(dl))).await.is_err() {
+                        if Instant::now() >= dl
+                            || !matches!(
+                                timeout_at(tok_dl, slot.cleanup(Some(dl))).await,
+                                Ok(Ok(()))
+                            )
+                        {
                             let dying_gen = slot.generation;
                             slot.cleanup_pending = true;
                             drop(slot);
@@ -1609,23 +1618,23 @@ impl LspPool {
                         });
                         return Err(e);
                     }
-                    match timeout_at(tok_dl, slot.cleanup(Some(dl))).await {
-                        Ok(Ok(())) => Err(e),
+                    let res = timeout_at(tok_dl, slot.cleanup(Some(dl))).await;
+                    if !matches!(res, Ok(Ok(()))) {
+                        let dying_gen = slot.generation;
+                        slot.cleanup_pending = true;
+                        drop(slot);
+                        let bg = Arc::clone(&slot_arc);
+                        tokio::spawn(async move {
+                            let mut g = bg.lock().await;
+                            let _ = g.cleanup_if_generation(dying_gen, None).await;
+                        });
+                    }
+                    match res {
                         Ok(Err(ce)) => Err(io::Error::new(
                             e.kind(),
                             format!("{e}; LSP cleanup failed: {ce}"),
                         )),
-                        Err(_) => {
-                            let dying_gen = slot.generation;
-                            slot.cleanup_pending = true;
-                            drop(slot);
-                            let bg = Arc::clone(&slot_arc);
-                            tokio::spawn(async move {
-                                let mut g = bg.lock().await;
-                                let _ = g.cleanup_if_generation(dying_gen, None).await;
-                            });
-                            Err(e)
-                        }
+                        _ => Err(e),
                     }
                 } else {
                     let cleanup_res = slot.cleanup(None).await;
