@@ -897,3 +897,106 @@ while True:
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p3_r3_stalled_init_and_contention_respects_absolute_300ms_deadline() {
+    let ws = test_root("r3_abs_deadline");
+    let py = std::fs::canonicalize("/usr/bin/python3").unwrap();
+    let marker = ws.join("stalled_once");
+    let script = ws.join("stalled_init_lsp.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, os, signal, sys, time
+# Ignore SIGTERM on first hung start to prove caller returns strictly within <=300ms without blocking on 2s reap!
+MARKER = {marker:?}
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(f"Content-Length: {{len(b)}}\r\n\r\n".encode() + b)
+    sys.stdout.buffer.flush()
+def recv():
+    n = None
+    while True:
+        l = sys.stdin.buffer.readline()
+        if not l: return None
+        s = l.decode().strip()
+        if s == "":
+            if n is not None: break
+            continue
+        if s.lower().startswith("content-length:"):
+            n = int(s.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode())
+while True:
+    m = recv()
+    if m is None: break
+    meth, rid, p = m.get("method"), m.get("id"), m.get("params") or {{}}
+    if meth == "initialize":
+        if not os.path.exists(MARKER):
+            open(MARKER, "w").write("1")
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(3.0)
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"capabilities":{{}}}}}})
+    elif meth in ("textDocument/didOpen", "textDocument/didChange"):
+        td = p.get("textDocument") or {{}}
+        send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":td.get("uri",""),"version":td.get("version"),"diagnostics":[]}}}})
+    elif meth == "shutdown":
+        send({{"jsonrpc":"2.0","id":rid,"result":None}})
+    elif meth == "exit":
+        break
+"#,
+            marker = marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let src_a = ws.join("a.rs");
+    let src_b = ws.join("b.rs");
+    std::fs::write(&src_a, "fn a() {}\n").unwrap();
+    std::fs::write(&src_b, "fn b() {}\n").unwrap();
+
+    let cfg = LspPoolConfig {
+        idle_timeout: Duration::from_secs(60),
+        request_timeout: Duration::from_millis(500),
+        initialize_timeout: Duration::from_secs(3),
+        default_diagnostics_budget_ms: 200,
+        overrides: Default::default(),
+    }
+    .with_override("rust", LspServerSpec::new(py, vec![script.to_string_lossy().into_owned()]));
+    let pool = std::sync::Arc::new(LspPool::new(cfg));
+
+    // Fire TWO concurrent post_edit_diagnostics calls sharing one 200ms absolute deadline under stalled SIGTERM-ignoring init!
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(200);
+    let p1 = std::sync::Arc::clone(&pool);
+    let p2 = std::sync::Arc::clone(&pool);
+    let (ws1, ws2) = (ws.clone(), ws.clone());
+    let (r1, r2) = tokio::join!(
+        p1.post_edit_diagnostics_until(&ws1, &src_a, "fn a() {}\n", 200, deadline),
+        p2.post_edit_diagnostics_until(&ws2, &src_b, "fn b() {}\n", 200, deadline),
+    );
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("P3 R3 STALLED-INIT+CONTENTION WALL={wall_ms:.2}ms (budget=200ms, ceiling=300ms)");
+    assert!(!r1.unwrap().ok, "stalled init call 1 must fail cleanly within deadline");
+    assert!(!r2.unwrap().ok, "contended call 2 must fail cleanly within deadline");
+    assert!(
+        wall_ms < 300.0,
+        "stalled init + contention must return strictly under 300ms (got {wall_ms:.2}ms)"
+    );
+
+    // Wait briefly for detached background SIGKILL reap to finish, then confirm clean recovery!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let recovered = pool
+        .post_edit_diagnostics(&ws, &src_a, "fn a() {}\n", 300)
+        .await
+        .unwrap();
+    assert!(
+        recovered.ok,
+        "pool must recover cleanly once background reap finishes: {:?}",
+        recovered.error
+    );
+
+    pool.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&ws);
+}

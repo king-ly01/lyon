@@ -1278,21 +1278,60 @@ impl LspPool {
         &self,
         workspace_root: &Path,
         lang: SourceLang,
-        init_budget_override: Option<Duration>,
+        abs_deadline: Option<Instant>,
     ) -> io::Result<Arc<LspClient>> {
+        let rem_or_timeout = |dl: Option<Instant>, stage: &str| -> io::Result<Duration> {
+            match dl {
+                Some(d) => {
+                    let rem = d.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("LSP budget exhausted before {stage}"),
+                        ))
+                    } else {
+                        Ok(rem)
+                    }
+                }
+                None => Ok(self.config.initialize_timeout),
+            }
+        };
+
+        let _ = rem_or_timeout(abs_deadline, "slot lookup")?;
         let canon_root = std::fs::canonicalize(workspace_root)?;
         let key = SlotKey {
             workspace_root: canon_root.clone(),
             lang: lang.lsp_language_id(),
         };
         let slot_arc = {
-            let mut map = self.slots.lock().await;
+            let mut map = if let Some(dl) = abs_deadline {
+                let rem = rem_or_timeout(Some(dl), "slots map lock")?;
+                timeout(rem, self.slots.lock()).await.map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "LSP budget exhausted waiting for pool lock",
+                    )
+                })?
+            } else {
+                self.slots.lock().await
+            };
             map.entry(key)
                 .or_insert_with(|| Arc::new(Mutex::new(ServerSlot::default())))
                 .clone()
         };
 
-        let mut slot = slot_arc.lock().await;
+        let mut slot = if let Some(dl) = abs_deadline {
+            let rem = rem_or_timeout(Some(dl), "slot lock")?;
+            timeout(rem, slot_arc.lock()).await.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "LSP budget exhausted waiting for language slot lock",
+                )
+            })?
+        } else {
+            slot_arc.lock().await
+        };
+
         if slot.initialized {
             if let Some(client) = slot.client.as_ref().cloned() {
                 if !client.is_closed() {
@@ -1302,9 +1341,30 @@ impl LspPool {
             }
         }
         // Automatically complete cleanup for any crashed, cancelled-init, or pending-cleanup slot
-        // before permitting a fresh spawn (still failing closed if cleanup itself cannot reap).
+        // before permitting a fresh spawn — strictly bounded by `abs_deadline` when set!
         if slot.client.is_some() || slot.has_unreaped_process() {
-            slot.cleanup().await?;
+            if let Some(dl) = abs_deadline {
+                let rem = rem_or_timeout(Some(dl), "pending cleanup")?;
+                match timeout(rem, slot.cleanup()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        slot.cleanup_pending = true;
+                        drop(slot);
+                        let bg = Arc::clone(&slot_arc);
+                        tokio::spawn(async move {
+                            let mut g = bg.lock().await;
+                            let _ = g.cleanup().await;
+                        });
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "LSP budget exhausted during pending slot cleanup",
+                        ));
+                    }
+                }
+            } else {
+                slot.cleanup().await?;
+            }
         }
         if slot.has_unreaped_process() {
             return Err(io::Error::new(
@@ -1312,6 +1372,7 @@ impl LspPool {
                 "LSP server slot still has unreaped process after cleanup",
             ));
         }
+        let _ = rem_or_timeout(abs_deadline, "spawn")?;
 
         let spec = self.config.spec_for_lang(lang);
         let bin = validate_lsp_binary(&spec.program)?;
@@ -1413,10 +1474,11 @@ impl LspPool {
         slot.client = Some(Arc::clone(&client));
         slot.initialized = false;
 
-        let init_budget = init_budget_override
-            .map(|b| b.min(self.config.initialize_timeout))
-            .unwrap_or(self.config.initialize_timeout);
-        let init_deadline = Instant::now() + init_budget;
+        let max_init_deadline = Instant::now() + self.config.initialize_timeout;
+        let init_deadline = match abs_deadline {
+            Some(dl) => dl.min(max_init_deadline),
+            None => max_init_deadline,
+        };
         let root_uri = path_to_file_uri(&canon_root)?;
         let init_params = json!({
             "processId": std::process::id(),
@@ -1446,7 +1508,19 @@ impl LspPool {
             Ok(_) => {
                 let rem = init_deadline.saturating_duration_since(Instant::now());
                 if let Err(e) = client.notify_timeout("initialized", json!({}), rem).await {
-                    if let Err(ce) = slot.cleanup().await {
+                    if let Some(dl) = abs_deadline {
+                        let c_rem = dl.saturating_duration_since(Instant::now());
+                        if c_rem.is_zero() || timeout(c_rem, slot.cleanup()).await.is_err() {
+                            slot.cleanup_pending = true;
+                            drop(slot);
+                            let bg = Arc::clone(&slot_arc);
+                            tokio::spawn(async move {
+                                let mut g = bg.lock().await;
+                                let _ = g.cleanup().await;
+                            });
+                            return Err(e);
+                        }
+                    } else if let Err(ce) = slot.cleanup().await {
                         return Err(io::Error::new(
                             e.kind(),
                             format!("{e}; LSP cleanup failed: {ce}"),
@@ -1459,14 +1533,47 @@ impl LspPool {
                 Ok(client)
             }
             Err(e) => {
-                let cleanup_res = slot.cleanup().await;
-                if let Err(ce) = cleanup_res {
-                    Err(io::Error::new(
-                        e.kind(),
-                        format!("{e}; LSP cleanup failed: {ce}"),
-                    ))
+                if let Some(dl) = abs_deadline {
+                    // Decouple slow SIGTERM/SIGKILL reap from the caller's <=300ms response deadline
+                    // while keeping the slot marked `cleanup_pending = true` until background reap completes!
+                    let c_rem = dl.saturating_duration_since(Instant::now());
+                    if c_rem.is_zero() {
+                        slot.cleanup_pending = true;
+                        drop(slot);
+                        let bg = Arc::clone(&slot_arc);
+                        tokio::spawn(async move {
+                            let mut g = bg.lock().await;
+                            let _ = g.cleanup().await;
+                        });
+                        return Err(e);
+                    }
+                    match timeout(c_rem, slot.cleanup()).await {
+                        Ok(Ok(())) => Err(e),
+                        Ok(Err(ce)) => Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; LSP cleanup failed: {ce}"),
+                        )),
+                        Err(_) => {
+                            slot.cleanup_pending = true;
+                            drop(slot);
+                            let bg = Arc::clone(&slot_arc);
+                            tokio::spawn(async move {
+                                let mut g = bg.lock().await;
+                                let _ = g.cleanup().await;
+                            });
+                            Err(e)
+                        }
+                    }
                 } else {
-                    Err(e)
+                    let cleanup_res = slot.cleanup().await;
+                    if let Err(ce) = cleanup_res {
+                        Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; LSP cleanup failed: {ce}"),
+                        ))
+                    } else {
+                        Err(e)
+                    }
                 }
             }
         }
@@ -1505,13 +1612,10 @@ impl LspPool {
         };
         let canonical_uri = path_to_file_uri(&file_path)?;
 
-        let init_override = if req.action == CodeIntelAction::Diagnostics {
-            Some(Duration::from_millis(u64::from(budget_ms)))
-        } else {
-            None
-        };
+        let diag_deadline = (req.action == CodeIntelAction::Diagnostics)
+            .then(|| started + Duration::from_millis(u64::from(budget_ms)));
         let client = match self
-            .get_or_spawn_client(workspace_root, lang, init_override)
+            .get_or_spawn_client(workspace_root, lang, diag_deadline)
             .await
         {
             Ok(c) => c,
@@ -1531,10 +1635,9 @@ impl LspPool {
                 return validated_error_response(req.action, started, budget_ms, e.to_string());
             }
         };
-        let sync_budget = if req.action == CodeIntelAction::Diagnostics {
-            Duration::from_millis(u64::from(budget_ms))
-        } else {
-            self.config.request_timeout
+        let sync_budget = match diag_deadline {
+            Some(dl) => dl.saturating_duration_since(Instant::now()),
+            None => self.config.request_timeout,
         };
         let (prev_gen, doc_ver) = match client
             .sync_document(&canonical_uri, lang.lsp_language_id(), &content, sync_budget)
@@ -1686,8 +1789,34 @@ impl LspPool {
         content: &str,
         budget_ms: u32,
     ) -> io::Result<CodeIntelResponse> {
+        let clamped = budget_ms.clamp(1, MAX_DIAGNOSTICS_BUDGET_MS);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(clamped));
+        self.post_edit_diagnostics_until(workspace_root, file_path, content, clamped, deadline)
+            .await
+    }
+
+    /// Syncs an edited file and collects Error/Warning diagnostics strictly bounded by a single
+    /// caller-supplied absolute `deadline` across slot lock, cleanup, init, sync, and wait.
+    pub async fn post_edit_diagnostics_until(
+        &self,
+        workspace_root: &Path,
+        file_path: &Path,
+        content: &str,
+        budget_ms: u32,
+        deadline: Instant,
+    ) -> io::Result<CodeIntelResponse> {
         let started = Instant::now();
         let clamped_budget = budget_ms.clamp(1, MAX_DIAGNOSTICS_BUDGET_MS);
+        let effective_deadline =
+            deadline.min(started + Duration::from_millis(u64::from(clamped_budget)));
+        if Instant::now() >= effective_deadline {
+            return validated_error_response(
+                CodeIntelAction::Diagnostics,
+                started,
+                clamped_budget,
+                format!("post-edit diagnostics deadline ({clamped_budget}ms) already exhausted"),
+            );
+        }
         let canon = resolve_confined_path(workspace_root, &file_path.to_string_lossy())?;
         let Some(lang) = SourceLang::from_path(&canon) else {
             return validated_error_response(
@@ -1698,11 +1827,9 @@ impl LspPool {
             );
         };
         let uri = path_to_file_uri(&canon)?;
-        let total_budget = Duration::from_millis(u64::from(clamped_budget));
-        let deadline = started + total_budget;
-        let spawn_rem = deadline.saturating_duration_since(Instant::now());
+        let deadline = effective_deadline;
         let client = match self
-            .get_or_spawn_client(workspace_root, lang, Some(spawn_rem))
+            .get_or_spawn_client(workspace_root, lang, Some(deadline))
             .await
         {
             Ok(c) => c,

@@ -138,11 +138,12 @@ pub async fn post_edit_diagnostics_note(
             continue;
         };
         if let Ok(resp) = pool
-            .post_edit_diagnostics(
+            .post_edit_diagnostics_until(
                 workspace_root,
                 &abs,
                 content,
                 rem_ms.min(MAX_DIAGNOSTICS_BUDGET_MS),
+                deadline,
             )
             .await
         {

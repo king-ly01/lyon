@@ -274,10 +274,274 @@ pub fn resolve_confined_path(workspace_root: &Path, uri_or_path: &str) -> io::Re
 /// Directory-handle-anchored confinement inside a trusted workspace root.
 /// On Unix, walks every component from the workspace root fd via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
 /// so reads, exclusive temp creation, `fchmod`, and `renameat` are immune to ancestor symlink swaps.
+#[cfg(windows)]
+struct WinDirHandle(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+unsafe impl Send for WinDirHandle {}
+#[cfg(windows)]
+unsafe impl Sync for WinDirHandle {}
+
+#[cfg(windows)]
+impl Drop for WinDirHandle {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_nt {
+    use std::io;
+
+    #[repr(C)]
+    pub struct UnicodeString {
+        pub length: u16,
+        pub maximum_length: u16,
+        pub buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    pub struct ObjectAttributes {
+        pub length: u32,
+        pub root_directory: *mut core::ffi::c_void,
+        pub object_name: *mut UnicodeString,
+        pub attributes: u32,
+        pub security_descriptor: *mut core::ffi::c_void,
+        pub security_quality_of_service: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    pub struct IoStatusBlock {
+        pub status: i32,
+        pub information: usize,
+    }
+
+    #[repr(C)]
+    pub struct ByHandleFileInformation {
+        pub file_attributes: u32,
+        pub creation_time_lo: u32,
+        pub creation_time_hi: u32,
+        pub last_access_time_lo: u32,
+        pub last_access_time_hi: u32,
+        pub last_write_time_lo: u32,
+        pub last_write_time_hi: u32,
+        pub volume_serial_number: u32,
+        pub file_size_high: u32,
+        pub file_size_low: u32,
+        pub number_of_links: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attrs: *mut core::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attrs: u32,
+            template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        pub fn GetFileInformationByHandle(
+            file: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        pub fn FlushFileBuffers(file: *mut core::ffi::c_void) -> i32;
+        pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        pub fn NtCreateFile(
+            file_handle: *mut *mut core::ffi::c_void,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *mut i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut core::ffi::c_void,
+            ea_length: u32,
+        ) -> i32;
+        pub fn NtSetInformationFile(
+            file_handle: *mut core::ffi::c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *const core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    pub const INVALID_HANDLE: *mut core::ffi::c_void = (-1isize) as *mut core::ffi::c_void;
+    pub const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    pub const FILE_TRAVERSE: u32 = 0x0020;
+    pub const FILE_READ_DATA: u32 = 0x0001;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_WRITE_DATA: u32 = 0x0002;
+    pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    pub const FILE_OPEN: u32 = 1;
+    pub const FILE_CREATE: u32 = 2;
+    pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub const FILE_RENAME_INFORMATION: u32 = 10;
+    pub const FILE_DISPOSITION_INFORMATION: u32 = 13;
+
+    pub fn nt_open_relative(
+        root_dir: *mut core::ffi::c_void,
+        rel_name: &str,
+        desired_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+    ) -> io::Result<*mut core::ffi::c_void> {
+        let mut utf16: Vec<u16> = rel_name.encode_utf16().collect();
+        let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "relative name too long for NT UnicodeString")
+        })?;
+        let mut ustr = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: utf16.as_mut_ptr(),
+        };
+        let mut oa = ObjectAttributes {
+            length: core::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: root_dir,
+            object_name: &mut ustr,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: core::ptr::null_mut(),
+            security_quality_of_service: core::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock { status: 0, information: 0 };
+        let mut handle: *mut core::ffi::c_void = core::ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                desired_access,
+                &mut oa,
+                &mut iosb,
+                core::ptr::null_mut(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_ALL,
+                create_disposition,
+                create_options,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 || handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("NtCreateFile failed (NTSTATUS=0x{:08x}) on {rel_name}", status as u32),
+            ));
+        }
+        Ok(handle)
+    }
+
+    pub fn query_handle_info(handle: *mut core::ffi::c_void) -> io::Result<ByHandleFileInformation> {
+        let mut info: ByHandleFileInformation = unsafe { core::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    pub fn nt_mark_delete(handle: *mut core::ffi::c_void) {
+        let disp: u8 = 1;
+        let mut iosb = IoStatusBlock { status: 0, information: 0 };
+        unsafe {
+            let _ = NtSetInformationFile(
+                handle,
+                &mut iosb,
+                (&disp as *const u8).cast(),
+                1,
+                FILE_DISPOSITION_INFORMATION,
+            );
+        }
+    }
+
+    pub fn nt_rename_relative(
+        file_handle: *mut core::ffi::c_void,
+        root_dir: *mut core::ffi::c_void,
+        target_name: &str,
+    ) -> io::Result<()> {
+        // Layout of FILE_RENAME_INFORMATION:
+        //   ReplaceIfExists: u8 (+ padding to pointer alignment)
+        //   RootDirectory: HANDLE (usize)
+        //   FileNameLength: u32 (bytes, no NUL)
+        //   FileName: [u16; ...]
+        let utf16: Vec<u16> = target_name.encode_utf16().collect();
+        let name_bytes = u32::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target file name too long")
+        })?;
+        let ptr_size = core::mem::size_of::<usize>();
+        let header_len = ptr_size + ptr_size + 4;
+        let total_len = header_len + (name_bytes as usize);
+        let word_len = total_len.div_ceil(ptr_size);
+        let mut buf: Vec<usize> = vec![0usize; word_len];
+        let raw = buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            *raw = 1u8; // ReplaceIfExists = TRUE
+            *(raw.add(ptr_size) as *mut *mut core::ffi::c_void) = root_dir;
+            *(raw.add(ptr_size * 2) as *mut u32) = name_bytes;
+            core::ptr::copy_nonoverlapping(
+                utf16.as_ptr() as *const u8,
+                raw.add(header_len),
+                name_bytes as usize,
+            );
+        }
+        let mut iosb = IoStatusBlock { status: 0, information: 0 };
+        let status = unsafe {
+            NtSetInformationFile(
+                file_handle,
+                &mut iosb,
+                raw.cast(),
+                total_len as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "NtSetInformationFile(FileRenameInformation) failed (NTSTATUS=0x{:08x})",
+                    status as u32
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct ConfinedDir {
     #[cfg(unix)]
     fd: std::os::unix::io::OwnedFd,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    handle: WinDirHandle,
+    #[cfg(all(not(unix), not(windows)))]
     path: PathBuf,
     display_dir: PathBuf,
 }
@@ -358,14 +622,16 @@ impl ConfinedDir {
             use std::ffi::CString;
             use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-            let root_c = CString::new(canon_root.to_string_lossy().as_bytes()).map_err(|_| {
+            use std::os::unix::ffi::OsStrExt;
+            let root_c = CString::new(canon_root.as_os_str().as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in workspace root")
             })?;
-            // SAFETY: `root_c` is a valid NUL-terminated path string.
+            // SAFETY: `root_c` holds the exact raw canonical root bytes; `O_NOFOLLOW | O_DIRECTORY`
+            // rejects symlink replacement at the root itself.
             let root_raw = unsafe {
                 libc::open(
                     root_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
             if root_raw < 0 {
@@ -410,29 +676,74 @@ impl ConfinedDir {
             ))
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let root_wide: Vec<u16> = canon_root.as_os_str().encode_wide().chain(Some(0)).collect();
+            let root_raw = unsafe {
+                win_nt::CreateFileW(
+                    root_wide.as_ptr(),
+                    win_nt::FILE_LIST_DIRECTORY | win_nt::FILE_TRAVERSE | win_nt::SYNCHRONIZE,
+                    win_nt::FILE_SHARE_ALL,
+                    core::ptr::null_mut(),
+                    win_nt::OPEN_EXISTING,
+                    win_nt::FILE_FLAG_BACKUP_SEMANTICS | win_nt::FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null_mut(),
+                )
+            };
+            if root_raw.is_null() || root_raw == win_nt::INVALID_HANDLE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur_handle = WinDirHandle(root_raw);
+            let root_info = win_nt::query_handle_info(cur_handle.0)?;
+            if (root_info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) == 0
+                || (root_info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Windows workspace root is a reparse point or non-directory",
+                ));
+            }
+            let mut cur_display = canon_root.clone();
+            for seg in &parts {
+                let next_raw = win_nt::nt_open_relative(
+                    cur_handle.0,
+                    seg,
+                    win_nt::FILE_LIST_DIRECTORY | win_nt::FILE_TRAVERSE | win_nt::SYNCHRONIZE,
+                    win_nt::FILE_OPEN,
+                    win_nt::FILE_DIRECTORY_FILE
+                        | win_nt::FILE_OPEN_REPARSE_POINT
+                        | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+                )?;
+                let next_handle = WinDirHandle(next_raw);
+                let info = win_nt::query_handle_info(next_handle.0)?;
+                if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Windows reparse/non-dir directory refused: {seg}"),
+                    ));
+                }
+                cur_handle = next_handle;
+                cur_display.push(seg);
+            }
+            let display_path = cur_display.join(&file_name);
+            Ok((
+                Self {
+                    handle: cur_handle,
+                    display_dir: cur_display,
+                },
+                file_name,
+                display_path,
+            ))
+        }
+
+        #[cfg(all(not(unix), not(windows)))]
         {
             let mut cur = canon_root.clone();
             for seg in &parts {
                 cur.push(seg);
-                let meta = std::fs::symlink_metadata(&cur)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("reparse/non-dir component refused: {}", cur.display()),
-                    ));
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("Windows reparse point directory refused: {}", cur.display()),
-                        ));
-                    }
-                }
             }
             let display_path = cur.join(&file_name);
             Ok((
@@ -508,35 +819,51 @@ impl ConfinedDir {
             Ok((buf, (st.st_mode as u32) & 0o777))
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let target = self.path.join(name);
-            let meta = std::fs::symlink_metadata(&target)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            use std::os::windows::io::FromRawHandle;
+            let raw = win_nt::nt_open_relative(
+                self.handle.0,
+                name,
+                win_nt::FILE_READ_DATA | win_nt::FILE_READ_ATTRIBUTES | win_nt::SYNCHRONIZE,
+                win_nt::FILE_OPEN,
+                win_nt::FILE_NON_DIRECTORY_FILE
+                    | win_nt::FILE_OPEN_REPARSE_POINT
+                    | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            )?;
+            let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
+            let info = win_nt::query_handle_info(raw)?;
+            if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("refusing symlink or non-regular file: {}", target.display()),
+                    format!("refusing Windows reparse/directory file: {name}"),
                 ));
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("refusing Windows reparse point file: {}", target.display()),
-                    ));
-                }
-            }
-            if meta.len() > max_bytes as u64 {
+            let size = ((info.file_size_high as u64) << 32) | (info.file_size_low as u64);
+            if size > max_bytes as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("file exceeds {max_bytes}-byte limit: {name}"),
                 ));
             }
+            let mut buf = Vec::with_capacity(size as usize);
+            file.by_ref().take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file exceeds {max_bytes}-byte limit: {name}"),
+                ));
+            }
+            Ok((buf, 0o644))
+        }
+
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let target = self.path.join(name);
             let mut f = std::fs::File::open(&target)?;
-            let mut buf = Vec::with_capacity(meta.len() as usize);
+            let mut buf = Vec::new();
             f.by_ref().take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
             if buf.len() > max_bytes {
                 return Err(io::Error::new(
@@ -653,7 +980,87 @@ impl ConfinedDir {
             Ok(())
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            let _ = mode;
+            // 1. Verify existing target relative to `self.handle` is a regular non-reparse file.
+            {
+                let t_raw = win_nt::nt_open_relative(
+                    self.handle.0,
+                    name,
+                    win_nt::FILE_READ_ATTRIBUTES | win_nt::SYNCHRONIZE,
+                    win_nt::FILE_OPEN,
+                    win_nt::FILE_NON_DIRECTORY_FILE
+                        | win_nt::FILE_OPEN_REPARSE_POINT
+                        | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+                )?;
+                let _t_file = unsafe { std::fs::File::from_raw_handle(t_raw) };
+                let info = win_nt::query_handle_info(t_raw)?;
+                if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) != 0
+                    || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing atomic replace on Windows reparse/dir target: {name}"),
+                    ));
+                }
+            }
+            // 2. Create exclusive temp file relative to `self.handle` via `NtCreateFile(FILE_CREATE)`.
+            let tmp_raw = win_nt::nt_open_relative(
+                self.handle.0,
+                tmp_name,
+                win_nt::FILE_WRITE_DATA
+                    | win_nt::FILE_WRITE_ATTRIBUTES
+                    | win_nt::DELETE
+                    | win_nt::SYNCHRONIZE,
+                win_nt::FILE_CREATE,
+                win_nt::FILE_NON_DIRECTORY_FILE
+                    | win_nt::FILE_OPEN_REPARSE_POINT
+                    | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            )?;
+            let mut tmp_file = unsafe { std::fs::File::from_raw_handle(tmp_raw) };
+            let res = (|| -> io::Result<()> {
+                tmp_file.write_all(bytes)?;
+                if unsafe { win_nt::FlushFileBuffers(tmp_file.as_raw_handle()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // 3. Re-verify target non-reparse immediately before handle-relative rename.
+                {
+                    let chk_raw = win_nt::nt_open_relative(
+                        self.handle.0,
+                        name,
+                        win_nt::FILE_READ_ATTRIBUTES | win_nt::SYNCHRONIZE,
+                        win_nt::FILE_OPEN,
+                        win_nt::FILE_NON_DIRECTORY_FILE
+                            | win_nt::FILE_OPEN_REPARSE_POINT
+                            | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+                    )?;
+                    let _chk = unsafe { std::fs::File::from_raw_handle(chk_raw) };
+                    let info = win_nt::query_handle_info(chk_raw)?;
+                    if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) != 0
+                        || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "target became Windows reparse point before handle-relative rename",
+                        ));
+                    }
+                }
+                // 4. Kernel handle-relative atomic rename via NtSetInformationFile(FileRenameInformation=10).
+                win_nt::nt_rename_relative(tmp_file.as_raw_handle(), self.handle.0, name)?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                win_nt::nt_mark_delete(tmp_file.as_raw_handle());
+                drop(tmp_file);
+                return Err(e);
+            }
+            drop(tmp_file);
+            Ok(())
+        }
+
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = mode;
             let target = self.path.join(name);
@@ -668,31 +1075,7 @@ impl ConfinedDir {
                 return Err(e);
             }
             drop(f);
-            let post_meta = std::fs::symlink_metadata(&target)?;
-            if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "target became symlink/non-regular before replace",
-                ));
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (post_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "target became Windows reparse point before replace",
-                    ));
-                }
-            }
-            if let Err(e) = std::fs::rename(&tmp, &target) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-            Ok(())
+            std::fs::rename(&tmp, &target)
         }
     }
 }
