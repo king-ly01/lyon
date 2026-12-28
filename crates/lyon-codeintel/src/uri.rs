@@ -358,7 +358,6 @@ mod win_nt {
             info: *mut ByHandleFileInformation,
         ) -> i32;
         pub fn FlushFileBuffers(file: *mut core::ffi::c_void) -> i32;
-        pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -536,6 +535,25 @@ mod win_nt {
     }
 }
 
+/// Enforces that `name` is strictly a single normal filename component (non-empty, not `.` or `..`,
+/// containing no path separators `/`, `\`, NUL `\0`, or Windows drive/ADS separator `:`).
+fn validate_single_component(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("confined path component must be a single normal name: {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
 pub struct ConfinedDir {
     #[cfg(unix)]
     fd: std::os::unix::io::OwnedFd,
@@ -593,12 +611,7 @@ impl ConfinedDir {
                     let s = os.to_str().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 path component")
                     })?;
-                    if s.contains('\0') {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "NUL byte forbidden in path component",
-                        ));
-                    }
+                    validate_single_component(s)?;
                     parts.push(s.to_owned());
                 }
                 Component::CurDir => {}
@@ -764,6 +777,7 @@ impl ConfinedDir {
     /// Reads a regular non-symlink file directly relative to this open directory handle.
     /// Returns `(bytes, unix_mode_bits)`.
     pub fn read_file_bytes(&self, name: &str, max_bytes: usize) -> io::Result<(Vec<u8>, u32)> {
+        validate_single_component(name)?;
         use std::io::Read;
         #[cfg(unix)]
         {
@@ -878,6 +892,8 @@ impl ConfinedDir {
     /// Atomically replaces regular file `name` relative to this open directory handle using
     /// `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `fchmod` + `fsync` + `renameat` on Unix.
     pub fn atomic_write_file(&self, name: &str, bytes: &[u8], mode: u32, tmp_name: &str) -> io::Result<()> {
+        validate_single_component(name)?;
+        validate_single_component(tmp_name)?;
         use std::io::Write;
         #[cfg(unix)]
         {
@@ -1122,5 +1138,34 @@ mod tests {
         assert!(parse_file_uri_str("file:///home/a/../etc/passwd", false).is_err());
         assert!(parse_file_uri_str("file:///home/a%00b.rs", false).is_err());
         assert!(format_file_uri_str(r"\\server\share\a.rs").is_err());
+    }
+
+    #[test]
+    fn confined_dir_rejects_traversal_separators_dot_nul_and_colon() {
+        let dir = PathBuf::from(format!(
+            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p3_r4_single_comp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.rs"), "fn ok() {}\n").unwrap();
+        let (cdir, fname, _) = ConfinedDir::open_parent_for(&dir, "ok.rs").unwrap();
+        assert_eq!(fname, "ok.rs");
+
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "a\0b", "C:evil", "a:stream"] {
+            assert!(
+                cdir.read_file_bytes(bad, 1024).is_err(),
+                "read_file_bytes must reject {bad:?}"
+            );
+            assert!(
+                cdir.atomic_write_file(bad, b"x", 0o644, "ok.tmp").is_err(),
+                "atomic_write_file must reject bad target {bad:?}"
+            );
+            assert!(
+                cdir.atomic_write_file("ok.rs", b"x", 0o644, bad).is_err(),
+                "atomic_write_file must reject bad tmp_name {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

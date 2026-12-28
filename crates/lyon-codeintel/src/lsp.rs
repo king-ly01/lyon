@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex, Notify};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::repomap::SourceLang;
 use crate::uri::{path_to_file_uri, read_confined_file_bytes, resolve_confined_path};
@@ -638,6 +640,7 @@ impl Drop for WinJobGuard {
 }
 
 async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Duration) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut first_err: Option<io::Error> = None;
     #[cfg(unix)]
     if let Some(pg) = pgid.or_else(|| child.id()) {
@@ -873,7 +876,7 @@ impl LspClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    async fn notify_timeout(&self, method: &str, params: Value, budget: Duration) -> io::Result<()> {
+    async fn notify_until(&self, method: &str, params: Value, deadline: Instant) -> io::Result<()> {
         if self.is_closed() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "LSP server closed"));
         }
@@ -882,11 +885,12 @@ impl LspClient {
             "method": method,
             "params": params,
         });
+        let dl = tokio::time::Instant::from_std(deadline);
         let write_fut = async {
             let mut stdin = self.stdin.lock().await;
             write_lsp_frame(&mut stdin, &msg).await
         };
-        match timeout(budget, write_fut).await {
+        match timeout_at(dl, write_fut).await {
             Ok(res) => res,
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -895,22 +899,31 @@ impl LspClient {
         }
     }
 
-    async fn request(&self, method: &str, params: Value, budget: Duration) -> io::Result<Value> {
+    async fn request_until(&self, method: &str, params: Value, deadline: Instant) -> io::Result<Value> {
         if self.is_closed() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "LSP server closed"));
         }
-        let deadline = Instant::now() + budget;
+        let dl = tokio::time::Instant::from_std(deadline);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        match timeout_at(dl, self.pending.lock()).await {
+            Ok(mut pending) => {
+                pending.insert(id, tx);
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("LSP request `{method}` pending lock timed out"),
+                ));
+            }
+        }
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        let write_budget = deadline.saturating_duration_since(Instant::now());
-        let write_res = timeout(write_budget, async {
+        let write_res = timeout_at(dl, async {
             let mut stdin = self.stdin.lock().await;
             write_lsp_frame(&mut stdin, &msg).await
         })
@@ -918,19 +931,22 @@ impl LspClient {
         match write_res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.pending.lock().await.remove(&id);
+                if let Ok(mut p) = self.pending.try_lock() {
+                    p.remove(&id);
+                }
                 return Err(e);
             }
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                if let Ok(mut p) = self.pending.try_lock() {
+                    p.remove(&id);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("LSP request `{method}` write timed out"),
                 ));
             }
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        match timeout(rem, rx).await {
+        match timeout_at(dl, rx).await {
             Ok(Ok(Ok(resp))) => {
                 if let Some(err) = resp.get("error") {
                     let message = err
@@ -947,7 +963,9 @@ impl LspClient {
                 "LSP response channel dropped",
             )),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                if let Ok(mut p) = self.pending.try_lock() {
+                    p.remove(&id);
+                }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("LSP request `{method}` timed out"),
@@ -956,42 +974,52 @@ impl LspClient {
         }
     }
 
-    async fn sync_document(
+    async fn request(&self, method: &str, params: Value, budget: Duration) -> io::Result<Value> {
+        self.request_until(method, params, Instant::now() + budget).await
+    }
+
+    async fn sync_document_until(
         &self,
         uri: &str,
         language_id: &str,
         text: &str,
-        budget: Duration,
+        deadline: Instant,
     ) -> io::Result<(u64, i32)> {
-        let deadline = Instant::now() + budget;
-        let prev_gen = self
-            .diagnostics
-            .lock()
-            .await
-            .get(uri)
-            .map(|p| p.generation)
-            .unwrap_or(0);
-        let mut versions = self.doc_versions.lock().await;
+        let dl = tokio::time::Instant::from_std(deadline);
+        let prev_gen = match timeout_at(dl, self.diagnostics.lock()).await {
+            Ok(map) => map.get(uri).map(|p| p.generation).unwrap_or(0),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "LSP diagnostics lock timed out before sync",
+                ));
+            }
+        };
+        let mut versions = timeout_at(dl, self.doc_versions.lock()).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "LSP doc_versions lock timed out before sync",
+            )
+        })?;
         if let Some(ver) = versions.get_mut(uri) {
             *ver += 1;
             let next_ver = *ver;
             drop(versions);
-            self.notify_timeout(
+            self.notify_until(
                 "textDocument/didChange",
                 json!({
                     "textDocument": { "uri": uri, "version": next_ver },
                     "contentChanges": [{ "text": text }]
                 }),
-                deadline.saturating_duration_since(Instant::now()),
+                deadline,
             )
             .await?;
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if !rem.is_zero() {
+            if Instant::now() < deadline {
                 let _ = self
-                    .notify_timeout(
+                    .notify_until(
                         "textDocument/didSave",
                         json!({ "textDocument": { "uri": uri } }),
-                        rem,
+                        deadline,
                     )
                     .await;
             }
@@ -999,7 +1027,7 @@ impl LspClient {
         } else {
             versions.insert(uri.to_owned(), 1);
             drop(versions);
-            self.notify_timeout(
+            self.notify_until(
                 "textDocument/didOpen",
                 json!({
                     "textDocument": {
@@ -1009,36 +1037,37 @@ impl LspClient {
                         "text": text
                     }
                 }),
-                deadline.saturating_duration_since(Instant::now()),
+                deadline,
             )
             .await?;
             Ok((prev_gen, 1))
         }
     }
 
-    async fn wait_for_diagnostics(
+    async fn wait_for_diagnostics_until(
         &self,
         uri: &str,
         prev_gen: u64,
         expected_version: i32,
-        budget: Duration,
+        deadline: Instant,
     ) -> Vec<LspDiagnostic> {
-        let deadline = Instant::now() + budget;
+        let dl = tokio::time::Instant::from_std(deadline);
         loop {
-            {
-                let map = self.diagnostics.lock().await;
-                if let Some(entry) = map.get(uri) {
-                    if entry.generation > prev_gen && entry.version == Some(expected_version) {
-                        return entry.diagnostics.clone();
+            match timeout_at(dl, self.diagnostics.lock()).await {
+                Ok(map) => {
+                    if let Some(entry) = map.get(uri) {
+                        if entry.generation > prev_gen && entry.version == Some(expected_version) {
+                            return entry.diagnostics.clone();
+                        }
                     }
                 }
+                Err(_) => break,
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 break;
             }
             let notified = self.diag_notify.notified();
-            if timeout(remaining, notified).await.is_err() {
+            if timeout_at(dl, notified).await.is_err() {
                 break;
             }
         }
@@ -1047,11 +1076,12 @@ impl LspClient {
     }
 
     async fn graceful_exit(&self) {
+        let now = Instant::now();
         let _ = self
-            .request("shutdown", Value::Null, Duration::from_millis(150))
+            .request_until("shutdown", Value::Null, now + Duration::from_millis(150))
             .await;
         let _ = self
-            .notify_timeout("exit", Value::Null, Duration::from_millis(100))
+            .notify_until("exit", Value::Null, Instant::now() + Duration::from_millis(100))
             .await;
         self.closed.store(true, Ordering::Release);
         if let Some(h) = self.reader_task.lock().await.take() {
@@ -1071,6 +1101,7 @@ struct SlotKey {
 }
 
 struct ServerSlot {
+    generation: u64,
     client: Option<Arc<LspClient>>,
     initialized: bool,
     child: Option<Child>,
@@ -1085,6 +1116,7 @@ struct ServerSlot {
 impl Default for ServerSlot {
     fn default() -> Self {
         Self {
+            generation: 0,
             client: None,
             initialized: false,
             child: None,
@@ -1120,6 +1152,15 @@ impl ServerSlot {
         #[cfg(not(windows))]
         let jb = false;
         self.cleanup_pending || self.child.is_some() || pg || jb
+    }
+
+    /// Runs cleanup ONLY if `self.generation == expected_gen` so an asynchronous background reap
+    /// can never clobber a newer server generation.
+    async fn cleanup_if_generation(&mut self, expected_gen: u64) -> io::Result<()> {
+        if self.generation != expected_gen {
+            return Ok(());
+        }
+        self.cleanup().await
     }
 
     async fn cleanup(&mut self) -> io::Result<()> {
@@ -1305,13 +1346,15 @@ impl LspPool {
         };
         let slot_arc = {
             let mut map = if let Some(dl) = abs_deadline {
-                let rem = rem_or_timeout(Some(dl), "slots map lock")?;
-                timeout(rem, self.slots.lock()).await.map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "LSP budget exhausted waiting for pool lock",
-                    )
-                })?
+                let _ = rem_or_timeout(Some(dl), "slots map lock")?;
+                timeout_at(tokio::time::Instant::from_std(dl), self.slots.lock())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "LSP budget exhausted waiting for pool lock",
+                        )
+                    })?
             } else {
                 self.slots.lock().await
             };
@@ -1321,13 +1364,15 @@ impl LspPool {
         };
 
         let mut slot = if let Some(dl) = abs_deadline {
-            let rem = rem_or_timeout(Some(dl), "slot lock")?;
-            timeout(rem, slot_arc.lock()).await.map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "LSP budget exhausted waiting for language slot lock",
-                )
-            })?
+            let _ = rem_or_timeout(Some(dl), "slot lock")?;
+            timeout_at(tokio::time::Instant::from_std(dl), slot_arc.lock())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "LSP budget exhausted waiting for language slot lock",
+                    )
+                })?
         } else {
             slot_arc.lock().await
         };
@@ -1341,20 +1386,21 @@ impl LspPool {
             }
         }
         // Automatically complete cleanup for any crashed, cancelled-init, or pending-cleanup slot
-        // before permitting a fresh spawn — strictly bounded by `abs_deadline` when set!
+        // before permitting a fresh spawn — strictly bounded by `timeout_at(dl, ...)` when set!
         if slot.client.is_some() || slot.has_unreaped_process() {
             if let Some(dl) = abs_deadline {
-                let rem = rem_or_timeout(Some(dl), "pending cleanup")?;
-                match timeout(rem, slot.cleanup()).await {
+                let _ = rem_or_timeout(Some(dl), "pending cleanup")?;
+                match timeout_at(tokio::time::Instant::from_std(dl), slot.cleanup()).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(e),
                     Err(_) => {
+                        let dying_gen = slot.generation;
                         slot.cleanup_pending = true;
                         drop(slot);
                         let bg = Arc::clone(&slot_arc);
                         tokio::spawn(async move {
                             let mut g = bg.lock().await;
-                            let _ = g.cleanup().await;
+                            let _ = g.cleanup_if_generation(dying_gen).await;
                         });
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -1396,7 +1442,6 @@ impl LspPool {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             const CREATE_SUSPENDED: u32 = 0x0000_0004;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -1459,6 +1504,7 @@ impl LspPool {
             io::Error::new(io::ErrorKind::BrokenPipe, "missing LSP child stdout")
         })?;
 
+        slot.generation = slot.generation.wrapping_add(1);
         slot.child = Some(child);
         #[cfg(unix)]
         slot.pgid.store(spawned_pid, Ordering::Release);
@@ -1498,25 +1544,24 @@ impl LspPool {
         });
 
         match client
-            .request(
-                "initialize",
-                init_params,
-                init_deadline.saturating_duration_since(Instant::now()),
-            )
+            .request_until("initialize", init_params, init_deadline)
             .await
         {
             Ok(_) => {
-                let rem = init_deadline.saturating_duration_since(Instant::now());
-                if let Err(e) = client.notify_timeout("initialized", json!({}), rem).await {
+                if let Err(e) = client
+                    .notify_until("initialized", json!({}), init_deadline)
+                    .await
+                {
                     if let Some(dl) = abs_deadline {
-                        let c_rem = dl.saturating_duration_since(Instant::now());
-                        if c_rem.is_zero() || timeout(c_rem, slot.cleanup()).await.is_err() {
+                        let tok_dl = tokio::time::Instant::from_std(dl);
+                        if Instant::now() >= dl || timeout_at(tok_dl, slot.cleanup()).await.is_err() {
+                            let dying_gen = slot.generation;
                             slot.cleanup_pending = true;
                             drop(slot);
                             let bg = Arc::clone(&slot_arc);
                             tokio::spawn(async move {
                                 let mut g = bg.lock().await;
-                                let _ = g.cleanup().await;
+                                let _ = g.cleanup_if_generation(dying_gen).await;
                             });
                             return Err(e);
                         }
@@ -1534,32 +1579,32 @@ impl LspPool {
             }
             Err(e) => {
                 if let Some(dl) = abs_deadline {
-                    // Decouple slow SIGTERM/SIGKILL reap from the caller's <=300ms response deadline
-                    // while keeping the slot marked `cleanup_pending = true` until background reap completes!
-                    let c_rem = dl.saturating_duration_since(Instant::now());
-                    if c_rem.is_zero() {
+                    let tok_dl = tokio::time::Instant::from_std(dl);
+                    if Instant::now() >= dl {
+                        let dying_gen = slot.generation;
                         slot.cleanup_pending = true;
                         drop(slot);
                         let bg = Arc::clone(&slot_arc);
                         tokio::spawn(async move {
                             let mut g = bg.lock().await;
-                            let _ = g.cleanup().await;
+                            let _ = g.cleanup_if_generation(dying_gen).await;
                         });
                         return Err(e);
                     }
-                    match timeout(c_rem, slot.cleanup()).await {
+                    match timeout_at(tok_dl, slot.cleanup()).await {
                         Ok(Ok(())) => Err(e),
                         Ok(Err(ce)) => Err(io::Error::new(
                             e.kind(),
                             format!("{e}; LSP cleanup failed: {ce}"),
                         )),
                         Err(_) => {
+                            let dying_gen = slot.generation;
                             slot.cleanup_pending = true;
                             drop(slot);
                             let bg = Arc::clone(&slot_arc);
                             tokio::spawn(async move {
                                 let mut g = bg.lock().await;
-                                let _ = g.cleanup().await;
+                                let _ = g.cleanup_if_generation(dying_gen).await;
                             });
                             Err(e)
                         }
@@ -1635,12 +1680,9 @@ impl LspPool {
                 return validated_error_response(req.action, started, budget_ms, e.to_string());
             }
         };
-        let sync_budget = match diag_deadline {
-            Some(dl) => dl.saturating_duration_since(Instant::now()),
-            None => self.config.request_timeout,
-        };
+        let sync_deadline = diag_deadline.unwrap_or_else(|| Instant::now() + self.config.request_timeout);
         let (prev_gen, doc_ver) = match client
-            .sync_document(&canonical_uri, lang.lsp_language_id(), &content, sync_budget)
+            .sync_document_until(&canonical_uri, lang.lsp_language_id(), &content, sync_deadline)
             .await
         {
             Ok(v) => v,
@@ -1752,13 +1794,12 @@ impl LspPool {
                 }
             }
             CodeIntelAction::Diagnostics => {
-                let rem = Duration::from_millis(u64::from(budget_ms))
-                    .saturating_sub(started.elapsed());
-                let diags = if rem.is_zero() {
+                let dl = diag_deadline.unwrap_or_else(|| started + Duration::from_millis(u64::from(budget_ms)));
+                let diags = if Instant::now() >= dl {
                     Vec::new()
                 } else {
                     client
-                        .wait_for_diagnostics(&canonical_uri, prev_gen, doc_ver, rem)
+                        .wait_for_diagnostics_until(&canonical_uri, prev_gen, doc_ver, dl)
                         .await
                 };
                 CodeIntelResponse {
@@ -1842,8 +1883,7 @@ impl LspPool {
                 );
             }
         };
-        let sync_rem = deadline.saturating_duration_since(Instant::now());
-        if sync_rem.is_zero() {
+        if Instant::now() >= deadline {
             return validated_error_response(
                 CodeIntelAction::Diagnostics,
                 started,
@@ -1852,7 +1892,7 @@ impl LspPool {
             );
         }
         let (prev_gen, doc_ver) = match client
-            .sync_document(&uri, lang.lsp_language_id(), content, sync_rem)
+            .sync_document_until(&uri, lang.lsp_language_id(), content, deadline)
             .await
         {
             Ok(v) => v,
@@ -1866,12 +1906,11 @@ impl LspPool {
             }
         };
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut diags = if remaining.is_zero() {
+        let mut diags = if Instant::now() >= deadline {
             Vec::new()
         } else {
             client
-                .wait_for_diagnostics(&uri, prev_gen, doc_ver, remaining)
+                .wait_for_diagnostics_until(&uri, prev_gen, doc_ver, deadline)
                 .await
         };
         // Keep Error (1) and Warning (2) diagnostics for concise post-edit feedback.
@@ -2130,5 +2169,19 @@ mod r2_hardening_tests {
         let e2 = read_lsp_frame(&mut r2).await.expect_err("oversized aggregate headers must fail");
         assert_eq!(e2.kind(), io::ErrorKind::InvalidData);
         assert!(e2.to_string().contains("16 KiB"), "{e2}");
+    }
+
+    #[tokio::test]
+    async fn generation_guarded_cleanup_never_clobbers_newer_server_generation() {
+        let mut slot = ServerSlot::default();
+        slot.generation = 2;
+        slot.initialized = true;
+        // Stale background cleanup task for generation 1 MUST be a strict no-op!
+        slot.cleanup_if_generation(1).await.unwrap();
+        assert_eq!(slot.generation, 2);
+        assert!(slot.initialized, "stale-generation cleanup must never reset a newer slot");
+        // Exact matching generation 2 cleans up cleanly.
+        slot.cleanup_if_generation(2).await.unwrap();
+        assert!(!slot.initialized);
     }
 }
