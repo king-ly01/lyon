@@ -11,7 +11,8 @@ use std::io;
 use std::time::Instant;
 
 use lyon_contracts::desktop::{
-    ActionReceipt, ActionSpec, DeltaFrame, MacroSpec, OverlayConfig, UiSnapshot,
+    ActionReceipt, ActionSpec, DeltaFrame, DuplexChannel, DuplexFrame, MacroSpec, OverlayConfig,
+    UiSnapshot,
 };
 use lyon_contracts::{validate, Violation};
 use serde_json::{json, Value};
@@ -190,6 +191,43 @@ impl ManagedDesktopClient {
             .call_raw(DesktopMethod::UiaStatus, json!({}), SafetyContext::default())
             .await?;
         unwrap_ok(resp)
+    }
+
+    /// Dispatches a contract-validated M6 `DuplexFrame` to `lyon-desktopd` over local IPC
+    /// (`DesktopMethod::DuplexEvent`) with zero M1–M5 modifications.
+    pub async fn duplex_event(&self, frame: &DuplexFrame) -> Result<Value, ClientError> {
+        let frame_val =
+            serde_json::to_value(frame).map_err(|e| ClientError::Decode(e.to_string()))?;
+        validate("desktop", "DuplexFrame", &frame_val)?;
+        let resp = self
+            .call_raw(
+                DesktopMethod::DuplexEvent,
+                json!({ "frame": frame_val }),
+                SafetyContext::default(),
+            )
+            .await?;
+        unwrap_ok(resp)
+    }
+
+    /// Sends a `<200ms` voice Barge-In emergency brake frame to `lyon-desktopd` over local IPC.
+    /// Fails closed if `barge_in_cancel_ms > 200` or `session_id` is empty.
+    pub async fn duplex_barge_in(
+        &self,
+        session_id: &str,
+        seq: u64,
+        barge_in_cancel_ms: u32,
+        reason: &str,
+    ) -> Result<Value, ClientError> {
+        let frame = DuplexFrame {
+            session_id: session_id.to_owned(),
+            channel: DuplexChannel::BargeIn,
+            seq,
+            fps_budget: 0,
+            barge_in_cancel_ms,
+            payload: Some(json!({ "reason": reason })),
+            ts_ms: None,
+        };
+        self.duplex_event(&frame).await
     }
 
     /// Measures local IPC round-trip latency over `iterations` `Health` RPC calls.

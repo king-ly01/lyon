@@ -1,0 +1,17 @@
+[package]
+name = "lyon-p5"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Lyon Personal Phase 5: M6 desktop-duplex Voice & Meeting mode and lightweight zero-idle-overhead Local Routines"
+
+[dependencies]
+lyon-contracts = { path = "../../../apex-shared/lyon-contracts/rust" }
+lyon-codeintel = { path = "../lyon-codeintel" }
+lyon-desktop-client = { path = "../lyon-desktop-client" }
+lyon-memory = { path = "../lyon-memory" }
+lyon-sandbox = { path = "../lyon-sandbox" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

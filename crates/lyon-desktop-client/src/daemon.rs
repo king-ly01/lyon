@@ -5,7 +5,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -798,6 +800,7 @@ fn signal_pgid(pgid: u32, sig: i32) -> io::Result<()> {
 }
 
 async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Duration) -> io::Result<()> {
+    #[allow(unused_mut)]
     let mut first_err: Option<io::Error> = None;
     #[cfg(unix)]
     if let Some(pg) = pgid.or_else(|| child.id()) {
@@ -1034,7 +1037,6 @@ impl ManagedDesktopClient {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             const CREATE_SUSPENDED: u32 = 0x0000_0004;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);

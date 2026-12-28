@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -228,6 +230,7 @@ fn stage_verified_entrypoint(
             "lyon-plugin-{}-{seq}-{nanos:x}-{attempt}",
             std::process::id()
         ));
+        #[allow(unused_mut)]
         let mut dir_builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1360,7 +1363,6 @@ async fn spawn_child(
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);

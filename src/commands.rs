@@ -1356,6 +1356,18 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                 Some(store),
             )
         }
+        "/meeting" | "/routine" | "/wasm-plugin" => {
+            let allow_write = crate::execution_policy(settings.permissions, settings.execution).write
+                != crate::permissions::Level::Deny;
+            if name == "/routine" && arg.trim() == "shutdown" {
+                if !allow_write {
+                    return Err("当前权限或模式禁止关闭本地 Routine 引擎".into());
+                }
+                rt.block_on(crate::p5_runtime::shutdown_p5_runtime_async());
+                return Ok("本地 Routine 引擎与 M6 会议会话已优雅关闭。".into());
+            }
+            crate::p5_runtime::handle_slash_command(name, arg, &settings.root, allow_write)
+        }
         "/undo" | "/redo" => {
             if crate::execution_policy(settings.permissions, settings.execution).write == crate::permissions::Level::Deny {
                 return Err("当前权限或模式禁止撤销或重做".into());

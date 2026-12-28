@@ -956,6 +956,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyon-p5"
+version = "0.1.0"
+dependencies = [
+ "lyon-codeintel",
+ "lyon-contracts",
+ "lyon-desktop-client",
+ "lyon-memory",
+ "lyon-sandbox",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "lyon-protocol"
 version = "0.1.0"
 dependencies = [
@@ -982,6 +997,7 @@ dependencies = [
  "lyon-core",
  "lyon-desktop-client",
  "lyon-memory",
+ "lyon-p5",
  "lyon-protocol",
  "lyon-sandbox",
  "lyon-server",

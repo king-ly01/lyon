@@ -7,6 +7,7 @@
 
 pub mod plugin_runtime;
 pub mod tool_router;
+pub mod wasm_plugin;
 
 // The Personal core composes the provider-facing (`lyon-ai`) and process-isolation
 // (`lyon-sandbox`) layers, so they are re-exported here for downstream crates.
@@ -25,3 +26,5 @@ pub use tool_router::{
     EffectError, EffectTracker, RouteError, ToolRouter, CORE_BASELINE_TOOLS,
     DEFAULT_ACTIVE_TOOLS_CAP,
 };
+
+pub use wasm_plugin::{WasmLimits, WasmPluginInstance, WasmTrap};

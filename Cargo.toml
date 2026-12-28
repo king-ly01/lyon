@@ -34,6 +34,7 @@ lyon-desktop-client = { path = "crates/lyon-desktop-client" }
 lyon-codeintel = { path = "crates/lyon-codeintel" }
 lyon-memory = { path = "crates/lyon-memory" }
 lyon-compiler = { path = "crates/lyon-compiler" }
+lyon-p5 = { path = "crates/lyon-p5" }
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
