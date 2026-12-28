@@ -213,10 +213,44 @@ param([string]$File = '', [switch]$SkipVoice)
     # install still succeeds (/voice inside lyon can retry).
     $voiceModelsDir = Join-Path $voiceDir 'models'
     $voiceRuntimeDir = Join-Path $voiceDir 'runtime'
+    function Remove-LegacyVoiceModelsDir([string]$modelsDir) {
+        if (!(Test-Path -LiteralPath $modelsDir -PathType Container)) { return }
+        $dirItem = Get-Item -LiteralPath $modelsDir -Force -ErrorAction SilentlyContinue
+        if (!$dirItem -or ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        foreach ($entry in (Get-ChildItem -LiteralPath $modelsDir -Force -ErrorAction SilentlyContinue)) {
+            if ($entry.Name -eq 'sensevoice-small' -or $entry.Name -eq $voiceModel.dir) { continue }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    function Remove-LegacyVoiceAssets([string]$root) {
+        if (!(Test-Path -LiteralPath $root -PathType Container)) { return }
+        $rootItem = Get-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue
+        if (!$rootItem -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        Remove-LegacyVoiceModelsDir (Join-Path $root 'models')
+        $rtDir = Join-Path $root 'runtime'
+        if (Test-Path -LiteralPath $rtDir -PathType Container) {
+            $rtItem = Get-Item -LiteralPath $rtDir -Force -ErrorAction SilentlyContinue
+            if ($rtItem -and !($rtItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                foreach ($entry in (Get-ChildItem -LiteralPath $rtDir -Force -ErrorAction SilentlyContinue)) {
+                    if ($entry.Name -eq 'bin' -or $entry.Name -eq 'lib' -or $entry.Name.Contains('v2.0.4')) { continue }
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $extraBases = @()
+        if ($env:XDG_CACHE_HOME -and $env:XDG_CACHE_HOME.Trim()) { $extraBases += (Join-Path $env:XDG_CACHE_HOME.Trim() 'lyon\voice\models') }
+        elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim()) { $extraBases += (Join-Path $env:USERPROFILE.Trim() '.cache\lyon\voice\models') }
+        if ($env:XDG_CONFIG_HOME -and $env:XDG_CONFIG_HOME.Trim()) { $extraBases += (Join-Path $env:XDG_CONFIG_HOME.Trim() 'lyon\voice\models') }
+        elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim()) { $extraBases += (Join-Path $env:USERPROFILE.Trim() '.config\lyon\voice\models') }
+        foreach ($extra in $extraBases) { Remove-LegacyVoiceModelsDir $extra }
+    }
     function Install-Voice([Net.Http.HttpClient]$client, [string]$tmp) {
-        $modelComplete = Test-VoicePayload 'model' (Join-Path $voiceModelsDir $voiceModel.dir)
+        $modelComplete = (Test-VoicePayload 'model' (Join-Path $voiceModelsDir $voiceModel.dir)) -or (Test-VoicePayload 'model' (Join-Path $voiceModelsDir 'sensevoice-small'))
         $runtimeComplete = Test-VoicePayload 'runtime' (Join-Path $voiceRuntimeDir $voiceRuntime.dir)
         if ($modelComplete -and $runtimeComplete) {
+            Remove-LegacyVoiceAssets $voiceDir
             Write-Host "Voice model already installed ($voiceDir)"
             return
         }
@@ -227,6 +261,7 @@ param([string]$File = '', [switch]$SkipVoice)
                 !(Test-VoicePayload 'runtime' (Join-Path $voiceRuntimeDir $voiceRuntime.dir))) {
                 throw 'voice bundle incomplete after install'
             }
+            Remove-LegacyVoiceAssets $voiceDir
             Write-Host "Installed offline voice model (sensevoice-small int8 + sherpa-onnx v2.0.4) under $voiceDir"
         } catch {
             Write-Warning "voice bundle not installed; /voice inside lyon will offer to download it: $($_.Exception.Message)"

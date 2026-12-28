@@ -421,9 +421,19 @@ pub const VOICE_LANGUAGES: &[(&str, &str)] = &[
     ("id", "Bahasa Indonesia (印尼语)"),
 ];
 
+/// Current `voice.json` schema version. Configs loaded with a lower version
+/// (including legacy files with no `schema_version` field, which deserialize as `0`)
+/// receive one-time v3 defaults (`streaming_subtitles = true`, `polish = true`) while
+/// preserving explicit toggles made after upgrading to v3.
+pub const VOICE_SCHEMA_VERSION: u32 = 3;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct VoiceConfig {
+    /// Stored config schema version (defaults to `0` when absent in legacy JSON so
+    /// one-time v3 migration runs; `VoiceConfig::default()` starts at `VOICE_SCHEMA_VERSION`).
+    #[serde(default)]
+    pub schema_version: u32,
     /// Selected voice source: "" (unset -> prompt user to pick local vs external on first /voice),
     /// "local" (native compact offline model), or "external" (a model connected via `/connect`).
     pub source: String,
@@ -475,12 +485,13 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
+            schema_version: VOICE_SCHEMA_VERSION,
             source: "local".into(),
             backend: "local".into(),
             external_profile: String::new(),
             base_url: String::new(),
             api_key: String::new(),
-            model: String::new(),
+            model: BUILTIN_MODEL_ID.into(),
             language: "auto".into(),
             translate_to: String::new(),
             vad_auto_stop: true,
@@ -488,7 +499,7 @@ impl Default for VoiceConfig {
             max_duration_secs: 60,
             polish: true,
             autosend: false,
-            local_engine: "auto".into(),
+            local_engine: "native".into(),
             local_model_path: String::new(),
             local_http_url: String::new(),
             native_model: BUILTIN_MODEL_ID.into(),
@@ -514,6 +525,8 @@ pub fn glossary_path() -> Option<PathBuf> {
 
 impl VoiceConfig {
     pub fn load() -> Self {
+        #[cfg(not(test))]
+        cleanup_legacy_voice_assets_once();
         let stored = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<VoiceConfig>(&s).ok());
@@ -560,11 +573,15 @@ impl VoiceConfig {
             self.native_model = BUILTIN_MODEL_ID.to_owned();
             changed = true;
         }
+        if self.model != BUILTIN_MODEL_ID {
+            self.model = BUILTIN_MODEL_ID.to_owned();
+            changed = true;
+        }
         if !self.source.eq_ignore_ascii_case("local") {
             self.source = "local".into();
             changed = true;
         }
-        if !self.backend.is_empty() && !self.backend.eq_ignore_ascii_case("local") {
+        if !self.backend.eq_ignore_ascii_case("local") {
             self.backend = "local".into();
             changed = true;
         }
@@ -574,16 +591,22 @@ impl VoiceConfig {
             self.api_key.clear();
             changed = true;
         }
-        // The legacy HTTP STT and whisper-cli engines are gone: a saved engine or
-        // model path naming them would otherwise lock recording out forever, even
-        // with the native runtime and model installed. Both become the default
-        // `auto` + built-in model.
-        if !matches!(self.local_engine.trim().to_ascii_lowercase().as_str(), "auto" | "native" | "sherpa-onnx" | "") {
-            self.local_engine = "auto".into();
+        if !self.local_engine.eq_ignore_ascii_case("native") {
+            self.local_engine = "native".into();
             changed = true;
         }
         if !self.local_model_path.trim().is_empty() {
             self.local_model_path.clear();
+            changed = true;
+        }
+        if !self.local_http_url.trim().is_empty() {
+            self.local_http_url.clear();
+            changed = true;
+        }
+        if self.schema_version < VOICE_SCHEMA_VERSION {
+            self.schema_version = VOICE_SCHEMA_VERSION;
+            self.streaming_subtitles = true;
+            self.polish = true;
             changed = true;
         }
         changed
@@ -3796,6 +3819,208 @@ fn all_failed(plan: &Plan, attempts: &[(String, String)]) -> String {
 /// Downloads and installs the native `sherpa-onnx` runtime + requested compact offline model
 /// into `~/.local/share/lyon/voice/` (shared between Rust Lyon and Go Lyon Business).
 /// Sources are tried in the user's regional order; see [`sources`].
+/// Summary of legacy voice assets removed by [`cleanup_legacy_voice_assets_in`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyCleanupReport {
+    pub removed_models: usize,
+    pub removed_runtimes: usize,
+    pub pruned_logs: usize,
+    pub skipped_symlinks: usize,
+}
+
+fn is_own_active_staging(name: &str) -> bool {
+    let prefix = format!(".lyon-voice-staging-{}-", std::process::id());
+    name.starts_with(&prefix)
+}
+
+fn is_kept_model_entry(name: &str) -> bool {
+    name == BUILTIN_MODEL_ID
+        || NATIVE_MODELS.iter().any(|spec| spec.extracted_dir == name)
+}
+
+fn is_kept_runtime_entry(name: &str) -> bool {
+    name.contains(SHERPA_RELEASE_TAG) || name == "bin" || name == "lib"
+}
+
+fn cleanup_legacy_models_dir(models_dir: &Path, report: &mut LegacyCleanupReport) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(models_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        if dir_meta.file_type().is_symlink() {
+            report.skipped_symlinks += 1;
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(models_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_kept_model_entry(name) || is_own_active_staging(name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            report.skipped_symlinks += 1;
+            continue;
+        }
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if removed.is_ok() {
+            report.removed_models += 1;
+        }
+    }
+}
+
+/// Removes obsolete models (anything other than SenseVoice-Small), obsolete
+/// runtimes (anything without `v2.0.4`, keeping direct `bin`/`lib` layouts),
+/// stale download/staging leftovers from other processes, and prunes daemon logs
+/// down to the 5 newest files. Never follows symlinks.
+pub fn cleanup_legacy_voice_assets_in(voice_root: &Path) -> LegacyCleanupReport {
+    let mut report = LegacyCleanupReport::default();
+    let Ok(root_meta) = std::fs::symlink_metadata(voice_root) else {
+        return report;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        if root_meta.file_type().is_symlink() {
+            report.skipped_symlinks += 1;
+        }
+        return report;
+    }
+
+    cleanup_legacy_models_dir(&voice_root.join("models"), &mut report);
+
+    let runtime_dir = voice_root.join("runtime");
+    if let Ok(rt_meta) = std::fs::symlink_metadata(&runtime_dir) {
+        if rt_meta.file_type().is_symlink() {
+            report.skipped_symlinks += 1;
+        } else if rt_meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&runtime_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_kept_runtime_entry(name) || is_own_active_staging(name) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    report.skipped_symlinks += 1;
+                    continue;
+                }
+                let removed = if meta.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if removed.is_ok() {
+                    report.removed_runtimes += 1;
+                }
+            }
+        }
+    }
+
+    let daemon_dir = voice_root.join("daemon");
+    if let Ok(d_meta) = std::fs::symlink_metadata(&daemon_dir) {
+        if d_meta.file_type().is_symlink() {
+            report.skipped_symlinks += 1;
+        } else if d_meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&daemon_dir)
+        {
+            let mut logs: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("lyon-voice-daemon-") || !name.ends_with(".log") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    report.skipped_symlinks += 1;
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                logs.push((mtime, name.to_owned(), path));
+            }
+            // Keep the 5 newest daemon logs; delete the rest.
+            logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, stale) in logs.into_iter().skip(5) {
+                if std::fs::remove_file(stale).is_ok() {
+                    report.pruned_logs += 1;
+                }
+            }
+        }
+    }
+
+    report
+}
+
+fn legacy_extra_voice_model_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(cache) = std::env::var("XDG_CACHE_HOME")
+        && !cache.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(cache.trim()).join("lyon").join("voice").join("models"));
+    } else if let Some(home) = home_dir() {
+        dirs.push(PathBuf::from(&home).join(".cache").join("lyon").join("voice").join("models"));
+    }
+    if let Ok(cfg) = std::env::var("XDG_CONFIG_HOME")
+        && !cfg.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(cfg.trim()).join("lyon").join("voice").join("models"));
+    } else if let Some(home) = home_dir() {
+        dirs.push(PathBuf::from(&home).join(".config").join("lyon").join("voice").join("models"));
+    }
+    dirs
+}
+
+/// Cleans legacy voice models/runtimes/logs in `voice_data_dir_checked()` as well
+/// as any obsolete `<cache_dir>/lyon/voice/models` and `<config_dir>/lyon/voice/models`.
+pub fn cleanup_legacy_voice_assets_all() -> LegacyCleanupReport {
+    let Ok(root) = voice_data_dir_checked() else {
+        return LegacyCleanupReport::default();
+    };
+    let mut report = cleanup_legacy_voice_assets_in(&root);
+    let primary_models = root.join("models");
+    if !is_temp_fallback_dir(&root) {
+        for extra in legacy_extra_voice_model_dirs() {
+            if extra != primary_models {
+                cleanup_legacy_models_dir(&extra, &mut report);
+            }
+        }
+    }
+    report
+}
+
+/// Runs [`cleanup_legacy_voice_assets_all`] at most once per process.
+#[cfg_attr(test, allow(dead_code))]
+pub fn cleanup_legacy_voice_assets_once() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let _ = ONCE.get_or_init(|| {
+        let _ = cleanup_legacy_voice_assets_all();
+    });
+}
+
 pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let spec = find_native_spec(model_id).ok_or_else(|| {
         format!(
@@ -3804,7 +4029,7 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     })?;
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT)
-        .user_agent("Lyon-Voice/0.38.3")
+        .user_agent("Lyon-Voice/0.38.4")
         .build()?;
     let network = Network {
         client: &client,
@@ -3815,6 +4040,7 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     // A pre-created fallback root another user controls is refused before any
     // executable or model below it is run or written.
     let root = voice_data_dir_checked()?;
+    let _ = cleanup_legacy_voice_assets_in(&root);
 
     let (bin, lib) = if let Some(pair) = sherpa_bin_path() {
         pair
@@ -5485,7 +5711,12 @@ mod tests {
         };
         match transcribe_pcm(synth_speech_with_silence(), &cfg, Some(&model), None).await {
             Ok(res) => {
-                assert!(res.backend_used.starts_with("native:sensevoice-small"), "{}", res.backend_used);
+                assert!(
+                    res.backend_used.starts_with("daemon:sensevoice-small")
+                        || res.backend_used.starts_with("native:sensevoice-small"),
+                    "{}",
+                    res.backend_used
+                );
                 assert!(!res.polished || res.text != res.raw_text);
             }
             Err(error) => assert!(error.to_string().contains("sensevoice-small") || error.to_string().contains("本地原生语音模型"), "{error}"),
@@ -7596,7 +7827,12 @@ mod tests {
         };
         let wav = encode_wav(&synth_speech_with_silence(), SAMPLE_RATE);
         match transcribe_pcm(synth_speech_with_silence(), &legacy, None, None).await {
-            Ok(res) => assert!(res.backend_used.starts_with("native:sensevoice-small"), "{}", res.backend_used),
+            Ok(res) => assert!(
+                res.backend_used.starts_with("daemon:sensevoice-small")
+                    || res.backend_used.starts_with("native:sensevoice-small"),
+                "{}",
+                res.backend_used
+            ),
             Err(error) => assert!(error.to_string().contains("sensevoice-small") || error.to_string().contains("本地原生语音模型"), "{error}"),
         }
         let _ = wav;
@@ -9575,7 +9811,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(cfg.normalize_legacy(), "{engine}");
-            assert_eq!(cfg.local_engine, "auto", "{engine}: the engine becomes the default");
+            assert_eq!(cfg.local_engine, "native", "{engine}: the engine becomes native");
             assert!(cfg.local_model_path.is_empty(), "{engine}: {:?}", cfg.local_model_path);
             assert!(!cfg.normalize_legacy(), "a normalised config is stable ({engine})");
             // A normalised config is no longer refused for its engine: it is ready as
@@ -9586,8 +9822,114 @@ mod tests {
                 "{engine}: readiness depends only on the native assets"
             );
         }
-        let mut current = VoiceConfig { local_engine: "auto".into(), ..Default::default() };
+        let mut current = VoiceConfig::default();
         assert!(!current.normalize_legacy(), "a current config is left alone");
-        assert_eq!(current.local_engine, "auto");
+        assert_eq!(current.local_engine, "native");
+        assert_eq!(current.model, BUILTIN_MODEL_ID);
+        assert_eq!(current.schema_version, VOICE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn voice_v3_normalize_legacy_migrates_v0_json_and_preserves_v3_toggles() {
+        let legacy_json = r#"{
+            "source": "local",
+            "backend": "local",
+            "model": "gpt-4o-transcribe",
+            "polish": false,
+            "streaming_subtitles": false,
+            "local_engine": "auto",
+            "local_http_url": "http://127.0.0.1:8080/asr",
+            "native_model": "whisper-base"
+        }"#;
+        let mut cfg: VoiceConfig = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(cfg.schema_version, 0, "absent schema_version deserializes as 0");
+        assert!(cfg.normalize_legacy(), "legacy v0 config must report migration");
+        assert_eq!(cfg.schema_version, VOICE_SCHEMA_VERSION);
+        assert_eq!(cfg.source, "local");
+        assert_eq!(cfg.backend, "local");
+        assert_eq!(cfg.native_model, BUILTIN_MODEL_ID);
+        assert_eq!(cfg.model, BUILTIN_MODEL_ID);
+        assert_eq!(cfg.local_engine, "native");
+        assert!(cfg.local_http_url.is_empty());
+        assert!(cfg.polish, "v0 -> v3 one-time migration enables Layer-2 polish");
+        assert!(cfg.streaming_subtitles, "v0 -> v3 one-time migration enables live subtitles");
+        assert!(!cfg.normalize_legacy(), "migrated v3 config is stable");
+
+        // Once on schema_version == 3, explicit user opt-outs stay off.
+        cfg.polish = false;
+        cfg.streaming_subtitles = false;
+        assert!(!cfg.normalize_legacy(), "explicit v3 toggles are preserved");
+        assert!(!cfg.polish);
+        assert!(!cfg.streaming_subtitles);
+    }
+
+    #[test]
+    fn voice_v3_cleanup_legacy_assets_removes_old_and_keeps_sensevoice_and_symlinks() {
+        let root = scratch("cleanup-legacy");
+        let models = root.0.join("models");
+        let runtime = root.0.join("runtime");
+        let daemon = root.0.join("daemon");
+        let outside = scratch("cleanup-symlink-target");
+        let victim = outside.0.join("keep.txt");
+        std::fs::write(&victim, b"do-not-delete").unwrap();
+
+        std::fs::create_dir_all(models.join("sensevoice-small")).unwrap();
+        std::fs::write(models.join("sensevoice-small").join("model.int8.onnx"), b"ok").unwrap();
+        std::fs::create_dir_all(models.join("whisper-base")).unwrap();
+        std::fs::write(models.join("whisper-base").join("base.onnx"), b"old").unwrap();
+        std::fs::create_dir_all(models.join("paraformer-zh")).unwrap();
+        std::fs::create_dir_all(models.join(".lyon-voice-staging-999999-1")).unwrap();
+        let own_staging = models.join(format!(".lyon-voice-staging-{}-42", std::process::id()));
+        std::fs::create_dir_all(&own_staging).unwrap();
+        std::fs::write(models.join(".download-123.tar.bz2"), b"partial").unwrap();
+
+        std::fs::create_dir_all(runtime.join("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts")).unwrap();
+        std::fs::create_dir_all(runtime.join("sherpa-onnx-v1.10.0-linux-x64")).unwrap();
+        std::fs::write(runtime.join(".download-999.tar.bz2"), b"old").unwrap();
+
+        std::fs::create_dir_all(&daemon).unwrap();
+        for i in 1..=8 {
+            let p = daemon.join(format!("lyon-voice-daemon-{i:02}.log"));
+            std::fs::write(&p, format!("log {i}")).unwrap();
+            // Space out mtimes slightly or rely on deterministic name tie-breaking.
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside.0, models.join("symlink-legacy")).unwrap();
+            std::os::unix::fs::symlink(&outside.0, runtime.join("symlink-old-rt")).unwrap();
+        }
+
+        let report = cleanup_legacy_voice_assets_in(&root.0);
+        assert!(models.join("sensevoice-small").is_dir(), "sensevoice-small preserved");
+        assert!(own_staging.is_dir(), "own active staging preserved");
+        assert!(!models.join("whisper-base").exists(), "whisper-base removed");
+        assert!(!models.join("paraformer-zh").exists(), "paraformer-zh removed");
+        assert!(!models.join(".lyon-voice-staging-999999-1").exists(), "stale staging removed");
+        assert!(!models.join(".download-123.tar.bz2").exists(), "stale archive removed");
+        assert_eq!(report.removed_models, 4, "{report:?}");
+
+        assert!(runtime.join("sherpa-onnx-v2.0.4-linux-x64-shared-no-tts").is_dir(), "v2.0.4 runtime preserved");
+        assert!(!runtime.join("sherpa-onnx-v1.10.0-linux-x64").exists(), "v1.10.0 runtime removed");
+        assert!(!runtime.join(".download-999.tar.bz2").exists(), "stale runtime archive removed");
+        assert_eq!(report.removed_runtimes, 2, "{report:?}");
+
+        let remaining_logs: Vec<String> = std::fs::read_dir(&daemon)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining_logs.len(), 5, "kept 5 newest daemon logs: {remaining_logs:?}");
+        assert_eq!(report.pruned_logs, 3, "{report:?}");
+        assert!(daemon.join("lyon-voice-daemon-08.log").is_file());
+        assert!(!daemon.join("lyon-voice-daemon-01.log").exists());
+
+        #[cfg(unix)]
+        {
+            assert!(report.skipped_symlinks >= 2, "{report:?}");
+            assert!(victim.is_file(), "symlink target must remain untouched");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-delete");
+        }
     }
 }

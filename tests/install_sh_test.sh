@@ -801,6 +801,22 @@ if command -v python3 >/dev/null 2>&1 && command -v bzip2 >/dev/null 2>&1; then
         else
             fail "voice: a complete model/runtime pair skips without any download" "rc=$RC out=$(out_quote) $(no_curl)"
         fi
+        # (g) Legacy voice models/runtimes/staging and cache/config legacy dirs are cleaned on install/upgrade even when already installed, without following symlinks.
+        mkdir -p "$VOICE/models/whisper-base" "$VOICE/models/.lyon-voice-staging-99999-1" "$VOICE/runtime/sherpa-onnx-v1.10.0-linux-x64"
+        mkdir -p "$SB/home/.cache/lyon/voice/models/whisper-base" "$SB/home/.config/lyon/voice/models/paraformer-zh" "$SB/symlink-victim"
+        printf 'old-whisper' > "$VOICE/models/whisper-base/base.onnx"
+        printf 'old-rt' > "$VOICE/runtime/sherpa-onnx-v1.10.0-linux-x64/bin"
+        printf 'cached-whisper' > "$SB/home/.cache/lyon/voice/models/whisper-base/base.onnx"
+        printf 'cfg-paraformer' > "$SB/home/.config/lyon/voice/models/paraformer-zh/model.onnx"
+        printf 'keep-me' > "$SB/symlink-victim/guard.txt"
+        ln -s "$SB/symlink-victim" "$VOICE/models/symlink-legacy"
+        rm -f "$SB/curl.log"
+        run_lib "LYON_VOICE_DIR=$VOICE" "HOME=$SB/home" XDG_CACHE_HOME= XDG_CONFIG_HOME= tmp="$SB/tmp" 'install_voice'
+        if [ "$RC" = 0 ] && has 'already installed' && no_curl             && [ -d "$VOICE/models/$MDL" ] && [ -d "$VOICE/runtime/$RTM_DIR" ]             && [ ! -e "$VOICE/models/whisper-base" ]             && [ ! -e "$VOICE/models/.lyon-voice-staging-99999-1" ]             && [ ! -e "$VOICE/runtime/sherpa-onnx-v1.10.0-linux-x64" ]             && [ ! -e "$SB/home/.cache/lyon/voice/models/whisper-base" ]             && [ ! -e "$SB/home/.config/lyon/voice/models/paraformer-zh" ]             && [ -f "$SB/symlink-victim/guard.txt" ]; then
+            pass "voice: install/upgrade removes legacy models, runtimes, staging and cache/config dirs without following symlinks"
+        else
+            fail "voice: install/upgrade removes legacy models, runtimes, staging and cache/config dirs without following symlinks" "rc=$RC out=$(out_quote) models=$(ls -A "$VOICE/models" | tr '\n' ' ') rt=$(ls -A "$VOICE/runtime" | tr '\n' ' ')"
+        fi
     else
         fail "voice bundle cases" "could not determine the loopback HTTP server port"
     fi

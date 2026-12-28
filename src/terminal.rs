@@ -4181,6 +4181,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
     let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
     let mut voice_partial = String::new();
+    let mut voice_draft_base: Option<String> = None;
     let mut voice_last_preview = std::time::Instant::now();
     // Streaming session: clauses frozen on VAD pauses + live tail preview.
     let mut voice_stream = crate::voice::StreamSession::default();
@@ -4673,6 +4674,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                     rec.cancel();
                                 }
                                 cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                             }
                             crate::voice_daemon::speak_async(&spoken_reply);
                         }
@@ -4827,17 +4829,22 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         // recording inherits stale clauses and cursor offsets.
         if voice_stream_orphaned(voice_rec.is_some(), voice_stream_on) {
             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+            restore_voice_draft_base(&mut state, &mut voice_draft_base);
             input_changed = true;
         }
         if let Some(ref rec) = voice_rec {
             if !voice_stream_on {
                 voice_stream_on = true;
+                if voice_draft_base.is_none() {
+                    voice_draft_base = Some(state.draft.clone());
+                }
                 voice_rec_tts_epoch = crate::voice_daemon::tts_epoch();
                 voice_stream = crate::voice::StreamSession::default();
             }
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
                 cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 voice_live = false;
                 if running.is_none() { state.status.clear(); }
                 out.restore()?;
@@ -4871,6 +4878,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     }
                     Err(e) => {
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        restore_voice_draft_base(&mut state, &mut voice_draft_base);
                         if running.is_none() { state.status.clear(); }
                         out.restore()?;
                         failure(&mut out, &e.to_string())?;
@@ -4895,6 +4903,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             }
                             if let Some(clause) = step.committed_now {
                                 voice_partial = voice_stream.committed_text();
+                                apply_voice_live_draft(&mut state, voice_draft_base.as_deref(), &voice_partial);
                                 let cfg = crate::voice::VoiceConfig::load();
                                 if cfg.polish
                                     && let Ok(client) = reqwest::Client::builder()
@@ -4919,6 +4928,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                     }
                                     if let Some(r) = voice_rec.take() { r.cancel(); }
                                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
                                     out.restore()?;
                                     line(&mut out, "⚡ 语音打断：已立即停止当前任务与播报。")?;
                                     redraw = true;
@@ -4928,6 +4938,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                 // English committed clause and an English partial never glue
                                 // together (`maximum` + `value` must stay two words).
                                 voice_partial = crate::voice::join_clauses(&[voice_stream.committed_text(), partial]);
+                                apply_voice_live_draft(&mut state, voice_draft_base.as_deref(), &voice_partial);
                             }
                         }
                     }
@@ -4964,7 +4975,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 let sub_snip = if voice_partial.is_empty() {
                     String::new()
                 } else {
-                    let tail: String = voice_partial.chars().rev().take(28).collect::<String>().chars().rev().collect();
+                    let tail: String = voice_partial.chars().rev().take(48).collect::<String>().chars().rev().collect();
                     format!(" · 「{tail}」")
                 };
                 state.status = format!(
@@ -4977,6 +4988,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         }
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
             let task = voice_stt.take().unwrap();
+            restore_voice_draft_base(&mut state, &mut voice_draft_base);
             if running.is_none() { state.status.clear(); }
             let cfg = crate::voice::VoiceConfig::load();
             let mut voice_enqueued = false;
@@ -5017,6 +5029,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         Some(crate::desktop::ReflexIntent::ExitLiveMode) => {
                             voice_live = false;
                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                            restore_voice_draft_base(&mut state, &mut voice_draft_base);
                             crate::voice_daemon::stop_speaking();
                             out.restore()?;
                             line(&mut out, "✓ 已退出连续实时语音对话（/voice live）。")?;
@@ -5032,6 +5045,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                                 rec.cancel();
                                             }
                                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                                            restore_voice_draft_base(&mut state, &mut voice_draft_base);
                                         }
                                         crate::voice_daemon::speak_async(&outcome.summary);
                                     }
@@ -5127,6 +5141,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 {
                     voice_tick = 0;
                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     voice_rec = Some(rec);
                 } else {
                     voice_live = false;
@@ -5154,6 +5169,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             } else if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
                 voice_tick = 0;
                 cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 voice_rec = Some(rec);
                 redraw = true;
             }
@@ -5314,6 +5330,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     // Only Esc abandons the stream: Enter must reach the frozen
                     // clauses and the pending preview below.
                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     rec.cancel();
                     voice_live = false;
                     if running.is_none() { state.status.clear(); }
@@ -5344,6 +5361,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         }
                         Err(e) => {
                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                            restore_voice_draft_base(&mut state, &mut voice_draft_base);
                             if running.is_none() { state.status.clear(); }
                             out.restore()?;
                             failure(&mut out, &e.to_string())?;
@@ -5360,6 +5378,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     && voice_esc_cancels(&state, true, &key) =>
             {
                 if let Some(t) = voice_stt.take() { t.abort(); }
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 if running.is_none() { state.status.clear(); }
                 out.restore()?;
                 line(&mut out, "已取消语音识别。")?;
@@ -5402,6 +5421,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 if let Some(rec) = voice_rec.take() {
                     rec.cancel();
                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     voice_live = false;
                     crate::voice_daemon::stop_speaking();
                     if running.is_none() { state.status.clear(); }
@@ -5415,6 +5435,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(task) = voice_stt.take() {
                     task.abort();
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     if running.is_none() { state.status.clear(); }
                     out.restore()?;
                     line(&mut out, "已取消语音识别。")?;
@@ -8522,9 +8543,11 @@ impl VoiceInstall {
 
 fn local_voice_selection(previous: &crate::voice::VoiceConfig, id: &str) -> crate::voice::VoiceConfig {
     crate::voice::VoiceConfig {
-        source: "local".into(), native_model: id.into(), backend: "local".into(),
-        local_engine: "auto".into(), external_profile: String::new(),
-        base_url: String::new(), api_key: String::new(), ..previous.clone()
+        schema_version: crate::voice::VOICE_SCHEMA_VERSION,
+        source: "local".into(), native_model: id.into(), model: id.into(), backend: "local".into(),
+        local_engine: "native".into(), external_profile: String::new(),
+        base_url: String::new(), api_key: String::new(),
+        local_model_path: String::new(), local_http_url: String::new(), ..previous.clone()
     }
 }
 
@@ -9034,6 +9057,58 @@ mod voice_session_reset {
         let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
         assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
     }
+
+    #[test]
+    fn voice_live_draft_streams_rolls_back_and_never_duplicates() {
+        use super::{State, apply_live_voice_transcription, apply_voice_live_draft, restore_voice_draft_base};
+        // 1. Streaming into an empty input box moves cursor to end.
+        let mut state = State::default();
+        let mut base = Some(state.draft.clone());
+        apply_voice_live_draft(&mut state, base.as_deref(), "你好");
+        assert_eq!(state.draft, "你好");
+        assert_eq!(state.cursor, "你好".len());
+        apply_voice_live_draft(&mut state, base.as_deref(), "你好 世界");
+        assert_eq!(state.draft, "你好 世界");
+        assert_eq!(state.cursor, "你好 世界".len());
+
+        // 2. Finalization restores base before inserting final text: ZERO duplicate text.
+        restore_voice_draft_base(&mut state, &mut base);
+        assert!(base.is_none());
+        assert_eq!(state.draft, "");
+        let res = crate::voice::TranscriptionResult {
+            text: "你好，世界。".into(),
+            raw_text: "你好 世界".into(),
+            detected_language: "zh".into(),
+            backend_used: "daemon:sensevoice-small".into(),
+            audio_ms: 1200,
+            stt_ms: 140,
+            polished: true,
+            notice: None,
+        };
+        apply_live_voice_transcription(&mut state, &res, "✓");
+        assert_eq!(state.draft, "你好，世界。");
+
+        // 3. Existing draft prefix is preserved with clean spacing and restored on cancel.
+        state.fill_draft("请帮我检查".into());
+        let mut base = Some(state.draft.clone());
+        apply_voice_live_draft(&mut state, base.as_deref(), "Cargo.toml 依赖");
+        assert_eq!(state.draft, "请帮我检查 Cargo.toml 依赖");
+        assert_eq!(state.cursor, state.draft.len());
+        // Cancel rolls back cleanly without polluting the prompt.
+        restore_voice_draft_base(&mut state, &mut base);
+        assert!(base.is_none());
+        assert_eq!(state.draft, "请帮我检查");
+        assert_eq!(state.cursor, "请帮我检查".len());
+
+        // 4. Existing draft ending with newline or space does not add a double space.
+        state.fill_draft("第一行\n".into());
+        let mut base = Some(state.draft.clone());
+        apply_voice_live_draft(&mut state, base.as_deref(), "第二行");
+        assert_eq!(state.draft, "第一行\n第二行");
+        restore_voice_draft_base(&mut state, &mut base);
+        apply_live_voice_transcription(&mut state, &res, "✓");
+        assert_eq!(state.draft, "第一行\n你好，世界。");
+    }
 }
 
 #[cfg(test)]
@@ -9458,6 +9533,36 @@ fn insert_voice_completion_text(state: &mut State, text: &str) {
     state.insert_voice_completion(text);
 }
 
+/// Streams recognized partial speech directly into `state.draft` ("边输入边识别")
+/// while preserving any pre-existing draft text captured in `base`.
+fn apply_voice_live_draft(state: &mut State, base: Option<&str>, partial: &str) {
+    let prefix = base.unwrap_or("");
+    let live = partial.trim();
+    state.draft = if live.is_empty() {
+        prefix.to_owned()
+    } else if prefix.is_empty() {
+        live.to_owned()
+    } else if prefix.ends_with([' ', '\n']) {
+        format!("{prefix}{live}")
+    } else {
+        format!("{prefix} {live}")
+    };
+    state.cursor = state.draft.len();
+    state.completed = false;
+    state.dismissed = false;
+    state.history_at = None;
+}
+
+/// Restores `state.draft` back to the pre-recording draft captured in `base`
+/// (on cancellation, or right before inserting finalized transcription text so
+/// live preview and final transcript can never duplicate).
+fn restore_voice_draft_base(state: &mut State, base: &mut Option<String>) {
+    if let Some(saved) = base.take() {
+        state.draft = saved;
+        state.cursor = state.draft.len();
+    }
+}
+
 /// `incomplete` marks a transcript with clauses that could not be recognized:
 /// it is inserted for the user to read and confirm, never sent on its own.
 const VOICE_ECHO_GUARD_MS: u64 = 450;
@@ -9729,14 +9834,40 @@ fn handle_voice_local<W: Write>(
     let (sub, rest) = split(arg);
     let sub_low = sub.to_ascii_lowercase();
     let mut cfg = crate::voice::VoiceConfig::load();
+    let start_recording = |out: &mut Screen<W>,
+                           voice_rec: &mut Option<crate::voice::LiveRecorder>,
+                           voice_tick: &mut usize,
+                           cfg: &crate::voice::VoiceConfig|
+     -> Result<()> {
+        crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
+        match crate::voice::LiveRecorder::start(cfg) {
+            Ok(rec) => {
+                *voice_tick = 0;
+                line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 实时字幕：{} · 模式：{}）——{}按 Enter 结束（Esc 取消）。",
+                    rec.backend(),
+                    if cfg.source.eq_ignore_ascii_case("external") { format!("外部({})", cfg.external_profile) } else { format!("本地({})", crate::voice::preferred_native_model_id(cfg)) },
+                    cfg.lang_badge(),
+                    if cfg.streaming_subtitles { "开" } else { "关" },
+                    if cfg.autosend && active_model.is_some() { "自动发送" } else { "填入输入框" },
+                    if cfg.vad_auto_stop { "说完停顿自动结束，或" } else { "" }
+                ))?;
+                *voice_rec = Some(rec);
+            }
+            Err(e) => failure(out, &e.to_string())?,
+        }
+        Ok(())
+    };
     match sub_low.as_str() {
         "" => {
             if voice_rec.is_some() {
                 // Already recording: maintain the active recording (Enter finishes, Esc cancels).
-            } else {
-                // Pending transcription does not block choosing a different voice config;
-                // opening the picker leaves the active transcription running.
+            } else if voice_stt.is_some() || !voice_capture_ready(&cfg, active_model.as_ref()) {
+                // Pending transcription or model not installed yet: show setup/config without
+                // interrupting an active transcription.
                 show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
+            } else {
+                // Built-in SenseVoice-Small is ready: bare `/voice` starts recording directly.
+                start_recording(out, voice_rec, voice_tick, &cfg)?;
             }
         }
         "record" => {
@@ -9745,39 +9876,19 @@ fn handle_voice_local<W: Write>(
             } else if voice_stt.is_some() {
                 line(out, "语音正在识别中，请稍候或按 Esc 取消。")?;
             } else if !voice_capture_ready(&cfg, active_model.as_ref()) {
-                // The built-in model picker configures the native local route; an
-                // external, multimodal or legacy-engine config that is not ready is
-                // reported, not switched behind the user's back.
-                // A config that still points at a legacy HTTP STT endpoint is
-                // reported as such; only the built-in native route opens the picker.
                 if cfg.local_http_url.trim().is_empty() {
                     show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
                 } else {
                     line(
                         out,
                         &format!(
-                            "语音未就绪：{}。/voice 查看配置，或 /voice setup 切换到内置离线模型。",
+                            "语音未就绪：{}。/voice config 查看配置，或 /voice setup 切换到内置离线模型。",
                             voice_config_summary(&cfg)
                         ),
                     )?;
                 }
             } else {
-                crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
-                match crate::voice::LiveRecorder::start(&cfg) {
-                    Ok(rec) => {
-                        *voice_tick = 0;
-                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 实时字幕：{} · 模式：{}）——{}按 Enter 结束（Esc 取消）。",
-                            rec.backend(),
-                            if cfg.source.eq_ignore_ascii_case("external") { format!("外部({})", cfg.external_profile) } else { format!("本地({})", crate::voice::preferred_native_model_id(&cfg)) },
-                            cfg.lang_badge(),
-                            if cfg.streaming_subtitles { "开" } else { "关" },
-                            if cfg.autosend && active_model.is_some() { "自动发送" } else { "填入输入框" },
-                            if cfg.vad_auto_stop { "说完停顿自动结束，或" } else { "" }
-                        ))?;
-                        *voice_rec = Some(rec);
-                    }
-                    Err(e) => failure(out, &e.to_string())?,
-                }
+                start_recording(out, voice_rec, voice_tick, &cfg)?;
             }
         }
         "live" => {
@@ -9907,7 +10018,10 @@ fn handle_voice_local<W: Write>(
             }
         }
         "setup" | "install" | "model" | "models" | "use-local" => {
-            // One built-in model: ensure it is installed, report status. No picker.
+            // One built-in model: clean legacy voice assets, ensure SenseVoice-Small is installed.
+            if let Ok(root) = crate::voice::voice_data_dir_checked() {
+                let _ = crate::voice::cleanup_legacy_voice_assets_in(&root);
+            }
             let pending_id = voice_install.pending().map(str::to_owned);
             let ready = voice_native_ready(crate::voice::BUILTIN_MODEL_ID);
             if ready {
@@ -10045,7 +10159,19 @@ fn handle_voice_local<W: Write>(
                 _ => line(out, "用法：/voice glossary [list | add 词1,词2 | clear]")?,
             }
         }
-        "config" | "status" | "doctor" => {
+        "config" => {
+            if color {
+                show_voice_config(out, state, &cfg, voice_install.pending(), true)?;
+            } else {
+                line(out, &format!("语音配置：当前 {}", voice_config_summary(&cfg)))?;
+                if let Some(id) = voice_install.pending() {
+                    line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
+                }
+                line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
+                line(out, voice_usage())?;
+            }
+        }
+        "status" | "doctor" => {
             line(out, &format!("语音配置：当前 {}", voice_config_summary(&cfg)))?;
             if let Some(id) = voice_install.pending() {
                 line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
@@ -21077,7 +21203,7 @@ mod display_torture {
         let runtime_root = if cfg!(windows) {
             voice_dir.join("runtime/sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts")
         } else {
-            voice_dir.join("runtime/sherpa-onnx-fixture")
+            voice_dir.join("runtime/sherpa-onnx-v2.0.4-fixture")
         };
         let runtime_bin = runtime_root.join("bin");
         let runtime_lib = runtime_root.join("lib");
@@ -21449,23 +21575,19 @@ mod display_torture {
             // V3 rewrites legacy external routes on load; start from the normalized file.
             let _ = VoiceConfig::load();
             let before = std::fs::read(&config).ok();
+            // When SenseVoice-Small is already installed, bare `/voice` goes directly to recording
+            // (no picker opened, no download triggered); `/voice config` and `/voice status` display config.
             let mut state = State { live: true, ..Default::default() };
             let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
-            assert!(!recording && !downloading, "{name}: bare /voice neither records nor downloads");
-            let picker = state.picker.as_ref().expect("bare /voice opens the config picker");
-            assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"), "{name}");
-            assert_eq!(picker.items[0].key, format!("setup {}", crate::voice::BUILTIN_MODEL_ID), "{name}");
-            assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"), "{name}");
-            assert_eq!(picker.items.len(), 1, "{name}: V3 offers exactly the built-in model");
-            assert!(picker.items.iter().any(|c| c.key == format!("setup {}", crate::voice::BUILTIN_MODEL_ID)), "{name}");
-            assert!(!picker.items.iter().any(|c| c.key.contains("use-external")), "{name}: no external entry");
+            assert!(!recording && !downloading, "{name}: bare /voice neither records nor downloads without a capture backend");
+            assert!(state.picker.is_none(), "{name}: ready bare /voice starts capture directly instead of opening picker");
             assert_eq!(std::fs::read(&config).ok(), before, "{name}: config untouched");
 
-            let mut plain = State { live: true, ..Default::default() };
-            let (text, recording, downloading) = terminal53_voice_call("", false, &mut plain, &handle)?;
-            assert!(!recording && !downloading && plain.picker.is_none(), "{name}");
-            assert!(text.contains("sensevoice-small"), "{name}: {text}");
-            assert!(text.contains("内置离线语音模型（固定一个，无需选择）") && !text.contains("use-external") && !text.contains("外部语音模型（来自 /connect）"), "{name}: {text}");
+            let mut cfg_view = State { live: true, ..Default::default() };
+            let (text, recording, downloading) = terminal53_voice_call("config", false, &mut cfg_view, &handle)?;
+            assert!(!recording && !downloading && cfg_view.picker.is_none(), "{name}");
+            assert!(text.contains("sensevoice-small") && text.contains("语音配置"), "{name}: {text}");
+            assert!(!text.contains("use-external") && !text.contains("外部语音模型（来自 /connect）"), "{name}: {text}");
             let mut snapshot = State { snapshot: true, ..Default::default() };
             let (text, recording, downloading) = terminal53_voice_call("", true, &mut snapshot, &handle)?;
             assert!(!recording && !downloading && snapshot.picker.is_none(), "{name}: snapshot");
@@ -22061,7 +22183,7 @@ mod display_torture {
         assert_eq!(std::fs::read(&config)?, before, "config untouched");
         let saved = VoiceConfig::load();
         assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"));
-        assert!(saved.external_profile.is_empty() && saved.model.is_empty());
+        assert!(saved.external_profile.is_empty() && saved.model == crate::voice::BUILTIN_MODEL_ID);
 
         // The user aborts the download with Esc; nothing is published and no staging is left.
         install.cancel();
@@ -22635,7 +22757,7 @@ mod display_torture {
             let mut state = State { live: true, ..Default::default() };
             let mut install = VoiceInstall::default();
             let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
-            assert!(state.picker.is_none(), "no picker for a legacy-only config: {text}");
+            assert!(state.picker.is_some(), "migrated legacy config opens built-in setup picker when unready: {text}");
             // Feeding PCM through the public API must fail (no native assets) without
             // touching the loopback HTTP endpoint.
             let sr = 16_000usize;
@@ -23110,7 +23232,7 @@ mod display_torture {
         {
             terminal53_install_voice_fixture("sensevoice-small")?;
             let voice_dir = crate::voice::voice_data_dir();
-            let runtime_root = voice_dir.join("runtime/sherpa-onnx-fixture");
+            let runtime_root = voice_dir.join("runtime/sherpa-onnx-v2.0.4-fixture");
             let exe = runtime_root.join("bin/sherpa-onnx-offline");
             std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' '{\"text\":\"AUTO-NATIVE-OK\",\"lang\":\"en\"}'\n")?;
             {
@@ -23233,7 +23355,11 @@ mod display_torture {
             voice_native_ready("sensevoice-small"),
             "explicit /voice <audio-path> must provision the native model in auto"
         );
-        assert_eq!(std::fs::read(&config)?, saved, "audio path provisioning leaves the voice config untouched");
+        let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
+        let before_cfg: VoiceConfig = serde_json::from_slice(&saved)?;
+        assert_eq!(after.source, before_cfg.source);
+        assert_eq!(after.native_model, crate::voice::BUILTIN_MODEL_ID);
+        assert_eq!(after.local_engine, "native");
         let voice_dir = crate::voice::voice_data_dir();
         assert!(
             voice_staging(&voice_dir).is_empty(),
@@ -23353,7 +23479,10 @@ mod display_torture {
         assert!(!voice_native_ready("sensevoice-small"), "nothing was provisioned");
         assert!(crate::voice::sherpa_bin_path().is_none());
         assert!(voice_staging(&crate::voice::voice_data_dir()).is_empty());
-        assert_eq!(std::fs::read(&config)?, saved, "config left untouched");
+        let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
+        let _ = saved;
+        assert!(after.local_http_url.is_empty(), "legacy HTTP URL is cleared on migration");
+        assert_eq!(after.local_engine, "native", "legacy engine is migrated to native");
         server.abort();
         rt.shutdown_background();
         Ok(())
@@ -23398,7 +23527,7 @@ mod display_torture {
         cfg.save()?;
         terminal53_install_voice_fixture("sensevoice-small")?;
         let voice_dir = crate::voice::voice_data_dir();
-        let runtime_dir = voice_dir.join("runtime/sherpa-onnx-fixture");
+        let runtime_dir = voice_dir.join("runtime/sherpa-onnx-v2.0.4-fixture");
         let ws = runtime_dir.join("bin/sherpa-onnx-offline-websocket-server");
         let script = format!(
             "#!/bin/sh\nrm -rf '{}' '{}'\nexit 1\n",
@@ -23486,7 +23615,7 @@ mod display_torture {
         // with the native assets installed); the file reflects the migration.
         let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
         assert_ne!(std::fs::read(&config)?, before, "the legacy fields are migrated on load");
-        assert_eq!(after.local_engine, "auto", "the legacy engine becomes the default");
+        assert_eq!(after.local_engine, "native", "the legacy engine becomes native");
         assert!(after.local_model_path.is_empty(), "the whisper.cpp model path is dropped");
         assert_eq!(after.source, "local", "the rest of the config is untouched");
         let sr = 16_000usize;
@@ -23783,10 +23912,10 @@ mod display_torture {
             &mut tick,
             &mut install,
             false,
-            "",
+            "config",
             true,
         )?;
-        assert!(live.picker.is_some(), "bare /voice reopens the picker after cancellation");
+        assert!(live.picker.is_some(), "/voice config reopens the picker after cancellation");
         let (command, _) = terminal53_dispatch_voice_picker(
             &mut live,
             "setup sensevoice-small",
@@ -23835,7 +23964,7 @@ mod display_torture {
             &mut tick,
             &mut install,
             false,
-            "",
+            "config",
             true,
         )?;
         assert!(preview.picker.is_some());

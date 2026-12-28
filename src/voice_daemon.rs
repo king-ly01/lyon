@@ -361,20 +361,15 @@ fn spawn_daemon_child(mut cmd: Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
-    let model_id = voice::preferred_native_model_id(cfg).to_owned();
-    let spec = voice::find_native_spec(&model_id)
-        .ok_or_else(|| format!("未知原生语音模型：{model_id}"))?;
-    let (bin, lib) = sherpa_ws_server_path()
-        .ok_or("未找到 sherpa-onnx-offline-websocket-server，将回退至单次进程模式")?;
-    let model_dir = voice::native_model_dir(&model_id)
-        .ok_or_else(|| format!("本地原生语音模型 {model_id} 尚未安装"))?;
-
-    let port = allocate_loopback_port()?;
-    let lang = normalized_server_lang(cfg);
-    let log = daemon_log()?;
-
-    let mut cmd = Command::new(&bin);
+fn build_ws_server_command(
+    bin: &Path,
+    lib: &Path,
+    port: u16,
+    threads: usize,
+    model_dir: &Path,
+    lang: &str,
+) -> Result<Command> {
+    let mut cmd = Command::new(bin);
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -406,41 +401,50 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
         }
     }
 
+    // Note: sherpa-onnx-offline-websocket-server v2.0.4 does NOT accept `--address`;
+    // passing it exits immediately with `Invalid option --address=127.0.0.1`.
+    let null_log = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.arg(format!("--port={port}"))
+        .arg(format!("--num-threads={threads}"))
+        .arg("--num-work-threads=2")
+        .arg("--max-batch-size=2")
+        .arg(format!("--log-file={null_log}"));
+
+    let model_file =
+        voice::sense_voice_model_file(model_dir).ok_or("未找到 SenseVoice 模型文件")?;
+    let tokens_file =
+        voice::sense_voice_tokens_file(model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
+    let sv_lang = match lang {
+        "zh" | "en" | "ja" | "ko" | "yue" => lang,
+        _ => "auto",
+    };
+    cmd.arg(format!("--sense-voice-model={}", model_file.display()))
+        .arg(format!("--tokens={}", tokens_file.display()))
+        .arg(format!("--sense-voice-language={sv_lang}"))
+        .arg("--sense-voice-use-itn=true");
+    Ok(cmd)
+}
+
+fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
+    let model_id = voice::preferred_native_model_id(cfg).to_owned();
+    let spec = voice::find_native_spec(&model_id)
+        .ok_or_else(|| format!("未知原生语音模型：{model_id}"))?;
+    if spec.kind != "sensevoice" {
+        return Err(format!("仅支持内置 SenseVoice 原生语音模型，不支持：{model_id}").into());
+    }
+    let (bin, lib) = sherpa_ws_server_path()
+        .ok_or("未找到 sherpa-onnx-offline-websocket-server，将回退至单次进程模式")?;
+    let model_dir = voice::native_model_dir(&model_id)
+        .ok_or_else(|| format!("本地原生语音模型 {model_id} 尚未安装"))?;
+
+    let port = allocate_loopback_port()?;
+    let lang = normalized_server_lang(cfg);
+    let log = daemon_log()?;
+
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
-    cmd.arg(format!("--address={LOOPBACK}"))
-        .arg(format!("--port={port}"))
-        .arg(format!("--num-threads={threads}"))
-        .arg("--num-work-threads=2")
-        .arg("--max-batch-size=2");
-
-    if spec.kind == "sensevoice" {
-        let model_file =
-            voice::sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
-        let tokens_file =
-            voice::sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
-        let sv_lang = match lang.as_str() {
-            "zh" | "en" | "ja" | "ko" | "yue" => lang.as_str(),
-            _ => "auto",
-        };
-        cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-            .arg(format!("--tokens={}", tokens_file.display()))
-            .arg(format!("--sense-voice-language={sv_lang}"))
-            .arg("--sense-voice-use-itn=true");
-    } else {
-        let (enc, dec, tok) = voice::whisper_model_files(&model_dir)
-            .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?;
-        cmd.arg(format!("--whisper-encoder={}", enc.display()))
-            .arg(format!("--whisper-decoder={}", dec.display()))
-            .arg(format!("--tokens={}", tok.display()));
-        if lang != "auto" {
-            cmd.arg(format!("--whisper-language={lang}"));
-        }
-        if cfg.translate_to.trim().eq_ignore_ascii_case("en") {
-            cmd.arg("--whisper-task=translate");
-        }
-    }
+    let mut cmd = build_ws_server_command(&bin, &lib, port, threads, &model_dir, &lang)?;
 
     // The daemon never opens the log by pathname: the descriptor validated by
     // `daemon_log` (type, owner, mode) is inherited as its stdout/stderr, so a
@@ -1494,6 +1498,52 @@ mod tests {
         assert_eq!(text, "hello world");
         assert_eq!(lang, "");
         assert_eq!(label, "daemon:m");
+    }
+
+    #[test]
+    fn ws_server_command_omits_unsupported_address_and_uses_sensevoice() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-ws-cmd-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.int8.onnx"), b"fake-int8").unwrap();
+        std::fs::write(dir.join("tokens.txt"), b"fake-tokens").unwrap();
+
+        let cmd = build_ws_server_command(
+            Path::new("/usr/local/bin/sherpa-onnx-offline-websocket-server"),
+            Path::new("/nonexistent/lib"),
+            18421,
+            2,
+            &dir,
+            "zh",
+        )
+        .expect("sensevoice command builds");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !args.iter().any(|a| a.starts_with("--address")),
+            "sherpa-onnx-offline-websocket-server v2.0.4 rejects --address: {args:?}"
+        );
+        assert!(args.contains(&"--port=18421".to_owned()), "{args:?}");
+        assert!(
+            args.iter().any(|a| a.starts_with("--sense-voice-model=") && a.ends_with("model.int8.onnx")),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a.starts_with("--tokens=") && a.ends_with("tokens.txt")),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--sense-voice-language=zh".to_owned()), "{args:?}");
+        assert!(args.contains(&"--sense-voice-use-itn=true".to_owned()), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.contains("whisper")),
+            "daemon must never spawn whisper flags: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

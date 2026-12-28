@@ -300,6 +300,52 @@ fetch_verified() {
 
 # Installs the built-in offline voice model and runtime unless --skip-voice was given.
 # Voice is an add-on: a failure is reported, not fatal, so the CLI itself is kept.
+# Removes legacy voice models inside $1 (anything other than sensevoice-small /
+# $SENSEVOICE_DIR), never following symlinks.
+cleanup_legacy_voice_models_dir() {
+    _clm_dir=$1
+    [ -d "$_clm_dir" ] && [ ! -L "$_clm_dir" ] || return 0
+    for _clm_entry in "$_clm_dir"/* "$_clm_dir"/.*; do
+        [ -e "$_clm_entry" ] || [ -L "$_clm_entry" ] || continue
+        _clm_name=${_clm_entry##*/}
+        case "$_clm_name" in
+            .|..|sensevoice-small|"$SENSEVOICE_DIR") continue ;;
+        esac
+        [ ! -L "$_clm_entry" ] || continue
+        rm -rf "$_clm_entry" 2>/dev/null || true
+    done
+}
+
+# Cleans obsolete voice models (whisper-*, paraformer-*, stale staging/downloads),
+# obsolete runtimes (anything without v2.0.4), and legacy cache/config voice model
+# dirs on every install/upgrade. Never follows symlinks.
+cleanup_legacy_voice_models() {
+    _cl_root=$1
+    [ -d "$_cl_root" ] && [ ! -L "$_cl_root" ] || return 0
+    cleanup_legacy_voice_models_dir "$_cl_root/models"
+    if [ -d "$_cl_root/runtime" ] && [ ! -L "$_cl_root/runtime" ]; then
+        for _cl_entry in "$_cl_root/runtime"/* "$_cl_root/runtime"/.*; do
+            [ -e "$_cl_entry" ] || [ -L "$_cl_entry" ] || continue
+            _cl_name=${_cl_entry##*/}
+            case "$_cl_name" in
+                .|..|bin|lib|*v2.0.4*) continue ;;
+            esac
+            [ ! -L "$_cl_entry" ] || continue
+            rm -rf "$_cl_entry" 2>/dev/null || true
+        done
+    fi
+    if [ -n "${XDG_CACHE_HOME:-}" ]; then
+        cleanup_legacy_voice_models_dir "$XDG_CACHE_HOME/lyon/voice/models"
+    elif [ -n "${HOME:-}" ]; then
+        cleanup_legacy_voice_models_dir "$HOME/.cache/lyon/voice/models"
+    fi
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        cleanup_legacy_voice_models_dir "$XDG_CONFIG_HOME/lyon/voice/models"
+    elif [ -n "${HOME:-}" ]; then
+        cleanup_legacy_voice_models_dir "$HOME/.config/lyon/voice/models"
+    fi
+}
+
 install_voice() {
     if [ -n "${skip_voice:-}" ]; then
         [ -n "${dry_run:-}" ] && printf 'dry-run: would skip the voice bundle (--skip-voice)\n'
@@ -324,7 +370,8 @@ install_voice() {
         printf 'lyon: voice bundle not installed; /voice inside lyon will offer to download it\n' >&2
         return 0
     fi
-    if voice_model_complete "$_vd/models/$SENSEVOICE_DIR" && voice_runtime_complete "$_vd/runtime/$voice_runtime_dir"; then
+    if (voice_model_complete "$_vd/models/$SENSEVOICE_DIR" || voice_model_complete "$_vd/models/sensevoice-small") && voice_runtime_complete "$_vd/runtime/$voice_runtime_dir"; then
+        cleanup_legacy_voice_models "$_vd"
         printf 'Voice model already installed (%s)\n' "$_vd"
         return 0
     fi
@@ -337,6 +384,7 @@ install_voice() {
     fetch_verified "$SENSEVOICE_ARCHIVE" "$SHERPA_MODELS" "$SENSEVOICE_SHA256" "$_vd/models" "$SENSEVOICE_DIR" model || _iv_rc=$?
     fetch_verified "$voice_runtime" "$SHERPA_RELEASE" "$voice_runtime_sha256" "$_vd/runtime" "$voice_runtime_dir" runtime || _iv_rc=$?
     if [ "$_iv_rc" -eq 0 ]; then
+        cleanup_legacy_voice_models "$_vd"
         printf 'Installed offline voice model (sensevoice-small int8 + sherpa-onnx v2.0.4) under %s\n' "$_vd"
     else
         printf 'lyon: voice bundle not installed; /voice inside lyon will offer to download it\n' >&2

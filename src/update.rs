@@ -228,7 +228,11 @@ pub async fn check() -> Result<Status> {
 /// Installs the newest release over the running executable; the message for the user.
 pub async fn install_latest() -> Result<String> {
     let exe = std::env::current_exe().map_err(|_| crate::t!("无法确定程序路径"))?;
-    run(client(true)?, true, RELEASES, &exe, true).await
+    let report = run(client(true)?, true, RELEASES, &exe, true).await?;
+    // Upgrade path: clean legacy voice models/runtimes and migrate legacy voice.json.
+    crate::voice::cleanup_legacy_voice_assets_all();
+    let _ = crate::voice::VoiceConfig::load();
+    Ok(report)
 }
 
 /// Removes the updater-created backup that replacing a running Windows executable leaves
@@ -875,6 +879,8 @@ pub fn install_with_voice(dir: &Path, skip_voice: bool) -> Result<String> {
 /// panics, so when a runtime is entered the installer runs on a private OS
 /// thread with its own runtime; otherwise on a private runtime right here.
 fn voice_installer() -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+    crate::voice::cleanup_legacy_voice_assets_all();
+    let _ = crate::voice::VoiceConfig::load();
     run_voice_installer(crate::voice::install_builtin_voice)
 }
 
