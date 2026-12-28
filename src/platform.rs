@@ -1059,7 +1059,7 @@ fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
 }
 
 /// The root of the file system holding the absolute `path`, and the components below it.
-fn root_and_parts(path: &Path) -> Result<(Dir, Vec<&str>)> {
+pub(crate) fn root_and_parts(path: &Path) -> Result<(Dir, Vec<&str>)> {
     #[cfg(unix)]
     {
         Ok((root_dir()?, absolute(path)?))
@@ -1445,22 +1445,39 @@ pub fn system_proxy_url() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn linux_system_proxy() -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    if !["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"].iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())) { return None; }
+    // One budget for all seven lookups. Never wait for EOF from inherited pipes.
+    let deadline = Instant::now() + Duration::from_millis(350);
     let read = |schema: &str, key: &str| -> Option<String> {
-        let out = std::process::Command::new("gsettings")
-            .args(["get", schema, key])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+        if Instant::now() >= deadline { return None; }
+        let mut child = std::process::Command::new("gsettings")
+            .args(["get", schema, key]).process_group(0)
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped()).spawn().ok()?;
+        let mut pipe = child.stdout.take()?;
+        let stop = |child: &mut std::process::Child| {
+            if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        if rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).is_err() { stop(&mut child); return None; }
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return None,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(4)),
+                _ => { stop(&mut child); return None; }
+            }
         }
-        Some(
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .trim_matches('\'')
-                .to_owned(),
-        )
+        let mut text = String::new();
+        std::io::Read::by_ref(&mut pipe).take(4097).read_to_string(&mut text).ok()?;
+        (text.len() <= 4096).then(|| text.trim().trim_matches('\'').to_owned())
     };
     if read("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
         return None;
@@ -1473,6 +1490,10 @@ fn linux_system_proxy() -> Option<String> {
         let host = read(sub, "host").unwrap_or_default();
         let port: u16 = read(sub, "port").and_then(|p| p.parse().ok()).unwrap_or(0);
         if !host.is_empty() && !host.chars().any(char::is_control) && port > 0 {
+            let host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                format!("[{ip}]")
+            } else if host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) { host }
+            else { continue };
             return Some(format!("{scheme}://{host}:{port}"));
         }
     }
@@ -1589,6 +1610,7 @@ pub fn config_root() -> Result<PathBuf> {
             Some(path) if path.is_absolute() => path,
             Some(_) => return Err("XDG_CONFIG_HOME must be absolute".into()),
             None => home()
+                .filter(|home| home.is_absolute())
                 .map(|home| home.join(".config"))
                 .ok_or("HOME or XDG_CONFIG_HOME is required for profiles")?,
         };
@@ -1599,7 +1621,11 @@ pub fn config_root() -> Result<PathBuf> {
         let root = std::env::var_os("APPDATA")
             .filter(|value| !value.is_empty())
             .ok_or("APPDATA is required for profiles")?;
-        Ok(PathBuf::from(root).join("lyon-rust"))
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err("APPDATA must be absolute".into());
+        }
+        Ok(root.join("lyon-rust"))
     }
 }
 
@@ -1622,7 +1648,11 @@ pub fn data_root() -> Result<PathBuf> {
         let root = std::env::var_os("LOCALAPPDATA")
             .filter(|value| !value.is_empty())
             .ok_or("请指定 --store")?;
-        Ok(PathBuf::from(root).join("lyon-rust"))
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err("APPDATA must be absolute".into());
+        }
+        Ok(root.join("lyon-rust"))
     }
 }
 

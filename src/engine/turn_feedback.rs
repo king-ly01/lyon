@@ -102,19 +102,31 @@ pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
     }
     let mut paths = BTreeSet::new();
     let mut spills = BTreeMap::new();
-    let mut error = String::new();
+    let mut failures = BTreeMap::new();
     for (i, message) in messages.iter().enumerate() {
         let Some(calls) = message["tool_calls"].as_array() else {
             continue;
         };
-        for (j, call) in calls.iter().enumerate() {
-            let Some(out) = messages
-                .get(i + j + 1)
-                .filter(|o| o["tool_call_id"] == call["id"])
-            else {
+        // Correlate only within this tool block. Ambiguous IDs have no safe result.
+        let mut by_id = BTreeMap::new();
+        for call in calls {
+            if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                by_id.entry(id).and_modify(|v| *v = None).or_insert(Some(call));
+            }
+        }
+        let results = messages[i + 1..].iter().take_while(|o| o["role"] == "tool");
+        let mut seen = BTreeSet::new();
+        for out in results.clone() {
+            if let Some(id) = out["tool_call_id"].as_str() && !seen.insert(id) {
+                by_id.remove(id);
+            }
+        }
+        for (j, out) in results.enumerate() {
+            let Some(call) = out["tool_call_id"].as_str().and_then(|id| by_id.get(id)).copied().flatten() else {
                 continue;
             };
             let name = call["function"]["name"].as_str().unwrap_or_default();
+            let key = (name, call["function"]["arguments"].as_str().unwrap_or_default());
             let text = out["content"].as_str().unwrap_or_default();
             if matches!(name, "read_file" | "grep_search" | "shell") {
                 for line in text
@@ -145,6 +157,9 @@ pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
                 || text.starts_with("permission denied")
                 || shell.as_ref().is_some_and(|v| v["status"] != 0)
             {
+                static ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"(?i)\b(error|fail(?:ed|ure)?|panic|traceback|assertion|exception|fatal)\b").unwrap()
+                });
                 let diagnostic = shell
                     .as_ref()
                     .and_then(|v| {
@@ -159,16 +174,27 @@ pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
                             .and_then(|_| text.split_once('\n').map(|(_, body)| body))
                     })
                     .unwrap_or(text);
-                static ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                    regex::Regex::new(r"(?i)\b(error|fail(?:ed|ure)?|panic|traceback|assertion|exception|fatal)\b").unwrap()
-                });
-                let first = diagnostic
-                    .lines()
-                    .find(|line| ERROR.is_match(line))
+                // An error line on either stream outranks a non-error line on the preferred one.
+                let first = shell
+                    .as_ref()
+                    .and_then(|v| {
+                        ["stderr", "stdout"]
+                            .into_iter()
+                            .filter_map(|k| v[k].as_str())
+                            .flat_map(str::lines)
+                            .find(|line| ERROR.is_match(line))
+                    })
+                    .or_else(|| diagnostic.lines().find(|line| ERROR.is_match(line)))
                     .or_else(|| diagnostic.lines().find(|l| !l.trim().is_empty()))
                     .unwrap_or(text);
-                error = format!("{name}: {}", clip(&crate::store::redact_output(first), 320));
-            } else if WRITE_TOOLS.contains(&name)
+                let error = format!("{name}: {}", clip(&crate::store::redact_output(first), 320));
+                failures.insert(key, (i + j, error));
+                continue;
+            }
+            if name != "shell" || shell.as_ref().is_some_and(|v| v["status"] == 0) {
+                failures.remove(&key);
+            }
+            if WRITE_TOOLS.contains(&name)
                 && (text.starts_with("File ") || text.starts_with("Patch applied"))
             {
                 let args = Call::parse(call["function"]["arguments"].as_str().unwrap_or_default());
@@ -179,8 +205,118 @@ pub(super) fn fallback_sections(messages: &[Value]) -> Vec<String> {
     lines.push(FALLBACK_HEADERS[1].into());
     lines.extend(paths);
     lines.push(FALLBACK_HEADERS[2].into());
-    lines.push(error);
+    lines.push(failures.into_values().max_by_key(|(at, _)| *at).map(|(_, e)| e).unwrap_or_default());
     lines.push(FALLBACK_HEADERS[3].into());
     lines.extend(spills.into_values());
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_history(stderr: &str, stdout: &str) -> Vec<Value> {
+        vec![
+            json!({"role":"user","content":"build it"}),
+            json!({"role":"assistant","tool_calls":[{"id":"e","type":"function","function":{
+                "name":"shell","arguments":"{\"command\":\"cargo build\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"e",
+                "content":json!({"status":1,"stderr":stderr,"stdout":stdout}).to_string()}),
+        ]
+    }
+
+    fn last_error(sections: &[String]) -> &str {
+        sections
+            .iter()
+            .position(|l| l == "[last_error]")
+            .and_then(|i| sections.get(i + 1))
+            .map(String::as_str)
+            .unwrap()
+    }
+
+    #[test]
+    fn tri50_last_error_keeps_stdout_error_over_stderr_warning() {
+        let sections = fallback_sections(&shell_history("warning: deprecated", "error: build failed"));
+        assert_eq!(last_error(&sections), "shell: error: build failed");
+    }
+
+    #[test]
+    fn tri50_last_error_still_prefers_stderr_when_both_streams_err() {
+        let sections = fallback_sections(&shell_history("error: linker failed", "error: noise"));
+        assert_eq!(last_error(&sections), "shell: error: linker failed");
+    }
+
+    #[test]
+    fn tri50_last_error_falls_back_to_first_non_empty_stream_without_error_line() {
+        let sections = fallback_sections(&shell_history("warning: deprecated", "cargo build\nfinished"));
+        assert_eq!(last_error(&sections), "shell: warning: deprecated");
+    }
+
+    fn write_history(name: &str, args: &str, content: &str) -> Vec<Value> {
+        vec![
+            json!({"role":"user","content":"write it"}),
+            json!({"role":"assistant","tool_calls":[{"id":"w","type":"function","function":{
+                "name":name,"arguments":args}}]}),
+            json!({"role":"tool","tool_call_id":"w","content":content}),
+        ]
+    }
+
+    fn modified_files(sections: &[String]) -> &[String] {
+        let start = sections
+            .iter()
+            .position(|l| l == "[modified_files]")
+            .unwrap()
+            + 1;
+        let end = sections[start..]
+            .iter()
+            .position(|l| l.starts_with('['))
+            .unwrap()
+            + start;
+        &sections[start..end]
+    }
+
+    #[test]
+    fn tri50_write_without_success_marker_not_counted_as_modified() {
+        let history = write_history("write_file", r#"{"path":"src/a.rs","content":"x"}"#, "");
+        assert!(modified_files(&fallback_sections(&history)).is_empty());
+    }
+
+    #[test]
+    fn tri50_confirmed_write_still_counted_as_modified() {
+        let history = write_history("write_file", r#"{"path":"src/a.rs","content":"x"}"#, "File written");
+        assert_eq!(modified_files(&fallback_sections(&history)), ["src/a.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod round46 {
+    use super::*;
+    fn call(id: &str, cmd: &str) -> Value {
+        json!({"id":id,"function":{"name":"shell","arguments":json!({"command":cmd}).to_string()}})
+    }
+    fn result(id: &str, status: i32) -> Value {
+        json!({"role":"tool","tool_call_id":id,"content":json!({"status":status,"stderr":"error: compile"}).to_string()})
+    }
+    fn error(messages: &[Value]) -> String {
+        let s = fallback_sections(messages);
+        s[s.iter().position(|x|x=="[last_error]").unwrap()+1].clone()
+    }
+    #[test]
+    fn reordered_and_ambiguous() {
+        let a = json!({"role":"assistant","tool_calls":[call("a","make"),call("b","ls")]});
+        assert_eq!(error(&[a.clone(),result("b",0),result("a",1)]),"shell: error: compile");
+        assert!(error(&[a.clone(),result("a",1),result("a",0)]).is_empty());
+        assert!(error(&[a.clone(),json!({"role":"user"}),result("a",1)]).is_empty());
+        assert!(error(&[json!({"role":"assistant","tool_calls":[call("","make")]}),result("",1)]).is_empty());
+        assert!(error(&[json!({"role":"assistant","tool_calls":[call("a","make"),call("a","ls")]}),result("a",1)]).is_empty());
+    }
+    #[test]
+    fn resolved_retry_only() {
+        let a = json!({"role":"assistant","tool_calls":[call("a","make")]});
+        let b = json!({"role":"assistant","tool_calls":[call("b","ls")]});
+        let mut h=vec![a.clone(),result("a",1),b,result("b",0)];
+        assert!(error(&h).contains("compile"));
+        h.extend([a,result("a",0)]);
+        assert!(error(&h).is_empty());
+    }
 }

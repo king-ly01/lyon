@@ -192,7 +192,7 @@ def run(root, server):
         send('/thinking off')
         wait('thinking off')
         send('hidden')
-        wait('▸ 思考过程 · ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
+        wait('▸ 思考 · ', 'FINAL_OK', '就绪', absent=['先检查', '最后让子任务', '准备运行'])
         send('deny')
         wait('需要授权')
         tm('send-keys', 'n')

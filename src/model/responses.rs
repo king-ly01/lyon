@@ -116,11 +116,43 @@ fn index(value: &Value, field: &str) -> Result<usize> {
 }
 
 impl Decoder<'_> {
+    // An item ID identifies a stream slot, not the call_id sent back to the model.
+    // Some providers omit it, but once supplied it cannot move to a different slot.
+    fn bind_tool_item(&mut self, output: usize, id: &Value) -> Result<()> {
+        if id.is_null() { return Ok(()); }
+        let id = id.as_str().filter(|s| !s.is_empty()).ok_or("invalid response tool item id")?;
+        if let Some(old) = self.response_tool_items.get(&output) {
+            if old != id { return Err("conflicting response tool item id".into()); }
+        } else {
+            if self.response_tool_items.values().any(|old| old == id) {
+                return Err("conflicting response tool index".into());
+            }
+            self.response_tool_items.insert(output, id.to_owned());
+        }
+        Ok(())
+    }
+
     pub(super) async fn response_event(&mut self, name: &str, event: &Value, tx: &Sender<Event>) -> Result<()> {
         if !event.is_object() || !event["error"].is_null() {
             return Err("model returned an error".into());
         }
         let kind = event["type"].as_str().unwrap_or(name);
+        // Sequence numbers are scoped to the whole response, not to event types.
+        // Keep only fingerprints; an older event outside the window fails closed.
+        if let Some(number) = event.get("sequence_number") {
+            use sha2::{Digest, Sha256};
+            let seq = number.as_u64().ok_or("invalid response sequence")?;
+            let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&(kind, event))?).into();
+            if let Some(old) = self.response_sequences.get(&seq) {
+                if old == &digest { return Ok(()); }
+                return Err("conflicting response sequence".into());
+            }
+            if self.response_sequences.last_key_value().is_some_and(|(&last, _)| seq < last) {
+                return Err("out of order response sequence".into());
+            }
+            if self.response_sequences.len() == 4096 { self.response_sequences.pop_first(); }
+            self.response_sequences.insert(seq, digest);
+        }
         let output = index(event, "output_index")?;
         match kind {
             "response.output_text.delta" | "response.output_text.done" => {
@@ -136,6 +168,12 @@ impl Decoder<'_> {
                 self.item(output, &event["item"], tx).await?;
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let output = if event.get("output_index").is_none() {
+                    self.response_tool_items.iter().find_map(|(&i, id)| {
+                        (event["item_id"].as_str() == Some(id.as_str())).then_some(i)
+                    }).unwrap_or(output)
+                } else { output };
+                self.bind_tool_item(output, &event["item_id"])?;
                 let call = self.calls.get_mut(&output).ok_or("missing response function call")?;
                 let arguments = &mut call["function"]["arguments"];
                 if kind.ends_with(".delta") {
@@ -197,6 +235,7 @@ impl Decoder<'_> {
             }
             Some("function_call") => {
                 self.progress(&Value::Null, true, tx).await?;
+                self.bind_tool_item(output, &item["id"])?;
                 let id = item["call_id"].as_str().ok_or("missing function call id")?;
                 let name = item["name"].as_str().ok_or("missing function name")?;
                 if !self.calls.contains_key(&output)
@@ -222,6 +261,15 @@ impl Decoder<'_> {
 
     pub(super) async fn completed(&mut self, response: &Value, tx: &Sender<Event>) -> Result<()> {
         check_status(response)?;
+        // item() checks the prefix, but only for parts present in the final snapshot.
+        for (&(output, part), range) in &self.text_parts {
+            let item = &response["output"][output];
+            if !range.is_empty()
+                && (item["type"] != "message" || item["content"][part]["type"] != "output_text")
+            {
+                return Err("unconfirmed response text".into());
+            }
+        }
         for &i in self.calls.keys() {
             let item = &response["output"][i];
             if item["type"] != "function_call" || !item["arguments"].is_string() {
@@ -234,7 +282,7 @@ impl Decoder<'_> {
                 self.item(i, item, tx).await?;
             }
         }
-        if self.content.is_empty() && self.calls.is_empty() {
+        if self.calls.is_empty() && self.content.trim().is_empty() {
             return Err("empty model response".into());
         }
         self.usage = Usage::from_value(&response["usage"]);

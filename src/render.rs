@@ -4,13 +4,46 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 pub fn clip(text:&str,width:usize)->&str {
- if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+ // Printable ASCII is one byte per cell.
+ if text.bytes().all(|b|(0x20..=0x7e).contains(&b)) {
      return &text[..width.min(text.len())];
  }
- let mut left=width;
- for (i,c) in text.grapheme_indices(true){
- let Some(n)=left.checked_sub(c.width()) else{return &text[..i]}; left=n;
- } text
+ // CSI and OSC 8 escape sequences take no cells, matching terminal measurement.
+ fn escape_len(s:&str)->Option<usize>{
+     let rest=s.as_bytes().strip_prefix(b"\x1b")?;
+     if let Some(csi)=rest.strip_prefix(b"[") {
+         return csi.iter().position(|b|(0x40..=0x7e).contains(b)).map(|i|i+3);
+     }
+     for (i,b) in rest.strip_prefix(b"]8;")?.iter().enumerate() {
+         match b {
+             7=>return Some(i+5),
+             27 if rest.get(i+4)==Some(&b'\\')=>return Some(i+6),
+             _=>(),
+         }
+     }
+     None
+ }
+ let mut used=0usize;
+ let mut offset=0usize;
+ while offset<text.len() {
+     let rest=&text[offset..];
+     if let Some(n)=escape_len(rest) { offset+=n; continue; }
+     let raw=rest.as_bytes();
+     let (bytes,cells)=match raw[0] {
+         b'\t'=>(1,8-used%8),
+         // A printable ASCII byte followed by another ASCII byte stands alone; one followed
+         // by a combining mark or VS16 suffix (keycap sequences) is part of a wider cluster.
+         b' '..=b'~' if raw.get(1).is_none_or(u8::is_ascii)=>(1,1),
+         _=>{
+             let cluster=rest.graphemes(true).next().unwrap();
+             (cluster.len(),cluster.width())
+         }
+     };
+     if used+cells>width { return &text[..offset]; }
+     used+=cells;
+     offset+=bytes;
+ }
+ text
 }
 pub fn styled(text:&str,style:&str,color:bool)->String{
  if color && !style.is_empty() && !text.is_empty(){format!("\x1b[{style}m{text}\x1b[0m")}else{text.to_owned()}
@@ -34,7 +67,9 @@ impl ColorTier {
     }
 
     fn from_env(ct: &str, term: &str) -> Self {
-        if matches!(ct, "truecolor" | "24bit") || term.contains("direct") {
+        if term == "linux" {
+            Self::Ansi
+        } else if matches!(ct, "truecolor" | "24bit") || term.contains("direct") {
             Self::TrueColor
         } else if term.contains("256") {
             Self::Indexed
@@ -162,14 +197,21 @@ pub fn banner(width:usize,sigil:bool,compact:bool,color:bool,path:&str,model:&st
 fn highlight(s:&str,lang:&str,color:bool)->String{
  if !color{return s.into()}
  if lang=="diff"{return paint(s,match s.chars().next(){Some('+')=>7,Some('-')=>9,Some('@')=>4,_=>12},color)}
- static TOKENS:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"//.*|#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*"#).unwrap());
+ static HASH:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*"#).unwrap());
+ static SLASH:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"//.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*"#).unwrap());
+ // Rust char literals hold one character or escape; anything else starting with `'` is a lifetime.
+ // Rust `#` starts an attribute, not a line comment.
+ static RUST_TOKENS:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"//.*|"(?:\\.|[^"\\])*"|'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'|'[A-Za-z_][A-Za-z_0-9]*|[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*"#).unwrap());
  let hash=matches!(lang,"py"|"python"|"bash"|"sh"|"toml"|"shell");
+ let rust=matches!(lang,"rust"|"rs");
+ let tokens=if rust{&*RUST_TOKENS}else if hash{&*HASH}else{&*SLASH};
  let mut out=String::new();let mut pos=0;
- for m in TOKENS.find_iter(s){
+ for m in tokens.find_iter(s){
  out+=&s[pos..m.start()];pos=m.end();
  let v=m.as_str();
  let i=if (hash&&v.starts_with('#'))||(!hash&&v.starts_with("//")){1}
- else if v.starts_with(['"','\'']){7}
+ else if v.starts_with('"'){7}
+ else if v.starts_with('\''){if rust&&!v.ends_with('\''){4}else{7}}
  else if v.as_bytes()[0].is_ascii_digit(){8}
  else if "fn let mut use pub impl struct enum match if else while for in loop break continue return as mod const static async await move true false null nil func var type package import go defer range switch case default interface chan map select err def class from and or not is with try except pass lambda None True False self yield elif export function new this extends throw catch of echo then fi do done esac local set source printf exit readonly declare".split_whitespace().any(|k|k==v){10}
  else if s[pos..].starts_with('('){11}
@@ -187,29 +229,79 @@ pub use clean::last_code;
 // An SGR reset keeps the live gutter neutral and distinguishes it from code indentation.
 pub(crate) const PROSE_GUTTER: &str = "\x1b[0m  ";
 
+// Model output may split a terminal sequence across arbitrary stream chunks.
+#[derive(Default, PartialEq)]
+pub(crate) enum Escape {
+    #[default]
+    Text, Start, Csi, Osc, OscEnd,
+}
+impl Escape {
+    pub(crate) fn filter<'a>(&mut self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        use Escape::*;
+        if *self == Text && text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t')) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut visible = String::with_capacity(text.len());
+        for c in text.chars() {
+            *self = match (&*self, c) {
+                (_, '\n') => { visible.push(c); Text }
+                (Osc | OscEnd, '\x07' | '\u{9c}') | (OscEnd, '\\') => Text,
+                (Osc | OscEnd, '\x1b') => OscEnd,
+                (Osc | OscEnd, _) => Osc,
+                (_, '\x1b') => Start,
+                (Start, '[') | (_, '\u{9b}') => Csi,
+                (Start, ']') | (_, '\u{9d}') => Osc,
+                (Start, _) | (Csi, '@'..='~') => Text,
+                (Csi, ' '..='?') => Csi,
+                (_, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => Text,
+                (Csi, _) if c.is_control() => Text,
+                (Csi, _) => { visible.push(c); Text }
+                (Text, _) => {
+                    if !c.is_control() || c == '\t' { visible.push(c); }
+                    Text
+                }
+            };
+        }
+        std::borrow::Cow::Owned(visible)
+    }
+}
 #[derive(Default)]
 pub struct Markdown {
     clean: clean::Layout,
+    escape: Escape,
     pub density: Density,
 }
 impl Markdown {
     pub fn push(&mut self, text: &str, color: bool, width: usize) -> String {
-        if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t')) {
-            self.clean.push(text, width, color, self.density)
-        } else {
-            self.clean.push(&crate::clean(text), width, color, self.density)
-        }
+        self.clean.push(&self.escape.filter(text), width, color, self.density)
     }
     pub fn finish(&mut self, width: usize) -> String {
+        self.escape = Escape::Text;
         std::mem::take(&mut self.clean).finish(width)
     }
 }
 
 #[cfg(test)]
 mod tests{
-use super::*;
+ use super::*;
 #[test]
-fn reasoning_and_error_tiers() {
+ fn tri40_python_comments_follow_hash_not_slash(){
+  // Python floor division `//` is an operator: numbers keep their color and `#` starts the comment.
+  let out=highlight("x = 8 // 2 # half","py",true);
+  assert_eq!(out,format!("{} = {} // {} {}",paint("x",12,true),paint("8",8,true),paint("2",8,true),paint("# half",1,true)));
+  assert_eq!(out,highlight("x = 8 // 2 # half","python",true));
+  // A trailing comment paints to end of line only, so the next line is highlighted anew.
+  let multi=highlight("print(1) # first\nprint(2) # second","python",true);
+  assert_eq!(multi,format!("{}({}) {}\n{}({}) {}",paint("print",11,true),paint("1",8,true),paint("# first",1,true),paint("print",11,true),paint("2",8,true),paint("# second",1,true)));
+  // `#` is a plain identifier char for Rust-like languages: no comment match, `//` still is one.
+  let rs=highlight("let n = 8; // half","rust",true);
+  assert_eq!(rs,format!("{} {} = {}; {}",paint("let",10,true),paint("n",12,true),paint("8",8,true),paint("// half",1,true)));
+  let rsh=highlight("let n = a # b; // half","rust",true);
+  assert_eq!(rsh,format!("{} {} = {} # {}; {}",paint("let",10,true),paint("n",12,true),paint("a",12,true),paint("b",12,true),paint("// half",1,true)));
+  assert_eq!(highlight("x = 8 // 2 # half","py",false),"x = 8 // 2 # half");
+ }
+ #[test]
+ fn reasoning_and_error_tiers() {
     for (tier, header, rail, body, badge, red, gutter) in [
         (ColorTier::from_env("truecolor", "xterm-256color"), "38;2;96;165;250", "38;2;100;116;139", "3;38;2;148;163;184", "1;38;2;220;38;38", "38;2;239;68;68", "38;2;190;72;89"),
         (ColorTier::from_env("", "xterm-256color"), "38;5;68", "38;5;67", "3;38;5;103", "1;38;5;203", "38;5;203", "38;5;167"),
@@ -267,7 +359,8 @@ assert!(s.contains("**x**"));assert!(s.ends_with(&"─".repeat(38)));
 }
 #[test]fn control_sequences_and_plain_text(){
 let mut m=Markdown{density:Density::Plain,..Default::default()};
-assert_eq!(m.push("**ok**\x1b[2J\u{9b}\r\x07",true,76),"**ok**[2J");
+assert_eq!(m.push("**ok**\x1b[2J\u{9b}\r\x07",true,76),"**ok**");
+m.finish(76);assert_eq!(m.push("next",true,76),"next");
 }
 #[test]fn narrow_rules(){
 assert_eq!(clip("中a",1),"");assert_eq!(clip("e\u{301}a",1),"e\u{301}");
@@ -290,4 +383,83 @@ assert!(hints.contains("/model")&&hints.contains("/resume"),"{lang:?}: {hints}")
 assert!(hints.contains(crate::t!("选择模型"))&&hints.contains(crate::t!("恢复会话")),"{lang:?}: {hints}");
 }
 }
+#[test]fn fs_p1_009_rust_lifetime_is_not_a_string(){
+ let src="fn borrow<'a>(s: &'a str) -> &'a str { s }";
+ let got=highlight(src,"rust",true);
+ assert!(!got.contains(&paint("'a>(s: &'",7,true)),"lifetime opened a string span: {got:?}");
+ assert!(got.contains(&paint("'a",4,true)),"lifetime lost its own token: {got:?}");
+ assert!(got.contains(&paint("fn",10,true))&&got.contains(&paint("borrow",12,true)),"tokens after lifetime lost: {got:?}");
+ assert!(highlight("let c = 'a';","rust",true).contains(&paint("'a'",7,true)),"char literal lost string color");
+}
+#[test]fn fs_p1_009_rust_attribute_does_not_eat_line(){
+ let got=highlight("#[derive(Debug)] fn g() { let x = 42; }","rust",true);
+ assert!(got.contains(&paint("Debug",4,true)),"attribute swallowed type: {got:?}");
+ assert!(got.contains(&paint("fn",10,true))&&got.contains(&paint("let",10,true)),"attribute swallowed keywords: {got:?}");
+ assert!(got.contains(&paint("42",8,true)),"attribute swallowed number: {got:?}");
+ assert!(highlight("# note","python",true).contains(&paint("# note",1,true)),"hash comment color changed");
+}
+#[test]fn fs_p1_010_clip_keycap_vs16_zwj_uses_display_width(){
+ // Emoji sequences are two cells wide even when the grapheme starts with printable ASCII.
+ let keycap="*\u{fe0f}\u{20e3}";
+ let vs16="\u{2764}\u{fe0f}";
+ let zwj="\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+ assert_eq!((keycap.width(),vs16.width(),zwj.width()),(2,2,2));
+ let keycap_x=format!("{keycap}x");
+ assert_eq!(clip(&keycap_x,1),"","keycap must not fit in one cell: {keycap_x:?}");
+ assert_eq!(clip(&keycap_x,2),keycap,"keycap truncation cut at the cluster boundary: {keycap_x:?}");
+ assert_eq!(clip(&keycap_x,3),keycap_x,"keycap plus x fits three cells: {keycap_x:?}");
+ let vs16_x=format!("{vs16}x");
+ assert_eq!(clip(&vs16_x,1),"");
+ assert_eq!(clip(&vs16_x,2),vs16);
+ let zwj_x=format!("{zwj}x");
+ assert_eq!(clip(&zwj_x,1),"");
+ assert_eq!(clip(&zwj_x,2),zwj);
+}
+#[test]fn fs_p1_009_rust_hex_char_literal_keeps_lifetime_and_attribute(){
+ let src="let c = '\\x41'; fn pick<'a>(s: &'a str) -> &'a str { s }";
+ let got=highlight(src,"rust",true);
+ assert!(got.contains(&paint("'\\x41'",7,true)),"hex char literal lost string color: {got:?}");
+ assert!(!got.contains(&paint("'\\x41'; fn pick<'",7,true)),"hex char literal opened a string span: {got:?}");
+ assert!(got.contains(&paint("'a",4,true)),"lifetime after hex char lost its token: {got:?}");
+ assert!(got.contains(&paint("fn",10,true))&&got.contains(&paint("pick",12,true)),"tokens after hex char lost: {got:?}");
+ let attr=highlight("#[derive(Debug)] let c = '\\x41'; fn pick<'a>(s: &'a str) -> &'a str { s }","rust",true);
+ assert!(attr.contains(&paint("Debug",4,true)),"attribute swallowed type after hex char: {attr:?}");
+ assert!(attr.contains(&paint("'\\x41'",7,true)),"hex char literal lost color after attribute: {attr:?}");
+ assert!(attr.contains(&paint("'a",4,true)),"lifetime lost after attribute and hex char: {attr:?}");
+}
+}
+
+#[test]
+fn linux_console_ignores_inherited_truecolor() {
+    for hint in ["truecolor", "24bit", ""] {
+        assert!(matches!(ColorTier::from_env(hint, "linux"), ColorTier::Ansi));
+    }
+    assert!(matches!(ColorTier::from_env("truecolor", "xterm"), ColorTier::TrueColor));
+}
+
+#[cfg(test)]
+mod display50 {
+    use super::*;
+
+    #[test]
+    fn escape_boundaries_and_replay() {
+        for input in ["中\x1b[32mAB\x1b[0m文", "中\x1b]8;;file:///fixture\x1b\\AB\x1b]8;;\x07文", "中\u{202e}AB\u{2069}文"] {
+            for (at, _) in input.char_indices() {
+                let mut md = Markdown::default();
+                md.density = Density::Plain;
+                let text = md.push(&input[..at], false, 40) + &md.push(&input[at..], false, 40) + &md.finish(40);
+                assert_eq!(text.trim(), "中AB文", "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_web_links_are_active() {
+        for (url, active) in [("file:///tmp/clean.rs#L1", false), ("file:///fixture", false), ("https://example.invalid/a", true)] {
+            let mut md = Markdown::default();
+            let text = md.push(&format!("[demo]({url})\n"), true, 120) + &md.finish(120);
+            assert!(text.contains("demo"));
+            assert_eq!(text.contains("\x1b]8;"), active, "{url}");
+        }
+    }
 }

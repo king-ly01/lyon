@@ -9,7 +9,7 @@ use crate::progress::{Event, Thought};
 use futures_util::StreamExt;
 use reqwest::{Response, Url, header};
 use serde_json::{Value, json};
-use std::{borrow::Cow, fmt, time::Instant};
+use std::{fmt, time::Instant};
 use tokio::sync::mpsc::Sender;
 
 /// One decoded SSE event or NDJSON record may not exceed this.
@@ -424,13 +424,24 @@ impl Secrets {
 
     /// The text with every secret replaced by `[redacted]`.
     pub(crate) fn redact(&self, text: &str) -> String {
-        let mut out = Cow::Borrowed(text);
-        for secret in &self.items {
-            if out.contains(secret.as_str()) {
-                out = Cow::Owned(out.replace(secret.as_str(), "[redacted]"));
+        // Work on the original input: replacing a short token first can
+        // otherwise expose the suffix of an overlapping or longer credential.
+        if !self.contains(text) { return text.to_owned(); }
+        let mut out = String::with_capacity(text.len());
+        let mut end = 0;
+        for (at, _) in text.char_indices() {
+            if let Some(size) = self.items.iter().filter(|key| text[at..].starts_with(key.as_str()))
+                .map(String::len).max()
+            {
+                if at >= end {
+                    out.push_str(&text[end..at]);
+                    out.push_str("[redacted]");
+                }
+                end = end.max(at + size);
             }
         }
-        out.into_owned()
+        out.push_str(&text[end..]);
+        out
     }
 
     /// Fails when any string of `value`, keys included, carries a secret.
@@ -723,7 +734,14 @@ pub(crate) fn root(api: Api, base: &str) -> Result<Url> {
         Api::Gemini => {
             // `/models`, and the copied `/models/{id}:streamGenerateContent` routes.
             let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            if segments.last().is_some_and(|last| last.contains(":generateContent")) { segments.pop(); }
+            let method_route = segments.len() >= 2
+                && segments[segments.len() - 2] == "models"
+                && segments.last().is_some_and(|last| {
+                    last.strip_suffix(":generateContent")
+                        .or_else(|| last.strip_suffix(":streamGenerateContent"))
+                        .is_some_and(|id| !id.is_empty())
+                });
+            if method_route { segments.pop(); }
             let path = if segments.is_empty() { String::new() } else { format!("/{}", segments.join("/")) };
             let path = path.strip_suffix("/models").unwrap_or(&path).to_owned();
             append_version(&path, "/v1beta")
@@ -748,10 +766,15 @@ fn append_version(path: &str, version: &str) -> String {
     if versioned(last) { path.to_owned() } else { format!("{path}{version}") }
 }
 
-/// Azure roots fold to the prefix before `/openai`; an explicit v1 root keeps its
-/// `/openai/v1` so the Responses route can honour it.
+/// Azure roots fold to the prefix before the `/openai` path segment (so a
+/// reverse-proxy segment such as `/openai-proxy` stays); an explicit v1 root keeps
+/// its `/openai/v1` so the Responses route can honour it.
 fn azure_prefix(path: &str, responses: bool) -> String {
-    let Some(at) = path.find("/openai") else {
+    let Some(at) = path
+        .match_indices("/openai")
+        .map(|(at, _)| at)
+        .find(|&at| path.as_bytes().get(at + "/openai".len()).is_none_or(|&b| b == b'/'))
+    else {
         return path.to_owned();
     };
     let prefix = &path[..at];
@@ -988,7 +1011,7 @@ impl Sse {
     }
 
     fn line(&mut self, bytes: &[u8]) -> Result<Option<(Option<String>, String)>> {
-        let text = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in model stream")?;
+        let text = stream_text(bytes)?;
         if text.is_empty() { return self.take_event(); }
         if text.starts_with(':') { return Ok(None); }
         let (field, value) = text.split_once(':').unwrap_or((text, ""));
@@ -1034,21 +1057,29 @@ impl Ndjson {
     pub(super) fn finish(&mut self) -> Option<Vec<u8>> { self.0.finish() }
 }
 
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
 #[derive(Default)]
 struct StreamLines {
     line: Vec<u8>,
-    started: bool,
+    /// Leading BOM bytes matched so far; 3 once the stream start is settled.
+    bom: u8,
     pending_cr: bool,
 }
 
 impl StreamLines {
     fn feed(&mut self, chunk: &[u8], overflow: &'static str, mut emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
         let mut rest = chunk;
-        if !self.started {
-            self.started = true;
-            rest = rest.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(rest);
+        while self.bom < 3 && !rest.is_empty() {
+            if rest[0] == BOM[usize::from(self.bom)] {
+                self.bom += 1;
+                rest = &rest[1..];
+            } else {
+                self.line.extend_from_slice(&BOM[..usize::from(self.bom)]);
+                self.bom = 3;
+            }
         }
-        if self.pending_cr {
+        if self.pending_cr && !rest.is_empty() {
             self.pending_cr = false;
             if let Some(after) = rest.strip_prefix(b"\n") { rest = after; }
         }
@@ -1070,6 +1101,10 @@ impl StreamLines {
     }
 
     pub(super) fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.bom < 3 {
+            self.line.extend_from_slice(&BOM[..usize::from(self.bom)]);
+            self.bom = 3;
+        }
         if self.line.is_empty() { return None; }
         Some(std::mem::take(&mut self.line))
     }
@@ -1105,6 +1140,7 @@ pub(super) fn require_started(started: bool) -> Result<()> {
 pub(super) struct Out<'a> {
     pub secrets: &'a Secrets,
     thought: Option<Thought>,
+    display: crate::render::Escape,
     thought_pending: String,
     pending: String,
     pub content: String,
@@ -1116,6 +1152,7 @@ impl<'a> Out<'a> {
         Self {
             secrets,
             thought: visible.map(|visible| Thought::new(visible, requested)),
+            display: Default::default(),
             thought_pending: String::new(),
             pending: String::new(),
             content: String::new(),
@@ -1130,7 +1167,7 @@ impl<'a> Out<'a> {
         self.end_thought(tx).await?;
         self.content.push_str(text);
         self.emitted = true;
-        self.pending.extend(text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')));
+        self.pending.push_str(&self.display.filter(text));
         if self.secrets.reflected(&self.pending) { return Err("model returned a credential".into()); }
         let keep = self.secrets.safe_prefix(&self.pending);
         let (head, tail) = self.pending.split_at(keep);
@@ -1259,15 +1296,15 @@ pub(super) async fn read_native(
                 }
             }
             Framing::EventStream => {
-                let emitted = state.emitted();
-                for frame in events.push(&chunk).map_err(|e| precommit(emitted, e))? {
+                for frame in events.push(&chunk).map_err(|e| precommit(state.emitted(), e))? {
                     match state.frame(frame, tx).await {
                         Ok(reply) => {
                             if let Some(reply) = reply { return Ok(reply); }
                         }
                         // A retryable exception before any output is a first-delta
-                        // fault, so the retry loop may try the same route again.
-                        Err(error) => return Err(precommit(emitted, error)),
+                        // fault, so the retry loop may try the same route again;
+                        // output from an earlier frame in this chunk forbids that.
+                        Err(error) => return Err(precommit(state.emitted(), error)),
                     }
                 }
             }
@@ -1279,30 +1316,92 @@ pub(super) async fn read_native(
         return state.whole(&value, tx).await;
     }
     match route.framing {
-        Framing::Sse => {
-            if let Some((name, data)) = sse.finish()? {
-                state.event(name.as_deref(), &data, tx).await?;
-            }
-        }
+        Framing::Sse => match sse.finish() {
+            Ok(Some((name, data))) => match state.event(name.as_deref(), &data, tx).await {
+                Ok(Some(reply)) => return Ok(reply),
+                Ok(None) => (),
+                Err(error) => return Err(precommit(state.emitted(), error)),
+            },
+            Ok(None) => (),
+            Err(error) => return Err(precommit(state.emitted(), error)),
+        },
         Framing::Ndjson => {
-            if let Some(line) = ndjson.finish() { state.record(&line, tx).await?; }
+            if let Some(line) = ndjson.finish() {
+                match state.record(&line, tx).await {
+                    Ok(Some(reply)) => return Ok(reply),
+                    Ok(None) => (),
+                    Err(error) => return Err(precommit(state.emitted(), error)),
+                }
+            }
         }
         Framing::EventStream => { events.finish().map_err(|e| precommit(state.emitted(), e))?; }
     }
-    state.finish(tx).await
+    let emitted = state.emitted();
+    state.finish(tx).await.map_err(|error| precommit(emitted, error))
 }
 
 fn truncated_before_output() -> FirstDelta {
     FirstDelta { text: "truncated model stream".to_owned(), timeout: false }
 }
 
-/// A retryable in-stream exception that arrived before any output is worth
-/// another attempt, so it becomes a [`FirstDelta`]; after output, and for every
-/// framing fault, the error stays final.
+/// A native SSE event or NDJSON record that did not parse; `truncated` records
+/// whether the JSON value itself ended mid-value at clean EOF.
+#[derive(Debug)]
+struct InvalidStreamJson {
+    truncated: bool,
+}
+
+impl fmt::Display for InvalidStreamJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid model stream JSON")
+    }
+}
+
+impl std::error::Error for InvalidStreamJson {}
+
+fn parse_stream_json(text: &str) -> Result<Value> {
+    serde_json::from_str(text)
+        .map_err(|error| InvalidStreamJson { truncated: error.is_eof() }.into())
+}
+
+/// A native SSE line or NDJSON record that was not UTF-8; `truncated` records
+/// whether a valid prefix ended in an incomplete codepoint at clean EOF.
+#[derive(Debug)]
+struct InvalidStreamUtf8 {
+    truncated: bool,
+}
+
+impl fmt::Display for InvalidStreamUtf8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid UTF-8 in model stream")
+    }
+}
+
+impl std::error::Error for InvalidStreamUtf8 {}
+
+fn stream_text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| InvalidStreamUtf8 { truncated: error.error_len().is_none() }.into())
+}
+
+/// A retryable in-stream exception or a truncated stream that arrived before any
+/// output is worth another attempt, so it becomes a [`FirstDelta`]; after output,
+/// and for every malformed framing fault, the error stays final.
 fn precommit(emitted: bool, error: Failure) -> Failure {
-    match error.downcast_ref::<super::eventstream::Fault>() {
-        Some(fault) if fault.retryable && !emitted => FirstDelta { text: fault.text.clone(), timeout: false }.into(),
-        _ => error,
+    if emitted { return error; }
+    if let Some(fault) = error.downcast_ref::<super::eventstream::Fault>() {
+        if fault.retryable || fault.text == "truncated model stream" {
+            return FirstDelta { text: fault.text.clone(), timeout: false }.into();
+        }
+        return error;
+    }
+    let truncated = error.downcast_ref::<InvalidStreamJson>().is_some_and(|error| error.truncated)
+        || error.downcast_ref::<InvalidStreamUtf8>().is_some_and(|error| error.truncated)
+        || error.to_string() == "truncated model stream";
+    if truncated {
+        truncated_before_output().into()
+    } else {
+        error
     }
 }
 
@@ -1355,7 +1454,7 @@ impl<'a> Native<'a> {
     }
 
     async fn event(&mut self, name: Option<&str>, data: &str, tx: &Sender<Event>) -> Result<Option<Reply>> {
-        let value: Value = serde_json::from_str(data).map_err(|_| "invalid model stream JSON")?;
+        let value: Value = parse_stream_json(data)?;
         match self {
             Self::Anthropic(state) => state.event(name, &value, tx).await,
             Self::Gemini(state) => state.event(&value, tx).await,
@@ -1366,8 +1465,8 @@ impl<'a> Native<'a> {
     async fn record(&mut self, line: &[u8], tx: &Sender<Event>) -> Result<Option<Reply>> {
         match self {
             Self::Ollama(state) => {
-                let text = std::str::from_utf8(line).map_err(|_| "invalid UTF-8 in model stream")?;
-                let value: Value = serde_json::from_str(text).map_err(|_| "invalid model stream JSON")?;
+                let text = stream_text(line)?;
+                let value: Value = parse_stream_json(text)?;
                 state.record(&value, tx).await
             }
             Self::Anthropic(_) | Self::Gemini(_) | Self::Bedrock(_) => {
@@ -1570,6 +1669,14 @@ pub(crate) fn credential_shape(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Model;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
 
     /// R48 §7: a provider diagnostic naming a native vendor key, a SigV4 value or a
     /// session token is dropped whatever its wording; an ordinary message survives.
@@ -1660,6 +1767,673 @@ mod tests {
             "x",
         ] {
             assert!(!valid_region(bad), "{bad:?}");
+        }
+    }
+
+    /// tri28: a leading BOM split across chunks is stripped exactly like a whole
+    /// chunk's, and a BOM lookalike is kept byte-for-byte.
+    #[test]
+    fn tri28_split_bom_sse_matches_whole_chunk() {
+        let mut whole = b"\xEF\xBB\xBF".to_vec();
+        whole.extend_from_slice("data: {\"text\":\"中文\"}\r\n\r\n".as_bytes());
+        let text = "{\"text\":\"中文\"}";
+        let expected = vec![(None, text.to_owned())];
+        let mut whole_sse = Sse::default();
+        assert_eq!(whole_sse.push(&whole).unwrap(), vec![(None, text.to_owned())]);
+        assert_eq!(whole_sse.finish().unwrap(), None);
+        for split in 0..=whole.len() {
+            let mut sse = Sse::default();
+            let mut got = sse.push(&whole[..split]).unwrap();
+            got.extend(sse.push(&whole[split..]).unwrap());
+            got.extend(sse.finish().unwrap());
+            assert_eq!(got, expected, "split at {split}");
+        }
+        for third in 2..=whole.len() {
+            let mut sse = Sse::default();
+            let mut got = sse.push(&whole[..2]).unwrap();
+            got.extend(sse.push(&whole[2..third]).unwrap());
+            got.extend(sse.push(&whole[third..]).unwrap());
+            got.extend(sse.finish().unwrap());
+            assert_eq!(got, expected, "EF BB | BF split at {third}");
+        }
+        let mut lookalike = Sse::default();
+        assert_eq!(lookalike.push(b"\xEFx").unwrap(), vec![]);
+        assert_eq!(
+            lookalike.finish().unwrap_err().to_string(),
+            "invalid UTF-8 in model stream"
+        );
+        let mut partial = Sse::default();
+        assert_eq!(partial.push(b"\xEF\xBB").unwrap(), vec![]);
+        assert_eq!(
+            partial.finish().unwrap_err().to_string(),
+            "invalid UTF-8 in model stream"
+        );
+        let mut plain = Ndjson::default();
+        assert_eq!(plain.push(b"\"data\"\n").unwrap(), vec![b"\"data\"".to_vec()]);
+        assert_eq!(plain.finish(), None);
+    }
+
+    /// tri23: a reverse-proxy segment like `/openai-proxy` is not the `/openai`
+    /// Azure segment; the proxy prefix and an explicit `v1` survive `root` →
+    /// `route`, with exactly one `api-version`.
+    #[test]
+    fn tri23_azure_proxy_prefix_survives_root_and_route() {
+        fn resolved(api: Api, base: &str, model: &str, options: &Options) -> (String, Vec<String>) {
+            let root = root(api, base).unwrap();
+            let route = route(api, &root, model, options, None).unwrap();
+            let versions = route
+                .url
+                .query_pairs()
+                .filter(|(key, _)| key == "api-version")
+                .map(|(_, value)| value.into_owned())
+                .collect();
+            (route.url.path().to_owned(), versions)
+        }
+        let cases = [
+            (Api::AzureResponses, "/openai-proxy/openai/v1", "gpt-5", "/openai-proxy/openai/v1/responses"),
+            (Api::AzureResponses, "/openai-proxy/openai/v1/responses", "gpt-5", "/openai-proxy/openai/v1/responses"),
+            (Api::AzureResponses, "/openai-proxy", "gpt-5", "/openai-proxy/openai/responses"),
+            (
+                Api::Azure,
+                "/openai-proxy/openai/deployments/old/chat/completions",
+                "gpt-4o",
+                "/openai-proxy/openai/deployments/gpt-4o/chat/completions",
+            ),
+        ];
+        for (api, base_path, model, expected) in cases {
+            let base = format!("https://proxy.example.com{base_path}");
+            let default = if api == Api::AzureResponses { "2025-03-01-preview" } else { "2024-10-21" };
+            let custom = Options::default().override_version(api, Some("2025-04-01-preview".to_owned())).unwrap();
+            for (options, version) in [(Options::default(), default), (custom, "2025-04-01-preview")] {
+                let (path, versions) = resolved(api, &base, model, &options);
+                assert_eq!(path, expected, "{base_path} {version}");
+                assert_eq!(versions, [version], "{base_path}");
+            }
+        }
+        for api in [Api::Azure, Api::AzureResponses] {
+            assert!(root(api, "https://proxy.example.com/openai-proxy/openai/v1?api-version=2024-01-01").is_err());
+        }
+    }
+
+    /// tri28: an empty chunk between `\r` and `\n` must not split one CRLF into two
+    /// line breaks, whichever way the rest of the stream is cut.
+    #[test]
+    fn tri28_empty_chunk_keeps_crlf_across_pieces() {
+        let whole = "data: 中\r\ndata: 文\r\n\r\n".as_bytes();
+        let expected = vec![(None, "中\n文".to_owned())];
+        let mut whole_sse = Sse::default();
+        assert_eq!(whole_sse.push(whole).unwrap(), expected);
+        assert_eq!(whole_sse.finish().unwrap(), None);
+        for cut in 0..=whole.len() {
+            let mut sse = Sse::default();
+            let mut got = sse.push(&whole[..cut]).unwrap();
+            got.extend(sse.push(b"").unwrap());
+            got.extend(sse.push(&whole[cut..]).unwrap());
+            got.extend(sse.finish().unwrap());
+            assert_eq!(got, expected, "cut at {cut}");
+        }
+        for cut in 0..=whole.len() {
+            for rest in cut..=whole.len() {
+                let mut sse = Sse::default();
+                let mut got = sse.push(&whole[..cut]).unwrap();
+                got.extend(sse.push(b"").unwrap());
+                got.extend(sse.push(&whole[cut..rest]).unwrap());
+                got.extend(sse.push(&whole[rest..]).unwrap());
+                got.extend(sse.finish().unwrap());
+                assert_eq!(got, expected, "empty chunk at {cut}, split at {rest}");
+            }
+        }
+    }
+
+    /// FS-P1-032: a copied Gemini endpoint with either generate method strips the
+    /// whole `/models/{id}:method` tail so the request route does not 404.
+    #[test]
+    fn gemini_root_strips_generate_and_stream_generate_content_routes() {
+        let cases = [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/models/gemini-2.5-pro:streamGenerateContent",
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+            (
+                "https://proxy.example.org/google/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                "https://proxy.example.org/google/v1beta",
+            ),
+            (
+                "https://proxy.example.org/gateway:streamGenerateContent",
+                "https://proxy.example.org/gateway:streamGenerateContent/v1beta",
+            ),
+        ];
+        for (base, expected) in cases {
+            let actual = root(Api::Gemini, base).unwrap();
+            assert_eq!(actual.as_str().trim_end_matches('/'), expected, "{base}");
+        }
+    }
+
+    struct TestServer {
+        base: String,
+        hits: Arc<AtomicUsize>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn new(replies: Vec<(&'static str, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let count = hits.clone();
+            let thread = std::thread::spawn(move || {
+                for (content_type, body) in replies {
+                    let Ok((mut socket, _)) = listener.accept() else { return };
+                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = Vec::new();
+                    let mut byte = [0];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        if socket.read_exact(&mut byte).is_err() { return; }
+                        request.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&request);
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut data = vec![0; length];
+                    if socket.read_exact(&mut data).is_err() { return; }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(head.as_bytes()).is_ok() {
+                        let _ = socket.write_all(&body);
+                    }
+                }
+            });
+            Self { base, hits, thread: Some(thread) }
+        }
+
+        fn hits_after_join(mut self) -> usize {
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    fn test_content_type(api: Api) -> &'static str {
+        match api {
+            Api::Anthropic | Api::Gemini => SSE,
+            Api::Ollama => NDJSON,
+            Api::Bedrock => EVENT_STREAM,
+            _ => unreachable!(),
+        }
+    }
+
+    fn test_model(base: &str, api: Api) -> Model {
+        match api {
+            Api::Anthropic => Model::configure_with(
+                &format!("{base}/v1"),
+                Some("sk-ant-fixture".into()),
+                "claude-sonnet-4-5",
+                true,
+                api,
+                Options::default(),
+            )
+            .unwrap(),
+            Api::Gemini => Model::configure_with(
+                &format!("{base}/v1beta"),
+                Some("AIza-fixture-0123456789".into()),
+                "gemini-2.5-pro",
+                true,
+                api,
+                Options::default(),
+            )
+            .unwrap(),
+            Api::Ollama => {
+                Model::configure_with(base, None, "llama3", true, api, Options::default()).unwrap()
+            }
+            Api::Bedrock => Model::configure_with(
+                base,
+                None,
+                "anthropic.claude-3-5-sonnet-20240620-v1:0",
+                true,
+                api,
+                Options {
+                    region: Some("us-east-1".into()),
+                    auth: Some(AuthMode::Sigv4),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    async fn test_turn(model: &Model) -> (Result<(Value, Usage)>, String, Vec<(usize, String)>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let result =
+            model.complete_with_usage(&[json!({"role": "user", "content": "hi"})], &[], &tx).await;
+        let mut text = String::new();
+        let mut retries = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::Delta(part) => text.push_str(&part),
+                Event::Retry { attempt, reason, .. } => retries.push((attempt, reason)),
+                _ => (),
+            }
+        }
+        (result, text, retries)
+    }
+
+    fn test_anthropic_stream(text: &str) -> String {
+        let event = |name: &str, value: Value| format!("event: {name}\ndata: {value}\n\n");
+        [
+            event(
+                "message_start",
+                json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":1,"output_tokens":1}}}),
+            ),
+            event(
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            ),
+            event("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            event(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+            ),
+            event("message_stop", json!({"type":"message_stop"})),
+        ]
+        .concat()
+    }
+
+    fn test_gemini_stream(text: &str) -> String {
+        [
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"index":0}]}),
+            json!({"candidates":[{"content":{"parts":[]},"finishReason":"STOP","index":0}]}),
+        ]
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect()
+    }
+
+    fn test_ollama_stream(text: &str) -> String {
+        [
+            json!({"message":{"role":"assistant","content":text},"done":false}),
+            json!({"done":true,"done_reason":"stop","prompt_eval_count":1,"eval_count":1}),
+        ]
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect()
+    }
+
+    fn test_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    }
+
+    fn test_aws_header(name: &str, value: &str) -> Vec<u8> {
+        let mut out = vec![name.len() as u8];
+        out.extend_from_slice(name.as_bytes());
+        out.push(7);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+
+    fn test_aws_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+        let headers: Vec<u8> =
+            headers.iter().flat_map(|(name, value)| test_aws_header(name, value)).collect();
+        let mut out = Vec::with_capacity(16 + headers.len() + payload.len());
+        out.extend_from_slice(&((16 + headers.len() + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        out.extend_from_slice(&test_crc32(&out).to_be_bytes());
+        out.extend_from_slice(&headers);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&test_crc32(&out).to_be_bytes());
+        out
+    }
+
+    fn test_aws_event(event: &str, payload: &Value) -> Vec<u8> {
+        test_aws_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", event),
+                (":content-type", "application/json"),
+            ],
+            payload.to_string().as_bytes(),
+        )
+    }
+
+    fn test_aws_exception(kind: &str, message: &str) -> Vec<u8> {
+        test_aws_frame(
+            &[
+                (":message-type", "exception"),
+                (":exception-type", kind),
+                (":content-type", "application/json"),
+            ],
+            json!({"message": message}).to_string().as_bytes(),
+        )
+    }
+
+    fn test_bedrock_stream(text: &str) -> Vec<u8> {
+        let mut out = test_aws_event("messageStart", &json!({"message":{"role":"assistant"}}));
+        out.extend(test_aws_event(
+            "contentBlockStart",
+            &json!({"contentBlockIndex":0,"start":{"type":"text","text":""}}),
+        ));
+        out.extend(test_aws_event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"text":text}}),
+        ));
+        out.extend(test_aws_event("contentBlockStop", &json!({"contentBlockIndex":0})));
+        out.extend(test_aws_event("messageStop", &json!({"stopReason":"end_turn"})));
+        out.extend(test_aws_event(
+            "metadata",
+            &json!({"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}),
+        ));
+        out
+    }
+
+    /// FS-P1-031: a native protocol whose first response ends cleanly before any
+    /// output retries and delivers the second attempt without duplicating anything.
+    #[tokio::test]
+    async fn fs_p1_031_native_zero_output_eof_retries_then_recovers() {
+        for api in [Api::Anthropic, Api::Gemini, Api::Ollama, Api::Bedrock] {
+            let _ambient = (api == Api::Bedrock).then(|| {
+                super::super::sigv4::set_ambient(|name| match name {
+                    "AWS_ACCESS_KEY_ID" => Some("AKIAFIXTURE".to_owned()),
+                    "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret/never-shown".to_owned()),
+                    _ => None,
+                })
+            });
+            let body = match api {
+                Api::Anthropic => test_anthropic_stream("recovered").into_bytes(),
+                Api::Gemini => test_gemini_stream("recovered").into_bytes(),
+                Api::Ollama => test_ollama_stream("recovered").into_bytes(),
+                Api::Bedrock => test_bedrock_stream("recovered"),
+                _ => unreachable!(),
+            };
+            let mock = TestServer::new(vec![
+                (test_content_type(api), Vec::new()),
+                (test_content_type(api), body),
+            ]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let (message, _) = match result {
+                Ok(reply) => reply,
+                Err(error) => panic!("{api:?}: {error}"),
+            };
+            assert_eq!(message["content"], "recovered", "{api:?}");
+            assert_eq!(text, "recovered", "{api:?}: output must appear once");
+            assert_eq!(
+                retries,
+                vec![(1, "truncated model stream".to_owned())],
+                "{api:?}: one retry for the empty attempt"
+            );
+            assert_eq!(mock.hits_after_join(), 2, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031: the final terminal event arriving without a trailing newline is
+    /// finished once and emits its text exactly once.
+    #[tokio::test]
+    async fn fs_p1_031_eof_without_trailing_newline_finishes_once_without_double_output() {
+        let cases = [
+            (
+                Api::Anthropic,
+                test_anthropic_stream("once").trim_end_matches('\n').as_bytes().to_vec(),
+            ),
+            (
+                Api::Ollama,
+                test_ollama_stream("once").trim_end_matches('\n').as_bytes().to_vec(),
+            ),
+        ];
+        for (api, body) in cases {
+            let mock = TestServer::new(vec![(test_content_type(api), body)]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let (message, _) = match result {
+                Ok(reply) => reply,
+                Err(error) => panic!("{api:?}: {error}"),
+            };
+            assert_eq!(message["content"], "once", "{api:?}");
+            assert_eq!(text, "once", "{api:?}: no duplicate output");
+            assert!(retries.is_empty(), "{api:?}: {retries:?}");
+            assert_eq!(mock.hits_after_join(), 1, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: a JSON value cut mid-value by a clean EOF on the tail
+    /// SSE event or NDJSON record retries when nothing was emitted yet.
+    #[tokio::test]
+    async fn fs_p1_031_return_truncated_json_at_clean_eof_retries_before_output() {
+        let cases = [
+            (
+                Api::Anthropic,
+                br#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cut"#.to_vec(),
+                test_anthropic_stream("recovered").into_bytes(),
+            ),
+            (
+                Api::Gemini,
+                br#"data: {"candidates":[{"content":{"parts":[{"text":"cut"#.to_vec(),
+                test_gemini_stream("recovered").into_bytes(),
+            ),
+            (
+                Api::Ollama,
+                br#"{"message":{"role":"assistant","content":"cut"#.to_vec(),
+                test_ollama_stream("recovered").into_bytes(),
+            ),
+        ];
+        for (api, truncated, recovered) in cases {
+            let mock = TestServer::new(vec![
+                (test_content_type(api), truncated),
+                (test_content_type(api), recovered),
+            ]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let (message, _) = match result {
+                Ok(reply) => reply,
+                Err(error) => panic!("{api:?}: {error}"),
+            };
+            assert_eq!(message["content"], "recovered", "{api:?}");
+            assert_eq!(text, "recovered", "{api:?}");
+            assert_eq!(
+                retries,
+                vec![(1, "truncated model stream".to_owned())],
+                "{api:?}: {retries:?}"
+            );
+            assert_eq!(mock.hits_after_join(), 2, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: malformed JSON at the tail never retries.
+    #[tokio::test]
+    async fn fs_p1_031_return_malformed_json_never_retries() {
+        let cases = [
+            (Api::Anthropic, br#"data: {"type": nope}"#.to_vec()),
+            (Api::Ollama, br#"{"message": nope}"#.to_vec()),
+        ];
+        for (api, malformed) in cases {
+            let mock = TestServer::new(vec![(test_content_type(api), malformed)]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "invalid model stream JSON", "{api:?}");
+            assert!(text.is_empty(), "{api:?}");
+            assert!(retries.is_empty(), "{api:?}: {retries:?}");
+            assert_eq!(mock.hits_after_join(), 1, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: a truncated JSON tail after output was already emitted
+    /// stays final and is never retried.
+    #[tokio::test]
+    async fn fs_p1_031_return_post_output_truncated_json_never_retries() {
+        let anthropic = format!(
+            "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"cut",
+            json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"shown"}}),
+        );
+        let ollama = format!(
+            "{}\n{}",
+            json!({"message":{"role":"assistant","content":"shown"},"done":false}),
+            "{\"message\":{\"content\":\"cut",
+        );
+        let cases = [(Api::Anthropic, anthropic.into_bytes()), (Api::Ollama, ollama.into_bytes())];
+        for (api, body) in cases {
+            let mock = TestServer::new(vec![(test_content_type(api), body)]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "invalid model stream JSON", "{api:?}");
+            assert_eq!(text, "shown", "{api:?}");
+            assert!(retries.is_empty(), "{api:?}: {retries:?}");
+            assert_eq!(mock.hits_after_join(), 1, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: Bedrock frames sharing a chunk update the emitted state
+    /// after each frame, so a later retryable fault never repeats shown output.
+    #[tokio::test]
+    async fn fs_p1_031_return_bedrock_later_frame_in_chunk_respects_prior_output() {
+        let _ambient = super::super::sigv4::set_ambient(|name| match name {
+            "AWS_ACCESS_KEY_ID" => Some("AKIAFIXTURE".to_owned()),
+            "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret/never-shown".to_owned()),
+            _ => None,
+        });
+        let mut body = test_aws_event("messageStart", &json!({"message":{"role":"assistant"}}));
+        body.extend(test_aws_event(
+            "contentBlockStart",
+            &json!({"contentBlockIndex":0,"start":{"type":"text","text":""}}),
+        ));
+        body.extend(test_aws_event(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"text":"shown"}}),
+        ));
+        body.extend(test_aws_exception("throttlingException", "slow down"));
+        let mock = TestServer::new(vec![(EVENT_STREAM, body)]);
+        let model = test_model(&mock.base, Api::Bedrock);
+        let (result, text, retries) = test_turn(&model).await;
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "model stream error (throttlingException): slow down");
+        assert_eq!(text, "shown");
+        assert!(retries.is_empty(), "{retries:?}");
+        assert_eq!(mock.hits_after_join(), 1);
+    }
+
+    /// FS-P1-031 RETURN: a clean EOF cutting a UTF-8 codepoint in the tail SSE
+    /// event or NDJSON record retries when nothing was emitted yet.
+    #[tokio::test]
+    async fn fs_p1_031_return_truncated_utf8_at_clean_eof_retries_before_output() {
+        let mut anthropic = b"data: {\"type\":\"content_block_delta\",\"text\":\"".to_vec();
+        anthropic.extend_from_slice(&[0xE4, 0xB8]);
+        let mut gemini = b"data: {\"candidates\":[{\"text\":\"".to_vec();
+        gemini.extend_from_slice(&[0xF0, 0x9F, 0x98]);
+        let mut ollama = b"{\"message\":{\"role\":\"assistant\",\"content\":\"".to_vec();
+        ollama.push(0xC3);
+        let cases = [
+            (
+                Api::Anthropic,
+                anthropic,
+                test_anthropic_stream("recovered").into_bytes(),
+            ),
+            (Api::Gemini, gemini, test_gemini_stream("recovered").into_bytes()),
+            (Api::Ollama, ollama, test_ollama_stream("recovered").into_bytes()),
+        ];
+        for (api, truncated, recovered) in cases {
+            let mock = TestServer::new(vec![
+                (test_content_type(api), truncated),
+                (test_content_type(api), recovered),
+            ]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let (message, _) = match result {
+                Ok(reply) => reply,
+                Err(error) => panic!("{api:?}: {error}"),
+            };
+            assert_eq!(message["content"], "recovered", "{api:?}");
+            assert_eq!(text, "recovered", "{api:?}");
+            assert_eq!(
+                retries,
+                vec![(1, "truncated model stream".to_owned())],
+                "{api:?}: {retries:?}"
+            );
+            assert_eq!(mock.hits_after_join(), 2, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: invalid UTF-8 bytes are not an incomplete suffix and
+    /// never retry.
+    #[tokio::test]
+    async fn fs_p1_031_return_invalid_utf8_never_retries() {
+        let mut anthropic = b"data: {\"type\":\"x\",\"bad\":\"".to_vec();
+        anthropic.extend_from_slice(&[0xE4, 0x41]);
+        let mut gemini = b"data: {\"candidates\":[{\"text\":\"".to_vec();
+        gemini.push(0x80);
+        let mut ollama = b"{\"message\":{\"role\":\"assistant\",\"content\":\"".to_vec();
+        ollama.push(0xFF);
+        let cases = [
+            (Api::Anthropic, anthropic),
+            (Api::Gemini, gemini),
+            (Api::Ollama, ollama),
+        ];
+        for (api, invalid) in cases {
+            let mock = TestServer::new(vec![(test_content_type(api), invalid)]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "invalid UTF-8 in model stream", "{api:?}");
+            assert!(text.is_empty(), "{api:?}");
+            assert!(retries.is_empty(), "{api:?}: {retries:?}");
+            assert_eq!(mock.hits_after_join(), 1, "{api:?}");
+        }
+    }
+
+    /// FS-P1-031 RETURN: an incomplete UTF-8 suffix at clean EOF after output
+    /// was already emitted stays final and is never retried.
+    #[tokio::test]
+    async fn fs_p1_031_return_post_output_truncated_utf8_never_retries() {
+        let mut anthropic = format!(
+            "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\ndata: {{\"type\":\"content_block_delta\",\"text\":\"",
+            json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"shown"}}),
+        )
+        .into_bytes();
+        anthropic.extend_from_slice(&[0xE4, 0xB8]);
+        let mut ollama = format!(
+            "{}\n",
+            json!({"message":{"role":"assistant","content":"shown"},"done":false})
+        )
+        .into_bytes();
+        ollama.extend_from_slice(b"{\"message\":{\"content\":\"");
+        ollama.extend_from_slice(&[0xE4, 0xB8]);
+        let cases = [(Api::Anthropic, anthropic), (Api::Ollama, ollama)];
+        for (api, body) in cases {
+            let mock = TestServer::new(vec![(test_content_type(api), body)]);
+            let model = test_model(&mock.base, api);
+            let (result, text, retries) = test_turn(&model).await;
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "invalid UTF-8 in model stream", "{api:?}");
+            assert_eq!(text, "shown", "{api:?}");
+            assert!(retries.is_empty(), "{api:?}: {retries:?}");
+            assert_eq!(mock.hits_after_join(), 1, "{api:?}");
         }
     }
 }

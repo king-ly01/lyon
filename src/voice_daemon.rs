@@ -56,6 +56,11 @@ fn daemon_slot() -> &'static Mutex<Option<ResidentServer>> {
 
 static WARMING: AtomicBool = AtomicBool::new(false);
 
+fn ensure_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Locates `sherpa-onnx-offline-websocket-server` inside the shared voice runtime directory.
 pub fn sherpa_ws_server_path() -> Option<(PathBuf, PathBuf)> {
     let base = voice::voice_data_dir().join("runtime");
@@ -95,6 +100,46 @@ fn normalized_server_lang(cfg: &voice::VoiceConfig) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_daemon_child(mut cmd: Command) -> std::io::Result<Child> {
+    use std::sync::mpsc;
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    fn owner() -> &'static Mutex<mpsc::Sender<Job>> {
+        static OWNER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+        OWNER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("lyon-voice-daemon-spawn".into())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .expect("start voice daemon spawn owner");
+            Mutex::new(tx)
+        })
+    }
+
+    let (result_tx, result_rx) = mpsc::channel();
+    let job: Job = Box::new(move || {
+        let _ = result_tx.send(cmd.spawn());
+    });
+    owner()
+        .lock()
+        .map_err(|_| std::io::Error::other("voice daemon spawn owner poisoned"))?
+        .send(job)
+        .map_err(|_| std::io::Error::other("voice daemon spawn owner exited"))?;
+    result_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("voice daemon spawn owner returned no result"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_daemon_child(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.spawn()
+}
+
 fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
     let model_id = voice::preferred_native_model_id(cfg).to_owned();
     let spec = voice::find_native_spec(&model_id)
@@ -106,7 +151,8 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
 
     let port = allocate_loopback_port()?;
     let lang = normalized_server_lang(cfg);
-    let log_file = std::env::temp_dir().join(format!("lyon-voice-daemon-{}.log", std::process::id()));
+    let log_file =
+        std::env::temp_dir().join(format!("lyon-voice-daemon-{}.log", std::process::id()));
 
     let mut cmd = Command::new(&bin);
     if lib.is_dir() {
@@ -150,39 +196,21 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
         .arg(format!("--log-file={}", log_file.display()));
 
     if spec.kind == "sensevoice" {
-        let model_file = if model_dir.join("model.int8.onnx").is_file() {
-            model_dir.join("model.int8.onnx")
-        } else {
-            model_dir.join("model.onnx")
-        };
+        let model_file =
+            voice::sense_voice_model_file(&model_dir).ok_or("未找到 SenseVoice 模型文件")?;
+        let tokens_file =
+            voice::sense_voice_tokens_file(&model_dir).ok_or("未找到 SenseVoice tokens.txt")?;
         let sv_lang = match lang.as_str() {
             "zh" | "en" | "ja" | "ko" | "yue" => lang.as_str(),
             _ => "auto",
         };
         cmd.arg(format!("--sense-voice-model={}", model_file.display()))
-            .arg(format!("--tokens={}", model_dir.join("tokens.txt").display()))
+            .arg(format!("--tokens={}", tokens_file.display()))
             .arg(format!("--sense-voice-language={sv_lang}"))
             .arg("--sense-voice-use-itn=true");
     } else {
-        let find_file = |needle: &str| -> Option<PathBuf> {
-            let mut candidates: Vec<PathBuf> = std::fs::read_dir(&model_dir)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(needle)
-                })
-                .collect();
-            candidates.sort_by_key(|p| !p.to_string_lossy().contains("int8"));
-            candidates.into_iter().next()
-        };
-        let enc = find_file("encoder").ok_or("未找到 Whisper encoder.onnx")?;
-        let dec = find_file("decoder").ok_or("未找到 Whisper decoder.onnx")?;
-        let tok = find_file("tokens").ok_or("未找到 Whisper tokens.txt")?;
+        let (enc, dec, tok) = voice::whisper_model_files(&model_dir)
+            .ok_or("未找到 Whisper encoder.onnx / decoder.onnx / tokens.txt")?;
         cmd.arg(format!("--whisper-encoder={}", enc.display()))
             .arg(format!("--whisper-decoder={}", dec.display()))
             .arg(format!("--tokens={}", tok.display()));
@@ -198,7 +226,29 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| format!("启动常驻语音服务失败：{e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: prctl and getppid are async-signal-safe; the hook runs between fork and exec.
+        // The child is spawned by the long-lived owner thread in spawn_daemon_child, so
+        // PDEATHSIG follows process exit instead of a short-lived caller thread's exit.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have died before prctl took effect.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let child = spawn_daemon_child(cmd)
+        .map_err(|e| format!("启动常驻语音服务失败：{e}"))?;
     Ok(ResidentServer {
         child,
         port,
@@ -210,24 +260,43 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
     })
 }
 
-async fn wait_tcp_ready(port: u16, timeout: Duration) -> bool {
+enum ReadyState {
+    Ready,
+    Exited,
+    Stopped,
+    TimedOut,
+}
+
+async fn wait_ws_ready(port: u16, pid: u32, timeout: Duration) -> ReadyState {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        {
+            let mut guard = daemon_slot().lock().unwrap();
+            match guard.as_mut() {
+                Some(srv) if srv.child.id() == pid => {
+                    if !srv.is_alive() {
+                        return ReadyState::Exited;
+                    }
+                }
+                _ => return ReadyState::Stopped,
+            }
+        }
         if tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_ok()
         {
-            return true;
+            return ReadyState::Ready;
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    false
+    ReadyState::TimedOut
 }
 
 /// Ensures the resident voice daemon is running for `cfg` and returns its localhost port.
 pub async fn ensure_daemon_running(cfg: &voice::VoiceConfig) -> Result<(u16, String)> {
     let want_model = voice::preferred_native_model_id(cfg).to_owned();
     let want_lang = normalized_server_lang(cfg);
+    let _serial = ensure_lock().lock().await;
 
     // Check if already alive with matching model & language.
     let existing = {
@@ -252,25 +321,55 @@ pub async fn ensure_daemon_running(cfg: &voice::VoiceConfig) -> Result<(u16, Str
         {
             return Ok(pair);
         }
-    }
-
-    // Spawn a fresh daemon (first time or after model/lang change).
-    let srv = spawn_ws_server(cfg)?;
-    let port = srv.port;
-    let model_id = srv.model_id.clone();
-    {
         let mut guard = daemon_slot().lock().unwrap();
-        if let Some(mut old) = guard.take() {
-            old.stop();
+        if let Some(mut srv) = guard.take() {
+            srv.stop();
         }
-        *guard = Some(srv);
     }
 
-    if !wait_tcp_ready(port, Duration::from_secs(12)).await {
-        stop_daemon();
-        return Err("常驻语音引擎启动超时".into());
+    // Spawn a fresh daemon (first time or after model/lang change). If it exits
+    // before listening, another process may have taken the probed port, so retry
+    // with a fresh port instead of leaving callers waiting on a dead child.
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_error = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let srv = spawn_ws_server(cfg)?;
+        let port = srv.port;
+        let model_id = srv.model_id.clone();
+        let pid = srv.child.id();
+        {
+            let mut guard = daemon_slot().lock().unwrap();
+            if let Some(mut old) = guard.take() {
+                old.stop();
+            }
+            *guard = Some(srv);
+        }
+        match wait_ws_ready(port, pid, Duration::from_secs(12)).await {
+            ReadyState::Ready => return Ok((port, model_id)),
+            ReadyState::Exited => {
+                let mut guard = daemon_slot().lock().unwrap();
+                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid) {
+                    if let Some(mut dead) = guard.take() {
+                        dead.stop();
+                    }
+                }
+                last_error = Some(format!("常驻语音引擎启动失败（端口 {port} 不可用）"));
+            }
+            ReadyState::Stopped => return Err("常驻语音引擎启动已取消".into()),
+            ReadyState::TimedOut => {
+                let mut guard = daemon_slot().lock().unwrap();
+                if guard.as_ref().is_some_and(|srv| srv.child.id() == pid) {
+                    if let Some(mut timed_out) = guard.take() {
+                        timed_out.stop();
+                    }
+                }
+                return Err("常驻语音引擎启动超时".into());
+            }
+        }
     }
-    Ok((port, model_id))
+    Err(last_error
+        .unwrap_or_else(|| "常驻语音引擎启动失败".into())
+        .into())
 }
 
 /// Returns the resident daemon port immediately ONLY if it is already warm and listening.
@@ -288,7 +387,10 @@ pub fn warm_daemon_port(cfg: &voice::VoiceConfig) -> Option<(u16, String)> {
 
 /// Pre-warms the resident voice daemon in the background (non-blocking) when recording starts.
 pub fn prewarm_in_background(runtime: &tokio::runtime::Handle, cfg: voice::VoiceConfig) {
-    if !cfg.source.eq_ignore_ascii_case("local") && !cfg.needs_initial_setup() && cfg.external_configured() {
+    if !cfg.source.eq_ignore_ascii_case("local")
+        && !cfg.needs_initial_setup()
+        && cfg.external_configured()
+    {
         return;
     }
     if warm_daemon_port(&cfg).is_some() {
@@ -457,7 +559,11 @@ pub async fn transcribe_pcm_warm(
 
     let hdr_str = String::from_utf8_lossy(&resp_buf);
     if !hdr_str.contains("101") {
-        return Err(format!("常驻语音服务握手失败: {}", hdr_str.lines().next().unwrap_or("")).into());
+        return Err(format!(
+            "常驻语音服务握手失败: {}",
+            hdr_str.lines().next().unwrap_or("")
+        )
+        .into());
     }
 
     // Sherpa-ONNX offline websocket protocol: <i32 sample_rate><i32 num_bytes><f32 samples...>
@@ -489,7 +595,12 @@ pub async fn transcribe_pcm_warm(
         srv.requests_served = srv.requests_served.saturating_add(1);
     }
 
-    let trimmed = raw_reply.trim();
+    parse_transcribe_reply(&raw_reply, &model_id)
+}
+
+/// Parses a raw daemon reply into `(text, detected_language, backend_label)`.
+fn parse_transcribe_reply(raw: &str, model_id: &str) -> Result<(String, String, String)> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("常驻语音引擎返回空结果".into());
     }
@@ -502,9 +613,10 @@ pub async fn transcribe_pcm_warm(
             .trim_matches(|c| matches!(c, '<' | '|' | '>'))
             .to_owned();
         let cleaned = voice::strip_sensevoice_tags(txt);
-        if !cleaned.is_empty() {
-            return Ok((cleaned, lang, format!("daemon:{model_id}")));
+        if cleaned.is_empty() {
+            return Err("常驻语音引擎未检测到有效人声".into());
         }
+        return Ok((cleaned, lang, format!("daemon:{model_id}")));
     }
     let cleaned = voice::strip_sensevoice_tags(trimmed);
     if cleaned.is_empty() {
@@ -544,7 +656,12 @@ pub fn extract_pcm16_wav(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let sz = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let sz = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         pos += 8;
         if id == b"data" {
             let end = (pos + sz).min(bytes.len());
@@ -608,8 +725,22 @@ pub fn restore_workspace_terms(raw: &str, workspace: Option<&Path>) -> String {
         }
     }
     for core in [
-        "Lyon", "GitHub", "Gitee", "Cargo.toml", "README.md", "MCP", "SSH", "API",
-        "Rust", "macOS", "Linux", "Windows", "PowerShell", "Docker", "JSON", "YAML",
+        "Lyon",
+        "GitHub",
+        "Gitee",
+        "Cargo.toml",
+        "README.md",
+        "MCP",
+        "SSH",
+        "API",
+        "Rust",
+        "macOS",
+        "Linux",
+        "Windows",
+        "PowerShell",
+        "Docker",
+        "JSON",
+        "YAML",
     ] {
         canon_terms.push(core.to_owned());
     }
@@ -669,7 +800,8 @@ fn clean_cjk_spacing(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for i in 0..chars.len() {
         let c = chars[i];
-        if c == ' ' && i > 0 && i + 1 < chars.len() && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
+        if c == ' ' && i > 0 && i + 1 < chars.len() && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1])
+        {
             continue;
         }
         out.push(c);
@@ -702,7 +834,8 @@ pub fn summarize_for_speech(markdown: &str) -> String {
         }
         // Skip markdown tables, horizontal rules, and pure box-drawing lines
         if t.starts_with('|')
-            || t.chars().all(|c| matches!(c, '-' | '=' | '─' | '━' | '═' | '│' | ' '))
+            || t.chars()
+                .all(|c| matches!(c, '-' | '=' | '─' | '━' | '═' | '│' | ' '))
         {
             continue;
         }
@@ -877,7 +1010,10 @@ mod tests {
         assert!(out.contains("Lyon"), "got: {out}");
         assert!(out.contains("Cargo.toml"), "got: {out}");
         assert!(out.contains("GitHub"), "got: {out}");
-        assert!(out.contains("帮我看一下"), "CJK spacing should collapse: {out}");
+        assert!(
+            out.contains("帮我看一下"),
+            "CJK spacing should collapse: {out}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -898,5 +1034,357 @@ mod tests {
         let (decoded, sr) = extract_pcm16_wav(&wav).expect("valid wav");
         assert_eq!(sr, 16_000);
         assert_eq!(decoded, samples);
+    }
+
+    #[test]
+    fn tri44_parse_reply_rejects_empty_and_strips_tags() {
+        assert!(parse_transcribe_reply("", "m").is_err(), "empty reply");
+        // A parsed-but-empty `text` must error instead of falling back to plain JSON.
+        assert!(parse_transcribe_reply(r#"{"text":"","lang":"zh"}"#, "m").is_err());
+        // A pure-tag JSON `text` is likewise not a valid utterance.
+        assert!(parse_transcribe_reply(r#"{"text":"<|zh|><|en|>","lang":"zh"}"#, "m").is_err());
+
+        let (text, lang, label) =
+            parse_transcribe_reply(r#"{"text":"<|zh|>你好 世界","lang":"zh"}"#, "m").expect("valid json");
+        assert_eq!(text, "你好 世界");
+        assert_eq!(lang, "zh");
+        assert_eq!(label, "daemon:m");
+
+        let (text, lang, label) = parse_transcribe_reply("  hello world  ", "m").expect("plain text");
+        assert_eq!(text, "hello world");
+        assert_eq!(lang, "");
+        assert_eq!(label, "daemon:m");
+    }
+
+    #[cfg(target_os = "linux")]
+    mod fs_p1_046 {
+        use super::super::{ensure_daemon_running, stop_daemon};
+        use crate::voice;
+        use std::{
+            ffi::{OsStr, OsString},
+            fs::{self, OpenOptions},
+            io::Write,
+            os::unix::fs::PermissionsExt,
+            path::{Path, PathBuf},
+            sync::atomic::{AtomicU64, Ordering},
+            time::{Duration, Instant},
+        };
+
+        const FAKE_DAEMON_TEST: &str =
+            "voice_daemon::tests::fs_p1_046::fp1046_fake_daemon_entry";
+        const ORPHAN_TEST: &str =
+            "voice_daemon::tests::fs_p1_046::fp1046_orphan_daemon_dies_with_parent";
+        const ENV_KEYS: &[&str] = &[
+            "XDG_DATA_HOME",
+            "LYON_TEST_FS_P1_046_SPAWN_LOG",
+            "LYON_TEST_FS_P1_046_PID_FILE",
+            "LYON_TEST_FS_P1_046_FAIL_ONCE",
+            "LYON_TEST_FS_P1_046_DELAY_MS",
+            "LYON_TEST_FS_P1_046_DAEMON",
+            "LYON_TEST_FS_P1_046_ARGS",
+            "LYON_TEST_FS_P1_046_DRIVER",
+        ];
+        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+        struct Fixture {
+            root: PathBuf,
+            saved: Vec<(&'static str, Option<OsString>)>,
+        }
+
+        impl Fixture {
+            fn new(tag: &str) -> Self {
+                stop_daemon();
+                let saved = ENV_KEYS
+                    .iter()
+                    .map(|key| (*key, std::env::var_os(key)))
+                    .collect();
+                let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir().join(format!(
+                    "lyon-fp1046-{tag}-{}-{seq}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&root);
+                let xdg = root.join("xdg");
+                let voice_root = xdg.join("lyon").join("voice");
+                let bin_dir = voice_root.join("runtime").join("bin");
+                let model_dir = voice_root.join("models").join("sensevoice-small");
+                fs::create_dir_all(&bin_dir).unwrap();
+                fs::create_dir_all(&model_dir).unwrap();
+                fs::write(model_dir.join("model.int8.onnx"), b"fake-model").unwrap();
+                fs::write(model_dir.join("tokens.txt"), b"fake-tokens").unwrap();
+                let exe = std::env::current_exe().unwrap();
+                let exe = exe.to_string_lossy();
+                let script = format!(
+                    "#!/bin/sh\nLYON_TEST_FS_P1_046_ARGS=\"$*\"\nexport LYON_TEST_FS_P1_046_ARGS\nexport LYON_TEST_FS_P1_046_DAEMON=1\nexec {} --exact {}\n",
+                    sh_quote(&exe),
+                    sh_quote(FAKE_DAEMON_TEST)
+                );
+                let bin = bin_dir.join("sherpa-onnx-offline-websocket-server");
+                fs::write(&bin, script).unwrap();
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+                let spawn_log = root.join("spawns.log");
+                let pid_file = root.join("daemon.pid");
+                // SAFETY: fs-p1-046 tests run one at a time and restore every variable on drop.
+                unsafe {
+                    std::env::set_var("XDG_DATA_HOME", &xdg);
+                    std::env::set_var("LYON_TEST_FS_P1_046_SPAWN_LOG", &spawn_log);
+                    std::env::set_var("LYON_TEST_FS_P1_046_PID_FILE", &pid_file);
+                    for key in [
+                        "LYON_TEST_FS_P1_046_FAIL_ONCE",
+                        "LYON_TEST_FS_P1_046_DELAY_MS",
+                        "LYON_TEST_FS_P1_046_DAEMON",
+                        "LYON_TEST_FS_P1_046_ARGS",
+                        "LYON_TEST_FS_P1_046_DRIVER",
+                    ] {
+                        std::env::remove_var(key);
+                    }
+                }
+                Self { root, saved }
+            }
+
+            fn set_env(&self, key: &'static str, value: impl AsRef<OsStr>) {
+                debug_assert!(ENV_KEYS.contains(&key));
+                // SAFETY: see Fixture::new.
+                unsafe { std::env::set_var(key, value); }
+            }
+
+            fn reap_spawned(&self) {
+                let Some(exe) = std::env::current_exe().ok() else {
+                    return;
+                };
+                let log = fs::read_to_string(self.root.join("spawns.log")).unwrap_or_default();
+                for line in log.lines() {
+                    let Some(pid) = line
+                        .split_whitespace()
+                        .next()
+                        .and_then(|pid| pid.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    if our_daemon_running(pid, &exe) {
+                        // SAFETY: pid came from our isolated fake daemon's own spawn log.
+                        unsafe { libc::kill(pid, libc::SIGKILL); }
+                    }
+                }
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                stop_daemon();
+                self.reap_spawned();
+                for (key, value) in self.saved.drain(..) {
+                    // SAFETY: see Fixture::new.
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn sh_quote(value: &str) -> String {
+            format!("'{}'", value.replace('\'', "'\\''"))
+        }
+
+        fn spawned_pids(fx: &Fixture) -> Vec<i32> {
+            fs::read_to_string(fx.root.join("spawns.log"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_whitespace().next()?.parse::<i32>().ok())
+                .collect()
+        }
+
+        fn our_daemon_running(pid: i32, exe: &Path) -> bool {
+            let Ok(actual) = fs::read_link(format!("/proc/{pid}/exe")) else {
+                return false;
+            };
+            let expected = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+            if actual.as_path() != exe && actual.as_path() != expected.as_path() {
+                return false;
+            }
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            !matches!(rest.trim_start().chars().next(), None | Some('Z' | 'X'))
+        }
+
+        fn run_fake_daemon() -> ! {
+            let args = std::env::var("LYON_TEST_FS_P1_046_ARGS").unwrap_or_default();
+            let port = args
+                .split_whitespace()
+                .find_map(|arg| arg.strip_prefix("--port="))
+                .and_then(|value| value.parse::<u16>().ok())
+                .expect("fake daemon --port argument");
+            if let Ok(log) = std::env::var("LYON_TEST_FS_P1_046_SPAWN_LOG")
+                && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log)
+            {
+                let line = format!("{} {port}\n", std::process::id());
+                let _ = file.write_all(line.as_bytes());
+            }
+            if let Ok(marker) = std::env::var("LYON_TEST_FS_P1_046_FAIL_ONCE")
+                && !Path::new(&marker).exists()
+            {
+                let _ = fs::write(marker, port.to_string());
+                std::process::exit(23);
+            }
+            if let Ok(pid_file) = std::env::var("LYON_TEST_FS_P1_046_PID_FILE") {
+                let _ = fs::write(pid_file, std::process::id().to_string());
+            }
+            if let Ok(ms) = std::env::var("LYON_TEST_FS_P1_046_DELAY_MS")
+                && let Ok(ms) = ms.parse::<u64>()
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind fake daemon");
+            for stream in listener.incoming() {
+                if let Ok(stream) = stream {
+                    drop(stream);
+                }
+            }
+            unreachable!()
+        }
+
+        fn run_driver() -> ! {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("driver runtime");
+            let cfg = voice::VoiceConfig::default();
+            match runtime.block_on(ensure_daemon_running(&cfg)) {
+                Ok(_) => unsafe { libc::_exit(0) },
+                Err(error) => {
+                    eprintln!("driver setup failed: {error}");
+                    unsafe { libc::_exit(3) }
+                }
+            }
+        }
+
+        #[test]
+        fn fp1046_fake_daemon_entry() {
+            if std::env::var_os("LYON_TEST_FS_P1_046_DAEMON").is_none() {
+                return;
+            }
+            run_fake_daemon();
+        }
+
+        #[test]
+        fn fp1046_port_conflict_retries_fresh_port() {
+            if crate::run_env_fixture_in_child() { return; }
+            let fx = Fixture::new("retry");
+            fx.set_env("LYON_TEST_FS_P1_046_FAIL_ONCE", fx.root.join("fail.once"));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let cfg = voice::VoiceConfig::default();
+            let (port, _) = runtime
+                .block_on(ensure_daemon_running(&cfg))
+                .expect("second attempt starts the daemon");
+            let pids = spawned_pids(&fx);
+            assert!(
+                pids.len() >= 2,
+                "expected a fresh spawn after the early exit, got {pids:?}"
+            );
+            assert!(
+                std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+                "daemon on port {port} is not listening"
+            );
+        }
+
+        #[test]
+        fn fp1046_concurrent_ensure_shares_one_daemon() {
+            if crate::run_env_fixture_in_child() { return; }
+            let fx = Fixture::new("concurrent");
+            fx.set_env("LYON_TEST_FS_P1_046_DELAY_MS", "180");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let cfg = voice::VoiceConfig::default();
+            let (first, second) = runtime.block_on(async {
+                tokio::join!(
+                    ensure_daemon_running(&cfg),
+                    ensure_daemon_running(&cfg)
+                )
+            });
+            let first = first.expect("first caller gets a daemon");
+            let second = second.expect("second caller gets a daemon");
+            assert_eq!(first.0, second.0, "both callers share the same daemon port");
+            let pids = spawned_pids(&fx);
+            assert_eq!(pids.len(), 1, "only one daemon should spawn, got {pids:?}");
+            assert!(
+                std::net::TcpStream::connect(("127.0.0.1", first.0)).is_ok(),
+                "shared daemon on port {} is not listening",
+                first.0
+            );
+        }
+
+        #[test]
+        fn fp1046_short_lived_caller_thread_keeps_daemon() {
+            if crate::run_env_fixture_in_child() { return; }
+            let fx = Fixture::new("caller-thread");
+            let port = std::thread::spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("caller runtime");
+                let cfg = voice::VoiceConfig::default();
+                runtime
+                    .block_on(ensure_daemon_running(&cfg))
+                    .map(|(port, _)| port)
+                    .expect("daemon ready in short-lived caller")
+            })
+            .join()
+            .expect("caller thread finished");
+            std::thread::sleep(Duration::from_millis(150));
+            let exe = std::env::current_exe().unwrap();
+            let pids = spawned_pids(&fx);
+            assert_eq!(pids.len(), 1, "expected one daemon, got {pids:?}");
+            assert!(
+                our_daemon_running(pids[0], &exe),
+                "daemon {} died when its short-lived caller thread exited",
+                pids[0]
+            );
+            assert!(
+                std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+                "daemon on port {port} should still listen after caller thread exit"
+            );
+        }
+
+        #[test]
+        fn fp1046_orphan_daemon_dies_with_parent() {
+            if crate::run_env_fixture_in_child() { return; }
+            if std::env::var_os("LYON_TEST_FS_P1_046_DRIVER").is_some() {
+                run_driver();
+            }
+            let fx = Fixture::new("orphan");
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(&exe)
+                .args(["--exact", ORPHAN_TEST])
+                .env("LYON_TEST_FS_P1_046_DRIVER", "1")
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(0), "driver process failed: {status}");
+            let pid = fs::read_to_string(fx.root.join("daemon.pid"))
+                .expect("fake daemon wrote its pid")
+                .trim()
+                .parse::<i32>()
+                .expect("daemon pid");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut running = our_daemon_running(pid, &exe);
+            while running && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                running = our_daemon_running(pid, &exe);
+            }
+            assert!(!running, "daemon {pid} survived its parent's abnormal exit");
+        }
     }
 }

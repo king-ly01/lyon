@@ -2,7 +2,7 @@
 use crate::platform;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs::File,
     io::Write,
     path::PathBuf,
     sync::Mutex,
@@ -52,6 +52,8 @@ pub fn record(level: &str, event: &str, fields: Value) {
     let Some(path) = log_path() else {
         return;
     };
+    let mut fields = fields;
+    sanitize(&mut fields);
     let line = json!({
         "ts_ms": now_ms(),
         "level": level,
@@ -63,25 +65,55 @@ pub fn record(level: &str, event: &str, fields: Value) {
         return;
     };
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let _ = append(&path, &serialized);
+}
+
+fn sanitize(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(sanitize),
+        Value::Object(map) => for (k, v) in map {
+            let lower = k.to_ascii_lowercase();
+            if ["token", "password", "passwd", "authorization", "credential", "secret", "cookie", "api_key", "api-key", "apikey"].iter().any(|key|lower.contains(key)) && !v.is_number() {
+                *v = json!("[redacted]");
+            } else { sanitize(v); }
+        },
+        Value::String(text) => *text = crate::store::redact_output(text),
+        _ => (),
     }
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() >= MAX_BYTES
-    {
-        let rotated = path.with_extension("jsonl.1");
-        let _ = fs::rename(&path, rotated);
+}
+
+fn append(path: &std::path::Path, line: &str) -> crate::Result<()> {
+    let path = std::path::absolute(path)?;
+    let (root, mut parts) = platform::root_and_parts(&path)?;
+    let name = parts.pop().ok_or("missing log filename")?;
+    let dir = platform::descend(root, &parts, true)?;
+    let open = || -> crate::Result<File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            let flags = OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            Ok(File::from(openat(dir.file(), name, flags, Mode::RUSR | Mode::WUSR)?))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            Ok(std::fs::OpenOptions::new().append(true).create(true).custom_flags(0x00200000).open(&path)?)
+        }
+    };
+    let mut file = open()?;
+    platform::same_private_file(&dir, name, &file)?;
+    if file.metadata()?.len() >= MAX_BYTES {
+        drop(file);
+        let rotated = format!("{name}.1");
+        #[cfg(unix)]
+        rustix::fs::renameat(dir.file(),name,dir.file(),rotated.as_str())?;
+        #[cfg(windows)]
+        std::fs::rename(&path, path.with_file_name(rotated))?;
+        file = open()?;
+        platform::same_private_file(&dir, name, &file)?;
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut file) = opts.open(&path) {
-        let _ = writeln!(file, "{serialized}");
-    }
+    writeln!(file, "{line}")?;
+    Ok(())
 }
 
 pub fn info(event: &str, fields: Value) {

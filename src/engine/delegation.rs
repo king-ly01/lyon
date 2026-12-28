@@ -386,22 +386,46 @@ pub(super) async fn round(
     track: Option<&str>,
     deadline: tokio::time::Instant,
 ) -> std::result::Result<Result<()>, &'static str> {
-    let (sink, mut rx) = mpsc::channel(16);
-    let work = engine.run_messages(messages, &sink, None, Some(tx), track);
+    let (sink, rx) = mpsc::channel(16);
+    // Keep the nested turn out of the parent's already-deep polling stack.
+    let work = Box::pin(engine.run_messages(messages, &sink, None, Some(tx), track));
+    deliver(engine, work, rx, tx, deadline).await
+}
+
+/// Drives the child's run `work` and forwards the progress it queues: its text to the
+/// agent display and its retries to `tx`. The child's other events stay private.
+async fn deliver(
+    engine: &Engine,
+    work: impl std::future::Future<Output = Result<()>>,
+    mut rx: mpsc::Receiver<Event>,
+    tx: &Events,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Result<()>, &'static str> {
     tokio::pin!(work);
     let deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
             _ = &mut deadline => return Err(TIMED_OUT),
-            result = &mut work => return Ok(result),
-            Some(event) = rx.recv() => {
-                if let Event::Delta(delta) = &event { engine.agent_delta(delta); }
-                if let Event::Retry { .. } = event {
-                    let _ = tx.try_send(event);
+            result = &mut work => {
+                // The child has stopped, so nothing more will be queued: the events it left
+                // behind are its last progress and are delivered before the result.
+                while let Ok(event) = rx.try_recv() {
+                    forward(engine, tx, event);
                 }
+                return Ok(result);
             }
+            Some(event) = rx.recv() => forward(engine, tx, event),
         }
+    }
+}
+
+fn forward(engine: &Engine, tx: &Events, event: Event) {
+    if let Event::Delta(delta) = &event {
+        engine.agent_delta(delta);
+    }
+    if let Event::Retry { .. } = event {
+        let _ = tx.try_send(event);
     }
 }
 
@@ -437,7 +461,7 @@ pub(super) fn manage_task_definition(full: bool) -> Value {
     checks["description"] = json!(
         "Verify a stopped task. All checks must pass, including at least one artifact check (file_exists, file_size, non_empty, sha256, regex or json_field). exit_code, process_running and window_title are read-only signals and cannot establish business_verified alone."
     );
-    json!({"type":"function","function":{"name":"manage_task","description":"List, inspect, wait or kill this session's tasks; list its subagents. Prefer wait (10s default, up to 60s); timeout does not cancel. For a stopped task, verify either compares path (up to 64 MiB) against an independently expected sha256, or evaluates checks on the artifacts. A match or an exit code does not prove provenance or business completion.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","status","wait","kill","verify","subagents"]},"task_id":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60},"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"checks":checks},"required":["action"],"additionalProperties":false}}})
+    json!({"type":"function","function":{"name":"manage_task","description":"List, inspect, wait or kill this session's tasks; list its subagents. Prefer wait over repeated status polling: wait blocks until the task settles (30s default, up to 600s); omit task_id to wait for whichever running task finishes first, or set task_id=all to wait for all currently running tasks. Zero seconds checks immediately. Timeout does not cancel. Waiting, list and status do not consume the tool budget. For a stopped task, verify either compares path (up to 64 MiB) against an independently expected sha256, or evaluates checks on the artifacts. A match or an exit code does not prove provenance or business completion.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","status","wait","kill","verify","subagents"]},"task_id":{"type":"string"},"timeout_secs":{"type":"integer","minimum":0,"maximum":600},"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"checks":checks},"required":["action"],"additionalProperties":false}}})
 }
 
 pub(super) fn delegate_properties() -> Value {
@@ -831,5 +855,78 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    #[tokio::test]
+    async fn round_delivers_the_progress_queued_behind_a_finished_child() {
+        let root = std::env::temp_dir().join(format!("lyon-delegation-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::store::Store::open(&root.join("sessions.sqlite")).unwrap();
+        let engine = Engine::new(
+            crate::model::Model::new("http://127.0.0.1:9/v1", None, "test").unwrap(),
+            store,
+            None,
+            1,
+        )
+        .unwrap()
+        .cancellable_job();
+        let running = engine
+            .track_agent("look around", "explore", "test")
+            .unwrap();
+        let mut child = engine.clone();
+        child.running_id = Some(running.id);
+        let (tx, mut retries) = mpsc::channel(64);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut words = 0;
+        // A child that fills the queue and then finishes, and one whose stream is longer
+        // than the queue: whatever it left queued is its last progress, and all of it
+        // reaches the display before the result does.
+        for queued in [16usize, 64] {
+            let (sink, progress) = mpsc::channel(16);
+            let work = async move {
+                for _ in 0..queued - 4 {
+                    sink.send(Event::Delta("word ".into())).await.unwrap();
+                }
+                for attempt in 0..4 {
+                    sink.send(Event::Retry {
+                        attempt,
+                        max: 4,
+                        reason: "rate limited".into(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                Ok(())
+            };
+            let result = deliver(&child, work, progress, &tx, deadline).await;
+            assert!(matches!(result, Ok(Ok(()))), "{queued}: {result:?}");
+            words += queued - 4;
+            let tail = engine
+                .agent_snapshots()
+                .into_iter()
+                .find(|agent| agent.id == running.id)
+                .map(|agent| agent.tail)
+                .unwrap();
+            assert_eq!(tail, "word ".repeat(words), "{queued} queued");
+            let mut seen = Vec::new();
+            while let Ok(event) = retries.try_recv() {
+                seen.push(event);
+            }
+            assert_eq!(
+                seen,
+                (0..4)
+                    .map(|attempt| Event::Retry {
+                        attempt,
+                        max: 4,
+                        reason: "rate limited".into()
+                    })
+                    .collect::<Vec<_>>(),
+                "{queued} queued"
+            );
+        }
+        drop(running);
+        drop(child);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

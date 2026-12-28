@@ -21,14 +21,33 @@ pub(super) fn list_window(len: usize, selected: usize, rows: u16) -> (u16, usize
     (height, start, shown)
 }
 
+/// Clips `text` to `width` cells without splitting a grapheme cluster.
+fn clip_graphemes(text: &str, width: usize) -> &str {
+    let mut left = width;
+    for (i, cluster) in text.grapheme_indices(true) {
+        let Some(next) = left.checked_sub(cluster.width()) else {
+            return &text[..i];
+        };
+        left = next;
+    }
+    text
+}
+
+/// Keeps a single-line field from carrying raw tabs or newlines into a
+/// DECAWM-off row, where they would not be counted by the clip width.
+fn single_line(text: &str) -> String {
+    safe(text).replace(['\n', '\t'], " ")
+}
+
 pub(super) fn clip_tail(text: &str, width: usize) -> &str {
     if text.width() <= width {
         return text;
     }
+    let clusters: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
     let mut used = 0;
     let mut start = text.len();
-    for (i, c) in text.char_indices().rev() {
-        let w = c.width().unwrap_or(0);
+    for (i, cluster) in clusters.into_iter().rev() {
+        let w = cluster.width();
         if used + w > width {
             break;
         }
@@ -36,6 +55,22 @@ pub(super) fn clip_tail(text: &str, width: usize) -> &str {
         start = i;
     }
     &text[start..]
+}
+
+/// `clip_tail` for the fixed Inline status row: the same tail cut, counted in the
+/// grapheme cells `inline_clip` budgets, so what this keeps is never cut again.
+fn inline_tail(text: &str, width: usize) -> &str {
+    let mut budget = width;
+    let mut end = text.len();
+    for cluster in text.graphemes(true).rev() {
+        let cells = cluster.width_cjk().max(cluster.width());
+        if cells > budget {
+            break;
+        }
+        budget -= cells;
+        end -= cluster.len();
+    }
+    &text[end..]
 }
 
 /// A list prompt (the approval or the question) in Alternate mode: the header page
@@ -51,10 +86,21 @@ fn footer(view: &ListView, width: usize) -> (String, String) {
     (first, status)
 }
 
+/// The footer of an Inline list prompt: `inline_clip` cuts the status row again
+/// from the right in grapheme cells, so a pinned status is cut once here, with
+/// the same cell rule, to keep its tail.
+fn inline_footer(view: &ListView, width: usize) -> (String, String) {
+    let mut hints = approval_cells(&view.hint, width, if view.pinned_status { 1 } else { 2 }).into_iter();
+    let first = hints.next().unwrap_or_default();
+    let status = if view.pinned_status { inline_tail(&view.status, width).to_owned() }
+        else { hints.next().unwrap_or_else(|| view.status.clone()) };
+    (first, status)
+}
+
 fn choice_row(label: &str, note: &str, selected: bool, color: bool, theme: Theme, width: usize, inline: bool) -> (String, usize) {
     let label = if selected { format!("[{label}]") } else { format!(" {label}") };
     let row = safe(&row_text(&label, note)).replace(['\n', '\t'], " ");
-    let row = if inline { inline_clip(&row, width) } else { clip(&row, width) };
+    let row = if inline { inline_clip(&row, width) } else { clip_graphemes(&row, width) };
     let line = if selected && let Some(code) = theme.highlight(color) {
         format!("{code}{row}\x1b[0m")
     } else { row.to_owned() };
@@ -73,8 +119,9 @@ pub(super) fn list_rows(
     let (height, start, shown) = list_window(items.len(), view.selected, rows);
     if height > 0 {
         let top = rows.saturating_sub(FOOTER + height);
+        let page = single_line(&view.page);
         queue!(out, cursor::MoveTo(0, top))?;
-        write!(out, "{}", styled(clip(&view.page, width), "1;33", color))?;
+        inline_line(out, &styled(clip_graphemes(&page, width), "1;33", color), false)?;
         draw_rows(
             out,
             &items[start..start + shown],
@@ -86,21 +133,19 @@ pub(super) fn list_rows(
         )?;
     }
     let (first, rest) = footer(view, width);
+    let first = single_line(&first);
+    let rest = single_line(&rest);
     if rows >= FOOTER {
         queue!(out, cursor::MoveTo(0, rows - FOOTER))?;
-        write!(out, "{}", styled(&"─".repeat(width), "2", color))?;
+        inline_line(out, &styled(&"─".repeat(width), "2", color), false)?;
     }
     if rows >= 2 {
         queue!(out, cursor::MoveTo(0, rows - 2))?;
-        write!(
-            out,
-            "{}",
-            styled(&first, "1", color)
-        )?;
+        inline_line(out, &styled(&first, "1", color), false)?;
     }
     if rows >= 1 {
         queue!(out, cursor::MoveTo(0, rows - 1))?;
-        write!(out, "{}", styled(clip(&rest, width), "2", color))?;
+        inline_line(out, &styled(clip_graphemes(&rest, width), "2", color), false)?;
     }
     execute!(out, cursor::Hide)
 }
@@ -203,7 +248,7 @@ pub(super) fn list_inline(
     let rule = inline_rule_width(width);
     out.inline_row_widths.push(rule);
     inline_line(out, &styled(&"─".repeat(rule), "2", color), true)?;
-    let (first, status) = footer(view, width);
+    let (first, status) = inline_footer(view, width);
     let rest = inline_clip(&status, width);
     let first = inline_clip(&first, width);
     out.inline_row_widths.push(first.width());
@@ -240,12 +285,12 @@ pub(super) fn clip_ellipsis(text: &str, max_width: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     let limit = max_width - 1;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    for cluster in text.graphemes(true) {
+        let w = cluster.width();
         if used + w > limit {
             break;
         }
-        out.push(ch);
+        out.push_str(cluster);
         used += w;
     }
     out.push('…');
@@ -339,7 +384,7 @@ pub(super) fn draw_profile_rows(
             width,
         );
         queue!(out, cursor::MoveTo(0, top + offset as u16))?;
-        write!(out, "{rendered}")?;
+        inline_line(out, &rendered, false)?;
     }
     Ok(())
 }
@@ -365,7 +410,251 @@ pub(super) fn draw_rows(
     for (offset, (label, description)) in entries.iter().enumerate() {
         queue!(out, cursor::MoveTo(0, top + offset as u16))?;
         let (line, _) = choice_row(label.as_ref(), description.as_ref(), offset == selected, color, theme, width, false);
-        write!(out, "{line}")?;
+        inline_line(out, &line, false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRI19_INPUT: &str = "123456789·123456789Z";
+
+    fn tri19_pinned_view(status: &str) -> ListView {
+        ListView {
+            actions: vec![],
+            selected: 0,
+            page: String::new(),
+            hint: String::new(),
+            status: status.to_owned(),
+            pinned_status: true,
+        }
+    }
+
+    fn tri19_alternate_frame(view: &ListView, width: usize) -> String {
+        let mut out = Screen::new(Vec::new(), true);
+        list_rows(&mut out, view, &view.actions, true, Theme::default(), 24, width).unwrap();
+        String::from_utf8(out.writer).unwrap()
+    }
+
+    fn tri19_inline_frame(view: &ListView, width: usize) -> (String, Vec<usize>) {
+        let mut out = Screen::new(Vec::new(), true);
+        out.inline = true;
+        list_inline(&mut out, view, &view.actions, true, Theme::default(), 24, width).unwrap();
+        let frame = std::str::from_utf8(&out.writer).unwrap().to_owned();
+        (frame, out.inline_row_widths.clone())
+    }
+
+    #[test]
+    fn tri19_inline_pinned_status_keeps_tail_within_width() {
+        let view = tri19_pinned_view(TRI19_INPUT);
+        // 9 + 2 (ambiguous `·` counts as a CJK cell) + 9 + 1 = 21 cells: one leading digit must go, not `Z`.
+        let (_, status) = inline_footer(&view, 20);
+        assert_eq!(status, "23456789·123456789Z");
+        assert!(status.ends_with('Z'));
+        assert_eq!(status.width_cjk(), 20);
+        assert_eq!(inline_clip(&status, 20), "23456789·123456789Z");
+
+        let (frame, widths) = tri19_inline_frame(&view, 20);
+        let status_row = widths.last().copied().unwrap_or(0);
+        assert!(status_row <= 20, "status row {status_row} cells in {widths:?}");
+        assert!(frame.contains('Z'), "tail lost in inline frame: {frame:?}");
+    }
+
+    #[test]
+    fn tri19_inline_pinned_status_cuts_wide_clusters_from_the_tail() {
+        let (_, status) = inline_footer(&tri19_pinned_view("a中b文c字d"), 5);
+        assert_eq!(status, "c字d");
+        assert!(status.ends_with('d'));
+        assert_eq!(status.width_cjk(), 4);
+        assert_eq!(inline_clip(&status, 5), "c字d");
+    }
+
+    #[test]
+    fn tri19_alternate_pinned_status_keeps_clip_tail() {
+        let view = tri19_pinned_view(TRI19_INPUT);
+        let (_, status) = footer(&view, 8);
+        assert_eq!(status, clip_tail(TRI19_INPUT, 8));
+        assert!(status.ends_with('Z'));
+    }
+
+    #[test]
+    fn tri19_wide_terminal_differs_only_in_inline_mode() {
+        let view = tri19_pinned_view(TRI19_INPUT);
+        // 20 plain cells fit the whole input, so Alternate keeps it as it was.
+        let (_, status) = footer(&view, 20);
+        assert_eq!(status, TRI19_INPUT, "Alternate mode must not lose its first digit");
+        let frame = tri19_alternate_frame(&view, 20);
+        assert!(frame.contains(&format!("\x1b[2m{TRI19_INPUT}\x1b[0m")), "Alternate status row: {frame:?}");
+
+        // 21 grapheme cells do not: only Inline drops one leading digit and keeps `Z`.
+        let (_, status) = inline_footer(&view, 20);
+        assert_eq!(status, "23456789·123456789Z");
+        assert_eq!(status.width_cjk(), 20);
+        let (frame, widths) = tri19_inline_frame(&view, 20);
+        let status_row = widths.last().copied().unwrap_or(0);
+        assert!(status_row <= 20, "status row {status_row} cells in {widths:?}");
+        assert!(frame.contains("23456789·123456789Z"), "tail lost in inline frame: {frame:?}");
+        assert!(frame.ends_with("Z\x1b[0m\x1b[?7h\x1b[K"), "status row cut again: {frame:?}");
+    }
+
+    #[test]
+    fn tri19_short_input_keeps_leading_whitespace_in_both_modes() {
+        let view = tri19_pinned_view("  ab");
+        let (_, status) = footer(&view, 20);
+        assert_eq!(status, "  ab");
+        let (_, status) = inline_footer(&view, 20);
+        assert_eq!(status, "  ab");
+    }
+
+    #[test]
+    fn fs_p1_010_list_clipping_keeps_grapheme_clusters_intact() {
+        let family = "👨‍👩‍👧";
+        let heart = "❤️";
+        assert_eq!(family.width(), 2);
+        assert_eq!(heart.width(), 2);
+
+        // Tail clipping must not leave a trailing ZWJ or VS16 half a cluster.
+        assert_eq!(clip_tail(&format!("x{family}"), 2), family);
+        assert_eq!(clip_tail(&format!("ab{heart}"), 2), heart);
+        assert_eq!(clip_tail("abcdef", 3), "def");
+        assert_eq!(clip_tail("abc", 5), "abc");
+        assert_eq!(clip_tail("abc", 0), "");
+
+        // Ellipsis clipping must not split a cluster or exceed the cell budget.
+        assert_eq!(clip_ellipsis(&format!("{family}!!"), 3), format!("{family}…"));
+        assert_eq!(clip_ellipsis(&format!("x{family}!!"), 4), format!("x{family}…"));
+        assert_eq!(clip_ellipsis("ab❤️c", 4), "ab…");
+        assert_eq!(clip_ellipsis(&format!("x{family}"), 2), "x…");
+        assert_eq!(clip_ellipsis("abc", 10), "abc");
+        assert_eq!(clip_ellipsis("abc", 0), "");
+        assert_eq!(clip_ellipsis("abc", 1), "…");
+    }
+
+    #[test]
+    fn fs_p1_010_list_clipping_keycap_vs16_zwj_uses_display_width() {
+        let keycap = "*\u{fe0f}\u{20e3}";
+        let heart = "\u{2764}\u{fe0f}";
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!((keycap.width(), heart.width(), family.width()), (2, 2, 2));
+
+        assert_eq!(clip_graphemes(&format!("{keycap}x"), 1), "");
+        assert_eq!(clip_graphemes(&format!("{keycap}x"), 2), keycap);
+        assert_eq!(clip_graphemes(&format!("{heart}x"), 1), "");
+        assert_eq!(clip_graphemes(&format!("{heart}x"), 2), heart);
+        assert_eq!(clip_graphemes(&format!("{family}x"), 1), "");
+        assert_eq!(clip_graphemes(&format!("{family}x"), 2), family);
+
+        assert_eq!(clip_tail(&format!("x{keycap}"), 2), keycap);
+        assert_eq!(clip_tail(&format!("x{keycap}"), 1), "");
+        assert_eq!(clip_ellipsis(&format!("{keycap}!!"), 3), format!("{keycap}…"));
+        assert_eq!(clip_ellipsis(&format!("{keycap}!!"), 2), "…");
+    }
+
+    #[test]
+    fn fs_p1_010_render_clip_counts_tabs_and_ansi_by_cells() {
+        use crate::render::clip;
+
+        // Printable ASCII keeps its one-byte-per-cell fast path.
+        assert_eq!(clip("abcdef", 3), "abc");
+        assert_eq!(clip("abc", 5), "abc");
+
+        // A tab advances to the next 8-column stop instead of counting as one byte.
+        assert_eq!(clip("a\tbc", 3), "a");
+        assert_eq!(clip("a\tbc", 10), "a\tbc");
+        assert_eq!(clip("\txyz", 7), "");
+        assert_eq!(clip("\txyz", 8), "\t");
+        assert_eq!(clip("ab\tc", 8), "ab\t");
+
+        // ANSI SGR and OSC 8 sequences are zero-width and never split.
+        let red = "\x1b[31mabc\x1b[0m";
+        assert_eq!(clip(red, 3), red);
+        assert_eq!(clip(red, 2), "\x1b[31mab");
+        assert_eq!(clip("\x1b[1;36m中文\x1b[0m", 2), "\x1b[1;36m中");
+        let link = "\x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\";
+        assert_eq!(clip(link, 2), "\x1b]8;;https://example.com\x1b\\cl");
+    }
+
+    fn list_view(page: &str, status: &str) -> ListView {
+        ListView {
+            actions: vec![("one".into(), String::new()), ("two".into(), String::new())],
+            selected: 0,
+            page: page.into(),
+            hint: "hint".into(),
+            status: status.into(),
+            pinned_status: false,
+        }
+    }
+
+    #[test]
+    fn fs_p1_011_alternate_list_rows_disable_autowrap() {
+        // A tab in the header or status is normalized first so it cannot expand
+        // past the clip budget. Every row is written between DECAWM-off/on.
+        let view = list_view("page\tx", "status\tx");
+        let items = [("one", ""), ("two", "")];
+        let mut out = Screen::new(Vec::new(), false);
+        list_rows(&mut out, &view, &items, false, Theme::Default, 8, 12).unwrap();
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(!text.contains('\t'), "raw tab escaped into a list row: {text:?}");
+        assert!(
+            text.contains("\x1b[3;1H\r\x1b[?7lpage x\x1b[?7h\x1b[K")
+                && text.contains("\x1b[4;1H\r\x1b[?7l[one]\x1b[?7h\x1b[K")
+                && text.contains("\x1b[5;1H\r\x1b[?7l two\x1b[?7h\x1b[K")
+                && text.contains("\x1b[6;1H\r\x1b[?7l────────────\x1b[?7h\x1b[K")
+                && text.contains("\x1b[7;1H\r\x1b[?7lhint\x1b[?7h\x1b[K")
+                && text.contains("\x1b[8;1H\r\x1b[?7lstatus x\x1b[?7h\x1b[K"),
+            "all header, action, footer and status rows need DECAWM-off: {text:?}"
+        );
+        assert_eq!(text.matches("\x1b[?7l").count(), 6, "{text:?}");
+        assert_eq!(
+            text.matches("\x1b[?7h").count(),
+            text.matches("\x1b[?7l").count(),
+            "autowrap is restored after every row: {text:?}"
+        );
+    }
+
+    #[test]
+    fn fs_p1_011_draw_rows_and_profiles_disable_autowrap() {
+        let mut rows = Vec::new();
+        draw_rows(
+            &mut rows,
+            &[("中", ""), ("two", "")],
+            2,
+            0,
+            false,
+            Theme::Default,
+            6,
+        )
+        .unwrap();
+        let text = String::from_utf8(rows).unwrap();
+        assert!(
+            text.contains("\x1b[3;1H\r\x1b[?7l[中]\x1b[?7h\x1b[K")
+                && text.contains("\x1b[4;1H\r\x1b[?7l two\x1b[?7h\x1b[K"),
+            "draw_rows protects wide rows: {text:?}"
+        );
+        assert_eq!(text.matches("\x1b[?7l").count(), 2, "{text:?}");
+        assert_eq!(text.matches("\x1b[?7h").count(), 2, "{text:?}");
+
+        let mut profiles = Vec::new();
+        draw_profile_rows(
+            &mut profiles,
+            &[("alpha", "meta"), ("beta", "")],
+            2,
+            0,
+            5,
+            false,
+            Theme::Default,
+            20,
+        )
+        .unwrap();
+        let text = String::from_utf8(profiles).unwrap();
+        assert!(
+            text.contains("\x1b[3;1H\r\x1b[?7l› alpha  meta\x1b[?7h\x1b[K")
+                && text.contains("\x1b[4;1H\r\x1b[?7l  beta\x1b[?7h\x1b[K"),
+            "draw_profile_rows protects profile rows: {text:?}"
+        );
+        assert_eq!(text.matches("\x1b[?7l").count(), 2, "{text:?}");
+        assert_eq!(text.matches("\x1b[?7h").count(), 2, "{text:?}");
+    }
 }

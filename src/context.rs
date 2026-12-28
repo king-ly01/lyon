@@ -79,7 +79,13 @@ pub fn inline(root: &Tools, prompt: &str) -> String {
 /// The user message for the model: a plain string unless an image is attached, in which
 /// case an OpenAI Vision array (text part first, one image part per image). The second
 /// item is the lighter text kept for it in the store.
+#[cfg(test)]
 pub fn compose(root: &Tools, prompt: &str, files: &[String]) -> (serde_json::Value, String) {
+    compose_permitted(root, prompt, files, true)
+}
+
+pub fn compose_permitted(root: &Tools, prompt: &str, files: &[String], read_allowed: bool) -> (serde_json::Value, String) {
+    if !read_allowed { return (prompt.into(), prompt.to_owned()); }
     let (attached, skipped) = gather(root, prompt, files);
     let stored = annotate(prompt, &attached);
     let text = render(prompt, &attached, &skipped);
@@ -121,11 +127,9 @@ pub fn open_tasks(tasks: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Appends the checklist reminder to the user message sent to the model and to the light
-/// text stored for it, so a reopened session sees the same reminder in the same place
-/// instead of a second copy on replay. Nothing changes without open items.
+/// Appends the checklist reminder only to the model input, not the stored user wording.
 pub fn with_task_reminder(
-    content: serde_json::Value,
+    mut content: serde_json::Value,
     stored: String,
     open: &[String],
 ) -> (serde_json::Value, String) {
@@ -133,27 +137,20 @@ pub fn with_task_reminder(
         return (content, stored);
     }
     let note = format!("{TASK_REMINDER}\n[open_tasks]\n{}", open.join("\n"));
-    let stored = format!("{stored}\n\n{note}");
-    let note_text = |text: &str| serde_json::Value::String(format!("{text}\n\n{note}"));
-    let content = match content {
-        // The wire form of a user turn: only its `content` carries the note.
-        serde_json::Value::Object(mut msg) => {
-            if let serde_json::Value::String(text) = msg.remove("content").unwrap_or_default() {
-                msg.insert("content".into(), note_text(&text));
-            }
-            serde_json::Value::Object(msg)
-        }
-        serde_json::Value::String(text) => note_text(&text),
-        serde_json::Value::Array(mut parts) => {
-            if let Some(serde_json::Value::String(text)) = parts.first().map(|p| p["text"].clone()) {
-                parts[0]["text"] = serde_json::Value::String(format!("{text}\n\n{note}"));
-            } else {
-                parts.insert(0, serde_json::json!({"type": "text", "text": note.clone()}));
-            }
-            serde_json::Value::Array(parts)
-        }
-        other => other,
+    let body = match &mut content {
+        serde_json::Value::Object(msg) => msg.get_mut("content"),
+        bare => Some(bare),
     };
+    match body {
+        Some(serde_json::Value::String(text)) => {
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            parts.push(serde_json::json!({"type": "text", "text": note}));
+        }
+        _ => {}
+    }
     (content, stored)
 }
 
@@ -218,7 +215,7 @@ fn read_notes(dir: &crate::platform::Dir) -> crate::Result<String> {
 }
 
 pub(crate) fn append_note(workspace: &Path, session: &str, text: &str) -> crate::Result<()> {
-    let note = extract_note(text, session);
+    let note = extract_note(&crate::store::redact_output(text), session);
     if note.is_empty() {
         return Ok(());
     }
@@ -435,6 +432,21 @@ type ImageCheck = fn(&[u8]) -> bool;
 const BARE_ATTACHMENTS: usize = 2;
 const BARE_ATTACHMENT_LIMIT: usize = 16 * 1024;
 
+// Automatic attachments must obey the same read policy as read_file. Never
+// infer permission to send a credential file from a mention in user prose.
+fn may_attach(root: &Tools, path: &str) -> bool {
+    use crate::permissions::{Level, rules};
+    let Ok(parts) = Tools::parts(path) else { return false };
+    let Some(name) = parts.last() else { return false };
+    let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), ".env" | ".netrc" | ".npmrc" | "credentials" | "id_rsa" | "id_ed25519" | "profiles.json")
+        || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key")
+        || parts.iter().any(|p| matches!(p.to_ascii_lowercase().as_str(), ".ssh" | ".aws")) { return false; }
+    let args = serde_json::json!({"path":parts.join("/")}).to_string();
+    matches!(rules::Call::new("read_file", &args, rules::target("read_file", &args))
+        .resolve(Some(root.root_path())), Ok(None | Some(Level::Allow)))
+}
+
 fn gather(root: &Tools, prompt: &str, files: &[String]) -> Gathered {
     let mut attached = Vec::new();
     let mut skipped = Vec::new();
@@ -446,7 +458,9 @@ fn gather(root: &Tools, prompt: &str, files: &[String]) -> Gathered {
         if !seen.insert(path.clone()) {
             continue;
         }
-        if attached.len() >= ATTACHMENTS {
+        if !may_attach(root, &path) {
+            skipped.push((path, "attachment blocked by read policy".to_owned(), explicit));
+        } else if attached.len() >= ATTACHMENTS {
             skipped.push((path, "attachment limit reached".to_owned(), explicit));
         } else {
             match attach(root, &path) {
@@ -724,7 +738,7 @@ pub(crate) fn global_skill_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    for path in crate::plugins::installed_skill_dirs(&crate::plugins::plugins_root()) {
+    for path in crate::plugins::discover(crate::plugins::installed_skill_dirs) {
         push_unique(path);
     }
     dirs
@@ -773,7 +787,7 @@ fn load_skill_with_dirs(
     let file = match &found.source {
         SkillSource::Project(rel) => platform::skill_file(&root.open_dir(rel)?, &found.skill.dir)?,
         SkillSource::Global(path) => platform::skill_file(&platform::open_absolute_dir(path)?, &found.skill.dir)?,
-        SkillSource::GlobalFile(path) => File::open(path)?,
+        SkillSource::GlobalFile(path) => platform::open_absolute(path)?,
     };
     let (bytes, over) = tools::read_up_to(&file, 1024 * 1024)?;
     if over {
@@ -784,6 +798,7 @@ fn load_skill_with_dirs(
 
 const WORKSPACE_GUIDE: &str = "\
 Lyon workspace guide:
+Built-in skills (load_skill; workspace overrides take priority): code-review, systematic-debugging, plan, refactor, test-suite, office-documents, 3d-modeling-verify, browser-automation, skill-creator.
 - For simple queries and routine inspections, default to one screen: lead with the conclusion and key figures, using at most one compact table or a top 5 list. Do not repeat facts across sections or tables. Expand only when needed or requested.
 - You are Lyon, an independent local AI coding CLI (not Codex, Claude Code, or OpenCode). Never claim to be another CLI or tell the user to restart Codex.
 - Project-local skills live in `.lyon/skills/<name>/SKILL.md`. Installed skills are discovered immediately via `/skills` and `load_skill` without restarting Lyon. Never install Lyon skills into `.codex/skills` or `.claude/skills` unless the user explicitly asks to configure that other tool.
@@ -1238,13 +1253,14 @@ fn collect_global_fs(
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
+    // Only allow folder aliases that resolve inside this already-validated root.
+    // Reopen each canonical path with the platform no-follow walker below.
+    if platform::open_absolute_dir(root).is_err() { return; }
+    let Ok(boundary) = root.canonicalize() else { return; };
     let mut entries: Vec<(String, PathBuf)> = rd
         .take(SKILL_FILES)
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            if e.file_type().ok()?.is_symlink() {
-                return None;
-            }
             let name = e.file_name().into_string().ok()?;
             if name.starts_with('.') || name.chars().any(char::is_control) {
                 return None;
@@ -1257,10 +1273,9 @@ fn collect_global_fs(
     let mut visited_canon = HashSet::new();
     let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
     for (folder, path) in entries {
-        if !path.is_dir() {
-            continue;
-        }
-        if let Ok(canon) = std::fs::canonicalize(&path) && !visited_canon.insert(canon) {
+        let Ok(path) = path.canonicalize() else { continue };
+        if path == boundary || !path.starts_with(&boundary) || platform::open_absolute_dir(&path).is_err()
+            || !visited_canon.insert(path.clone()) {
             continue;
         }
         let direct = path.join("SKILL.md");
@@ -1300,7 +1315,7 @@ fn collect_global_fs(
         }
     }
     for (folder, rel_path, file_path) in candidates {
-        let Ok(file) = File::open(&file_path) else {
+        let Ok(file) = platform::open_absolute(&file_path) else {
             continue;
         };
         let Some((name, description)) = read_skill(&file, &folder) else {
@@ -1352,7 +1367,7 @@ fn read_skill(file: &File, path: &str) -> Option<(String, String)> {
 }
 
 fn frontmatter(content: &str) -> (Option<String>, Option<String>) {
-    let mut lines = content.lines();
+    let mut lines = content.strip_prefix('\u{feff}').unwrap_or(content).lines();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);
     }
@@ -1634,7 +1649,7 @@ fn bare_references_in(prompt: &str, root: &Tools) -> Vec<String> {
             continue;
         }
         let norm = parts.join("/");
-        if matches!(root.open(&norm), Ok(Some(_))) {
+        if may_attach(root, &norm) && matches!(root.open(&norm), Ok(Some(_))) {
             out.push(norm);
         }
     }
@@ -1668,6 +1683,7 @@ fn reference(root: &Tools, mut path: &str) -> Option<String> {
         if !punctuation {
             return Some(parts.join("/"));
         }
+        if !may_attach(root, path) { return None; }
         match root.open(path) {
             Ok(Some(_)) => return Some(parts.join("/")),
             Ok(None) => (),
@@ -1685,6 +1701,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn task_reminder_preserves_multipart_request_and_stored_wording() {
+        use serde_json::json;
+        let msg = json!({"role":"user", "name":"sam", "content":[
+            {"type":"text", "text":"compare"},
+            {"type":"image_url", "image_url":{"url":"data:image/png;base64,YQ=="}},
+            {"type":"text", "text":"with this"},
+            {"type":"image_url", "image_url":{"url":"data:image/png;base64,Yg==", "detail":"high"}}
+        ]});
+        let stored = "compare [attachments: a.png, b.png]";
+        let (actual, light) = with_task_reminder(msg.clone(), stored.into(), &["- [pending] review".into()]);
+        let mut expected = msg;
+        expected["content"].as_array_mut().unwrap().push(json!({
+            "type":"text", "text":format!("{TASK_REMINDER}\n[open_tasks]\n- [pending] review")
+        }));
+        assert_eq!(actual, expected);
+        assert_eq!(light, stored);
+    }
 
     struct Root(PathBuf);
     impl Root {
@@ -1781,6 +1816,14 @@ mod tests {
         append_note(&root.0, "ses_words", "The entry point is src/main.rs:31.").unwrap();
         let notes = std::fs::read_to_string(root.join(".lyon/notes.md")).unwrap();
         assert!(notes.contains("- The entry point is src/main.rs:31."), "{notes}");
+    }
+
+    #[test]
+    fn note_blocks_private_key_body57() {
+        let root = Root::new();
+        append_note(&root.0, "ses57", "- src/ok.rs:1 complete\n-----BEGIN PRIVATE KEY-----\n- src/key.rs:1 PRIVATE57\n-----END PRIVATE KEY-----").unwrap();
+        let text = std::fs::read_to_string(root.join(".lyon/notes.md")).unwrap();
+        assert!(text.contains("src/ok.rs:1") && !text.contains("PRIVATE57"));
     }
 
     #[test]
@@ -1980,6 +2023,37 @@ mod tests {
 
     fn entry(path: &str, description: &str, location: &str) -> String {
         format!("- {path}: {description} ({location})\n")
+    }
+
+    #[test]
+    fn builtin_names53() {
+        let root = Root::new();
+        let guide = system_with(&root.tools(), None);
+        let index = guide.lines().find(|l| l.starts_with("Built-in skills (")).unwrap();
+        for (name, _, _) in BUILTIN_SKILLS {
+            assert!(index.contains(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_alias53() {
+        let root = Root::new();
+        let global = Root::new();
+        let outside = Root::new();
+        let dir = global.join("skills");
+        global.skill("skills/.pool", "demo", "name: alias53\ndescription: safe53\n");
+        outside.skill("skills", "other", "name: outside53\ndescription: nope\n");
+        std::os::unix::fs::symlink(".pool/demo",dir.join("alias")).unwrap();
+        std::os::unix::fs::symlink(outside.join("skills/other"),dir.join("escape")).unwrap();
+        let dirs = [dir.clone()];
+        let text = load_skill_with_dirs(&root.tools(), &dirs, "alias53").unwrap();
+        assert!(text.contains("safe53"));
+        assert!(load_skill_with_dirs(&root.tools(), &dirs, "outside53").is_err());
+        let file = dir.join(".pool/demo/SKILL.md");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.join("skills/other/SKILL.md"),file).unwrap();
+        assert!(load_skill_with_dirs(&root.tools(), &dirs, "alias53").is_err());
     }
 
     #[test]
@@ -3190,4 +3264,13 @@ mod tests {
                 .contains("body g-claude")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch45_front_bom() {
+    assert_eq!(
+        frontmatter("\u{feff}---\nname: Hello\n---\n").0.as_deref(),
+        Some("Hello")
+    );
 }

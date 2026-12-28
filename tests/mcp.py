@@ -161,7 +161,7 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(body)
         prompt = next(m['content'] for m in body['messages'] if m['role'] == 'user')
         names = {t['function']['name'] for t in body.get('tools', [])}
-        dotted = [n for n in names if re.fullmatch(r'mcp__fixture__ping_a_[0-9a-f]{16}', n)]
+        dotted = [n for n in names if re.fullmatch(r'mcp__fixture__ping_a__[0-9a-f]{16}', n)]
         steps = [(dotted[0] if name == 'dotted' and dotted else name, args)
                  for name, args in STEPS.get(prompt, [])]
         steps = [step for step in steps if step[0] in names]
@@ -265,7 +265,7 @@ def check(binary, port):
         assert result.stderr == f'· session {report["session"]} （中断后可用 lyon -s {report["session"]} -p "继续" 续跑）\n', result.stderr
         assert report['text'] == 'MCP_DONE happy' and report['type'] == 'result', result.stdout
         advertised = {t['function']['name'] for t in requests[-1].get('tools', [])}
-        dotted = {n for n in advertised if re.fullmatch(r'mcp__fixture__ping_a_[0-9a-f]{16}', n)}
+        dotted = {n for n in advertised if re.fullmatch(r'mcp__fixture__ping_a__[0-9a-f]{16}', n)}
         assert len(dotted) == 1, advertised
         assert {'mcp__fixture__' + name for name in
                 ('echo', 'env_names', 'env_value', 'fail', 'image', 'spawner', 'argv', 'pinger', 'roots')} | dotted <= advertised

@@ -1,8 +1,74 @@
 use serde_json::{Value, json};
+use std::ops::Deref;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 
 const FOLD: &str = "\n… (思考已折叠)";
+
+pub(crate) fn estimate_thought_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0usize;
+    let mut ascii = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            cjk += 1;
+        }
+    }
+    estimate_token_counts(ascii, cjk)
+}
+
+fn estimate_token_counts(ascii: usize, cjk: usize) -> usize {
+    if ascii + cjk == 0 {
+        return 0;
+    }
+    ((cjk * 2 + 2) / 3 + (ascii + 3) / 4).max(1)
+}
+
+#[derive(Default)]
+struct TokenEstimate {
+    ascii: usize,
+    cjk: usize,
+    pending_ascii: usize,
+    pending_cjk: usize,
+    started: bool,
+}
+
+impl TokenEstimate {
+    fn feed(&mut self, ch: char) {
+        if !(printable(ch) || ch == '\n') {
+            return;
+        }
+        if ch.is_whitespace() {
+            if self.started {
+                if ch.is_ascii() {
+                    self.pending_ascii += 1;
+                } else {
+                    self.pending_cjk += 1;
+                }
+            }
+            return;
+        }
+        self.started = true;
+        self.ascii += self.pending_ascii;
+        self.cjk += self.pending_cjk;
+        self.pending_ascii = 0;
+        self.pending_cjk = 0;
+        if ch.is_ascii() {
+            self.ascii += 1;
+        } else {
+            self.cjk += 1;
+        }
+    }
+
+    fn tokens(&self) -> usize {
+        estimate_token_counts(self.ascii, self.cjk)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatus {
@@ -25,12 +91,40 @@ impl ToolStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThoughtEvent {
+    pub(crate) elapsed: Duration,
+    pub(crate) tokens: usize,
+}
+
+impl ThoughtEvent {
+    pub(crate) fn new(elapsed: Duration, tokens: usize) -> Self {
+        Self { elapsed, tokens }
+    }
+}
+
+impl Deref for ThoughtEvent {
+    type Target = Duration;
+
+    fn deref(&self) -> &Duration {
+        &self.elapsed
+    }
+}
+
+impl From<Duration> for ThoughtEvent {
+    fn from(elapsed: Duration) -> Self {
+        Self::new(elapsed, 0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     TasksUpdated { tasks: Vec<Value>, done: usize },
+    Checking,
+    PollWarning,
     Delta(String),
     Thinking(String),
-    Thought(Duration),
+    Thought(ThoughtEvent),
     Retry {
         attempt: usize,
         max: usize,
@@ -56,14 +150,33 @@ pub enum Event {
     },
 }
 
+pub(crate) fn poll_label() -> String {
+    use crate::engine::{STALL_HINT, STALL_STOP};
+    match crate::i18n::current() {
+        crate::i18n::Lang::ZhCn => format!("连续 {STALL_HINT} 批没有新结果，达到 {STALL_STOP} 批将停止轮询。"),
+        crate::i18n::Lang::ZhTw => format!("連續 {STALL_HINT} 批沒有新結果，達到 {STALL_STOP} 批將停止輪詢。"),
+        _ => format!("No new results for {STALL_HINT} batches. Polling stops at {STALL_STOP}."),
+    }
+}
+
+pub(crate) fn checking_label() -> &'static str {
+    match crate::i18n::current() {
+        crate::i18n::Lang::ZhCn => "正在核对任务要求，等待模型响应。",
+        crate::i18n::Lang::ZhTw => "正在核對任務要求，等待模型回應。",
+        _ => "Checking task requirements; waiting for the model.",
+    }
+}
+
 impl Event {
     pub fn json(&self, session: &str) -> Value {
         let mut value = match self {
             Self::TasksUpdated { tasks, done } => json!({"type":"tasks_updated","tasks":tasks,"done":done,"total":tasks.len()}),
+            Self::PollWarning => json!({"type":"progress","phase":"poll_warning","source":"system","text":poll_label()}),
+            Self::Checking => json!({"type":"progress","phase":"checking","source":"system","text":checking_label()}),
             Self::Delta(text) => json!({"type":"delta","text":text}),
             Self::Thinking(text) => json!({"type":"thinking","text":text}),
-            Self::Thought(elapsed) => {
-                json!({"type":"thinking","elapsed_ms":elapsed.as_millis(),"text":""})
+            Self::Thought(thought) => {
+                json!({"type":"thinking","elapsed_ms":thought.elapsed.as_millis(),"text":""})
             }
             Self::Retry {
                 attempt,
@@ -142,6 +255,23 @@ fn sensitive(text: &str, key: Option<&str>) -> bool {
             .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
 }
 
+// Only relax well-known neutral phrases in prose, never permission rules or titles.
+fn sensitive_prose(text: &str, key: Option<&str>) -> bool {
+    static LABELS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:token (?:count|budget|usage)|password reset instructions|cookie policy|authorization flow)\b|密码修改页面").unwrap()
+    });
+    if !sensitive(text, key) && !crate::context::secret(text) { return false; }
+    if credential_bearing(text, key) { return true; }
+    let clean = LABELS.replace_all(text, "");
+    sensitive(&clean, key) || crate::context::secret(&clean) || clean.contains(['=', ':', '：'])
+}
+
+pub(crate) fn prose_line(text: &str, key: Option<&str>) -> String {
+    let line = clean_printable(text);
+    if sensitive_prose(&line, key) { return String::new(); }
+    line.chars().take(240).collect()
+}
+
 /// A character of a token: letters, digits and `-_.+`.
 fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_.+".contains(c)
@@ -181,10 +311,19 @@ pub(crate) fn credential_bearing(text: &str, key: Option<&str>) -> bool {
 
 /// The text with every occurrence of the key replaced by `[redacted]`.
 pub(crate) fn redact(text: &str, key: Option<&str>) -> String {
-    match key.filter(|key| !key.is_empty()) {
-        Some(key) => text.replace(key, "[redacted]"),
-        None => text.to_owned(),
+    let Some(key) = key.filter(|k| !k.is_empty()) else { return text.to_owned() };
+    let secrets = crate::model::wire::Secrets::new(Some(key));
+    redact_known(text, &secrets)
+}
+
+pub(crate) fn redact_known(text: &str, secrets: &crate::model::wire::Secrets) -> String {
+    let safe = secrets.redact(text);
+    if !secrets.is_empty() && safe.chars().any(char::is_control)
+        && secrets.contains(&safe.chars().filter(|c| !c.is_control()).collect::<String>())
+    {
+        return "[redacted]".to_owned();
     }
+    safe
 }
 
 /// The text with every credential-shaped token (vendor key, JWT, opaque secret) replaced by
@@ -257,6 +396,7 @@ pub struct Thought {
     text: String,
     sent: usize,
     lines: usize,
+    estimate: TokenEstimate,
 }
 
 impl Thought {
@@ -268,6 +408,7 @@ impl Thought {
             text: String::new(),
             sent: 0,
             lines: 1,
+            estimate: TokenEstimate::default(),
         }
     }
 
@@ -279,6 +420,9 @@ impl Thought {
     ) -> crate::Result<()> {
         self.seen = true;
         if !self.visible {
+            for c in part.chars() {
+                self.estimate.feed(c);
+            }
             return Ok(());
         }
         let mut folded = false;
@@ -295,7 +439,7 @@ impl Thought {
         let start = self
             .text
             .floor_char_boundary(self.sent.saturating_sub(overlap));
-        if sensitive(&self.text[start..].replace('\n', ""), key) {
+        if sensitive_prose(&self.text[start..].replace('\n', ""), key) {
             self.visible = false;
             tx.send(Event::Thinking("[redacted]".into())).await?;
             return Ok(());
@@ -324,8 +468,10 @@ impl Thought {
             tx.send(Event::Thinking(self.text[self.sent..].to_owned()))
                 .await?;
         }
+        let tokens = if self.visible { 0 } else { self.estimate.tokens() };
         if self.seen || elapsed >= Duration::from_millis(300) {
-            tx.send(Event::Thought(elapsed)).await?;
+            tx.send(Event::Thought(ThoughtEvent::new(elapsed, tokens)))
+                .await?;
         }
         Ok(())
     }
@@ -351,6 +497,20 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_encoded_and_split_keys_are_removed56() {
+        for pair in [["fixture-A", "A-secret-tail"], ["A-secret-tail", "fixture-A"]] {
+            let mut secrets = crate::model::wire::Secrets::new(Some(pair[0]));
+            secrets.add(pair[1]);
+            assert_eq!(redact_known("前fixture-A-secret-tail后", &secrets), "前[redacted]后");
+        }
+        assert_eq!(redact("okay", None), "okay");
+        assert_eq!(redact("xABCABCABCy", Some("ABCABC")), "x[redacted]y");
+        assert_eq!(redact("a%2Fb and a%2fb", Some("a/b")), "[redacted] and [redacted]");
+        assert_eq!(redact("test\nSecret", Some("testSecret")), "[redacted]");
+        assert_eq!(redact(r#"safe a\"z"#, Some("a\"z")), "safe [redacted]");
+    }
+
+    #[test]
     fn credential_shapes_are_redacted_and_headers_bear_credentials() {
         assert_eq!(
             redact_shapes(
@@ -368,6 +528,31 @@ mod tests {
         assert!(credential_bearing("echo secret", Some("secret")));
         assert!(!credential_bearing("max tokens exceeded", None));
         assert!(!credential_bearing("key [redacted] rejected", None));
+    }
+
+    #[tokio::test]
+    async fn hidden_thought_sends_only_the_estimate() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut thought = Thought::new(false, Instant::now() - Duration::from_millis(320));
+        thought.push("look into it", None, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err(), "hidden text must not be sent");
+        thought.finish(&tx).await.unwrap();
+        let Event::Thought(thought) = rx.try_recv().unwrap() else {
+            panic!("hidden text must not be sent");
+        };
+        assert_eq!(thought.tokens, 3);
+        assert!(thought.elapsed >= Duration::from_millis(300));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn thought_event_wire_keeps_legacy_shape_without_tokens_or_text() {
+        let mut val = Event::Thought(ThoughtEvent::new(Duration::from_millis(320), 3)).json("s");
+        assert!(val.as_object_mut().unwrap().remove("ts_ms").and_then(|v| v.as_u64()).is_some());
+        assert_eq!(
+            val,
+            json!({"type":"thinking","elapsed_ms":320,"text":"","session":"s"})
+        );
     }
 
     #[tokio::test]

@@ -39,6 +39,7 @@ const FOOTER_BYTES: usize = 192;
 /// The least part of a line worth starting a page entry with.
 const LINE_FLOOR: usize = 64;
 const ROOT: &str = "tool-outputs";
+const TOOL: &str = "read_tool_output";
 const REDACTED: &str = "[REDACTED]";
 
 /// The lines of a summary worth reading first: the ones that name a failure.
@@ -241,10 +242,52 @@ fn session_dir(root: &Dir, session: &str, create: bool) -> Result<Dir> {
     }
 }
 
+fn check_spill(file: &std::fs::File, id: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 {
+            return Err(format!("{TOOL}: output {id} is not a private file").into());
+        }
+    }
+    if file.metadata()?.len() > SPILL_BYTES as u64 {
+        return Err("output exceeds size limit".into());
+    }
+
+    Ok(())
+}
+
+// Copy only the immutable, completed spills referenced by the committed
+// snapshot. A concurrently running turn may have unrelated, partial files.
+pub(super) fn fork_spills(parent: &Dir, original: &str, fork: &str, ids: &BTreeSet<String>) -> Result<()> {
+    if ids.is_empty() { return Ok(()); }
+    if !safe_id(original) || !safe_id(fork) { return Err("invalid spill session".into()); }
+    let root = outputs_dir(parent, false)?;
+    let source = session_dir(&root, original, false)?;
+    let dest = session_dir(&root, fork, true)?;
+    for id in ids {
+        if !id.strip_prefix("out-").is_some_and(|s| s.parse::<u64>().is_ok()) {
+            return Err("invalid spill identifier".into());
+        }
+        let name = format!("{id}.log");
+        let (file, _) = source.open_file(&name)?.ok_or("missing fork output")?;
+        check_spill(&file, id)?;
+        let len = file.metadata()?.len();
+        let mut input = std::io::Read::take(file, SPILL_BYTES as u64 + 1);
+        dest.stage_with(super::private(), |output| {
+            let copied = std::io::copy(&mut input, output)?;
+            if copied != len || copied > SPILL_BYTES as u64 { return Err("fork output changed".into()); }
+            Ok(())
+        })?.publish(name.as_ref(), false)?;
+    }
+    Ok(())
+}
+
 /// The summary of `text`; see [`Store::summarize_output`].
 fn summarize(store: &Store, session: &str, text: &str, totals: Option<(u64, u64)>) -> String {
     if text.len() <= KEEP_BYTES && text.lines().count() <= KEEP_LINES {
-        return text.to_owned();
+        return redact_output(text);
     }
     let captured_lines = text.lines().count() as u64;
     let (total_bytes, total_lines) = totals.unwrap_or((text.len() as u64, captured_lines));
@@ -460,7 +503,7 @@ fn clip(line: &str) -> String {
 
 /// A page of a spilled output; see [`Store::read_tool_output`].
 fn read(store: &Store, session: &str, args: &str) -> Result<String> {
-    const TOOL: &str = "read_tool_output";
+
     let args: Value = serde_json::from_str(args)?;
     let object = args.as_object().ok_or("arguments must be an object")?;
     for key in object.keys() {
@@ -520,18 +563,7 @@ fn read(store: &Store, session: &str, args: &str) -> Result<String> {
     else {
         return Err(absent().into());
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 {
-            return Err(format!("{TOOL}: output {id} is not a private file").into());
-        }
-    }
-    if file.metadata()?.len() > SPILL_BYTES as u64 {
-        return Err("output exceeds size limit".into());
-    }
-
+    check_spill(&file, id)?;
     let mut reader = BufReader::new(std::io::Read::take(file, SPILL_BYTES as u64));
     let mut out = String::new();
     let mut line = Vec::new();
@@ -581,8 +613,9 @@ fn read(store: &Store, session: &str, args: &str) -> Result<String> {
         true => format!("[no line {offset}: the output has {total} lines]"),
         false => {
             let rest = match next {
-                Some(next) => format!("continue with offset_line={next}"),
-                None => "end of output".to_owned(),
+                // A line cut at the page limit may be the last one: nothing follows.
+                Some(next) if next <= total => format!("continue with offset_line={next}"),
+                _ => "end of output".to_owned(),
             };
             let cut = match cut_line {
                 Some(cut) => format!("line {cut} is cut at the page limit; "),
@@ -597,6 +630,7 @@ fn read(store: &Store, session: &str, args: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
     use super::redact_output;
 
     #[test]
@@ -622,5 +656,54 @@ mod tests {
             assert_eq!(redacted.lines().count(), raw.lines().count(), "{raw}");
             assert_eq!(redact_output(&redacted), redacted, "{raw}: a second pass changes nothing");
         }
+    }
+
+    fn page(text: &str, args: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-outputs-pages-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = super::Store::open(&dir.join("store.db")).unwrap();
+        let meta: Value = serde_json::from_str(store.summarize_output("s", text).lines().last().unwrap()).unwrap();
+        let mut args: Value = serde_json::from_str(args).unwrap();
+        args["output_id"] = meta["output_id"].clone();
+        let page = store.read_tool_output("s", &args.to_string()).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        page
+    }
+
+    fn footer(page: &str) -> &str {
+        page.lines().last().unwrap()
+    }
+
+    #[test]
+    fn tri30_a_cut_last_line_ends_the_output_with_and_without_a_final_newline() {
+        for text in ["a".repeat(20000), format!("{}\n", "a".repeat(20000))] {
+            let page = page(&text, r#"{"output_id":"out-1"}"#);
+            assert!(page.starts_with("L1: aaaa"), "{page}");
+            assert!(page.contains("[+"), "{page}");
+            assert_eq!(
+                footer(&page),
+                "[line 1 is cut at the page limit; lines 1-1 of 1; end of output]",
+                "{page}"
+            );
+        }
+    }
+
+    #[test]
+    fn tri30_a_cut_line_before_a_trailing_empty_line_still_points_at_the_next_one() {
+        let first_page = page(&format!("{}\n\n", "a".repeat(20000)), r#"{"output_id":"out-1"}"#);
+        assert_eq!(
+            footer(&first_page),
+            "[line 1 is cut at the page limit; lines 1-1 of 2; continue with offset_line=2]",
+            "{first_page}"
+        );
+        let empty = page(&format!("{}\n\n", "a".repeat(20000)), r#"{"output_id":"out-1","offset_line":2}"#);
+        assert!(empty.starts_with("L2: \n"), "{empty}");
+        assert!(footer(&empty).ends_with("end of output]"), "{empty}");
     }
 }

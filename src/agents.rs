@@ -7,11 +7,13 @@ use crate::{
 use clap::ValueEnum;
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Path, PathBuf},
 };
 
 const LIMIT: usize = 16 * 1024;
+const TRUST_LIMIT: usize = 64 * 1024;
 const FILES: usize = 512;
 const NAME_LIMIT: usize = 64;
 const MAX_TOOL_CALLS: u64 = 256;
@@ -44,27 +46,96 @@ pub fn global_dir() -> Result<PathBuf> {
 }
 
 /// Every agent below the global directory and the project's `.lyon/agents`, sorted by name.
-/// A project agent with the same name replaces the global one. A source that cannot be
-/// opened through a `NOFOLLOW` chain contributes nothing.
+/// A project agent with the same name replaces the global one only when the workspace is
+/// trusted; an untrusted project keeps the global or plugin definition and still adds new
+/// names. A source that cannot be opened through a `NOFOLLOW` chain contributes nothing.
 pub fn load(global: Option<&Path>, project: Option<&Dir>) -> Result<Vec<Agent>> {
     let mut agents = BTreeMap::new();
-    for plugin_dir in crate::plugins::installed_agent_dirs(&crate::plugins::plugins_root()) {
+    let mut trusted = BTreeSet::new();
+    for plugin_dir in crate::plugins::discover(crate::plugins::installed_agent_dirs) {
         if let Ok(dir) = platform::open_absolute_dir(&plugin_dir) {
-            collect(&dir, Origin::Global, &mut agents);
+            collect(&dir, Origin::Global, &mut agents, None);
+            trusted.extend(agents.keys().cloned());
         }
     }
     if let Some(global) = global
         && let Ok(dir) = platform::open_absolute_dir(global)
     {
-        collect(&dir, Origin::Global, &mut agents);
+        collect(&dir, Origin::Global, &mut agents, None);
+        if is_configured_global(global) {
+            trusted.extend(agents.keys().cloned());
+        }
     }
     if let Some(project) = project {
-        collect(project, Origin::Project, &mut agents);
+        let overrides = project_dir_trusted(project, &[".lyon", "agents"]);
+        collect(
+            project,
+            Origin::Project,
+            &mut agents,
+            (!overrides).then_some(&trusted),
+        );
     }
     Ok(agents.into_values().collect())
 }
 
-fn collect(dir: &Dir, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
+/// Whether `path` is the configured global directory or one of its children.
+pub(crate) fn is_configured_global(path: &Path) -> bool {
+    let Ok(root) = platform::config_root() else {
+        return false;
+    };
+    let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    path.starts_with(root)
+}
+
+/// Whether the opened project directory `project` is the `relative` directory of a
+/// workspace listed in `trusted.json`. Comparing directory identity keeps links from
+/// standing in for a trusted workspace.
+pub(crate) fn project_dir_trusted(project: &Dir, relative: &[&str]) -> bool {
+    let config = match platform::config_root() {
+        Ok(config) => config,
+        Err(_) => return false,
+    };
+    let file = match platform::open_config(&config.join("trusted.json")) {
+        Ok(Some(file)) => file,
+        _ => return false,
+    };
+    let mut bytes = Vec::new();
+    if file.take(TRUST_LIMIT as u64 + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() > TRUST_LIMIT
+    {
+        return false;
+    }
+    let Some(roots) = platform::config_json::<BTreeSet<PathBuf>>(&bytes) else {
+        return false;
+    };
+    if roots.iter().any(|root| !root.is_absolute()) {
+        return false;
+    }
+    let Ok(key) = project.lock_key() else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        let Ok(mut dir) = platform::open_absolute_dir(root) else {
+            return false;
+        };
+        for part in relative {
+            match dir.child(part) {
+                Ok(child) => dir = child,
+                Err(_) => return false,
+            }
+        }
+        dir.lock_key().is_ok_and(|other| other == key)
+    })
+}
+
+fn collect(
+    dir: &Dir,
+    origin: Origin,
+    agents: &mut BTreeMap<String, Agent>,
+    skip: Option<&BTreeSet<String>>,
+) {
     let Ok(entries) = dir.entry_names() else {
         return;
     };
@@ -90,6 +161,9 @@ fn collect(dir: &Dir, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
             continue;
         }
         if let Some(agent) = parse(stem, text) {
+            if skip.is_some_and(|names| names.contains(&agent.name)) {
+                continue;
+            }
             agents.insert(agent.name.clone(), Agent { origin, ..agent });
         }
     }
@@ -100,7 +174,7 @@ fn collect(dir: &Dir, origin: Origin, agents: &mut BTreeMap<String, Agent>) {
 /// that does not parse, a repeated limit, or a name outside
 /// `[A-Za-z][A-Za-z0-9_-]{0,63}`; such a file is skipped rather than failing the listing.
 pub fn parse(stem: &str, text: &str) -> Option<Agent> {
-    let text = text.replace("\r\n", "\n");
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
     let (fields, body) = if lines.first() == Some(&"---") {
         let close = lines[1..].iter().position(|line| *line == "---")? + 1;
@@ -130,7 +204,10 @@ pub fn parse(stem: &str, text: &str) -> Option<Agent> {
         match key {
             "name" => agent.name = value.to_owned(),
             "description" => agent.description = printable(value),
-            "model" => agent.model = (!value.is_empty()).then(|| printable(value)),
+            "model" => {
+                let model = printable(value);
+                agent.model = (!model.is_empty()).then_some(model);
+            }
             "effort" => agent.effort = Some(Effort::from_str(value, false).ok()?),
             "max_tool_calls" if agent.max_tool_calls.is_none() => {
                 agent.max_tool_calls = Some(budget(value, MAX_TOOL_CALLS)? as usize);
@@ -306,6 +383,19 @@ mod tests {
             "----\nnot frontmatter\n---"
         );
         assert_eq!(parse("a-b_C9", "").unwrap().name, "a-b_C9");
+    }
+
+    #[test]
+    fn tri46_model_with_only_control_characters_inherits() {
+        let agent = parse("x", "---\nmodel: \"\t\"\n---\np").unwrap();
+        assert_eq!(agent.model, None);
+        assert_eq!(
+            parse("x", "---\nmodel: \"gpt-5\"\n---\np")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-5")
+        );
     }
 
     #[test]
@@ -525,5 +615,108 @@ mod tests {
             "未找到自定义 Agent（~/.config/lyon-rust/agents/*.md 或 .lyon/agents/*.md）\n子任务上限 0 · 共享并发上限 4"
         );
         assert!(describe(&list, None, 0, 4).starts_with("自定义 Agent 5 · 当前 无\n  alpha"));
+    }
+
+    #[test]
+    fn fs_p1_048_bom_preserves_agent_frontmatter_and_limits() {
+        use crate::permissions::{Level, Mode};
+        let agent = parse(
+            "ignored",
+            "\u{feff}---\nname: capped\ndescription: 限额\neffort: high\nmode: plan\nshell: deny\nmax_tool_calls: 4\ntimeout_secs: 30\n---\nBody\n",
+        )
+        .expect("a BOM before the opening marker keeps the frontmatter");
+        assert_eq!(agent.name, "capped");
+        assert_eq!(agent.description, "限额");
+        assert_eq!(agent.effort, Some(Effort::High));
+        assert_eq!(agent.prompt, "Body");
+        assert_eq!(
+            agent.permissions,
+            Some(Change {
+                mode: Some(Mode::Plan),
+                shell: Some(Level::Deny),
+                ..Change::default()
+            })
+        );
+        assert_eq!((agent.max_tool_calls, agent.timeout_secs), (Some(4), Some(30)));
+    }
+
+    #[test]
+    fn fs_p1_050_untrusted_project_does_not_override_global_agent() -> Result<()> {
+        const TEST: &str = "agents::tests::fs_p1_050_untrusted_project_does_not_override_global_agent";
+        if let Ok(mode) = std::env::var("LYON_TEST_FS_P1_050_AGENT") {
+            let workspace = PathBuf::from(std::env::var("LYON_TEST_FS_P1_050_AGENT_WS")?);
+            let global = PathBuf::from(std::env::var("LYON_TEST_FS_P1_050_AGENT_GLOBAL")?);
+            let project_dir = platform::open_absolute_dir(&workspace.join(".lyon/agents"))?;
+            let list = load(Some(&global), Some(&project_dir))?;
+            let shared = list.iter().find(|agent| agent.name == "shared").unwrap();
+            let only = list.iter().find(|agent| agent.name == "only").unwrap();
+            assert_eq!(only.prompt, "PROJECT-ONLY", "project-only agents stay available");
+            match mode.as_str() {
+                "untrusted" => {
+                    assert_eq!(shared.origin, Origin::Global, "untrusted project keeps global origin");
+                    assert_eq!(shared.prompt, "GLOBAL-BODY");
+                    assert_eq!(
+                        shared.permissions,
+                        Some(Change {
+                            shell: Some(crate::permissions::Level::Deny),
+                            ..Change::default()
+                        })
+                    );
+                }
+                "trusted" => {
+                    assert_eq!(shared.origin, Origin::Project);
+                    assert_eq!(shared.prompt, "PROJECT-BODY");
+                    assert_eq!(
+                        shared.permissions,
+                        Some(Change {
+                            shell: Some(crate::permissions::Level::Allow),
+                            ..Change::default()
+                        })
+                    );
+                }
+                _ => panic!("unknown fixture mode {mode}"),
+            }
+            return Ok(());
+        }
+        let dir = Dir::new("fs-p1-050-agent");
+        let config = dir.0.join("xdg");
+        let workspace = dir.0.join("work");
+        let global = config.join("lyon-rust/agents");
+        let project = workspace.join(".lyon/agents");
+        std::fs::create_dir_all(&global)?;
+        std::fs::create_dir_all(&project)?;
+        std::fs::create_dir_all(dir.0.join("home"))?;
+        std::fs::write(
+            global.join("shared.md"),
+            "---\ndescription: global shared\nshell: deny\n---\nGLOBAL-BODY",
+        )?;
+        std::fs::write(
+            project.join("shared.md"),
+            "---\ndescription: project shared\nshell: allow\n---\nPROJECT-BODY",
+        )?;
+        std::fs::write(project.join("only.md"), "PROJECT-ONLY")?;
+        let trusted = config.join("lyon-rust/trusted.json");
+        std::fs::write(&trusted, "[]")?;
+        for mode in ["untrusted", "trusted"] {
+            if mode == "trusted" {
+                std::fs::write(&trusted, serde_json::to_vec(&vec![workspace.canonicalize()?])?)?;
+            }
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST])
+                .env("LYON_TEST_FS_P1_050_AGENT", mode)
+                .env("LYON_TEST_FS_P1_050_AGENT_WS", &workspace)
+                .env("LYON_TEST_FS_P1_050_AGENT_GLOBAL", &global)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .env("HOME", dir.0.join("home"))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{mode} fixture failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 }

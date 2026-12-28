@@ -158,7 +158,7 @@ impl EffortSpec {
             EffortMode::Binary => {
                 let lower = raw.trim().to_ascii_lowercase();
                 return match lower.as_str() {
-                    "off" | "none" | "false" | "0" => Ok(Effort::None),
+                    "off" | "none" | "default" | "false" | "0" => Ok(Effort::None),
                     "on" | "true" | "1" | "high" | "medium" | "low" => Ok(Effort::High),
                     _ => Err(format!("effort: {}", self.allowed_labels())),
                 };
@@ -202,57 +202,66 @@ impl EffortSpec {
     }
 }
 
-static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(String, String), EffortSpec>>> =
+static LEARNED_EFFORTS: LazyLock<RwLock<HashMap<(Api, String, String), EffortSpec>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-fn cache_key(origin: &str, model_id: &str) -> (String, String) {
-    (origin.trim().to_ascii_lowercase(), model_id.trim().to_ascii_lowercase())
+fn cache_key(api: Api, origin: &str, model_id: &str) -> (Api, String, String) {
+    (api, origin.trim().to_ascii_lowercase(), model_id.trim().to_ascii_lowercase())
 }
 
-pub(crate) fn record_learned_effort(origin: &str, model_id: &str, spec: EffortSpec) {
+fn record_learned_effort(api: Api, origin: &str, model_id: &str, spec: EffortSpec) {
     if origin.is_empty() || model_id.is_empty() {
         return;
     }
     if let Ok(mut guard) = LEARNED_EFFORTS.write() {
-        guard.insert(cache_key(origin, model_id), spec);
+        guard.insert(cache_key(api, origin, model_id), spec);
     }
 }
 
-pub(crate) fn get_learned_effort(origin: &str, model_id: &str) -> Option<EffortSpec> {
+fn get_learned_effort(api: Api, origin: &str, model_id: &str) -> Option<EffortSpec> {
     LEARNED_EFFORTS
         .read()
         .ok()
-        .and_then(|guard| guard.get(&cache_key(origin, model_id)).cloned())
+        .and_then(|guard| guard.get(&cache_key(api, origin, model_id)).cloned())
 }
 
 /// Layer 3: Learns a model's real supported effort levels from an upstream HTTP 400 error.
-pub(crate) fn learn_effort_from_400(origin: &str, model_id: &str, err_text: &str) -> Option<EffortSpec> {
+pub(crate) fn learn_effort_from_400(api: Api, origin: &str, model_id: &str, err_text: &str) -> Option<EffortSpec> {
     let lower = err_text.to_ascii_lowercase();
     let mentions_effort = lower.contains("reasoning_effort")
         || lower.contains("reasoning.effort")
-        || (lower.contains("reasoning") && lower.contains("effort"))
+        || lower.contains("reasoning effort")
         || (lower.contains("thinking") && lower.contains("not supported"));
     if !mentions_effort {
         return None;
     }
-    // Unsupported parameter / model does not support reasoning effort at all
-    if lower.contains("not supported")
-        || lower.contains("unsupported parameter")
-        || lower.contains("unknown parameter")
-        || lower.contains("unrecognized request argument")
-        || lower.contains("does not support")
-    {
-        if !lower.contains("supported values") && !lower.contains("must be one of") && !lower.contains("valid values") {
+    // Match a positive enum (not e.g. "unsupported values"), consuming only its quoted list.
+    static ENUM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"\b(?:supported values|must be one of|valid values|allowed values)\b(?:\s+are)?\s*:?\s*\[?\s*((?:['"`][a-z0-9_-]+['"`](?:\s*,\s*|\s+)?(?:(?:and|or)\s+)?)+)"#,
+    ).unwrap());
+    let Some(list) = ENUM.captures(&lower) else {
+        // A rejected value is not a rejected parameter. Require an explicit field rejection,
+        // e.g. `<field> is not supported` or `<field> is a not-supported parameter`.
+        static FIELD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?:\b(?:unsupported parameter|unknown parameter|unrecognized request argument(?: supplied)?|does not support)\s*:?\s*['"`]?(?:reasoning[._ ]effort|thinking)\b|\b(?:reasoning[._ ]effort|thinking)['"`]?\s+(?:parameter\s+)?(?:(?:is\s+)?not supported\b|(?:is\s+)?(?:an?\s+)?not[- ]supported\s+parameter\b))"#,
+        ).unwrap());
+        // `\b` also holds before the space in `parameter value`, and `regex` has no lookahead.
+        // `value 'xhigh' for reasoning_effort is a not-supported parameter value` rejects the
+        // value, not the field: drop a `parameter` match that `value` continues.
+        static PARAMETER_VALUE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"^\s+values?\b").unwrap());
+        let rejected_parameter = FIELD.find_iter(&lower).any(|rejection| {
+            let tail = &lower[rejection.end()..];
+            !(lower[..rejection.end()].ends_with("parameter") && PARAMETER_VALUE.is_match(tail))
+        });
+        if rejected_parameter {
             let spec = EffortSpec::unsupported("learned");
-            record_learned_effort(origin, model_id, spec.clone());
+            record_learned_effort(api, origin, model_id, spec.clone());
             return Some(spec);
         }
-    }
-    // Extract quoted supported values ONLY from the enum clause (never from "Invalid value 'xhigh'")
-    let enum_slice = ["supported values", "must be one of", "valid values", "allowed values"]
-        .iter()
-        .find_map(|marker| lower.find(marker).map(|i| &lower[i..]))
-        .unwrap_or(&lower);
+        return None;
+    };
+    let enum_slice = &list[1];
     let mut found = Vec::new();
     for (token, eff) in [
         ("none", Effort::None),
@@ -281,7 +290,7 @@ pub(crate) fn learn_effort_from_400(origin: &str, model_id: &str, err_text: &str
             found[0]
         };
         let spec = EffortSpec::levels(&found, default, "learned");
-        record_learned_effort(origin, model_id, spec.clone());
+        record_learned_effort(api, origin, model_id, spec.clone());
         return Some(spec);
     }
     None
@@ -290,7 +299,7 @@ pub(crate) fn learn_effort_from_400(origin: &str, model_id: &str, err_text: &str
 /// Layer 1 + Layer 2 + Layer 3 adaptive effort profile for `(protocol, model_id, origin)`.
 pub(crate) fn detect_effort_spec(protocol: Api, model_id: &str, origin: Option<&str>) -> EffortSpec {
     if let Some(orig) = origin
-        && let Some(learned) = get_learned_effort(orig, model_id)
+        && let Some(learned) = get_learned_effort(protocol, orig, model_id)
     {
         return learned;
     }
@@ -330,7 +339,10 @@ pub(crate) fn detect_effort_spec(protocol: Api, model_id: &str, origin: Option<&
             "family",
         );
     }
-    // OpenAI GPT-5 / 5.0 / 5.1 / mini / nano (minimal/low/medium/high)
+    if has("gpt-5.1") {
+        return EffortSpec::levels(&[Effort::None, Effort::Low, Effort::Medium, Effort::High], Effort::None, "family");
+    }
+    // OpenAI GPT-5 / 5.0 / mini / nano (minimal/low/medium/high)
     if has("gpt-5") {
         return EffortSpec::levels(
             &[Effort::Minimal, Effort::Low, Effort::Medium, Effort::High],
@@ -610,6 +622,73 @@ mod tests {
     }
 
     #[test]
+    fn effort_learning_requires_positive_evidence_for_this_protocol() {
+        let origin = "http://learning-fixture.invalid";
+        let model = "deployment";
+        for text in ["Invalid value 'xhigh' for reasoning_effort.",
+            "reasoning_effort 'max' is not supported.",
+            "Unsupported values: 'high' for reasoning.effort.",
+            "Invalid values: 'high' for reasoning.effort.",
+            "Invalid temperature; allowed values: 'low'.",
+            "value 'xhigh' for reasoning_effort is a not-supported parameter value"] {
+            assert!(learn_effort_from_400(Chat, origin, model, text).is_none(), "{text}");
+            assert!(get_learned_effort(Chat, origin, model).is_none());
+        }
+        let text = "reasoning_effort 'xhigh' is not supported. Allowed values: 'low', 'medium', 'high'. Not 'max'.";
+        let learned = learn_effort_from_400(Chat, origin, model, text).unwrap();
+        assert_eq!(learned.levels, [Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(detect_effort_spec(Chat, model, Some(origin)), learned);
+        assert_ne!(detect_effort_spec(Responses, model, Some(origin)).source, "learned");
+        let unsupported = learn_effort_from_400(Responses, origin, model, "Unknown parameter: 'reasoning.effort'").unwrap();
+        assert_eq!(unsupported.mode, EffortMode::Unsupported);
+        assert_eq!(detect_effort_spec(Chat, model, Some(origin)), learned);
+    }
+
+    #[test]
+    fn lyon_effort_phrase_rejected_parameter_value_does_not_learn_or_poison_cache() {
+        let origin = "http://lyon-effort-phrase-value.invalid";
+        let model = "lyon-custom-value-model";
+        for text in [
+            "value 'xhigh' for reasoning_effort is a not-supported parameter value",
+            "Value 'xhigh' for reasoning_effort is a Not-Supported Parameter Value.",
+        ] {
+            assert!(learn_effort_from_400(Chat, origin, model, text).is_none(), "{text}");
+            assert!(get_learned_effort(Chat, origin, model).is_none(), "{text}");
+            let spec = detect_effort_spec(Chat, model, Some(origin));
+            assert_ne!(spec.mode, EffortMode::Unsupported, "{text}");
+            assert_eq!(spec.openai_wire(Effort::High), Some("high"), "{text}");
+        }
+        // An explicit field rejection is still learned, on the same key the value rejection left alone.
+        let text = "reasoning_effort is a not-supported parameter";
+        let learned = learn_effort_from_400(Chat, origin, model, text)
+            .expect("a rejected effort parameter must be learned");
+        assert_eq!(learned.mode, EffortMode::Unsupported);
+        assert_eq!(detect_effort_spec(Chat, model, Some(origin)).mode, EffortMode::Unsupported);
+    }
+
+    #[test]
+    fn effort_gpt51_has_none_but_not_minimal() {
+        let spec = detect_effort_spec(Responses, "east-GPT-5.1-2025", None);
+        assert_eq!(spec.levels, [Effort::None, Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(spec.parse_input("none"), Ok(Effort::None));
+        assert!(spec.parse_input("minimal").is_err());
+        assert_ne!(spec.openai_wire(Effort::Minimal), Some("minimal"));
+        assert!(detect_effort_spec(Responses, "gpt-5.1-codex-max", None).levels.contains(&Effort::XHigh));
+    }
+
+    #[test]
+    fn tri24_binary_default_aliases_none() {
+        let spec = detect_effort_spec(Ollama, "qwen3:32b", None);
+        assert_eq!(spec.mode, EffortMode::Binary);
+        for raw in ["default", "DEFAULT", " Default "] {
+            assert_eq!(spec.parse_input(raw), Ok(Effort::None), "{raw:?}");
+        }
+        assert_eq!(spec.parse_input("off"), Ok(Effort::None));
+        assert_eq!(spec.parse_input("on"), Ok(Effort::High));
+        assert!(spec.parse_input("bogus").is_err());
+    }
+
+    #[test]
     fn adaptive_effort_spec_matches_each_vendor_natively() {
         // OpenAI GPT-5.2+/6.x/Astra -> 5 levels ending in xhigh
         let astra = detect_effort_spec(Responses, "business-gpt-6.3-astra", None);
@@ -656,6 +735,7 @@ mod tests {
         // Layer 3 HTTP 400 enum learning
         let orig = "https://learn-test.example.invalid";
         let learned = learn_effort_from_400(
+            Chat,
             orig,
             "custom-acme-model",
             "Invalid value 'xhigh' for reasoning_effort. Supported values are: 'low', 'medium', and 'high'.",

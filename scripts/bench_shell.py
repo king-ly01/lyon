@@ -17,7 +17,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             samples.append(elapsed)
             delta, reason = {'content': 'done'}, 'stop'
         else:
-            fn = dict(name='shell', arguments=json.dumps(dict(command='printf M0_OK')))
+            # A builtin of cmd.exe (Windows default), /bin/sh and PowerShell alike: cmd has no printf.
+            fn = dict(name='shell', arguments=json.dumps(dict(command='echo M0_OK')))
             delta = dict(tool_calls=[dict(index=0, id='bench', type='function', function=fn)])
             reason = 'tool_calls'
         self.send_response(200)

@@ -210,6 +210,8 @@ pub(super) struct Messages {
     remaining: usize,
     buffer: Vec<u8>,
     offset: usize,
+    start_of_stream: bool,
+    after_cr: bool,
 }
 
 impl Messages {
@@ -232,21 +234,43 @@ impl Messages {
             remaining: limit,
             buffer: Vec::new(),
             offset: 0,
+            start_of_stream: true,
+            after_cr: false,
         })
     }
 
     pub(super) async fn next(&mut self) -> Result<Value, &'static str> {
         let mut data = Vec::new();
-        let mut start = self.offset;
+        // Keep the line start in offset, but skip bytes already checked for CR/LF.
+        let mut scanned = 0;
         'read: loop {
             if self.sse {
-                // Resume at the last scanned byte even when a long line spans many chunks.
-                while let Some(end) = self.buffer[self.offset..].iter().position(|b| *b == b'\n') {
-                    let end = self.offset + end;
-                    let line = &self.buffer[start..end];
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                // Ignore a UTF-8 BOM at the start of the stream, even when split across chunks.
+                let bom_pending = self.start_of_stream
+                    && self.buffer.len() < 3
+                    && b"\xEF\xBB\xBF".starts_with(&self.buffer);
+                if self.start_of_stream && !bom_pending {
+                    self.offset = if self.buffer.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+                    self.start_of_stream = false;
+                }
+                // CR terminates immediately, even on an open stream. Ignore a following LF.
+                while !bom_pending && self.offset < self.buffer.len() {
+                    if std::mem::take(&mut self.after_cr) && self.buffer[self.offset] == b'\n' {
+                        self.offset += 1;
+                        continue;
+                    }
+                    let start = self.offset.max(scanned);
+                    let Some(i) = self.buffer[start..]
+                        .iter()
+                        .position(|b| matches!(b, b'\r' | b'\n'))
+                    else {
+                        scanned = self.buffer.len();
+                        break;
+                    };
+                    let end = start + i;
+                    let line = &self.buffer[self.offset..end];
+                    self.after_cr = self.buffer[end] == b'\r';
                     self.offset = end + 1;
-                    start = self.offset;
                     if line.is_empty() {
                         if !data.iter().all(u8::is_ascii_whitespace) {
                             break 'read;
@@ -258,7 +282,6 @@ impl Messages {
                         data.push(b'\n');
                     }
                 }
-                self.offset = self.buffer.len();
             }
             let Some(chunk) = self.response.chunk().await.map_err(|_| BROKEN)? else {
                 if self.sse {
@@ -365,20 +388,27 @@ mod tests {
             ]})))
             .into_response(),
             "tools/call" => {
-                assert_eq!(msg["params"]["name"], "echo");
+                let text = msg["params"]["arguments"]["text"].as_str().unwrap();
                 let result = reply(json!({"content":[
-                    {"type":"text","text":msg["params"]["arguments"]["text"]},
+                    {"type":"text","text":text},
                     {"type":"image","mimeType":"image/png","data":"AAAA"}
                 ]}));
+                let (newline, bom, size) = match text {
+                    "cr" => ("\r", "", 1),
+                    "lf" => ("\n", "", 3),
+                    "bom" => ("\r\n", "\u{feff}", 1),
+                    "plain" => ("\n", "", usize::MAX),
+                    _ => ("\r\n", "", 7),
+                };
                 let event = format!(
-                    ": keepalive\r\ndata: {{\"jsonrpc\":\"2.0\",\r\n\
-                    data: \"method\":\"notifications/progress\"}}\r\n\r\n\
-                    event: message\r\ndata: {result}\r\n\r\n"
+                    "{bom}: keepalive{newline}data: {{\"jsonrpc\":\"2.0\",{newline}\
+                    data: \"method\":\"notifications/progress\"}}{newline}{newline}\
+                    event: message{newline}data: {result}{newline}{newline}"
                 );
                 use futures_util::{StreamExt, stream};
                 let chunks = event
                     .as_bytes()
-                    .chunks(7)
+                    .chunks(size)
                     .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)))
                     .collect::<Vec<_>>();
                 let body = Body::from_stream(stream::iter(chunks).chain(stream::pending()));
@@ -427,6 +457,16 @@ mod tests {
             .unwrap();
         assert_eq!(output.text, "hello12\n[image: image/png]");
         assert_eq!(output.images[0].data, "AAAA");
+        // CR, LF, CRLF split across every byte boundary, a split BOM on the first line, and LF
+        // with no trailing CR (the whole event arriving in one chunk) all yield the same message.
+        for text in ["cr", "lf", "bom", "plain"] {
+            let output = registry
+                .call_with_images("mcp__remote__echo", &call(text))
+                .await
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(output.text, format!("{text}\n[image: image/png]"));
+            assert_eq!(output.images[0].data, "AAAA");
+        }
         let report = crate::mcp::doctor(config("mcp").as_bytes(), &registry).unwrap();
         assert!(report.contains("HTTP/sse") && report.contains("✓ OK") && report.contains("mcp__remote__echo"));
         assert!(!report.contains("fixture-"));
@@ -455,5 +495,101 @@ mod tests {
             );
         }
         task.abort();
+    }
+
+    /// A `text/event-stream` response whose body arrives in `size`-byte chunks.
+    fn sse_stream(client: &mut Client, bytes: &[u8], size: usize) -> Messages {
+        let chunks = bytes
+            .chunks(size)
+            .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                    chunks,
+                )))
+                .unwrap(),
+        );
+        Messages::new(response, usize::MAX, client).unwrap()
+    }
+
+    fn sse_client() -> Client {
+        Client {
+            inner: reqwest::Client::new(),
+            url: Url::parse("https://example.org/mcp").unwrap(),
+            headers: HeaderMap::new(),
+            query_values: Vec::new(),
+            saw_sse: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_fragmented_long_line_preserves_following_messages() {
+        let mut client = sse_client();
+        let text = "x".repeat(64 * 1024);
+        let stream = format!(
+            "\u{feff}data: {{\"text\":\"{text}\"}}\r\n\r\ndata: {{\"n\":\rdata: 2}}\n\ndata: 3\r\r"
+        );
+        for size in [1, 257, stream.len()] {
+            let mut messages = sse_stream(&mut client, stream.as_bytes(), size);
+            messages.remaining = stream.len();
+            assert_eq!(messages.next().await.unwrap()["text"], text);
+            assert_eq!(messages.next().await.unwrap(), json!({"n": 2}));
+            assert_eq!(messages.next().await.unwrap(), json!(3));
+            assert_eq!(messages.next().await, Err(BROKEN));
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_limit_counts_fragments_across_messages() {
+        let mut client = sse_client();
+        let stream = format!("\u{feff}data: 1\r\n\r\ndata: \"{}\"\n\n", "x".repeat(4096));
+        let mut messages = sse_stream(&mut client, stream.as_bytes(), 1);
+        messages.remaining = stream.len() - 1;
+        assert_eq!(messages.next().await.unwrap(), json!(1));
+        assert_eq!(messages.next().await, Err("output exceeds limit"));
+    }
+
+    #[tokio::test]
+    async fn sse_line_endings_and_a_leading_bom_survive_every_chunk_boundary() {
+        let mut client = sse_client();
+        let stream = |newline: &str, bom: &str| {
+            format!(
+                "{bom}: keepalive{newline}data: {{\"n\":1}}{newline}{newline}data: {{\"n\":2}}{newline}{newline}"
+            )
+        };
+        // A comment and two messages under each line ending the format allows, behind a
+        // BOM and with the endings mixed. Every chunk size splits the stream elsewhere,
+        // including between a CR and its LF, inside the BOM and between the two messages.
+        let streams = [
+            stream("\r", ""),
+            stream("\n", ""),
+            stream("\r\n", ""),
+            stream("\r", "\u{feff}"),
+            stream("\n", "\u{feff}"),
+            stream("\r\n", "\u{feff}"),
+            "\u{feff}data: {\"n\":1}\r\n\r\ndata: {\"n\":2}\r\n\r\n".to_owned(),
+            "\u{feff}: keepalive\r\ndata: {\"n\":1}\n\rdata: {\"n\":2}\n\n".to_owned(),
+            ": keepalive\rdata: {\"n\":1}\r\n\r\ndata: {\"n\":2}\n\r\n".to_owned(),
+        ];
+        for bytes in &streams {
+            for size in 1..=bytes.len() {
+                let mut messages = sse_stream(&mut client, bytes.as_bytes(), size);
+                for n in 1..=2 {
+                    let value = messages
+                        .next()
+                        .await
+                        .unwrap_or_else(|error| panic!("{bytes:?} in {size}-byte chunks: {error}"));
+                    assert_eq!(value["n"], n, "{bytes:?} in {size}-byte chunks");
+                }
+                assert_eq!(
+                    messages.next().await,
+                    Err(BROKEN),
+                    "{bytes:?} in {size}-byte chunks"
+                );
+            }
+        }
+        assert!(client.saw_sse);
     }
 }

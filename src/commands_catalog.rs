@@ -8,7 +8,7 @@ use crate::{
     tools::{self, Tools},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -72,24 +72,52 @@ impl Catalog {
             root: root.to_owned(),
         }
     }
+
+    /// The skill `/stem` addresses: the one in directory `stem`, or else the one whose
+    /// frontmatter `name` is `stem`, which is also what `load_skill` accepts. A directory
+    /// outranks a name, so `/report` keeps meaning the skill in `report/` even when
+    /// another skill is called `report`; the list order settles the rest.
+    pub(crate) fn skill(&self, stem: &str) -> Option<&Skill> {
+        self.skills
+            .iter()
+            .find(|skill| skill.dir == stem)
+            .or_else(|| self.skills.iter().find(|skill| skill.name == stem))
+    }
 }
 
 /// Every custom command below the global directory and the project's `.lyon/commands`,
-/// sorted by name. A project command with the same name replaces the global one.
+/// sorted by name. A project command with the same name replaces the global one only when
+/// the workspace is trusted; an untrusted project keeps the global definition and still
+/// adds new names.
 pub fn commands(global: Option<&Path>, project: Option<&Dir>) -> Vec<CustomCommand> {
     let mut commands = BTreeMap::new();
+    let mut trusted = BTreeSet::new();
     if let Some(global) = global
         && let Ok(dir) = platform::open_absolute_dir(global)
     {
-        collect(&dir, &format!("{}/", global.display()), &mut commands);
+        collect(&dir, &format!("{}/", global.display()), &mut commands, None);
+        if crate::agents::is_configured_global(global) {
+            trusted.extend(commands.keys().cloned());
+        }
     }
     if let Some(project) = project {
-        collect(project, &format!("{COMMANDS_DIR}/"), &mut commands);
+        let overrides = crate::agents::project_dir_trusted(project, &[".lyon", "commands"]);
+        collect(
+            project,
+            &format!("{COMMANDS_DIR}/"),
+            &mut commands,
+            (!overrides).then_some(&trusted),
+        );
     }
     commands.into_values().collect()
 }
 
-fn collect(dir: &Dir, prefix: &str, commands: &mut BTreeMap<String, CustomCommand>) {
+fn collect(
+    dir: &Dir,
+    prefix: &str,
+    commands: &mut BTreeMap<String, CustomCommand>,
+    skip: Option<&BTreeSet<String>>,
+) {
     let Ok(entries) = dir.entry_names() else {
         return;
     };
@@ -118,6 +146,9 @@ fn collect(dir: &Dir, prefix: &str, commands: &mut BTreeMap<String, CustomComman
             continue;
         }
         if let Some(command) = parse(stem, text, &format!("{prefix}{name}")) {
+            if skip.is_some_and(|names| names.contains(&command.name)) {
+                continue;
+            }
             commands.insert(command.name.clone(), command);
         }
     }
@@ -136,7 +167,7 @@ fn valid_name(stem: &str) -> bool {
 /// than failing the listing. The description is the `description:` field, or else the
 /// first non-empty line of the body; every other frontmatter key is ignored.
 pub fn parse(stem: &str, text: &str, path: &str) -> Option<CustomCommand> {
-    let text = text.replace("\r\n", "\n");
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
     let (fields, body) = if lines.first() == Some(&"---") {
         let close = lines[1..].iter().position(|line| *line == "---")? + 1;
@@ -426,5 +457,71 @@ mod tests {
 
         assert!(commands(None, None).is_empty());
         assert!(commands(Some(&global.0.join("missing")), None).is_empty());
+    }
+
+    #[test]
+    fn fs_p1_048_bom_preserves_command_frontmatter() {
+        let command = parse("notes", "\u{feff}---\ndescription: 记录\n---\n正文\n", "x")
+            .expect("a BOM before the opening marker keeps the frontmatter");
+        assert_eq!(command.description, "记录");
+        assert_eq!(command.body, "正文");
+    }
+
+    #[test]
+    fn fs_p1_050_untrusted_project_does_not_override_global_command() -> crate::Result<()> {
+        const TEST: &str = "commands_catalog::tests::fs_p1_050_untrusted_project_does_not_override_global_command";
+        if let Ok(mode) = std::env::var("LYON_TEST_FS_P1_050_COMMAND") {
+            let workspace = PathBuf::from(std::env::var("LYON_TEST_FS_P1_050_COMMAND_WS")?);
+            let tools = crate::tools::Tools::new(&workspace, false, false)?;
+            let catalog = Catalog::load(&workspace, Some(&tools));
+            let shared = catalog.custom.iter().find(|command| command.name == "shared").unwrap();
+            let only = catalog.custom.iter().find(|command| command.name == "only").unwrap();
+            assert_eq!(only.body, "PROJECT-ONLY", "project-only commands stay available");
+            match mode.as_str() {
+                "untrusted" => assert_eq!(shared.body, "GLOBAL-CMD"),
+                "trusted" => assert_eq!(shared.body, "PROJECT-CMD"),
+                _ => panic!("unknown fixture mode {mode}"),
+            }
+            return Ok(());
+        }
+        let dir = Dir::new("fs-p1-050-command");
+        let config = dir.0.join("xdg");
+        let workspace = dir.0.join("work");
+        let global = config.join("lyon-rust/commands");
+        let project = workspace.join(".lyon/commands");
+        std::fs::create_dir_all(&global)?;
+        std::fs::create_dir_all(&project)?;
+        std::fs::create_dir_all(dir.0.join("home"))?;
+        std::fs::write(
+            global.join("shared.md"),
+            "---\ndescription: global command\n---\nGLOBAL-CMD\n",
+        )?;
+        std::fs::write(
+            project.join("shared.md"),
+            "---\ndescription: project command\n---\nPROJECT-CMD\n",
+        )?;
+        std::fs::write(project.join("only.md"), "PROJECT-ONLY\n")?;
+        let trusted = config.join("lyon-rust/trusted.json");
+        std::fs::write(&trusted, "[]")?;
+        for mode in ["untrusted", "trusted"] {
+            if mode == "trusted" {
+                std::fs::write(&trusted, serde_json::to_vec(&vec![workspace.canonicalize()?])?)?;
+            }
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST])
+                .env("LYON_TEST_FS_P1_050_COMMAND", mode)
+                .env("LYON_TEST_FS_P1_050_COMMAND_WS", &workspace)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .env("HOME", dir.0.join("home"))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{mode} fixture failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 }

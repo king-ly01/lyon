@@ -26,13 +26,14 @@ class Model(http.server.BaseHTTPRequestHandler):
                 ('```rust\nfirst_line\n', None), ('**literal**\n```\n' + '中' * 100 + 'TAIL', 'stop')]
             if prompt == 'mcps-probe':
                 # The renderer buffers the first eight bytes to detect Markdown blocks.
-                chunks = [('BEFORE--', None), ('MIDDLE', None), ('LAST', 'stop')]
+                chunks = [('BEFORE--', None), ('MIDDLE--', None), ('LAST', 'stop')]
             for text, reason in chunks:
                 event = dict(choices=[dict(index=0, delta=dict(content=text), finish_reason=reason)])
                 self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
                 self.wfile.flush()
                 if reason is None:
-                    self.server.resume.wait(5)
+                    if not self.server.resume.wait(15):
+                        return
                     self.server.resume.clear()
             self.wfile.write(b'data: [DONE]\n\n')
             return
@@ -118,7 +119,7 @@ def check(binary, tmux, mode, live):
 
         try:
             launch = 'env -i TMUX="$TMUX" ' + shlex.join([*(f"{k}={v}" for k, v in env.items()),
-                                 str(binary), *(["inline"] if mode == "inline" else [])])
+                                 str(binary), mode])
             exit_file = root / 'exit-status'
             launch += '; rc=$?; echo "$rc" > exit-status; exit "$rc"'
             tm("new-session", "-d", "-s", "slash", "-x", "65", "-y", "24", launch)
@@ -134,7 +135,8 @@ def check(binary, tmux, mode, live):
             last_nonempty = lambda s: nonempty(s)[-1] if nonempty(s) else ''
             status = last_nonempty(initial)
             model = '● slash-test' if live else '未连接模型'
-            assert status.startswith(f'{model} · auto · none · ~') and status.endswith('就绪'), initial
+            fields = 'none · ~ · auto' if live else 'auto · none · ~'
+            assert status.startswith(f'{model} · {fields}') and status.endswith('就绪'), initial
             assert nonempty(initial)[-3] == '─' * 64, initial
             send('/connect', 'Enter')
             wait('provider list', lambda s: 'OpenAI' in s)
@@ -149,8 +151,16 @@ def check(binary, tmux, mode, live):
             wait('cancel provider', lambda s: draft('')(s) and 'API Key' not in s)
             assert not (root / 'config/lyon-rust/profiles.json').exists()
             # An unknown name suggests the nearest few, in a session and in preview alike;
-            # /worktrees outside a repository is a soft line in both.
+            # /worktrees outside a repository is a soft line in both. While the picker
+            # highlights the nearest name, Enter only completes the draft and prints
+            # nothing; the reply comes once the same name is sent as typed, with the
+            # picker dismissed.
             send('/hlep', 'Enter')
+            completed = wait('typo completes without executing', draft('/help'))
+            assert '[/help]' not in completed and '未找到命令' not in completed and '命令帮助' not in completed, completed
+            send('C-u', '/hlep', 'Escape')
+            wait('dismiss typo completion', lambda s: draft('/hlep')(s) and '[/help]' not in s)
+            send('Enter')
             wait('unknown command suggests the nearest name',
                  lambda s: draft('')(s) and '未找到命令 /hlep，你是不是想输入：/help' in s)
             send('/qqqqqqqqqq', 'Enter')
@@ -175,8 +185,8 @@ def check(binary, tmux, mode, live):
                 assert sessions() == 0, "a command answered before any session existed created one"
                 send("slash-model-probe", "Enter")
                 screen = wait("dummy loopback model reply", lambda s: "SLASH_MODEL_OK" in s and draft("")(s) and '就绪' in last_nonempty(s))
-                assert '\n\n▎ 你    slash-model-probe\n\n01   检查结果\n• 通过  cargo test\n│ 可运行示例\n╭─ rust ' in screen, screen
-                assert '│ fn main() {}' in screen and '任务完成。' not in screen, screen
+                assert '\n\n▎ 你    slash-model-probe\n\n  检查结果\n  • 通过 cargo test\n  ▎ 可运行示例\n─── rust ' in screen, screen
+                assert '\nfn main() {}\n───' in screen and '任务完成。' not in screen, screen
                 print(screen, end='')
                 assert len(server.requests) == 1, server.requests
                 # /pin marks the current session: the picker puts the pin before the
@@ -224,7 +234,9 @@ def check(binary, tmux, mode, live):
             tm("send-keys", "-l", f"\x1b[<0;3;{row}M\x1b[<0;3;{row}m")
             wait("mouse fills history", draft("/history"))
             send("Escape")
-            wait("Escape clears menu", draft(""))
+            wait('first Escape preserves completion', draft('/history'))
+            send('Escape')
+            wait('second Escape clears completion', draft(''))
             send("/res", "Tab")
             wait("Tab fills /resume without executing", draft("/resume"))
             send("C-u", "/", "NPage", "NPage")
@@ -432,11 +444,13 @@ def check(binary, tmux, mode, live):
                 profile.write_text(json.dumps({'profiles': {'fixture': {
                     'base_url': env['LYON_RUST_BASE_URL'], 'model': 'slash-test'}}}))
                 send('/model', 'Enter')
-                wait('singular /model opens the Lyon model picker', lambda s: '选择模型' in s and '[fixture]' in s)
+                wait('singular /model opens the Lyon model picker', lambda s: '选择模型' in last_nonempty(s)
+                     and '› fixture → slash-test' in ' '.join(s.split()))
                 send('Escape')
                 wait('model picker closes', lambda s: draft('')(s) and '选择模型' not in s)
                 send('/effort', 'Enter')
-                wait('effort opens at its current value', lambda s: '推理强度' in s and '[none]' in s)
+                wait('effort opens at its current value', lambda s: '选择思考强度' in last_nonempty(s)
+                     and '[none] [当前]' in ' '.join(s.split()))
                 send('Right', 'Enter')
                 wait('Right and Enter apply effort', lambda s: draft('')(s) and 'effort low' in s)
                 for slash, title in [('/agents', '选择 Agent'), ('/hooks', 'Hooks'),
@@ -540,7 +554,7 @@ def check(binary, tmux, mode, live):
                     "command": sys.executable, "args": ["-I", "-c", probe, str(release), str(started)]}}})
                 mcp.write_text(servers)
                 send('/mode plan', 'Enter')
-                wait('plan label before MCP', lambda s: ' · plan · ' in last_nonempty(s))
+                wait('plan label before MCP', lambda s: ' · ~ · plan ' in last_nonempty(s))
                 send('/mcp', 'Enter')
                 wait('plan MCP lists config without discovery', lambda s: 'MCP Servers' in s and '按需连接' in s)
                 send('Enter')
@@ -551,7 +565,7 @@ def check(binary, tmux, mode, live):
                 send('Escape')
                 wait('plan panel closes', lambda s: draft('')(s) and 'MCP Servers' not in s)
                 send('/mode auto', 'Enter')
-                wait('auto label before MCP discovery', lambda s: ' · auto · ' in last_nonempty(s))
+                wait('auto label before MCP discovery', lambda s: ' · ~ · auto ' in last_nonempty(s))
                 send('/mcp', 'Enter')
                 wait('discovery stays in panel', lambda s: 'MCP Servers' in s and '正在发现' in s)
                 release.touch()
@@ -619,10 +633,12 @@ def check(binary, tmux, mode, live):
                 (root / '.lyon/commands').mkdir(parents=True)
                 (root / '.lyon/commands/notes.md').write_text('---\ndescription: 记录笔记\n---\n请记录：$ARGUMENTS\n')
                 (root / '.lyon/skills/demo').mkdir(parents=True)
-                (root / '.lyon/skills/demo/SKILL.md').write_text('---\nname: Demo Skill\ndescription: 演示\n---\nBody\n')
+                skill = '---\nname: Demo Skill\ndescription: 演示\n---\nBody\n'
+                (root / '.lyon/skills/demo/SKILL.md').write_text(skill)
+                # Nine built-ins plus the local demo skill.
                 send('/reload', 'Enter')
                 wait('reload reports what it reread',
-                     lambda s: draft('')(s) and '已重载配置：' in s and '· 1 技能 · 0 Agent · 1 自定义命令' in s)
+                     lambda s: draft('')(s) and '已重载配置：1 模型 · 10 技能 · 0 Agent · 1 自定义命令' in s)
                 send('/not')
                 wait('menu lists the custom command with its description',
                      lambda s: draft('/not')(s) and '[/notes]' in s and '记录笔记' in s)
@@ -635,18 +651,19 @@ def check(binary, tmux, mode, live):
                      lambda s: '▎ 你    请记录：hello' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
                 assert server.requests[-1]['messages'][-1]['content'] == '请记录：hello', server.requests[-1]['messages'][-1]
                 send('/demo', 'Enter')
-                wait('skill by its directory name fills the draft',
-                     draft('请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）：'))
-                send('C-u', '/demo')
-                send('-l', ' 请这样做')
+                wait('skill preserves the typed directory alias', draft('/demo'))
+                send('-l', '请这样做')
                 send('Enter')
                 wait('skill with arguments sends its prompt',
-                     lambda s: '请阅读并遵循技能 Demo Skill（' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
-                assert server.requests[-1]['messages'][-1]['content'] == '请阅读并遵循技能 Demo Skill（.lyon/skills/demo/SKILL.md）：请这样做', server.requests[-1]['messages'][-1]
+                     lambda s: '[Skill: Demo Skill]' in s and 'SLASH_MODEL_OK' in s and draft('')(s) and '就绪' in last_nonempty(s))
+                assert server.requests[-1]['messages'][-1]['content'] == f'[Skill: Demo Skill]\n{skill}\n请这样做', server.requests[-1]['messages'][-1]
                 send('/plugins', 'Enter')
-                wait('native plugins overview lists extensions', lambda s: 'Lyon 扩展' in s and draft('')(s))
+                wait('native plugins overview lists extensions', lambda s: '插件与扩展检索中心' in last_nonempty(s)
+                     and '[[Skill] Demo Skill] 演示' in s and draft('')(s))
+                send('Escape')
+                wait('close plugins', lambda s: '插件与扩展检索中心' not in s and draft('')(s))
                 send('/variants', 'Enter')
-                wait('variants opens the effort selector', lambda s: '推理强度' in s and 'Enter 确认' in s)
+                wait('variants opens the effort selector', lambda s: '选择思考强度' in last_nonempty(s) and 'Enter 确认' in s)
                 send('Escape')
                 wait('close variants', lambda s: draft('')(s) and 'Enter 确认' not in s)
                 send('/debug', 'Enter')
@@ -667,8 +684,9 @@ def check(binary, tmux, mode, live):
                 send('/projects', 'Enter')
                 wait('project selector lists recorded directories', lambda s: '近期项目' in s and 'other project' in s)
                 send('Escape')
+                wait('close projects', lambda s: '近期项目' not in last_nonempty(s) and draft('')(s))
                 send('/cd ..', 'Enter')
-                wait('switch back to the fixture root', lambda s: f'工作目录：{root}' in s.replace('\n', '') and draft('')(s))
+                wait('switch back to the fixture root', lambda s: f'· 工作目录：{root}' in s.splitlines() and draft('')(s))
                 send('/continue', 'Enter')
                 wait('restore the fixture session', lambda s: '已恢复：' in s and draft('')(s))
                 send('草稿', 'C-r', 'missing')
@@ -679,7 +697,8 @@ def check(binary, tmux, mode, live):
                 wait('cancel search without quitting', lambda s: draft('草稿')(s) and '就绪' in s)
                 send('C-u')
                 send('stream-probe', 'Enter')
-                wait('increment before line end', lambda s: 'A' * 65 in s and '回复中' in s)
+                wrapped = '  ' + 'A' * 63 + '\nAA'  # two-cell prose gutter in the 65-column pane
+                wait('increment before line end', lambda s: wrapped in s and '回复中' in s)
                 send('/co')
                 wait('menu while streaming', lambda s: '[/connect]' in s)
                 server.resume.set()
@@ -688,7 +707,7 @@ def check(binary, tmux, mode, live):
                 wait('Escape preserves draft after stream', lambda s: draft('/co')(s) and '[/connect]' not in s)
                 send('C-u')
                 final = wait('idle after streaming', lambda s: draft('')(s) and '就绪' in s)
-                assert 'A' * 65 + '\nBdone' in final, final
+                assert wrapped + 'Bdone' in final, final
                 server.resume.clear()
                 send('fence-probe', 'Enter')
                 wait('open code fence', lambda s: 'first_line' in s)
@@ -696,7 +715,8 @@ def check(binary, tmux, mode, live):
                 wait('command mid-fence', lambda s: '运行中 · 排队 0' in s)
                 server.resume.set()
                 final = wait('close code fence', lambda s: 'TAIL' in s and '就绪' in s)
-                assert '│ **literal**' in final, final
+                # Check after the other commands so a rendering regression doesn't mask them.
+                fence = final
                 # Leave room for the wrapped separator and elapsed-time footer in inline mode.
                 tm('resize-window', '-x', '25', '-y', '12')
                 wait('wrapped tail', lambda s: '中中TAIL' in s and len(nonempty(s)) >= 3 and nonempty(s)[-3] == '─' * 24)
@@ -723,12 +743,14 @@ def check(binary, tmux, mode, live):
                 assert len(server.requests) == before + 1, f"a cancelled prompt reached the model: {server.requests[before + 1:]}"
                 send('/schedule list', 'Enter')
                 wait('schedule list after cancel', lambda s: '· 暂无定时任务' in s and draft('')(s))
-                # /boost runs its one turn at high effort; the session's own effort is
+                # An explicit /boost override runs one turn at high effort; the session's own effort is
                 # what the next plain message carries.
                 send('/boost', 'Enter')
-                wait('boost usage', lambda s: '· 用法：/boost <任务>' in s and draft('')(s))
+                wait('boost waits for an argument', draft('/boost'))
+                send('C-u', '/boost --effort high', 'Enter')
+                wait('boost usage', lambda s: '· 用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>' in ' '.join(s.split()) and draft('')(s))
                 assert len(server.requests) == before + 1
-                send('/boost 整理测试', 'Enter')
+                send('/boost --effort high 整理测试', 'Enter')
                 settled(before + 2, 'boost turn')
                 assert '▎ 你    推进：整理测试' in frame(), frame()
                 boost = server.requests[-1]
@@ -775,6 +797,10 @@ def check(binary, tmux, mode, live):
             else:
                 raise AssertionError(f"{label}: second Enter did not exit\n{frame()}")
             assert len(server.requests) == 12 * int(live), "slash commands contacted the model"
+            if live:
+                # /status ran inside the open code fence: the rest of that block is still
+                # code, so its asterisks stay literal instead of becoming bold prose.
+                assert '\n**literal**\n' in fence, f'{label}: /status interrupted code formatting\n{fence}'
             print(f"PASS {label}")
         finally:
             tm("kill-server", check=False)

@@ -10,11 +10,129 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
+
+pub(crate) const DESKTOP_CANCELLED: &str = "desktop action cancelled";
+
+/// Cancellation state shared between an async tool call and its blocking job.
+///
+/// Dropping the call future flips this atomic flag without waiting for a blocking job.
+/// Pending jobs check the flag before doing anything; running commands are killed as soon
+/// as cancellation is observed. A spawn or file write already in the kernel cannot be
+/// unwound, so the flag is checked again immediately after it returns.
+#[derive(Clone, Default)]
+pub(crate) struct DesktopCancel {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl DesktopCancel {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(DESKTOP_CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn spawn_guarded(&self, command: &mut Command) -> Result<Option<std::process::Child>> {
+        if self.is_cancelled() {
+            return Ok(None);
+        }
+        let mut child = command.spawn()?;
+        if self.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        Ok(Some(child))
+    }
+
+    fn wait_child(
+        &self,
+        mut child: std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn run_status(
+        &self,
+        command: &mut Command,
+    ) -> Result<Option<std::process::ExitStatus>> {
+        let Some(child) = self.spawn_guarded(command)? else {
+            return Ok(None);
+        };
+        Ok(self.wait_child(child)?)
+    }
+}
+
+fn command_output_guarded(
+    command: &mut Command,
+    cancel: &DesktopCancel,
+) -> Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let Some(mut child) = cancel.spawn_guarded(command)? else {
+        return Ok(None);
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = match cancel.wait_child(child) {
+        Ok(Some(status)) => status,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
 
 // ============================================================================
 // 1. `<10ms` Local Colloquial Voice & Desktop Reflex Matcher (ZH + EN)
@@ -394,6 +512,8 @@ pub struct ScreenObservation {
     pub visible_windows: Vec<WindowInfo>,
     pub ui_summary: String,
     pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_error: Option<String>,
     pub elapsed_ms: u32,
 }
 
@@ -414,10 +534,16 @@ pub fn notes_file_path() -> PathBuf {
 }
 
 pub fn save_local_note(content: &str) -> Result<PathBuf> {
+    save_local_note_cancellable(content, &DesktopCancel::new())
+}
+
+fn save_local_note_cancellable(content: &str, cancel: &DesktopCancel) -> Result<PathBuf> {
     let path = notes_file_path();
+    cancel.check()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    cancel.check()?;
     let ts = chrono_like_timestamp();
     let entry = format!("- [{ts}] {}\n", content.trim());
     use std::io::Write;
@@ -425,6 +551,7 @@ pub fn save_local_note(content: &str) -> Result<PathBuf> {
         .create(true)
         .append(true)
         .open(&path)?;
+    cancel.check()?;
     f.write_all(entry.as_bytes())?;
     Ok(path)
 }
@@ -467,15 +594,23 @@ fn try_lyonfall_socket(_name: &str, _args: &Value) -> Option<Value> {
 
 /// Lists visible desktop windows across Windows, macOS, and Linux (best-effort, never panics).
 pub fn list_windows() -> Vec<WindowInfo> {
+    list_windows_cancellable(&DesktopCancel::new())
+}
+
+pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps = r#"Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 25 ProcessName, MainWindowTitle | ConvertTo-Json -Compress"#;
-        if let Ok(out) = Command::new("powershell")
+        let mut command = Command::new("powershell");
+        command
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
             && out.status.success()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
@@ -503,7 +638,9 @@ pub fn list_windows() -> Vec<WindowInfo> {
     #[cfg(target_os = "macos")]
     {
         let script = r#"tell application "System Events" to get {name, title of front window} of (every process whose visible is true and (count of windows) > 0)"#;
-        if let Ok(out) = Command::new("osascript").args(["-e", script]).output()
+        let mut command = Command::new("osascript");
+        command.args(["-e", script]);
+        if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
             && out.status.success()
         {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -529,7 +666,9 @@ pub fn list_windows() -> Vec<WindowInfo> {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             return Vec::new();
         }
-        if let Ok(out) = Command::new("wmctrl").arg("-lp").output()
+        let mut command = Command::new("wmctrl");
+        command.arg("-lp");
+        if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -558,12 +697,59 @@ pub fn list_windows() -> Vec<WindowInfo> {
 
 /// Captures change-gated desktop state (window list, foreground title, optional screenshot + OCR).
 pub fn observe_screen(include_image: bool) -> ScreenObservation {
+    observe_screen_inner(include_image, &DesktopCancel::new(), true)
+}
+
+fn cancelled_observation(platform: String, started: Instant) -> ScreenObservation {
+    ScreenObservation {
+        platform,
+        frame_seq: 0,
+        frame_changed: false,
+        frame_hash: String::new(),
+        active_window: "cancelled".into(),
+        visible_windows: Vec::new(),
+        ui_summary: DESKTOP_CANCELLED.into(),
+        screenshot_path: None,
+        screenshot_error: Some(DESKTOP_CANCELLED.into()),
+        elapsed_ms: started.elapsed().as_millis() as u32,
+    }
+}
+
+pub(crate) fn observe_screen_cancellable(
+    include_image: bool,
+    cancel: &DesktopCancel,
+) -> ScreenObservation {
+    // lyonfall-go's lyonfall-x11 bridge always captures at desktop.go:178, even when
+    // image=false, and cannot honor cancellation. Every cancellable observation therefore
+    // stays local; the synchronous path keeps the bridge.
+    observe_screen_inner(include_image, cancel, false)
+}
+
+fn observe_screen_inner(
+    include_image: bool,
+    cancel: &DesktopCancel,
+    allow_bridge: bool,
+) -> ScreenObservation {
     let started = Instant::now();
     let platform = std::env::consts::OS.to_owned();
+    if cancel.is_cancelled() {
+        return cancelled_observation(platform, started);
+    }
 
     // Bridge to running lyonfall desktop daemon if configured
-    if let Some(res) = try_lyonfall_socket("desktop_observe", &json!({"image": include_image})) {
+    if allow_bridge
+        && !cancel.is_cancelled()
+        && let Some(res) =
+            try_lyonfall_socket("desktop_observe", &json!({"image": include_image}))
+    {
+        if cancel.is_cancelled() {
+            return cancelled_observation(platform, started);
+        }
         let summary = res.to_string();
+        let windows = list_windows_cancellable(cancel);
+        if cancel.is_cancelled() {
+            return cancelled_observation(platform, started);
+        }
         let (seq, changed, hash) = check_frame_change(summary.as_bytes());
         return ScreenObservation {
             platform: format!("{platform} (lyonfall-bridge)"),
@@ -571,14 +757,21 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
             frame_changed: changed,
             frame_hash: hash,
             active_window: res["title"].as_str().unwrap_or("lyonfall-desktop").to_owned(),
-            visible_windows: list_windows(),
+            visible_windows: windows,
             ui_summary: summary.chars().take(1200).collect(),
             screenshot_path: None,
+            screenshot_error: None,
             elapsed_ms: started.elapsed().as_millis() as u32,
         };
     }
 
-    let windows = list_windows();
+    if cancel.is_cancelled() {
+        return cancelled_observation(platform, started);
+    }
+    let windows = list_windows_cancellable(cancel);
+    if cancel.is_cancelled() {
+        return cancelled_observation(platform, started);
+    }
     let active_window = windows
         .first()
         .map(|w| format!("{} · {}", w.process, w.title))
@@ -594,6 +787,7 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
         });
 
     let mut screenshot_path: Option<String> = None;
+    let mut screenshot_error: Option<String> = None;
     let mut hash_input = format!(
         "{active_window}|{}",
         windows
@@ -604,15 +798,51 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
     )
     .into_bytes();
 
-    if include_image {
-        let shot = std::env::temp_dir().join(format!("lyon-screen-{}.png", std::process::id()));
-        let captured = capture_screenshot(&shot);
-        if captured && let Ok(bytes) = std::fs::read(&shot) && !bytes.is_empty() {
-            hash_input = bytes;
-            screenshot_path = Some(shot.display().to_string());
+    if include_image && cancel.is_cancelled() {
+        screenshot_error = Some(DESKTOP_CANCELLED.into());
+    } else if include_image {
+        match create_private_screenshot_dir() {
+            Some(dir) => {
+                let shot = dir.join("screenshot.png");
+                let mut captured = false;
+                match capture_screenshot(&shot, cancel) {
+                    Ok(()) if cancel.is_cancelled() => {
+                        screenshot_error = Some(DESKTOP_CANCELLED.into());
+                    }
+                    Ok(()) if screenshot_is_private_file(&shot) => match std::fs::read(&shot) {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            hash_input = bytes;
+                            screenshot_path = Some(shot.display().to_string());
+                            captured = true;
+                        }
+                        Ok(_) => screenshot_error = Some("截图文件为空".into()),
+                        Err(err) => screenshot_error = Some(format!("读取截图失败：{err}")),
+                    },
+                    Ok(()) => screenshot_error = Some("截图临时文件不安全".into()),
+                    Err(reason) => screenshot_error = Some(reason),
+                }
+                if captured {
+                    let old = last_screenshot_dir_slot().lock().unwrap().replace(dir);
+                    if let Some(old) = old {
+                        cleanup_screenshot_dir(&old);
+                    }
+                } else {
+                    cleanup_screenshot_dir(&dir);
+                }
+            }
+            None => screenshot_error = Some("无法创建私有截图临时目录".into()),
         }
     }
 
+    if cancel.is_cancelled() {
+        if let Some(parent) = screenshot_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).parent())
+        {
+            cleanup_screenshot_dir(parent);
+        }
+        return cancelled_observation(platform, started);
+    }
     let (frame_seq, frame_changed, frame_hash) = check_frame_change(&hash_input);
     let ui_summary = if windows.is_empty() {
         format!("当前环境：{active_window}（未检测到可见桌面窗口）")
@@ -635,18 +865,235 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
         visible_windows: windows,
         ui_summary,
         screenshot_path,
+        screenshot_error,
         elapsed_ms: started.elapsed().as_millis() as u32,
     }
 }
 
-fn capture_screenshot(dest: &PathBuf) -> bool {
+fn last_screenshot_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    static SLOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn cleanup_screenshot_dir(dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn screenshot_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
+    hasher.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let mut os_bytes = [0u8; 32];
+    if fill_os_random(&mut os_bytes) {
+        hasher.update(os_bytes);
+    }
+    format!("{:x}", hasher.finalize()).chars().take(32).collect()
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    status == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
+fn create_private_screenshot_dir() -> Option<PathBuf> {
+    for _ in 0..16 {
+        let dir = std::env::temp_dir().join(format!("lyon-screen-{}", screenshot_nonce()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    )
+                    .is_err()
+                    {
+                        cleanup_screenshot_dir(&dir);
+                        return None;
+                    }
+                }
+                return Some(dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn screenshot_is_private_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicalSession {
+    Wayland,
+    X11,
+    Headless,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn graphical_session() -> GraphicalSession {
+    fn nonempty(name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    }
+    if nonempty("WAYLAND_DISPLAY") {
+        GraphicalSession::Wayland
+    } else if nonempty("DISPLAY") {
+        GraphicalSession::X11
+    } else {
+        GraphicalSession::Headless
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const WAYLAND_SCREENSHOT_TOOLS: &[(&str, &[&str])] = &[
+    ("grim", &[]),
+    ("gnome-screenshot", &["-f"]),
+    ("spectacle", &["-b", "-n", "-o"]),
+];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const X11_SCREENSHOT_TOOLS: &[(&str, &[&str])] =
+    &[("scrot", &["-o"]), ("import", &["-window", "root"])];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn program_available(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(program);
+        std::fs::metadata(&candidate).is_ok_and(|meta| {
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        })
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn capture_screenshot_with_tools(
+    dest: &Path,
+    session: &str,
+    tools: &[(&str, &[&str])],
+    cancel: &DesktopCancel,
+) -> std::result::Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err(DESKTOP_CANCELLED.into());
+    }
+    let mut available = Vec::new();
+    let mut failures = Vec::new();
+    for &(program, prefix) in tools {
+        if !program_available(program) {
+            continue;
+        }
+        available.push(program);
+        let mut command = Command::new(program);
+        command.args(prefix).arg(dest);
+        match cancel.run_status(&mut command) {
+            Ok(Some(status)) if status.success() => {
+                if cancel.is_cancelled() {
+                    return Err(DESKTOP_CANCELLED.into());
+                }
+                return Ok(());
+            }
+            Ok(Some(status)) => failures.push(format!("{program} 退出状态 {status}")),
+            Ok(None) => return Err(DESKTOP_CANCELLED.into()),
+            Err(err) => failures.push(format!("{program}: {err}")),
+        }
+    }
+    if available.is_empty() {
+        let names = tools
+            .iter()
+            .map(|(program, _)| *program)
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(format!(
+            "当前 {session} 会话缺少受支持的截图工具（{names} 均不可用）"
+        ))
+    } else {
+        Err(format!("{session} 截图失败：{}", failures.join("; ")))
+    }
+}
+
+fn capture_screenshot(
+    dest: &Path,
+    cancel: &DesktopCancel,
+) -> std::result::Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err(DESKTOP_CANCELLED.into());
+    }
     #[cfg(target_os = "macos")]
     {
-        Command::new("screencapture")
-            .args(["-x", "-t", "png"])
-            .arg(dest)
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut command = Command::new("screencapture");
+        command.args(["-x", "-t", "png"]).arg(dest);
+        let status = match cancel.run_status(&mut command) {
+            Ok(Some(status)) => status,
+            Ok(None) => return Err(DESKTOP_CANCELLED.into()),
+            Err(err) => return Err(format!("无法启动 screencapture：{err}")),
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("macOS 截图失败（退出状态 {status}）"))
+        }
     }
     #[cfg(windows)]
     {
@@ -656,31 +1103,47 @@ fn capture_screenshot(dest: &PathBuf) -> bool {
         let ps = format!(
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{escaped}'); $g.Dispose(); $bmp.Dispose()"
         );
-        Command::new("powershell")
+        let mut command = Command::new("powershell");
+        command
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success())
+            .creation_flags(CREATE_NO_WINDOW);
+        let status = match cancel.run_status(&mut command) {
+            Ok(Some(status)) => status,
+            Ok(None) => return Err(DESKTOP_CANCELLED.into()),
+            Err(err) => return Err(format!("无法启动 powershell：{err}")),
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Windows 截图失败（退出状态 {status}）"))
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return false;
+        match graphical_session() {
+            GraphicalSession::Wayland => capture_screenshot_with_tools(
+                dest,
+                "Wayland",
+                WAYLAND_SCREENSHOT_TOOLS,
+                cancel,
+            ),
+            GraphicalSession::X11 => {
+                capture_screenshot_with_tools(dest, "X11", X11_SCREENSHOT_TOOLS, cancel)
+            }
+            GraphicalSession::Headless => Err(
+                "当前为无图形界面会话（未设置 DISPLAY 或 WAYLAND_DISPLAY），不支持截图".into(),
+            ),
         }
-        Command::new("scrot")
-            .arg("-o")
-            .arg(dest)
-            .status()
-            .is_ok_and(|s| s.success())
-            || Command::new("import")
-                .args(["-window", "root"])
-                .arg(dest)
-                .status()
-                .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dest, cancel);
+        Err("当前平台不支持截图".into())
     }
 }
 
-fn send_key_shortcut(name: &str) -> Result<String> {
+fn send_key_shortcut(name: &str, cancel: &DesktopCancel) -> Result<String> {
+    cancel.check()?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -700,10 +1163,14 @@ fn send_key_shortcut(name: &str) -> Result<String> {
         let ps = format!(
             "$ws = New-Object -ComObject WScript.Shell; $ws.SendKeys('{keys}')"
         );
-        let st = Command::new("powershell")
+        let mut command = Command::new("powershell");
+        command
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
+            .creation_flags(CREATE_NO_WINDOW);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if !st.success() {
             return Err("Windows 快捷键发送失败".into());
         }
@@ -724,7 +1191,12 @@ fn send_key_shortcut(name: &str) -> Result<String> {
             "find" => r#"tell application "System Events" to keystroke "f" using command down"#,
             other => return Err(format!("不支持的快捷键：{other}").into()),
         };
-        let st = Command::new("osascript").args(["-e", script]).status()?;
+        let mut command = Command::new("osascript");
+        command.args(["-e", script]);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if !st.success() {
             return Err("macOS 快捷键发送失败（请确认终端拥有辅助功能权限）".into());
         }
@@ -748,7 +1220,12 @@ fn send_key_shortcut(name: &str) -> Result<String> {
             "find" => "ctrl+f",
             other => return Err(format!("不支持的快捷键：{other}").into()),
         };
-        let st = Command::new("xdotool").args(["key", xkey]).status()?;
+        let mut command = Command::new("xdotool");
+        command.args(["key", xkey]);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if !st.success() {
             return Err("Linux xdotool 发送快捷键失败（请确认已安装 xdotool）".into());
         }
@@ -756,7 +1233,8 @@ fn send_key_shortcut(name: &str) -> Result<String> {
     }
 }
 
-fn open_benign_app(app: &str) -> Result<String> {
+fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
+    cancel.check()?;
     #[cfg(windows)]
     {
         let bin = match app {
@@ -764,7 +1242,10 @@ fn open_benign_app(app: &str) -> Result<String> {
             "calculator" => "calc.exe",
             _ => return Err(format!("不支持自动打开的应用：{app}").into()),
         };
-        Command::new(bin).spawn()?;
+        let mut command = Command::new(bin);
+        if cancel.spawn_guarded(&mut command)?.is_none() {
+            return Err(DESKTOP_CANCELLED.into());
+        }
         Ok(format!("已打开 {app}"))
     }
     #[cfg(target_os = "macos")]
@@ -774,7 +1255,11 @@ fn open_benign_app(app: &str) -> Result<String> {
             "calculator" => "Calculator",
             _ => return Err(format!("不支持自动打开的应用：{app}").into()),
         };
-        Command::new("open").args(["-a", target]).spawn()?;
+        let mut command = Command::new("open");
+        command.args(["-a", target]);
+        if cancel.spawn_guarded(&mut command)?.is_none() {
+            return Err(DESKTOP_CANCELLED.into());
+        }
         Ok(format!("已打开 {target}"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -787,12 +1272,16 @@ fn open_benign_app(app: &str) -> Result<String> {
             "calculator" => "gnome-calculator",
             _ => return Err(format!("不支持自动打开的应用：{app}").into()),
         };
-        Command::new(bin).spawn()?;
+        let mut command = Command::new(bin);
+        if cancel.spawn_guarded(&mut command)?.is_none() {
+            return Err(DESKTOP_CANCELLED.into());
+        }
         Ok(format!("已打开 {bin}"))
     }
 }
 
-fn focus_window_by_query(query: &str) -> Result<String> {
+fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> {
+    cancel.check()?;
     let q = query.trim();
     if q.is_empty() {
         return Err("窗口名称不能为空".into());
@@ -805,10 +1294,14 @@ fn focus_window_by_query(query: &str) -> Result<String> {
         let ps = format!(
             "$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate('{escaped}')) {{ 'OK' }} else {{ exit 1 }}"
         );
-        let st = Command::new("powershell")
+        let mut command = Command::new("powershell");
+        command
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
+            .creation_flags(CREATE_NO_WINDOW);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if st.success() {
             return Ok(format!("已切换到窗口：{q}"));
         }
@@ -817,9 +1310,12 @@ fn focus_window_by_query(query: &str) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
         let escaped = q.replace('"', "\\\"");
-        let st = Command::new("osascript")
-            .args(["-e", &format!(r#"tell application "{escaped}" to activate"#)])
-            .status()?;
+        let mut command = Command::new("osascript");
+        command.args(["-e", &format!(r#"tell application "{escaped}" to activate"#)]);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if st.success() {
             return Ok(format!("已切换到应用：{q}"));
         }
@@ -830,7 +1326,12 @@ fn focus_window_by_query(query: &str) -> Result<String> {
         if std::env::var_os("DISPLAY").is_none() {
             return Err("当前无图形桌面 DISPLAY，无法切换窗口".into());
         }
-        let st = Command::new("wmctrl").args(["-a", q]).status()?;
+        let mut command = Command::new("wmctrl");
+        command.args(["-a", q]);
+        let st = match cancel.run_status(&mut command)? {
+            Some(status) => status,
+            None => return Err(DESKTOP_CANCELLED.into()),
+        };
         if st.success() {
             return Ok(format!("已切换到窗口：{q}"));
         }
@@ -840,6 +1341,15 @@ fn focus_window_by_query(query: &str) -> Result<String> {
 
 /// Executes a matched safe reflex intent locally in milliseconds (zero LLM round-trip).
 pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
+    execute_reflex_inner(intent, &DesktopCancel::new(), true)
+}
+
+fn execute_reflex_inner(
+    intent: &ReflexIntent,
+    cancel: &DesktopCancel,
+    allow_bridge: bool,
+) -> Result<ReflexOutcome> {
+    cancel.check()?;
     let started = Instant::now();
     let effective = match intent {
         ReflexIntent::RepeatLast => {
@@ -854,29 +1364,36 @@ pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
 
     let summary = match &effective {
         ReflexIntent::PageDown => {
+            cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageDown);
-            send_key_shortcut("page_down")?
+            send_key_shortcut("page_down", cancel)?
         }
         ReflexIntent::PageUp => {
+            cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::PageUp);
-            send_key_shortcut("page_up")?
+            send_key_shortcut("page_up", cancel)?
         }
         ReflexIntent::ZoomIn => {
+            cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomIn);
-            send_key_shortcut("zoom_in")?
+            send_key_shortcut("zoom_in", cancel)?
         }
         ReflexIntent::ZoomOut => {
+            cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::ZoomOut);
-            send_key_shortcut("zoom_out")?
+            send_key_shortcut("zoom_out", cancel)?
         }
         ReflexIntent::Shortcut(name) => {
+            cancel.check()?;
             state_slot().lock().unwrap().last_safe_reflex = Some(ReflexIntent::Shortcut(name));
-            send_key_shortcut(name)?
+            send_key_shortcut(name, cancel)?
         }
-        ReflexIntent::OpenApp(app) => open_benign_app(app)?,
-        ReflexIntent::FocusWindow(q) => focus_window_by_query(q)?,
+        ReflexIntent::OpenApp(app) => open_benign_app(app, cancel)?,
+        ReflexIntent::FocusWindow(q) => focus_window_by_query(q, cancel)?,
         ReflexIntent::ListWindows => {
-            let wins = list_windows();
+            cancel.check()?;
+            let wins = list_windows_cancellable(cancel);
+            cancel.check()?;
             if wins.is_empty() {
                 "未检测到可见图形桌面窗口（若在无头 SSH 中可忽略）。".into()
             } else {
@@ -888,7 +1405,9 @@ pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
             }
         }
         ReflexIntent::InspectScreen => {
-            let obs = observe_screen(false);
+            cancel.check()?;
+            let obs = observe_screen_inner(false, cancel, allow_bridge);
+            cancel.check()?;
             format!(
                 "屏幕状态 [frame #{} · {} · {}ms]\n{}",
                 obs.frame_seq,
@@ -898,7 +1417,8 @@ pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
             )
         }
         ReflexIntent::SaveNote(note) => {
-            let path = save_local_note(note)?;
+            cancel.check()?;
+            let path = save_local_note_cancellable(note, cancel)?;
             format!("已保存本地笔记到 {}：{}", path.display(), note)
         }
         ReflexIntent::BargeInStop | ReflexIntent::ExitLiveMode | ReflexIntent::RepeatLast => {
@@ -914,7 +1434,18 @@ pub fn execute_reflex(intent: &ReflexIntent) -> Result<ReflexOutcome> {
 }
 
 /// Unified entry point for the native `desktop_act` LLM tool with strict AutoSafe enforcement.
+#[allow(dead_code)]
 pub fn run_tool_action(action: &str, target: &str, confirmed: bool) -> Result<Value> {
+    run_tool_action_cancellable(action, target, confirmed, &DesktopCancel::new())
+}
+
+pub(crate) fn run_tool_action_cancellable(
+    action: &str,
+    target: &str,
+    confirmed: bool,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    cancel.check()?;
     let risk = classify_action_risk(action, target);
     match risk {
         RiskLevel::Blocked => {
@@ -932,17 +1463,17 @@ pub fn run_tool_action(action: &str, target: &str, confirmed: bool) -> Result<Va
 
     let started = Instant::now();
     let result_text = match action.trim().to_ascii_lowercase().as_str() {
-        "page_down" | "scroll_down" => send_key_shortcut("page_down")?,
-        "page_up" | "scroll_up" => send_key_shortcut("page_up")?,
-        "zoom_in" => send_key_shortcut("zoom_in")?,
-        "zoom_out" => send_key_shortcut("zoom_out")?,
+        "page_down" | "scroll_down" => send_key_shortcut("page_down", cancel)?,
+        "page_up" | "scroll_up" => send_key_shortcut("page_up", cancel)?,
+        "zoom_in" => send_key_shortcut("zoom_in", cancel)?,
+        "zoom_out" => send_key_shortcut("zoom_out", cancel)?,
         "reload" | "next_tab" | "prev_tab" | "back" | "find" => {
-            send_key_shortcut(&action.trim().to_ascii_lowercase())?
+            send_key_shortcut(&action.trim().to_ascii_lowercase(), cancel)?
         }
-        "open_app" => open_benign_app(target)?,
-        "focus" => focus_window_by_query(target)?,
+        "open_app" => open_benign_app(target, cancel)?,
+        "focus" => focus_window_by_query(target, cancel)?,
         "save_note" => {
-            let p = save_local_note(target)?;
+            let p = save_local_note_cancellable(target, cancel)?;
             format!("已保存笔记到 {}", p.display())
         }
         other => return Err(format!("不支持的桌面动作：{other}").into()),
@@ -953,6 +1484,65 @@ pub fn run_tool_action(action: &str, target: &str, confirmed: bool) -> Result<Va
         "risk": format!("{risk:?}").to_ascii_lowercase(),
         "elapsed_ms": started.elapsed().as_millis() as u32,
         "result": result_text
+    }))
+}
+
+#[allow(dead_code)]
+pub fn run_reflex_command(command: &str, confirmed: bool) -> Result<Value> {
+    run_reflex_command_inner(command, confirmed, &DesktopCancel::new(), true)
+}
+
+pub(crate) fn run_reflex_command_cancellable(
+    command: &str,
+    confirmed: bool,
+    cancel: &DesktopCancel,
+) -> Result<Value> {
+    run_reflex_command_inner(command, confirmed, cancel, false)
+}
+
+fn run_reflex_command_inner(
+    command: &str,
+    confirmed: bool,
+    cancel: &DesktopCancel,
+    allow_bridge: bool,
+) -> Result<Value> {
+    cancel.check()?;
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({"executed": false, "summary": "empty reflex command"}));
+    }
+    let Some(intent) = match_reflex(trimmed) else {
+        return Ok(json!({
+            "executed": false,
+            "matched": false,
+            "summary": format!("no built-in reflex matched: {trimmed}")
+        }));
+    };
+    let action_name = format!("{intent:?}");
+    let risk = classify_action_risk(&action_name, trimmed);
+    if risk == RiskLevel::Blocked {
+        return Ok(json!({
+            "executed": false,
+            "risk": "blocked",
+            "summary": "AutoSafe blocked dangerous desktop reflex command"
+        }));
+    }
+    if risk == RiskLevel::Confirm && !confirmed {
+        return Ok(json!({
+            "executed": false,
+            "risk": "confirm",
+            "needs_confirmation": true,
+            "summary": "Sensitive desktop reflex requires confirmed=true"
+        }));
+    }
+    let outcome = execute_reflex_inner(&intent, cancel, allow_bridge)?;
+    Ok(json!({
+        "executed": outcome.executed,
+        "matched": true,
+        "action": action_name,
+        "summary": outcome.summary,
+        "elapsed_ms": outcome.elapsed_ms,
+        "risk": format!("{risk:?}").to_ascii_lowercase()
     }))
 }
 
@@ -1018,5 +1608,937 @@ mod tests {
         assert!(res.executed);
         assert!(res.summary.contains("Lyon Voice 2.0 测试笔记"));
         assert!(res.elapsed_ms < 500);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn screenshot_temp_is_private_symlink_safe_and_cleaned_up() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TestEnv {
+            previous: Vec<(&'static str, Option<OsString>)>,
+            root: PathBuf,
+        }
+        impl Drop for TestEnv {
+            fn drop(&mut self) {
+                // SAFETY: this test runs with --test-threads=1 and restores every variable.
+                unsafe {
+                    for (name, value) in &self.previous {
+                        match value {
+                            Some(v) => std::env::set_var(name, v),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "lyon-desktop-shot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let tmp = root.join("tmp");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let sentinel = root.join("sentinel.txt");
+        std::fs::write(&sentinel, b"SENTINEL").unwrap();
+        let legacy = tmp.join(format!("lyon-screen-{}.png", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &legacy).unwrap();
+        let legacy_name = legacy.file_name().unwrap().to_owned();
+
+        let fake = bin.join("scrot");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+out=""
+want=""
+for arg in "$@"; do
+  if [ "$want" = "1" ]; then out="$arg"; want=""; continue; fi
+  if [ "$arg" = "-o" ]; then want="1"; continue; fi
+done
+[ -n "$out" ] || exit 2
+case "${FAKE_SHOT_MODE:-ok}" in
+  fail) exit 1 ;;
+  empty) : > "$out"; exit 0 ;;
+  *) printf '%s' "${FAKE_SHOT_BODY:-fake-png}" > "$out"; exit 0 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = TestEnv {
+            previous: Vec::new(),
+            root: root.clone(),
+        };
+        for name in [
+            "TMPDIR",
+            "PATH",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_SESSION_TYPE",
+            "LYONFALL_DESKTOP_SOCKET",
+            "FAKE_SHOT_MODE",
+            "FAKE_SHOT_BODY",
+        ] {
+            env.previous.push((name, std::env::var_os(name)));
+        }
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = OsString::from(bin.as_os_str());
+        path.push(":");
+        path.push(&old_path);
+        // SAFETY: this test runs with --test-threads=1 and restores every variable on drop.
+        unsafe {
+            std::env::set_var("TMPDIR", &tmp);
+            std::env::set_var("PATH", &path);
+            std::env::set_var("DISPLAY", ":99");
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("XDG_SESSION_TYPE");
+            std::env::remove_var("LYONFALL_DESKTOP_SOCKET");
+            std::env::set_var("FAKE_SHOT_MODE", "fail");
+        }
+
+        let extra_entries = || {
+            std::fs::read_dir(&tmp)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|e| e.file_name())
+                .filter(|n| n != &legacy_name)
+                .count()
+        };
+
+        let failed = observe_screen(true);
+        assert!(failed.screenshot_path.is_none());
+        assert_eq!(extra_entries(), 0, "failed capture must clean up its temp dir");
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("FAKE_SHOT_MODE", "empty");
+        }
+        let empty = observe_screen(true);
+        assert!(empty.screenshot_path.is_none());
+        assert_eq!(extra_entries(), 0, "empty capture must clean up its temp dir");
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("FAKE_SHOT_MODE", "ok");
+            std::env::set_var("FAKE_SHOT_BODY", "fake-png-one");
+        }
+        let first = observe_screen(true);
+        let first_path = PathBuf::from(first.screenshot_path.expect("first screenshot path"));
+        assert_ne!(first_path, legacy);
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"fake-png-one");
+        let first_meta = std::fs::symlink_metadata(&first_path).unwrap();
+        assert!(first_meta.file_type().is_file());
+        assert_eq!(first_meta.permissions().mode() & 0o777, 0o600);
+        let first_parent = first_path.parent().unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(first_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"SENTINEL");
+        assert_eq!(extra_entries(), 1);
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("FAKE_SHOT_BODY", "fake-png-two");
+        }
+        let second = observe_screen(true);
+        let second_path = PathBuf::from(second.screenshot_path.expect("second screenshot path"));
+        assert_ne!(second_path, first_path);
+        assert_eq!(std::fs::read(&second_path).unwrap(), b"fake-png-two");
+        assert!(!first_path.exists(), "previous screenshot temp file must be cleaned up");
+        assert!(!first_parent.exists(), "previous screenshot temp dir must be cleaned up");
+        assert_eq!(extra_entries(), 1);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"SENTINEL");
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn short_socket(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        PathBuf::from("/tmp").join(format!(
+            "lyon047-{label}-{}-{}.sock",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    struct EnvReset {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        root: PathBuf,
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl EnvReset {
+        fn new(label: &str, names: &[&'static str]) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "lyon-desktop-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let previous = names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            Self { previous, root }
+        }
+        fn set(&self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            // SAFETY: this test runs with --test-threads=1 and restores every variable.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        fn unset(&self, name: &'static str) {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            // SAFETY: this test runs with --test-threads=1 and restores every variable.
+            unsafe {
+                for (name, value) in &self.previous {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn wayland_screenshot_routes_to_available_native_tools() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = EnvReset::new(
+            "wayland-shot-ok",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+                "FAKE_GRIM_MODE",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let marker = env.root.join("x11-tool-called");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let marker_sh = format!("printf x > '{}'\n", marker.display());
+        let write = |dir: &str, name: &str, script: &str| -> PathBuf {
+            let path = env.root.join(dir).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        for dir in ["grim", "gnome", "spectacle", "fallback"] {
+            write(dir, "scrot", &format!("#!/bin/sh\n{marker_sh}exit 1\n"));
+            write(dir, "import", &format!("#!/bin/sh\n{marker_sh}exit 1\n"));
+        }
+        write(
+            "grim",
+            "grim",
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'wayland-grim' > \"$out\"\n",
+        );
+        write(
+            "gnome",
+            "gnome-screenshot",
+            "#!/bin/sh\nout=\"\"\nwant=\"\"\nfor arg in \"$@\"; do\n  if [ \"$want\" = \"1\" ]; then out=\"$arg\"; want=\"\"; continue; fi\n  if [ \"$arg\" = \"-f\" ]; then want=\"1\"; fi\ndone\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'wayland-gnome' > \"$out\"\n",
+        );
+        write(
+            "spectacle",
+            "spectacle",
+            "#!/bin/sh\nout=\"\"\nwant=\"\"\nfor arg in \"$@\"; do\n  if [ \"$want\" = \"1\" ]; then out=\"$arg\"; want=\"\"; continue; fi\n  if [ \"$arg\" = \"-o\" ]; then want=\"1\"; fi\ndone\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'wayland-spectacle' > \"$out\"\n",
+        );
+        write(
+            "fallback",
+            "grim",
+            "#!/bin/sh\n[ \"${FAKE_GRIM_MODE:-ok}\" = \"fail\" ] && exit 1\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'wayland-grim-fallback' > \"$out\"\n",
+        );
+        write(
+            "fallback",
+            "gnome-screenshot",
+            "#!/bin/sh\nout=\"\"\nwant=\"\"\nfor arg in \"$@\"; do\n  if [ \"$want\" = \"1\" ]; then out=\"$arg\"; want=\"\"; continue; fi\n  if [ \"$arg\" = \"-f\" ]; then want=\"1\"; fi\ndone\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'wayland-gnome-fallback' > \"$out\"\n",
+        );
+        env.set("TMPDIR", &tmp);
+        env.set("DISPLAY", ":99");
+        env.set("WAYLAND_DISPLAY", "wayland-test");
+        env.set("XDG_SESSION_TYPE", "wayland");
+        env.unset("LYONFALL_DESKTOP_SOCKET");
+        env.unset("FAKE_GRIM_MODE");
+
+        let check = |dir: &str, expected: &str, mode: Option<&str>| {
+            env.set("PATH", env.root.join(dir));
+            match mode {
+                Some(mode) => env.set("FAKE_GRIM_MODE", mode),
+                None => env.unset("FAKE_GRIM_MODE"),
+            }
+            let obs = observe_screen(true);
+            let path = PathBuf::from(obs.screenshot_path.clone().expect("screenshot path"));
+            assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+            assert!(!marker.exists(), "{dir}: X11 screenshot tool ran on Wayland");
+            let value = serde_json::to_value(&obs).unwrap();
+            assert!(value.get("screenshot_error").is_none(), "{dir}: {value}");
+        };
+        check("grim", "wayland-grim", None);
+        check("gnome", "wayland-gnome", None);
+        check("spectacle", "wayland-spectacle", None);
+        check("fallback", "wayland-gnome-fallback", Some("fail"));
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn wayland_screenshot_without_native_tools_reports_unsupported() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = EnvReset::new(
+            "wayland-shot-unsupported",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let marker = env.root.join("x11-tool-called");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker_sh = format!("printf x > '{}'\n", marker.display());
+        let scrot = bin.join("scrot");
+        std::fs::write(
+            &scrot,
+            format!(
+                "#!/bin/sh\n{marker_sh}out=\"\"\nwant=\"\"\nfor arg in \"$@\"; do\n  if [ \"$want\" = \"1\" ]; then out=\"$arg\"; want=\"\"; continue; fi\n  if [ \"$arg\" = \"-o\" ]; then want=\"1\"; fi\ndone\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'x11-fallback' > \"$out\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&scrot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let import = bin.join("import");
+        std::fs::write(&import, format!("#!/bin/sh\n{marker_sh}exit 1\n")).unwrap();
+        std::fs::set_permissions(&import, std::fs::Permissions::from_mode(0o755)).unwrap();
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.set("WAYLAND_DISPLAY", "wayland-test");
+        env.set("XDG_SESSION_TYPE", "wayland");
+        env.unset("LYONFALL_DESKTOP_SOCKET");
+
+        let obs = observe_screen(true);
+        assert!(
+            obs.screenshot_path.is_none(),
+            "Wayland must not fall back to X11 screenshot tools"
+        );
+        let value = serde_json::to_value(&obs).unwrap();
+        let error = value
+            .get("screenshot_error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            error.contains("Wayland"),
+            "missing explicit Wayland unsupported error: {value}"
+        );
+        for tool in ["grim", "gnome-screenshot", "spectacle"] {
+            assert!(
+                error.contains(tool),
+                "error should name unavailable supported tool {tool}: {error}"
+            );
+        }
+        assert!(!marker.exists(), "X11 screenshot tool ran on Wayland");
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "failed capture must clean up its temp dir"
+        );
+
+        env.unset("WAYLAND_DISPLAY");
+        env.unset("DISPLAY");
+        env.unset("XDG_SESSION_TYPE");
+        let headless = observe_screen(true);
+        assert!(headless.screenshot_path.is_none());
+        let value = serde_json::to_value(&headless).unwrap();
+        let error = value
+            .get("screenshot_error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            error.contains("DISPLAY") && error.contains("WAYLAND_DISPLAY"),
+            "headless session needs an explicit unsupported error: {value}"
+        );
+        assert!(!marker.exists());
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn cancellable_no_image_skips_bridge_and_returns_local_windows() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let env = EnvReset::new(
+            "noimage-bridge-skip",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let marker = env.root.join("wmctrl-ran");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let wmctrl = bin.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            format!(
+                "#!/bin/sh\nprintf x > '{}'\nprintf '0x1 1 localapp host LocalWindow\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("noimage");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(800));
+                            drop(stream);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.unset("WAYLAND_DISPLAY");
+        env.unset("XDG_SESSION_TYPE");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let obs = observe_screen_cancellable(false, &DesktopCancel::new());
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "cancellable metadata observation submitted a request to the bridge"
+        );
+        assert!(marker.exists(), "local window-list helper did not run");
+        assert!(obs.screenshot_error.is_none());
+        assert_eq!(obs.visible_windows.len(), 1);
+        assert_eq!(obs.visible_windows[0].process, "localapp");
+        assert_eq!(obs.visible_windows[0].title, "LocalWindow");
+        assert_eq!(obs.active_window, "localapp · LocalWindow");
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn cancellable_no_image_cancels_local_window_helper_without_bridge() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let env = EnvReset::new(
+            "noimage-bridge-cancel",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let started = env.root.join("wmctrl-started");
+        let done = env.root.join("wmctrl-done");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let wmctrl = bin.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\n/bin/sleep 0.8\nprintf done > '{}'\nprintf '0x1 1 localapp Local Window\\n'\n",
+                started.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("noimage-cancel");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(800));
+                            drop(stream);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.unset("WAYLAND_DISPLAY");
+        env.unset("XDG_SESSION_TYPE");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let cancel = DesktopCancel::new();
+        let observer_cancel = cancel.clone();
+        let observer = std::thread::spawn(move || {
+            observe_screen_cancellable(false, &observer_cancel)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "local window helper did not start; bridge accepted={}",
+                accepted.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        let obs = observer.join().unwrap();
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "cancellable metadata observation submitted a request to the bridge"
+        );
+        assert_eq!(obs.screenshot_error.as_deref(), Some(DESKTOP_CANCELLED));
+        assert!(obs.visible_windows.is_empty());
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(
+            !done.exists(),
+            "cancelled local window helper completed its side effect"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn cancellable_capture_skips_refusing_bridge_and_uses_local_helper() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let env = EnvReset::new(
+            "capture-bridge-skip",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let grim = bin.join("grim");
+        std::fs::write(
+            &grim,
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'local-capture' > \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&grim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("skip");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(800));
+                            drop(stream);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.set("WAYLAND_DISPLAY", "wayland-test");
+        env.set("XDG_SESSION_TYPE", "wayland");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let obs = observe_screen_cancellable(true, &DesktopCancel::new());
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "cancellable capture submitted a request to the bridge"
+        );
+        let path = PathBuf::from(obs.screenshot_path.expect("local screenshot path"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"local-capture");
+        assert!(obs.screenshot_error.is_none());
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn cancellable_capture_cancels_local_fake_without_submitting_to_bridge() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let env = EnvReset::new(
+            "capture-bridge-cancel",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let started = env.root.join("capture-started");
+        let done = env.root.join("capture-done");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let grim = bin.join("grim");
+        std::fs::write(
+            &grim,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\n/bin/sleep 0.8\nprintf done > '{}'\n[ -n \"$out\" ] || exit 2\nprintf '%s' 'fake-png' > \"$out\"\n",
+                started.display(),
+                done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&grim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("cancel");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(800));
+                            drop(stream);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.set("WAYLAND_DISPLAY", "wayland-test");
+        env.set("XDG_SESSION_TYPE", "wayland");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let cancel = DesktopCancel::new();
+        let observer_cancel = cancel.clone();
+        let observer = std::thread::spawn(move || {
+            observe_screen_cancellable(true, &observer_cancel)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "local fake helper did not start; bridge accepted={}",
+                accepted.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        let obs = observer.join().unwrap();
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "cancellable capture submitted a request to the bridge"
+        );
+        assert_eq!(obs.screenshot_error.as_deref(), Some(DESKTOP_CANCELLED));
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(
+            !done.exists(),
+            "cancelled local fake helper completed its capture side effect"
+        );
+        assert_eq!(
+            std::fs::read_dir(&tmp).unwrap().count(),
+            0,
+            "cancelled capture must clean up its temp dir"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn noncancellable_observe_keeps_bridge_capture_path() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let env = EnvReset::new(
+            "capture-bridge-sync",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let marker = env.root.join("local-capture-ran");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let grim = bin.join("grim");
+        std::fs::write(
+            &grim,
+            format!(
+                "#!/bin/sh\nprintf x > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&grim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("sync");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = stream.write_all(b"{\"result\":{\"title\":\"bridge-title\"}}\n");
+                let _ = stream.flush();
+            }
+        });
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.set("WAYLAND_DISPLAY", "wayland-test");
+        env.set("XDG_SESSION_TYPE", "wayland");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let capture = observe_screen(true);
+        let metadata = observe_screen(false);
+        server.join().unwrap();
+        for obs in [capture, metadata] {
+            assert!(obs.platform.contains("lyonfall-bridge"), "{}", obs.platform);
+            assert!(obs.screenshot_path.is_none());
+            assert_eq!(obs.active_window, "bridge-title");
+        }
+        assert!(
+            !marker.exists(),
+            "noncancellable bridge path fell back to local capture"
+        );
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn synchronous_execute_reflex_inspect_screen_keeps_bridge_path() {
+        if crate::run_env_fixture_in_child() { return; }
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let env = EnvReset::new(
+            "reflex-bridge-sync",
+            &[
+                "TMPDIR",
+                "PATH",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "LYONFALL_DESKTOP_SOCKET",
+            ],
+        );
+        let tmp = env.root.join("tmp");
+        let bin = env.root.join("bin");
+        let marker = env.root.join("local-windows-ran");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let wmctrl = bin.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            format!(
+                "#!/bin/sh\nprintf x > '{}'\nprintf '0x1 1 localapp host LocalWindow\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = short_socket("reflex-sync");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            let _ = stream
+                                .write_all(b"{\"result\":{\"title\":\"bridge-title\"}}\n");
+                            let _ = stream.flush();
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        env.set("TMPDIR", &tmp);
+        env.set("PATH", &bin);
+        env.set("DISPLAY", ":99");
+        env.unset("WAYLAND_DISPLAY");
+        env.unset("XDG_SESSION_TYPE");
+        env.set("LYONFALL_DESKTOP_SOCKET", &sock);
+
+        let outcome = execute_reflex(&ReflexIntent::InspectScreen)
+            .expect("synchronous inspect reflex should succeed");
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "synchronous execute_reflex InspectScreen skipped the bridge"
+        );
+        assert!(
+            outcome.summary.contains("bridge-title"),
+            "{}",
+            outcome.summary
+        );
+        assert!(marker.exists(), "bridge path did not fill visible windows locally");
+        let _ = std::fs::remove_file(&sock);
+        drop(env);
     }
 }

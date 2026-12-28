@@ -210,8 +210,10 @@ impl EditorFile {
     }
 
     /// What the editor left: at most `LIMIT` bytes, cut at a character boundary, and
-    /// whether that cut anything; one trailing newline is dropped. No file, or anything
-    /// but a regular file under the name, is `Nothing`; an empty file is text.
+    /// whether that cut anything. The text is cleaned as a multiline paste is: `\r\n`
+    /// and a lone `\r` end as `\n`, escapes and control characters are dropped, blanks
+    /// and tabs stay; then one trailing newline is dropped, and only one. No file, or
+    /// anything but a regular file under the name, is `Nothing`; an empty file is text.
     pub(super) fn read(&self) -> io::Result<Left> {
         use std::io::Read;
         let file = match self.dir.open_file(&self.name) {
@@ -226,18 +228,24 @@ impl EditorFile {
         file.take(Self::LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         let truncated = bytes.len() > Self::LIMIT;
         if truncated {
-            // Cut at a character boundary: the longest valid prefix of the first
-            // `LIMIT` bytes.
-            let valid = match std::str::from_utf8(&bytes[..Self::LIMIT]) {
-                Ok(_) => Self::LIMIT,
-                Err(error) => error.valid_up_to(),
-            };
-            bytes.truncate(valid);
+            // Keep interior decoding errors for from_utf8_lossy, just as for a
+            // shorter file. Only an incomplete sequence at the cut is removed.
+            bytes.truncate(Self::LIMIT);
+            let mut offset = 0;
+            while let Err(error) = std::str::from_utf8(&bytes[offset..]) {
+                offset += error.valid_up_to();
+                if let Some(len) = error.error_len() {
+                    offset += len;
+                } else {
+                    bytes.truncate(offset);
+                    break;
+                }
+            }
         }
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.ends_with("\r\n") {
-            text.truncate(text.len() - 2);
-        } else if text.ends_with('\n') {
+        // Cleaned before the newline goes, so a file an editor ended with `\r` or `\r\n`
+        // loses that newline as one, not as a stray `\r`.
+        let mut text = super::sanitize_paste(&String::from_utf8_lossy(&bytes), true);
+        if text.ends_with('\n') {
             text.truncate(text.len() - 1);
         }
         Ok(Left::Text(text, truncated))
@@ -280,5 +288,240 @@ pub(super) fn edited(
         #[cfg(unix)]
         Ok(Exited::Stopped) => line(out, crate::t!("编辑器被挂起，已结束；草稿保持不变。")),
         Err(error) => failure(out, &crate::t!("无法启动编辑器：{error}", error = error)),
+    }
+}
+
+#[cfg(test)]
+mod editor235_qa {
+    use super::*;
+
+    fn load_via_editor(bytes: &[u8]) -> io::Result<(String, String)> {
+        let mut state = State::default();
+        state.insert("旧草稿");
+        let mut out = Screen::new(Vec::new(), false);
+        let file = EditorFile::create("旧草稿")?;
+        let path = file.path();
+        std::fs::write(&path, bytes)?;
+        edited(&mut out, &mut state, file, Ok(Exited::Code(0)))?;
+        assert!(!path.exists(), "EditorFile removes its temp file");
+        assert_eq!(state.cursor, state.draft.len(), "cursor moves to draft end");
+        Ok((
+            state.draft,
+            String::from_utf8(out.writer).expect("screen output is UTF-8"),
+        ))
+    }
+
+    #[test]
+    fn editor235_editorfile_read_sanitizes_and_loads_draft() -> io::Result<()> {
+        let raw = concat!(
+            "CRLF\r\n",
+            "lone\rcr\n",
+            "csi:\x1b[31mred\x1b[0m!\r\n",
+            "osc-bel:\x1b]0;title\x07! osc-st:\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\r",
+            "ctrl:\x01\x08\x0b\x0c\x7f done\n",
+            "tab:\tkeep  \r\n",
+            "unicode:中文🙂e\u{301}  \r\n",
+            "\r\n",
+        );
+        let expected = concat!(
+            "CRLF\n",
+            "lone\n",
+            "cr\n",
+            "csi:red!\n",
+            "osc-bel:! osc-st:link\n",
+            "ctrl: done\n",
+            "tab:\tkeep  \n",
+            "unicode:中文🙂e\u{301}  \n",
+        );
+        let (draft, output) = load_via_editor(raw.as_bytes())?;
+        assert_eq!(draft, expected);
+        assert!(!draft.contains('\r'), "CRLF and lone CR become LF: {draft:?}");
+        assert!(!draft.contains('\x1b'), "CSI/OSC escapes are stripped: {draft:?}");
+        assert!(!draft.contains('\x07'), "OSC BEL is consumed: {draft:?}");
+        assert!(!draft.contains('\x7f'), "DEL control is dropped: {draft:?}");
+        assert!(!draft.contains("title"), "OSC payload is consumed: {draft:?}");
+        assert!(!draft.contains("https://"), "OSC ST payload is consumed: {draft:?}");
+        assert!(draft.contains("tab:\tkeep  \n"), "tab and trailing blanks stay: {draft:?}");
+        assert!(draft.contains("unicode:中文🙂e\u{301}  \n"), "Unicode stays: {draft:?}");
+        assert!(output.contains("已载入"), "draft load is announced: {output:?}");
+        assert!(!output.contains("64 KiB"), "no truncation notice: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn editor235_editorfile_read_newline_variants() -> io::Result<()> {
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("LF", b"lf1\nlf2\n", "lf1\nlf2"),
+            ("CRLF", b"crlf1\r\ncrlf2\r\n", "crlf1\ncrlf2"),
+            ("lone CR", b"cr1\rcr2\r", "cr1\ncr2"),
+            ("mixed", b"a\r\nb\rc\nd\r", "a\nb\nc\nd"),
+            ("only CRLF", b"\r\n", ""),
+            ("only CR", b"\r", ""),
+            ("two trailing LF", b"\n\n", "\n"),
+            ("trailing blanks and CRLF", b"x  \r\n\r\n", "x  \n"),
+        ];
+        for &(label, bytes, expected) in cases {
+            let (draft, output) = load_via_editor(bytes)?;
+            assert_eq!(draft, expected, "{label}");
+            assert!(!draft.contains('\r'), "{label}: no CR remains: {draft:?}");
+            assert!(!output.contains("64 KiB"), "{label}: not truncated");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editor235_editorfile_read_empty_clears_draft() -> io::Result<()> {
+        let (draft, output) = load_via_editor(b"")?;
+        assert_eq!(draft, "");
+        assert!(
+            !output.contains("64 KiB"),
+            "empty file is not truncated: {output:?}"
+        );
+        assert!(
+            output.contains("已载入"),
+            "empty file loads as an empty draft: {output:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn round40_invalid_byte_does_not_hide_later_text() -> io::Result<()> {
+        let limit = EditorFile::LIMIT;
+        for split in 0..=3 {
+            let mut bytes = b"a\xffb".to_vec();
+            bytes.resize(limit - split - 4, b'x');
+            bytes.extend_from_slice("TAIL🦀".as_bytes());
+            let (draft, warning) = load_via_editor(&bytes)?;
+            assert!(draft.starts_with("a�b") && draft.ends_with("TAIL"));
+            assert_eq!(draft.len(), limit - split + 2);
+            assert!(warning.contains("64 KiB"));
+        }
+        assert_eq!(load_via_editor(b"a\xffb")?.0, "a�b");
+        Ok(())
+    }
+
+    #[test]
+    fn editor235_editorfile_read_truncation_limits() -> io::Result<()> {
+        let limit = EditorFile::LIMIT;
+
+        let exact = "a".repeat(limit);
+        let (draft, output) = load_via_editor(exact.as_bytes())?;
+        assert_eq!(draft.len(), limit, "exactly LIMIT bytes are kept whole");
+        assert_eq!(draft, exact);
+        assert!(
+            !output.contains("64 KiB"),
+            "exact limit is not truncated: {output:?}"
+        );
+
+        let over = "b".repeat(limit + 1);
+        let (draft, output) = load_via_editor(over.as_bytes())?;
+        assert_eq!(draft, "b".repeat(limit), "only the first LIMIT bytes reach the draft");
+        assert!(
+            output.contains("64 KiB"),
+            "over-limit truncation is announced: {output:?}"
+        );
+
+        let unicode = "中".repeat(30_000);
+        let (draft, output) = load_via_editor(unicode.as_bytes())?;
+        assert_eq!(
+            draft,
+            "中".repeat(21_845),
+            "cut on a character boundary below LIMIT"
+        );
+        assert_eq!(draft.len(), limit - 1);
+        assert!(
+            output.contains("64 KiB"),
+            "Unicode truncation is announced: {output:?}"
+        );
+
+        let raw = format!("\x1b[31m{}\x1b[0m\r\n", "x".repeat(limit));
+        let (draft, output) = load_via_editor(raw.as_bytes())?;
+        assert_eq!(draft, "x".repeat(limit - 5), "cleanup happens after truncation");
+        assert!(
+            output.contains("64 KiB"),
+            "cleaned truncation is announced: {output:?}"
+        );
+
+        let raw = format!("{}\x1b[31mzzz", "y".repeat(limit - 2));
+        let (draft, output) = load_via_editor(raw.as_bytes())?;
+        assert_eq!(
+            draft,
+            "y".repeat(limit - 2),
+            "half a CSI cut by LIMIT is discarded"
+        );
+        assert!(
+            output.contains("64 KiB"),
+            "cut CSI truncation is announced: {output:?}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod editor238_qa {
+    use super::*;
+
+    fn read_via_editorfile(bytes: &[u8]) -> io::Result<String> {
+        let file = EditorFile::create("旧草稿")?;
+        let path = file.path();
+        std::fs::write(&path, bytes)?;
+        let left = file.read()?;
+        drop(file);
+        assert!(!path.exists(), "EditorFile removes its temp file");
+        match left {
+            Left::Text(text, false) => Ok(text),
+            other => panic!("expected untruncated text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn editor238_editorfile_read_strips_esc_paren_b_designation() -> io::Result<()> {
+        assert_eq!(
+            read_via_editorfile(b"A\x1b(BZ")?,
+            "AZ",
+            "ESC ( B designates a character set and is dropped whole"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editor238_editorfile_read_strips_esc_paren_zero_designation() -> io::Result<()> {
+        assert_eq!(
+            read_via_editorfile(b"A\x1b)0Z")?,
+            "AZ",
+            "ESC ) 0 designates a character set and is dropped whole"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editor238_editorfile_read_incomplete_designation_keeps_utf8() -> io::Result<()> {
+        assert_eq!(
+            read_via_editorfile("A\x1b(中Z".as_bytes())?,
+            "A中Z",
+            "incomplete ESC ( must not consume the UTF-8 character after it"
+        );
+        assert_eq!(
+            read_via_editorfile("A\x1b)🙂Z".as_bytes())?,
+            "A🙂Z",
+            "incomplete ESC ) must not consume the UTF-8 character after it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editor238_editorfile_read_strips_csi_osc_controls_keeps_tab_newline() -> io::Result<()> {
+        let raw = concat!(
+            "A\x1b[31mred\x1b[0m B\x1b]0;title\x07 C\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n",
+            "\ttab\tkept  \n",
+            "ctrl:\x01\x08\x0b\x0c\x7f done\n",
+        );
+        let expected = concat!(
+            "Ared B Clink\n",
+            "\ttab\tkept  \n",
+            "ctrl: done",
+        );
+        assert_eq!(read_via_editorfile(raw.as_bytes())?, expected);
+        Ok(())
     }
 }

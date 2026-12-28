@@ -1,0 +1,130 @@
+use std::{io, os::fd::AsRawFd};
+use tokio::process::Command;
+
+// Only the host owns the writer. Kill, clear, drop and host death all produce EOF.
+pub(super) struct Tree {
+    _lease: io::PipeWriter,
+}
+
+impl Tree {
+    pub(super) fn prepare(shell: &mut Command) -> crate::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        // SAFETY: all pre-exec paths use only raw syscalls and stack storage.
+        unsafe {
+            shell.pre_exec(|| {
+                // A parent sandbox (seccomp) may forbid setsid with EPERM, e.g. when Lyon
+                // itself runs inside another Lyon's shell. Fall back to a new process group,
+                // which still lets the tree be signalled as one unit.
+                if libc::setsid() < 0 {
+                    let err = *libc::__errno_location();
+                    if err != libc::EPERM || libc::setpgid(0, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        crate::sandbox::seccomp::keep_task_session(shell.as_std_mut())?;
+        // The final hook runs after sandbox setup. Only the grandchild continues
+        // to exec, preserving Command's exec-error pipe and pinned descriptors.
+        unsafe {
+            shell.pre_exec(move || {
+                let children = libc::open(
+                    c"/proc/thread-self/children".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                );
+                if children < 0 || libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                let pid = libc::syscall(
+                    libc::SYS_clone,
+                    libc::SIGCHLD,
+                    0usize,
+                    0usize,
+                    0usize,
+                    0usize,
+                );
+                if pid < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if pid == 0 {
+                    if libc::setpgid(0, 0) < 0
+                        || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(());
+                }
+                // Don't retain any pipes (including another task's lease), cwd
+                // grants or the exec handshake in the supervisor.
+                libc::dup2(reader.as_raw_fd(), 0);
+                libc::dup2(children, 1);
+                libc::syscall(libc::SYS_close_range, 2u32, u32::MAX, 0);
+                supervise(pid as i32)
+            });
+        }
+        Ok(Self { _lease: writer })
+    }
+}
+
+// Single-threaded subreaper: direct child PIDs cannot be recycled until we
+// wait for them. Kill one generation, then repeat for newly adopted children.
+unsafe fn supervise(root: i32) -> ! {
+    unsafe {
+        let mut lease = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut status = 0;
+        let mut result = None;
+        loop {
+            let pid = libc::waitpid(-1, &mut status, libc::WNOHANG | libc::__WALL);
+            if pid == root {
+                result = Some(status);
+                break;
+            }
+            if pid <= 0 && libc::poll(&mut lease, 1, 25) > 0 {
+                break;
+            }
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let pid = libc::waitpid(-1, &mut status, libc::WNOHANG | libc::__WALL);
+            if pid < 0 && *libc::__errno_location() == libc::ECHILD {
+                break;
+            }
+            if pid != 0 {
+                continue;
+            }
+            libc::lseek(1, 0, libc::SEEK_SET);
+            let n = libc::read(1, buf.as_mut_ptr().cast(), buf.len());
+            if n <= 0 {
+                continue;
+            }
+            let mut child = 0;
+            for &byte in &buf[..n as usize] {
+                if byte == b' ' {
+                    if child > 0 {
+                        libc::kill(child, libc::SIGKILL);
+                    }
+                    child = 0;
+                } else {
+                    child = child * 10 + i32::from(byte - b'0');
+                }
+            }
+            libc::waitpid(-1, &mut status, libc::__WALL);
+        }
+        if let Some(code) = result
+            && libc::WIFEXITED(code)
+        {
+            libc::_exit(libc::WEXITSTATUS(code));
+        }
+        libc::kill(libc::getpid(), libc::SIGKILL);
+        libc::_exit(1);
+    }
+}

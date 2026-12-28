@@ -555,8 +555,10 @@ mod linux {
             (path, dir)
         }
 
+        /// Runs the child in the C locale: bash and coreutils translate `Permission denied`
+        /// under a zh_CN environment, and the assertions below read that text.
         fn run(command: &mut Command) -> (bool, String) {
-            let output = command.output().unwrap();
+            let output = command.env("LC_ALL", "C").output().unwrap();
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             (output.status.success(), text)
@@ -717,7 +719,7 @@ else: raise AssertionError('network enabled')
             drop(file);
             for background in [false, true] {
                 let mut cmd = wrapped(probe.to_str().unwrap(), "true", SandboxPolicy::WorkspaceWrite, &[(&ws, &dir)], true).unwrap();
-                if background { seccomp::keep_task_group(&mut cmd).unwrap(); }
+                if background { seccomp::keep_task_session(&mut cmd).unwrap(); }
                 let out = cmd.output().unwrap();
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             }

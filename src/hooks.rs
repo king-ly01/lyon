@@ -128,7 +128,7 @@ impl Hooks {
     /// Loads `path` and merges all SHA-256-verified plugin `hooks.json` files.
     pub fn load_with_plugins(path: &Path) -> Result<Self> {
         let mut combined = Self::load(path)?;
-        for plugin_hooks in crate::plugins::installed_hook_files(&crate::plugins::plugins_root()) {
+        for plugin_hooks in crate::plugins::discover(crate::plugins::installed_hook_files) {
             if let Ok(extra) = Self::load(&plugin_hooks) {
                 combined.extend(extra);
             }
@@ -160,6 +160,7 @@ impl Hooks {
 
     /// Reject unknown event names instead of silently skipping policy hooks.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         let value: Value =
             serde_json::from_slice(bytes).map_err(|_| format!("{INVALID}：不是合法 JSON"))?;
         let object = value
@@ -212,6 +213,13 @@ impl Hooks {
 
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
+    }
+
+    // The extension index needs identities, never commands or their arguments.
+    pub(crate) fn labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.hooks.iter().enumerate().map(|(i, hook)| {
+            format!("{}:{}:{}", hook.event.name(), hook.tool, i + 1)
+        })
     }
 
     pub fn describe(&self) -> String {
@@ -335,19 +343,22 @@ async fn execute(program: &str, hook: &Hook, tool: &str, input: String) -> Optio
     let outcome = tokio::time::timeout(TIMEOUT, async {
         let (stdout, stderr, status) =
             tokio::join!(bounded_read(stdout), bounded_read(stderr), child.wait());
-        (
-            stdout,
-            stderr,
-            status.ok().filter(|status| !status.success()),
-        )
+        (stdout, stderr, status)
     })
     .await;
     let _ = child.kill().await;
     writer.abort();
     match outcome {
         Err(_) => Some("timed out after 5s".to_owned()),
-        Ok((_, _, None)) => None,
-        Ok((_, stderr, Some(status))) => Some(
+        Ok((_, stderr, status)) => hook_failure(stderr, status),
+    }
+}
+
+fn hook_failure(stderr: crate::Result<Vec<u8>>, status: std::io::Result<std::process::ExitStatus>) -> Option<String> {
+    match status {
+        Err(error) => Some(format!("hook wait failed: {error}")),
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(
             stderr
                 .ok()
                 .filter(|bytes| !bytes.is_empty())
@@ -375,6 +386,12 @@ fn one_line(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn hook_wait_error_refuses57() {
+        let reason = hook_failure(Ok(Vec::new()), Err(std::io::Error::other("wait unavailable")));
+        assert_eq!(reason.as_deref(), Some("hook wait failed: wait unavailable"));
+    }
 
     struct Dir(PathBuf);
     impl Dir {
@@ -457,6 +474,26 @@ mod tests {
             Hooks::parse(many.as_bytes()).unwrap().hooks.len(),
             MAX_HOOKS
         );
+    }
+
+    #[test]
+    fn parse_accepts_leading_utf8_bom() {
+        let hooks = Hooks::parse(
+            b"\xEF\xBB\xBF{\"pre_tool\":[{\"tool\":\"shell\",\"command\":\"exit 9\"}]}",
+        )
+        .unwrap();
+        assert_eq!(hooks.hooks.len(), 1);
+        assert_eq!(hooks.hooks[0].event, HookEvent::PreTool);
+        assert_eq!(hooks.hooks[0].tool, "shell");
+        assert_eq!(hooks.hooks[0].command, "exit 9");
+        assert!(Hooks::parse(b"\xEF\xBB\xBF{}").unwrap().is_empty());
+        for (bytes, expected) in [
+            (b"\xEF\xBB\xBF{".to_vec(), "不是合法 JSON"),
+            (b"\xEF\xBB\xBF[]".to_vec(), "顶层必须是对象"),
+        ] {
+            let error = Hooks::parse(&bytes).unwrap_err().to_string();
+            assert!(error.starts_with("hooks 配置无效：") && error.contains(expected), "{error}");
+        }
     }
 
     #[test]

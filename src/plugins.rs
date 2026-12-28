@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -29,33 +30,26 @@ pub struct PluginLockfile {
     pub plugins: BTreeMap<String, PluginLockEntry>,
 }
 
-pub fn plugins_root() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("lyon-rust").join("plugins");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("lyon-rust")
-                .join("plugins");
-        }
-    }
-    PathBuf::from(".lyon").join("plugins")
+pub fn plugins_root() -> Result<PathBuf> {
+    Ok(crate::platform::config_root()?.join("plugins"))
+}
+
+/// Discovery may be skipped without a user profile. Mutations must propagate
+/// plugins_root errors instead of falling back to the current workspace.
+pub fn discover<T: Default>(load: impl FnOnce(&Path) -> T) -> T {
+    plugins_root().map(|root| load(&root)).unwrap_or_default()
 }
 
 /// Strictly loads `plugins.lock.json`, returning an error if the file exists but is corrupt.
 pub fn load_lockfile_strict(root: &Path) -> Result<PluginLockfile> {
     let path = root.join("plugins.lock.json");
-    if !path.exists() {
+    if !path.try_exists()? && fs::symlink_metadata(&path).is_err() {
         return Ok(PluginLockfile {
             schema_version: 1,
             plugins: BTreeMap::new(),
         });
     }
-    let raw = fs::read_to_string(&path)?;
+    let raw = read_plugin_text(&path)?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("corrupt plugins.lock.json (refusing to overwrite): {e}"))?;
     let schema_version = val
@@ -143,10 +137,7 @@ pub fn save_lockfile(root: &Path, lf: &PluginLockfile) -> Result<()> {
         "plugins": map,
     });
     let path = root.join("plugins.lock.json");
-    let tmp = root.join("plugins.lock.json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::platform::atomic_config(&std::path::absolute(path)?, &serde_json::to_vec_pretty(&payload)?)
 }
 
 fn is_git_source(source: &str) -> bool {
@@ -185,8 +176,15 @@ fn derive_plugin_name(raw: &str) -> Result<String> {
     validate_plugin_name(seg)
 }
 
+fn read_plugin_text(path: &Path) -> Result<String> {
+    let mut data = String::new();
+    crate::platform::open_absolute(&std::path::absolute(path)?)?.take(2_097_153).read_to_string(&mut data)?;
+    if data.len() > 2_097_152 { return Err("plugin metadata too large".into()); }
+    Ok(data)
+}
+
 fn read_manifest(dir: &Path) -> (Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(dir.join("plugin.json")) else {
+    let Ok(raw) = read_plugin_text(&dir.join("plugin.json")) else {
         return (None, None);
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -208,10 +206,11 @@ fn read_manifest(dir: &Path) -> (Option<String>, Option<String>) {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
+
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
+        if entry.file_type()?.is_symlink() { return Err("plugin contains a symbolic link".into()); }
         if name == ".git" {
             continue;
         }
@@ -219,6 +218,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         let to = dst.join(&name);
         let ft = entry.file_type()?;
         if ft.is_dir() {
+            fs::create_dir(&to)?;
             copy_dir_recursive(&from, &to)?;
         } else if ft.is_file() {
             fs::copy(&from, &to)?;
@@ -231,6 +231,7 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
     let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
+        if entry.file_type()?.is_symlink() { return Err("plugin contains a symbolic link".into()); }
         if entry.file_name() == ".git" {
             continue;
         }
@@ -248,6 +249,7 @@ fn collect_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
 }
 
 pub fn hash_dir(dir: &Path) -> Result<String> {
+    crate::platform::open_absolute_dir(&std::path::absolute(dir)?)?;
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
     files.sort();
@@ -256,8 +258,8 @@ pub fn hash_dir(dir: &Path) -> Result<String> {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         hasher.update(rel_str.as_bytes());
         hasher.update([0u8]);
-        let data = fs::read(dir.join(&rel))?;
-        hasher.update(&data);
+        let mut file = crate::platform::open_absolute(&std::path::absolute(dir.join(&rel))?)?;
+        std::io::copy(&mut file, &mut hasher)?;
         hasher.update([0xffu8]);
     }
     let digest = hasher.finalize();
@@ -320,12 +322,14 @@ pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry>
     if source.is_empty() {
         return Err("plugin source cannot be empty".into());
     }
-    let mut lf = load_lockfile_strict(root)?;
     fs::create_dir_all(root)?;
+    let _lock = crate::platform::open_absolute_dir(&std::path::absolute(root)?)?.lock()?;
+    let mut lf = load_lockfile_strict(root)?;
     let staging = root.join(format!(".staging-{}", now_ms()));
     let (src_dir, cleanup_staging, commit) = if is_git_source(source) {
+        fs::create_dir(&staging)?;
         let out = Command::new("git")
-            .args(["clone", "--depth", "1", source])
+            .args(["clone", "--depth", "1", "--", source])
             .arg(&staging)
             .output()?;
         if !out.status.success() {
@@ -347,12 +351,17 @@ pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry>
         (path, false, commit)
     };
 
+    crate::platform::open_absolute_dir(&std::path::absolute(&src_dir)?)?;
+    if std::path::absolute(root)?.canonicalize()?.starts_with(src_dir.canonicalize()?) {
+        return Err("plugin source contains installation root".into());
+    }
     let (manifest_name, manifest_version) = read_manifest(&src_dir);
     let name = match manifest_name.as_deref() { Some(n) => validate_plugin_name(n)?, None => derive_plugin_name(source)? };
     let version = manifest_version.unwrap_or_else(|| "0.1.0".to_string());
 
     // Atomic stage-and-swap so failed updates never corrupt the existing installation.
     let next_dir = root.join(format!(".next-{name}-{}", now_ms()));
+    fs::create_dir(&next_dir)?;
     let copy_res = copy_dir_recursive(&src_dir, &next_dir);
     if cleanup_staging {
         let _ = fs::remove_dir_all(&staging);
@@ -418,6 +427,8 @@ pub fn update_plugin(root: &Path, name: &str) -> Result<PluginLockEntry> {
 /// Strictly validates `name` and lockfile membership BEFORE removing any directory.
 pub fn remove_plugin(root: &Path, name: &str) -> Result<bool> {
     let safe = validate_plugin_name(name)?;
+    if !root.try_exists()? { return Ok(false); }
+    let _lock = crate::platform::open_absolute_dir(&std::path::absolute(root)?)?.lock()?;
     let mut lf = load_lockfile_strict(root)?;
     if !lf.plugins.contains_key(&safe) {
         return Ok(false);
@@ -503,7 +514,7 @@ pub fn installed_skill_dirs(root: &Path) -> Vec<PathBuf> {
     verified_plugin_dirs(root)
         .into_iter()
         .map(|d| d.join("skills"))
-        .filter(|d| d.is_dir())
+        .filter(|d| crate::platform::open_absolute_dir(d).is_ok())
         .collect()
 }
 
@@ -511,7 +522,7 @@ pub fn installed_agent_dirs(root: &Path) -> Vec<PathBuf> {
     verified_plugin_dirs(root)
         .into_iter()
         .map(|d| d.join("agents"))
-        .filter(|d| d.is_dir())
+        .filter(|d| crate::platform::open_absolute_dir(d).is_ok())
         .collect()
 }
 
@@ -519,7 +530,7 @@ pub fn installed_hook_files(root: &Path) -> Vec<PathBuf> {
     verified_plugin_dirs(root)
         .into_iter()
         .map(|d| d.join("hooks.json"))
-        .filter(|f| f.is_file())
+        .filter(|f| crate::platform::open_config(f).is_ok_and(|v| v.is_some()))
         .collect()
 }
 
@@ -527,7 +538,7 @@ pub fn installed_mcp_files(root: &Path) -> Vec<PathBuf> {
     verified_plugin_dirs(root)
         .into_iter()
         .map(|d| d.join("mcp.json"))
-        .filter(|f| f.is_file())
+        .filter(|f| crate::platform::open_config(f).is_ok_and(|v| v.is_some()))
         .collect()
 }
 
@@ -581,6 +592,21 @@ mod tests {
         let entry = install_from_source(&root, &src.to_string_lossy())?;
         assert_eq!(entry.name, "demo-pack");
         assert_eq!(entry.version, "1.2.3");
+        #[cfg(unix)]
+        {
+            let injected = root.join("demo-pack/hooks.json");
+            std::os::unix::fs::symlink(src.join("mcp.json"), &injected)?;
+            assert!(verified_plugin_dirs(&root).is_empty());
+            assert!(installed_hook_files(&root).is_empty());
+            assert!(verify_lockfile(&root).is_err());
+            fs::remove_file(injected)?;
+            let bad = src.join("link");
+            std::os::unix::fs::symlink(src.join("mcp.json"), &bad)?;
+            assert!(update_plugin(&root, "demo-pack").is_err());
+            assert_eq!(load_lockfile_strict(&root)?.plugins["demo-pack"], entry);
+            assert_eq!(installed_mcp_files(&root).len(), 1);
+            fs::remove_file(bad)?;
+        }
         assert_eq!(entry.skills, 1);
         assert!(entry.mcp);
         assert_eq!(installed_skill_dirs(&root).len(), 1);
@@ -614,5 +640,36 @@ mod tests {
         assert!(load_lockfile(&root).plugins.is_empty());
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn root_fails_closed_without_absolute_profile() {
+    const KEY: &str = "LYON_TEST_ROOT_CASE";
+    if let Ok(case) = std::env::var(KEY) {
+        if case == "absolute" {
+            assert_eq!(plugins_root().unwrap(), std::env::current_dir().unwrap().join("lyon-rust/plugins"));
+        } else {
+            assert!(plugins_root().is_err());
+            assert!(!discover::<bool>(|_| panic!("must not discover plugins")));
+            assert!(crate::mcp::read(Path::new(".lyon/plugins/mcp.json")).is_err());
+            assert!(crate::telemetry::load_or_create_install_id(Path::new("relative")).is_none());
+        }
+        return;
+    }
+    for case in ["missing", "relative", "relative-home", "absolute"] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "plugins::root_fails_closed_without_absolute_profile"])
+            .env_remove("HOME").env_remove("XDG_CONFIG_HOME").env_remove("APPDATA").env(KEY, case);
+        let key = if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" };
+        match case {
+            "absolute" => { child.env(key, std::env::current_dir().unwrap()); }
+            "relative" => { child.env(key, "repo"); }
+            "relative-home" => { child.env("HOME", "repo"); }
+            _ => {}
+        }
+        let result = child.output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{case}: {result:?}");
     }
 }

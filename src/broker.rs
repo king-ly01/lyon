@@ -10,7 +10,7 @@
 //!   `<data_root>/runtime/<id>.json`.
 
 use crate::engine::SandboxChoice;
-use crate::{engine::Decision, platform, progress::{Event, ToolStatus}};
+use crate::{engine::Decision, platform, progress::{Event, ThoughtEvent, ToolStatus}};
 use axum::{
     Json, RequestExt, Router,
     body::to_bytes,
@@ -96,9 +96,20 @@ impl WireEvent {
             Self::Prompt { text } => json!({"type": "prompt", "text": text}),
             Self::Progress(ev) => match ev {
                 Event::TasksUpdated { tasks, done } => json!({"type":"tasks_updated","tasks":tasks,"done":done,"total":tasks.len()}),
+                Event::PollWarning => json!({"type":"progress","phase":"poll_warning","source":"system","text":crate::progress::poll_label()}),
+                Event::Checking => json!({"type":"progress","phase":"checking","source":"system","text":crate::progress::checking_label()}),
                 Event::Delta(text) => json!({"type": "delta", "text": text}),
                 Event::Thinking(text) => json!({"type": "thinking", "text": text}),
-                Event::Thought(d) => json!({"type": "thought", "elapsed_ms": d.as_millis() as u64}),
+                Event::Thought(thought) => {
+                    let mut value = json!({
+                        "type": "thought",
+                        "elapsed_ms": thought.elapsed.as_millis() as u64,
+                    });
+                    if thought.tokens > 0 {
+                        value["tokens"] = json!(thought.tokens);
+                    }
+                    value
+                }
                 Event::Retry {
                     attempt,
                     max,
@@ -164,18 +175,34 @@ impl WireEvent {
             "prompt" => Some(Self::Prompt {
                 text: value.get("text")?.as_str()?.to_owned(),
             }),
+            "progress" if value["phase"] == "poll_warning" && value["source"] == "system" => Some(Self::Progress(Event::PollWarning)),
+            "progress" if value["phase"] == "checking" && value["source"] == "system" => Some(Self::Progress(Event::Checking)),
             "tasks_updated" => Some(Self::Progress(Event::TasksUpdated {
                 tasks: value["tasks"].as_array()?.clone(),
                 done: value["done"].as_u64()? as usize,
             })),
+            "usage" => {
+                let data = &value["usage"];
+                let mut usage = crate::model::Usage::from_value(data)?;
+                usage.cached = data["cached_tokens"].as_u64().unwrap_or(usage.cached);
+                usage.reasoning = data["reasoning_tokens"].as_u64().unwrap_or(usage.reasoning);
+                Some(Self::Progress(Event::Usage {
+                    usage, prefix_hash: value["prefix_hash"].as_str().unwrap_or_default().to_owned(),
+                }))
+            }
             "delta" => Some(Self::Progress(Event::Delta(
                 value.get("text")?.as_str()?.to_owned(),
             ))),
             "thinking" => Some(Self::Progress(Event::Thinking(
                 value.get("text")?.as_str()?.to_owned(),
             ))),
-            "thought" => Some(Self::Progress(Event::Thought(Duration::from_millis(
-                value.get("elapsed_ms")?.as_u64()?,
+            "thought" => Some(Self::Progress(Event::Thought(ThoughtEvent::new(
+                Duration::from_millis(value.get("elapsed_ms")?.as_u64()?),
+                value
+                    .get("tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|tokens| usize::try_from(tokens).ok())
+                    .unwrap_or(0),
             )))),
             "retry" => Some(Self::Progress(Event::Retry {
                 attempt: value.get("attempt")?.as_u64()? as usize,
@@ -284,7 +311,7 @@ struct BrokerState {
 pub struct SessionHost {
     session_id: String,
     descriptor: PathBuf,
-    _lock_file: std::fs::File,
+    _lock_file: HostLock,
     token: String,
     state: Arc<BrokerState>,
     cmd_rx: mpsc::UnboundedReceiver<RemoteCommand>,
@@ -300,7 +327,7 @@ pub struct SessionClient {
     token: String,
     client: reqwest::Client,
     runtime: tokio::runtime::Handle,
-    rx: mpsc::UnboundedReceiver<WireEvent>,
+    rx: mpsc::Receiver<WireEvent>,
     closed: Arc<AtomicBool>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -324,7 +351,7 @@ impl SessionHost {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .ok()?;
         let addr = listener.local_addr().ok()?;
-        let token = random_token();
+        let token = random_token(fill_os_random)?;
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = Arc::new(BrokerState {
@@ -344,6 +371,13 @@ impl SessionHost {
             .route("/v1/question", post(question_handler))
             .route("/effort", post(effort_handler))
             .route("/cancel", post(cancel_handler))
+            .layer(axum::middleware::from_fn(move |req: Request, next: axum::middleware::Next| async move {
+                use axum::response::IntoResponse;
+                if req.headers().get("host").and_then(|v| v.to_str().ok()) != Some(addr.to_string().as_str()) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                next.run(req).await
+            }))
             .with_state(state.clone());
 
         let server = runtime.spawn(async move {
@@ -487,6 +521,7 @@ impl SessionClient {
         let base_url = format!("http://{addr}");
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(HEALTH_TIMEOUT)
             .build()
             .ok()?;
@@ -521,7 +556,7 @@ impl SessionClient {
         let host_pid = health_pid.or(desc_pid);
         let host_version = health_version.or(desc_version);
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(BROADCAST_CAP);
         let closed = Arc::new(AtomicBool::new(false));
         let reader_closed = closed.clone();
         let reader_client = client.clone();
@@ -627,7 +662,7 @@ impl SessionClient {
                 .json(&body)
                 .send()
                 .await;
-            if res.is_err() {
+            if !res.is_ok_and(|response| response.status().is_success()) {
                 closed.store(true, Ordering::Release);
             }
         });
@@ -644,7 +679,7 @@ async fn stream_events(
     client: reqwest::Client,
     url: String,
     token: String,
-    tx: mpsc::UnboundedSender<WireEvent>,
+    tx: mpsc::Sender<WireEvent>,
 ) -> Option<()> {
     let resp = client.get(url).bearer_auth(token).send().await.ok()?;
     if !resp.status().is_success() {
@@ -678,7 +713,7 @@ async fn stream_events(
                         let payload = val.get("event").unwrap_or(&val);
                         if let Some(ev) = WireEvent::from_json(payload) {
                             let closing = matches!(ev, WireEvent::HostClosing);
-                            if tx.send(ev).is_err() || closing {
+                            if tx.try_send(ev).is_err() || closing {
                                 return Some(());
                             }
                         }
@@ -769,14 +804,14 @@ fn async_stream_events(
     replay: Vec<(u64, WireEvent)>,
     mut rx: broadcast::Receiver<(u64, WireEvent)>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
-    let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    let (tx, out_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(BROADCAST_CAP);
     tokio::spawn(async move {
         let mut last_replayed = 0u64;
         for (seq, ev) in replay {
             last_replayed = last_replayed.max(seq);
             let frame = json!({ "seq": seq, "event": ev.to_json() });
             let item = SseEvent::default().data(frame.to_string());
-            if tx.send(Ok(item)).is_err() {
+            if tx.try_send(Ok(item)).is_err() {
                 return;
             }
         }
@@ -789,11 +824,13 @@ fn async_stream_events(
                     let closing = matches!(ev, WireEvent::HostClosing);
                     let frame = json!({ "seq": seq, "event": ev.to_json() });
                     let item = SseEvent::default().data(frame.to_string());
-                    if tx.send(Ok(item)).is_err() || closing {
+                    if tx.try_send(Ok(item)).is_err() || closing {
                         return;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // Never continue a stream with a hole: the missing frame may be
+                // TurnDone. Closing forces the peer out of the stale busy state.
+                Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => return,
             }
         }
@@ -891,12 +928,12 @@ async fn question_handler(State(state): State<Arc<BrokerState>>, request: Reques
 
 async fn effort_handler(
     State(state): State<Arc<BrokerState>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
+    request: Request,
 ) -> StatusCode {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED;
-    }
+    let body = match json_body(&state, request).await {
+        Ok(body) => body,
+        Err(status) => return status,
+    };
     let Some(effort) = body.get("effort").and_then(Value::as_str).and_then(crate::Effort::parse_flexible) else {
         return StatusCode::BAD_REQUEST;
     };
@@ -944,7 +981,8 @@ fn read_descriptor(path: &Path, expected_session: &str) -> Option<(String, Strin
     }
     let addr = value.get("addr").and_then(Value::as_str)?.to_owned();
     let token = value.get("token").and_then(Value::as_str)?.to_owned();
-    if addr.is_empty() || token.is_empty() {
+    let socket = addr.parse::<std::net::SocketAddr>().ok()?;
+    if !socket.ip().is_loopback() || socket.port() == 0 || socket.to_string() != addr || token.is_empty() {
         return None;
     }
     Some((addr, token))
@@ -982,43 +1020,46 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn try_lock_host(descriptor: &Path) -> Option<std::fs::File> {
-    if let Some(parent) = descriptor.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let lock_path = descriptor.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+struct HostLock {
+    dir: platform::Dir,
+    name: String,
+    file: std::fs::File,
 }
 
-fn random_token() -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(std::process::id().to_le_bytes());
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(nanos.to_le_bytes());
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-    let mut os_bytes = [0u8; 32];
-    if fill_os_random(&mut os_bytes) {
-        hasher.update(os_bytes);
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        // Unlink before releasing ownership. An opener holding the old inode
+        // must verify the name again after acquiring its lock.
+        if platform::same_private_file(&self.dir, &self.name, &self.file).is_ok() {
+            let _ = self.dir.remove(&self.name);
+        }
     }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
+}
+
+fn try_lock_host(descriptor: &Path) -> Option<HostLock> {
+    let parent = descriptor.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let dir = platform::open_absolute_dir(parent).ok()?;
+    let name = descriptor.with_extension("lock").file_name()?.to_str()?.to_owned();
+    let file = match dir.open_file(&name).ok()? {
+        Some((file, _)) => file,
+        None => dir.create_exclusive(&name).ok()?,
+    };
+    file.try_lock().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Older releases used the process umask. Repair a stale private lock
+        // only after opening without following links and acquiring ownership.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).ok()?;
     }
-    out
+    platform::same_private_file(&dir, &name, &file).ok()?;
+    Some(HostLock { dir, name, file })
+}
+
+fn random_token(fill: impl FnOnce(&mut [u8]) -> bool) -> Option<String> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(unix)]
@@ -1085,6 +1126,26 @@ mod tests {
     }
 
     #[test]
+    fn thought_wire_event_carries_optional_tokens_and_decodes_legacy() {
+        let wire = WireEvent::Progress(Event::Thought(ThoughtEvent::new(
+            Duration::from_millis(320),
+            3,
+        )));
+        let encoded = wire.to_json();
+        assert_eq!(encoded, json!({"type": "thought", "elapsed_ms": 320, "tokens": 3}));
+        assert!(encoded.get("text").is_none(), "hidden thought text must stay off the wire");
+        assert_eq!(WireEvent::from_json(&encoded), Some(wire));
+        let legacy = json!({"type": "thought", "elapsed_ms": 320});
+        assert_eq!(
+            WireEvent::from_json(&legacy),
+            Some(WireEvent::Progress(Event::Thought(ThoughtEvent::new(
+                Duration::from_millis(320),
+                0,
+            ))))
+        );
+    }
+
+    #[test]
     fn an_unsandboxed_review_reaches_attached_terminals_without_the_session_offer() {
         let review = |sandbox_choice| WireEvent::ApprovalRequested {
             id: 3,
@@ -1111,6 +1172,90 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join("sess1.json")
+    }
+
+    #[tokio::test]
+    async fn lagged_stream_ends_instead_of_losing_terminal_event() {
+        let (tx, rx) = broadcast::channel(2);
+        tx.send((1, WireEvent::TurnDone)).unwrap();
+        for seq in 2..10 { tx.send((seq, WireEvent::Progress(Event::Delta("x".into())))).unwrap(); }
+        let stream = async_stream_events(Vec::new(), rx);
+        tokio::pin!(stream);
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn broker_redirect_and_oversize_rejected56() {
+        use std::io::{Read, Write};
+        let rt = crate::runtime().unwrap();
+        let desc = temp_descriptor("redirect56");
+        let dst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        dst.set_nonblocking(true).unwrap();
+        let addr = dst.local_addr().unwrap();
+        let src = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = src.local_addr().unwrap().to_string();
+        write_descriptor(&desc, &json!({"session_id":"sess1","token":"test","addr":origin})).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = src.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0; 4096];
+            assert!(sock.read(&mut buf).unwrap() > 0);
+            write!(sock, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/health\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        assert!(SessionClient::try_attach_at("sess1", &desc, rt.handle()).is_none());
+        server.join().unwrap();
+        assert_eq!(dst.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let (addr, token) = read_descriptor(&desc, "sess1").unwrap();
+        let body = " ".repeat((2 << 20) + 1);
+        assert_eq!(post_raw(rt.handle(), &addr, Some(&token), "/effort", Some("application/json"), &body), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(host.try_recv().is_none());
+    }
+
+    #[test]
+    fn private_broker_usage_lock_and_host56() {
+        assert!(random_token(|_| false).is_none());
+        let rt = crate::runtime().unwrap();
+        let desc = temp_descriptor("private56");
+        for addr in ["not-local.invalid:9", "192.0.2.1:9", "127.0.0.1:0"] {
+            write_descriptor(&desc, &json!({"session_id":"sess1","token":"test","addr":addr})).unwrap();
+            assert!(read_descriptor(&desc, "sess1").is_none());
+        }
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let lock = desc.with_extension("lock");
+        assert!(lock.exists());
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&desc, &lock] {
+                assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+        assert!(SessionHost::start_at("sess1", desc.clone(), rt.handle()).is_none());
+        let event = WireEvent::Progress(Event::Usage {
+            usage: crate::model::Usage { prompt: 12, completion: 3, total: 15, cached: 4, reasoning: 2 },
+            prefix_hash: "fixture".into(),
+        });
+        host.publish(event.clone());
+        let mut client = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let received = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = client.rx.recv().await;
+                client.rx.recv().await
+            }).await.unwrap()
+        });
+        assert_eq!(received, Some(event));
+        let response = rt.block_on(client.client.post(format!("{}/cancel", client.base_url))
+            .header("host", "not-local.invalid").bearer_auth(&client.token).send()).unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        client.post_json("/effort", json!({"effort":"invalid56"}));
+        for _ in 0..100 {
+            if client.is_closed() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_closed());
+        drop(host);
+        assert!(!desc.exists() && !lock.exists());
+        assert!(SessionHost::start_at("sess1", desc, rt.handle()).is_some());
     }
 
     #[test]
@@ -1446,7 +1591,7 @@ mod tests {
             (Some("application/json"), "[]"),
         ];
         // Not the parser's answer but the gate's, on every route that takes a body.
-        for path in ["/prompt", "/approve", "/question", "/v1/question"] {
+        for path in ["/prompt", "/approve", "/question", "/v1/question", "/effort"] {
             for (content_type, body) in bodies {
                 assert_eq!(
                     post_raw(rt.handle(), &addr, None, path, content_type, body),
@@ -1482,4 +1627,16 @@ mod tests {
         drop(host);
         let _ = std::fs::remove_dir_all(desc.parent().unwrap());
     }
+}
+
+#[test]
+fn poll_warning_uses_local_text_and_requires_system_source() {
+    let event = WireEvent::Progress(Event::PollWarning);
+    let mut v = event.to_json();
+    v["text"] = json!("untrusted text");
+    let parsed = WireEvent::from_json(&v).unwrap();
+    assert_eq!(parsed.to_json(), event.to_json());
+    assert_ne!(parsed.to_json()["text"], v["text"]);
+    v["source"] = json!("assistant");
+    assert!(WireEvent::from_json(&v).is_none());
 }

@@ -122,7 +122,7 @@ impl Preset {
                 base.shell = Level::Deny;
             }
             Self::Auto | Self::AutoSafe | Self::FullAccess if base.effective_sandbox() != SandboxPolicy::ReadOnly => {
-                if self == Self::Auto {
+                if matches!(self, Self::Auto | Self::AutoSafe) {
                     base.sandbox = SandboxPolicy::WorkspaceWrite;
                 }
                 let approve = |level: &mut Level| {
@@ -347,7 +347,8 @@ pub fn global_auto() -> bool {
     let Ok(root) = platform::config_root() else { return false };
     let Ok(Some(file)) = platform::open_config(&root.join("auto-approve")) else { return false };
     let mut data = Vec::new();
-    file.take(4).read_to_end(&mut data).is_ok() && data == b"on\n"
+    file.take(5).read_to_end(&mut data).is_ok()
+        && matches!(data.as_slice(), b"on" | b"on\n" | b"on\r\n")
 }
 
 pub fn set_global_auto(enabled: bool) -> Result<()> {
@@ -1119,5 +1120,118 @@ mod tests {
             read(&path).unwrap_err().to_string(),
             format!("权限配置 {} 无效：超过 64 KiB", path.display())
         );
+    }
+
+    #[test]
+    fn fs_p2_g4_c04_5_global_auto_exact_crlf_rejects_trailing_and_malformed() -> Result<()> {
+        if std::env::var_os("LYON_TEST_GLOBAL_AUTO").is_none() {
+            let dir = Dir::new("global-auto-config");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("fs_p2_g4_c04_5_global_auto_exact_crlf_rejects_trailing_and_malformed")
+                .env("LYON_TEST_GLOBAL_AUTO", "1")
+                .env("XDG_CONFIG_HOME", &dir.0)
+                .env("APPDATA", &dir.0)
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let path = platform::config_root()?.join("auto-approve");
+        for (bytes, expected) in [
+            (b"on\r\n".as_slice(), true),
+            (b"on\n".as_slice(), true),
+            (b"on".as_slice(), true),
+            (b"off".as_slice(), false),
+            (b"off\n".as_slice(), false),
+            (b"on\r".as_slice(), false),
+            (b"ON\n".as_slice(), false),
+            (b"on \n".as_slice(), false),
+            (b" on\n".as_slice(), false),
+            (b"onn\n".as_slice(), false),
+            (b"on\n\n".as_slice(), false),
+            (b"on\nextra".as_slice(), false),
+            (b"on\r\nx".as_slice(), false),
+            (b"".as_slice(), false),
+            (&[0xff, b'o', b'n', b'\n'], false),
+        ] {
+            file(&path, bytes);
+            assert_eq!(global_auto(), expected, "{bytes:?}");
+        }
+        std::fs::remove_file(&path)?;
+        assert!(!global_auto(), "a missing file is off");
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g4_c04_6_autosafe_restores_workspace_sandbox_and_keeps_controls() -> Result<()> {
+        if std::env::var_os("LYON_TEST_AUTOSAFE").is_none() {
+            let dir = Dir::new("autosafe-config");
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("fs_p2_g4_c04_6_autosafe_restores_workspace_sandbox_and_keeps_controls")
+                .env("LYON_TEST_AUTOSAFE", "1")
+                .env("XDG_CONFIG_HOME", &dir.0)
+                .env("APPDATA", &dir.0)
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let dir = Dir::new("autosafe");
+        let workspace = dir.0.join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let cli = Change::default();
+        let off = Permissions {
+            sandbox: SandboxPolicy::Off,
+            ..Permissions::default()
+        };
+        let safe = Preset::AutoSafe.policy(off, &workspace, &cli)?;
+        assert!(safe.autosafe);
+        assert_eq!(safe.sandbox, SandboxPolicy::WorkspaceWrite);
+        assert_eq!(safe.effective_sandbox(), SandboxPolicy::WorkspaceWrite);
+
+        let denied = Permissions {
+            sandbox: SandboxPolicy::Off,
+            write: Level::Deny,
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        let safe = Preset::AutoSafe.policy(denied, &workspace, &cli)?;
+        assert_eq!(safe.sandbox, SandboxPolicy::WorkspaceWrite);
+        assert_eq!(safe.write, Level::Deny);
+        assert_eq!(safe.shell, Level::Deny);
+
+        file(
+            &project_path(&workspace),
+            r#"{"sandbox":"read-only","write":"deny","shell":"deny"}"#,
+        );
+        let safe = Preset::AutoSafe.policy(off, &workspace, &cli)?;
+        assert_eq!(safe.sandbox, SandboxPolicy::ReadOnly);
+        assert_eq!(safe.effective_sandbox(), SandboxPolicy::ReadOnly);
+        assert_eq!(safe.write, Level::Deny);
+        assert_eq!(safe.shell, Level::Deny);
+
+        std::fs::remove_file(project_path(&workspace))?;
+        let global = platform::config_root()?.join(FILE);
+        file(&global, r#"{"sandbox":"read-only","shell":"deny","mcp":"deny"}"#);
+        let safe = Preset::AutoSafe.policy(off, &workspace, &cli)?;
+        assert_eq!(safe.effective_sandbox(), SandboxPolicy::ReadOnly);
+        assert_eq!(safe.shell, Level::Deny);
+        assert_eq!(safe.mcp, Level::Deny);
+
+        file(&global, r#"{"shell":"deny","web":"deny"}"#);
+        let safe = Preset::AutoSafe.policy(off, &workspace, &cli)?;
+        assert_eq!(safe.sandbox, SandboxPolicy::WorkspaceWrite);
+        assert_eq!(safe.shell, Level::Deny);
+        assert_eq!(safe.web, Level::Deny);
+        assert_eq!(safe.mcp, Level::Allow);
+
+        let plan = Permissions {
+            mode: Mode::Plan,
+            sandbox: SandboxPolicy::Off,
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        let safe = Preset::AutoSafe.policy(plan, &workspace, &cli)?;
+        assert_eq!(safe.effective_sandbox(), SandboxPolicy::ReadOnly);
+        assert_eq!(safe.shell, Level::Deny);
+        Ok(())
     }
 }

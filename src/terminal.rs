@@ -46,7 +46,7 @@ use std::{
     io::{self, Write},
     path::Path,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
@@ -79,8 +79,8 @@ fn command_description(name: &str, original: &'static str) -> &'static str {
         "/cost" => local("查看用量统计，不计算金额", "Show usage statistics, not a billing estimate"),
         "/read" => local("本地预览文件：/read 路径", "Preview a local file: /read PATH"),
         "/workflow" => local("工作流：list · run 文件 · resume · approve", "Workflows: list · run FILE · resume · approve"),
-        "/plugins" => local("原生扩展：list · install · update · remove · verify · reload", "Extensions: list · install · update · remove · verify · reload"),
-        "/plugin" => local("管理原生扩展（/plugins 别名）", "Manage extensions (alias of /plugins)"),
+        "/plugins" => local("插件与扩展中心：search · info · list · install · update · remove · verify · reload", "Plugins & Extensions: search · info · list · install · update · remove · verify · reload"),
+        "/plugin" => local("插件与扩展中心（/plugins 别名）", "Plugins & Extensions (alias of /plugins)"),
         _ => crate::i18n::text(original),
     }
 }
@@ -135,7 +135,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::CopyMode, "/copy-mode", "完整复制排版：/copy-mode [on|off|status]"),
     (Command::Compact, "/compact", "排队压缩当前会话（不显示摘要）"),
     (Command::List, "/sessions", "列出会话，用 /resume ID 恢复"),
-    (Command::Models, "/models", "选择已配置模型；/models NAME 切换，同 /connect NAME"),
+    (Command::Models, "/models", "/models NAME 切换，同 /connect NAME；/models refresh 刷新列表"),
     (Command::Status, "/status", "查看会话、队列和模型设置"),
     (Command::Local("/agents"), "/agents", "自定义 Agent 与并发：/agents NAME 激活，off 重置，N 调整上限"),
     (Command::Timeline, "/timeline", "查看当前会话的消息记录"),
@@ -159,7 +159,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/forget"), "/forget", "删除记忆：/forget 关键词"),
     (Command::Local("/skills"), "/skills", "列出可用技能"),
     (Command::Local("/skills"), "/skill", "列出可用技能（/skills 别名）"),
-    (Command::Local("/voice"), "/voice", "实时流式多国语言语音（Alt+V / Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]"),
+    (Command::Local("/voice"), "/voice", "语音配置与录音（Alt+V / F8 按已就绪配置录音，Alt+L 连续对话）：/voice [live|model|lang|speak|reflex|daemon|音频路径]"),
     (Command::Local("/desktop"), "/desktop", "Lyonfall 原生桌面反射与屏幕感知：/desktop [windows|observe|reflex <指令>|note <内容>]"),
     (Command::Local("/mcps"), "/mcps", "查看 MCP 服务；/mcps add NAME 命令 添加，/mcps remove NAME 移除"),
     (Command::Local("/mcp"), "/mcp", "查看 MCP 服务（/mcps 别名，add/remove 同 /mcps）"),
@@ -202,7 +202,7 @@ pub(crate) const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::Local("/reload"), "/reload", "重新读取模型、技能、Agent、自定义命令与钩子配置"),
     (Command::Init, "/init", "分析仓库并生成或更新 LYON.md"),
     (Command::Handoff, "/handoff", "写交接记录到 docs/handoff/HANDOFF.md"),
-    (Command::Boost, "/boost", "以 high 推理强度执行一次任务"),
+    (Command::Boost, "/boost", "仅推进一次；缓存安全时默认 high，否则保留当前强度；可用 --effort 指定，固定 Agent 优先"),
     (Command::Schedule, "/schedule", "定时发送：<秒数|Nm> <提示词> · list · cancel <编号>"),
     (Command::Title, "/title", "终端标题（OSC 0）：/title on|off，默认 off"),
     (Command::Local("/language"), "/language", "切换界面语言；/language 代码 直接切换"),
@@ -225,9 +225,11 @@ struct State {
     draft: String,
     paste_overflow: bool,
     selected: usize,
+    menu_navigated: bool,
     live: bool,
     snapshot: bool,
     menu_rows: u16,
+    last_dock_panel_rows: u16,
     prompt_top: Option<u16>,
     completed: bool,
     dismissed: bool,
@@ -451,7 +453,7 @@ enum Action {
 /// Shortcut cheat sheet printed by `?` on an empty draft: key, description.
 const CHEAT_SHEET: &[(&str, &str)] = &[
     ("Shift+Tab", "切换执行模式 auto → accept-edits → plan"),
-    ("Alt+V / F8", "开始/结束实时字幕语音输入（/voice）"),
+    ("Alt+V / F8", "按已就绪的语音配置开始录音（Enter 结束 · Esc 取消；未就绪时提示配置）"),
     ("Alt+L", "开启/关闭免提连续实时语音对话（/voice live）"),
     ("Ctrl+R", "搜索历史输入"),
     ("F6", "复制最近回复（/copy N 复制倒数第 N 条）"),
@@ -501,6 +503,30 @@ fn parse<'a>(text: &'a str, table: &'static [(Command, &'static str, &'static st
     table.iter().find(|(_, candidate, _)| *candidate == name).map(|(command, _, _)| (*command, argument))
 }
 
+const SKILL_REF_PREFIX: &str = "/@skill/";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() % 2 != 0 { return None; }
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn skill_ref(location: &str) -> String {
+    format!("{SKILL_REF_PREFIX}{}", hex_encode(location.as_bytes()))
+}
+
 /// What a line resolves to: a built-in command, a custom command from the catalog, a
 /// skill addressed by its directory name, or nothing.
 enum Resolved<'c, 'a> {
@@ -510,16 +536,107 @@ enum Resolved<'c, 'a> {
     Unknown(&'a str),
 }
 
-/// One row of the `/` menu: a built-in command by its index in the table, or a custom
-/// command by its index in the catalog.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Level-2 subcommand completions shown when the user types `/cmd <prefix>`.
+const SUBCOMMANDS: &[(&str, &[(&str, &str)])] = &[
+    ("/plugins", &[
+        ("search", "跨全部插件/技能/MCP/代理模糊搜索：/plugins search <关键词>"),
+        ("info", "查看指定插件或技能详情：/plugins info <名称>"),
+        ("list", "列出已安装插件与全部扩展摘要"),
+        ("install", "从本地路径或 Git 仓库安装插件：/plugins install <来源>"),
+        ("update", "更新已锁定插件：/plugins update <名称>"),
+        ("remove", "卸载插件并更新锁文件：/plugins remove <名称>"),
+        ("verify", "校验全部锁定插件 SHA-256 完整性"),
+        ("reload", "重新加载本地 Hooks / Agents / 扩展"),
+    ]),
+    ("/plugin", &[
+        ("search", "跨全部插件/技能/MCP/代理模糊搜索：/plugin search <关键词>"),
+        ("info", "查看指定插件或技能详情：/plugin info <名称>"),
+        ("install", "安装插件：/plugin install <来源>"),
+        ("update", "更新已锁定插件：/plugin update <名称>"),
+        ("remove", "卸载插件：/plugin remove <名称>"),
+        ("verify", "校验全部锁定插件 SHA-256 完整性"),
+        ("list", "列出已安装插件与全部扩展摘要"),
+        ("reload", "重新加载本地 Hooks / Agents / 扩展"),
+    ]),
+    ("/voice", &[
+        ("live", "开启/关闭免提连续实时语音对话（Alt+L）"),
+        ("model", "切换本地原生小模型或 /connect 外部语音模型"),
+        ("lang", "设置语音识别语种（auto/zh/en/ja/ko/...）"),
+        ("speak", "开关回复精简语音播报（on|off|stop）"),
+        ("reflex", "开关 Lyonfall 毫秒本地口语反射（on|off）"),
+        ("subtitles", "开关边说边出实时字幕（on|off）"),
+        ("daemon", "管理常驻热语音引擎（status|start|stop|restart）"),
+        ("autosend", "开关识别后自动发送（on|off）"),
+        ("polish", "开关二阶段代码术语精校（on|off）"),
+        ("vad", "调整静音自动断句阈值（on|off|<ms>）"),
+        ("glossary", "管理自定义语音热词表（list|add|clear）"),
+        ("config", "诊断语音采集、常驻引擎与当前配置"),
+    ]),
+    ("/desktop", &[
+        ("observe", "变化门控观察当前桌面窗口与画面（可加 image 截屏）"),
+        ("windows", "列出当前可见桌面窗口"),
+        ("reflex", "直接测试毫秒本地口语反射指令：/desktop reflex <指令>"),
+        ("note", "毫秒级保存本地笔记：/desktop note <内容>"),
+    ]),
+    ("/mcps", &[
+        ("doctor", "检查所有 MCP 服务连接与工具健康"),
+        ("add", "添加新 MCP 服务：/mcps add <名称> <命令>"),
+        ("remove", "移除 MCP 服务：/mcps remove <名称>"),
+    ]),
+    ("/mcp", &[
+        ("doctor", "检查所有 MCP 服务连接与工具健康"),
+        ("add", "添加新 MCP 服务：/mcp add <名称> <命令>"),
+        ("remove", "移除 MCP 服务：/mcp remove <名称>"),
+    ]),
+    ("/permissions", &[
+        ("mode autosafe", "启用 AutoSafe 安全零弹窗审批模式"),
+        ("mode auto", "切换自动模式"),
+        ("mode plan", "切换只读规划模式"),
+        ("mode read-only", "切换只读沙箱"),
+        ("mode full-access", "申请本会话完全访问（需确认）"),
+        ("mode reset", "重置会话权限预设"),
+        ("once cancel", "取消下一次强制审批"),
+        ("check shell ", "预检命令权限，不执行"),
+        ("check background_run ", "预检后台命令权限，不执行"),
+        ("global status", "查看全局自动批准状态"),
+        #[cfg(windows)]
+        ("trial ", "试运行沙箱命令"),
+        #[cfg(windows)]
+        ("export ", "导出沙箱变更"),
+        #[cfg(windows)]
+        ("apply ", "确认并应用沙箱变更"),
+        ("once", "下一条工具调用强制人工审核"),
+        ("global on", "开启全局自动批准"),
+        ("global off", "关闭全局自动批准"),
+    ]),
+    ("/skills", &[
+        ("external on", "显示第三方目录（.codex/.claude/.cursor）技能"),
+        ("external off", "仅显示 Lyon 项目与内置技能（默认）"),
+    ]),
+    ("/effort", &[
+        ("off", "关闭推理思考"),
+        ("minimal", "极低思考强度（模型支持时生效）"),
+        ("low", "低思考强度（极速响应）"),
+        ("medium", "中思考强度（均衡）"),
+        ("high", "高思考强度（深度推理）"),
+        ("xhigh", "极高思考强度（模型支持时生效）"),
+        ("max", "最高思考强度（模型支持时生效）"),
+    ]),
+    ("/update", &[
+        ("check", "仅检查是否有新版本，不执行安装"),
+    ]),
+];
+
+/// One row of the `/` menu: a built-in command, a custom command, a skill, or a Level-2 subcommand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Entry {
     Builtin(usize),
     Custom(usize),
+    Skill(usize),
+    Subcommand(usize, usize),
 }
 
-/// Where each candidate ranks: its name matches the query exactly, starts with it,
-/// contains it, matches it as a subsequence, or only its description mentions it.
+/// Where each candidate ranks: exact, prefix, contains, subsequence fuzzy, description, or typo-tolerant edit distance.
 #[derive(Default)]
 struct Ranks {
     exact: Vec<Entry>,
@@ -527,6 +644,57 @@ struct Ranks {
     contains: Vec<Entry>,
     fuzzy: Vec<(i32, Entry)>,
     description: Vec<Entry>,
+    typo: Vec<(i32, Entry)>,
+}
+
+/// Optimal String Alignment (Damerau-Levenshtein) edit distance supporting substitutions,
+/// insertions, deletions, and adjacent transpositions (e.g. `plub`->`plug`, `vioce`->`voice`).
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (m, n) = (ac.len(), bc.len());
+    if m == 0 { return n; }
+    if n == 0 { return m; }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate() { row[0] = i; }
+    for j in 0..=n { dp[0][j] = j; }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[m][n]
+}
+
+/// Scores typo similarity against both the full command name and its matching-length prefix
+/// so `/plub` (distance 1 from `plug` in `plugins`) ranks `/plugins` #1 immediately!
+fn typo_score(query: &str, candidate: &str) -> Option<i32> {
+    let qlen = query.chars().count();
+    let clen = candidate.chars().count();
+    if qlen < 3 || clen < 2 || !query.is_ascii() {
+        return None;
+    }
+    let max_dist = if qlen <= 4 { 1 } else { 2 };
+    let full_d = damerau_levenshtein(query, candidate);
+    let pref_len = qlen.min(clen);
+    let cand_pref: String = candidate.chars().take(pref_len).collect();
+    let pref_d = damerau_levenshtein(query, &cand_pref);
+    let best_d = full_d.min(pref_d);
+    if best_d > max_dist {
+        return None;
+    }
+    if qlen <= 4 && query.chars().next() != candidate.chars().next() {
+        return None;
+    }
+    let prefix_bonus = if pref_d <= 1 && clen >= qlen { 15 } else { 0 };
+    Some(100 - (best_d as i32) * 30 + prefix_bonus - (clen.abs_diff(qlen) as i32))
 }
 
 fn subsequence_score(query: &str, candidate: &str) -> Option<i32> {
@@ -567,7 +735,14 @@ impl Ranks {
             self.contains.push(entry);
         } else if let Some(score) = subsequence_score(query, short) {
             self.fuzzy.push((score, entry));
-        } else if description.to_lowercase().contains(query) { self.description.push(entry); }
+        } else if description.to_lowercase().contains(query) {
+            self.description.push(entry);
+        } else if let Some(mut score) = typo_score(query, short) {
+            if description.contains("别名") || description.to_ascii_lowercase().contains("alias") {
+                score -= 3;
+            }
+            self.typo.push((score, entry));
+        }
     }
 
     fn is_named(&self) -> bool {
@@ -601,7 +776,7 @@ impl State {
 
     /// The one resolver behind every `/` dispatch: the built-in table with its aliases
     /// first, then the catalog's custom commands by name, then its skills by directory
-    /// name. A snapshot offers its five built-ins only.
+    /// name or by the `name` in their frontmatter. A snapshot offers its five built-ins only.
     fn resolve<'c, 'a>(&'c self, text: &'a str) -> Resolved<'c, 'a> {
         if let Some((command, argument)) = self.parse(text) {
             return Resolved::Builtin(command, argument);
@@ -610,10 +785,16 @@ impl State {
         if !self.snapshot
             && let Some(stem) = name.strip_prefix('/')
         {
+            if let Some(encoded) = stem.strip_prefix("@skill/")
+                && let Some(location) = hex_decode(encoded)
+                && let Some(skill) = self.catalog.skills.iter().find(|skill| skill.location == location)
+            {
+                return Resolved::Skill(skill, argument);
+            }
             if let Some(custom) = self.catalog.custom.iter().find(|custom| custom.name == stem) {
                 return Resolved::Custom(custom, argument);
             }
-            if let Some(skill) = self.catalog.skills.iter().find(|skill| skill.dir == stem) {
+            if let Some(skill) = self.catalog.skill(stem) {
                 return Resolved::Skill(skill, argument);
             }
         }
@@ -623,8 +804,62 @@ impl State {
     /// The soft reply to a name that resolved to nothing.
     fn unknown(&self, name: &str) -> String { unknown(name, self.commands(), &self.catalog) }
 
+    /// Rereads the commands and skills of `root`, so a skill installed while the session
+    /// runs answers without `/reload`. Only a submitted line or the opening of the `/`
+    /// menu reaches this, never a keystroke; a snapshot stays as it is.
+    fn reread(&mut self, root: &Path, tools: Option<&crate::tools::Tools>) {
+        if !self.snapshot {
+            self.catalog = Catalog::load(root, tools);
+        }
+    }
+
+    /// Rereads when `text` is a `/name` nothing knows.
+    fn reread_if_unknown(&mut self, text: &str, root: &Path, tools: Option<&crate::tools::Tools>) {
+        if matches!(self.resolve(text), Resolved::Unknown(_)) {
+            self.reread(root, tools);
+        }
+    }
+
+    /// Rereads when the draft just became a `/` line, which is what opens the `/` menu:
+    /// a `/` typed, pasted, recalled from history, or filled in by a picker. Once per
+    /// opening, so the menu lists a skill installed since the last reread and no
+    /// keystroke reads the disk.
+    fn reread_on_slash_open(&mut self, was_slash: bool, root: &Path, tools: Option<&crate::tools::Tools>) {
+        if !was_slash && self.draft.starts_with('/') {
+            self.reread(root, tools);
+        }
+    }
+
     fn commands(&self) -> &'static [(Command, &'static str, &'static str)] {
         if self.snapshot { &COMMANDS[..5] } else { COMMANDS }
+    }
+
+    /// The skills the `/` menu may list, each with the one word that reaches it, in
+    /// catalog order: project skills first. A snapshot lists none.
+    fn skill_entries(&self) -> impl Iterator<Item = (usize, &'_ str)> {
+        (0..self.catalog.skills.len()).filter_map(|index| Some((index, self.skill_word(index)?)))
+    }
+
+    /// The word `/word` that reaches skill `index`: its frontmatter `name`, the one the
+    /// `/skills` picker lists, or else its directory when the name has whitespace in it or
+    /// belongs to a built-in command, a custom command, or another skill's directory.
+    /// None when neither reaches this skill, which then stays out of the menu rather than
+    /// taking over a command. A snapshot offers its five built-ins only.
+    fn skill_word(&self, index: usize) -> Option<&str> {
+        let skill = self.catalog.skills.get(index)?;
+        if self.snapshot { return None; }
+        let free = |word: &str| {
+            !word.is_empty()
+                && !word.chars().any(char::is_whitespace)
+                && !self.commands().iter().any(|(_, name, _)| &name[1..] == word)
+                && !self.catalog.custom.iter().any(|custom| custom.name == word)
+        };
+        [skill.name.as_str(), skill.dir.as_str()].into_iter().find(|&word| {
+            free(word)
+                // The word must resolve back to this exact skill, not a directory owner
+                // or another skill that happens to share the name.
+                && self.catalog.skill(word).is_some_and(|found| std::ptr::eq(found, skill))
+        })
     }
 
     fn candidates(&self) -> Vec<Entry> {
@@ -638,25 +873,72 @@ impl State {
             return Vec::new();
         }
         let query = self.draft[1..].to_lowercase();
-        if query.contains(char::is_whitespace) && !self.commands().iter().any(|(_, name, _)| {
-            name.contains(' ') && name[1..].starts_with(&query)
-        }) { return Vec::new(); }
+        if query.contains(char::is_whitespace) {
+            let mut parts = query.splitn(2, char::is_whitespace);
+            let head = format!("/{}", parts.next().unwrap_or(""));
+            let sub_q = parts.next().unwrap_or("").trim_start();
+            if !sub_q.contains(char::is_whitespace)
+                && let Some((tbl_idx, (_, subs))) = SUBCOMMANDS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (cmd, _))| *cmd == head)
+            {
+                let mut ranks = Ranks::default();
+                for (sub_idx, (sub_name, sub_desc)) in subs.iter().enumerate() {
+                    if sub_q.is_empty() {
+                        ranks.prefix.push(Entry::Subcommand(tbl_idx, sub_idx));
+                    } else {
+                        ranks.push(sub_q, &sub_name.to_lowercase(), sub_desc, Entry::Subcommand(tbl_idx, sub_idx));
+                    }
+                }
+                let mut found = ranks.exact;
+                found.extend(ranks.prefix);
+                found.extend(ranks.contains);
+                if !ranks.fuzzy.is_empty() {
+                    ranks.fuzzy.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    found.extend(ranks.fuzzy.into_iter().map(|(_, e)| e));
+                }
+                found.extend(ranks.description);
+                if found.is_empty() && !ranks.typo.is_empty() {
+                    ranks.typo.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    found.extend(ranks.typo.into_iter().take(4).map(|(_, e)| e));
+                }
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            if !self.commands().iter().any(|(_, name, _)| name.contains(' ') && name[1..].starts_with(&query)) {
+                return Vec::new();
+            }
+        }
         let commands = self.commands();
         let visible = |i: usize| !commands.iter().any(|(_, name, _)| name[1..] == self.catalog.custom[i].name);
         if query.is_empty() {
-            return (0..commands.len())
-                .filter(|&i| primary(commands[i].1))
-                .map(Entry::Builtin)
-                .chain((0..self.catalog.custom.len()).filter(|&i| visible(i)).map(Entry::Custom))
-                .collect();
+            let mut found: Vec<Entry> =
+                (0..commands.len()).filter(|&i| primary(commands[i].1)).map(Entry::Builtin).collect();
+            if !self.snapshot {
+                found.extend((0..self.catalog.custom.len()).filter(|&i| visible(i)).map(Entry::Custom));
+                found.extend(self.skill_entries().map(|(index, _)| Entry::Skill(index)));
+            }
+            return found;
         }
         let mut ranks = Ranks::default();
         for (index, (_, name, description)) in commands.iter().enumerate() {
             ranks.push(&query, &name[1..].to_lowercase(), command_description(name, description), Entry::Builtin(index));
         }
-        for (index, custom) in self.catalog.custom.iter().enumerate() {
-            if !visible(index) { continue; }
-            ranks.push(&query, &custom.name.to_lowercase(), &custom.description, Entry::Custom(index));
+        if !self.snapshot {
+            for (index, custom) in self.catalog.custom.iter().enumerate() {
+                if !visible(index) { continue; }
+                ranks.push(&query, &custom.name.to_lowercase(), &custom.description, Entry::Custom(index));
+            }
+            for (index, word) in self.skill_entries() {
+                let skill = &self.catalog.skills[index];
+                ranks.push(&query, &word.to_lowercase(), &skill.description, Entry::Skill(index));
+                // The directory stays a way to find a skill listed under another name.
+                if word != skill.dir {
+                    ranks.push(&query, &skill.dir.to_lowercase(), &skill.description, Entry::Skill(index));
+                }
+            }
         }
         let include_desc = !query.is_ascii() || query.len() >= 3 || ranks.is_named();
         let mut found = ranks.exact;
@@ -667,6 +949,13 @@ impl State {
             found.extend(ranks.fuzzy.into_iter().map(|(_, entry)| entry));
         }
         if include_desc { found.extend(ranks.description); }
+        if found.is_empty() && !ranks.typo.is_empty() {
+            ranks.typo.sort_by_key(|b| std::cmp::Reverse(b.0));
+            found.extend(ranks.typo.into_iter().take(5).map(|(_, entry)| entry));
+        }
+        // A skill matched by its name and its directory keeps its best place only.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|entry| seen.insert(*entry));
         found
     }
 
@@ -675,6 +964,11 @@ impl State {
         match entry {
             Entry::Builtin(index) => self.commands()[index].1.to_owned(),
             Entry::Custom(index) => format!("/{}", self.catalog.custom[index].name),
+            Entry::Skill(index) => format!(
+                "/{}",
+                self.skill_word(index).unwrap_or_else(|| self.catalog.skills[index].dir.as_str())
+            ),
+            Entry::Subcommand(t, s) => format!("{} {}", SUBCOMMANDS[t].0, SUBCOMMANDS[t].1[s].0),
         }
     }
 
@@ -741,7 +1035,7 @@ impl State {
                             Command::Exit | Command::Clear | Command::Help | Command::CopyMode | Command::Connect |
                             Command::Models | Command::Themes | Command::List | Command::Status |
                             Command::Worktrees | Command::Editor | Command::Terminal |
-                            Command::Local("/update" | "/density" | "/verbose" | "/language" | "/skills" | "/voice" | "/desktop")) {
+                            Command::Local("/update" | "/density" | "/verbose" | "/language" | "/skills" | "/voice" | "/desktop" | "/plugins" | "/plugin")) {
                             text.insert_str(0, rule_book::local("[需连接] ", "[live] "));
                         }
                         if self.draft == "/" && !self.snapshot
@@ -754,6 +1048,16 @@ impl State {
                     Entry::Custom(index) => {
                         let custom = &self.catalog.custom[index];
                         (format!("/{}", custom.name), custom.description.clone())
+                    }
+                    Entry::Skill(index) => {
+                        let skill = &self.catalog.skills[index];
+                        let word = self.skill_word(index).unwrap_or_else(|| skill.dir.as_str());
+                        (format!("/{word}"), skill.description.clone())
+                    }
+                    Entry::Subcommand(t, s) => {
+                        let (cmd, subs) = SUBCOMMANDS[t];
+                        let (sub, desc) = subs[s];
+                        (format!("{cmd} {sub}"), desc.to_owned())
                     }
                 })
                 .collect(),
@@ -768,6 +1072,12 @@ impl State {
         self.cursor = self.draft.len();
         self.selected = 0;
         self.history_at = None;
+    }
+}
+
+fn pop_grapheme(text: &mut String) {
+    if let Some((start, _)) = text.grapheme_indices(true).next_back() {
+        text.truncate(start);
     }
 }
 
@@ -803,8 +1113,15 @@ pub(super) fn sanitize_paste(text: &str, multiline: bool) -> String {
                         i += 1;
                     }
                 }
+                // Escape with intermediates: ESC <0x20-0x2F>* then one final 0x30-0x7E,
+                // as ESC ( B selects a character set. Only that final byte is taken, so
+                // a cut-off sequence swallows neither the text nor the newline after it.
+                0x20..=0x2f => {
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) { i += 1; }
+                    if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) { i += 1; }
+                }
                 // 2-byte escape sequence
-                0x20..=0x7e => { i += 1; }
+                0x30..=0x7e => { i += 1; }
                 _ => {}
             }
             continue;
@@ -996,6 +1313,24 @@ impl State {
         self.selected = 0;
     }
 
+    /// Appends asynchronous dictation to the draft. An open picker keeps its
+    /// selection and query untouched instead of receiving the transcript.
+    fn insert_voice_completion(&mut self, text: &str) {
+        if self.picker.is_none() {
+            self.insert(text);
+            return;
+        }
+        self.completed = false;
+        self.dismissed = false;
+        self.history_at = None;
+        let clean = sanitize_paste(text, true);
+        let budget = 65_536usize.saturating_sub(self.draft.len());
+        self.paste_overflow = clean.len() > budget;
+        if self.paste_overflow { return; }
+        self.draft.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+    }
+
     /// Drops a closed picker. The help panel leaves its tab and highlighted row
     /// for the next `/help`, whether Esc or Ctrl+C closed it.
     fn close_picker(&mut self, picker: Picker) {
@@ -1084,6 +1419,21 @@ impl State {
         self.cursor = 0;
     }
 
+    /// Records a command chosen from a picker in input history without replacing
+    /// or clearing the draft or moving its cursor.
+    fn remember_command(&mut self, command: &str) {
+        if !command.is_empty() && self.history.last().map(String::as_str) != Some(command) {
+            self.history.push(command.to_owned());
+            let mut bytes = 0;
+            let keep = self.history.iter().rev().take(256).take_while(|entry| {
+                bytes += entry.len();
+                bytes <= 2 * 1024 * 1024
+            }).count().max(1);
+            self.history.drain(..self.history.len() - keep);
+        }
+        self.history_at = None;
+    }
+
     fn complete(&mut self, position: usize) { self.complete_slash(position, true); }
 
     fn complete_slash(&mut self, position: usize, append_space: bool) {
@@ -1095,6 +1445,10 @@ impl State {
                         && let Entry::Builtin(index) = entry
                         && command_takes_arg(self.commands()[index].0)
                     {
+                        draft.push(' ');
+                    }
+                    // A skill takes a task, the way `/skills` fills the line with room for one.
+                    if matches!(entry, Entry::Skill(_)) {
                         draft.push(' ');
                     }
                     self.draft = draft;
@@ -1270,7 +1624,7 @@ impl State {
                 {
                     input.push(c)
                 }
-                KeyCode::Backspace => { input.pop(); }
+                KeyCode::Backspace => pop_grapheme(input),
                 KeyCode::Enter if !input.trim().is_empty() => {
                     let typed = input.trim().to_owned();
                     self.question_input = None;
@@ -1410,16 +1764,36 @@ impl State {
                 KeyCode::Enter if !reading => {
                     if let Some(choice) = picker.chosen(self.selected).cloned() {
                         if picker.kind == Pick::Skill {
-                            self.fill_draft(format!("/{} ", choice.label));
+                            let index = self.catalog.skills.iter().position(|skill| skill.name == choice.label);
+                            let draft = match index {
+                                Some(index) => match self.skill_word(index) {
+                                    Some(word) => format!("/{word} "),
+                                    None => format!("{} ", skill_ref(&self.catalog.skills[index].location)),
+                                },
+                                None => format!("/{} ", choice.label),
+                            };
+                            self.fill_draft(draft);
                             return Action::None;
+                        }
+                        if picker.kind == Pick::Plugins {
+                            if let Some(skill) = choice.key.strip_prefix("skill:") {
+                                self.fill_draft(format!("/{skill} "));
+                                return Action::None;
+                            }
+                            if let Some(cmd) = choice.key.strip_prefix("cmd:") {
+                                self.fill_draft(format!("/{cmd} "));
+                                return Action::None;
+                            }
+                            let text = choice.key.clone();
+                            self.remember_command(&text);
+                            self.selected = 0;
+                            return Action::Preview(text);
                         }
                         if picker.kind == Pick::Profile {
                             self.pick_effort_after_model = true;
                         }
                         let text = picker.command(&choice.key);
-                        self.draft.clone_from(&text);
-                        self.remember();
-                        self.draft.clear();
+                        self.remember_command(&text);
                         self.selected = 0;
                         return Action::Preview(text);
                     }
@@ -1448,7 +1822,7 @@ impl State {
                     self.selected = ((self.selected / size + step) % pages) * size;
                 }
                 KeyCode::Backspace if picker.filters_typing() => {
-                    picker.query.pop();
+                    pop_grapheme(&mut picker.query);
                     self.selected = 0;
                 }
                 KeyCode::Char(c)
@@ -1489,7 +1863,7 @@ impl State {
                 }
                 KeyCode::Down => s.index = s.index.saturating_sub(1),
                 KeyCode::Backspace => {
-                    s.query.pop();
+                    pop_grapheme(&mut s.query);
                     s.index = 0;
                 }
                 KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -1599,11 +1973,13 @@ impl State {
                 }
                 self.selected = 0;
                 self.completed = false;
+                self.menu_navigated = false;
                 self.dismissed = false;
             }
             KeyCode::Delete => {
                 self.selected = 0;
                 self.completed = false;
+                self.menu_navigated = false;
                 self.dismissed = false;
                 if let Some(c) = self.draft[self.cursor..].graphemes(true).next() {
                     self.draft.drain(self.cursor..self.cursor + c.len());
@@ -1634,29 +2010,67 @@ impl State {
             KeyCode::Up | KeyCode::Down if visible_count > 0 => {
                 self.selected =
                     (self.selected + if key.code == KeyCode::Up { visible_count - 1 } else { 1 }) % visible_count;
+                self.menu_navigated = true;
             }
             KeyCode::Tab if visible.is_none() && !self.candidates().is_empty() => {
                 self.dismissed = false;
                 self.completed = false;
                 self.selected = 0;
+                self.menu_navigated = false;
+            }
+            // Shift+Enter edits the draft, even with a highlighted completion.
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.insert("\n");
+                self.menu_navigated = false;
+                self.dismissed = true;
             }
             KeyCode::Tab | KeyCode::Enter if visible_count > 0 => {
+                let draft_has_space = self.draft.contains(char::is_whitespace);
+                let selected_entry = self.candidates().get(self.selected).copied();
                 let needs_arg = matches!(visible, Some(Menu::Slash))
-                    && self.candidates().get(self.selected).is_some_and(|entry| {
-                        matches!(entry, Entry::Builtin(index) if command_requires_arg(self.commands()[*index].0))
+                    && selected_entry.is_some_and(|entry| match entry {
+                        Entry::Builtin(index) => command_requires_arg(self.commands()[index].0),
+                        Entry::Subcommand(tbl, sub) => SUBCOMMANDS[tbl].1[sub].0.ends_with(' '),
+                        _ => false,
                     });
+                // If the user already typed a space (e.g. `/permissions mode` or `/permissions mode auto`)
+                // and did NOT explicitly navigate the Level-2 dropdown, Enter submits their typed command
+                // directly instead of hijacking it to a suggested subcommand (Tab completes suggestions).
+                if matches!(visible, Some(Menu::Slash))
+                    && key.code == KeyCode::Enter
+                    && draft_has_space
+                    && !self.menu_navigated
+                    && !selected_entry.is_some_and(|e| self.name(e) == self.draft)
+                {
+                    self.remember();
+                    self.selected = 0;
+                    self.completed = false;
+                    self.menu_navigated = false;
+                    return Action::Preview(std::mem::take(&mut self.draft));
+                }
                 let confirmed =
                     match &visible {
-                        Some(Menu::Slash) if key.code == KeyCode::Enter && !needs_arg => self
-                            .candidates()
-                            .get(self.selected)
-                            .copied()
+                        Some(Menu::Slash) if key.code == KeyCode::Enter && !needs_arg => selected_entry
                             .and_then(|entry| {
+                                // A skill answers to its directory as well as to its name:
+                                // either spelling typed in full is submitted as typed.
+                                if let Entry::Skill(index) = entry
+                                    && matches!(self.resolve(&self.draft), Resolved::Skill(skill, "")
+                                        if std::ptr::eq(skill, &self.catalog.skills[index]))
+                                {
+                                    return Some(Action::Preview(self.draft.clone()));
+                                }
                                 let name = self.name(entry);
-                                (name == self.draft).then_some(match entry {
+                                // A unique read-only extension panel may appear twice under its
+                                // singular/plural aliases. Never auto-run a fuzzy action or skill.
+                                let panel_only = name == "/plugins" && !draft_has_space
+                                    && self.candidates().iter().all(|candidate| matches!(candidate,
+                                        Entry::Builtin(i) if matches!(self.commands()[*i].0,
+                                            Command::Local("/plugins" | "/plugin"))));
+                                (name == self.draft || panel_only).then_some(match entry {
                                     Entry::Builtin(_) if name.contains(' ') || name == "/verbose" => Action::Preview(name),
                                     Entry::Builtin(index) => Action::Run(self.commands()[index].0),
-                                    Entry::Custom(_) => Action::Preview(name),
+                                    Entry::Custom(_) | Entry::Skill(_) | Entry::Subcommand(_, _) => Action::Preview(name),
                                 })
                             }),
                         Some(Menu::Mention { query, .. }) if key.code == KeyCode::Enter => {
@@ -1672,9 +2086,24 @@ impl State {
                     self.draft.clear();
                     self.selected = 0;
                     self.completed = false;
+                    self.menu_navigated = false;
                     return action;
                 }
+                self.menu_navigated = false;
                 self.complete_slash(self.selected, key.code == KeyCode::Tab || needs_arg);
+            }
+            KeyCode::Up | KeyCode::Down if self.draft.contains('\n') && self.history_at.is_none() => {
+                let start = self.draft[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+                let col = self.draft[start..self.cursor].width();
+                let dest = if key.code == KeyCode::Up {
+                    start.checked_sub(1).map(|end| self.draft[..end].rfind('\n').map_or(0, |i| i + 1))
+                } else {
+                    self.draft[self.cursor..].find('\n').map(|i| self.cursor + i + 1)
+                };
+                if let Some(line) = dest {
+                    let text = self.draft[line..].split('\n').next().unwrap_or_default();
+                    self.cursor = line + plain_byte_at_visual_col(text, usize::MAX, 0, col);
+                }
             }
             KeyCode::Up | KeyCode::Down if !self.history.is_empty() => {
                 if key.code == KeyCode::Up {
@@ -1687,11 +2116,11 @@ impl State {
                 self.cursor = self.draft.len();
                 self.completed = false;
             }
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.insert("\n"),
             KeyCode::Enter => {
                 let was_completed = self.completed;
                 self.selected = 0;
                 self.completed = false;
+                self.menu_navigated = false;
                 if let Some((command, argument)) = self.parse(&self.draft)
                     && argument.is_empty()
                 {
@@ -1724,6 +2153,7 @@ impl State {
                 }
                 self.selected = 0;
                 self.completed = false;
+                self.menu_navigated = false;
                 self.dismissed = false;
             }
             _ => (),
@@ -1838,7 +2268,8 @@ struct Running {
 }
 
 struct BackgroundRun {
-    running: Running,
+    // None holds only unstarted jobs until their session returns to the foreground.
+    running: Option<Running>,
     queue: std::collections::VecDeque<Job>,
     pending_approval: Option<crate::engine::Approval>,
     pending_question: Option<crate::engine::Question>,
@@ -1921,10 +2352,15 @@ fn cancel_for_session_switch<W: Write>(
     Ok(())
 }
 
-/// Parks a running turn for a session switch, or cancels it when it cannot be parked (a
-/// remote turn, or no session of its own to park under). `Some(notice)` comes back when
-/// the turn went on in the background: the line to show on the new page, so the user
-/// knows where the old session went and how to return to it.
+// Check before creating a new session or fork so a blocked switch leaves no empty session.
+fn check_queue_switch(chat: &crate::Chat, queue: &std::collections::VecDeque<Job>, peer: &SessionPeer) -> Result<()> {
+    if !queue.is_empty() && (peer.remote_busy() || chat.id.is_none()) {
+        return Err("仍有排队任务，暂时无法切换会话，请等待队列处理完毕".into());
+    }
+    Ok(())
+}
+
+/// Park local work under its original session; only an active turn continues in the background.
 #[allow(clippy::too_many_arguments)]
 fn park_for_session_switch<W: Write>(
     out: &mut Screen<W>,
@@ -1940,7 +2376,7 @@ fn park_for_session_switch<W: Write>(
         cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
         return Ok(None);
     }
-    if let (Some(old_id), Some(active)) = (chat.id.clone(), running.take()) {
+    if let Some(old_id) = chat.id.clone() && (running.is_some() || !queue.is_empty()) {
         reply.finish(out)?;
         state.status.clear();
         let pending_approval = state.clear_approval();
@@ -1952,11 +2388,16 @@ fn park_for_session_switch<W: Write>(
             broker.publish(crate::broker::WireEvent::TurnDone);
         }
         let short: String = old_id.chars().take(8).collect();
+        let notice = if running.is_some() {
+            format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")
+        } else {
+            format!("原会话 {short} 保留 {} 项排队任务，输入 /resume {short} 继续", old_queue.len())
+        };
         background_runs.insert(
             old_id,
-            BackgroundRun { running: active, queue: old_queue, pending_approval, pending_question, notified_wait: false },
+            BackgroundRun { running: running.take(), queue: old_queue, pending_approval, pending_question, notified_wait: false },
         );
-        return Ok(Some(format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")));
+        return Ok(Some(notice));
     }
     if running.is_some() || !queue.is_empty() {
         cancel_for_session_switch(out, chat, running, queue, reply, state, peer)?;
@@ -1969,16 +2410,16 @@ fn poll_background_runs<W: Write>(
     chat: &crate::Chat,
     background_runs: &mut std::collections::HashMap<String, BackgroundRun>,
 ) -> Result<bool> {
-    let mut finished_ids = Vec::new();
     let mut changed = false;
     for (id, bg) in background_runs.iter_mut() {
+        let Some(active) = bg.running.as_mut() else { continue; };
         let short: String = id.chars().take(8).collect();
         for _ in 0..256 {
-            if bg.running.events.try_recv().is_err() { break; }
+            if active.events.try_recv().is_err() { break; }
         }
-        while bg.running.notices.try_recv().is_ok() {}
+        while active.notices.try_recv().is_ok() {}
         if bg.pending_approval.is_none()
-            && let Ok(approval) = bg.running.approvals.try_recv()
+            && let Ok(approval) = active.approvals.try_recv()
         {
             bg.pending_approval = Some(approval);
             if !bg.notified_wait {
@@ -1988,7 +2429,7 @@ fn poll_background_runs<W: Write>(
             }
         }
         if bg.pending_question.is_none()
-            && let Ok(question) = bg.running.questions.try_recv()
+            && let Ok(question) = active.questions.try_recv()
         {
             bg.pending_question = Some(question);
             if !bg.notified_wait {
@@ -1997,21 +2438,24 @@ fn poll_background_runs<W: Write>(
                 changed = true;
             }
         }
-        if bg.running.task.is_finished() && bg.running.events.is_empty() {
-            finished_ids.push(id.clone());
-        }
-    }
-    for id in finished_ids {
-        if let Some(mut bg) = background_runs.remove(&id) {
-            let short: String = id.chars().take(8).collect();
-            match chat.runtime.block_on(&mut bg.running.task) {
+        if active.task.is_finished() && active.events.is_empty() {
+            let result = chat.runtime.block_on(&mut active.task);
+            bg.running = None;
+            bg.pending_approval = None;
+            bg.pending_question = None;
+            match result {
+                Ok(Ok(())) if !bg.queue.is_empty() => (),
                 Ok(Ok(())) => { line(out, &format!("后台会话 {short} 已完成（/resume {short} 查看）"))?; }
                 Ok(Err(error)) => { failure(out, &format!("后台会话 {short} 失败：{error}"))?; }
                 Err(error) => { failure(out, &format!("后台会话 {short} 异常：{error}"))?; }
             }
+            if !bg.queue.is_empty() {
+                line(out, &format!("后台会话 {short} 仍有 {} 项排队任务，输入 /resume {short} 继续", bg.queue.len()))?;
+            }
             changed = true;
         }
     }
+    background_runs.retain(|_, bg| bg.running.is_some() || !bg.queue.is_empty());
     Ok(changed)
 }
 
@@ -2046,6 +2490,7 @@ fn resume_session<W: Write>(
         line(out, &format!("当前已在会话：{}", safe(&id)))?;
         return Ok(());
     }
+    check_queue_switch(chat, queue, peer)?;
     let messages = chat.runtime.block_on(chat.store.load(&id))?;
     // The load succeeded: from here on the switch happens. A running turn is parked
     // under the session it belongs to, while that is still the current one.
@@ -2054,7 +2499,7 @@ fn resume_session<W: Write>(
     } else {
         None
     };
-    chat.switch_session(Some(id.clone()));
+    chat.switch_after_park(Some(id.clone()), parked.is_some());
     reset_session_page(out, state, chat)?;
     if messages.is_empty() {
         line(out, crate::t!("该会话暂无历史消息（已切入，下一条消息将在此会话继续）"))?;
@@ -2063,14 +2508,18 @@ fn resume_session<W: Write>(
     }
     state.restore_checklist(chat, &messages);
     if let Some(bg) = background_runs.remove(&id) {
-        *running = Some(bg.running);
+        *running = bg.running;
         *queue = bg.queue;
         if let Some(approval) = bg.pending_approval { state.open_approval(approval); }
         if let Some(question) = bg.pending_question {
             state.question_checked = vec![false; question.options.len()];
             state.question = Some(question);
         }
-        line(out, &format!("已切回运行中会话：{}（后台任务仍在继续 · {} 条消息）", safe(&id), messages.len()))?;
+        if running.is_some() {
+            line(out, &format!("已切回运行中会话：{}（后台任务仍在继续 · {} 条消息）", safe(&id), messages.len()))?;
+        } else {
+            line(out, &format!("已切回会话：{}（继续 {} 项排队任务）", safe(&id), queue.len()))?;
+        }
     } else if !title.is_empty() {
         line(out, &format!("{} · {}（{} 条消息）", crate::t!("已恢复：{}", safe(&id)), clip(&title, 40), messages.len()))?;
     } else {
@@ -2099,6 +2548,7 @@ fn fork_session<W: Write>(
     peer: &mut SessionPeer,
 ) -> Result<()> {
     let source = chat.id.clone().ok_or_else(|| crate::t!("尚无当前会话"))?;
+    check_queue_switch(chat, queue, peer)?;
     let forked = chat
         .runtime
         .block_on(chat.store.fork(&source, if argument.is_empty() { crate::t!("会话分支") } else { argument }))?;
@@ -2108,7 +2558,7 @@ fn fork_session<W: Write>(
     } else {
         None
     };
-    chat.switch_session(Some(forked.clone()));
+    chat.switch_after_park(Some(forked.clone()), parked.is_some());
     reset_session_page(out, state, chat)?;
     show_messages(out, &replay)?;
     state.restore_checklist(chat, &replay);
@@ -2132,29 +2582,106 @@ fn new_session<W: Write>(
     state: &mut State,
     peer: &mut SessionPeer,
 ) -> Result<()> {
+    check_queue_switch(chat, queue, peer)?;
     let id = chat.runtime.block_on(chat.store.create(&session_title(argument)))?;
     let parked = if running.is_some() || !queue.is_empty() || peer.remote_busy() {
         park_for_session_switch(out, chat, running, queue, background_runs, reply, state, peer)?
     } else {
         None
     };
-    chat.switch_session(Some(id.clone()));
+    chat.switch_after_park(Some(id.clone()), parked.is_some());
     reset_session_page(out, state, chat)?;
     line(out, &crate::t!("新会话：{}", safe(&id)))?;
     if let Some(notice) = parked { line(out, &notice)?; }
     Ok(())
 }
 
-fn get_or_create_session(chat: &mut crate::Chat, text: &str) -> Result<String> {
+fn get_or_create_session(chat: &mut crate::Chat, schedule: &mut BoundSchedule, text: &str) -> Result<String> {
     if let Some(id) = &chat.id { return Ok(id.clone()); }
     let id = chat.runtime.block_on(chat.store.create(&session_title(text)))?;
+    // Only a first turn materializes an anonymous session; explicit switches never inherit timers.
+    schedule.materialize(&ScheduleScope::of(chat), &id);
     chat.id = Some(id.clone());
     Ok(id)
+}
+
+pub(crate) fn command_busy(command: Command, local: bool, remote: bool) -> bool {
+    local || (remote && command != Command::Local("/diff"))
+}
+
+// A parked queue can only be resumed in its owning workspace. Do not
+// strand it in the old store or silently kill it when changing projects.
+fn workspace_command(
+    out: &mut Screen<impl Write>, state: &mut State, chat: &mut crate::Chat,
+    name: &str, argument: &str, busy: bool,
+    parked: &std::collections::HashMap<String, BackgroundRun>,
+) -> Result<()> {
+    if !parked.is_empty() {
+        return Err("仍有后台会话，请用 /tasks 查看并 /resume 处理后再切换项目".into());
+    }
+    let notice = crate::commands::execute(chat, name, argument, busy)?;
+    reset_session_page(out, state, chat)?;
+    line(out, &notice)?;
+    Ok(())
 }
 
 fn extra(out: &mut Screen<impl Write>, chat: &mut crate::Chat, name: &str, argument: &str, busy: bool) -> Result<()> {
     let text = crate::commands::execute(chat, name, argument, busy)?;
     if !text.is_empty() { line(out, &text)?; }
+    Ok(())
+}
+
+/// Refreshes the session state that depends on workspace trust: the cached
+/// custom-command/skill catalog and the selected agent definition.
+fn refresh_trust_dependents(chat: &mut crate::Chat, state: &mut State) -> Result<()> {
+    state.catalog = Catalog::load(&chat.settings.root, chat.settings.tools.as_ref());
+    crate::commands::refresh_active_agent(chat)
+}
+
+/// Runs `/trust` and refreshes the session state that depends on workspace trust:
+/// the custom-command/skill catalog and the selected workspace agent. A revoke
+/// error still refreshes because the failed policy write may already have
+/// tightened the effective permissions or invalidated the trust file.
+fn handle_trust_command<W: Write>(
+    out: &mut Screen<W>,
+    chat: &mut crate::Chat,
+    state: &mut State,
+    argument: &str,
+    busy: bool,
+) -> Result<()> {
+    let result = extra(out, chat, "/trust", argument, busy);
+    let refresh = if matches!(argument.trim(), "allow" | "on" | "revoke" | "off") {
+        Some(refresh_trust_dependents(chat, state))
+    } else {
+        None
+    };
+    result?;
+    if let Some(Err(error)) = refresh {
+        failure(out, &error.to_string())?;
+    }
+    Ok(())
+}
+
+fn apply_permissions_action<W: Write>(
+    out: &mut Screen<W>,
+    chat: &mut crate::Chat,
+    state: &mut State,
+    permissions: crate::permissions::Permissions,
+    notice: &str,
+    session: bool,
+) -> Result<()> {
+    if let Some(id) = &chat.id { chat.engine.clear_grants(id); }
+    chat.settings.session_policy = session;
+    chat.preset = None;
+    chat.settings.set_permissions(permissions);
+    chat.engine = chat.engine.clone().options(&chat.settings);
+    let refresh = refresh_trust_dependents(chat, state);
+    state.status.clear();
+    state.idle = crate::idle_label(Some(chat));
+    line(out, notice)?;
+    if let Err(error) = refresh {
+        failure(out, &error.to_string())?;
+    }
     Ok(())
 }
 
@@ -2206,6 +2733,21 @@ fn skill_prompt(name: &str, _path: &str, argument: &str) -> String {
     }
 }
 
+fn load_skill_exact(tools: &crate::tools::Tools, skill: &crate::context::Skill) -> Option<String> {
+    if skill.is_builtin() {
+        return crate::context::load_skill(tools, &skill.dir).ok();
+    }
+    let path = Path::new(&skill.location);
+    let file = if path.is_absolute() {
+        crate::platform::open_absolute(path).ok()?
+    } else {
+        tools.open(&skill.location).ok()??
+    };
+    let (bytes, over) = crate::tools::read_up_to(&file, 1024 * 1024).ok()?;
+    if over { return None; }
+    String::from_utf8(bytes).ok()
+}
+
 fn expand_skill_turn(chat: &crate::Chat, skill: &crate::context::Skill, argument: &str) -> String {
     let tools = chat
         .settings
@@ -2218,14 +2760,14 @@ fn expand_skill_turn(chat: &crate::Chat, skill: &crate::context::Skill, argument
     } else {
         arg.to_owned()
     };
-    match crate::context::load_skill(&tools, &skill.name) {
-        Ok(body) => format!(
+    match load_skill_exact(&tools, skill) {
+        Some(body) => format!(
             "[Skill: {}]\n{}\n\n{}",
             skill.name,
             body.trim(),
             task_line
         ),
-        Err(_) => format!("/{} {}", skill.name, task_line),
+        None => format!("/{} {}", skill.name, task_line),
     }
 }
 
@@ -2319,7 +2861,7 @@ fn cancel_turn(
             line(out, msg)?;
         }
     }
-    peer.finish_turn(state);
+    peer.finish_turn(state, Vec::new());
     Ok(())
 }
 
@@ -2337,12 +2879,15 @@ impl SessionPeer {
         failure(out, &text)
     }
 
-    fn finish_turn(&mut self, state: &mut State) {
+    fn finish_turn(&mut self, state: &mut State, mut history: Vec<crate::engine::Snapshot>) {
         if let Self::Host { broker, pending_approval_id, pending_question_id } = self {
             *pending_approval_id = None;
             *pending_question_id = None;
             broker.publish(crate::broker::WireEvent::TurnDone);
         }
+        history.retain(|agent| agent.status != "running");
+        state.board = board::Board::default();
+        state.board.update(history);
         state.status.clear();
         state.turn_active = false;
         state.task_steps.clear();
@@ -2383,7 +2928,8 @@ fn sync_session_peer(
             client,
             pending_approval_id: None,
             pending_question_id: None,
-            remote_busy: false,
+            // Wait for the host's initial state snapshot before allowing idle-only edits.
+            remote_busy: true,
             remote_status: String::new(),
         };
         line(out, "已连接到活跃会话（多终端实时同步中）")?;
@@ -2408,6 +2954,7 @@ fn enqueue(
     out: &mut Screen<impl Write>,
     state: &mut State,
     chat: &mut crate::Chat,
+    schedule: &mut BoundSchedule,
     queue: &mut std::collections::VecDeque<Job>,
     peer: &mut SessionPeer,
     text: String,
@@ -2427,7 +2974,7 @@ fn enqueue(
         return Ok(());
     }
     let prompt_copy = text.clone();
-    queue_job(out, chat, queue, text, |id, prompt| Job::Turn { id, prompt })?;
+    queue_job(out, chat, schedule, queue, text, |id, prompt| Job::Turn { id, prompt })?;
     sync_session_peer(peer, chat.id.as_deref(), &chat.runtime, out)?;
     if let SessionPeer::Host { broker, .. } = peer {
         broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
@@ -2440,11 +2987,12 @@ fn enqueue(
 fn queue_job(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
+    schedule: &mut BoundSchedule,
     queue: &mut std::collections::VecDeque<Job>,
     text: String,
     job: impl FnOnce(String, String) -> Job,
 ) -> Result<()> {
-    let id = get_or_create_session(chat, &text)?;
+    let id = get_or_create_session(chat, schedule, &text)?;
     user_line(out, &text)?;
     // The engine already holds the `-f` files for this turn; a later rebuild
     // (`/models`, `/connect`, `/cd`) must not attach them a second time.
@@ -2459,6 +3007,7 @@ fn queue_job(
 fn swarm(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
+    schedule: &mut BoundSchedule,
     queue: &mut std::collections::VecDeque<Job>,
     argument: &str,
 ) -> Result<()> {
@@ -2470,7 +3019,7 @@ fn swarm(
         std::borrow::Cow::Borrowed(trimmed)
     };
     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
-    let id = get_or_create_session(chat, &task)?;
+    let id = get_or_create_session(chat, schedule, &task)?;
     user_line(out, &crate::t!("协作：{task}", task = task))?;
     chat.settings.files.clear();
     queue.push_back(Job::Swarm { id, prompt: crate::commands::swarm_prompt(&task) });
@@ -2494,13 +3043,8 @@ fn parse_boost_args(argument: &str) -> Result<(Option<crate::Effort>, &str)> {
                 None => (rest.trim(), ""),
             }
         };
-        let effort = match val.to_ascii_lowercase().as_str() {
-            "none" | "off" => crate::Effort::None,
-            "low" => crate::Effort::Low,
-            "medium" => crate::Effort::Medium,
-            "high" => crate::Effort::High,
-            "max" | "xhigh" => crate::Effort::Max,
-            _ => { return Err(crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>").into()); }
+        let Some(effort) = crate::Effort::parse_flexible(val) else {
+            return Err(crate::t!("用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>").into());
         };
         return Ok((Some(effort), task));
     }
@@ -2514,12 +3058,13 @@ fn parse_boost_args(argument: &str) -> Result<(Option<crate::Effort>, &str)> {
 fn boost(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
+    schedule: &mut BoundSchedule,
     queue: &mut std::collections::VecDeque<Job>,
     argument: &str,
 ) -> Result<()> {
     let (explicit_effort, task) = parse_boost_args(argument)?;
     if task.is_empty() {
-        return line(out, crate::t!("用法：/boost [--effort none|low|medium|high|max] <任务>")).map_err(Into::into);
+        return line(out, crate::t!("用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>")).map_err(Into::into);
     }
     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
     let cache_safe = chat.engine.model().supports_cache_safe_effort();
@@ -2534,7 +3079,7 @@ fn boost(
         None
     };
     let prompt = crate::commands::boost_prompt(task);
-    queue_job(out, chat, queue, crate::t!("推进：{task}", task = task), move |id, _| Job::Boost {
+    queue_job(out, chat, schedule, queue, crate::t!("推进：{task}", task = task), move |id, _| Job::Boost {
         id,
         prompt,
         effort: chosen_effort,
@@ -2919,12 +3464,12 @@ fn reset_session_page(
             out.inline_cursor_col = 0;
             out.inline_footer = None;
             out.inline_midline = false;
-            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
             brand(out, state, Some(chat))?;
         } else {
             write!(out, "\x1b[r")?;
-            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-            reserve_prompt(out)?;
+            execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+            set_scroll_bottom(out, out.rows.saturating_sub(FOOTER))?;
             queue!(out, cursor::SavePosition)?;
             brand(out, state, Some(chat))?;
         }
@@ -2940,11 +3485,15 @@ fn idle_status(mut idle: String, sandbox: &str) -> String {
 }
 
 fn verbose_command(out: &mut Screen<impl Write>, verbose: bool) -> io::Result<()> {
+    let replay = verbose && !out.verbose_tools;
     out.verbose_tools = verbose;
     out.density = Density::Rich;
     transcript(out, if verbose { "工具详情：展开" } else { "工具详情：折叠" })?;
-    if verbose {
-        for detail in std::mem::take(&mut out.tool_history) { detail.show(out)?; }
+    if replay {
+        let history = std::mem::take(&mut out.tool_history);
+        let shown = history.iter().try_for_each(|detail| detail.show(out));
+        out.tool_history = history;
+        shown?;
     }
     Ok(())
 }
@@ -3007,7 +3556,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
         )?,
         None => {
             let argument = safe(argument.trim());
-            return Err(crate::t!("未知主题 {}；可选 default · ocean · mono", argument).into());
+            return Err(crate::t!("未知主题 {}；可选 edge · sigil · default · ocean · mono", argument).into());
         }
     }
     Ok(())
@@ -3015,7 +3564,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
 
 fn open_effort_picker(state: &mut State, chat: &crate::Chat) -> bool {
     let model = &chat.settings.model;
-    let spec = crate::model::detect_effort_spec(model.api, &model.name, Some(&model.origin()));
+    let spec = crate::model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.origin()));
     if !spec.is_configurable() {
         return false;
     }
@@ -3197,6 +3746,12 @@ impl BoundSchedule {
         text
     }
 
+    fn materialize(&mut self, previous: &ScheduleScope, id: &str) {
+        for scope in self.scopes.values_mut().chain(self.pending.iter_mut().map(|(_, _, scope)| scope)) {
+            if scope == previous { scope.session_id = Some(id.to_owned()); }
+        }
+    }
+
     fn harvest_fired(&mut self, current: &ScheduleScope) {
         while let Ok(id) = self.inner.fired.try_recv() {
             let scope = self.scopes.remove(&id);
@@ -3216,15 +3771,15 @@ impl BoundSchedule {
         None
     }
 
-    fn cancel_outside(&mut self, current: &ScheduleScope) -> usize {
-        let stale: Vec<u64> = self.scopes.iter().filter(|(_, scope)| *scope != current).map(|(&id, _)| id).collect();
+    fn cancel_except(&mut self, keep: Option<&ScheduleScope>) -> usize {
+        let stale: Vec<u64> = self.scopes.iter().filter(|(_, scope)| Some(*scope) != keep).map(|(&id, _)| id).collect();
         let mut cancelled = 0;
         for id in stale {
             self.scopes.remove(&id);
             if self.inner.cancel(id).is_some() { cancelled += 1; }
         }
         let before = self.pending.len();
-        self.pending.retain(|(_, _, scope)| scope == current);
+        self.pending.retain(|(_, _, scope)| Some(scope) == keep);
         cancelled += before - self.pending.len();
         cancelled
     }
@@ -3307,7 +3862,12 @@ fn connect_and_remember(
     {
         failure(out, &crate::t!("未能保存默认模型记录：{error}", error = error))?;
     }
-    line(out, &message)?;
+    let selected = crate::active_model_label(chat);
+    if selected == chat.engine.model().name {
+        line(out, &message)?;
+    } else {
+        line(out, &crate::t!("已选择 {}，下次发送时使用。", selected))?;
+    }
     if running { line(out, &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"))?; }
     Ok(())
 }
@@ -3346,6 +3906,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut input = windows_input::Input::default();
     let terminate = chat.runtime.block_on(async { crate::platform::terminate() })?;
     let shutdown = chat.runtime.spawn(terminate);
+    #[cfg(unix)]
+    let mut job_control = tty::JobControl::new(&chat.runtime)?;
     let guard = Terminal::enter(mode, color, true)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.collapse_tools = true;
@@ -3387,6 +3949,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut voice_last_preview = std::time::Instant::now();
     let mut voice_live = false;
     let mut voice_tick: usize = 0;
+    let mut voice_install = VoiceInstall::default();
     let mut reply = Reply::default();
     let mut input_changed = true;
     let mut loading_throttle = LoadingThrottle::default();
@@ -3399,6 +3962,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut inline_resize_until: Option<std::time::Instant> = None;
     loop {
         if shutdown.is_finished() { return Err(crate::t!("已终止").into()); }
+        #[cfg(unix)]
+        job_control.tick(&guard, &mut out, &mut state)?;
         sync_session_peer(&mut peer, chat.id.as_deref(), &chat.runtime, &mut out)?;
         let now = std::time::Instant::now();
         let loading = state.connect.as_ref().is_some_and(Connect::discovering)
@@ -3420,7 +3985,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         reply.finish(&mut out)?;
                         if queue.len() < 8 {
                             let prompt_copy = prompt.clone();
-                            queue_job(&mut out, chat, &mut queue, prompt, |id, prompt| {
+                            queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
                                 Job::Turn { id, prompt }
                             })?;
                             broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
@@ -3463,12 +4028,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     }
                     crate::broker::RemoteCommand::SetEffort { effort } => {
                         let spec = crate::model::detect_effort_spec(
-                            chat.settings.model.api,
+                            chat.settings.model.effective_api(),
                             &chat.settings.model.name,
                             Some(&chat.settings.model.origin()),
                         );
                         if spec.is_configurable() {
                             chat.settings.effort = spec.clamp(effort);
+                            chat.settings.model.explicit_off = effort == crate::Effort::None;
                             chat.engine = chat.engine.clone().options(&chat.settings);
                             state.idle = idle_status(crate::idle_label(Some(chat)), &chat.settings.sandbox_status());
                             redraw = true;
@@ -3538,9 +4104,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         failure(&mut out, &text)?;
                     }
                     crate::broker::WireEvent::State { status, queued: _, busy } => {
-                        *remote_busy = busy;
-                        *remote_status = status.clone();
-                        state.status = if busy { status } else { String::new() };
+                        attached_remote_state(&mut out, &mut state, remote_busy, remote_status, status, busy);
                     }
                     crate::broker::WireEvent::ApprovalRequested { id, name, summary, rule, once_only, sandbox_choice } => {
                         *pending_approval_id = Some(id);
@@ -3583,8 +4147,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         reply.finish(&mut out)?;
                     }
                     crate::broker::WireEvent::TurnDone => {
-                        reply.finish(&mut out)?;
+                        attached_turn_done(&mut out, &mut reply)?;
                         *remote_busy = false;
+                        state.board = board::Board::default();
                         state.status.clear();
                         *pending_approval_id = None;
                         *pending_question_id = None;
@@ -3669,7 +4234,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             redraw = true;
         }
-        if running.is_none()
+        if running.is_none() && !peer.is_attached()
             && let Some(job) = queue.pop_front()
         {
             reply.clear_pending_tools();
@@ -3677,6 +4242,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             reply.usage=Default::default();
             let active = start_job(chat, job);
             state.status = active.status_label(queue.len());
+            if let SessionPeer::Host { broker, .. } = &peer {
+                broker.publish(crate::broker::WireEvent::State {
+                    status: state.status.clone(), queued: queue.len(), busy: true,
+                });
+            }
             running = Some(active);
             redraw = true;
         } else if let Some(active) = running.as_mut() {
@@ -3684,7 +4254,21 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             let mut notes = Vec::new();
             while let Ok(notice) = active.notices.try_recv() {
                 match classify(&notice) {
-                    Notice::Line(text) if notes.last() != Some(&text) => { notes.push(text); }
+                    Notice::Line(text) => {
+                        // In interactive color/dock mode, task checklist items live exclusively in
+                        // the ephemeral bottom dock (`task_panel_lines`) — never spam static
+                        // duplicate `☐/◐/☑` blocks into permanent scrollback on every update.
+                        // Preserve `☑ 已保存全局允许规则` / `☑ Global approval saved` notices!
+                        let is_approval_saved = text.contains("已保存全局允许规则")
+                            || text.contains("Global approval saved");
+                        let is_static_task_spam = out.color
+                            && (out.pinned_dock || !out.inline)
+                            && text.starts_with(['☐', '◐', '☑', '⊘'])
+                            && !is_approval_saved;
+                        if !is_static_task_spam && notes.last() != Some(&text) {
+                            notes.push(text);
+                        }
+                    }
                     Notice::Status(status) => active.status = status,
                     _ => (),
                 }
@@ -3782,10 +4366,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 reply.flush_pending_tools(&mut out)?;
                 reply.finish(&mut out)?;
                 let mut active = running.take().unwrap();
-                state.board.update(active.job.agent_snapshots());
+                let mut history = Vec::new();
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
                 match chat.runtime.block_on(&mut active.task) {
                     Ok(Ok(())) => {
+                        history = active.job.agent_snapshots();
                         let spoken_reply = reply.take_spoken();
                         let vcfg = crate::voice::VoiceConfig::load();
                         if vcfg.speak_replies && !spoken_reply.is_empty() {
@@ -3807,7 +4392,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     Ok(Err(error)) => peer.report_error(&mut out, error)?,
                     Err(error) => peer.report_error(&mut out, error.to_string())?,
                 }
-                peer.finish_turn(&mut state);
+                peer.finish_turn(&mut state, history);
                 if !queue.is_empty() {
                     input_changed = true;
                     continue;
@@ -3820,7 +4405,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         // A timer that fired leaves the schedule at once; its prompt waits in `pending`
         // while a picker, an approval, a question, the provider list or the MCP panel
         // is open, or the queue is full, so the draft is never touched for it.
-        let current_scope = ScheduleScope::of(chat);
+        let mut current_scope = ScheduleScope::of(chat);
         schedule.harvest_fired(&current_scope);
         if schedule.has_pending()
             && queue.len() < 8
@@ -3839,7 +4424,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 && let Some((id, prompt)) = schedule.pop_matching(&current_scope)
             {
                 line(&mut out, &crate::t!("定时任务 #{id} 触发", id = id))?;
-                enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?;
+                enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, prompt)?;
+                current_scope = ScheduleScope::of(chat);
             }
             // The queued prompt starts on the next pass.
             input_changed = true;
@@ -3856,8 +4442,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             state.activity.sync_agents(&[]);
         }
         state.activity.sync_background(
-            background_runs.iter().map(|(id, bg)| {
-                (id.as_str(), bg.running.status.as_str(), bg.running.started.elapsed())
+            background_runs.iter().filter_map(|(id, bg)| {
+                let active = bg.running.as_ref()?;
+                Some((id.as_str(), active.status.as_str(), active.started.elapsed()))
             }),
         );
         redraw |= state.activity.prune();
@@ -3972,7 +4559,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     format!(" · 「{tail}」")
                 };
                 state.status = format!(
-                    "🎙 {mode_tag} [{}] {} {secs:.1}s{sub_snip} · Enter/Alt+V 结束 · Esc 取消",
+                    "🎙 {mode_tag} [{}] {} {secs:.1}s{sub_snip} · Enter 结束 · Esc 取消",
                     cfg.lang_badge(),
                     vu
                 );
@@ -4026,21 +4613,14 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             }
                         }
                         None => {
-                            if (cfg.autosend || voice_live) && running.is_none() && !peer.is_attached() {
+                            if voice_completion_autosends(&cfg, voice_live, running.is_some(), peer.is_attached()) {
                                 out.restore()?;
                                 line(&mut out, &format!("{badge} · {}", res.text))?;
-                                enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, res.text)?;
+                                enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, res.text)?;
                                 input_changed = true;
                                 continue;
                             } else {
-                                if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
-                                    state.insert(" ");
-                                }
-                                state.insert(&res.text);
-                                state.ephemeral_hint = Some((
-                                    format!("{badge} · 按 Enter 发送（/voice autosend on 或 /voice live 可免提直发）"),
-                                    std::time::Instant::now(),
-                                ));
+                                apply_live_voice_transcription(&mut state, &res, &badge);
                             }
                         }
                     }
@@ -4058,7 +4638,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             // In continuous `/voice live` mode, immediately re-arm mic once idle!
             if voice_live && voice_rec.is_none() && voice_stt.is_none() && running.is_none() && !peer.is_attached() {
-                if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
+                if voice_capture_ready(&cfg, Some(&chat.engine.model()))
+                    && let Ok(rec) = crate::voice::LiveRecorder::start(&cfg)
+                {
                     voice_tick = 0;
                     voice_partial.clear();
                     voice_rec = Some(rec);
@@ -4078,12 +4660,22 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             && !state.has_modal_or_menu()
         {
             let cfg = crate::voice::VoiceConfig::load();
-            if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
+            if !voice_capture_ready(&cfg, Some(&chat.engine.model())) {
+                voice_live = false;
+            } else if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
                 voice_tick = 0;
                 voice_partial.clear();
                 voice_rec = Some(rec);
                 redraw = true;
             }
+        }
+        if poll_voice_install(&mut out, &mut voice_install, &chat.runtime)? {
+            redraw = true;
+        }
+        // Panel keystrokes can persist changes before an Action is returned.
+        if peer.remote_busy() {
+            state.permissions = None;
+            state.mcp = None;
         }
         state.turn_active = running.is_some() || peer.remote_busy();
         if !state.turn_active && (!state.task_steps.is_empty() || !state.checklist.is_empty()) {
@@ -4140,7 +4732,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         input_changed = false;
         let wait = if running.is_some() {
             8
-        } else if voice_rec.is_some() || voice_stt.is_some() {
+        } else if voice_rec.is_some() || voice_stt.is_some() || voice_install.pending().is_some() {
             40
         } else if state.activity.has_live() {
             100
@@ -4208,14 +4800,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         let scrolled = state.scroll.is_some();
         let highlighted = state.approval_selected;
         let action = match event {
+            // While recording or transcribing, Alt+V / F8 (including OS key-repeat when
+            // held or pressed repeatedly) ONLY keeps the active capture and never
+            // stops/restarts it or opens another recording.
+            Event::Key(key)
+                if (voice_rec.is_some() || voice_stt.is_some())
+                    && voice_record_shortcut(&key) =>
+            {
+                Action::None
+            }
+            // Explicit manual finish is Enter; Esc cancels recording.
             Event::Key(key)
                 if voice_rec.is_some()
                     && key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::F(8))
-                    || (voice_rec.is_some()
-                        && key.kind == KeyEventKind::Press
-                        && matches!(key.code, KeyCode::Char('v' | 'V'))
-                        && key.modifiers.contains(KeyModifiers::ALT)) =>
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter) =>
             {
                 let rec = voice_rec.take().unwrap();
                 if let Some(p) = voice_preview.take() { p.abort(); }
@@ -4251,7 +4849,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             Event::Key(key)
                 if voice_stt.is_some()
                     && key.kind == KeyEventKind::Press
-                    && key.code == KeyCode::Esc =>
+                    && voice_esc_cancels(&state, true, &key) =>
             {
                 if let Some(t) = voice_stt.take() { t.abort(); }
                 if running.is_none() { state.status.clear(); }
@@ -4273,11 +4871,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     && voice_rec.is_none()
                     && voice_stt.is_none()
                     && !state.has_modal_or_menu()
-                    && (key.code == KeyCode::F(8)
-                        || (matches!(key.code, KeyCode::Char('v' | 'V'))
-                            && key.modifiers.contains(KeyModifiers::ALT))) =>
+                    && voice_record_shortcut(&key) =>
             {
-                Action::Preview("/voice".into())
+                Action::Preview("/voice record".into())
             }
             Event::Key(key) if key.code == KeyCode::Char('o')
                 && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4361,7 +4957,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         state.question_input.clone(),
                     )
                 });
+                let was_slash = state.draft.starts_with('/');
                 let action = state.key(key);
+                // The `/` menu opens on a `/` typed, recalled from history, or filled in by
+                // a picker: the catalog is reread once for that opening, never per keystroke.
+                state.reread_on_slash_open(was_slash, &chat.settings.root, chat.settings.tools.as_ref());
                 if let Some(id) = state.board.cancel.take()
                     && let Some(active) = &running
                 {
@@ -4388,7 +4988,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             Event::Paste(text) => {
                 if scrolled { state.scroll = None; }
+                // A pasted `/` opens the menu the same way.
+                let was_slash = state.draft.starts_with('/');
                 state.insert(&text);
+                state.reread_on_slash_open(was_slash, &chat.settings.root, chat.settings.tools.as_ref());
                 Action::None
             }
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -4400,17 +5003,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     click_completion(&mut state, mouse.column, mouse.row)?;
                 } else if !out.inline && state.scrollable {
                     let (_, rows) = terminal::size().unwrap_or((out.width as u16, out.rows));
-                    let avail = usize::from(rows.saturating_sub(FOOTER));
-                    if usize::from(mouse.row) < avail {
-                        let top = state.scroll.unwrap_or_else(|| transcript_rows(&out).saturating_sub(avail));
-                        if let Some(anchor) = screen_pos_to_anchor(&out, top, mouse.column, mouse.row) {
-                            state.selection = Some(Selection { start: anchor, end: anchor, dragging: true });
-                            state.scroll = Some(top);
-                            state.scroll_anchor = viewport_top_anchor(&out, top);
-                            out.held = true;
-                            draw_scroll_with_selection(&mut out, top, rows, state.selection)?;
-                        }
-                    }
+                    begin_mouse_selection(&mut out, &mut state, rows, mouse.column, mouse.row)?;
                 } else { click_completion(&mut state, mouse.column, mouse.row)?; }
                 Action::None
             }
@@ -4499,9 +5092,24 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         if matches!(action, Action::None) { continue; }
         close_menu(&mut out, &mut state)?;
         out.restore()?;
-        reply.finish(&mut out)?;
+        let status = matches!(action, Action::Run(Command::Status))
+            || matches!(&action, Action::Preview(text) if matches!(state.parse(text), Some((Command::Status, _))));
+        if status && (reply.started || !reply.thought_text.is_empty()) {
+            // Status is out-of-band: separate its output without closing an open Markdown fence
+            // or flushing a thought that has not received its Thought event yet.
+            if reply.started && (!reply.edge.is_empty() || !reply.newline) {
+                transcript(&mut out, &reply.edge)?;
+                reply.edge.clear();
+                reply.newline = true;
+            }
+        } else {
+            reply.finish(&mut out)?;
+        }
         let mut exiting = false;
         let busy = running.is_some() || !queue.is_empty();
+        // Timer and voice submissions can create a session between key events.
+        let action_scope = ScheduleScope::of(chat);
+        let mut reset_workspace = false;
         let result: Result<()> = (|| {
             match action {
                 Action::InstallUpdate => {
@@ -4557,7 +5165,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     return Ok(());
                 }
                 Action::CycleMode => {
-                    if busy { return Ok(()); }
+                    if busy || peer.remote_busy() { return Ok(()); }
                     chat.settings.select_execution(next_mode(chat.settings.execution));
                     chat.engine = chat.engine.clone().options(&chat.settings);
                     state.status.clear();
@@ -4566,14 +5174,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     return Ok(());
                 }
                 Action::Permissions(permissions, notice, session) => {
-                    if let Some(id) = &chat.id { chat.engine.clear_grants(id); }
-                    chat.settings.session_policy = session;
-                    chat.preset = None;
-                    chat.settings.set_permissions(permissions);
-                    chat.engine = chat.engine.clone().options(&chat.settings);
-                    state.status.clear();
-                    state.idle = crate::idle_label(Some(chat));
-                    line(&mut out, &notice)?;
+                    if peer.remote_busy() {
+                        return Err(crate::t!("请等待队列完成后再切换").into());
+                    }
+                    apply_permissions_action(&mut out, chat, &mut state, permissions, &notice, session)?;
                     return Ok(());
                 }
                 Action::CheatSheet => {
@@ -4594,7 +5198,11 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             let (command, argument) = match action {
                 Action::Run(command) => (Some(command), String::new()),
-                Action::Preview(text) if text.starts_with('/') => match state.resolve(&text) {
+                Action::Preview(text) if text.starts_with('/') => {
+                    // A skill or command installed while the session runs answers without
+                    // `/reload`: a name nothing knows rereads the catalog once, here on submission.
+                    state.reread_if_unknown(&text, &chat.settings.root, chat.settings.tools.as_ref());
+                    match state.resolve(&text) {
                     Resolved::Builtin(command, argument) => (Some(command), argument.to_owned()),
                     Resolved::Custom(custom, argument) => {
                         // `/name args` sends the expanded body at once; `/name` only fills
@@ -4602,15 +5210,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let prompt = custom.prompt(argument);
                         if argument.is_empty() {
                             state.fill_draft(prompt);
-                        } else { enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, prompt)?; }
+                        } else { enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, prompt)?; }
                         return Ok(());
                     }
                     Resolved::Skill(skill, argument) => {
-                        if argument.is_empty() {
-                            state.fill_draft(format!("/{} ", skill.name));
+                        // `/name` typed in full only prepares the line for the task, as
+                        // `/skills` fills it; the line that kept its space — from Tab, from
+                        // `/skills`, or from that preparation once Enter comes again — runs
+                        // the skill on the workspace as it stands.
+                        if argument.is_empty() && text.trim_end() == text {
+                            let (name, _) = split(&text);
+                            state.fill_draft(format!("{name} "));
                         } else {
                             let body = expand_skill_turn(chat, &skill, argument);
-                            enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, body)?;
+                            enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, body)?;
                         }
                         return Ok(());
                     }
@@ -4619,19 +5232,41 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         line(&mut out, &text)?;
                         return Ok(());
                     }
+                    }
                 },
                 Action::Preview(text) if !text.is_empty() => {
-                    return enqueue(&mut out, &mut state, chat, &mut queue, &mut peer, text);
+                    return enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, text);
                 }
                 _ => return Ok(()),
             };
             let command = command.unwrap();
+            // Reject before dispatch (including settings audit and session parking).
+            let query = command == Command::Local("/agents")
+                && matches!(argument.as_str(), "schedule" | "schedule status" | "model" | "model status");
+            let busy = command_busy(command, busy, peer.remote_busy()) && !query;
+            if peer.remote_busy() && match command {
+                Command::New | Command::Resume | Command::Continue => true,
+                Command::Worktrees => !matches!(argument.as_str(), "" | "list"),
+                Command::Local("/mcps" | "/mcp" | "/fork" | "/remember" | "/forget" | "/export"
+                    | "/workflow" | "/update" | "/plugins" | "/plugin") => true,
+                Command::Local("/mode" | "/trust") => !matches!(argument.as_str(), "" | "status"),
+                Command::Local("/permissions") => !matches!(argument.split_whitespace().collect::<Vec<_>>().as_slice(),
+                    [] | ["check", ..] | ["mode"] | ["global"] | ["global", "status"]),
+                Command::Local("/add-dir" | "/rename") => !argument.is_empty(),
+                _ => false,
+            } {
+                return Err(crate::t!("请等待队列完成后再切换").into());
+            }
             if matches!(command, Command::Status | Command::Local("/tasks")) {
                 let mut text = format!("{} · 后台会话 {}", chat.settings.sandbox_status(), background_runs.len());
                 if !background_runs.is_empty() {
                     for (id, title) in chat.runtime.block_on(chat.store.list())? {
                         if let Some(bg) = background_runs.get(&id) {
-                            text.push_str(&format!("\n/resume {} · {}s · {}", safe(&id), bg.running.started.elapsed().as_secs(), safe(&session_title(&title))));
+                            let status = match &bg.running {
+                                Some(active) => format!("{}s", active.started.elapsed().as_secs()),
+                                None => format!("排队 {}", bg.queue.len()),
+                            };
+                            text.push_str(&format!("\n/resume {} · {} · {}", safe(&id), status, safe(&session_title(&title))));
                         }
                     }
                 }
@@ -4659,7 +5294,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         .as_deref()
                         .map(safe)
                         .unwrap_or_else(|| crate::t!("未创建").into());
-                    let state_text = if running.is_some() {
+                    let state_text = if running.is_some() || peer.remote_busy() {
                         crate::t!("运行中")
                     } else {
                         crate::t!("空闲")
@@ -4700,7 +5335,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     line(&mut out, crate::t!("正在发现 MCP 工具…"))?;
                 }
                 Command::Local("/mcp") => extra(&mut out, chat, "/mcps", &argument, busy)?,
-                Command::Local("/permissions") if argument.is_empty() && color => {
+                Command::Local("/permissions") if argument.is_empty() && color && !peer.remote_busy() => {
                     state.permissions = Some(PermissionPanel::open(chat));
                     state.selected = 0;
                 }
@@ -4809,6 +5444,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         &mut voice_stt,
                         &mut voice_live,
                         &mut voice_tick,
+                        &mut voice_install,
                         running.is_some(),
                         &argument,
                         color,
@@ -4816,6 +5452,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 Command::Local("/desktop") => {
                     handle_desktop_local(&mut out, &argument)?;
+                }
+                Command::Local("/plugins" | "/plugin") if argument.trim().is_empty() && color => {
+                    open_plugins_hub(&mut state, &chat.settings.root, chat.settings.tools.as_ref());
                 }
                 Command::Local("/skills") => {
                     handle_skills_local(
@@ -4865,7 +5504,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 cmd @ (Command::Local("/verbose" | "/density") | Command::Themes) =>
                     display_command(&mut out, &mut state, Some(&*chat), cmd, &argument)?,
-                Command::Local(name) => {extra(&mut out, chat, name, &argument, busy)?;if name=="/thinking"{out.expanded=chat.settings.thinking;}},
+                Command::Local("/trust") => {
+                    handle_trust_command(&mut out, chat, &mut state, &argument, busy)?;
+                }
+                Command::Local(name @ ("/cd" | "/open" | "/project" | "/projects")) if !argument.trim().is_empty() => {
+                    workspace_command(&mut out, &mut state, chat, name, &argument, busy, &background_runs)?;
+                    reset_workspace = true;
+                }
+                Command::Local(name) => {
+                    extra(&mut out, chat, name, &argument, busy)?;
+                    if name == "/thinking" { out.expanded = chat.settings.thinking; }
+                }
                 Command::Timeline => {
                     let id = chat.id.as_deref().ok_or_else(|| crate::t!("尚无当前会话"))?;
                     show_messages(&mut out, &chat.runtime.block_on(chat.store.load(id))?)?;
@@ -4899,28 +5548,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Command::Help => {
                     for text in help_lines(&state, &argument) { line(&mut out, &text)?; }
                 }
-                Command::Clear => {
-                    if color {
-                        out.forget();
-                        if mode == Mode::Inline && !out.pinned_dock {
-                            out.inline_row = 0;
-                            out.inline_drawn = false;
-                            out.inline_up = 0;
-                            out.inline_row_widths.clear();
-                            out.inline_cursor_col = 0;
-                            out.inline_footer = None;
-                            out.inline_midline = false;
-                            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                            brand(&mut out, &state, Some(chat))?;
-                        } else {
-                            write!(out, "\x1b[r")?;
-                            execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                            reserve_prompt(&mut out)?;
-                            queue!(out, cursor::SavePosition)?;
-                            brand(&mut out, &state, Some(chat))?;
-                        }
-                    } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
-                }
+                Command::Clear => clear_view(&mut out, &state, Some(chat))?,
                 Command::List => {
                     let pinned = chat.store.pinned()?;
                     let sessions = chat.runtime.block_on(chat.store.list())?;
@@ -4950,7 +5578,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let sessions = chat.runtime.block_on(chat.store.list_with_counts())?;
                     if sessions.is_empty() { return Err(crate::t!("没有可恢复的会话").into()); }
                     let pinned = chat.store.pinned()?;
-                    let mut running_ids: std::collections::HashSet<String> = background_runs.keys().cloned().collect();
+                    let mut running_ids: std::collections::HashSet<String> = background_runs.iter()
+                        .filter(|(_, bg)| bg.running.is_some()).map(|(id, _)| id.clone()).collect();
                     if running.is_some()
                         && let Some(cur) = chat.id.as_ref()
                     {
@@ -5015,6 +5644,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     }
                 }
                 Command::Compact | Command::Plan | Command::Goal | Command::Swarm | Command::Review
+                | Command::Btw | Command::Init | Command::Handoff | Command::Boost
                     if peer.is_attached() =>
                 {
                     return Err(crate::t!("当前为附着终端，请在宿主终端执行该命令或退出附着后重试。").into());
@@ -5029,7 +5659,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let task = argument.trim();
                     if task.is_empty() { return Err(crate::t!("用法：/plan 任务").into()); }
                     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
-                    let id = get_or_create_session(chat, task)?;
+                    let id = get_or_create_session(chat, &mut schedule, task)?;
                     user_line(&mut out, &crate::t!("计划：{task}", task = task))?;
                     chat.settings.files.clear();
                     queue.push_back(Job::Plan { id, prompt: task.to_owned() });
@@ -5038,17 +5668,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let task = argument.trim();
                     if task.is_empty() { return Err(crate::t!("用法：/goal 目标").into()); }
                     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
-                    let id = get_or_create_session(chat, task)?;
+                    let id = get_or_create_session(chat, &mut schedule, task)?;
                     user_line(&mut out, &crate::t!("目标：{task}", task = task))?;
                     queue.push_back(Job::Turn { id, prompt: goal_prompt(task) });
                 }
-                Command::Swarm => swarm(&mut out, chat, &mut queue, &argument)?,
+                Command::Swarm => swarm(&mut out, chat, &mut schedule, &mut queue, &argument)?,
                 Command::Review => {
                     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
                     if chat.settings.tools.is_none() {
                         return Err(crate::t!("请先启用 --allow-read").into());
                     }
-                    let id = get_or_create_session(chat, crate::t!("代码审查"))?;
+                    let id = get_or_create_session(chat, &mut schedule, crate::t!("代码审查"))?;
                     user_line(&mut out, crate::t!("审查当前改动"))?;
                     queue.push_back(Job::Review { id, root: chat.settings.root.clone() });
                 }
@@ -5065,6 +5695,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     queue_job(
                         &mut out,
                         chat,
+                        &mut schedule,
                         &mut queue,
                         crate::t!("初始化：分析仓库并生成或更新 LYON.md").to_owned(),
                         |id, _| Job::Turn { id, prompt: crate::commands::init_prompt() },
@@ -5084,12 +5715,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     queue_job(
                         &mut out,
                         chat,
+                        &mut schedule,
                         &mut queue,
                         crate::t!("交接记录：{path}", path = path),
                         move |id, _| Job::Turn { id, prompt },
                     )?;
                 }
-                Command::Boost => boost(&mut out, chat, &mut queue, &argument)?,
+                Command::Boost => boost(&mut out, chat, &mut schedule, &mut queue, &argument)?,
                 Command::Schedule => {
                     let scope = ScheduleScope::of(chat);
                     let text = schedule.run(&chat.runtime, &argument, scope);
@@ -5120,13 +5752,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         // `/cd`, `/project`, `/new`, `/resume`, `/continue`, `/fork` moved the
         // session or workspace: drop scheduled prompts bound to the old context.
         let next_scope = ScheduleScope::of(chat);
-        if next_scope != last_scope {
+        if reset_workspace || next_scope != last_scope || next_scope != action_scope {
             state.checklist.clear();
             state.task_steps.clear();
             if let Some(id) = &chat.id && let Ok(history) = chat.runtime.block_on(chat.store.load(id)) {
                 state.restore_checklist(chat, &history);
             }
-            let cancelled = schedule.cancel_outside(&next_scope);
+            let cancelled = schedule.cancel_except((!reset_workspace).then_some(&next_scope));
             if cancelled > 0 {
                 line(&mut out, &crate::t!("已取消 {count} 个原会话定时任务。", count = cancelled))?;
             }
@@ -5139,7 +5771,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         }
         if exiting {
             for (_, bg) in background_runs.drain() {
-                let _ = bg.running.job.try_cancel();
+                if let Some(active) = &bg.running { let _ = active.job.try_cancel(); }
                 drop(bg);
             }
             drop(running);
@@ -5169,6 +5801,33 @@ fn update_result(out: &mut Screen<impl Write>, result: Result<String>) -> io::Re
         Ok(message) => line(out, &message),
         Err(error) => failure(out, &crate::t!("更新失败：{error}", error = error)),
     }
+}
+
+// Inline mode shares the terminal with the user's shell. Clear only the
+// viewport on a preview-to-live handoff, never the emulator's saved lines.
+fn prepare_live_page(out: &mut Screen<impl Write>) -> io::Result<()> {
+    if out.color && out.inline {
+        // tmux archives even a 2J erase. Erase the visible preview in place
+        // instead, leaving saved lines outside the viewport untouched.
+        for row in 0..out.rows {
+            queue!(out, cursor::MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+        }
+        execute!(out, cursor::MoveTo(0, 0))?;
+    }
+    Ok(())
+}
+
+fn clear_view(out: &mut Screen<impl Write>, state: &State, chat: Option<&crate::Chat>) -> io::Result<()> {
+    // Inline shares the user's terminal history, even when the prompt is pinned.
+    if out.inline || !out.color {
+        return line(out, crate::t!("已清理当前输入，滚动历史保留。"));
+    }
+    out.forget();
+    write!(out, "\x1b[r")?;
+    execute!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
+    reserve_prompt(out)?;
+    queue!(out, cursor::SavePosition)?;
+    brand(out, state, chat)
 }
 
 fn line(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
@@ -5303,6 +5962,10 @@ struct Screen<W> {
     rows: u16,
     plain_draft: usize,
     held: bool,
+    /// Whether the held viewport hides the display gutter of unwrapped prose
+    /// (compact history). A selection that begins in the live alternate view
+    /// keeps its visible gutter instead.
+    hide_gutter: bool,
     dirty: bool,
 }
 
@@ -5347,6 +6010,7 @@ impl<W: Write> Screen<W> {
             rows: rows.max(1),
             plain_draft: 0,
             held: false,
+            hide_gutter: true,
             dirty: false,
         }
     }
@@ -5383,6 +6047,8 @@ impl<W: Write> Screen<W> {
         count
     }
 
+    fn hides_gutter(&self) -> bool { self.held && self.hide_gutter }
+
     fn append(&mut self, text: &str) -> io::Result<()> {
         if self.held && !text.is_empty() { self.new_output = true; }
         let expanded;
@@ -5417,8 +6083,32 @@ impl<W: Write> Screen<W> {
         !self.inline || self.pinned_dock
     }
 
+    /// A screen too short for a DECSTBM region lets transcript rows overlap
+    /// the pinned dock. At a fresh line, clear the overlapping dock rows before
+    /// printing so dock residue never trails the notice: an ambiguously wide
+    /// glyph can wrap the last punctuation onto the old prompt row, so the
+    /// erase runs to the bottom of the screen rather than one row. It stays
+    /// before the write, so it needs no guessed display width, cannot clip an
+    /// exact-fit line and never touches earlier text. A held viewport writes
+    /// nothing, so it clears nothing either.
+    fn clear_overlapping_dock_before_line(&mut self) -> io::Result<()> {
+        if self.color
+            && self.inline
+            && self.pinned_dock
+            && !self.held
+            && self.rows.saturating_sub(FOOTER) < 2
+            && self.column == 0
+        {
+            queue!(self.writer, Clear(ClearType::FromCursorDown))?;
+        }
+        Ok(())
+    }
+
     fn save(&mut self) -> io::Result<()> {
-        if self.color && self.uses_decstbm() && !self.held { queue!(self.writer, cursor::SavePosition)?; }
+        if self.color && self.uses_decstbm() && !self.held {
+            tty::note_saved_cursor_midline(self.column != 0);
+            queue!(self.writer, cursor::SavePosition)?;
+        }
         Ok(())
     }
 
@@ -5549,7 +6239,32 @@ impl<W: Write> Screen<W> {
     }
 }
 
+fn attached_remote_state(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    remote_busy: &mut bool,
+    remote_status: &mut String,
+    status: String,
+    busy: bool,
+) {
+    if busy && !*remote_busy {
+        out.tool_history.clear();
+    }
+    *remote_busy = busy;
+    // The panel can persist edits inside its key handler, before action dispatch.
+    if busy && state.permissions.take().is_some() { state.selected = 0; }
+    *remote_status = status.clone();
+    state.status = if busy { status } else { String::new() };
+}
+
+fn attached_turn_done(out: &mut Screen<impl Write>, reply: &mut Reply) -> io::Result<()> {
+    reply.finish(out)?;
+    reply.clear_pending_tools();
+    Ok(())
+}
+
 fn transcript(out: &mut Screen<impl Write>, text: &str) -> io::Result<()> {
+    out.clear_overlapping_dock_before_line()?;
     out.append(text)?;
     if !text.ends_with('\n') { out.append("\n")?; }
     out.save()
@@ -5614,17 +6329,17 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
         out.width = width;
         return Ok(());
     }
-    write!(out, "\x1b[1;{}r", rows.saturating_sub(FOOTER).max(1))?;
+    set_scroll_bottom(out, rows.saturating_sub(FOOTER))?;
     queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::FromCursorDown))?;
-    if rows <= FOOTER { return out.save(); }
-    let mut remaining = usize::from(rows.saturating_sub(FOOTER + 1));
     let width = usize::from(columns.max(1));
     // The banner was framed for the width it was drawn at: draw it again for this one
     // before the rows go out, so the replayed page fits the terminal.
     if width != out.width { out.reflow_banner(width); }
-    let mut first = out.lines.len();
     out.column = 0;
     out.width = width;
+    if rows <= FOOTER { return out.save(); }
+    let mut remaining = usize::from(rows.saturating_sub(FOOTER + 1));
+    let mut first = out.lines.len();
     let mut wraps = std::collections::VecDeque::new();
     for line in out.lines.iter().rev() {
         wraps.clear();
@@ -5647,6 +6362,60 @@ fn repaint_at(out: &mut Screen<impl Write>, state: &mut State, columns: u16, row
     }
     for line in out.lines.range(first..) {
         out.writer.write_all(line.replace('\n', "\r\n").as_bytes())?;
+    }
+    out.save()
+}
+
+/// Repaints only the active scroll region `1..(rows - FOOTER - reserved_above)`
+/// from `out.lines` without disturbing native scrollback, eliminating blank voids
+/// when the bottom dock or completion menu shrinks.
+fn repaint_scroll_region(
+    out: &mut Screen<impl Write>,
+    columns: u16,
+    rows: u16,
+    reserved_above: u16,
+) -> io::Result<()> {
+    let scroll_bottom = rows.saturating_sub(FOOTER + reserved_above).max(1);
+    set_scroll_bottom(out, scroll_bottom)?;
+    for r in 0..scroll_bottom {
+        queue!(out, cursor::MoveTo(0, r), Clear(ClearType::CurrentLine))?;
+    }
+    queue!(out, cursor::MoveTo(0, 0))?;
+    if rows <= FOOTER + reserved_above {
+        return out.save();
+    }
+    let mut remaining = usize::from(scroll_bottom.saturating_sub(1));
+    let width = usize::from(columns.max(1));
+    let mut first = out.lines.len();
+    out.column = 0;
+    let mut wraps = std::collections::VecDeque::new();
+    for line in out.lines.iter().rev() {
+        wraps.clear();
+        let (height, col) = measure(line, width, 0, |offset| {
+            wraps.push_back(offset);
+            if wraps.len() > remaining + 1 {
+                wraps.pop_front();
+            }
+        });
+        if first == out.lines.len() {
+            out.column = col;
+        }
+        if height > remaining {
+            let take = remaining + usize::from(!line.ends_with('\n'));
+            if take != 0 {
+                let offset = wraps[wraps.len() - take];
+                out.writer.write_all(style_at(line, offset).as_bytes())?;
+                out.writer
+                    .write_all(line[offset..].replace('\n', "\r\n").as_bytes())?;
+            }
+            break;
+        }
+        remaining -= height;
+        first -= 1;
+    }
+    for line in out.lines.range(first..) {
+        out.writer
+            .write_all(line.replace('\n', "\r\n").as_bytes())?;
     }
     out.save()
 }
@@ -5691,11 +6460,14 @@ fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16
         if let Some(next) = scrolled(transcript_rows(out), avail, Some(top), 0) {
             state.scroll = Some(next);
             out.held = true;
-            write!(out.writer, "\x1b[1;{}r", avail.max(1))?;
+            set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
             return draw_scroll(out, next, rows);
         }
     }
     state.scroll = None;
+    state.scroll_anchor = None;
+    state.selection = None;
+    out.hide_gutter = true;
     if color {
         out.held = false;
         if (out.inline && out.inline_drawn) || out.pinned_dock {
@@ -5727,12 +6499,18 @@ fn grid_changed(out: &Screen<impl Write>, cols: u16, rows: u16) -> bool {
 
 fn reserve_prompt(out: &mut impl Write) -> io::Result<()> {
     let rows = terminal::size()?.1;
-    write!(out, "\x1b[1;{}r", rows.saturating_sub(FOOTER).max(1))
+    set_scroll_bottom(out, rows.saturating_sub(FOOTER))
+}
+
+fn set_scroll_bottom(out: &mut impl Write, bottom: u16) -> io::Result<()> {
+    // DECSTBM ignores equal margins; reset any old region instead.
+    if bottom < 2 { out.write_all(b"\x1b[r") } else { write!(out, "\x1b[1;{bottom}r") }
 }
 
 fn page_size(rows: u16) -> usize { usize::from(rows.saturating_sub(FOOTER + 2).clamp(1, 6)) }
 
 fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
+    state.last_dock_panel_rows = 0;
     if state.menu_rows != 0 {
         if mouse_enabled() && !state.scrollable { queue_disable_mouse_capture(out)?; }
         if out.inline && !out.pinned_dock {
@@ -5740,7 +6518,12 @@ fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()>
             state.menu_rows = 0;
             return Ok(());
         }
-        let rows = terminal::size()?.1;
+        let (columns, rows) = terminal::size()?;
+        if !out.inline && state.scroll.is_none() {
+            repaint_scroll_region(out, columns, rows, 0)?;
+            state.menu_rows = 0;
+            return Ok(());
+        }
         if let Some(top) = state.prompt_top
             && top < rows
         {
@@ -5965,11 +6748,16 @@ impl State {
     }
 
     fn input_divider(&self, width: usize, color: bool) -> String {
-        if !self.checklist.is_empty() { return styled(clip(&self.checklist, width).trim_end(), "1", color); }
         const DOT: &str = " · ";
         const SEP: &str = "  /  ";
         let total = self.running_agent_titles.len();
-        if total == 0 { return styled(&"─".repeat(width), "2", color); }
+        // Always prioritize live running subagents in the divider even when a task checklist is active.
+        if total == 0 {
+            if !self.checklist.is_empty() {
+                return styled(clip(&self.checklist, width).trim_end(), "1", color);
+            }
+            return styled(&"─".repeat(width), "2", color);
+        }
         let count = total.to_string();
         let mut header = "Agents ·  running".width() + count.len();
         if width < header {
@@ -6058,6 +6846,10 @@ fn footer_hint(state: &State, entries: &[(String, String)], start: usize, end: u
         (paste_warning().to_owned(), "")
     } else if let Some(msg) = state.active_ephemeral_hint() {
         (msg.to_owned(), "")
+    } else if entries.is_empty() && state.status.is_empty() && state.draft.contains('\n') {
+        let row = 1 + state.draft.bytes().take(state.cursor).filter(|&b| b == b'\n').count();
+        let total = 1 + state.draft.matches('\n').count();
+        (format!("row {row}/{total}  {}", state.idle), crate::i18n::text("就绪"))
     } else if entries.is_empty() && state.status.is_empty() {
         (state.idle.clone(), crate::i18n::text("就绪"))
     } else if let Some((name, _)) = entries.get(state.selected) {
@@ -6112,8 +6904,8 @@ fn update_view(state: &mut State, width: usize) -> Option<ChoiceView> {
         header.push_str(crate::t!("包含重要修复"));
     }
     if !notice.notes.is_empty() {
-        header.push_str("\n\n");
-        header.push_str(&notice.notes);
+        header.push_str(" · ");
+        header.push_str(&safe(&notice.notes.replace(['\r', '\n', '\t'], " ")));
     }
     let items = vec![
         (format!("1. {}", crate::t!("立即更新")), crate::t!("下载并校验 SHA-256，原子替换当前程序").to_owned()),
@@ -6149,13 +6941,13 @@ fn list_view(
     width: usize,
     paging: bool,
 ) -> ListView {
-    let pages = cells(header, width.max(2));
-    *page = (*page).min(pages.len() - 1);
+    let pages = cells(header, width);
+    *page = (*page).min(pages.len().saturating_sub(1));
     let paged = paging && pages.len() > 1;
     ListView {
         actions: vec![],
         selected,
-        page: pages[*page].clone(),
+        page: pages.get(*page).cloned().unwrap_or_default(),
         hint: if paged { format!("{hint}{}", crate::i18n::text(APPROVAL_PAGES)) } else { hint.to_owned() },
         status: if paged { format!("PgUp/PgDn {}/{}", *page + 1, pages.len()) } else { status },
         pinned_status: !paging,
@@ -6338,7 +7130,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             let head = clip(rest, width);
             if head.len() == rest.len() { break; }
             if head.is_empty() {
-                rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+                let cluster = rest.graphemes(true).next().unwrap_or(rest);
+                rest = &rest[cluster.len()..];
                 lines.push("?".into());
                 continue;
             }
@@ -6352,11 +7145,17 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn cells(text: &str, width: usize) -> Vec<String> {
+    if width == 0 { return Vec::new(); }
     let mut rows = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let head = clip(rest, width.max(1));
-        if head.is_empty() { break; }
+        let head = clip(rest, width);
+        if head.is_empty() {
+            let cluster = rest.graphemes(true).next().unwrap_or(rest);
+            rows.push("?".into());
+            rest = &rest[cluster.len()..];
+            continue;
+        }
         rows.push(head.to_owned());
         rest = &rest[head.len()..];
     }
@@ -6383,12 +7182,46 @@ fn scrolled(total: usize, avail: usize, current: Option<usize>, rows: i32) -> Op
     (next < max_top).then_some(next)
 }
 
+/// A transcript line as the review viewport paints it: the unwrapped prose
+/// gutter is hidden in compact history, so selection anchors stay in raw
+/// `plain_line` bytes and subtract `gutter` to reach the displayed text.
+struct ScrollLine<'a> {
+    plain: Cow<'a, str>,
+    gutter: usize,
+}
+
+impl ScrollLine<'_> {
+    fn display(&self) -> &str { &self.plain[self.gutter..] }
+}
+
+fn scroll_line<'a>(line: &'a str, count: usize, hide_gutter: bool) -> ScrollLine<'a> {
+    let plain = plain_line(line);
+    let gutter = if hide_gutter && count == 1 && line.starts_with(crate::render::PROSE_GUTTER) {
+        plain_line(crate::render::PROSE_GUTTER).len().min(plain.len())
+    } else {
+        0
+    };
+    ScrollLine { plain, gutter }
+}
+
+/// Largest grapheme boundary at or before `byte`, never splitting a cluster.
+fn floor_grapheme_boundary(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    if byte == text.len() { return text.len(); }
+    let mut boundary = 0;
+    for (index, _) in text.grapheme_indices(true) {
+        if index > byte { break; }
+        boundary = index;
+    }
+    boundary
+}
+
 fn plain_byte_at_visual_col(plain: &str, width: usize, target_subrow: usize, target_col: usize) -> usize {
     let w = width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (idx, ch) in plain.char_indices() {
-        let cw = ch.width().unwrap_or(0);
+    for (idx, cluster) in plain.grapheme_indices(true) {
+        let cw = cluster.width();
         if col > 0 && col + cw > w {
             subrow += 1;
             col = 0;
@@ -6404,14 +7237,15 @@ fn screen_pos_to_anchor<W: Write>(out: &Screen<W>, top: usize, col: u16, row: u1
     let target = top.saturating_add(usize::from(row));
     let mut cur = 0usize;
     for (i, line) in out.lines.iter().enumerate() {
-        let count = out.row_count(i).max(1);
-        if target < cur + count {
-            let plain = plain_line(line);
+        let count = out.row_count(i);
+        let rows = count.max(1);
+        if target < cur + rows {
+            let view = scroll_line(line, count, out.hides_gutter());
             let subrow = target - cur;
-            let byte = plain_byte_at_visual_col(&plain, out.width, subrow, usize::from(col));
+            let byte = plain_byte_at_visual_col(view.display(), out.width, subrow, usize::from(col)) + view.gutter;
             return Some(TextAnchor { line_abs: out.base + i, byte });
         }
-        cur += count;
+        cur += rows;
     }
     out.lines
         .back()
@@ -6428,17 +7262,19 @@ fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize>
     if idx >= out.lines.len() { return None; }
     let mut row = 0usize;
     for i in 0..idx { row += out.row_count(i); }
-    let plain = plain_line(&out.lines[idx]);
+    let view = scroll_line(&out.lines[idx], out.row_count(idx), out.hides_gutter());
+    let plain = view.display();
+    let target = floor_grapheme_boundary(plain, anchor.byte.saturating_sub(view.gutter));
     let w = out.width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (b, ch) in plain.char_indices() {
-        let cw = ch.width().unwrap_or(0);
+    for (b, cluster) in plain.grapheme_indices(true) {
+        let cw = cluster.width();
         if col > 0 && col + cw > w {
             subrow += 1;
             col = 0;
         }
-        if b >= anchor.byte { break; }
+        if b >= target { break; }
         col += cw;
     }
     Some(row + subrow)
@@ -6454,9 +7290,19 @@ fn extract_selection_text<W: Write>(out: &Screen<W>, sel: Selection) -> String {
     if first_abs > last_abs { return String::new(); }
     let mut parts = Vec::with_capacity(last_abs - first_abs + 1);
     for abs in first_abs..=last_abs {
-        let plain = plain_line(&out.lines[abs - out.base]);
-        let lo = if abs == start.line_abs { plain.floor_char_boundary(start.byte.min(plain.len())) } else { 0 };
-        let hi = if abs == end.line_abs { plain.floor_char_boundary(end.byte.min(plain.len())) } else { plain.len() };
+        let idx = abs - out.base;
+        let view = scroll_line(&out.lines[idx], out.row_count(idx), out.hides_gutter());
+        let plain = view.display();
+        let lo = if abs == start.line_abs {
+            floor_grapheme_boundary(plain, start.byte.saturating_sub(view.gutter))
+        } else {
+            0
+        };
+        let hi = if abs == end.line_abs {
+            floor_grapheme_boundary(plain, end.byte.saturating_sub(view.gutter))
+        } else {
+            plain.len()
+        };
         if lo <= hi { parts.push(plain[lo..hi].to_owned()); }
     }
     parts.join("\n")
@@ -6523,8 +7369,8 @@ fn draw_scroll(out: &mut Screen<impl Write>, top: usize, rows: u16) -> io::Resul
 }
 
 fn highlight_plain_span(plain: &str, lo: usize, hi: usize) -> String {
-    let lo = plain.floor_char_boundary(lo.min(plain.len()));
-    let hi = plain.floor_char_boundary(hi.min(plain.len()));
+    let lo = floor_grapheme_boundary(plain, lo);
+    let hi = floor_grapheme_boundary(plain, hi);
     if lo >= hi { return plain.to_owned(); }
     format!("{}\x1b[7m{}\x1b[27m{}", &plain[..lo], &plain[lo..hi], &plain[hi..])
 }
@@ -6544,6 +7390,7 @@ fn draw_scroll_with_selection(
             Some((s.start, s.end))
         } else { Some((s.end, s.start)) }
     });
+    let hide_gutter = out.hides_gutter();
     queue!(out.writer, cursor::Hide)?;
     for y in 0..avail {
         queue!(out.writer, cursor::MoveTo(0, y as u16), Clear(ClearType::CurrentLine))?;
@@ -6566,20 +7413,21 @@ fn draw_scroll_with_selection(
             });
             queue!(out.writer, cursor::MoveTo(0, row.saturating_sub(top) as u16))?;
             if let Some((sel_lo, sel_hi)) = line_selected {
-                let plain = plain_line(line);
+                let view = scroll_line(line, count, hide_gutter);
+                let plain = view.display();
                 let mut start = 0;
                 let mut end = plain.len();
                 if skip != 0 || stop < count {
                     let mut index = 0;
-                    measure(&plain, out.width, 0, |offset| {
+                    measure(plain, out.width, 0, |offset| {
                         index += 1;
                         if index == skip { start = offset; }
                         if index == stop { end = offset; }
                     });
                 }
                 let slice = &plain[start..end];
-                let lo = sel_lo.saturating_sub(start).min(slice.len());
-                let hi = sel_hi.saturating_sub(start).min(slice.len());
+                let lo = sel_lo.saturating_sub(view.gutter).saturating_sub(start).min(slice.len());
+                let hi = sel_hi.saturating_sub(view.gutter).saturating_sub(start).min(slice.len());
                 write!(out.writer, "{}\x1b[0m", highlight_plain_span(slice, lo, hi))?;
             } else {
                 let mut start = 0;
@@ -6594,8 +7442,9 @@ fn draw_scroll_with_selection(
                 }
                 // Position once per logical line: cursor motion between its rows breaks selection.
                 let text = &line[start..end];
-                // In compact history, omit only the display gutter of unwrapped prose.
-                let text = if out.held && count == 1 && selection.is_none() {
+                // In compact history, omit only the display gutter of unwrapped prose,
+                // whether or not a selection is active, so dragging never shifts text.
+                let text = if hide_gutter && count == 1 {
                     text.strip_prefix(crate::render::PROSE_GUTTER)
                         .unwrap_or(text)
                 } else {
@@ -6610,6 +7459,27 @@ fn draw_scroll_with_selection(
     Ok(())
 }
 
+fn begin_mouse_selection(
+    out: &mut Screen<impl Write>,
+    state: &mut State,
+    rows: u16,
+    column: u16,
+    row: u16,
+) -> io::Result<bool> {
+    let avail = usize::from(rows.saturating_sub(FOOTER));
+    if usize::from(row) >= avail { return Ok(false); }
+    let top = state.scroll.unwrap_or_else(|| transcript_rows(out).saturating_sub(avail));
+    let hide_gutter = out.hides_gutter();
+    let Some(anchor) = screen_pos_to_anchor(out, top, column, row) else { return Ok(false); };
+    state.selection = Some(Selection { start: anchor, end: anchor, dragging: true });
+    state.scroll = Some(top);
+    state.scroll_anchor = viewport_top_anchor(out, top);
+    out.hide_gutter = hide_gutter;
+    out.held = true;
+    draw_scroll_with_selection(out, top, rows, state.selection)?;
+    Ok(true)
+}
+
 fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> {
     if state.scroll.take().is_some() {
         state.scroll_anchor = None;
@@ -6621,7 +7491,14 @@ fn to_bottom(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()> 
 }
 
 fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::Result<()> {
-    let (_, height) = terminal::size()?;
+    let (cols, height) = terminal::size()?;
+    if grid_changed(out, cols, height) {
+        resized(out, state, cols, height, out.color)?;
+    }
+    scroll_by_at(out, state, height.max(1), rows)
+}
+
+fn scroll_by_at(out: &mut Screen<impl Write>, state: &mut State, height: u16, rows: i32) -> io::Result<()> {
     let avail = usize::from(height.saturating_sub(FOOTER));
     let current = state
         .scroll_anchor
@@ -6633,16 +7510,21 @@ fn scroll_by(out: &mut Screen<impl Write>, state: &mut State, rows: i32) -> io::
     if next == state.scroll && !out.dirty { return Ok(()); }
     state.scroll = next;
     if let Some(top) = next {
-        state.scroll_anchor = viewport_top_anchor(out, top);
+        if state.selection.is_none() { out.hide_gutter = true; }
         out.held = true;
+        state.scroll_anchor = viewport_top_anchor(out, top);
         out.dirty = false;
         draw_scroll_with_selection(out, top, height, state.selection)?;
-        draw_input_row(out, state)
+        // The footer must use the same grid as the review rows. A second size
+        // query during a resize could otherwise silently exit review.
+        if !out.color { return plain_input(out, state); }
+        draw_title(out, state)?;
+        draw_input_at(out, state, out.width as u16, height)
     } else {
         state.scroll_anchor = None;
         state.selection = None;
         out.held = false;
-        repaint(out, state)
+        repaint_at(out, state, out.width as u16, height)
     }
 }
 
@@ -6681,7 +7563,14 @@ fn handle_skills_local<W: Write>(
         || crate::tools::Tools::new(root, false, false),
         Ok,
     )?;
-    let list = crate::context::skill_list(&tools);
+    // One reread serves the picker and the catalog alike: a skill installed since the
+    // session opened is listed here and answers in the `/` menu and by `/<name>` too.
+    let list = if state.snapshot {
+        crate::context::skill_list(&tools)
+    } else {
+        state.catalog = Catalog::load(root, Some(&tools));
+        state.catalog.skills.clone()
+    };
     if list.is_empty() {
         line(out, crate::t!("未找到 SKILL.md"))?;
     } else if color {
@@ -6694,6 +7583,77 @@ fn handle_skills_local<W: Write>(
         }
     }
     Ok(())
+}
+
+fn open_plugins_hub(state: &mut State, root: &Path, tools: Option<&crate::tools::Tools>) {
+    let catalog = Catalog::load(root, tools);
+    let lock = crate::plugins::discover(crate::plugins::load_lockfile);
+    let mut items: Vec<Choice> = Vec::new();
+    for (name, e) in &lock.plugins {
+        let label = format!("[Plugin] {name}");
+        let note = format!(
+            "v{} · {} · skills:{} mcp:{} hooks:{} agents:{}",
+            e.version,
+            if e.enabled { "已启用" } else { "已停用" },
+            e.skills,
+            if e.mcp { "yes" } else { "no" },
+            if e.hooks { "yes" } else { "no" },
+            e.agents
+        );
+        items.push(Choice {
+            key: format!("/plugins info {name}"),
+            search: format!("plugin 插件 {name} {} {}", e.version, e.source),
+            label,
+            note,
+        });
+    }
+    for skill in &catalog.skills {
+        let desc = if skill.description.is_empty() {
+            "Lyon 技能".to_owned()
+        } else {
+            skill.description.clone()
+        };
+        items.push(Choice {
+            key: format!("skill:{}", skill.name),
+            search: format!("skill 技能 {} {} {}", skill.name, skill.dir, desc),
+            label: format!("[Skill] {}", skill.name),
+            note: desc,
+        });
+    }
+    for custom in &catalog.custom {
+        items.push(Choice {
+            key: format!("cmd:{}", custom.name),
+            search: format!("command 命令 {} {}", custom.name, custom.description),
+            label: format!("[Cmd] /{}", custom.name),
+            note: custom.description.clone(),
+        });
+    }
+    items.push(Choice {
+        key: "/mcps".into(),
+        search: "mcp 服务器 扩展 管理".into(),
+        label: "[MCP] 管理 MCP 服务".into(),
+        note: "查看、添加、启用或诊断 MCP 服务".into(),
+    });
+    items.push(Choice {
+        key: "/agents".into(),
+        search: "agent 代理 角色 切换".into(),
+        label: "[Agent] 切换/查看代理角色".into(),
+        note: "管理自定义子代理角色".into(),
+    });
+    items.push(Choice {
+        key: "/hooks".into(),
+        search: "hooks 钩子 工具拦截".into(),
+        label: "[Hooks] 查看工具钩子".into(),
+        note: "查看 pre_tool / post_tool 钩子配置".into(),
+    });
+    items.push(Choice {
+        key: "/plugins reload".into(),
+        search: "reload 重载 刷新 插件 扩展".into(),
+        label: "[Action] 重载全部插件与扩展".into(),
+        note: "重新加载本地 Hooks、Agents 与自定义命令".into(),
+    });
+    state.picker = Some(Picker::plugins_hub(items));
+    state.selected = 0;
 }
 
 fn handle_desktop_local<W: Write>(out: &mut Screen<W>, argument: &str) -> Result<()> {
@@ -6762,6 +7722,525 @@ fn handle_desktop_local<W: Write>(out: &mut Screen<W>, argument: &str) -> Result
     Ok(())
 }
 
+type VoiceInstallResult = Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>;
+
+/// A background native-model install. A newer selection or cancellation bumps the
+/// generation and aborts the old task, so an old completion can never save its model.
+#[derive(Default)]
+struct VoiceInstall {
+    generation: u64,
+    target: Option<String>,
+    task: Option<tokio::task::JoinHandle<(u64, String, VoiceInstallResult)>>,
+}
+
+impl VoiceInstall {
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.target = None;
+    }
+
+    fn start(&mut self, runtime: &tokio::runtime::Handle, model_id: &str) {
+        self.cancel();
+        let generation = self.generation;
+        let model = model_id.to_owned();
+        self.target = Some(model_id.to_owned());
+        self.task = Some(runtime.spawn(async move {
+            let result = crate::voice::ensure_native_model_installed(&model).await;
+            (generation, model, result)
+        }));
+    }
+
+    #[cfg(test)]
+    fn start_test(&mut self, runtime: &tokio::runtime::Handle, model_id: &str, result: VoiceInstallResult) {
+        self.cancel();
+        let generation = self.generation;
+        let model = model_id.to_owned();
+        self.target = Some(model_id.to_owned());
+        self.task = Some(runtime.spawn(async move { (generation, model, result) }));
+    }
+
+    #[cfg(test)]
+    fn start_test_gated(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        model_id: &str,
+        gate: std::sync::Arc<tokio::sync::Notify>,
+        result: VoiceInstallResult,
+    ) {
+        self.cancel();
+        let generation = self.generation;
+        let model = model_id.to_owned();
+        self.target = Some(model_id.to_owned());
+        self.task = Some(runtime.spawn(async move {
+            gate.notified().await;
+            (generation, model, result)
+        }));
+    }
+
+    fn pending(&self) -> Option<&str> { self.target.as_deref() }
+}
+
+fn local_voice_selection(previous: &crate::voice::VoiceConfig, id: &str) -> crate::voice::VoiceConfig {
+    crate::voice::VoiceConfig {
+        source: "local".into(), native_model: id.into(), backend: "auto".into(),
+        local_engine: "auto".into(), external_profile: String::new(),
+        base_url: String::new(), api_key: String::new(), ..previous.clone()
+    }
+}
+
+fn retained_voice_config(cfg: &crate::voice::VoiceConfig) -> String {
+    if cfg.needs_initial_setup() { "尚未配置语音模型".to_owned() }
+    else { format!("已保留原有语音配置：{}", voice_config_summary(cfg)) }
+}
+
+/// Writes a finished background install, or reports its failure. Failure leaves the
+/// previously saved config untouched, so a failed selection never becomes the old choice.
+fn poll_voice_install<W: Write>(
+    out: &mut Screen<W>,
+    install: &mut VoiceInstall,
+    runtime: &tokio::runtime::Handle,
+) -> Result<bool> {
+    let Some(task) = install.task.as_ref() else {
+        return Ok(false);
+    };
+    if !task.is_finished() {
+        return Ok(false);
+    }
+    let task = install.task.take().unwrap();
+    let finished = runtime.block_on(task);
+    let (generation, model, result) = match finished {
+        Ok(value) => value,
+        Err(error) => {
+            install.target = None;
+            failure(out, &format!("后台下载本地语音模型失败：{error}（{}；输入 /voice 可重新选择）", retained_voice_config(&crate::voice::VoiceConfig::load())))?;
+            return Ok(true);
+        }
+    };
+    if generation != install.generation {
+        // A newer selection already owns the configuration; drop this stale completion.
+        return Ok(false);
+    }
+    install.target = None;
+    match result {
+        Ok((_, _, dir)) => {
+            let previous = crate::voice::VoiceConfig::load();
+            let mut cfg = local_voice_selection(&previous, &model);
+            let effective = crate::voice::preferred_native_model_id(&cfg).to_owned();
+            if effective != model && !voice_native_ready(&effective) {
+                let kept = retained_voice_config(&previous);
+                failure(
+                    out,
+                    &format!(
+                        "本地原生语音小模型 [{}] 下载完成，但当前语言实际使用 [{}]（尚未就绪；{kept}；输入 /voice 重新选择）",
+                        model, effective
+                    ),
+                )?;
+                return Ok(true);
+            }
+            cfg.native_model = effective.clone();
+            let dir = if effective == model {
+                dir
+            } else {
+                crate::voice::native_model_dir(&effective).unwrap_or(dir)
+            };
+            match cfg.save() {
+                Ok(()) => line(
+                    out,
+                    &format!(
+                        "✓ 本地原生语音小模型 [{}] 已就绪：{}。按 Alt+V / F8 录音，或输入 /voice 更换配置。",
+                        effective,
+                        dir.display()
+                    ),
+                )?,
+                Err(error) => failure(
+                    out,
+                    &format!("本地原生语音小模型 [{}] 下载完成但保存配置失败：{error}（{}）", effective, retained_voice_config(&previous)),
+                )?,
+            }
+        }
+        Err(error) => {
+            let cfg = crate::voice::VoiceConfig::load();
+            let kept = retained_voice_config(&cfg);
+            failure(
+                out,
+                &format!(
+                    "本地原生语音小模型 [{}] 下载失败：{error}（{kept}；输入 /voice 可重新选择）",
+                    model
+                ),
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+fn voice_native_ready(id: &str) -> bool {
+    crate::voice::sherpa_bin_path().is_some() && crate::voice::native_model_dir(id).is_some()
+}
+
+#[cfg(test)]
+fn voice_config_ready_with(
+    cfg: &crate::voice::VoiceConfig,
+    native_ready: impl Fn(&str) -> bool,
+) -> bool {
+    voice_config_ready_resolving(cfg, native_ready, crate::voice::voice_external_route_ready)
+}
+
+#[cfg(test)]
+fn voice_config_ready_resolving(
+    cfg: &crate::voice::VoiceConfig,
+    native_ready: impl Fn(&str) -> bool,
+    external_ready: impl Fn(&crate::voice::VoiceConfig) -> bool,
+) -> bool {
+    if cfg.needs_initial_setup() {
+        return false;
+    }
+    if cfg.source.eq_ignore_ascii_case("external") || !cfg.base_url.trim().is_empty() {
+        return external_ready(cfg);
+    }
+    if cfg.source.eq_ignore_ascii_case("local") {
+        return native_ready(crate::voice::preferred_native_model_id(cfg));
+    }
+    false
+}
+
+#[cfg(test)]
+fn voice_config_ready(cfg: &crate::voice::VoiceConfig) -> bool {
+    voice_config_ready_with(cfg, voice_native_ready)
+}
+
+fn voice_capture_ready_with(
+    cfg: &crate::voice::VoiceConfig,
+    local_ready: impl Fn(&crate::voice::VoiceConfig) -> bool,
+    external_available: impl Fn(&crate::voice::VoiceConfig) -> bool,
+    multimodal_ready: bool,
+) -> bool {
+    let backend = if cfg.source.eq_ignore_ascii_case("local") && cfg.backend == "auto" {
+        "local"
+    } else {
+        cfg.backend.trim()
+    };
+    match backend.to_ascii_lowercase().as_str() {
+        "local" | "native" => local_ready(cfg),
+        "external" | "openai" | "custom" => external_available(cfg),
+        "multimodal" => multimodal_ready,
+        "auto" => {
+            if cfg.needs_initial_setup() {
+                return false;
+            }
+            if cfg.source.eq_ignore_ascii_case("external") || !cfg.base_url.trim().is_empty() {
+                external_available(cfg)
+            } else {
+                local_ready(cfg)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn voice_capture_ready(
+    cfg: &crate::voice::VoiceConfig,
+    active_model: Option<&crate::model::Model>,
+) -> bool {
+    voice_capture_ready_with(
+        cfg,
+        crate::voice::voice_local_capture_ready,
+        crate::voice::voice_external_route_available,
+        active_model.is_some(),
+    )
+}
+
+fn voice_config_summary(cfg: &crate::voice::VoiceConfig) -> String {
+    if cfg.needs_initial_setup() {
+        return "尚未配置".to_owned();
+    }
+    if cfg.source.eq_ignore_ascii_case("external") && cfg.external_configured() {
+        let profile = if cfg.external_profile.trim().is_empty() {
+            "自定义地址"
+        } else {
+            cfg.external_profile.as_str()
+        };
+        let model = if cfg.model.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", cfg.model)
+        };
+        return format!("外部({profile}{model})");
+    }
+    if cfg.source.eq_ignore_ascii_case("local") {
+        let id = crate::voice::preferred_native_model_id(cfg);
+        return format!("本地({id}{})", if voice_native_ready(id) { "" } else { " · 未就绪" });
+    }
+    if !cfg.base_url.trim().is_empty() {
+        return "外部(自定义地址)".to_owned();
+    }
+    cfg.source.clone()
+}
+
+fn voice_record_shortcut(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(8)
+        || (matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key.modifiers.contains(KeyModifiers::ALT))
+}
+
+fn voice_usage() -> &'static str {
+    "用法：/voice 打开配置（内置本地模型或 /connect 已接入模型；选中后后台下载，就绪后自动启用）· Alt+V / F8 按已就绪配置录音（Enter 结束 · Esc 取消）· Alt+L 或 /voice live（免提连续对话）· /voice model | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
+}
+
+fn voice_config_picker(cfg: &crate::voice::VoiceConfig, pending: Option<&str>) -> Picker {
+    let active_native = crate::voice::preferred_native_model_id(cfg);
+    let mut items = Vec::new();
+    for spec in crate::voice::NATIVE_MODELS {
+        let ready = voice_native_ready(spec.id);
+        let current = cfg.source.eq_ignore_ascii_case("local") && active_native == spec.id;
+        let downloading = pending == Some(spec.id);
+        let status = if downloading {
+            "后台下载中"
+        } else if ready {
+            "已安装"
+        } else {
+            "未安装 · 选中后后台下载"
+        };
+        items.push(Choice {
+            key: format!("use-local {}", spec.id),
+            label: spec.id.into(),
+            note: format!(
+                "{}{} · ~{} MiB · {}",
+                if current { "[当前] " } else { "" },
+                status,
+                spec.size_mb,
+                spec.label
+            ),
+            search: format!("local 本地 {} {}", spec.id, spec.label),
+            ..Default::default()
+        });
+    }
+    for c in crate::profiles::picker_choices().unwrap_or_default() {
+        let current = cfg.source.eq_ignore_ascii_case("external") && cfg.external_profile == c.key;
+        items.push(Choice {
+            key: format!("use-external {}", c.key),
+            label: if c.model.trim().is_empty() { c.key.clone() } else { c.model.clone() },
+            note: format!("{}{} · {} · {}", if current { "[当前] " } else { "" }, c.key, c.profile, c.host),
+            search: format!("external 外部 {} {} {} {}", c.key, c.profile, c.model, c.host),
+        });
+    }
+    items.push(Choice {
+        key: "use-external __connect__".into(),
+        label: "+ 前往 /connect 接入外部模型".into(),
+        note: "接入后回到 /voice 即可选择".into(),
+        search: "connect 外部 接入".into(),
+    });
+    Picker {
+        kind: Pick::Setting("/voice", "语音模型配置"),
+        query: String::new(),
+        subtitle: "选择内置本地模型或 /connect 已接入模型；选中后后台下载，就绪后自动启用".into(),
+        items,
+    }
+}
+
+fn insert_voice_completion_text(state: &mut State, text: &str) {
+    if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
+        state.insert_voice_completion(" ");
+    }
+    state.insert_voice_completion(text);
+}
+
+fn voice_completion_autosends(
+    cfg: &crate::voice::VoiceConfig,
+    voice_live: bool,
+    busy: bool,
+    attached: bool,
+) -> bool {
+    (cfg.autosend || voice_live) && !busy && !attached
+}
+
+fn apply_live_voice_transcription(
+    state: &mut State,
+    res: &crate::voice::TranscriptionResult,
+    badge: &str,
+) {
+    insert_voice_completion_text(state, &res.text);
+    state.ephemeral_hint = Some((
+        format!("{badge} · 按 Enter 发送（/voice autosend on 或 /voice live 可免提直发）"),
+        std::time::Instant::now(),
+    ));
+}
+
+fn apply_preview_voice_transcription(
+    state: &mut State,
+    res: &crate::voice::TranscriptionResult,
+) {
+    let badge = format!(
+        "✓ 语音识别 [{} · {:.1}s · {}ms{}]",
+        res.detected_language,
+        res.audio_ms as f32 / 1000.0,
+        res.stt_ms,
+        if res.polished { " · 精校" } else { "" }
+    );
+    insert_voice_completion_text(state, &res.text);
+    state.ephemeral_hint = Some((
+        format!("{badge} · 已填入输入框（连接模型后按 Enter 发送）"),
+        std::time::Instant::now(),
+    ));
+}
+
+fn voice_esc_cancels(state: &State, pending_voice: bool, key: &KeyEvent) -> bool {
+    pending_voice && state.picker.is_none() && key.code == KeyCode::Esc
+}
+
+fn show_voice_config<W: Write>(
+    out: &mut Screen<W>,
+    state: &mut State,
+    cfg: &crate::voice::VoiceConfig,
+    pending: Option<&str>,
+    color: bool,
+) -> Result<()> {
+    if color {
+        state.picker = Some(voice_config_picker(cfg, pending));
+        state.selected = 0;
+        return Ok(());
+    }
+    if cfg.needs_initial_setup() {
+        line(out, "尚未配置语音模型。请选择内置本地模型或 /connect 已接入模型（按 Alt+V / F8 使用已就绪配置录音）：")?;
+    } else {
+        line(
+            out,
+            &format!(
+                "语音配置：当前 {}（按 Alt+V / F8 使用已就绪配置录音；输入 /voice 打开此配置）：",
+                voice_config_summary(cfg)
+            ),
+        )?;
+    }
+    if let Some(id) = pending {
+        line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，下载完成后自动启用。"))?;
+    }
+    line(out, "本地原生小模型（内置，离线免费）：")?;
+    let active_native = crate::voice::preferred_native_model_id(cfg);
+    for spec in crate::voice::NATIVE_MODELS {
+        let ready = voice_native_ready(spec.id);
+        let mark = if cfg.source.eq_ignore_ascii_case("local") && active_native == spec.id {
+            "▸"
+        } else {
+            " "
+        };
+        line(
+            out,
+            &format!(
+                "  {mark} /voice use-local {}  [{} · ~{} MiB] {}",
+                spec.id,
+                if ready { "已安装" } else { "未安装" },
+                spec.size_mb,
+                spec.label
+            ),
+        )?;
+    }
+    line(out, "外部语音模型（来自 /connect）：")?;
+    let ext = crate::profiles::picker_choices().unwrap_or_default();
+    if ext.is_empty() {
+        line(out, "  暂无已接入模型，请运行 /connect 接入（或 /voice use-external __connect__）。")?;
+    } else {
+        for c in ext.iter().take(20) {
+            let mark = if cfg.source.eq_ignore_ascii_case("external") && cfg.external_profile == c.key {
+                "▸"
+            } else {
+                " "
+            };
+            line(out, &format!("  {mark} /voice use-external {}  ({} · {})", c.key, c.profile, c.host))?;
+        }
+    }
+    Ok(())
+}
+
+fn select_voice_local<W: Write>(
+    out: &mut Screen<W>,
+    runtime: &tokio::runtime::Handle,
+    install: &mut VoiceInstall,
+    spec: &'static crate::voice::NativeModelSpec,
+) -> Result<()> {
+    let previous = crate::voice::VoiceConfig::load();
+    let selected = local_voice_selection(&previous, spec.id);
+    let effective = crate::voice::preferred_native_model_id(&selected);
+    let spec = crate::voice::find_native_spec(effective).unwrap_or(spec);
+    if voice_native_ready(spec.id) {
+        let cfg = local_voice_selection(&previous, spec.id);
+        match cfg.save() {
+            Ok(()) => {
+                install.cancel();
+                line(
+                out,
+                &format!(
+                    "✓ 已切换本地原生语音小模型 [{}]（已就绪，离线可用）。按 Alt+V / F8 录音；输入 /voice 更换配置。",
+                    spec.id
+                ),
+                )?;
+            }
+            Err(error) => failure(out, &format!("无法保存语音配置：{error}（{}）", retained_voice_config(&previous)))?,
+        }
+    } else {
+        install.start(runtime, spec.id);
+        line(
+            out,
+            &format!(
+                "正在后台下载本地原生语音小模型 [{}]（约 {} MiB，按地区自动选择 Gitee / GitHub 源；下载时终端仍可操作，就绪后自动启用）。",
+                spec.id, spec.size_mb
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn select_voice_external_model<W: Write>(
+    out: &mut Screen<W>,
+    install: &mut VoiceInstall,
+    choice: &str,
+    model: &crate::model::Model,
+) -> Result<()> {
+    let previous = crate::voice::VoiceConfig::load();
+    let mut cfg = previous.clone();
+    cfg.source = "external".into();
+    cfg.external_profile = choice.to_owned();
+    cfg.model = model.name.clone();
+    cfg.base_url.clear();
+    cfg.api_key.clear();
+    cfg.backend = "auto".into();
+    match cfg.save() {
+        Ok(()) => {
+            install.cancel();
+            line(out, &format!(
+                "✓ 已选用 /connect 外部语音模型：{}（{} · 外部不可用时自动回落本地小模型）。按 Alt+V / F8 录音；输入 /voice 更换配置。",
+                choice, model.name
+            ))?;
+        }
+        Err(error) => failure(out, &format!("无法保存语音配置：{error}（{}）", retained_voice_config(&previous)))?,
+    }
+    Ok(())
+}
+
+fn select_voice_external<W: Write>(
+    out: &mut Screen<W>,
+    state: &mut State,
+    runtime: &tokio::runtime::Handle,
+    install: &mut VoiceInstall,
+    choice: &str,
+) -> Result<()> {
+    let choice = choice.trim();
+    if choice.is_empty() || choice == "__connect__" {
+        line(out, "正在打开 `/connect` 接入外部模型（接入完成后输入 /voice 选择模型）…")?;
+        state.connect = Some(Connect::start(runtime.clone()));
+        return Ok(());
+    }
+    match crate::voice::voice_resolve_external_route(choice) {
+        Ok(m) => select_voice_external_model(out, install, choice, &m)?,
+        Err(e) => failure(
+            out,
+            &format!("无法从 /connect 解析外部语音模型 {choice}：{e}（请先通过 /connect 接入并检查凭据；已保留原有配置与任务）"),
+        )?,
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_voice_local<W: Write>(
     out: &mut Screen<W>,
@@ -6773,64 +8252,48 @@ fn handle_voice_local<W: Write>(
     voice_stt: &mut Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>>,
     voice_live: &mut bool,
     voice_tick: &mut usize,
+    voice_install: &mut VoiceInstall,
     running: bool,
     argument: &str,
     color: bool,
 ) -> Result<()> {
+    if state.snapshot {
+        line(out, "快照视图为只读，语音配置与录音不可用。")?;
+        return Ok(());
+    }
     let arg = argument.trim();
     let (sub, rest) = split(arg);
     let sub_low = sub.to_ascii_lowercase();
     let mut cfg = crate::voice::VoiceConfig::load();
     match sub_low.as_str() {
         "" => {
-            if let Some(rec) = voice_rec.take() {
-                let ws = root.to_path_buf();
-                match rec.finish() {
-                    Ok(samples) => {
-                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
-                        *voice_stt = Some(runtime.spawn(async move {
-                            crate::voice::transcribe_pcm(samples, &cfg, active_model.as_ref(), Some(&ws)).await
-                        }));
-                    }
-                    Err(e) => {
-                        if !running { state.status.clear(); }
-                        failure(out, &e.to_string())?;
-                    }
-                }
+            if voice_rec.is_some() {
+                // Already recording: maintain the active recording (Enter finishes, Esc cancels).
+            } else {
+                // Pending transcription does not block choosing a different voice config;
+                // opening the picker leaves the active transcription running.
+                show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
+            }
+        }
+        "record" => {
+            if voice_rec.is_some() {
+                // Shortcut repeats while recording only maintain the active recording.
             } else if voice_stt.is_some() {
                 line(out, "语音正在识别中，请稍候或按 Esc 取消。")?;
-            } else if cfg.needs_initial_setup() {
-                if color {
-                    state.picker = Some(Picker::voice_source(&cfg.source));
-                    state.selected = 0;
-                } else {
-                    line(out, "首次启用语音，请先选择语音模型来源：")?;
-                    line(out, "  1. 本地原生小模型（离线免费）：/voice choose local")?;
-                    line(out, "  2. 外部语音模型（来自 /connect）：/voice choose external")?;
-                }
+            } else if !voice_capture_ready(&cfg, active_model.as_ref()) {
+                show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
             } else {
-                if cfg.source.eq_ignore_ascii_case("local") {
-                    let nid = crate::voice::preferred_native_model_id(&cfg);
-                    if crate::voice::sherpa_bin_path().is_none() || crate::voice::native_model_dir(nid).is_none() {
-                        line(out, &format!("正在首次下载本地原生小模型 [{nid}]（优先从 Gitee / GitHub 镜像拉取，一次下载永久离线可用）…"))?;
-                        out.flush()?;
-                        if let Err(e) = runtime.block_on(crate::voice::ensure_native_model_installed(nid)) {
-                            failure(out, &e.to_string())?;
-                            return Ok(());
-                        }
-                        line(out, &format!("✓ 本地原生小模型 [{nid}] 下载并校验完成。"))?;
-                    }
-                }
                 crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
                 match crate::voice::LiveRecorder::start(&cfg) {
                     Ok(rec) => {
                         *voice_tick = 0;
-                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 实时字幕：{} · 模式：{}）——说完停顿自动结束，或按 Enter / Alt+V 结束。",
+                        line(out, &format!("🎙 开始语音录音（采集：{} · 语音源：{} · 语言：{} · 实时字幕：{} · 模式：{}）——{}按 Enter 结束（Esc 取消）。",
                             rec.backend(),
                             if cfg.source.eq_ignore_ascii_case("external") { format!("外部({})", cfg.external_profile) } else { format!("本地({})", crate::voice::preferred_native_model_id(&cfg)) },
                             cfg.lang_badge(),
                             if cfg.streaming_subtitles { "开" } else { "关" },
-                            if cfg.autosend { "自动发送" } else { "填入输入框" }
+                            if cfg.autosend && active_model.is_some() { "自动发送" } else { "填入输入框" },
+                            if cfg.vad_auto_stop { "说完停顿自动结束，或" } else { "" }
                         ))?;
                         *voice_rec = Some(rec);
                     }
@@ -6858,20 +8321,9 @@ fn handle_voice_local<W: Write>(
                 if !running { state.status.clear(); }
                 line(out, "✓ 已关闭免提连续实时语音对话（/voice live off）。")?;
             } else {
-                if cfg.needs_initial_setup() {
-                    cfg.source = "local".into();
-                    let _ = cfg.save();
-                }
-                if cfg.source.eq_ignore_ascii_case("local") {
-                    let nid = crate::voice::preferred_native_model_id(&cfg);
-                    if crate::voice::sherpa_bin_path().is_none() || crate::voice::native_model_dir(nid).is_none() {
-                        line(out, &format!("正在首次下载本地原生小模型 [{nid}]…"))?;
-                        out.flush()?;
-                        if let Err(e) = runtime.block_on(crate::voice::ensure_native_model_installed(nid)) {
-                            failure(out, &e.to_string())?;
-                            return Ok(());
-                        }
-                    }
+                if !voice_capture_ready(&cfg, active_model.as_ref()) {
+                    show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
+                    return Ok(());
                 }
                 crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
                 match crate::voice::LiveRecorder::start(&cfg) {
@@ -7019,45 +8471,13 @@ fn handle_voice_local<W: Write>(
                 rest.trim().to_ascii_lowercase()
             };
             if let Some(spec) = crate::voice::find_native_spec(&target_id) {
-                cfg.source = "local".into();
-                cfg.native_model = spec.id.to_owned();
-                cfg.save()?;
-                if crate::voice::sherpa_bin_path().is_some() && crate::voice::native_model_dir(spec.id).is_some() {
-                    line(out, &format!("✓ 已切换本地原生语音小模型 [{}]（已就绪，离线可用）。按 Alt+V / F8 或输入 /voice 开始录音。", spec.id))?;
-                } else {
-                    line(out, &format!("正在下载本地原生语音小模型 [{}]（约 {} MiB，优先从你的 Gitee / GitHub 镜像拉取，一次下载永久离线可用）…", spec.id, spec.size_mb))?;
-                    out.flush()?;
-                    match runtime.block_on(crate::voice::ensure_native_model_installed(spec.id)) {
-                        Ok((_, _, dir)) => {
-                            line(out, &format!("✓ 本地原生语音小模型 [{}] 已就绪：{}。按 Alt+V / F8 或输入 /voice 即可开始录音。", spec.id, dir.display()))?;
-                        }
-                        Err(e) => failure(out, &e.to_string())?,
-                    }
-                }
+                select_voice_local(out, runtime, voice_install, spec)?;
             } else {
                 failure(out, &format!("未知本地原生模型：{target_id}（可选：sensevoice-small | whisper-base | whisper-turbo）"))?;
             }
         }
         "use-external" => {
-            let choice = rest.trim();
-            if choice.is_empty() || choice == "__connect__" {
-                line(out, "正在打开 `/connect` 接入外部模型（接入完成后运行 `/voice model` 即可看到并选用）…")?;
-                state.connect = Some(Connect::start(runtime.clone()));
-            } else {
-                match crate::profiles::resolve_spec(choice, None) {
-                    Ok(m) => {
-                        cfg.source = "external".into();
-                        cfg.external_profile = choice.to_owned();
-                        cfg.model = m.name.clone();
-                        cfg.base_url.clear();
-                        cfg.api_key.clear();
-                        cfg.backend = "auto".into();
-                        cfg.save()?;
-                        line(out, &format!("✓ 已选用 /connect 外部语音模型：{}（{} · 外部不可用时自动回落本地小模型）。按 Alt+V / F8 或 /voice 开始录音。", choice, m.name))?;
-                    }
-                    Err(e) => failure(out, &format!("无法从 /connect 解析外部模型 {choice}：{e}（请先通过 /connect 接入）"))?,
-                }
-            }
+            select_voice_external(out, state, runtime, voice_install, rest)?;
         }
         "lang" | "language" => {
             if rest.trim().is_empty() {
@@ -7144,10 +8564,10 @@ fn handle_voice_local<W: Write>(
             } else if r == "off" || r == "false" {
                 cfg.vad_auto_stop = false;
                 cfg.save()?;
-                line(out, "已关闭语音停顿自动结束（需手动按 Enter/Alt+V 结束）。")?;
+                line(out, "已关闭语音停顿自动结束（需手动按 Enter 结束，Esc 取消）。")?;
             } else if let Ok(ms) = r.parse::<u32>() {
                 cfg.vad_auto_stop = true;
-                cfg.vad_silence_ms = ms.clamp(600, 6000);
+                cfg.vad_silence_ms = crate::voice::clamp_vad_ms(ms);
                 cfg.save()?;
                 line(out, &format!("已设置停顿自动结束时长：{}ms。", cfg.vad_silence_ms))?;
             } else {
@@ -7194,17 +8614,15 @@ fn handle_voice_local<W: Write>(
                     line(out, "切换用法：/voice use-local <模型名>  或  /voice use-external <profile/model>")?;
                 }
             } else if let Some(spec) = crate::voice::find_native_spec(target) {
-                cfg.source = "local".into();
-                cfg.native_model = spec.id.to_owned();
-                cfg.save()?;
-                line(out, &format!("已切换为本地原生小模型：{}（首次录音或 /voice setup 自动下载）。", spec.id))?;
-            } else if crate::profiles::resolve_spec(target, None).is_ok() {
-                cfg.source = "external".into();
-                cfg.external_profile = target.to_owned();
-                cfg.save()?;
-                line(out, &format!("已切换为 /connect 外部语音模型：{target}。"))?;
+                select_voice_local(out, runtime, voice_install, spec)?;
             } else {
-                failure(out, &format!("未找到本地或 /connect 语音模型：{target}（运行 /voice model 交互选择，或 /connect 接入新模型）"))?;
+                match crate::voice::voice_resolve_external_route(target) {
+                    Ok(model) => select_voice_external_model(out, voice_install, target, &model)?,
+                    Err(_) => failure(
+                        out,
+                        &format!("未找到本地或 /connect 语音模型：{target}（运行 /voice 打开配置，或 /connect 接入新模型）"),
+                    )?,
+                }
             }
         }
         "glossary" => {
@@ -7230,14 +8648,21 @@ fn handle_voice_local<W: Write>(
             }
         }
         "config" | "status" | "doctor" => {
+            line(out, &format!("语音配置：当前 {}", voice_config_summary(&cfg)))?;
+            if let Some(id) = voice_install.pending() {
+                line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
+            }
             line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
-            line(out, "子命令：/voice（录音）· /voice live（免提连续对话/Alt+L）· /voice model · /voice lang · /voice speak on|off · /voice reflex on|off · /voice subtitles on|off · /voice daemon [start|stop|status] · /voice vad <ms> · /voice glossary · /voice <音频路径>")?;
+            line(out, voice_usage())?;
+        }
+        "help" | "?" => {
+            line(out, &voice_usage())?;
         }
         _ => {
             let p = Path::new(arg);
             let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
             if !full.is_file() {
-                failure(out, &format!("未找到音频文件或未知子命令：{arg}（输入 /voice config 查看用法）"))?;
+                failure(out, &format!("未找到音频文件或未知子命令：{arg}（输入 /voice help 查看用法）"))?;
             } else {
                 match crate::voice::load_audio_file(&full) {
                     Ok((bytes, fname, mime, audio_ms)) => {
@@ -7258,6 +8683,18 @@ fn handle_voice_local<W: Write>(
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
+    // Register synchronously, before raw mode; poll the notification on the UI tick.
+    #[cfg(unix)]
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    #[cfg(unix)]
+    let shutdown = runtime.spawn(runtime.block_on(async { crate::platform::terminate() })?);
+    #[cfg(unix)]
+    let mut job_control = tty::JobControl::new(runtime.handle())?;
+    #[cfg(unix)]
+    let mut discovery_runtime = Some(runtime);
+    #[cfg(windows)]
+    let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
+    let mut refresh: Option<tokio::task::JoinHandle<Result<(usize, usize)>>> = None;
     let guard = Terminal::enter(mode, color, false)?;
     let mut out = Screen::new(io::BufWriter::new(io::stdout()), color);
     out.expanded=false;
@@ -7274,12 +8711,26 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     // Like the live loop, the page opens on a banner the screen can draw again at
     // another width.
     brand(&mut out, &state, None)?;
-    let mut discovery_runtime: Option<tokio::runtime::Runtime> = None;
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
     let mut voice_live = false;
+    let mut manual_finish = false;
     let mut voice_tick: usize = 0;
+    let mut voice_install = VoiceInstall::default();
     loop {
+        #[cfg(unix)]
+        if shutdown.is_finished() { return Err(crate::t!("已终止").into()); }
+        #[cfg(unix)]
+        job_control.tick(&guard, &mut out, &mut state)?;
+        if let Some(rt) = &discovery_runtime
+            && refresh.as_ref().is_some_and(|task| task.is_finished())
+        {
+            out.restore()?;
+            match rt.block_on(refresh.take().unwrap())? {
+                Ok((refreshed, total)) => line(&mut out, &format!("已刷新 {refreshed} 个供应商，共缓存 {total} 个模型"))?,
+                Err(error) => failure(&mut out, &error.to_string())?,
+            }
+        }
         if let Some(rt) = &discovery_runtime
             && let Some(result) = state.update.poll(rt.handle())
         {
@@ -7292,7 +8743,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 state.status.clear();
                 out.restore()?;
                 failure(&mut out, &err)?;
-            } else if rec.auto_stopped() {
+            } else if manual_finish || rec.auto_stopped() {
                 let r = voice_rec.take().unwrap();
                 let cfg = crate::voice::VoiceConfig::load();
                 let ws = std::env::current_dir()?;
@@ -7317,32 +8768,17 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 let cfg = crate::voice::VoiceConfig::load();
                 let secs = rec.elapsed_ms() as f32 / 1000.0;
                 let vu = crate::voice::vu_meter(rec.level(), voice_tick);
-                state.status = format!("🎙 录音中 [{}] {}  {secs:.1}s · Enter/Alt+V 结束 · Esc 取消", cfg.lang_badge(), vu);
+                state.status = format!("🎙 录音中 [{}] {}  {secs:.1}s · Enter 结束 · Esc 取消", cfg.lang_badge(), vu);
             }
         }
+        manual_finish = false;
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
             && let Some(rt) = &discovery_runtime
         {
             let task = voice_stt.take().unwrap();
             state.status.clear();
             match rt.block_on(task) {
-                Ok(Ok(res)) => {
-                    let badge = format!(
-                        "✓ 语音识别 [{} · {:.1}s · {}ms{}]",
-                        res.detected_language,
-                        res.audio_ms as f32 / 1000.0,
-                        res.stt_ms,
-                        if res.polished { " · 精校" } else { "" }
-                    );
-                    if !state.draft.is_empty() && !state.draft.ends_with([' ', '\n']) {
-                        state.insert(" ");
-                    }
-                    state.insert(&res.text);
-                    state.ephemeral_hint = Some((
-                        format!("{badge} · 已填入输入框（连接模型后按 Enter 发送）"),
-                        std::time::Instant::now(),
-                    ));
-                }
+                Ok(Ok(res)) => apply_preview_voice_transcription(&mut state, &res),
                 Ok(Err(e)) => {
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
@@ -7352,6 +8788,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     failure(&mut out, &e.to_string())?;
                 }
             }
+        }
+        if let Some(rt) = &discovery_runtime {
+            poll_voice_install(&mut out, &mut voice_install, rt.handle())?;
         }
         // The grid is asked every tick: a font zoom changes it without a resize event.
         if let Ok((cols, rows)) = terminal::size()
@@ -7363,7 +8802,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         if harvest_connect(&mut out, &mut state)? { continue; }
         let wait = if state.connect.as_ref().is_some_and(Connect::discovering) {
             8
-        } else if voice_rec.is_some() || voice_stt.is_some() {
+        } else if voice_rec.is_some() || voice_stt.is_some() || voice_install.pending().is_some() {
             40
         } else {
             200
@@ -7383,7 +8822,18 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
         }
         let action = match event {
-            Event::Key(key) if key.code == KeyCode::Esc && (voice_rec.is_some() || voice_stt.is_some()) => {
+            // Reuse the automatic finish path before accepting another event.
+            // Never let an Enter intended for the recorder submit the draft.
+            Event::Key(key) if voice_rec.is_some() && key.code == KeyCode::Enter => {
+                manual_finish = key.kind == KeyEventKind::Press;
+                continue;
+            }
+            Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
+                && voice_record_shortcut(&key) => continue,
+            Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
+                && key.kind == KeyEventKind::Press
+                && (voice_esc_cancels(&state, true, &key)
+                    || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) => {
                 if let Some(rec) = voice_rec.take() { rec.cancel(); }
                 if let Some(task) = voice_stt.take() { task.abort(); }
                 state.status.clear();
@@ -7391,13 +8841,18 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 line(&mut out, "已取消语音录音/识别。")?;
                 continue;
             }
+            Event::Key(key) if !state.snapshot && !state.has_modal_or_menu()
+                && key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('l' | 'L'))
+                && key.modifiers.contains(KeyModifiers::ALT) => Action::Preview("/voice live".into()),
             Event::Key(key)
-                if ((key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::ALT))
-                    || key.code == KeyCode::F(8))
+                if voice_record_shortcut(&key)
                     && key.kind == KeyEventKind::Press
+                    && voice_rec.is_none()
+                    && voice_stt.is_none()
                     && !state.snapshot =>
             {
-                Action::Preview("/voice".into())
+                Action::Preview("/voice record".into())
             }
             Event::Key(key) => state.key(key),
             Event::Paste(text) => {
@@ -7419,12 +8874,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     if let Some(profile) = model.profile.as_deref() {
                         let _ = crate::profiles::remember_last(profile, &model.name);
                     }
-                    // Purge the stale "未连接模型" preview banner from both viewport and
-                    // scrollback before handing off to run_live, so scrollback never keeps
-                    // two Lyon header cards.
-                    if out.color {
-                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                    }
+                    prepare_live_page(&mut out)?;
                     line(
                         &mut out,
                         &crate::t!("已选择 {}，下次发送时使用。", model.profile.as_deref().unwrap_or(&model.name)),
@@ -7472,28 +8922,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 out.flush()?;
                 return Ok(None);
             }
-            Command::Clear => {
-                if color {
-                    out.forget();
-                    if mode == Mode::Inline && !out.pinned_dock {
-                        out.inline_row = 0;
-                        out.inline_drawn = false;
-                        out.inline_up = 0;
-                        out.inline_row_widths.clear();
-                        out.inline_cursor_col = 0;
-                        out.inline_footer = None;
-                        out.inline_midline = false;
-                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                        brand(&mut out, &state, None)?;
-                    } else {
-                        write!(out, "\x1b[r")?;
-                        execute!(out, Clear(ClearType::Purge), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                        reserve_prompt(&mut out)?;
-                        queue!(out, cursor::SavePosition)?;
-                        brand(&mut out, &state, None)?;
-                    }
-                } else { line(&mut out, crate::t!("已清理当前输入，滚动历史保留。"))?; }
-            }
+            Command::Clear => clear_view(&mut out, &state, None)?,
             Command::Help if argument.is_empty() && out.color && !state.snapshot => {
                 open_help(&mut state, None);
             }
@@ -7514,6 +8943,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                         "预览模式不连接模型。请配置 lyon-rust/profiles.json 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL 后启动实时会话。"
                     ),
                 )?;
+            }
+            Command::Models if argument == "refresh" => {
+                if discovery_runtime.is_none() { discovery_runtime = Some(crate::runtime()?); }
+                if refresh.is_none() {
+                    let rt = discovery_runtime.as_ref().unwrap();
+                    refresh = Some(rt.spawn(crate::profiles::refresh_cached_models()));
+                }
+                line(&mut out, "正在刷新供应商模型列表…")?;
             }
             Command::Models if argument.is_empty() => {
                 open_profile_picker(&mut out, &mut state, None, None)?;
@@ -7536,6 +8973,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     if let Some(profile) = model.profile.as_deref() {
                         let _ = crate::profiles::remember_last(profile, &model.name);
                     }
+                    prepare_live_page(&mut out)?;
                     out.flush()?;
                     return Ok(Some(model));
                 }
@@ -7579,6 +9017,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 handle_skills_local(&mut out, &mut state, &root, None, argument, color)?;
             }
             Command::Local("/voice") if db.is_none() => {
+                // Continuous conversation requires the connected turn loop. Never
+                // start a one-shot microphone while advertising hands-free mode.
+                if split(argument.trim()).0.eq_ignore_ascii_case("live") {
+                    line(&mut out, "连续语音对话需要先连接模型。预览中可按 Alt+V / F8 单次录音。")?;
+                    continue;
+                }
                 let root = std::env::current_dir()?;
                 let handle = match &discovery_runtime {
                     Some(rt) => rt.handle().clone(),
@@ -7599,6 +9043,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     &mut voice_stt,
                     &mut voice_live,
                     &mut voice_tick,
+                    &mut voice_install,
                     false,
                     &argument,
                     color,
@@ -7606,6 +9051,60 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             }
             Command::Local("/desktop") if db.is_none() => {
                 handle_desktop_local(&mut out, &argument)?;
+            }
+            Command::Local("/plugins" | "/plugin") if db.is_none() => {
+                let root = std::env::current_dir()?;
+                let trimmed = argument.trim();
+                if trimmed.is_empty() && color {
+                    open_plugins_hub(&mut state, &root, None);
+                } else {
+                    let catalog = Catalog::load(&root, None);
+                    let lock = crate::plugins::discover(crate::plugins::load_lockfile);
+                    let project_agents = crate::tools::Tools::new(&root, false, false)
+                        .ok()
+                        .and_then(|t| t.open_dir(".lyon/agents").ok());
+                    let preview_agents = crate::agents::load(crate::agents::global_dir().ok().as_deref(), project_agents.as_ref()).unwrap_or_default();
+                    let rows = crate::mcp::configured_rows().unwrap_or_default();
+                    let hooks = crate::hooks::path().and_then(|p| crate::hooks::Hooks::load_with_plugins(&p)).unwrap_or_default();
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+                    let rest = parts.next().unwrap_or("").trim();
+                    match sub.as_str() {
+                        "install" | "update" | "remove" | "uninstall" | "verify" => {
+                            let result = crate::permissions::load(&root, &crate::permissions::Change::default())
+                                .and_then(|policy| crate::commands::plugin_operation(&sub, rest, policy))
+                                .unwrap_or_else(|err| format!("/plugins {sub}: {err}"));
+                            state.catalog = Catalog::load(&root, None);
+                            line(&mut out, &result)?;
+                        }
+                        "reload" => {
+                            // Preview has no running agent. The catalog and agents above
+                            // were loaded for this command, never from the old picker.
+                            if rest.is_empty() {
+                                line(&mut out, &format!("Lyon 扩展（已重载） Skills:{} Agents:{} Plugins:{}",
+                                    catalog.skills.len(), preview_agents.len(), lock.plugins.len()))?;
+                            } else { line(&mut out, "用法：/plugins reload")?; }
+                        }
+                        "" | "list" => {
+                            line(&mut out, "Lyon 扩展")?;
+                            line(&mut out, &format!("  - Skills：{} 项 · 用 /skills 选择或 /plugins search <词> 查询", catalog.skills.len()))?;
+                            line(&mut out, &format!("  - Agents：{} 个 · 用 /agents 切换", preview_agents.len()))?;
+                            line(&mut out, &format!("  - Commands：{} 个自定义命令", catalog.custom.len()))?;
+                            line(&mut out, &format!("  - MCP：{} 个 · Hooks：{} 个", rows.len(), hooks.labels().count()))?;
+                            line(&mut out, &format!("  - Plugins：{} 个已安装 · /plugins search <词> · /plugins info <名称>", lock.plugins.len()))?;
+                        }
+                        _ => {
+                            let (action, query) = match sub.as_str() {
+                                "info" | "show" => ("info", rest),
+                                "search" | "find" | "query" | "s" | "q" => ("search", rest),
+                                _ => ("search", trimmed),
+                            };
+                            let text = crate::commands::extension_query(action, query, &catalog,
+                                &preview_agents, &lock, &rows, &hooks).unwrap_or_else(|e| e.to_string());
+                            line(&mut out, &text)?;
+                        }
+                    }
+                }
             }
             Command::Editor | Command::Terminal => child(&guard, &mut out, &mut state, &std::env::current_dir()?, command)?,
             _ => line(&mut out, crate::t!("此命令需要实时会话。请先用 /connect NAME 选择模型。"))?,
@@ -7616,6 +9115,36 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_turn_done_after_canceled_thought_restores_next_header() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.expanded = false;
+        out.width = 100;
+        let mut status = String::new();
+        let mut reply = Reply::default();
+        reply
+            .update(&mut out, Update::Thinking("canceled thought".into()), &mut status)
+            .unwrap();
+        attached_turn_done(&mut out, &mut reply).unwrap();
+        reply
+            .update(&mut out, Update::Thinking("next thought".into()), &mut status)
+            .unwrap();
+        reply
+            .update(
+                &mut out,
+                Update::Thought(crate::progress::ThoughtEvent::new(
+                    std::time::Duration::from_millis(420),
+                    3,
+                )),
+                &mut status,
+            )
+            .unwrap();
+        reply.finish(&mut out).unwrap();
+        let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert_eq!(text.matches("tokens").count(), 2, "{text:?}");
+        assert!(text.contains("0.4s"), "{text:?}");
+    }
     fn key(state: &mut State, code: KeyCode) -> Action {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -7748,6 +9277,50 @@ mod tests {
                 recommended, notes: String::new() }),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn audit_ui_multiline_update_pages_preserve_text_and_option_rows() {
+        let mut state = pending_update(true);
+        if let StartupUpdate::Pending(notice) = &mut state.update {
+            notice.notes = "alpha\rbravo\n\ncharlie\tdelta\x07".into();
+        }
+        assert!(state.show_update(false));
+        let mut pages = String::new();
+        for index in 0..100 {
+            let StartupUpdate::Prompt { page, .. } = &mut state.update else { unreachable!() };
+            *page = index;
+            let (view, items) = update_view(&mut state, 14).unwrap();
+            if !matches!(state.update, StartupUpdate::Prompt { page, .. } if page == index) { break; }
+            assert!(!view.page.chars().any(char::is_control), "{:?}", view.page);
+            assert!(view.page.width() <= 14);
+            assert_eq!(items.len(), 3);
+            pages.push_str(&view.page);
+        }
+        assert!(pages.split_whitespace().collect::<Vec<_>>().join(" ").contains("alpha bravo charlie delta"));
+    }
+
+    #[test]
+    fn audit_ui_short_resize_settles_and_recovers() {
+        let mut out = Screen::new(Vec::new(), true);
+        let mut state = State::default();
+        out.append("history\n").unwrap();
+        state.insert("draft");
+        for rows in 1..=4 {
+            let cols = 60 + rows;
+            out.writer.clear();
+            draw_input_at(&mut out, &mut state, cols, rows).unwrap();
+            assert!(!grid_changed(&out, cols, rows), "height {rows}");
+            let frame = std::str::from_utf8(&out.writer).unwrap();
+            assert!(frame.contains("\x1b[r") && !frame.contains("\x1b[1;1r"));
+            out.writer.clear();
+            draw_input_at(&mut out, &mut state, cols, rows).unwrap();
+            assert!(!out.writer.windows(3).any(|w| w == b"\x1b[r"));
+        }
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, 64, 24).unwrap();
+        let frame = std::str::from_utf8(&out.writer).unwrap();
+        assert!(frame.contains("\x1b[1;21r") && frame.contains("history") && frame.contains("draft"));
     }
 
     #[test]
@@ -7935,7 +9508,7 @@ mod tests {
         reply
             .update(
                 &mut out,
-                Update::Thought(std::time::Duration::from_millis(350)),
+                Update::Thought(std::time::Duration::from_millis(350).into()),
                 &mut state.status,
             )
             .unwrap();
@@ -8703,6 +10276,655 @@ mod tests {
         );
     }
 
+    /// A project with a `.lyon/skills` directory, removed when the test ends.
+    struct SkillProject(std::path::PathBuf);
+
+    impl SkillProject {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lyon-terminal-skill-slash-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join(".lyon/skills")).unwrap();
+            Self(path)
+        }
+
+        /// Writes `.lyon/skills/<dir>/SKILL.md` whose `name` is `name`; the folder.
+        fn install(&self, dir: &str, name: &str, description: &str, body: &str) -> std::path::PathBuf {
+            let folder = self.0.join(".lyon/skills").join(dir);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+            )
+            .unwrap();
+            folder
+        }
+
+        /// Writes `.lyon/commands/<name>.md`, a custom command taking `$ARGUMENTS`.
+        fn command(&self, name: &str, description: &str, body: &str) {
+            let folder = self.0.join(".lyon/commands");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join(format!("{name}.md")),
+                format!("---\ndescription: {description}\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for SkillProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A live state over `project` with the catalog read now, through `project`'s tools.
+    fn skill_state(project: &SkillProject) -> Result<State> {
+        let tools = crate::tools::Tools::new(&project.0, false, false)?;
+        Ok(State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&project.0, Some(&tools)),
+            ..State::default()
+        })
+    }
+
+    fn skill_index(state: &State, dir: &str) -> usize {
+        state.catalog.skills.iter().position(|skill| skill.dir == dir).unwrap_or_else(|| panic!("{dir} is in the catalog"))
+    }
+
+    #[test]
+    fn skill_slash_25_skill_installed_mid_session_answers_by_name_without_reload() -> Result<()> {
+        let project = SkillProject::new("live");
+        let tools = crate::tools::Tools::new(&project.0, false, false)?;
+        let mut state = State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&project.0, Some(&tools)),
+            ..State::default()
+        };
+        // The session opened before the skill existed: neither spelling is known.
+        for text in ["/ss25-office-assistant", "/办公小助理 整理周报"] {
+            assert!(matches!(state.resolve(text), Resolved::Unknown(_)), "{text}");
+        }
+        // Installed while the session runs: an English directory, a Chinese name. What
+        // the loader refuses stays out: a linked folder, a linked SKILL.md, a hidden one.
+        project.install(
+            "ss25-office-assistant",
+            "办公小助理",
+            "整理周报",
+            "1. 收集本周完成事项\n2. 输出周报",
+        );
+        #[cfg(unix)]
+        {
+            let real = project.0.join("elsewhere");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("SKILL.md"), "---\nname: ss25-link-dir\n---\nlinked\n").unwrap();
+            std::os::unix::fs::symlink(&real, project.0.join(".lyon/skills/ss25-link-dir")).unwrap();
+            std::fs::write(project.0.join("target.md"), "---\nname: ss25-link-file\n---\nlinked\n").unwrap();
+            let linked = project.install("ss25-link-file", "ss25-link-file", "d", "linked");
+            std::fs::remove_file(linked.join("SKILL.md")).unwrap();
+            std::os::unix::fs::symlink(project.0.join("target.md"), linked.join("SKILL.md")).unwrap();
+        }
+        project.install(".ss25-hidden", "ss25-hidden", "d", "hidden");
+
+        // Keystrokes never reread the disk: typing the line and submitting it from the
+        // draft leave the catalog as it was.
+        let before = state.catalog.clone();
+        state.insert("/办公小助理 整理周报");
+        assert!(matches!(
+            key(&mut state, KeyCode::Enter),
+            Action::Preview(text) if text == "/办公小助理 整理周报"
+        ));
+        assert_eq!(state.catalog, before, "typing does not reread the project");
+
+        // The submitted line rereads once, through the loader: both spellings reach the
+        // skill and the task text after the name is kept.
+        state.reread_if_unknown("/办公小助理 整理周报", &project.0, Some(&tools));
+        for (text, argument) in [
+            ("/办公小助理 整理周报", "整理周报"),
+            ("/ss25-office-assistant 整理周报", "整理周报"),
+            ("  /办公小助理   整理 周报  ", "整理 周报"),
+            ("/办公小助理 ", ""),
+        ] {
+            assert!(
+                matches!(state.resolve(text), Resolved::Skill(skill, found) if skill.dir == "ss25-office-assistant"
+                    && skill.name == "办公小助理"
+                    && !skill.global
+                    && found == argument),
+                "{text}"
+            );
+        }
+        let dirs: Vec<&str> = state.catalog.skills.iter().map(|skill| skill.dir.as_str()).collect();
+        for refused in ["ss25-link-dir", "ss25-link-file", ".ss25-hidden"] {
+            assert!(!dirs.contains(&refused), "the reread keeps the loader's rules: {dirs:?}");
+        }
+
+        // A line something already answers does not reread: the skill is gone from disk
+        // yet still known; one nothing answers does.
+        std::fs::remove_dir_all(project.0.join(".lyon/skills/ss25-office-assistant")).unwrap();
+        for text in ["/help", "/办公小助理 整理周报"] {
+            state.reread_if_unknown(text, &project.0, Some(&tools));
+        }
+        assert!(matches!(state.resolve("/办公小助理"), Resolved::Skill(..)));
+        state.reread_if_unknown("/ss25-nothing", &project.0, Some(&tools));
+        assert!(matches!(state.resolve("/办公小助理"), Resolved::Unknown("/办公小助理")));
+        Ok(())
+    }
+
+    #[test]
+    fn skill_slash_25_skill_name_is_an_alias_below_commands_and_the_directory() {
+        let state = State {
+            catalog: Catalog {
+                custom: vec![custom("notes", "x")],
+                skills: vec![
+                    skill("ss25-office-assistant", "办公小助理", false),
+                    skill("weekly-report", "周报助手", true),
+                    skill("help", "help-alias", false),
+                    skill("skill", "alias-killer", false),
+                    skill("anything", "notes", false),
+                    skill("report", "日报", false),
+                    skill("daily", "report", true),
+                ],
+                ..Catalog::default()
+            },
+            ..State::default()
+        };
+        // The built-in table with its aliases, then the custom commands, keep precedence.
+        assert!(matches!(state.resolve("/help"), Resolved::Builtin(Command::Help, "")));
+        assert!(matches!(state.resolve("/skill"), Resolved::Builtin(Command::Local("/skills"), "")));
+        assert!(matches!(state.resolve("/notes"), Resolved::Custom(c, "") if c.name == "notes"));
+        // The frontmatter name addresses the skill like its directory does.
+        for name in ["/办公小助理", "/ss25-office-assistant"] {
+            assert!(
+                matches!(state.resolve(name), Resolved::Skill(s, "") if s.dir == "ss25-office-assistant" && s.name == "办公小助理"),
+                "{name}"
+            );
+        }
+        assert!(
+            matches!(state.resolve("/周报助手"), Resolved::Skill(s, "") if s.dir == "weekly-report" && s.global),
+            "a global skill by name"
+        );
+        // A directory outranks another skill's name, so `/report` keeps its meaning.
+        assert!(matches!(state.resolve("/report"), Resolved::Skill(s, "") if s.dir == "report"));
+        assert!(matches!(state.resolve("/日报"), Resolved::Skill(s, "") if s.dir == "report"));
+        assert!(matches!(state.resolve("/daily"), Resolved::Skill(s, "") if s.dir == "daily" && s.name == "report"));
+        // The match is exact, as `load_skill` is.
+        assert!(matches!(state.resolve("/办公小助理x"), Resolved::Unknown("/办公小助理x")));
+        assert_eq!(
+            state.unknown("/办公小助理x"),
+            "未找到命令 /办公小助理x（输入 /help 查看全部）"
+        );
+        // A snapshot offers its five commands only, by either spelling, and never rereads.
+        let project = SkillProject::new("snapshot");
+        project.install("ss25-office-assistant", "办公小助理", "d", "body");
+        let mut snapshot = State {
+            snapshot: true,
+            catalog: state.catalog.clone(),
+            ..State::default()
+        };
+        for text in ["/办公小助理", "/ss25-office-assistant", "/notes"] {
+            assert!(
+                matches!(snapshot.resolve(text), Resolved::Unknown(name) if name == text),
+                "{text}"
+            );
+        }
+        snapshot.reread_if_unknown("/办公小助理", &project.0, None);
+        assert_eq!(snapshot.catalog, state.catalog, "a snapshot stays read-only");
+    }
+
+    #[test]
+    fn skill_slash_25_picker_fill_and_typed_name_reach_the_same_turn() -> Result<()> {
+        let project = SkillProject::new("picker");
+        project.install(
+            "ss25-office-assistant",
+            "办公小助理",
+            "整理周报",
+            "1. 收集本周完成事项\n2. 输出周报",
+        );
+        let tools = crate::tools::Tools::new(&project.0, false, false)?;
+        let skills = crate::context::skill_list(&tools);
+        let office = skills
+            .iter()
+            .find(|skill| skill.dir == "ss25-office-assistant")
+            .cloned()
+            .expect("the project skill is listed");
+        let fresh = || State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&project.0, Some(&tools)),
+            ..State::default()
+        };
+        // `/skills` lists the name; Enter fills the draft with it.
+        let mut picked = fresh();
+        picked.picker = Some(Picker::skills(skills, String::new()));
+        picked.selected = picked
+            .picker
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .position(|(label, _)| label == "办公小助理")
+            .unwrap();
+        assert!(matches!(key(&mut picked, KeyCode::Enter), Action::None));
+        assert!(picked.picker.is_none());
+        assert_eq!(picked.draft, "/办公小助理 ");
+        picked.insert("整理周报");
+        assert_eq!(picked.draft, "/办公小助理 整理周报");
+        // The same line typed from scratch, submitted from the draft.
+        let mut typed = fresh();
+        typed.insert("/办公小助理 整理周报");
+        let Action::Preview(text) = key(&mut typed, KeyCode::Enter) else {
+            panic!("Enter submits the draft as typed")
+        };
+        // What the preview fills for the directory spelling: the name, then the task text.
+        let prompt = skill_prompt(&office.name, &office.location, "整理周报");
+
+        let (_rt, chat) =
+            crate::commands::fixture_chat(&project.0, &project.0.join("sessions.db"), "http://127.0.0.1:1")?;
+        let turn = |state: &State, text: &str| match state.resolve(text) {
+            Resolved::Skill(skill, argument) => expand_skill_turn(&chat, skill, argument),
+            _ => panic!("{text:?} did not reach the skill"),
+        };
+        let from_picker = turn(&picked, &picked.draft);
+        assert_eq!(
+            from_picker,
+            "[Skill: 办公小助理]\n---\nname: 办公小助理\ndescription: 整理周报\n---\n\
+             1. 收集本周完成事项\n2. 输出周报\n\n整理周报",
+            "the skill's file, then the task text as typed"
+        );
+        assert_eq!(turn(&typed, &text), from_picker, "typed directly");
+        assert_eq!(prompt, "/办公小助理 整理周报");
+        assert_eq!(turn(&typed, &prompt), from_picker, "through the preview's fill");
+        assert_eq!(turn(&typed, "/ss25-office-assistant 整理周报"), from_picker, "by directory");
+        Ok(())
+    }
+
+    #[test]
+    fn skill_slash_25_skills_picker_avoids_custom_and_crossed_name_conflicts() -> Result<()> {
+        let project = SkillProject::new("slash-conflicts");
+        project.command("notes", "自定义笔记", "CUSTOM-BODY $ARGUMENTS");
+        project.command("blocked", "重名命令", "BLOCKED-CUSTOM $ARGUMENTS");
+        project.install("ss25-memo", "notes", "备忘录", "SKILL-MEMO-BODY");
+        project.install("report", "日报", "日报技能", "SKILL-DAILY-BODY");
+        project.install("daily", "report", "日报别名", "SKILL-DAILY-ALIAS-BODY");
+        project.install("notes", "办公小助理", "目录冲突", "SKILL-NOTES-DIR-BODY");
+        project.install("blocked", "blocked", "完全重名", "SKILL-BLOCKED-BODY");
+        let tools = crate::tools::Tools::new(&project.0, false, false)?;
+        let mut state = State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&project.0, Some(&tools)),
+            ..State::default()
+        };
+        let (_rt, chat) =
+            crate::commands::fixture_chat(&project.0, &project.0.join("sessions.db"), "http://127.0.0.1:1")?;
+        let pick = |state: &mut State, label: &str, extra: &str| -> Result<String> {
+            state.picker = Some(Picker::skills(state.catalog.skills.clone(), String::new()));
+            state.selected = state
+                .picker
+                .as_ref()
+                .unwrap()
+                .entries()
+                .iter()
+                .position(|(entry, _)| entry == label)
+                .unwrap_or_else(|| panic!("{label} is listed in /skills"));
+            assert!(matches!(key(state, KeyCode::Enter), Action::None));
+            assert!(state.picker.is_none());
+            assert!(state.draft.starts_with('/') && state.draft.ends_with(' '), "picked draft: {:?}", state.draft);
+            state.insert(extra);
+            let draft = state.draft.clone();
+            let Action::Preview(text) = key(state, KeyCode::Enter) else {
+                panic!("{draft:?} submits on Enter")
+            };
+            assert_eq!(text, draft, "the selected line is submitted as edited");
+            let Resolved::Skill(skill, argument) = state.resolve(&text) else {
+                panic!("{text:?} reaches a skill instead of a custom command")
+            };
+            assert_eq!(argument, extra.trim(), "{text:?} keeps the task arguments");
+            Ok(expand_skill_turn(&chat, skill, argument))
+        };
+
+        // A skill named like a custom command is selected through its directory alias.
+        let body = pick(&mut state, "notes", "整理 周报")?;
+        assert!(body.contains("SKILL-MEMO-BODY") && body.ends_with("整理 周报"), "{body}");
+        assert!(!body.contains("CUSTOM-BODY"), "{body}");
+
+        // Crossed directory/display names must resolve to the selected skill's own file.
+        let body = pick(&mut state, "report", "别名任务")?;
+        assert!(body.contains("SKILL-DAILY-ALIAS-BODY") && body.ends_with("别名任务"), "{body}");
+        assert!(!body.contains("SKILL-DAILY-BODY"), "{body}");
+        let body = pick(&mut state, "日报", "日报任务")?;
+        assert!(body.contains("SKILL-DAILY-BODY") && body.ends_with("日报任务"), "{body}");
+        assert!(!body.contains("SKILL-DAILY-ALIAS-BODY"), "{body}");
+        let body = pick(&mut state, "办公小助理", "目录任务")?;
+        assert!(body.contains("SKILL-NOTES-DIR-BODY") && body.ends_with("目录任务"), "{body}");
+
+        // A skill whose name and directory both collide with a custom command still runs
+        // its own content through the exact reference fallback.
+        let body = pick(&mut state, "blocked", "精确任务")?;
+        assert!(body.contains("SKILL-BLOCKED-BODY") && body.ends_with("精确任务"), "{body}");
+        assert!(!body.contains("BLOCKED-CUSTOM"), "{body}");
+
+        // Direct typing keeps the documented precedence: built-ins, then custom commands.
+        assert!(matches!(state.resolve("/notes"), Resolved::Custom(c, "") if c.name == "notes"));
+        assert!(matches!(state.resolve("/blocked x"), Resolved::Custom(c, "x") if c.name == "blocked"));
+        assert!(matches!(state.resolve("/report"), Resolved::Skill(s, "") if s.dir == "report"));
+        assert!(matches!(state.resolve("/daily"), Resolved::Skill(s, "") if s.dir == "daily"));
+        Ok(())
+    }
+
+    #[test]
+    fn skill44_slash_menu_lists_a_skill_installed_mid_session_and_never_takes_over_a_command() -> Result<()> {
+        let project = SkillProject::new("slash-menu");
+        project.command("notes", "笔记", "记录：$ARGUMENTS");
+        let mut state = skill_state(&project)?;
+        let tools = state.tools.clone();
+        // Installed after the session read its catalog: a Chinese name in an English
+        // directory, one without a name, and three whose names would take over a command
+        // or another skill's directory.
+        project.install("ss25-office-assistant", "办公小助理", "整理周报", "1. 收集\n2. 输出");
+        project.install("ss25-plain", "", "没有名字的技能", "plain");
+        project.install("ss25-rescue", "help", "d", "body");
+        project.install("ss25-memo", "notes", "d", "body");
+        project.install("report", "日报", "d", "body");
+        project.install("daily", "report", "d", "body");
+
+        // The menu does not know them yet.
+        state.fill_draft("/".to_owned());
+        let names: Vec<String> = state.entries().into_iter().map(|(name, _)| name).collect();
+        assert!(names.iter().any(|name| name == "/notes"), "the custom command read at start-up");
+        for missing in ["/办公小助理", "/日报", "/ss25-plain"] {
+            assert!(!names.iter().any(|name| name == missing), "{missing} is not known before the menu opens");
+        }
+
+        // Typing `/` is what opens the menu: the loop rereads the catalog once for that,
+        // and the menu lists built-ins, then the custom command, then the skills.
+        state.fill_draft(String::new());
+        assert!(matches!(key(&mut state, KeyCode::Char('/')), Action::None));
+        state.reread_on_slash_open(false, &project.0, tools.as_ref());
+        let rows = state.entries();
+        let at = |label: &str| {
+            rows.iter().position(|(name, _)| name == label).unwrap_or_else(|| panic!("{label} is listed: {rows:?}"))
+        };
+        let notes = at("/notes");
+        let last_builtin =
+            rows.iter().rposition(|(name, _)| state.commands().iter().any(|(_, builtin, _)| builtin == name)).unwrap();
+        assert!(last_builtin < notes, "the built-ins come first");
+        for (label, description) in [
+            ("/办公小助理", "整理周报"),
+            ("/ss25-plain", "没有名字的技能"),
+            ("/ss25-rescue", "d"),
+            ("/ss25-memo", "d"),
+            ("/日报", "d"),
+            ("/daily", "d"),
+        ] {
+            assert!(notes < at(label), "{label} comes after the custom command");
+            assert_eq!(rows[at(label)].1, description);
+        }
+        assert_eq!(rows.iter().filter(|(name, _)| name == "/help").count(), 1, "`/help` stays the built-in's");
+        assert_eq!(rows.iter().filter(|(name, _)| name == "/notes").count(), 1, "`/notes` stays the custom command's");
+
+        // The search finds a skill by its name and by its directory alike.
+        for (query, dir, label) in [
+            ("/办公", "ss25-office-assistant", "/办公小助理"),
+            ("/ss25-of", "ss25-office-assistant", "/办公小助理"),
+            ("/日报", "report", "/日报"),
+            ("/report", "report", "/日报"),
+            ("/daily", "daily", "/daily"),
+            ("/ss25-plain", "ss25-plain", "/ss25-plain"),
+        ] {
+            state.fill_draft(query.to_owned());
+            assert_eq!(state.candidates().first(), Some(&Entry::Skill(skill_index(&state, dir))), "{query}");
+            assert_eq!(state.entries()[0].0, label, "{query}");
+        }
+        // A skill named like a command, or like another skill's directory, is not listed
+        // under that word: the query is answered by what owns the word and the skill
+        // stays reachable only through its directory.
+        for (query, hidden, shown) in [
+            ("/help", "ss25-rescue", "/help"),
+            ("/notes", "ss25-memo", "/notes"),
+            ("/report", "daily", "/日报"),
+        ] {
+            state.fill_draft(query.to_owned());
+            let found = state.candidates();
+            assert!(!found.contains(&Entry::Skill(skill_index(&state, hidden))), "{query}: {found:?}");
+            assert_eq!(state.entries()[0].0, shown, "{query}");
+        }
+        state.fill_draft("/report".to_owned());
+        assert_eq!(state.candidates().first(), Some(&Entry::Skill(skill_index(&state, "report"))));
+
+        // A keystroke after the opening does not reread: the skill is gone from disk and
+        // the menu keeps it; opening the menu again is what drops it.
+        std::fs::remove_dir_all(project.0.join(".lyon/skills/ss25-office-assistant")).unwrap();
+        let before = state.catalog.clone();
+        let was_slash = state.draft.starts_with('/');
+        assert!(matches!(key(&mut state, KeyCode::Char('x')), Action::None));
+        state.reread_on_slash_open(was_slash, &project.0, tools.as_ref());
+        assert_eq!(state.catalog, before, "a keystroke after the opening reads nothing");
+        state.fill_draft("/办公".to_owned());
+        assert_eq!(state.entries()[0].0, "/办公小助理");
+        state.fill_draft(String::new());
+        key(&mut state, KeyCode::Char('/'));
+        state.reread_on_slash_open(false, &project.0, tools.as_ref());
+        assert_ne!(state.catalog, before, "opening the menu rereads once");
+        state.fill_draft("/办公".to_owned());
+        assert!(!state.candidates().iter().any(|entry| matches!(entry, Entry::Skill(_))));
+
+        // A snapshot offers its five built-ins only and rereads nothing.
+        let mut snapshot = State { snapshot: true, catalog: before.clone(), ..State::default() };
+        snapshot.fill_draft("/".to_owned());
+        let names: Vec<String> = snapshot.entries().into_iter().map(|(name, _)| name).collect();
+        assert!(
+            names.iter().all(|name| snapshot.commands().iter().any(|(_, builtin, _)| builtin == name)),
+            "a snapshot lists built-ins only: {names:?}"
+        );
+        snapshot.fill_draft("/办公".to_owned());
+        assert!(!snapshot.candidates().iter().any(|entry| matches!(entry, Entry::Skill(_))));
+        let read_only = snapshot.catalog.clone();
+        snapshot.reread_on_slash_open(false, &project.0, None);
+        assert_eq!(snapshot.catalog, read_only, "a snapshot stays read-only");
+        Ok(())
+    }
+
+    #[test]
+    fn skill44_chinese_directory_named_like_its_display_name_works_on_all_paths() -> Result<()> {
+        let project = SkillProject::new("slash-chinese-dir");
+        let mut state = skill_state(&project)?;
+        let tools = state.tools.clone();
+        project.install("周报小助理", "周报小助理", "整理周报", "1. 收集\n2. 输出");
+        // Bare `/` rereads when it opens the menu and lists the skill once.
+        state.fill_draft(String::new());
+        key(&mut state, KeyCode::Char('/'));
+        state.reread_on_slash_open(false, &project.0, tools.as_ref());
+        assert_eq!(
+            state.entries().iter().filter(|(name, _)| name == "/周报小助理").count(),
+            1,
+            "a Chinese directory equal to the display name is listed once"
+        );
+        // `/办公` style prefix + Tab completes to the display name with a space for a task.
+        state.fill_draft("/周报".to_owned());
+        assert_eq!(state.entries()[0].0, "/周报小助理");
+        assert!(matches!(key(&mut state, KeyCode::Tab), Action::None));
+        assert_eq!(state.draft, "/周报小助理 ");
+        // Direct input and directory spelling reach the same skill and keep the task text.
+        let Resolved::Skill(by_name, argument) = state.resolve("/周报小助理 整理周报") else {
+            panic!("the Chinese name reaches the skill")
+        };
+        assert_eq!((by_name.dir.as_str(), argument), ("周报小助理", "整理周报"));
+        assert!(matches!(state.resolve("/周报小助理"), Resolved::Skill(skill, "") if skill.dir == "周报小助理"));
+        // `/skills` lists the same skill; its fill is the same line direct input uses.
+        let list = crate::context::skill_list(tools.as_ref().unwrap());
+        let picker = Picker::skills(list, String::new());
+        assert!(picker.items.iter().any(|choice| choice.label == "周报小助理"));
+        // A snapshot still offers only built-ins for the Chinese directory.
+        let mut snapshot = State { snapshot: true, catalog: state.catalog.clone(), ..State::default() };
+        snapshot.fill_draft("/".to_owned());
+        assert!(snapshot.entries().iter().all(|(name, _)| snapshot.commands().iter().any(|(_, b, _)| b == name)));
+        assert!(matches!(snapshot.resolve("/周报小助理"), Resolved::Unknown("/周报小助理")));
+        Ok(())
+    }
+
+    #[test]
+    fn skill44_tab_completes_the_chinese_name_and_enter_dispatches_the_skill() -> Result<()> {
+        let project = SkillProject::new("slash-tab");
+        project.install("ss25-office-assistant", "办公小助理", "整理周报", "1. 收集\n2. 输出");
+        project.install("ss25-plain", "", "d", "plain");
+        let mut state = skill_state(&project)?;
+        // Tab on the Chinese prefix completes the name, with room for the task.
+        state.fill_draft("/办公".to_owned());
+        assert_eq!(state.candidates().first(), Some(&Entry::Skill(skill_index(&state, "ss25-office-assistant"))));
+        assert!(matches!(key(&mut state, KeyCode::Tab), Action::None));
+        assert_eq!(state.draft, "/办公小助理 ");
+        assert_eq!(state.cursor, state.draft.len());
+        // Tab on the directory spelling completes the row's word, the name the picker
+        // shows; a skill without a name of its own completes to its directory.
+        for (typed, completed) in [("/ss25-of", "/办公小助理 "), ("/ss25-pl", "/ss25-plain ")] {
+            state.fill_draft(String::new());
+            state.insert(typed);
+            assert!(matches!(key(&mut state, KeyCode::Tab), Action::None), "{typed}");
+            assert_eq!(state.draft, completed);
+        }
+        // Enter on the name typed in full dispatches the line as typed, in either spelling,
+        // with a task or without: nothing of the menu is substituted for it.
+        for text in ["/办公小助理", "/ss25-office-assistant", "/办公小助理 整理周报"] {
+            state.fill_draft(text.to_owned());
+            let Action::Preview(submitted) = key(&mut state, KeyCode::Enter) else {
+                panic!("{text}: Enter dispatches the line")
+            };
+            assert_eq!(submitted, text);
+            assert!(state.draft.is_empty(), "{text}");
+        }
+        // Enter on the menu's row while the name is still partial completes it, the way a
+        // custom command's row does.
+        state.fill_draft(String::new());
+        state.insert("/办公");
+        assert!(matches!(key(&mut state, KeyCode::Enter), Action::None));
+        assert_eq!(state.draft, "/办公小助理 ");
+        // No-argument Enter: the first Enter prepares the line, the second sends the skill
+        // with an empty task instead of leaving an unknown or bare command.
+        state.fill_draft("/办公小助理".to_owned());
+        let Action::Preview(first) = key(&mut state, KeyCode::Enter) else {
+            panic!("first Enter prepares the no-argument line")
+        };
+        assert_eq!(first, "/办公小助理");
+        let Resolved::Skill(_, "") = state.resolve(&first) else {
+            panic!("{first:?} reaches the skill without an argument")
+        };
+        let (name, _) = split(&first);
+        state.fill_draft(format!("{name} "));
+        let Action::Preview(second) = key(&mut state, KeyCode::Enter) else {
+            panic!("second Enter sends the prepared no-argument line")
+        };
+        assert_eq!(second, "/办公小助理 ");
+        let Resolved::Skill(skill, argument) = state.resolve(&second) else {
+            panic!("{second:?} reaches the skill on the second Enter")
+        };
+        assert_eq!((skill.dir.as_str(), argument), ("ss25-office-assistant", ""));
+        let (_rt, chat) =
+            crate::commands::fixture_chat(&project.0, &project.0.join("sessions.db"), "http://127.0.0.1:1")?;
+        let body = expand_skill_turn(&chat, skill, argument);
+        assert!(
+            body.starts_with("[Skill: 办公小助理]\n") && body.ends_with("请直接按此技能规范协助处理当前工作区任务。"),
+            "no-argument Enter sends the skill file: {body}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skill44_pasted_slash_line_opens_the_menu_on_a_skill_installed_mid_session() -> Result<()> {
+        let project = SkillProject::new("slash-paste");
+        let mut partial = skill_state(&project)?;
+        let mut whole = skill_state(&project)?;
+        let tools = partial.tools.clone();
+        project.install("ss25-office-assistant", "办公小助理", "整理周报", "1. 收集\n2. 输出");
+        // `Event::Paste` inserts the text; the loop rereads when that turns the draft into
+        // a `/` line, so a pasted prefix offers the skill and Tab completes it.
+        let was_slash = partial.draft.starts_with('/');
+        partial.insert("/办公");
+        partial.reread_on_slash_open(was_slash, &project.0, tools.as_ref());
+        assert_eq!(partial.entries()[0].0, "/办公小助理");
+        assert!(matches!(key(&mut partial, KeyCode::Tab), Action::None));
+        assert_eq!(partial.draft, "/办公小助理 ");
+        // A whole line pasted is known before it is submitted: submitting it rereads
+        // nothing, even once the file is gone from disk.
+        let was_slash = whole.draft.starts_with('/');
+        whole.insert("/办公小助理 整理周报");
+        whole.reread_on_slash_open(was_slash, &project.0, tools.as_ref());
+        std::fs::remove_dir_all(project.0.join(".lyon/skills/ss25-office-assistant")).unwrap();
+        let before = whole.catalog.clone();
+        whole.reread_if_unknown("/办公小助理 整理周报", &project.0, tools.as_ref());
+        assert_eq!(whole.catalog, before, "a known line is not reread on submission");
+        assert!(matches!(whole.resolve("/办公小助理 整理周报"), Resolved::Skill(skill, "整理周报")
+            if skill.dir == "ss25-office-assistant"));
+        // A paste that does not make the draft a `/` line rereads nothing.
+        whole.fill_draft("见 /办公".to_owned());
+        whole.reread_on_slash_open(false, &project.0, tools.as_ref());
+        assert_eq!(whole.catalog, before);
+        Ok(())
+    }
+
+    #[test]
+    fn skill44_skills_picker_lists_a_skill_installed_mid_session_and_its_fill_answers() -> Result<()> {
+        let project = SkillProject::new("skills-picker");
+        let mut state = skill_state(&project)?;
+        let tools = state.tools.clone();
+        project.install(
+            "ss25-office-assistant",
+            "办公小助理",
+            "整理周报",
+            "1. 收集本周完成事项\n2. 输出周报",
+        );
+        // `/skills` is a built-in; it rereads the catalog its picker lists from.
+        state.fill_draft("/skills".to_owned());
+        assert!(matches!(key(&mut state, KeyCode::Enter), Action::Run(Command::Local("/skills"))));
+        let mut out = Screen::new(Vec::new(), true);
+        handle_skills_local(&mut out, &mut state, &project.0, tools.as_ref(), String::new(), true)?;
+        assert!(
+            state.catalog.skills.iter().any(|skill| skill.dir == "ss25-office-assistant"),
+            "/skills rereads the catalog"
+        );
+        let row = state
+            .picker
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .position(|(label, _)| label == "办公小助理")
+            .expect("listed by name");
+        state.selected = row;
+        assert!(matches!(key(&mut state, KeyCode::Enter), Action::None));
+        assert!(state.picker.is_none());
+        assert_eq!(state.draft, "/办公小助理 ");
+        // The loop rereads for the fill too; Enter submits it without a direct line ever
+        // naming the skill, and the turn is the skill's file with no task.
+        state.reread_on_slash_open(false, &project.0, tools.as_ref());
+        let Action::Preview(text) = key(&mut state, KeyCode::Enter) else {
+            panic!("Enter submits the filled line")
+        };
+        state.reread_if_unknown(&text, &project.0, tools.as_ref());
+        let Resolved::Skill(skill, argument) = state.resolve(&text) else {
+            panic!("{text:?} reaches the skill")
+        };
+        assert_eq!((skill.dir.as_str(), argument), ("ss25-office-assistant", ""));
+        let (_rt, chat) =
+            crate::commands::fixture_chat(&project.0, &project.0.join("sessions.db"), "http://127.0.0.1:1")?;
+        let body = expand_skill_turn(&chat, skill, argument);
+        assert!(
+            body.starts_with("[Skill: 办公小助理]\n") && body.ends_with("请直接按此技能规范协助处理当前工作区任务。"),
+            "{body}"
+        );
+        // A snapshot's `/skills` lists without touching its catalog.
+        let mut snapshot = State { snapshot: true, catalog: state.catalog.clone(), ..State::default() };
+        let read_only = snapshot.catalog.clone();
+        let mut out = Screen::new(Vec::new(), false);
+        handle_skills_local(&mut out, &mut snapshot, &project.0, None, String::new(), false)?;
+        assert_eq!(snapshot.catalog, read_only, "a snapshot stays read-only");
+        Ok(())
+    }
+
     #[test]
     fn menu_lists_custom_commands_after_the_builtins_and_completes_them() {
         let mut s = State {
@@ -8916,7 +11138,7 @@ mod tests {
         let mut open = std::fs::OpenOptions::new().append(true).open(&path)?;
         open.write_all("补充\n".as_bytes())?;
         drop(open);
-        assert_eq!(file.read()?, Left::Text("草稿\r\n补充".to_owned(), false));
+        assert_eq!(file.read()?, Left::Text("草稿\n补充".to_owned(), false));
 
         // An editor that replaces the file: the new file is read, not the old one.
         let replaced = path.with_extension("md.new");
@@ -9427,7 +11649,7 @@ mod tests {
         ).unwrap();
         reply.update(
             &mut out,
-            Update::Thought(std::time::Duration::from_secs(1)),
+            Update::Thought(std::time::Duration::from_secs(1).into()),
             &mut status,
         ).unwrap();
         reply.update(
@@ -9957,7 +12179,9 @@ mod tests {
                 choosing_auto: false,
                 workspace: root.to_path_buf(),
                 cli,
+                opened: values,
                 values,
+                global_edits: [false; 7],
                 edit: None,
                 notice: None,
                 saved: None,
@@ -10125,6 +12349,270 @@ mod tests {
         drop(chat);
         drop(_rt);
         std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    // FS207: drive the real permissions panel through its keys in a fresh temporary
+    // configuration root. Each test runs in its own child process so XDG_CONFIG_HOME
+    // cannot affect any other test, and all navigation uses the same key path a user does.
+    fn fs207_child(test_name: &str, marker: &str) -> Result<Option<std::path::PathBuf>> {
+        if let Some(root) = std::env::var_os(marker) {
+            return Ok(Some(std::path::PathBuf::from(root)));
+        }
+        let root = std::env::temp_dir().join(format!("lyon-{test_name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config"))?;
+        std::fs::create_dir_all(root.join("workspace"))?;
+        let root = root.canonicalize()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg(test_name)
+            .env(marker, &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("APPDATA", root.join("config"))
+            .status()?;
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(status.success(), "{test_name} child exited with {status}");
+        Ok(None)
+    }
+
+    fn fs207_prepare(root: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+        use crate::permissions::{self, Change, Level};
+        let config = root.join("config");
+        let workspace = root.join("workspace");
+        let global = config.join("lyon-rust").join(permissions::FILE);
+        let project = permissions::project_path(&workspace);
+        assert_eq!(permissions::global_path()?, global);
+        std::fs::create_dir_all(global.parent().unwrap())?;
+        std::fs::create_dir_all(project.parent().unwrap())?;
+        std::fs::write(&global, b"{\"shell\":\"deny\"}\n")?;
+        std::fs::write(&project, b"{\"shell\":\"allow\"}\n")?;
+        permissions::set_trust(&workspace, true, &Change::default())?;
+        assert!(permissions::trusted(&workspace)?);
+        assert_eq!(permissions::load(&workspace, &Change::default())?.shell, Level::Deny);
+        Ok((global, project))
+    }
+
+    fn fs207_open(root: &Path) -> Result<(tokio::runtime::Runtime, crate::Chat, State)> {
+        use crate::permissions::{self, Change, Level};
+        let workspace = root.join("workspace");
+        let cli = Change::default();
+        let loaded = permissions::load(&workspace, &cli)?;
+        assert_eq!(loaded.shell, Level::Deny);
+        let (rt, mut chat) = crate::commands::fixture_chat(
+            &workspace,
+            &workspace.join("sessions.db"),
+            "http://127.0.0.1:1",
+        )?;
+        chat.settings.permissions = loaded;
+        chat.settings.permission_cli = cli;
+        let state = State {
+            permissions: Some(PermissionPanel::open(&chat)),
+            ..State::default()
+        };
+        assert_eq!(state.permissions.as_ref().unwrap().opened.shell, Level::Deny);
+        Ok((rt, chat, state))
+    }
+
+    fn fs207_to_shell(state: &mut State) {
+        for _ in 0..3 {
+            assert!(matches!(key(state, KeyCode::Down), Action::None));
+        }
+        assert_eq!(state.selected, 4);
+        assert_eq!(state.entries()[4].0, "shell");
+    }
+
+    #[test]
+    fn fs207_project_draft_does_not_lift_global_deny_on_global_save() -> Result<()> {
+        use crate::permissions::{self, Level, Permissions};
+        let Some(root) = fs207_child(
+            "fs207_project_draft_does_not_lift_global_deny_on_global_save",
+            "LYON_TEST_FS207_PROJECT",
+        )? else {
+            return Ok(());
+        };
+        let (global, project) = fs207_prepare(&root)?;
+        let (_rt, _chat, mut s) = fs207_open(&root)?;
+
+        // Project Advanced: shell deny -> allow, then back without saving.
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Project));
+        assert_eq!(s.selected, 1);
+        fs207_to_shell(&mut s);
+        assert_eq!(s.entries()[4].1, "[deny]");
+        assert!(matches!(key(&mut s, KeyCode::Char(' ')), Action::None));
+        assert_eq!(s.entries()[4].1, "[allow]", "Project shell cycles deny -> allow");
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(s.permissions.as_ref().unwrap().edit.is_none());
+        assert!(s.permissions.as_ref().unwrap().book.is_none());
+        assert_eq!(s.selected, 0, "back at the scopes with Project selected");
+        assert_eq!(permissions::read(&project)?.shell, Some(Level::Allow), "Project was left unsaved");
+        assert_eq!(permissions::read(&global)?.shell, Some(Level::Deny));
+
+        // Switch to Global Advanced and save while its editor shows the Project draft.
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert_eq!(s.selected, 1);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Global));
+        assert_eq!(s.selected, 1);
+        fs207_to_shell(&mut s);
+        assert_eq!(s.entries()[4].1, "[allow]", "Global shows the Project draft");
+        let Action::Permissions(permissions, _notice, session) = key(&mut s, KeyCode::Enter) else {
+            panic!("Global save through the panel must return Action::Permissions");
+        };
+        assert!(!session);
+        assert_eq!(permissions.shell, Level::Deny, "Global save must not lift the global deny");
+        let expected = Permissions {
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        assert_eq!(
+            Permissions::default().apply(&permissions::read(&global)?),
+            expected,
+            "the global file must keep its own shell deny"
+        );
+        assert_eq!(permissions::read(&project)?.shell, Some(Level::Allow), "Global save must not rewrite Project");
+        Ok(())
+    }
+
+    #[test]
+    fn fs207_deliberate_global_change_control_saves_global_file() -> Result<()> {
+        use crate::permissions::{self, Level, Permissions};
+        let Some(root) = fs207_child(
+            "fs207_deliberate_global_change_control_saves_global_file",
+            "LYON_TEST_FS207_GLOBAL_CONTROL",
+        )? else {
+            return Ok(());
+        };
+        let (global, project) = fs207_prepare(&root)?;
+        let (_rt, _chat, mut s) = fs207_open(&root)?;
+
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert_eq!(s.selected, 1);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Global));
+        assert_eq!(s.selected, 1);
+        fs207_to_shell(&mut s);
+        assert_eq!(s.entries()[4].1, "[deny]");
+        assert!(matches!(key(&mut s, KeyCode::Char(' ')), Action::None));
+        assert_eq!(s.entries()[4].1, "[allow]", "deliberate Global edit deny -> allow");
+        let Action::Permissions(permissions, _notice, session) = key(&mut s, KeyCode::Enter) else {
+            panic!("Global save through the panel must return Action::Permissions");
+        };
+        assert!(!session);
+        assert_eq!(permissions.shell, Level::Allow, "a deliberate Global edit applies");
+        let expected = Permissions {
+            shell: Level::Allow,
+            ..Permissions::default()
+        };
+        assert_eq!(
+            Permissions::default().apply(&permissions::read(&global)?),
+            expected,
+            "a deliberate Global edit is written to the global file"
+        );
+        assert_eq!(permissions::read(&project)?.shell, Some(Level::Allow));
+        Ok(())
+    }
+
+    #[test]
+    fn fs207_session_draft_does_not_leak_into_global_save() -> Result<()> {
+        use crate::permissions::{self, Level, Permissions};
+        let Some(root) = fs207_child(
+            "fs207_session_draft_does_not_leak_into_global_save",
+            "LYON_TEST_FS207_SESSION_DRAFT",
+        )? else {
+            return Ok(());
+        };
+        let (global, project) = fs207_prepare(&root)?;
+        let (_rt, _chat, mut s) = fs207_open(&root)?;
+
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Session));
+        assert!(s.permissions.as_ref().unwrap().book.is_none());
+        assert_eq!(s.selected, 1);
+        fs207_to_shell(&mut s);
+        assert_eq!(s.entries()[4].1, "[deny]");
+        assert!(matches!(key(&mut s, KeyCode::Char(' ')), Action::None));
+        assert_eq!(s.entries()[4].1, "[allow]", "Session draft shell deny -> allow");
+        assert_eq!(s.permissions.as_ref().unwrap().values.shell, Level::Allow);
+        assert!(matches!(key(&mut s, KeyCode::Esc), Action::None));
+        assert!(s.permissions.as_ref().unwrap().edit.is_none());
+        assert!(s.permissions.as_ref().unwrap().book.is_none());
+        assert_eq!(s.selected, 2, "back at the scopes with Session selected");
+        assert_eq!(permissions::read(&project)?.shell, Some(Level::Allow));
+        assert_eq!(permissions::read(&global)?.shell, Some(Level::Deny));
+
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert_eq!(s.selected, 1);
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Up), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Global));
+        assert_eq!(s.selected, 1);
+        fs207_to_shell(&mut s);
+        assert_eq!(s.entries()[4].1, "[allow]", "Global shows the Session draft");
+        let Action::Permissions(permissions, _notice, session) = key(&mut s, KeyCode::Enter) else {
+            panic!("Global save through the panel must return Action::Permissions");
+        };
+        assert!(!session);
+        assert_eq!(permissions.shell, Level::Deny, "Session draft must not lift the global deny");
+        let expected = Permissions {
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        assert_eq!(
+            Permissions::default().apply(&permissions::read(&global)?),
+            expected,
+            "the global file must keep its own shell deny after a Session draft"
+        );
+        assert_eq!(permissions::read(&project)?.shell, Some(Level::Allow));
+        Ok(())
+    }
+
+    #[test]
+    fn fs207_session_save_writes_no_files_and_respects_global_deny() -> Result<()> {
+        use crate::permissions::{Level, Permissions};
+        let Some(root) = fs207_child(
+            "fs207_session_save_writes_no_files_and_respects_global_deny",
+            "LYON_TEST_FS207_SESSION_SAVE",
+        )? else {
+            return Ok(());
+        };
+        let (global, project) = fs207_prepare(&root)?;
+        let global_before = std::fs::read(&global)?;
+        let project_before = std::fs::read(&project)?;
+        let (_rt, _chat, mut s) = fs207_open(&root)?;
+
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Down), Action::None));
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
+        assert_eq!(s.permissions.as_ref().unwrap().edit, Some(Scope::Session));
+        fs207_to_shell(&mut s);
+        assert!(matches!(key(&mut s, KeyCode::Char(' ')), Action::None));
+        assert_eq!(s.entries()[4].1, "[allow]");
+        let Action::Permissions(applied, _notice, session) = key(&mut s, KeyCode::Enter) else {
+            panic!("Session save through the panel must return Action::Permissions");
+        };
+        assert!(session, "Session save is session-only");
+        let expected = Permissions {
+            shell: Level::Deny,
+            ..Permissions::default()
+        };
+        assert_eq!(applied, expected, "global deny still floors the in-memory Session edit");
+        assert_eq!(std::fs::read(&global)?, global_before, "Session save must not touch the global file");
+        assert_eq!(std::fs::read(&project)?, project_before, "Session save must not touch the project file");
         Ok(())
     }
 
@@ -10303,14 +12791,19 @@ mod tests {
         );
 
         // The Global scope stores the same way wherever its file lives; the real
-        // configuration directory is not touched here.
+        // configuration directory is not touched here. These values are the user's
+        // choices, made from the defaults this workspace opened on, so every field
+        // moved from them is stored.
         let panel = PermissionPanel {
             book: None,
             global_auto: false,
             choosing_auto: false,
             workspace: root.clone(),
             cli,
+            opened: crate::permissions::Permissions::default(),
             values,
+            // mode, write and shell moved from the defaults: the Global scope's moves.
+            global_edits: [true, false, true, true, false, false, false],
             edit: Some(Scope::Global),
             notice: None,
             saved: None,
@@ -10520,7 +13013,7 @@ mod tests {
             theme_command(&mut output, &mut s, "nope")
                 .unwrap_err()
                 .to_string(),
-            "未知主题 nope；可选 default · ocean · mono"
+            "未知主题 nope；可选 edge · sigil · default · ocean · mono"
         );
         theme_command(&mut output, &mut s, "mono").unwrap();
         assert_eq!(s.theme, Theme::Mono);
@@ -10789,7 +13282,7 @@ mod tests {
         for event in [
             Update::Thinking("让我".into()),
             Update::Thinking("看看\n第二行".into()),
-            Update::Thought(std::time::Duration::from_millis(320)),
+            Update::Thought(std::time::Duration::from_millis(320).into()),
         ] {
             reply.update(&mut out, event, &mut status).unwrap();
         }
@@ -11015,7 +13508,7 @@ mod tests {
         let mut reply = Reply::default();
         let mut status = String::new();
         for c in body.chars() { reply.update(&mut out,Update::Thinking(c.to_string()),&mut status).unwrap(); }
-        reply.update(&mut out, Update::Thought(std::time::Duration::from_millis(3200)), &mut status).unwrap();
+        reply.update(&mut out, Update::Thought(std::time::Duration::from_millis(3200).into()), &mut status).unwrap();
         reply.finish(&mut out).unwrap();
         let ansi = regex::Regex::new("\x1b\\[[0-9;]*m").unwrap();
         let joined = out.lines.iter().cloned().collect::<String>();
@@ -11461,7 +13954,7 @@ mod tests {
         let mut out = Screen::new(Vec::new(), false);
         chat.settings.files.push("notes.txt".into());
         assert_eq!(
-            swarm(&mut out, &mut chat, &mut queue, "  ")
+            swarm(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "  ")
                 .unwrap_err()
                 .to_string(),
             "用法：/swarm 任务"
@@ -11470,14 +13963,14 @@ mod tests {
             queue.push_back(Job::Compact { id: "x".into() });
         }
         assert_eq!(
-            swarm(&mut out, &mut chat, &mut queue, "task")
+            swarm(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "task")
                 .unwrap_err()
                 .to_string(),
             "队列已满（8）"
         );
         assert!(chat.id.is_none() && !chat.settings.files.is_empty() && out.writer.is_empty());
         queue.clear();
-        swarm(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
+        swarm(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, " 整理测试 ")?;
         assert_eq!(std::str::from_utf8(&out.writer)?, "\r\n▎ 你    协作：整理测试\r\n");
         assert!(chat.settings.files.is_empty());
         assert_eq!(queue.len(), 1);
@@ -11488,7 +13981,7 @@ mod tests {
                 && prompt == crate::commands::swarm_prompt("整理测试"))
         );
         // Once a session is active, bare `/swarm` queues swarm mode for the current session.
-        swarm(&mut out, &mut chat, &mut queue, "   ")?;
+        swarm(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "   ")?;
         assert_eq!(queue.len(), 1);
         let bare = queue.pop_front().unwrap();
         assert!(matches!(bare, Job::Swarm { id, prompt } if Some(&id) == chat.id.as_ref()
@@ -11509,6 +14002,18 @@ mod tests {
     }
 
     #[test]
+    fn round40_boost_preserves_explicit_level() -> Result<()> {
+        use crate::Effort::*;
+        for (arg, level) in [("--effort xhigh task", XHigh), ("--effort=minimal task", Minimal),
+                             ("--effort MAX task", Max), ("--effort off task", None)] {
+            assert_eq!(parse_boost_args(arg)?, (Some(level), "task"));
+        }
+        assert!(parse_boost_args("--effort invalid task").is_err());
+        assert_eq!(parse_boost_args("--effortless")?, (Option::None, "--effortless"));
+        Ok(())
+    }
+
+    #[test]
     fn boost_without_a_task_shows_the_usage_and_with_one_queues_a_high_effort_turn() -> Result<()> {
         let root = scratch("boost");
         let (rt, mut chat) =
@@ -11516,7 +14021,7 @@ mod tests {
         let mut queue = std::collections::VecDeque::new();
         let mut out = Screen::new(Vec::new(), false);
         for argument in ["", "   "] {
-            boost(&mut out, &mut chat, &mut queue, argument)?;
+            boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, argument)?;
         }
         assert!(
             queue.is_empty() && chat.id.is_none(),
@@ -11524,10 +14029,10 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(out.writer.clone())?,
-            "· 用法：/boost [--effort none|low|medium|high|max] <任务>\r\n· 用法：/boost [--effort none|low|medium|high|max] <任务>\r\n"
+            "· 用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>\r\n· 用法：/boost [--effort none|minimal|low|medium|high|xhigh|max] <任务>\r\n"
         );
 
-        boost(&mut out, &mut chat, &mut queue, " 整理测试 ")?;
+        boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, " 整理测试 ")?;
         let rendered = String::from_utf8(out.writer.clone())?;
         assert!(
             rendered.contains("▎ 你    推进：整理测试\r\n")
@@ -11552,7 +14057,7 @@ mod tests {
         for _ in 0..8 {
             queue.push_back(Job::Compact { id: "x".to_owned() });
         }
-        let error = boost(&mut out, &mut chat, &mut queue, "再来").unwrap_err();
+        let error = boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "再来").unwrap_err();
         assert_eq!(error.to_string(), "队列已满（8）");
         assert_eq!(state.draft, "草稿");
         drop(chat);
@@ -11569,7 +14074,7 @@ mod tests {
             crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
         let mut queue = std::collections::VecDeque::new();
         let mut out = Screen::new(Vec::new(), false);
-        boost(&mut out, &mut chat, &mut queue, "--effort high 整理测试")?;
+        boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "--effort high 整理测试")?;
         let warning = String::from_utf8(out.writer.clone())?;
         assert!(
             warning.contains("Prompt Cache") && warning.contains("--effort high"),
@@ -11651,7 +14156,7 @@ mod tests {
             chat.settings.agent = active.clone();
             chat.engine = chat.engine.clone().with_agent(active);
             let mut out = Screen::new(Vec::new(), false);
-            boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+            boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "整理测试")?;
             assert!(
                 matches!(queue.pop_front(), Some(Job::Boost { effort: None, .. })),
                 "queued as a cache-safe boost"
@@ -11667,7 +14172,7 @@ mod tests {
         chat.settings.agent = Some(fixed.clone());
         chat.engine = chat.engine.clone().with_agent(Some(fixed));
         let mut out = Screen::new(Vec::new(), false);
-        boost(&mut out, &mut chat, &mut queue, "整理测试")?;
+        boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "整理测试")?;
         assert_eq!(
             String::from_utf8(out.writer)?,
             "\r\n▎ 你    推进：整理测试\r\n· 当前 Agent 固定 effort low，本次推进按 low 运行。\r\n"
@@ -11755,7 +14260,7 @@ mod tests {
         draw_rows(&mut narrow, &entries[..1], 20, 0, false, Theme::Default, 10).unwrap();
         let text = String::from_utf8(narrow).unwrap();
         assert!(
-            text.ends_with("[local]   ") && !text.contains('✓'),
+            text.ends_with("\x1b[21;1H\r\x1b[?7l[local]   \x1b[?7h\x1b[K") && !text.contains('✓'),
             "clipped to ten columns: {text:?}"
         );
     }
@@ -12564,16 +15069,16 @@ mod tests {
         approval_rows(&mut out, &view, true, Theme::Default, 24, 100).unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(
-            text.starts_with("\x1b[18;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m"),
+            text.starts_with("\x1b[18;1H\r\x1b[?7l\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[?7h\x1b[K"),
             "{text:?}"
         );
         assert!(
-            text.contains("\x1b[19;1H\x1b[1;36m[1. 允许一次] 本次放行该工具调用\x1b[0m\x1b[20;1H 2. 本会话允许同类 本会话内自动放行同类工具\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            text.contains("\x1b[19;1H\r\x1b[?7l\x1b[1;36m[1. 允许一次] 本次放行该工具调用\x1b[0m\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l 2. 本会话允许同类 本会话内自动放行同类工具\x1b[?7h\x1b[K\x1b[21;1H\r\x1b[?7l 3. 拒绝      拒绝本次调用\x1b[?7h\x1b[K"),
             "the first row highlighted, the other two plain: {text:?}"
         );
         assert!(
             text.ends_with(&format!(
-                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{APPROVAL_HINT}\x1b[0m\x1b[24;1H\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?25l",
+                "\x1b[22;1H\r\x1b[?7l\x1b[2m{}\x1b[0m\x1b[?7h\x1b[K\x1b[23;1H\r\x1b[?7l\x1b[1m{APPROVAL_HINT}\x1b[0m\x1b[?7h\x1b[K\x1b[24;1H\r\x1b[?7l\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?7h\x1b[K\x1b[?25l",
                 "─".repeat(100)
             )),
             "separator, hint on the input row, the running status on the status row, cursor hidden: {text:?}"
@@ -12590,7 +15095,7 @@ mod tests {
         approval_rows(&mut moved, &view, true, Theme::Default, 24, 100).unwrap();
         let text = String::from_utf8(moved.writer).unwrap();
         assert!(
-            text.contains("\x1b[19;1H 1. 允许一次  本次放行该工具调用\x1b[20;1H\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            text.contains("\x1b[19;1H\r\x1b[?7l 1. 允许一次  本次放行该工具调用\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[?7h\x1b[K\x1b[21;1H\r\x1b[?7l 3. 拒绝      拒绝本次调用\x1b[?7h\x1b[K"),
             "the highlight follows the selected row: {text:?}"
         );
         assert_eq!(text.matches("\x1b[1;36m").count(), 1, "{text:?}");
@@ -12604,12 +15109,12 @@ mod tests {
         approval_rows(&mut narrow, &view, true, Theme::Default, 24, 30).unwrap();
         let text = String::from_utf8(narrow.writer).unwrap();
         assert!(
-            text.contains("\x1b[18;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[19;1H\x1b[1;36m[1. 允许一次] 本次放行该工具调\x1b[0m\x1b[20;1H 2. 本会话允许同类 本会话内自\x1b[21;1H 3. 拒绝      拒绝本次调用"),
+            text.contains("\x1b[18;1H\r\x1b[?7l\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[?7h\x1b[K\x1b[19;1H\r\x1b[?7l\x1b[1;36m[1. 允许一次] 本次放行该工具调\x1b[0m\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l 2. 本会话允许同类 本会话内自\x1b[?7h\x1b[K\x1b[21;1H\r\x1b[?7l 3. 拒绝      拒绝本次调用\x1b[?7h\x1b[K"),
             "rows clip to the width: {text:?}"
         );
         assert!(
             text.ends_with(&format!(
-                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{}\x1b[0m\x1b[24;1H\x1b[2m{}\x1b[0m\x1b[?25l",
+                "\x1b[22;1H\r\x1b[?7l\x1b[2m{}\x1b[0m\x1b[?7h\x1b[K\x1b[23;1H\r\x1b[?7l\x1b[1m{}\x1b[0m\x1b[?7h\x1b[K\x1b[24;1H\r\x1b[?7l\x1b[2m{}\x1b[0m\x1b[?7h\x1b[K\x1b[?25l",
                 "─".repeat(30),
                 keys[0],
                 keys[1]
@@ -12625,7 +15130,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "\x1b[1;1H\x1b[1m{}\x1b[0m\x1b[2;1H\x1b[2m{}\x1b[0m\x1b[?25l",
+                "\x1b[1;1H\r\x1b[?7l\x1b[1m{}\x1b[0m\x1b[?7h\x1b[K\x1b[2;1H\r\x1b[?7l\x1b[2m{}\x1b[0m\x1b[?7h\x1b[K\x1b[?25l",
                 keys[0], keys[1]
             ),
             "no list and no separator on a two-row terminal"
@@ -12640,7 +15145,7 @@ mod tests {
         approval_rows(&mut short, &view, true, Theme::Default, 7, 100).unwrap();
         let text = String::from_utf8(short.writer).unwrap();
         assert!(
-            text.contains("\x1b[3;1H\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[4;1H\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[5;1H\x1b[2m")
+            text.contains("\x1b[3;1H\r\x1b[?7l\x1b[1;33m需要授权：shell (echo ok)\x1b[0m\x1b[?7h\x1b[K\x1b[4;1H\r\x1b[?7l\x1b[1;36m[2. 本会话允许同类] 本会话内自动放行同类工具\x1b[0m\x1b[?7h\x1b[K\x1b[5;1H\r\x1b[?7l\x1b[2m")
                 && !text.contains("允许一次"),
             "the header and the highlighted row above the footer: {text:?}"
         );
@@ -12674,7 +15179,7 @@ mod tests {
         let text = String::from_utf8(plain.writer).unwrap();
         assert!(
             text.contains(
-                "\x1b[19;1H[1. 允许一次] 本次放行该工具调\x1b[20;1H 2. 本会话允许同类 本会话内自"
+                "\x1b[19;1H\r\x1b[?7l[1. 允许一次] 本次放行该工具调\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l 2. 本会话允许同类 本会话内自\x1b[?7h\x1b[K"
             ),
             "NO_COLOR keeps the row text: {text:?}"
         );
@@ -12776,6 +15281,27 @@ mod tests {
             ..State::default()
         };
         (state, answer)
+    }
+
+    #[test]
+    fn grapheme_backspace_in_question_search_picker_and_mcp_filter() {
+        let (mut q, _reply) = question(false, &[]);
+        key(&mut q, KeyCode::Enter);
+        let mut search = State { search: Some(Search::default()), ..State::default() };
+        let mut picker = State {
+            picker: Some(Picker::sessions(vec![], None, &Default::default())),
+            ..State::default()
+        };
+        let runtime = mcp_runtime();
+        let mut mcp = mcp_panel(&runtime, Default::default(), vec![], true);
+        for state in [&mut q, &mut search, &mut picker, &mut mcp] {
+            state.insert("a👩‍⚕️");
+            key(state, KeyCode::Backspace);
+        }
+        assert_eq!(q.question_input.as_deref(), Some("a"));
+        assert_eq!(search.search.unwrap().query, "a");
+        assert_eq!(picker.picker.unwrap().query, "a");
+        assert_eq!(mcp.prompt().0, "a");
     }
 
     #[test]
@@ -13194,22 +15720,29 @@ mod tests {
         list_rows(&mut out, &view, &items, true, Theme::Default, 24, 100).unwrap();
         let text = String::from_utf8(out.writer).unwrap();
         assert!(
-            text.starts_with("\x1b[17;1H\x1b[1;33m? 用哪个方案？\x1b[0m"),
+            text.starts_with("\x1b[17;1H\r\x1b[?7l\x1b[1;33m? 用哪个方案？\x1b[0m\x1b[?7h\x1b[K"),
             "{text:?}"
         );
         assert!(
             text.contains(&format!(
-                "\x1b[18;1H\x1b[1;36m[1. 方案 A：轻量]\x1b[0m\x1b[19;1H 2. 方案 B：完整\x1b[20;1H 3. 方案 C：延后\x1b[21;1H {custom}"
+                "\x1b[18;1H\r\x1b[?7l\x1b[1;36m[1. 方案 A：轻量]\x1b[0m\x1b[?7h\x1b[K\x1b[19;1H\r\x1b[?7l 2. 方案 B：完整\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l 3. 方案 C：延后\x1b[?7h\x1b[K\x1b[21;1H\r\x1b[?7l {custom}\x1b[?7h\x1b[K"
             )),
             "the first row highlighted, the others plain, the custom row with its note: {text:?}"
         );
         assert!(
             text.ends_with(&format!(
-                "\x1b[22;1H\x1b[2m{}\x1b[0m\x1b[23;1H\x1b[1m{SINGLE_HINT}\x1b[0m\x1b[24;1H\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?25l",
+                "\x1b[22;1H\r\x1b[?7l\x1b[2m{}\x1b[0m\x1b[?7h\x1b[K\x1b[23;1H\r\x1b[?7l\x1b[1m{SINGLE_HINT}\x1b[0m\x1b[?7h\x1b[K\x1b[24;1H\r\x1b[?7l\x1b[2m⠋ 3s · 调用工具\x1b[0m\x1b[?7h\x1b[K\x1b[?25l",
                 "─".repeat(100)
             )),
             "separator, hint, status, cursor hidden: {text:?}"
         );
+        assert_eq!(text.matches("\x1b[?7l").count(), 8, "every row disables autowrap: {text:?}");
+        assert_eq!(
+            text.matches("\x1b[?7h").count(),
+            text.matches("\x1b[?7l").count(),
+            "autowrap is restored after every row: {text:?}"
+        );
+        assert!(text.ends_with("\x1b[?7h\x1b[K\x1b[?25l"), "the last row restores autowrap: {text:?}");
         assert_eq!(text.matches("\x1b[1;36m").count(), 1, "{text:?}");
         assert!(
             !text.contains('›'),
@@ -13224,11 +15757,18 @@ mod tests {
         let text = String::from_utf8(short.writer).unwrap();
         assert!(
             text.contains(&format!(
-                "\x1b[3;1H\x1b[1;33m? 用哪个方案？\x1b[0m\x1b[4;1H\x1b[1;36m{}\x1b[0m\x1b[5;1H\x1b[2m",
+                "\x1b[3;1H\r\x1b[?7l\x1b[1;33m? 用哪个方案？\x1b[0m\x1b[?7h\x1b[K\x1b[4;1H\r\x1b[?7l\x1b[1;36m{}\x1b[0m\x1b[?7h\x1b[K\x1b[5;1H\r\x1b[?7l\x1b[2m",
                 row_text(&format!("[4. {QUESTION_CUSTOM}]"), QUESTION_CUSTOM_NOTE)
             )) && !text.contains("方案 A"),
             "the header and the highlighted row above the footer: {text:?}"
         );
+        assert_eq!(text.matches("\x1b[?7l").count(), 5, "every short-window row disables autowrap: {text:?}");
+        assert_eq!(
+            text.matches("\x1b[?7h").count(),
+            text.matches("\x1b[?7l").count(),
+            "the short window restores autowrap after every row: {text:?}"
+        );
+        assert!(text.ends_with("\x1b[?7h\x1b[K\x1b[?25l"), "the short window ends with autowrap on: {text:?}");
 
         // Multi rows carry their boxes, the custom answers between options and the
         // custom row; NO_COLOR keeps the text and the positioning without a style.
@@ -13256,9 +15796,16 @@ mod tests {
         list_rows(&mut plain, &view, &items, false, Theme::Default, 24, 30).unwrap();
         let text = String::from_utf8(plain.writer).unwrap();
         assert!(
-            text.contains("\x1b[16;1H? 用哪个方案？\x1b[17;1H [x] 1. 方案 A：轻量\x1b[18;1H [ ] 2. 方案 B：完整\x1b[19;1H [x] 3. 方案 C：延后\x1b[20;1H[[ ] 都不要]\x1b[21;1H 4. 自定义输入… 输入自己的答案"),
+            text.contains("\x1b[16;1H\r\x1b[?7l? 用哪个方案？\x1b[?7h\x1b[K\x1b[17;1H\r\x1b[?7l [x] 1. 方案 A：轻量\x1b[?7h\x1b[K\x1b[18;1H\r\x1b[?7l [ ] 2. 方案 B：完整\x1b[?7h\x1b[K\x1b[19;1H\r\x1b[?7l [x] 3. 方案 C：延后\x1b[?7h\x1b[K\x1b[20;1H\r\x1b[?7l[[ ] 都不要]\x1b[?7h\x1b[K\x1b[21;1H\r\x1b[?7l 4. 自定义输入… 输入自己的答案\x1b[?7h\x1b[K\x1b[22;1H\r\x1b[?7l──────────────────────────────\x1b[?7h\x1b[K\x1b[23;1H\r\x1b[?7l↑↓ 选择 · Space 勾选 · Enter\x1b[?7h\x1b[K\x1b[24;1H\r\x1b[?7l提交 · Esc 取消\x1b[?7h\x1b[K"),
             "NO_COLOR keeps the rows, the highlighted one bracketed: {text:?}"
         );
+        assert_eq!(text.matches("\x1b[?7l").count(), 9, "every NO_COLOR row disables autowrap: {text:?}");
+        assert_eq!(
+            text.matches("\x1b[?7h").count(),
+            text.matches("\x1b[?7l").count(),
+            "NO_COLOR restores autowrap after every row: {text:?}"
+        );
+        assert!(text.ends_with("\x1b[?7h\x1b[K\x1b[?25l"), "NO_COLOR ends with autowrap on: {text:?}");
         assert!(
             !text.contains("\x1b[1;36m")
                 && !text.contains("\x1b[1;33m")
@@ -13432,6 +15979,11 @@ mod tests {
         key(&mut s, KeyCode::Esc);
 
         s.insert("请看@src/a");
+        assert!(s.shown().is_some());
+        assert!(matches!(s.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)), Action::None));
+        assert_eq!(s.draft, "请看@src/a\n");
+        s.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        s.insert("请看@src/a");
         assert_eq!(
             s.menu(),
             Some(Menu::Mention {
@@ -13558,6 +16110,49 @@ mod tests {
         assert_eq!(s.draft, "@src/alpha.rs ");
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shift_enter_edits_instead_of_accepting_completion() {
+        let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        for draft in ["/he", "/help", "/permissions mode", "/effort "] {
+            let mut s = State::default();
+            s.insert(draft);
+            assert_eq!(s.shown(), Some(Menu::Slash), "{draft}");
+            if draft.ends_with(' ') { key(&mut s, KeyCode::Down); }
+            assert!(matches!(s.key(shift), Action::None));
+            assert_eq!(s.draft, format!("{draft}\n"));
+            assert_eq!(s.cursor, s.draft.len());
+            assert!(s.history.is_empty() && s.shown().is_none() && !s.menu_navigated);
+        }
+        let mut s = State::default();
+        s.insert("/he中文");
+        key(&mut s, KeyCode::Left);
+        assert!(matches!(s.key(shift), Action::None));
+        assert_eq!(s.draft, "/he中\n文");
+        assert_eq!(s.cursor, "/he中\n".len());
+    }
+
+    #[test]
+    fn ctr42_handoff_preserves_history_and_completions_match() -> io::Result<()> {
+        for pinned in [true, false] {
+            let mut out = Screen::new(Vec::new(), true);
+            out.set_mode(Mode::Inline);
+            out.pinned_dock = pinned;
+            clear_view(&mut out, &State::default(), None)?;
+            prepare_live_page(&mut out)?;
+            let frame = String::from_utf8(out.writer).unwrap();
+            assert_eq!(frame.matches("\x1b[2K").count(), usize::from(out.rows));
+            assert!(!frame.contains("\x1b[2J") && !frame.contains("\x1b[3J"));
+        }
+        let entries = |cmd: &str| SUBCOMMANDS.iter().find(|(c, _)| *c == cmd).unwrap().1
+            .iter().map(|(sub, _)| *sub).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(entries("/plugin"), entries("/plugins"));
+        assert!(entries("/effort").contains("minimal"));
+        for key in ["mode reset", "mode read-only", "mode full-access", "global status", "once cancel", "check shell "] {
+            assert!(entries("/permissions").contains(key));
+        }
+        Ok(())
     }
 
     #[test]
@@ -14054,6 +16649,54 @@ mod tests {
     }
 
     #[test]
+    fn bound_schedule_follows_first_message_before_next_key() -> Result<()> {
+        let root = scratch("schedule-first");
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), "http://127.0.0.1:1")?;
+        let mut sched = BoundSchedule::new();
+        let before = ScheduleScope::of(&chat);
+        assert!(before.session_id.is_none());
+        sched.run(rt.handle(), "60 later", before.clone());
+        sched.run(rt.handle(), "60 waiting", before.clone());
+        sched.run(rt.handle(), "60 due", before.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        sched.inner.fired = rx;
+        tx.send(2)?;
+        sched.harvest_fired(&before);
+        tx.send(3)?;
+
+        get_or_create_session(&mut chat, &mut sched, "first")?;
+        let current = ScheduleScope::of(&chat);
+        sched.harvest_fired(&current);
+        assert_eq!(sched.cancel_except(Some(&current)), 0);
+        assert_eq!(sched.pop_matching(&current), Some((2, "waiting".into())));
+        assert_eq!(sched.pop_matching(&current), Some((3, "due".into())));
+        assert!(sched.pop_matching(&current).is_none());
+        assert_eq!(sched.scopes.get(&1), Some(&current));
+        drop((sched, chat, rt));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bound_schedule_does_not_follow_explicit_switch_from_anonymous() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let anonymous = ScheduleScope { session_id: None, workspace_root: "a".into() };
+        for next in [
+            Some(ScheduleScope { session_id: Some("other".into()), workspace_root: "a".into() }),
+            Some(ScheduleScope { session_id: None, workspace_root: "b".into() }),
+            None, // `/cd .` resets the workspace even if the path is unchanged.
+        ] {
+            let mut sched = BoundSchedule::new();
+            sched.run(rt.handle(), "60 later", anonymous.clone());
+            sched.pending.push((2, "waiting".into(), anonymous.clone()));
+            assert_eq!(sched.cancel_except(next.as_ref()), 2);
+            assert!(sched.next_deadline().is_none());
+            assert!(!sched.has_pending());
+        }
+    }
+
+    #[test]
     fn bound_schedule_cancels_tasks_when_session_or_workspace_changes() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -14075,12 +16718,12 @@ mod tests {
 
         let out = sched.run(rt.handle(), "60 from-A", scope_a.clone());
         assert!(out.contains("#1"), "{out}");
-        assert_eq!(sched.cancel_outside(&scope_b), 1);
-        assert_eq!(sched.cancel_outside(&scope_b), 0);
+        assert_eq!(sched.cancel_except(Some(&scope_b)), 1);
+        assert_eq!(sched.cancel_except(Some(&scope_b)), 0);
 
         // Also test an already-fired pending prompt is dropped on /cd.
         sched.pending.push((99, "stale".into(), scope_a));
-        assert_eq!(sched.cancel_outside(&scope_cd), 1);
+        assert_eq!(sched.cancel_except(Some(&scope_cd)), 1);
         assert!(sched.pop_matching(&scope_cd).is_none());
     }
 
@@ -14120,6 +16763,33 @@ mod tests {
         let result = update.poll(rt.handle()).unwrap().unwrap();
         assert_eq!(result, "当前已是最新版本");
         assert!(matches!(update, StartupUpdate::Done));
+    }
+
+    #[test]
+    fn extension_panel_aliases_confirm_without_running_fuzzy_actions() {
+        let mut s = State::default();
+        s.insert("/plub");
+        assert!(matches!(key(&mut s, KeyCode::Enter), Action::Run(Command::Local("/plugins"))));
+        assert!(s.draft.is_empty());
+        let mut s = State::default();
+        s.insert("/plub");
+        assert!(matches!(key(&mut s, KeyCode::Tab), Action::None));
+        assert_eq!(s.draft.trim(), "/plugins");
+        let mut s = State::default();
+        s.insert("/clea");
+        assert!(!matches!(key(&mut s, KeyCode::Enter), Action::Run(_)));
+    }
+
+    #[test]
+    fn round46_permissions_arguments_do_not_autocomplete() {
+        for arg in ["/permissions mode", "/permissions mode auto", "/permissions mode bad"] {
+            let mut state = State::default();
+            state.insert(arg);
+            match key(&mut state, KeyCode::Enter) {
+                Action::Preview(text) => assert_eq!(text, arg),
+                _ => panic!("command altered before dispatch: {arg}"),
+            }
+        }
     }
 
     #[test]
@@ -14439,7 +17109,7 @@ mod tests {
             &mut peer,
         )?;
         for (_, bg) in background_runs.drain() {
-            let _ = bg.running.job.try_cancel();
+            if let Some(active) = bg.running { let _ = active.job.try_cancel(); }
         }
 
         let rendered = String::from_utf8(out.writer)?;
@@ -14593,6 +17263,112 @@ mod tests {
     }
 
     #[test]
+    fn workspace_agent_page_and_parked_runs56() -> Result<()> {
+        use crate::agents::{Agent, Origin};
+        let mut f = BusyFixture::new(&[])?;
+        std::fs::create_dir(f.root.join("other"))?;
+        let mut state = State { status: "old page".into(), scroll: Some(10), checklist: "old task".into(), ..Default::default() };
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 80;
+        out.rows = 28;
+        transcript(&mut out, "old text")?;
+        let agent = Agent { name: "private".into(), description: String::new(), prompt: "private agent".into(),
+            model: None, effort: None, permissions: None, max_tool_calls: None, timeout_secs: None, origin: Origin::Project };
+        f.chat.settings.agent = Some(agent.clone());
+        f.chat.engine = f.chat.engine.clone().with_agent(Some(agent));
+        let mut parked = std::collections::HashMap::new();
+        parked.insert(f.a.clone(), BackgroundRun { running: f.running.take(), queue: f.queue(), pending_approval: None,
+            pending_question: None, notified_wait: false });
+        for name in ["/cd", "/open", "/project", "/projects"] {
+            let err = workspace_command(&mut out, &mut state, &mut f.chat, name, "other", false, &parked).unwrap_err();
+            assert!(err.to_string().contains("/resume"));
+            assert_eq!(parked[&f.a].queue.len(), 1);
+            assert!(!parked[&f.a].running.as_ref().unwrap().task.is_finished());
+        }
+        let mut run = parked.remove(&f.a).unwrap();
+        assert!(workspace_command(&mut out, &mut state, &mut f.chat, "/cd", "missing", false, &parked).is_err());
+        assert_eq!(state.scroll, Some(10));
+        assert!(f.chat.engine.agent().is_some());
+        let active = run.running.take().unwrap();
+        let _ = active.job.try_cancel();
+        drop(active);
+        workspace_command(&mut out, &mut state, &mut f.chat, "/cd", "other", false, &parked)?;
+        assert!(state.status.is_empty() && state.scroll.is_none() && state.checklist.is_empty());
+        assert!(f.chat.id.is_none() && f.chat.settings.agent.is_none() && f.chat.engine.agent().is_none());
+        assert_eq!(f.chat.settings.root, f.root.join("other").canonicalize()?);
+        f.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn sm10_unowned_queue_blocks_new_before_creation() -> Result<()> {
+        let mut f = BusyFixture::new(&[])?;
+        f.chat.id = None;
+        let mut queue = std::collections::VecDeque::from([Job::SideQuestion { prompt: "pending".into() }]);
+        let before = f.rt.block_on(f.chat.store.list())?;
+        let error = new_session(
+            &mut Screen::new(Vec::new(), false), &mut f.chat, "B", &mut None, &mut queue,
+            &mut std::collections::HashMap::new(), &mut Reply::default(), &mut State::default(),
+            &mut SessionPeer::None,
+        ).unwrap_err();
+        assert!(error.to_string().contains("排队任务"));
+        assert!(f.chat.id.is_none() && queue.len() == 1);
+        assert_eq!(before, f.rt.block_on(f.chat.store.list())?);
+        f.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn sm10_parked_queue_survives_success_failure_and_cancellation() -> Result<()> {
+        for outcome in ["success", "failure", "cancel"] {
+            let mut f = BusyFixture::new(&[])?;
+            let mut running = f.running.take();
+            let active = running.as_mut().unwrap();
+            active.task.abort();
+            let _ = f.rt.block_on(&mut active.task);
+            active.task = f.rt.spawn(async move {
+                match outcome {
+                    "success" => Ok(()),
+                    "failure" => Err("failed once".to_owned()),
+                    _ => std::future::pending().await,
+                }
+            });
+            if outcome == "cancel" { active.task.abort(); }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !active.task.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let mut queue = f.queue();
+            queue.push_back(Job::Turn { id: f.a.clone(), prompt: "second".to_owned() });
+            let mut parked = std::collections::HashMap::new();
+            let mut out = Screen::new(Vec::new(), false);
+            let mut reply = Reply::default();
+            let mut state = State::default();
+            let mut peer = SessionPeer::None;
+            for pass in 0..2 {
+                new_session(&mut out, &mut f.chat, "B", &mut running, &mut queue,
+                    &mut parked, &mut reply, &mut state, &mut peer)?;
+                assert!(running.is_none() && queue.is_empty());
+                assert_eq!(poll_background_runs(&mut out, &f.chat, &mut parked)?, pass == 0);
+                assert!(!poll_background_runs(&mut out, &f.chat, &mut parked)?);
+                assert!(parked.contains_key(&f.a), "{outcome}, pass {pass}");
+                assert!(!String::from_utf8_lossy(&out.writer).contains("已完成（/resume"));
+                resume_session(&mut out, &mut f.chat, f.a.clone(), &mut running, &mut queue,
+                    &mut parked, &mut reply, &mut state, &mut peer)?;
+                assert!(running.is_none() && parked.is_empty());
+                assert_eq!(queue.len(), 2);
+                for (job, expected) in queue.iter().zip(["queued for A", "second"]) {
+                    assert!(matches!(job, Job::Turn { id, prompt } if id == &f.a && prompt == expected));
+                }
+                // Switch again before the foreground loop can dequeue anything.
+            }
+            f.finish();
+        }
+        Ok(())
+    }
+
+    #[test]
     fn r46_new_and_fork_park_a_running_turn_and_reset_the_page() -> Result<()> {
         let mut f = BusyFixture::new(&[
             serde_json::json!({"role": "user", "content": "hello from A"}),
@@ -14612,6 +17388,7 @@ mod tests {
         let mut peer = SessionPeer::None;
         let mut out = Screen::new(Vec::new(), true);
         out.width = 76;
+        out.rows = 39;
         for text in ["STALE ROW 1", "STALE ROW 2"] {
             transcript(&mut out, text)?;
         }
@@ -14648,6 +17425,8 @@ mod tests {
         );
         let rendered = String::from_utf8(out.writer.clone())?;
         assert!(rendered.contains("\x1b[2J"), "the alternate screen is cleared: {rendered:?}");
+        let margin = format!("\x1b[1;{}r", out.rows - FOOTER);
+        assert!(rendered.contains(&margin), "the prompt uses the screen height: {rendered:?}");
         assert!(rendered.contains(&crate::t!("新会话：{}", safe(&fresh))), "{rendered:?}");
         assert!(
             rendered.contains(&format!("原会话 {short} 已转入后台继续执行（输入 /resume {short} 可随时切回）")),
@@ -14690,6 +17469,12 @@ mod tests {
         )?;
         assert!(running.is_some() && queue.len() == 1 && background_runs.is_empty());
 
+        #[cfg(unix)]
+        {
+            let tools = crate::tools::Tools::new(&f.root, true, true)?.with_sandbox(crate::sandbox::SandboxPolicy::Off);
+            let status = f.rt.block_on(f.chat.engine.start_fork_fixture(&a, &tools))?;
+            assert!(status.contains("running"));
+        }
         // `/fork` while busy: the committed snapshot of A is copied, the turn is parked
         // under A while A is still current, and the fork's page replays that snapshot.
         out.writer.clear();
@@ -14727,6 +17512,17 @@ mod tests {
         assert!(!rendered.contains("STALE_OLD_TURN_EVENT"), "{rendered:?}");
         assert!(!rendered.contains("STALE ROW"), "{rendered:?}");
 
+        #[cfg(unix)]
+        {
+            assert!(f.rt.block_on(f.chat.engine.drain_tasks(&forked)).is_empty());
+            std::fs::write(f.root.join("resume56"), "go")?;
+            let ended = f.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), f.chat.engine.drain_tasks(&a)).await
+            })?;
+            assert_eq!(ended.len(), 1);
+            assert_eq!(ended[0]["exit_code"], 0);
+            assert_eq!(std::fs::read_to_string(f.root.join("proof56"))?, "once\n");
+        }
         // Without a current session there is nothing to fork, and nothing changes.
         f.chat.id = None;
         let error = fork_session(
@@ -15062,11 +17858,11 @@ mod tests {
         }
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
         assert!(text.contains("● Bash(check 0)") && text.contains("✓ 1.4s"), "{text}");
-        assert!(text.contains("! Bash(check 1)") && text.contains("note 1"), "{text}");
+        assert!(text.contains("! Bash(check 1)") && !text.contains("note 1"), "{text}");
         assert!(text.contains("✗ Bash(check 2)") && text.contains("note 2"), "{text}");
         toggle_verbose(&mut out).unwrap();
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
-        assert!(text.contains("● check 0") && text.contains("  result 1"));
+        assert!(text.contains("● check 0") && text.contains("  result 1") && text.contains("note 1"));
         assert!(out.lines.iter().any(|line| line.contains(&crate::render::paint("[ ! · 1.4s ]", 8, true))));
         let mut state = State::default();
         state.insert("/verbose");
@@ -15074,6 +17870,122 @@ mod tests {
         assert!(matches!(state.resolve(&text), Resolved::Builtin(Command::Local("/verbose"), "")));
         density_command(&mut out, &mut state, "normal").unwrap();
         assert!(!out.verbose_tools);
+    }
+
+    #[test]
+    fn fs_p1_005_verbose_reopen_replays_collapsed_tool_history() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.collapse_tools = true;
+        out.density = Density::Rich;
+        out.width = 100;
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        reply.update(&mut out, Update::ToolStart {
+            call_id: None, name: "shell".into(), title: "check".into(),
+        }, &mut status).unwrap();
+        reply.update(&mut out, Update::ToolEnd {
+            call_id: None, name: "shell".into(), summary: "verbose-history-marker".into(),
+            status: crate::progress::ToolStatus::Succeeded, ok: true,
+            elapsed: std::time::Duration::from_millis(1400), preview: Vec::new(),
+        }, &mut status).unwrap();
+        toggle_verbose(&mut out).unwrap();
+        let expanded = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert_eq!(expanded.matches("verbose-history-marker").count(), 1, "{expanded:?}");
+        toggle_verbose(&mut out).unwrap();
+        toggle_verbose(&mut out).unwrap();
+        let reopened = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert_eq!(reopened.matches("verbose-history-marker").count(), 2, "{reopened:?}");
+    }
+
+    #[test]
+    fn fs_p1_005_attached_turns_reset_history_and_verbose_toggles_replay() {
+        use crate::progress::ToolStatus::*;
+        let mut out = Screen::new(Vec::new(), true);
+        out.collapse_tools = true;
+        out.density = Density::Rich;
+        out.width = 100;
+        let mut state = State::default();
+        let mut remote_busy = false;
+        let mut remote_status = String::new();
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        let fresh = |out: &Screen<Vec<u8>>, seen: usize| {
+            strip_ansi_line(&out.lines.iter().skip(seen).cloned().collect::<String>())
+        };
+
+        attached_remote_state(&mut out, &mut state, &mut remote_busy, &mut remote_status, "回复中".into(), true);
+        reply.update(&mut out, Update::ToolStart {
+            call_id: None, name: "shell".into(), title: "check".into(),
+        }, &mut status).unwrap();
+        reply.update(&mut out, Update::ToolEnd {
+            call_id: None, name: "shell".into(), summary: "turn-one-marker".into(),
+            status: Succeeded, ok: true,
+            elapsed: std::time::Duration::from_millis(1400), preview: Vec::new(),
+        }, &mut status).unwrap();
+        attached_turn_done(&mut out, &mut reply).unwrap();
+        remote_busy = false;
+
+        attached_remote_state(&mut out, &mut state, &mut remote_busy, &mut remote_status, "回复中".into(), true);
+        reply.update(&mut out, Update::ToolStart {
+            call_id: None, name: "shell".into(), title: "check".into(),
+        }, &mut status).unwrap();
+        reply.update(&mut out, Update::ToolEnd {
+            call_id: None, name: "shell".into(), summary: "turn-two-marker".into(),
+            status: Partial, ok: false,
+            elapsed: std::time::Duration::from_millis(1400), preview: Vec::new(),
+        }, &mut status).unwrap();
+        let seen = out.lines.len();
+        toggle_verbose(&mut out).unwrap();
+        let first = fresh(&out, seen);
+        assert_eq!(first.matches("turn-two-marker").count(), 1, "{first:?}");
+        assert!(!first.contains("turn-one-marker"), "old turn replayed: {first:?}");
+        let seen = out.lines.len();
+        toggle_verbose(&mut out).unwrap();
+        toggle_verbose(&mut out).unwrap();
+        let reopened = fresh(&out, seen);
+        assert_eq!(reopened.matches("turn-two-marker").count(), 1, "{reopened:?}");
+        assert!(!reopened.contains("turn-one-marker"), "old turn replayed after reopen: {reopened:?}");
+        let marquee = out.lines.iter().rev()
+            .find(|line| line.contains("Bash(check)"))
+            .map(|line| strip_ansi_line(line))
+            .unwrap();
+        assert_eq!(marquee.matches('!').count(), 1, "{marquee:?}");
+    }
+
+    #[test]
+    fn fs_p1_005_repeated_density_verbose_replays_only_on_transition() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.collapse_tools = true;
+        out.density = Density::Rich;
+        out.width = 100;
+        let mut state = State::default();
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        reply.update(&mut out, Update::ToolStart {
+            call_id: None, name: "shell".into(), title: "check".into(),
+        }, &mut status).unwrap();
+        reply.update(&mut out, Update::ToolEnd {
+            call_id: None, name: "shell".into(), summary: "density-marker".into(),
+            status: crate::progress::ToolStatus::Succeeded, ok: true,
+            elapsed: std::time::Duration::from_millis(1400), preview: Vec::new(),
+        }, &mut status).unwrap();
+        let fresh = |out: &Screen<Vec<u8>>, seen: usize| {
+            strip_ansi_line(&out.lines.iter().skip(seen).cloned().collect::<String>())
+        };
+        let seen = out.lines.len();
+        density_command(&mut out, &mut state, "verbose").unwrap();
+        let first = fresh(&out, seen);
+        assert!(out.verbose_tools);
+        assert_eq!(first.matches("density-marker").count(), 1, "{first:?}");
+        let seen = out.lines.len();
+        density_command(&mut out, &mut state, "verbose").unwrap();
+        let repeated = fresh(&out, seen);
+        assert_eq!(repeated.matches("density-marker").count(), 0, "{repeated:?}");
+        let seen = out.lines.len();
+        density_command(&mut out, &mut state, "normal").unwrap();
+        density_command(&mut out, &mut state, "verbose").unwrap();
+        let transitioned = fresh(&out, seen);
+        assert_eq!(transitioned.matches("density-marker").count(), 1, "{transitioned:?}");
     }
 
     #[test]
@@ -15232,6 +18144,319 @@ mod tests {
     }
 
     #[test]
+    fn fs_p1_010_mouse_selection_clipboard_and_highlight_keep_grapheme_clusters() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 12;
+        out.append("a中e\u{301}\u{2764}\u{fe0f}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}z\n").unwrap();
+        out.held = true;
+        let anchors: Vec<TextAnchor> = (0..=9)
+            .map(|col| screen_pos_to_anchor(&out, 0, col, 0).unwrap())
+            .collect();
+        // Display cells: a=0, 中=1-2, e+combining=3, VS16 heart=4-5, ZWJ family=6-7, z=8.
+        assert_eq!(anchors[0].byte, 0);
+        assert_eq!(anchors[1].byte, 1, "left edge of CJK");
+        assert_eq!(anchors[2].byte, 4, "right edge of CJK");
+        assert_eq!(anchors[3].byte, 4, "combining cluster starts at its base");
+        assert_eq!(anchors[4].byte, 7, "right edge of combining cluster");
+        assert_eq!(anchors[5].byte, 13, "right edge of VS16 heart stays whole");
+        assert_eq!(anchors[6].byte, 13, "left edge of ZWJ family");
+        assert_eq!(anchors[7].byte, 31, "right edge of ZWJ family");
+        assert_eq!(anchors[8].byte, 31, "z starts after the family");
+        assert_eq!(anchors[9].byte, 32, "end of line");
+
+        let sel = |start: usize, end: usize| Selection {
+            start: anchors[start],
+            end: anchors[end],
+            dragging: false,
+        };
+        assert_eq!(extract_selection_text(&out, sel(1, 3)), "中");
+        assert_eq!(extract_selection_text(&out, sel(3, 4)), "e\u{301}");
+        assert_eq!(extract_selection_text(&out, sel(4, 6)), "\u{2764}\u{fe0f}");
+        assert_eq!(
+            extract_selection_text(&out, sel(6, 8)),
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+        );
+        assert_eq!(
+            extract_selection_text(&out, sel(6, 7)),
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "dragging to the second cell of the ZWJ cluster keeps it whole"
+        );
+        let whole = "中e\u{301}\u{2764}\u{fe0f}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(extract_selection_text(&out, sel(1, 8)), whole);
+
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, Some(sel(1, 8))).unwrap();
+        let rendered = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            rendered.contains(&format!("a\x1b[7m{whole}\x1b[27mz")),
+            "highlight split a grapheme cluster: {rendered:?}"
+        );
+        assert_eq!(rendered.matches("\x1b[7m").count(), 1, "{rendered:?}");
+
+        let combining = "e\u{301}";
+        assert_eq!(
+            highlight_plain_span(combining, 1, combining.len()),
+            format!("\x1b[7m{combining}\x1b[27m"),
+            "highlight snapped into the middle of a combining cluster"
+        );
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(
+            highlight_plain_span(family, 4, family.len()),
+            format!("\x1b[7m{family}\x1b[27m"),
+            "highlight snapped inside a ZWJ sequence"
+        );
+    }
+
+    #[test]
+    fn fs_p1_010_mouse_selection_maps_wide_clusters_across_soft_wrap() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 4;
+        out.rows = 12;
+        out.append("a中\u{2764}\u{fe0f}z\n").unwrap();
+        out.held = true;
+        assert_eq!(screen_pos_to_anchor(&out, 0, 1, 0).unwrap().byte, 1, "CJK starts after a");
+        assert_eq!(screen_pos_to_anchor(&out, 0, 3, 0).unwrap().byte, 4, "right edge of row 0 is the heart start");
+        assert_eq!(screen_pos_to_anchor(&out, 0, 0, 1).unwrap().byte, 4, "VS16 heart wraps to row 1");
+        assert_eq!(screen_pos_to_anchor(&out, 0, 1, 1).unwrap().byte, 10, "right edge of heart is z");
+        assert_eq!(screen_pos_to_anchor(&out, 0, 2, 1).unwrap().byte, 10, "z starts at column 2");
+        assert_eq!(screen_pos_to_anchor(&out, 0, 3, 1).unwrap().byte, 11, "end of wrapped line");
+
+        let sel = Selection {
+            start: screen_pos_to_anchor(&out, 0, 1, 0).unwrap(),
+            end: screen_pos_to_anchor(&out, 0, 2, 1).unwrap(),
+            dragging: false,
+        };
+        assert_eq!(anchor_to_row(&out, sel.start), Some(0));
+        assert_eq!(anchor_to_row(&out, sel.end), Some(1));
+        assert_eq!(extract_selection_text(&out, sel), "中\u{2764}\u{fe0f}");
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, Some(sel)).unwrap();
+        let rendered = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            rendered.contains("a\x1b[7m中\u{2764}\u{fe0f}\x1b[27mz"),
+            "wrapped highlight or extraction split a wide cluster: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn fs_p2_g1_c07_alternate_drag_keeps_compact_prose_gutter_stable() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 12;
+        out.held = true;
+        out.lines.push_back(format!("{}hello中\n", crate::render::PROSE_GUTTER));
+        out.row_cache.push_back(Default::default());
+
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, None).unwrap();
+        let before = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(before.contains("\x1b[1;1Hhello中\x1b[0m"), "{before:?}");
+
+        let start = screen_pos_to_anchor(&out, 0, 0, 0).unwrap();
+        assert_eq!(start, TextAnchor { line_abs: 0, byte: 2 }, "mouse column 0 starts at visible prose");
+        let collapsed = Selection { start, end: start, dragging: true };
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, Some(collapsed)).unwrap();
+        let during = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(!during.contains("  hello"), "prose shifted right when the drag started: {during:?}");
+        assert!(during.contains("\x1b[1;1Hhello中\x1b[0m"), "{during:?}");
+
+        let end = screen_pos_to_anchor(&out, 0, 3, 0).unwrap();
+        assert_eq!(end, TextAnchor { line_abs: 0, byte: 5 });
+        let sel = Selection { start, end, dragging: false };
+        assert_eq!(extract_selection_text(&out, sel), "hel");
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, Some(sel)).unwrap();
+        let selected = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            selected.contains("\x1b[1;1H\x1b[7mhel\x1b[27mlo中\x1b[0m"),
+            "selected prose kept the hidden gutter: {selected:?}"
+        );
+
+        let mut multi = Screen::new(Vec::new(), true);
+        multi.width = 40;
+        multi.rows = 12;
+        multi.held = true;
+        for text in ["hello", "world"] {
+            multi.lines.push_back(format!("{}{text}\n", crate::render::PROSE_GUTTER));
+            multi.row_cache.push_back(Default::default());
+        }
+        let start = screen_pos_to_anchor(&multi, 0, 0, 0).unwrap();
+        let end = screen_pos_to_anchor(&multi, 0, 0, 1).unwrap();
+        assert_eq!(end, TextAnchor { line_abs: 1, byte: 2 });
+        let across = Selection { start, end, dragging: false };
+        assert_eq!(extract_selection_text(&multi, across), "hello\n");
+        multi.writer.clear();
+        draw_scroll_with_selection(&mut multi, 0, 8, Some(across)).unwrap();
+        let rendered = String::from_utf8(multi.writer.clone()).unwrap();
+        assert!(rendered.contains("world\x1b[0m"), "{rendered:?}");
+        assert!(!rendered.contains("  world"), "{rendered:?}");
+    }
+
+    #[test]
+    fn fs_p2_g1_c07_return_live_gutter_selection_anchors_repaints_and_copies() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 12;
+        out.lines.push_back(format!("{}hello\n", crate::render::PROSE_GUTTER));
+        out.row_cache.push_back(Default::default());
+        let mut state = State { scrollable: true, ..State::default() };
+
+        // The live alternate view paints the prose gutter.
+        out.writer.clear();
+        repaint_at(&mut out, &mut state, 40, 12).unwrap();
+        let live = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(live.contains("\x1b[0m  hello\r\n"), "live alternate view lost its gutter: {live:?}");
+
+        // Actual live mouse down on column 2 (h) anchors on h, not on l.
+        out.writer.clear();
+        assert!(begin_mouse_selection(&mut out, &mut state, 12, 2, 0).unwrap());
+        let start = state.selection.expect("live mouse down creates a selection").start;
+        assert_eq!(start, TextAnchor { line_abs: 0, byte: 2 }, "col 2 of visible '  hello' must anchor on h");
+        assert!(out.held);
+        assert_eq!(state.scroll, Some(0));
+        assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 0, byte: 0 }));
+        assert!(!out.hides_gutter(), "live origin keeps the painted gutter policy");
+        let during = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(!during.contains("\x1b[1;1Hhello"), "live prose shifted left when the drag began: {during:?}");
+        assert!(during.contains("  hello"), "live gutter disappeared during the drag: {during:?}");
+
+        let end = screen_pos_to_anchor(&out, 0, 5, 0).unwrap();
+        assert_eq!(end, TextAnchor { line_abs: 0, byte: 5 }, "drag hit-testing keeps the live gutter policy");
+        let sel = Selection { start, end, dragging: false };
+        assert_eq!(extract_selection_text(&out, sel), "hel", "copy must use the originating live gutter policy");
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, Some(sel)).unwrap();
+        let rendered = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            rendered.contains("\x1b[1;1H  \x1b[7mhel\x1b[27mlo\x1b[0m"),
+            "live alternate gutter shifted or lost: {rendered:?}"
+        );
+
+        // Releasing a plain click leaves no selection but keeps the same live
+        // held policy, so the row still does not jump left.
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 0, 8, None).unwrap();
+        let released = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(!released.contains("\x1b[1;1Hhello"), "plain click release shifted live prose: {released:?}");
+        assert!(released.contains("\x1b[0m  hello"), "plain click release lost the live gutter: {released:?}");
+
+        // Already-held compact history keeps hiding the display gutter.
+        let mut compact = Screen::new(Vec::new(), true);
+        compact.width = 40;
+        compact.rows = 12;
+        compact.held = true;
+        compact.lines.push_back(format!("{}hello\n", crate::render::PROSE_GUTTER));
+        compact.row_cache.push_back(Default::default());
+        let start = screen_pos_to_anchor(&compact, 0, 0, 0).unwrap();
+        let end = screen_pos_to_anchor(&compact, 0, 3, 0).unwrap();
+        assert_eq!((start.byte, end.byte), (2, 5), "compact hit-testing still subtracts the gutter");
+        let sel = Selection { start, end, dragging: false };
+        assert_eq!(extract_selection_text(&compact, sel), "hel");
+        compact.writer.clear();
+        draw_scroll_with_selection(&mut compact, 0, 8, Some(sel)).unwrap();
+        let compacted = String::from_utf8(compact.writer.clone()).unwrap();
+        assert!(compacted.contains("\x1b[1;1H\x1b[7mhel\x1b[27mlo\x1b[0m"), "{compacted:?}");
+        assert!(!compacted.contains("  hel"), "compact history painted the hidden gutter: {compacted:?}");
+    }
+
+    #[test]
+    fn fs_p2_g1_c07_resize_live_exit_clears_selection_anchor_and_restores_compact_gutter() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 8;
+        for i in 0..6 {
+            let line = if i == 4 { format!("{}hello\n", crate::render::PROSE_GUTTER) } else { format!("line{i}\n") };
+            out.lines.push_back(line);
+            out.row_cache.push_back(Default::default());
+        }
+        let mut state = State { scrollable: true, ..State::default() };
+
+        out.writer.clear();
+        assert!(begin_mouse_selection(&mut out, &mut state, 8, 2, 2).unwrap(), "live mouse down starts review");
+        let live_sel = state.selection.expect("live selection");
+        assert_eq!(live_sel.start, TextAnchor { line_abs: 4, byte: 2 });
+        assert_eq!(live_sel.end, live_sel.start);
+        assert_eq!(state.scroll, Some(2));
+        assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 2, byte: 0 }));
+        assert!(!out.hides_gutter(), "live mouse down keeps the painted gutter");
+        let live_frame = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(live_frame.contains("  hello"), "live mouse down shifted the gutter: {live_frame:?}");
+
+        // Growing the grid until the transcript fits exits review to live.
+        out.writer.clear();
+        resized(&mut out, &mut state, 40, 12, true).unwrap();
+        assert!(!out.held, "grow exits the held review view");
+        assert_eq!(state.scroll, None);
+        assert_eq!(state.selection, None, "resize-to-live left a stale selection");
+        assert_eq!(state.scroll_anchor, None, "resize-to-live left a stale scroll anchor");
+        let live_repaint = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(live_repaint.contains("  hello"), "live repaint lost the painted gutter: {live_repaint:?}");
+
+        // Shrinking while live does not revive the stale review state.
+        out.writer.clear();
+        resized(&mut out, &mut state, 40, 8, true).unwrap();
+        assert!(!out.held);
+        assert_eq!(state.selection, None);
+        assert_eq!(state.scroll_anchor, None);
+
+        // PageUp re-enters review in compact history with the gutter hidden again.
+        let Action::Scroll(up) = key(&mut state, KeyCode::PageUp) else { panic!("PageUp reviews transcript"); };
+        assert!(up < 0);
+        out.writer.clear();
+        scroll_by_at(&mut out, &mut state, 8, up).unwrap();
+        assert_eq!(state.scroll, Some(0));
+        assert_eq!(state.selection, None, "compact re-entry should have no stale selection");
+        assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 0, byte: 0 }));
+        assert!(out.hides_gutter(), "PageUp re-entry restores compact gutter hiding");
+        let review = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(review.contains("\x1b[5;1Hhello\x1b[0m"), "compact re-entry row: {review:?}");
+        assert!(!review.contains("  hello"), "compact re-entry painted the gutter: {review:?}");
+        assert_eq!(
+            screen_pos_to_anchor(&out, 0, 0, 4).unwrap(),
+            TextAnchor { line_abs: 4, byte: 2 },
+            "compact hit-testing subtracts the restored gutter"
+        );
+    }
+
+    #[test]
+    fn fs_p1_010_styled_keycap_sgr_matches_clipped_viewport_selection_and_clipboard() {
+        let styled = "abc1\x1b[31m\u{fe0f}\u{20e3}z";
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 4;
+        out.rows = 12;
+        out.held = true;
+        out.lines.push_back(format!("{styled}\n"));
+        out.row_cache.push_back(Default::default());
+        assert_eq!(out.row_count(0), 2, "styled keycap wraps like plain grapheme cells");
+
+        // A one-row clipped viewport at row 1 must show the whole keycap cluster and z.
+        out.writer.clear();
+        draw_scroll(&mut out, 1, FOOTER + 1).unwrap();
+        let clipped = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            clipped.contains("\x1b[1;1H1\x1b[31m\u{fe0f}\u{20e3}z\x1b[0m"),
+            "clipped row lost the styled keycap boundary: {clipped:?}"
+        );
+        assert!(!clipped.contains("abc"), "{clipped:?}");
+
+        let start = screen_pos_to_anchor(&out, 1, 0, 0).unwrap();
+        let end = screen_pos_to_anchor(&out, 1, 2, 0).unwrap();
+        assert_eq!(start, TextAnchor { line_abs: 0, byte: 3 });
+        assert_eq!(end, TextAnchor { line_abs: 0, byte: 10 });
+        let sel = Selection { start, end, dragging: false };
+        assert_eq!(extract_selection_text(&out, sel), "1\u{fe0f}\u{20e3}");
+        out.writer.clear();
+        draw_scroll_with_selection(&mut out, 1, FOOTER + 1, Some(sel)).unwrap();
+        let highlighted = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            highlighted.contains("\x1b[1;1H\x1b[7m1\u{fe0f}\u{20e3}\x1b[27mz\x1b[0m"),
+            "highlight did not match the clipped styled row: {highlighted:?}"
+        );
+    }
+
+    #[test]
     fn alternate_selection_unwraps_soft_wraps_and_anchor_survives_streaming() {
         let mut out = Screen::new(Vec::new(), true);
         out.width = 20;
@@ -15261,6 +18486,133 @@ mod tests {
         let g2 = crate::ctx_gauge(64_000, crate::model::detect_capabilities(crate::model::Api::Chat, "deepseek-v4.1").context_window).unwrap();
         assert!(g2.contains("50%") && g2.contains("64.0k/128.0k"), "{g2}");
         assert!(crate::ctx_gauge(0, 200_000).is_none());
+    }
+
+    #[test]
+    fn fs_p2_g1_c08_cells_preserves_text_and_graphemes_at_width_one() {
+        assert_eq!(
+            cells("中a", 1),
+            ["?", "a"],
+            "a wide grapheme at width one must not drop the remaining text"
+        );
+        assert_eq!(
+            cells("👨‍👩‍👧‍👦a", 1),
+            ["?", "a"],
+            "the placeholder consumes one whole grapheme cluster"
+        );
+        assert_eq!(
+            cells("e\u{301}a", 1),
+            ["e\u{301}", "a"],
+            "a combining sequence stays intact"
+        );
+        assert_eq!(
+            cells("\t中", 1),
+            ["?", "?"],
+            "overwide tabs and wide graphemes each get one row"
+        );
+        assert_eq!(
+            wrap("👨‍👩‍👧‍👦a", 1),
+            ["?", "a"],
+            "wrap consumes whole grapheme clusters too"
+        );
+        assert_eq!(cells("中a", 2), ["中", "a"], "ordinary wide output is unchanged");
+        assert_eq!(cells("abc", 2), ["ab", "c"], "ordinary ASCII output is unchanged");
+        assert!(cells("中a", 0).is_empty(), "zero width has no rows");
+    }
+
+    #[test]
+    fn fs_p2_g1_c08_list_view_narrow_header_does_not_underflow() {
+        let mut page = usize::MAX;
+        let view = list_view("\tx", &mut page, 0, "hint", String::new(), 1, true);
+        assert_eq!(view.page, "x", "usize::MAX clamps to the last page");
+        assert_eq!(page, 1);
+        let mut empty_page = 7;
+        let empty = list_view("", &mut empty_page, 0, "hint", String::new(), 1, true);
+        assert_eq!(empty.page, "");
+        assert_eq!(empty_page, 0);
+    }
+
+    #[test]
+    fn fs_p2_g1_c08_list_view_pages_tabs_and_prompts_at_width_one() {
+        let mut page = 0;
+        let first = list_view("\tx", &mut page, 0, "hint", String::new(), 1, true);
+        assert_eq!(first.page, "?");
+        assert_eq!(page, 0);
+        assert_eq!(first.status, "PgUp/PgDn 1/2");
+        page = page.saturating_add(1);
+        let second = list_view("\tx", &mut page, 0, "hint", String::new(), 1, true);
+        assert_eq!(second.page, "x");
+        assert_eq!(page, 1);
+        assert_eq!(second.status, "PgUp/PgDn 2/2");
+        page = page.saturating_sub(1);
+        let back = list_view("\tx", &mut page, 0, "hint", String::new(), 1, true);
+        assert_eq!(back.page, "?");
+        assert_eq!(page, 0);
+
+        let mut narrow_page = 0;
+        let narrow = list_view("xyz", &mut narrow_page, 0, "hint", String::new(), 1, true);
+        assert_eq!(narrow.page, "x");
+        assert!(narrow.page.width() <= 1, "actual width one must not emit two columns");
+        let mut narrow_last = usize::MAX;
+        let narrow_end = list_view("xyz", &mut narrow_last, 0, "hint", String::new(), 1, true);
+        assert_eq!(narrow_end.page, "z");
+        assert_eq!(narrow_last, 2);
+
+        // Actual approval at width one pages through single-column rows;
+        // normal widths keep the whole header on one page.
+        let (mut approval_state, _decision) = approval();
+        let approval_header = approval_head("write_file", "Write src/sample.rs");
+        let approval_pages = cells(&approval_header, 1);
+        assert!(approval_pages.len() > 1);
+        assert!(approval_pages.iter().all(|row| row.width() <= 1));
+        let view = approval_view(&mut approval_state, 1).unwrap();
+        assert_eq!(view.page, approval_pages[0]);
+        assert_eq!(approval_state.approval_page, 0);
+        assert!(matches!(key(&mut approval_state, KeyCode::PageDown), Action::None));
+        assert_eq!(approval_state.approval_page, 1, "PageDown reaches the next approval page");
+        let view = approval_view(&mut approval_state, 1).unwrap();
+        assert_eq!(view.page, approval_pages[1]);
+        assert_eq!(view.status, format!("PgUp/PgDn 2/{}", approval_pages.len()));
+        assert!(matches!(key(&mut approval_state, KeyCode::PageUp), Action::None));
+        let view = approval_view(&mut approval_state, 1).unwrap();
+        assert_eq!(approval_state.approval_page, 0);
+        assert_eq!(view.page, approval_pages[0]);
+        approval_state.approval_page = usize::MAX;
+        let view = approval_view(&mut approval_state, 1).unwrap();
+        assert_eq!(approval_state.approval_page, approval_pages.len() - 1);
+        assert_eq!(view.page, approval_pages[approval_pages.len() - 1]);
+        assert!(view.page.width() <= 1);
+        let normal = approval_view(&mut approval_state, 100).unwrap();
+        assert_eq!(approval_state.approval_page, 0);
+        assert_eq!(normal.page, approval_header);
+
+        // Actual question at width one pages through single-column rows;
+        // normal widths keep the whole header on one page.
+        let (mut question_state, _answer) = question(false, &[]);
+        question_state.question.as_mut().unwrap().question = "abcd".into();
+        let question_header = question_head("abcd");
+        let question_pages = cells(&question_header, 1);
+        assert!(question_pages.len() > 1);
+        assert!(question_pages.iter().all(|row| row.width() <= 1));
+        let view = question_view(&mut question_state, 1).unwrap();
+        assert_eq!(view.page, question_pages[0]);
+        assert_eq!(question_state.question_page, 0);
+        assert!(matches!(key(&mut question_state, KeyCode::PageDown), Action::None));
+        assert_eq!(question_state.question_page, 1, "PageDown reaches the next question page");
+        let view = question_view(&mut question_state, 1).unwrap();
+        assert_eq!(view.page, question_pages[1]);
+        assert_eq!(view.status, format!("PgUp/PgDn 2/{}", question_pages.len()));
+        assert!(matches!(key(&mut question_state, KeyCode::PageUp), Action::None));
+        let view = question_view(&mut question_state, 1).unwrap();
+        assert_eq!(question_state.question_page, 0);
+        assert_eq!(view.page, question_pages[0]);
+        question_state.question_page = usize::MAX;
+        let view = question_view(&mut question_state, 1).unwrap();
+        assert_eq!(question_state.question_page, question_pages.len() - 1);
+        assert_eq!(view.page, question_pages[question_pages.len() - 1]);
+        let normal = question_view(&mut question_state, 100).unwrap();
+        assert_eq!(question_state.question_page, 0);
+        assert_eq!(normal.page, question_header);
     }
 }
 
@@ -15331,7 +18683,7 @@ mod display_torture {
         // AGY-style ephemeral clear: finishing a turn at 2/4 MUST unconditionally clear
         // the floating checklist so stale rows never hang above the prompt.
         let mut peer = SessionPeer::None;
-        peer.finish_turn(&mut state);
+        peer.finish_turn(&mut state, Vec::new());
         assert!(state.task_steps.is_empty() && state.checklist.is_empty() && !state.turn_active);
 
         // Re-populate for DECSTBM frame assertion below.
@@ -15463,4 +18815,3060 @@ mod display_torture {
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
         assert!(text.find("tool-b").unwrap() < text.find("tool-a").unwrap());
     }
+
+    fn terminal53_voice_call(
+        argument: &str,
+        color: bool,
+        state: &mut State,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<(String, bool, bool)> {
+        let mut out = Screen::new(Vec::new(), color);
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            state,
+            Path::new("."),
+            handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            argument,
+            color,
+        )?;
+        let output = String::from_utf8(out.writer.clone()).unwrap_or_default();
+        Ok((output, rec.is_some(), install.task.is_some()))
+    }
+
+    fn terminal53_wait_install(rt: &tokio::runtime::Runtime, install: &VoiceInstall) {
+        for _ in 0..1000 {
+            if install.task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                return;
+            }
+            rt.block_on(async { tokio::task::yield_now().await });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("background voice install task did not finish");
+    }
+
+    fn voice_child_dirs(root: &Path) {
+        for dir in [
+            root.join("config/lyon-rust"),
+            root.join("appdata/lyon-rust"),
+            root.join("data"),
+            root.join("cache"),
+            root.join("state"),
+            root.join("home"),
+            root.join("localappdata"),
+            root.join("tmp"),
+            root.join("emptybin"),
+        ] {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+
+    fn voice_child_command(test_name: &str, marker: &str, root: &Path, empty_path: bool) -> Result<std::process::Command> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .arg(test_name)
+            .env(marker, root)
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("APPDATA", root.join("appdata"))
+            .env("LOCALAPPDATA", root.join("localappdata"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("TEMP", root.join("tmp"))
+            .env("TMP", root.join("tmp"))
+            .env_remove("LYON_VOICE_URL")
+            .env_remove("LYON_VOICE_KEY")
+            .env_remove("LYON_VOICE_MODEL")
+            .env_remove("LYON_VOICE_LANG")
+            .env_remove("LYON_VOICE_BACKEND")
+            .env_remove("LYON_VOICE_MIRROR")
+            .env_remove("LYON_VOICE_SKIP_GITEE")
+            .env_remove("LYON_TEST_VOICE_MISSING_KEY");
+        if empty_path {
+            command.env("PATH", root.join("emptybin"));
+        }
+        Ok(command)
+    }
+
+    fn voice_isolated_child(test_name: &str, marker: &str) -> Result<bool> {
+        if std::env::var_os(marker).is_some() {
+            return Ok(false);
+        }
+        let root = std::env::temp_dir().join(format!("lyon-{test_name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        voice_child_dirs(&root);
+        let status = voice_child_command(test_name, marker, &root, true)?.status()?;
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(status.success(), "{test_name} child exited with {status}");
+        Ok(true)
+    }
+
+    fn voice_wait(timeout: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if ready() { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ready()
+    }
+
+    fn voice_staging(root: &Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for dir in [root.join("runtime"), root.join("models")] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(".lyon-voice-staging-") {
+                        found.push(entry.path());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn voice_archive(root: &Path, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        let work = root.join(format!("archive-{}", crate::platform::serial()));
+        let src = work.join("src");
+        std::fs::create_dir_all(&src)?;
+        for (name, bytes) in files {
+            let path = src.join(name);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(&path, bytes)?;
+        }
+        let archive = work.join("fixture.tar.bz2");
+        let made = std::process::Command::new("tar")
+            .arg("-cjf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .output()?;
+        assert!(
+            made.status.success(),
+            "tar -cjf: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        Ok(std::fs::read(&archive)?)
+    }
+
+    fn voice_runtime_archive_parts() -> (&'static str, &'static str) {
+        if cfg!(windows) {
+            (
+                "sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts.tar.bz2",
+                "sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts",
+            )
+        } else if cfg!(target_os = "macos") {
+            (
+                "sherpa-onnx-v2.0.4-osx-universal2-shared-no-tts.tar.bz2",
+                "sherpa-onnx-v2.0.4-osx-universal2-shared-no-tts",
+            )
+        } else if cfg!(target_arch = "aarch64") {
+            (
+                "sherpa-onnx-v2.0.4-linux-aarch64-shared-no-tts.tar.bz2",
+                "sherpa-onnx-v2.0.4-linux-aarch64-shared-no-tts",
+            )
+        } else {
+            (
+                "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts.tar.bz2",
+                "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts",
+            )
+        }
+    }
+
+    fn voice_mirror_archives(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+        let (runtime_archive, runtime_dir) = voice_runtime_archive_parts();
+        let exe = if cfg!(windows) { "sherpa-onnx-offline.exe" } else { "sherpa-onnx-offline" };
+        let mut runtime_files: Vec<(String, Vec<u8>)> = vec![(
+            format!("{runtime_dir}/bin/{exe}"),
+            b"fixture-runtime-exe".to_vec(),
+        )];
+        if cfg!(windows) {
+            for name in ["onnxruntime.dll", "onnxruntime_providers_shared.dll"] {
+                runtime_files.push((format!("{runtime_dir}/bin/{name}"), b"fixture-bin-dll".to_vec()));
+                runtime_files.push((format!("{runtime_dir}/lib/{name}"), b"fixture-lib-dll".to_vec()));
+            }
+            for name in ["sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll"] {
+                runtime_files.push((format!("{runtime_dir}/lib/{name}"), b"fixture-api-dll".to_vec()));
+            }
+        } else if cfg!(target_os = "macos") {
+            runtime_files.push((
+                format!("{runtime_dir}/lib/libonnxruntime.1.17.1.dylib"),
+                b"fixture-ort".to_vec(),
+            ));
+            runtime_files.push((
+                format!("{runtime_dir}/lib/libsherpa-onnx-c-api.dylib"),
+                b"fixture-api".to_vec(),
+            ));
+        } else {
+            runtime_files.push((
+                format!("{runtime_dir}/lib/libonnxruntime.so.1.17.1"),
+                b"fixture-ort".to_vec(),
+            ));
+            runtime_files.push((
+                format!("{runtime_dir}/lib/libsherpa-onnx-c-api.so"),
+                b"fixture-api".to_vec(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = runtime_files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let runtime = voice_archive(root, &refs)?;
+
+        let spec = crate::voice::find_native_spec("sensevoice-small").unwrap();
+        let model_dir = spec.extracted_dir;
+        let model_files: Vec<(String, Vec<u8>)> = vec![
+            (format!("{model_dir}/model.int8.onnx"), b"fixture-model".to_vec()),
+            (format!("{model_dir}/tokens.txt"), b"fixture-tokens".to_vec()),
+        ];
+        let refs: Vec<(&str, &[u8])> = model_files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let model = voice_archive(root, &refs)?;
+        Ok(vec![
+            (runtime_archive.to_owned(), runtime),
+            (spec.archive_name.to_owned(), model),
+        ])
+    }
+
+    fn voice_loopback_mirror(
+        root: &Path,
+        hold_mid_transfer: bool,
+    ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
+        use std::io::{Read, Write};
+        let archives = std::sync::Arc::new(voice_mirror_archives(root)?);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buffer = [0u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..read]);
+                        let path = request
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .trim_start_matches('/');
+                        if let Some((_, body)) = archives.iter().find(|(name, _)| name == path) {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.flush();
+                            if hold_mid_transfer && body.len() > 1 {
+                                let _ = stream.write_all(&body[..1]);
+                                let _ = stream.flush();
+                                let started = std::time::Instant::now();
+                                while !stop_thread.load(std::sync::atomic::Ordering::SeqCst)
+                                    && started.elapsed() < std::time::Duration::from_secs(15)
+                                {
+                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                }
+                            } else {
+                                let _ = stream.write_all(body);
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok((format!("http://{address}"), stop, handle))
+    }
+
+    fn voice_loopback_mirror_logged(
+        root: &Path,
+        log_path: &Path,
+    ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
+        use std::io::{Read, Write};
+        let archives = std::sync::Arc::new(voice_mirror_archives(root)?);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let log_file = log_path.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buffer = [0u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..read]);
+                        let line = request.lines().next().unwrap_or("").to_owned();
+                        if let Ok(mut log) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_file)
+                        {
+                            let _ = writeln!(log, "{line}");
+                        }
+                        let path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .trim_start_matches('/');
+                        if let Some((_, body)) = archives.iter().find(|(name, _)| name == path) {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok((format!("http://{address}"), stop, handle))
+    }
+
+    fn terminal53_install_voice_fixture(model_id: &str) -> Result<()> {
+        // Mirror the released archive layout (acceptance/win-runtime59.txt):
+        // a top-level directory holding bin/sherpa-onnx-offline(.exe) plus the
+        // shared runtime dependencies in bin/ and lib/.
+        let voice_dir = crate::voice::voice_data_dir();
+        let runtime_root = if cfg!(windows) {
+            voice_dir.join("runtime/sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts")
+        } else {
+            voice_dir.join("runtime/sherpa-onnx-fixture")
+        };
+        let runtime_bin = runtime_root.join("bin");
+        let runtime_lib = runtime_root.join("lib");
+        std::fs::create_dir_all(&runtime_bin)?;
+        std::fs::create_dir_all(&runtime_lib)?;
+        let exe = if cfg!(windows) { "sherpa-onnx-offline.exe" } else { "sherpa-onnx-offline" };
+        std::fs::write(runtime_bin.join(exe), b"fixture-runtime-exe")?;
+        if cfg!(windows) {
+            std::fs::write(runtime_bin.join("onnxruntime.dll"), b"fixture-runtime-lib")?;
+            std::fs::write(runtime_lib.join("onnxruntime.dll"), b"fixture-runtime-lib")?;
+            std::fs::write(runtime_lib.join("sherpa-onnx-c-api.dll"), b"fixture-runtime-lib")?;
+            std::fs::write(runtime_lib.join("sherpa-onnx-cxx-api.dll"), b"fixture-runtime-lib")?;
+        } else if cfg!(target_os = "macos") {
+            std::fs::write(runtime_lib.join("libonnxruntime.dylib"), b"fixture-runtime-lib")?;
+            std::fs::write(runtime_lib.join("libsherpa-onnx-c-api.dylib"), b"fixture-runtime-lib")?;
+        } else {
+            std::fs::write(runtime_lib.join("libonnxruntime.so"), b"fixture-runtime-lib")?;
+            std::fs::write(runtime_lib.join("libsherpa-onnx-c-api.so"), b"fixture-runtime-lib")?;
+        }
+        let spec = crate::voice::find_native_spec(model_id).expect("known native model");
+        let dir = voice_dir.join("models").join(spec.id);
+        std::fs::create_dir_all(&dir)?;
+        if spec.kind == "sensevoice" {
+            std::fs::write(dir.join("model.int8.onnx"), b"fixture-model")?;
+            std::fs::write(dir.join("tokens.txt"), b"fixture-tokens")?;
+        } else {
+            std::fs::write(dir.join("encoder.onnx"), b"fixture-encoder")?;
+            std::fs::write(dir.join("decoder.onnx"), b"fixture-decoder")?;
+            std::fs::write(dir.join("tokens.txt"), b"fixture-tokens")?;
+        }
+        assert!(
+            voice_native_ready(model_id),
+            "fixture for {model_id} must be genuinely ready with runtime and dependency files"
+        );
+        Ok(())
+    }
+
+    fn write_voice_profile(name: &str, base_url: &str, model: &str) -> Result<()> {
+        let path = crate::profiles::config_path()?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let body = serde_json::json!({
+            "default": name,
+            "profiles": { name: {"base_url": base_url, "model": model} }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&body)?)?;
+        assert!(
+            crate::profiles::resolve_spec(name, None).is_ok(),
+            "saved external profile fixture must resolve"
+        );
+        Ok(())
+    }
+
+    // Run the real picker, async install completion and atomic save in a private home.
+    fn tri51_fixture(test: impl FnOnce(&tokio::runtime::Runtime, &Path) -> Result<()>) -> Result<()> {
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test");
+        let marker = "LYON_TEST_TRI51";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-{}-{}", name.rsplit("::").next().unwrap(), std::process::id()));
+            std::fs::create_dir(&root)?;
+            voice_child_dirs(&root);
+            let mut cmd = voice_child_command(name, marker, &root, true)?;
+            if name.ends_with("runtime_key_not_persisted") {
+                cmd.env("LYON_VOICE_KEY", "runtime-fixture").env("LYON_VOICE_URL", "https://runtime.invalid");
+            }
+            let result = cmd.args(["--exact", "--color=never"]).output();
+            std::fs::remove_dir_all(&root)?;
+            let result = result?;
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && output.contains("test result: ok. 1 passed;"), "{output}{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
+        let config = crate::voice::config_path().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        test(&rt, &config)
+    }
+
+    fn tri51_previous() -> crate::voice::VoiceConfig {
+        crate::voice::VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), autosend: true, ..Default::default() }
+    }
+
+    fn tri51_complete(rt: &tokio::runtime::Runtime, ok: bool) -> Result<String> {
+        let dir = crate::voice::voice_data_dir();
+        let mut install = VoiceInstall::default();
+        let result = if ok { Ok((dir.clone(), dir.clone(), dir)) } else { Err("fixture-download-error".into()) };
+        install.start_test(rt.handle(), "whisper-base", result);
+        terminal53_wait_install(rt, &install);
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(poll_voice_install(&mut out, &mut install, rt.handle())?);
+        let path = crate::voice::config_path().unwrap();
+        let before = std::fs::metadata(&path).ok().map(|m| m.modified().unwrap());
+        assert!(!poll_voice_install(&mut out, &mut install, rt.handle())?);
+        assert_eq!(before, std::fs::metadata(&path).ok().map(|m| m.modified().unwrap()));
+        Ok(String::from_utf8(out.writer)?)
+    }
+
+    fn tri51_command(rt: &tokio::runtime::Runtime, cmd: &str) -> Result<String> {
+        let mut install = VoiceInstall::default();
+        let text = terminal53_voice_install_call(cmd, &mut State::default(), rt.handle(), &mut install)?;
+        assert!(install.pending().is_none(), "unexpected download: {text}");
+        Ok(text)
+    }
+
+    #[test]
+    fn tri51_first_time_failed_install_says_no_model_selected() -> Result<()> {
+        tri51_fixture(|rt, path| {
+            let text = tri51_complete(rt, false)?;
+            assert!(text.contains("尚未配置语音模型") && !text.contains("已保留") && !path.exists(), "{text}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_configured_user_failure_keeps_naming_active_model() -> Result<()> {
+        tri51_fixture(|rt, _| {
+            terminal53_install_voice_fixture("sensevoice-small")?;
+            tri51_previous().save()?;
+            let text = tri51_complete(rt, false)?;
+            assert!(text.contains("已保留原有语音配置：本地(sensevoice-small)") && text.contains("fixture-download-error"), "{text}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_use_local_failed_install_keeps_previous_model() -> Result<()> {
+        tri51_fixture(|rt, path| {
+            tri51_previous().save()?;
+            let before = std::fs::read(path)?;
+            assert!(tri51_complete(rt, false)?.contains("下载失败"));
+            assert_eq!(std::fs::read(path)?, before);
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    fn tri51_block_save(installed_now: bool) -> Result<()> {
+        tri51_fixture(|rt, path| {
+            tri51_previous().save()?;
+            let before = std::fs::read(path)?;
+            let link = path.with_extension("hardlink");
+            std::fs::hard_link(path, &link)?;
+            terminal53_install_voice_fixture("whisper-base")?;
+            let text = if installed_now { tri51_complete(rt, true)? } else { tri51_command(rt, "use-local whisper-base")? };
+            assert!(text.contains("保存") && text.contains("sensevoice-small") && !text.contains('✓'), "{text}");
+            assert_eq!(std::fs::read(path)?, before);
+            assert_eq!(std::fs::read(link)?, before);
+            assert_eq!(crate::voice::VoiceConfig::load(), tri51_previous());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tri51_use_local_ready_model_save_failure_restores_previous_model() -> Result<()> { tri51_block_save(false) }
+
+    #[cfg(unix)]
+    #[test]
+    fn tri51_use_local_installed_then_save_failure_restores_previous_model() -> Result<()> { tri51_block_save(true) }
+
+    #[test]
+    fn tri51_use_local_successful_install_saves_once() -> Result<()> {
+        tri51_fixture(|rt, _| {
+            tri51_previous().save()?;
+            terminal53_install_voice_fixture("whisper-base")?;
+            let text = tri51_complete(rt, true)?;
+            assert_eq!(text.matches('✓').count(), 1);
+            let saved = crate::voice::VoiceConfig::load();
+            assert!(saved.autosend && saved.native_model == "whisper-base");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_use_local_installed_model_switches_without_download() -> Result<()> {
+        tri51_fixture(|rt, _| {
+            terminal53_install_voice_fixture("whisper-base")?;
+            crate::voice::VoiceConfig { source: "external".into(), external_profile: "old".into(),
+                backend: "external".into(), local_engine: "http".into(), ..tri51_previous() }.save()?;
+            assert!(tri51_command(rt, "use-local whisper-base")?.contains("已切换"));
+            assert_eq!(crate::voice::VoiceConfig::load(), local_voice_selection(&tri51_previous(), "whisper-base"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_use_local_rejects_unknown_model_without_changes() -> Result<()> {
+        tri51_fixture(|rt, path| {
+            tri51_previous().save()?;
+            let before = std::fs::read(path)?;
+            assert!(tri51_command(rt, "use-local nonexistent")?.contains("未知本地"));
+            assert_eq!(std::fs::read(path)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_voice_model_and_use_entries_produce_same_config() -> Result<()> {
+        tri51_fixture(|rt, path| {
+            terminal53_install_voice_fixture("whisper-base")?;
+            write_voice_profile("work", "http://127.0.0.1:9/v1", "test-transcribe")?;
+            for (target, command) in [("work", "use-external"), ("whisper-base", "use-local")] {
+                tri51_previous().save()?;
+                assert!(tri51_command(rt, &format!("model {target}"))?.contains('✓'));
+                let via_model = std::fs::read(path)?;
+                tri51_previous().save()?;
+                assert!(tri51_command(rt, &format!("{command} {target}"))?.contains('✓'));
+                assert_eq!(std::fs::read(path)?, via_model);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_voice_model_external_target_unresolvable_is_not_found() -> Result<()> {
+        tri51_fixture(|rt, path| {
+            tri51_previous().save()?;
+            let before = std::fs::read(path)?;
+            assert!(tri51_command(rt, "model missing-profile")?.contains("未找到"));
+            assert!(tri51_command(rt, "use-external missing-profile")?.contains("无法"));
+            assert_eq!(std::fs::read(path)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn tri51_runtime_key_not_persisted() -> Result<()> {
+        tri51_fixture(|_, path| {
+            let mut cfg = crate::voice::VoiceConfig::load();
+            assert!(!cfg.api_key.is_empty() && !cfg.base_url.is_empty());
+            cfg.autosend = true;
+            cfg.save()?;
+            let data = std::fs::read_to_string(path)?;
+            assert!(!data.contains("runtime-fixture") && !data.contains("runtime.invalid"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn terminal53_voice_config_ready_states() {
+        use crate::voice::VoiceConfig;
+        let ready = |id: &str| id == "sensevoice-small";
+        assert!(!voice_config_ready_with(&VoiceConfig::default(), ready), "first-time needs a choice");
+        let local = VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), ..Default::default() };
+        assert!(voice_config_ready_with(&local, ready));
+        assert!(!voice_config_ready_with(&local, |_| false), "local without runtime/model is not ready");
+        let failed = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
+        assert!(!voice_config_ready_with(&failed, ready), "a previous failed local choice is not ready");
+        let external = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            ..Default::default()
+        };
+        assert!(
+            voice_config_ready_resolving(&external, |_| false, |cfg| cfg.external_profile == "work"),
+            "external does not need a local install once its saved route resolves"
+        );
+        assert!(
+            !voice_config_ready_resolving(&external, |_| false, |_| false),
+            "a stale external profile that no longer resolves is not ready"
+        );
+        let broken = VoiceConfig { source: "external".into(), ..Default::default() };
+        assert!(!voice_config_ready_with(&broken, ready), "external without a profile or address is not ready");
+        let env = VoiceConfig { base_url: "http://127.0.0.1:1".into(), ..Default::default() };
+        assert!(
+            voice_config_ready_resolving(&env, |_| false, |cfg| !cfg.base_url.trim().is_empty()),
+            "an env URL is ready without a profile"
+        );
+        let fr_sense = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            language: "fr".into(),
+            ..Default::default()
+        };
+        let effective = crate::voice::preferred_native_model_id(&fr_sense);
+        assert_ne!(effective, "sensevoice-small", "fr falls back to Whisper");
+        assert!(
+            voice_config_ready_resolving(&fr_sense, |id| id == effective, |_| false),
+            "local readiness uses the effective preferred model for fr + SenseVoice"
+        );
+        assert!(
+            !voice_config_ready_resolving(&fr_sense, |id| id == "sensevoice-small", |_| false),
+            "an installed SenseVoice alone cannot make fr ready"
+        );
+    }
+
+    #[test]
+    fn terminal53_voice_config_picker_lists_builtins_and_connect_option() {
+        use crate::voice::VoiceConfig;
+        let cfg = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
+        let picker = voice_config_picker(&cfg, Some("whisper-turbo"));
+        assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"));
+        for id in ["sensevoice-small", "whisper-base", "whisper-turbo"] {
+            let item = picker
+                .items
+                .iter()
+                .find(|choice| choice.key == format!("use-local {id}"))
+                .unwrap_or_else(|| panic!("{id} is selectable"));
+            assert!(!item.label.is_empty());
+        }
+        assert!(
+            picker.items.iter().find(|c| c.key == "use-local whisper-base").unwrap().note.contains("[当前]"),
+            "the existing local selection is marked"
+        );
+        assert!(
+            picker.items.iter().find(|c| c.key == "use-local whisper-turbo").unwrap().note.contains("后台下载中"),
+            "the pending download is marked"
+        );
+        assert!(picker.items.iter().any(|c| c.key == "use-external __connect__"));
+        let mut out = Screen::new(Vec::new(), false);
+        let mut state = State::default();
+        show_voice_config(&mut out, &mut state, &cfg, Some("whisper-turbo"), false).unwrap();
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        for needle in [
+            "/voice use-local sensevoice-small",
+            "/voice use-local whisper-base",
+            "/voice use-local whisper-turbo",
+            "外部语音模型（来自 /connect）",
+            "后台正在下载",
+            "当前 本地(whisper-base",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+    }
+
+    #[test]
+    fn terminal53_voice_bare_command_only_opens_config() -> Result<()> {
+        if voice_isolated_child("terminal53_voice_bare_command_only_opens_config", "LYON_TEST_TERMINAL53_CFG")? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let ready_local = VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), ..Default::default() };
+        assert!(voice_config_ready(&ready_local), "the nonempty fixture with runtime dependencies makes local ready");
+        let external = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            ..Default::default()
+        };
+        assert!(voice_config_ready(&external), "a saved external profile that resolves is ready");
+        let failed_local = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
+        assert!(!voice_config_ready(&failed_local), "a missing local model is not ready");
+        let cases: [(&str, Option<VoiceConfig>); 4] = [
+            ("first", None),
+            ("local", Some(ready_local)),
+            ("external", Some(external)),
+            ("failed", Some(failed_local)),
+        ];
+        for (name, cfg) in cases {
+            match &cfg {
+                Some(cfg) => cfg.save()?,
+                None => {
+                    let _ = std::fs::remove_file(&config);
+                }
+            }
+            let before = std::fs::read(&config).ok();
+            let mut state = State { live: true, ..Default::default() };
+            let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
+            assert!(!recording && !downloading, "{name}: bare /voice neither records nor downloads");
+            let picker = state.picker.as_ref().expect("bare /voice opens the config picker");
+            assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"), "{name}");
+            assert!(picker.items.iter().any(|c| c.key == "use-local sensevoice-small"), "{name}");
+            assert!(picker.items.iter().any(|c| c.key == "use-external __connect__"), "{name}");
+            assert_eq!(std::fs::read(&config).ok(), before, "{name}: config untouched");
+
+            let mut plain = State { live: true, ..Default::default() };
+            let (text, recording, downloading) = terminal53_voice_call("", false, &mut plain, &handle)?;
+            assert!(!recording && !downloading && plain.picker.is_none(), "{name}");
+            assert!(text.contains("/voice use-local sensevoice-small"), "{name}: {text}");
+            assert!(text.contains("外部语音模型（来自 /connect）"), "{name}: {text}");
+            assert_eq!(std::fs::read(&config).ok(), before, "{name}: plain mode config untouched");
+
+            let mut snapshot = State { snapshot: true, ..Default::default() };
+            let (text, recording, downloading) = terminal53_voice_call("", true, &mut snapshot, &handle)?;
+            assert!(!recording && !downloading && snapshot.picker.is_none(), "{name}: snapshot");
+            assert!(text.contains("只读"), "{name}: {text}");
+            assert_eq!(std::fs::read(&config).ok(), before, "{name}: snapshot config untouched");
+
+            if matches!(name, "first" | "failed") {
+                let mut state = State { live: true, ..Default::default() };
+                let (_, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+                assert!(!recording && !downloading, "{name}: record does not start or download when unready");
+                assert!(state.picker.is_some(), "{name}: record prompts configuration when unready");
+                assert_eq!(std::fs::read(&config).ok(), before, "{name}: record leaves config untouched");
+            }
+        }
+        let mut help = State::default();
+        let (text, recording, downloading) = terminal53_voice_call("help", false, &mut help, &handle)?;
+        assert!(!recording && !downloading);
+        assert!(text.contains("Alt+V / F8") && text.contains("/voice live"), "{text}");
+        let mut model = State { live: true, ..Default::default() };
+        let (_, recording, downloading) = terminal53_voice_call("model", true, &mut model, &handle)?;
+        assert!(!recording && !downloading, "/voice model only opens a picker");
+        assert!(model.picker.is_some());
+
+        // A saved external profile that no longer resolves must be rejected before capture.
+        let _ = std::fs::remove_file(crate::profiles::config_path()?);
+        let stale_external = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            ..Default::default()
+        };
+        assert!(!voice_config_ready(&stale_external), "deleted profile is not a ready external route");
+        stale_external.save()?;
+        let before = std::fs::read(&config)?;
+        let mut stale = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut stale, &handle)?;
+        assert!(!recording && !downloading && stale.picker.is_some(), "stale external route opens configuration before capture: {text}");
+        assert!(!text.contains("开始语音录音"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "stale external route leaves config untouched");
+
+        // Alt+V and F8 route to the record path; a genuinely ready local fixture passes readiness.
+        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let plain_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(voice_record_shortcut(&f8) && voice_record_shortcut(&alt_v));
+        assert!(!voice_record_shortcut(&plain_v));
+        let ready_local = VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), ..Default::default() };
+        assert!(voice_config_ready(&ready_local), "the ready fixture must pass the capture readiness check");
+        ready_local.save()?;
+        let mut ready = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut ready, &handle)?;
+        assert!(!downloading && ready.picker.is_none(), "ready config routes the shortcut to capture instead of configuration: {text}");
+        assert!(!text.contains("尚未配置语音模型") && !text.contains("语音配置："), "{text}");
+        let _ = recording;
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_bare_command_during_transcription_opens_picker_and_keeps_job() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_bare_command_during_transcription_opens_picker_and_keeps_job",
+            "LYON_TEST_TERMINAL53_PENDING25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waiting = gate.clone();
+        let mut stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = Some(handle.spawn(async move {
+            waiting.notified().await;
+            Ok(crate::voice::TranscriptionResult {
+                text: "late".into(),
+                raw_text: "late".into(),
+                detected_language: "en".into(),
+                backend_used: "test".into(),
+                audio_ms: 0,
+                stt_ms: 0,
+                polished: false,
+            })
+        }));
+        assert!(!stt.as_ref().unwrap().is_finished(), "transcription is active");
+        let mut rec = None;
+        let mut live = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        let mut state = State { live: true, ..Default::default() };
+        let mut out = Screen::new(Vec::new(), true);
+        handle_voice_local(
+            &mut out,
+            &mut state,
+            Path::new("."),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            "",
+            true,
+        )?;
+        let picker = state
+            .picker
+            .as_ref()
+            .expect("bare /voice opens the picker during active transcription");
+        assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"));
+        assert!(
+            stt.is_some() && !stt.as_ref().unwrap().is_finished(),
+            "opening the picker must not interrupt the active transcription"
+        );
+
+        // Snapshot restriction stays first: no picker and no interruption.
+        let mut snapshot = State { snapshot: true, ..Default::default() };
+        let mut out = Screen::new(Vec::new(), true);
+        handle_voice_local(
+            &mut out,
+            &mut snapshot,
+            Path::new("."),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            "",
+            true,
+        )?;
+        assert!(snapshot.picker.is_none(), "snapshot view stays read-only");
+        assert!(String::from_utf8_lossy(&out.writer).contains("只读"));
+        assert!(
+            stt.is_some() && !stt.as_ref().unwrap().is_finished(),
+            "snapshot command must not interrupt the active transcription"
+        );
+
+        // Selecting a new choice from the open picker still works while transcription is running.
+        let (command, text) = terminal53_dispatch_voice_picker(
+            &mut state,
+            "use-external work",
+            &handle,
+            None,
+            Path::new("."),
+        )?;
+        assert_eq!(command, "/voice use-external work");
+        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.source, "external");
+        assert_eq!(saved.external_profile, "work");
+        assert_eq!(saved.model, "gpt-4o-transcribe");
+        assert!(
+            stt.is_some() && !stt.as_ref().unwrap().is_finished(),
+            "choosing a new voice config must not interrupt the active transcription"
+        );
+        assert_eq!(state.draft, "", "picker selection with no draft leaves it empty");
+        assert_eq!(state.history.last().map(String::as_str), Some("/voice use-external work"));
+        if let Some(task) = stt.take() {
+            task.abort();
+        }
+        drop(gate);
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_install_rolls_back_and_ignores_stale_completion() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_install_rolls_back_and_ignores_stale_completion",
+            "LYON_TEST_TERMINAL53_INSTALL",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let fake = std::path::PathBuf::from("/tmp/lyon-terminal53-fake-model");
+
+        // Failure preserves the previous usable configuration.
+        let old = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            language: "ja".into(),
+            autosend: true,
+            ..Default::default()
+        };
+        old.save()?;
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Err("模拟全部源失败".into()));
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(std::fs::read(&config)?, before, "failure keeps the old config file");
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(text.contains("下载失败") && text.contains("已保留原有语音配置") && text.contains("输入 /voice"), "{text}");
+
+        // Failure with no old config returns to selection without persisting a failed choice.
+        let _ = std::fs::remove_file(&config);
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "whisper-base", Err("模拟失败".into()));
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        assert!(VoiceConfig::load().needs_initial_setup(), "no failed selection is saved");
+        let mut state = State { live: true, ..Default::default() };
+        let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
+        assert!(state.picker.is_some() && !recording && !downloading, "returns to selection");
+
+        // Success commits only after install, preserving settings edited while waiting.
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "zh".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
+        let mut edited = VoiceConfig::load();
+        edited.language = "en".into();
+        edited.autosend = true;
+        edited.save()?;
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        let saved = VoiceConfig::load();
+        assert_eq!(
+            (saved.source.as_str(), saved.native_model.as_str(), saved.language.as_str(), saved.autosend),
+            ("local", "sensevoice-small", "en", true),
+            "the selection commits after install without clobbering other edits"
+        );
+        assert!(String::from_utf8(out.writer.clone()).unwrap().contains("已就绪"));
+
+        // A stale completion cannot overwrite a newer selection.
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
+        terminal53_wait_install(&rt, &install);
+        install.start_test(&handle, "whisper-turbo", Ok((fake.clone(), fake.clone(), fake.clone())));
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(VoiceConfig::load().native_model, "whisper-turbo", "old task never overwrites the new model");
+
+        // Cancelling for an external switch discards even a finished old task.
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
+        terminal53_wait_install(&rt, &install);
+        install.cancel();
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(std::fs::read(&config)?, before, "cancelled task does not save");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_local_selection_matches_preferred_model() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_local_selection_matches_preferred_model",
+            "LYON_TEST_VOICE_PREFERRED25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        terminal53_install_voice_fixture("whisper-base")?;
+        assert!(voice_native_ready("sensevoice-small") && voice_native_ready("whisper-base"));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let cfg = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            language: "fr".into(),
+            ..Default::default()
+        };
+        cfg.save()?;
+        let effective = crate::voice::preferred_native_model_id(&cfg).to_owned();
+        assert_eq!(effective, "whisper-base", "fr falls back from SenseVoice to Whisper-Base");
+        assert!(voice_config_ready(&cfg), "the effective preferred model fixture is ready");
+
+        // Selecting SenseVoice under fr commits and reports the effective preferred model.
+        let mut state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("use-local sensevoice-small", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "a ready effective model must not start a download: {text}");
+        assert!(
+            text.contains(&format!("[{effective}]")) && text.contains("已切换"),
+            "local selection reports the effective preferred model: {text}"
+        );
+        assert!(!text.contains("[sensevoice-small]"), "selection must not report the non-effective model: {text}");
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.native_model, effective, "saved local selection matches effective preferred model");
+        assert_eq!(saved.language, "fr");
+        assert!(voice_config_ready(&saved));
+
+        // Install success while language is fr must also publish the effective preferred model.
+        let fake = std::path::PathBuf::from("/tmp/lyon-voice-pref-fixture");
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.native_model, effective, "install success normalizes to effective preferred model");
+        assert!(voice_config_ready(&saved));
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(
+            text.contains(&format!("[{effective}]")) && text.contains("已就绪"),
+            "install success reports the effective preferred model: {text}"
+        );
+        assert!(!text.contains("[sensevoice-small]"), "success must not claim the non-effective model: {text}");
+
+        // If the effective model is missing, a SenseVoice success must not publish a mismatch.
+        std::fs::remove_dir_all(crate::voice::voice_data_dir().join("models/whisper-base"))?;
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        let mut install = VoiceInstall::default();
+        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
+        terminal53_wait_install(&rt, &install);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(std::fs::read(&config)?, before, "unready effective model leaves previous config");
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(!text.contains("已就绪") && text.contains("whisper-base"), "mismatch does not publish success: {text}");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_install_switches_to_saved_external_profile() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_install_switches_to_saved_external_profile",
+            "LYON_TEST_VOICE_ROLLBACK25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "fr".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let fake = std::path::PathBuf::from("/tmp/lyon-voice-rollback-fixture");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut install = VoiceInstall::default();
+        install.start_test_gated(&handle, "sensevoice-small", gate.clone(), Ok((fake.clone(), fake.clone(), fake.clone())));
+        assert_eq!(install.pending(), Some("sensevoice-small"), "controlled local install is in flight");
+        assert!(!install.task.as_ref().unwrap().is_finished());
+
+        // Switching to a saved external profile cancels the in-flight install and saves the route.
+        let mut out = Screen::new(Vec::new(), true);
+        let mut state = State { live: true, ..Default::default() };
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        handle_voice_local(
+            &mut out,
+            &mut state,
+            Path::new("."),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            "use-external work",
+            true,
+        )?;
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
+        assert!(install.pending().is_none(), "switching external cancels the in-flight local install");
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.source, "external");
+        assert_eq!(saved.external_profile, "work");
+        assert_eq!(saved.model, "gpt-4o-transcribe");
+        assert!(voice_config_ready(&saved), "the saved external route resolves");
+
+        // The aborted local task cannot publish after release.
+        gate.notify_waiters();
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(std::fs::read(&config)?, before, "cancelled in-flight install does not overwrite external");
+
+        // Even a stale completion carrying the old generation must not overwrite the saved external profile.
+        let stale_generation = install.generation.wrapping_sub(1);
+        let fake_task = fake.clone();
+        install.target = Some("sensevoice-small".into());
+        install.task = Some(handle.spawn(async move {
+            (stale_generation, "sensevoice-small".into(), Ok((fake_task.clone(), fake_task.clone(), fake_task)))
+        }));
+        terminal53_wait_install(&rt, &install);
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
+        assert_eq!(std::fs::read(&config)?, before, "stale completion leaves external config untouched");
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.external_profile.as_str()), ("external", "work"));
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    fn terminal53_voice_install_call(
+        argument: &str,
+        state: &mut State,
+        handle: &tokio::runtime::Handle,
+        install: &mut VoiceInstall,
+    ) -> Result<String> {
+        terminal53_voice_install_call_active(argument, state, handle, install, None)
+    }
+
+    fn terminal53_voice_install_call_active(
+        argument: &str,
+        state: &mut State,
+        handle: &tokio::runtime::Handle,
+        install: &mut VoiceInstall,
+        active_model: Option<crate::model::Model>,
+    ) -> Result<String> {
+        let mut out = Screen::new(Vec::new(), true);
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        handle_voice_local(
+            &mut out,
+            state,
+            Path::new("."),
+            handle,
+            active_model,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            install,
+            false,
+            argument,
+            true,
+        )?;
+        Ok(String::from_utf8(out.writer.clone()).unwrap_or_default())
+    }
+
+    fn terminal53_dispatch_voice_picker(
+        state: &mut State,
+        picker_key: &str,
+        handle: &tokio::runtime::Handle,
+        active_model: Option<crate::model::Model>,
+        root: &Path,
+    ) -> Result<(String, String)> {
+        let picker = state.picker.as_ref().expect("voice picker is open");
+        assert!(picker.query.is_empty(), "picker query is empty for direct selection");
+        let choice = picker
+            .items
+            .iter()
+            .position(|item| item.key == picker_key)
+            .unwrap_or_else(|| panic!("picker choice {picker_key} is available"));
+        state.selected = choice;
+        let Action::Preview(command) = state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) else {
+            panic!("selecting a voice choice previews its command");
+        };
+        let argument = match state.resolve(&command) {
+            Resolved::Builtin(Command::Local("/voice"), argument) => argument.to_owned(),
+            _ => panic!("picker command {command} resolves through /voice"),
+        };
+        let mut out = Screen::new(Vec::new(), true);
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            state,
+            root,
+            handle,
+            active_model,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            &argument,
+            true,
+        )?;
+        Ok((command, String::from_utf8(out.writer.clone()).unwrap_or_default()))
+    }
+
+    #[test]
+    fn terminal53_voice_production_transfer_switches_to_saved_external() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_PRODUCTION25";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-voice-production-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let (mirror, stop, server) = voice_loopback_mirror(&root, true)?;
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_production_transfer_switches_to_saved_external",
+                    marker,
+                    &root,
+                    false,
+                )?;
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.status()?
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = server.join();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "production downloader child exited with {status}");
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        assert!(!voice_native_ready("sensevoice-small"), "no preinstalled runtime or model");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        let text = terminal53_voice_install_call("use-local sensevoice-small", &mut state, &handle, &mut install)?;
+        assert!(text.contains("正在后台下载本地原生语音小模型"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "production downloader started via /voice");
+        let voice_dir = crate::voice::voice_data_dir();
+        assert!(
+            voice_wait(std::time::Duration::from_secs(10), || {
+                voice_staging(&voice_dir).iter().any(|dir| {
+                    std::fs::metadata(dir.join("download.tar.bz2")).is_ok_and(|meta| meta.len() > 0)
+                })
+            }),
+            "loopback production download did not start transferring: {:?}",
+            voice_staging(&voice_dir)
+        );
+        // Switch to the saved external profile while the real downloader is transferring.
+        let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
+        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
+        assert!(install.pending().is_none(), "external switch cancels the production install");
+        let saved = VoiceConfig::load();
+        assert_eq!(
+            (saved.source.as_str(), saved.external_profile.as_str(), saved.model.as_str()),
+            ("external", "work", "gpt-4o-transcribe")
+        );
+        assert!(voice_config_ready(&saved), "saved external route remains ready");
+        assert!(
+            voice_wait(std::time::Duration::from_secs(5), || voice_staging(&voice_dir).is_empty()),
+            "aborted production download left staging behind: {:?}",
+            voice_staging(&voice_dir)
+        );
+        assert!(!voice_native_ready("sensevoice-small"), "aborted transfer must not publish a local model");
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(std::fs::read(&config)?, before, "external config persists after the stale completion");
+        assert_eq!(VoiceConfig::load().source, "external");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_production_install_completes_then_switches_external() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_PRODUCTION_DONE25";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-voice-production-done-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let (mirror, stop, server) = voice_loopback_mirror(&root, false)?;
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_production_install_completes_then_switches_external",
+                    marker,
+                    &root,
+                    false,
+                )?;
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.status()?
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = server.join();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "production downloader child exited with {status}");
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        let text = terminal53_voice_install_call("use-local sensevoice-small", &mut state, &handle, &mut install)?;
+        assert!(text.contains("正在后台下载本地原生语音小模型"), "{text}");
+        assert!(
+            voice_wait(std::time::Duration::from_secs(20), || {
+                install.task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            }),
+            "production loopback download/unpack did not finish"
+        );
+        let voice_dir = crate::voice::voice_data_dir();
+        assert!(voice_staging(&voice_dir).is_empty(), "successful install leaves no staging: {:?}", voice_staging(&voice_dir));
+        assert!(voice_native_ready("sensevoice-small"), "production archive published the real runtime and model files");
+        assert_eq!(VoiceConfig::load().source, "local", "finished task has not been polled yet");
+        // Switch to the saved external profile before the completed local result is published.
+        let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
+        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
+        assert!(install.pending().is_none());
+        let saved = VoiceConfig::load();
+        assert_eq!(
+            (saved.source.as_str(), saved.external_profile.as_str()),
+            ("external", "work"),
+            "the completed local result is discarded when switching to the saved external profile"
+        );
+        let before = std::fs::read(&config)?;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(std::fs::read(&config)?, before, "stale completed install cannot overwrite the external profile");
+        assert!(voice_staging(&voice_dir).is_empty());
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_external_route_validation() -> Result<()> {
+        if voice_isolated_child("terminal53_voice_external_route_validation", "LYON_TEST_VOICE_ROUTE25")? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let write_profiles = |profiles: serde_json::Value, default: &str| -> Result<()> {
+            let body = serde_json::json!({"default": default, "profiles": profiles});
+            std::fs::write(&config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&body)?)?;
+            Ok(())
+        };
+        let work = serde_json::json!({"base_url": "http://127.0.0.1:9/v1", "model": "gpt-4o-transcribe"});
+        let fallback = serde_json::json!({"base_url": "http://127.0.0.1:8/v1", "model": "fallback-model"});
+        write_profiles(serde_json::json!({"work": work.clone(), "fallback": fallback.clone()}), "fallback")?;
+        let external = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            ..Default::default()
+        };
+        assert!(crate::voice::voice_external_route_ready(&external));
+        assert!(voice_config_ready(&external));
+
+        // Removing the saved work profile while another default exists must not fall back to it.
+        write_profiles(serde_json::json!({"fallback": fallback}), "fallback")?;
+        assert!(!crate::voice::voice_external_route_ready(&external), "deleted saved work is not ready while default fallback exists");
+        assert!(!voice_config_ready(&external));
+        external.save()?;
+        let before = std::fs::read(&config)?;
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
+        assert!(state.picker.is_some(), "deleted saved work must open configuration before capture: {text}");
+        assert!(!text.contains("开始语音录音"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "deleted saved work config untouched");
+
+        // A malformed saved profile URL is rejected.
+        let malformed = serde_json::json!({"base_url": "not a url", "model": "gpt-4o-transcribe"});
+        write_profiles(serde_json::json!({"work": malformed}), "work")?;
+        assert!(!crate::voice::voice_external_route_ready(&external), "malformed saved profile URL is not ready");
+        assert!(!voice_config_ready(&external));
+        // A malformed explicit endpoint override is rejected too.
+        let bad_url = VoiceConfig { base_url: "not a url".into(), source: "external".into(), ..Default::default() };
+        assert!(!crate::voice::voice_external_route_ready(&bad_url), "malformed direct endpoint URL is not ready");
+        assert!(!voice_config_ready(&bad_url));
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_external_preflight_preserves_config_and_pending() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_external_preflight_preserves_config_and_pending",
+            "LYON_TEST_VOICE_PREFLIGHT25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let profiles = config.with_file_name("profiles.json");
+        let write_profiles = |profiles_value: serde_json::Value| -> Result<()> {
+            let body = serde_json::json!({
+                "default": "chat",
+                "last_profile": "chat",
+                "profiles": profiles_value
+            });
+            std::fs::write(&profiles, serde_json::to_vec_pretty(&body)?)?;
+            Ok(())
+        };
+        let chat = serde_json::json!({"base_url": "http://127.0.0.1:1/v1", "model": "chat-model"});
+        // `work` is deleted while a chat default exists; resolve_spec would silently fall back to chat.
+        write_profiles(serde_json::json!({"chat": chat.clone()}))?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "auto".into(),
+            autosend: true,
+            ..Default::default()
+        };
+        old.save()?;
+        let before = std::fs::read(&config)?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let fake = std::path::PathBuf::from("/tmp/lyon-voice-preflight-fixture");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut install = VoiceInstall::default();
+        install.start_test_gated(&handle, "sensevoice-small", gate.clone(), Ok((fake.clone(), fake.clone(), fake.clone())));
+        assert_eq!(install.pending(), Some("sensevoice-small"));
+        assert!(!install.task.as_ref().unwrap().is_finished());
+
+        let mut state = State { live: true, ..Default::default() };
+        let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
+        assert!(text.contains("无法从 /connect 解析外部语音模型") && !text.contains("已选用"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "deleted work preserves voice.json");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "deleted work preserves the pending install");
+        assert!(!install.task.as_ref().unwrap().is_finished(), "pending install was not cancelled");
+
+        let text = terminal53_voice_install_call("model work", &mut state, &handle, &mut install)?;
+        assert!(text.contains("未找到本地或 /connect 语音模型") && !text.contains("已选用"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "`/voice model work` preserves voice.json");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "`/voice model work` preserves the pending install");
+        assert!(!install.task.as_ref().unwrap().is_finished(), "`/voice model work` did not cancel the install");
+
+        // A saved profile whose credential is missing stays visible in metadata display
+        // but fails the strict preflight before selection/capture/rearm.
+        let credential = serde_json::json!({
+            "base_url": "http://127.0.0.1:2/v1",
+            "model": "gpt-4o-transcribe",
+            "key_env": "LYON_TEST_VOICE_MISSING_KEY"
+        });
+        write_profiles(serde_json::json!({"chat": chat, "cred": credential}))?;
+        let cred = VoiceConfig {
+            source: "external".into(),
+            external_profile: "cred".into(),
+            model: "gpt-4o-transcribe".into(),
+            ..Default::default()
+        };
+        assert!(voice_config_ready(&cred), "metadata-only display still sees the saved profile");
+        assert!(!crate::voice::voice_external_route_available(&cred), "missing credential fails strict preflight");
+        assert!(!voice_capture_ready(&cred, None), "missing credential blocks capture/rearm");
+        let text = terminal53_voice_install_call("use-external cred", &mut state, &handle, &mut install)?;
+        assert!(text.contains("无法从 /connect 解析外部语音模型") && !text.contains("已选用"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "missing credential preserves voice.json");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "missing credential preserves the pending install");
+        let text = terminal53_voice_install_call("model cred", &mut state, &handle, &mut install)?;
+        assert!(text.contains("未找到本地或 /connect 语音模型") && !text.contains("已选用"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"));
+
+        cred.save()?;
+        let cred_before = std::fs::read(&config)?;
+        let mut state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "Alt+V/F8 capture is blocked by missing credential: {text}");
+        assert!(state.picker.is_some(), "missing credential opens configuration before capture: {text}");
+        assert!(!text.contains("开始语音录音"), "{text}");
+        assert_eq!(std::fs::read(&config)?, cred_before);
+        let mut live_state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("live on", true, &mut live_state, &handle)?;
+        assert!(!recording && !downloading, "continuous voice does not start without a usable credential: {text}");
+        assert!(live_state.picker.is_some(), "missing credential opens configuration for live mode: {text}");
+        assert_eq!(std::fs::read(&config)?, cred_before);
+        assert!(voice_record_shortcut(&KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)));
+        assert!(voice_record_shortcut(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)));
+        assert!(!voice_capture_ready_with(&cred, |_| false, |_| false, false));
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_strict_resolution_ignores_chat_default() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_STRICT25";
+        if voice_isolated_child("terminal53_voice_strict_resolution_ignores_chat_default", marker)? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let key_path = root.join("work-key");
+        std::fs::write(&key_path, b"sk-work-fixture\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let profiles = serde_json::json!({
+            "default": "chat",
+            "last_profile": "chat",
+            "last_model": "work/gpt-4o-transcribe",
+            "profiles": {
+                "chat": {
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "model": "gpt-4o-transcribe",
+                    "key_env": "LYON_TEST_VOICE_MISSING_KEY"
+                },
+                "work": {
+                    "base_url": "http://127.0.0.1:2/v1",
+                    "model": "gpt-4o-transcribe",
+                    "key_file": key_path.to_string_lossy()
+                }
+            }
+        });
+        std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-base".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let fake = std::path::PathBuf::from("/tmp/lyon-voice-strict-fixture");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut install = VoiceInstall::default();
+        install.start_test_gated(&handle, "sensevoice-small", gate.clone(), Ok((fake.clone(), fake.clone(), fake.clone())));
+        let mut state = State { live: true, ..Default::default() };
+        let text = terminal53_voice_install_call("use-external work/gpt-4o-transcribe", &mut state, &handle, &mut install)?;
+        assert!(text.contains("已选用 /connect 外部语音模型"), "strict resolution must succeed: {text}");
+        assert!(text.contains("work/gpt-4o-transcribe") && text.contains("gpt-4o-transcribe"), "{text}");
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.source, "external");
+        assert_eq!(saved.external_profile, "work/gpt-4o-transcribe");
+        assert_eq!(saved.model, "gpt-4o-transcribe", "the strict resolved model name is saved directly");
+        assert_eq!(saved.backend, "auto");
+        assert!(install.pending().is_none(), "valid selection cancels the pending local install");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_explicit_local_backend_ignores_stale_external() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_explicit_local_backend_ignores_stale_external",
+            "LYON_TEST_VOICE_LOCALMODE25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let profiles = serde_json::json!({
+            "default": "chat",
+            "profiles": {
+                "chat": {"base_url": "http://127.0.0.1:1/v1", "model": "chat-model"},
+                "work": {
+                    "base_url": "http://127.0.0.1:2/v1",
+                    "model": "gpt-4o-transcribe",
+                    "key_env": "LYON_TEST_VOICE_MISSING_KEY"
+                }
+            }
+        });
+        std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        let cfg = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: "env:LYON_TEST_VOICE_MISSING_KEY".into(),
+            backend: "local".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        cfg.save()?;
+        assert!(voice_config_ready(&cfg), "metadata display still sees the external profile");
+        assert!(!crate::voice::voice_external_route_available(&cfg), "stale external credential is unavailable");
+        assert!(
+            voice_capture_ready_with(&cfg, |_| true, |_| false, false),
+            "explicit local backend ignores stale external credentials when local assets are ready"
+        );
+        assert!(voice_capture_ready(&cfg, None));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let before = std::fs::read(&config)?;
+        let mut state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "capture does not start with no capture backend: {text}");
+        assert!(state.picker.is_none(), "explicit local ready config must not open configuration: {text}");
+        assert!(!text.contains("语音配置：") && !text.contains("尚未配置语音模型"), "{text}");
+        assert!(!text.contains("无法从 /connect"), "{text}");
+        let mut live_state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("live on", true, &mut live_state, &handle)?;
+        assert!(!recording && !downloading, "live mode does not prompt a stale external route: {text}");
+        assert!(live_state.picker.is_none(), "explicit local ready config re-arms past the external preflight: {text}");
+        assert!(!text.contains("语音配置：") && !text.contains("无法从 /connect"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before);
+        assert!(voice_record_shortcut(&KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)));
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_preferred_respects_explicit_turbo_for_fr() -> Result<()> {
+        if voice_isolated_child("terminal53_voice_preferred_respects_explicit_turbo_for_fr", "LYON_TEST_VOICE_TURBO25")? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        terminal53_install_voice_fixture("whisper-base")?;
+        assert!(voice_native_ready("whisper-base"));
+        assert!(!voice_native_ready("whisper-turbo"), "explicit Turbo is absent while Base is installed");
+        let cfg = VoiceConfig {
+            source: "local".into(),
+            native_model: "whisper-turbo".into(),
+            language: "fr".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::voice::preferred_native_model_id(&cfg),
+            "whisper-turbo",
+            "fr honors the explicit Turbo choice even when absent instead of silently using Base"
+        );
+        assert!(!voice_config_ready(&cfg), "absent explicit Turbo is not ready despite installed Base");
+        cfg.save()?;
+        let before = std::fs::read(&config)?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "absent explicit Turbo does not record or download implicitly: {text}");
+        assert!(state.picker.is_some(), "absent explicit Turbo prompts configuration: {text}");
+        assert_eq!(std::fs::read(&config)?, before);
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_at_qualified_route_resolves_and_stays_ready() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_AT25";
+        if voice_isolated_child("terminal53_voice_at_qualified_route_resolves_and_stays_ready", marker)? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let key_path = root.join("work-key");
+        std::fs::write(&key_path, b"sk-work-fixture\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let profiles = serde_json::json!({
+            "default": "other",
+            "profiles": {
+                "other": {"base_url": "http://127.0.0.1:1/v1", "model": "work/gpt-4o"},
+                "work": {
+                    "base_url": "http://127.0.0.1:2/v1",
+                    "model": "gpt-4o",
+                    "key_file": key_path.to_string_lossy()
+                }
+            }
+        });
+        std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        let resolved = crate::voice::voice_resolve_external_route("@work/gpt-4o").expect("explicit qualifier resolves");
+        assert_eq!(resolved.name, "gpt-4o");
+        let cfg = VoiceConfig {
+            source: "external".into(),
+            external_profile: "@work/gpt-4o".into(),
+            model: "gpt-4o".into(),
+            ..Default::default()
+        };
+        assert!(crate::voice::voice_external_route_ready(&cfg), "saved @profile/model route is ready");
+        assert!(crate::voice::voice_external_route_available(&cfg), "saved @profile/model route is available");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        for argument in ["use-external @work/gpt-4o", "model @work/gpt-4o"] {
+            let text = terminal53_voice_install_call(argument, &mut state, &handle, &mut install)?;
+            assert!(text.contains("已选用 /connect 外部语音模型"), "{argument}: {text}");
+            let saved = VoiceConfig::load();
+            assert_eq!(saved.source, "external");
+            assert_eq!(saved.external_profile, "@work/gpt-4o");
+            assert_eq!(saved.model, "gpt-4o");
+            assert!(voice_config_ready(&saved), "saved @profile/model route stays ready after selection");
+            assert!(voice_capture_ready(&saved, None), "saved @profile/model route is capture-ready");
+        }
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_capture_follows_local_http_and_multimodal_routes() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_capture_follows_local_http_and_multimodal_routes",
+            "LYON_TEST_VOICE_ROUTES25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        let profiles = serde_json::json!({
+            "default": "chat",
+            "profiles": {
+                "chat": {"base_url": "http://127.0.0.1:1/v1", "model": "chat-model"},
+                "work": {
+                    "base_url": "http://127.0.0.1:2/v1",
+                    "model": "gpt-4o-transcribe",
+                    "key_env": "LYON_TEST_VOICE_MISSING_KEY"
+                }
+            }
+        });
+        std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        assert!(!voice_native_ready("sensevoice-small"), "no sherpa assets are installed");
+
+        // Explicit local HTTP STT is capture-ready without sherpa assets or external keys.
+        let mut http_cfg = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            api_key: "env:LYON_TEST_VOICE_MISSING_KEY".into(),
+            backend: "local".into(),
+            local_engine: "http".into(),
+            local_http_url: "http://127.0.0.1:9/v1/audio/transcriptions".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        assert!(!crate::voice::voice_external_route_available(&http_cfg));
+        assert!(crate::voice::voice_local_capture_ready(&http_cfg), "local HTTP route is configured");
+        assert!(voice_capture_ready(&http_cfg, None), "capture readiness follows local HTTP STT");
+        assert!(voice_capture_ready_with(&http_cfg, |_| true, |_| false, false));
+        http_cfg.save()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
+        assert!(state.picker.is_none(), "local HTTP capture preflight passes without sherpa assets: {text}");
+        assert!(!text.contains("语音配置：") && !text.contains("无法从 /connect"), "{text}");
+        http_cfg.local_http_url.clear();
+        assert!(!voice_capture_ready(&http_cfg, None), "missing local HTTP URL is not ready");
+
+        // Explicit local HTTP with empty source/base_url bypasses the setup gate and
+        // actually transcribes through the normalized " HTTP " route on loopback.
+        let stt_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let stt_addr = stt_listener.local_addr()?;
+        let stt_app = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"text": "LOOPBACK-HTTP-STT", "language": "en"})),
+                )
+            }),
+        );
+        let stt_server = rt.spawn(async move {
+            let _ = axum::serve(stt_listener, stt_app).await;
+        });
+        let empty_http = VoiceConfig {
+            source: String::new(),
+            base_url: String::new(),
+            backend: "local".into(),
+            local_engine: " HTTP ".into(),
+            local_http_url: format!("http://{stt_addr}/v1/audio/transcriptions"),
+            language: "en".into(),
+            ..Default::default()
+        };
+        assert!(voice_capture_ready(&empty_http, None), "explicit local HTTP follows actual route before setup gate");
+        assert!(crate::voice::voice_local_capture_ready(&empty_http));
+        let sr = 16_000usize;
+        let mut samples = vec![0i16; sr];
+        for i in 0..sr {
+            let t = i as f32 / sr as f32;
+            let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
+            samples.push(((voice + rumble) * 32767.0) as i16);
+        }
+        samples.extend(std::iter::repeat_n(0i16, sr));
+        let transcribed = rt.block_on(crate::voice::transcribe_pcm(
+            samples,
+            &empty_http,
+            None,
+            None,
+        ))?;
+        assert_eq!(transcribed.text, "LOOPBACK-HTTP-STT", "actual loopback HTTP STT route ran");
+        assert_eq!(transcribed.backend_used, "local-http");
+        let unconfigured_auto = VoiceConfig {
+            source: String::new(),
+            base_url: String::new(),
+            backend: "auto".into(),
+            local_engine: " HTTP ".into(),
+            local_http_url: format!("http://{stt_addr}/v1/audio/transcriptions"),
+            ..Default::default()
+        };
+        assert!(
+            !voice_capture_ready(&unconfigured_auto, None),
+            "unconfigured auto remains gated even with a local HTTP endpoint configured"
+        );
+        stt_server.abort();
+
+        // Multimodal backend follows the active chat model, not external voice keys or sherpa.
+        let mut mm_cfg = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            api_key: "env:LYON_TEST_VOICE_MISSING_KEY".into(),
+            backend: "multimodal".into(),
+            language: "auto".into(),
+            ..Default::default()
+        };
+        let model = crate::model::Model::new("http://127.0.0.1:1/v1", Some("sk-test".into()), "gpt-4o-audio")?;
+        assert!(!voice_capture_ready(&mm_cfg, None), "multimodal capture needs an active chat model");
+        assert!(voice_capture_ready(&mm_cfg, Some(&model)), "multimodal capture uses the active chat model");
+        assert!(voice_capture_ready_with(&mm_cfg, |_| false, |_| false, true));
+        let empty_mm = VoiceConfig {
+            source: String::new(),
+            base_url: String::new(),
+            backend: "multimodal".into(),
+            ..Default::default()
+        };
+        assert!(!voice_capture_ready(&empty_mm, None));
+        assert!(
+            voice_capture_ready(&empty_mm, Some(&model)),
+            "explicit multimodal follows actual route before setup gate"
+        );
+        mm_cfg.save()?;
+        let mut state = State { live: true, ..Default::default() };
+        let mut install = VoiceInstall::default();
+        let text = terminal53_voice_install_call_active("record", &mut state, &handle, &mut install, Some(model))?;
+        assert!(state.picker.is_none(), "multimodal capture preflight passes without voice keys or sherpa: {text}");
+        assert!(!text.contains("语音配置：") && !text.contains("无法从 /connect"), "{text}");
+        mm_cfg.backend = "auto".into();
+        assert!(!voice_capture_ready(&mm_cfg, None), "auto backend with stale external route and no local assets is not ready");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p1_050_trust_revoke_refreshes_catalog_and_agent() -> Result<()> {
+        let marker = "LYON_TEST_TRUST50";
+        if voice_isolated_child("fs_p1_050_trust_revoke_refreshes_catalog_and_agent", marker)? {
+            return Ok(());
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let workspace = root.join("workspace");
+        let config_root = crate::platform::config_root()?;
+        let global_commands = config_root.join("commands");
+        let global_agents = config_root.join("agents");
+        let project_commands = workspace.join(".lyon/commands");
+        let project_agents = workspace.join(".lyon/agents");
+        for dir in [&global_commands, &global_agents, &project_commands, &project_agents] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(
+            global_commands.join("shared.md"),
+            "---\ndescription: global command\n---\nGLOBAL-CMD $ARGUMENTS\n",
+        )?;
+        std::fs::write(
+            project_commands.join("shared.md"),
+            "---\ndescription: project command\n---\nPROJECT-CMD $ARGUMENTS\n",
+        )?;
+        std::fs::write(
+            global_agents.join("writer.md"),
+            "---\ndescription: global agent\n---\nGLOBAL-PROMPT\n",
+        )?;
+        std::fs::write(
+            project_agents.join("writer.md"),
+            "---\ndescription: project agent\n---\nPROJECT-PROMPT\n",
+        )?;
+        std::fs::write(
+            config_root.join("trusted.json"),
+            serde_json::to_vec(&vec![workspace.canonicalize()?])?,
+        )?;
+        let tools = crate::tools::Tools::new(&workspace, false, false)?;
+        let mut state = State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&workspace, Some(&tools)),
+            ..Default::default()
+        };
+        let (_rt, mut chat) =
+            crate::commands::fixture_chat(&workspace, &workspace.join("sessions.db"), "http://127.0.0.1:1")?;
+        let project_dir = tools.open_dir(".lyon/agents")?;
+        let agents = crate::agents::load(crate::agents::global_dir().ok().as_deref(), Some(&project_dir))?;
+        let active = agents.into_iter().find(|agent| agent.name == "writer").expect("project writer");
+        assert_eq!(active.prompt, "PROJECT-PROMPT");
+        chat.settings.agent = Some(active.clone());
+        chat.engine = chat.engine.clone().with_agent(Some(active));
+        let prompt = |state: &State, text: &str| match state.resolve(text) {
+            Resolved::Custom(command, argument) => command.prompt(argument),
+            Resolved::Skill(..) | Resolved::Builtin(..) | Resolved::Unknown(..) => {
+                panic!("{text} did not resolve to a custom command")
+            }
+        };
+        assert_eq!(prompt(&state, "/shared 任务"), "PROJECT-CMD 任务");
+        assert_eq!(chat.engine.agent().expect("project agent active").prompt, "PROJECT-PROMPT");
+
+        // Revoking trust must immediately refresh the cached command catalog and
+        // re-read the selected agent (the global same-name definition now wins).
+        let mut out = Screen::new(Vec::new(), true);
+        handle_trust_command(&mut out, &mut chat, &mut state, "revoke", false)?;
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(text.contains("未信任工作区"), "{text}");
+        assert_eq!(
+            prompt(&state, "/shared 任务"),
+            "GLOBAL-CMD 任务",
+            "trust revoke invalidates the cached same-name project command immediately"
+        );
+        assert_eq!(
+            chat.engine.agent().expect("global same-name agent selected").prompt,
+            "GLOBAL-PROMPT",
+            "trust revoke refreshes the selected agent"
+        );
+        assert_eq!(chat.settings.agent.as_ref().expect("settings agent refreshed").prompt, "GLOBAL-PROMPT");
+
+        // Allowing trust again refreshes both back to the project definitions.
+        let mut out = Screen::new(Vec::new(), true);
+        handle_trust_command(&mut out, &mut chat, &mut state, "allow", false)?;
+        let text = String::from_utf8(out.writer).unwrap();
+        assert!(text.contains("已信任工作区"), "{text}");
+        assert_eq!(prompt(&state, "/shared 任务"), "PROJECT-CMD 任务");
+        assert_eq!(chat.engine.agent().expect("project agent active again").prompt, "PROJECT-PROMPT");
+
+        // A failed revoke (corrupt trust file) still tightens state; refresh must
+        // invalidate the cached project command and agent despite returning Err.
+        std::fs::write(config_root.join("trusted.json"), "not json")?;
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(handle_trust_command(&mut out, &mut chat, &mut state, "revoke", false).is_err());
+        assert_eq!(prompt(&state, "/shared 任务"), "GLOBAL-CMD 任务");
+        assert_eq!(chat.engine.agent().expect("global agent after failed revoke").prompt, "GLOBAL-PROMPT");
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p1_050_permissions_panel_trust_grant_refreshes_next_model_request() -> Result<()> {
+        let marker = "LYON_TEST_TRUST_PANEL50";
+        if voice_isolated_child(
+            "fs_p1_050_permissions_panel_trust_grant_refreshes_next_model_request",
+            marker,
+        )? {
+            return Ok(());
+        }
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let workspace = root.join("workspace");
+        let config_root = crate::platform::config_root()?;
+        let global_agents = config_root.join("agents");
+        let project_agents = workspace.join(".lyon/agents");
+        let global_commands = config_root.join("commands");
+        let project_commands = workspace.join(".lyon/commands");
+        for dir in [&global_agents, &project_agents, &global_commands, &project_commands] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(
+            global_agents.join("shared.md"),
+            "---\ndescription: global agent\nmodel: global-agent-model\n---\nGLOBAL-INSTRUCTION\n",
+        )?;
+        std::fs::write(
+            project_agents.join("shared.md"),
+            "---\ndescription: project agent\nmodel: project-agent-model\n---\nPROJECT-ACTIVE\n",
+        )?;
+        std::fs::write(
+            global_commands.join("shared.md"),
+            "---\ndescription: global command\n---\nGLOBAL-CMD $ARGUMENTS\n",
+        )?;
+        std::fs::write(
+            project_commands.join("shared.md"),
+            "---\ndescription: project command\n---\nPROJECT-CMD $ARGUMENTS\n",
+        )?;
+        std::fs::write(config_root.join("trusted.json"), "[]")?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_thread = seen.clone();
+        let stopped = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut bytes = Vec::new();
+                        let mut end = None;
+                        while end.is_none() {
+                            let mut buf = [0u8; 1024];
+                            match socket.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    bytes.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        let Some(end) = end else { continue };
+                        let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while bytes.len() < end + length {
+                            let mut buf = [0u8; 1024];
+                            match socket.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        if bytes.len() >= end + length
+                            && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes[end..end + length])
+                        {
+                            seen_thread.lock().unwrap().push(body);
+                        }
+                        let body = serde_json::json!({
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                        })
+                        .to_string();
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let profiles = serde_json::json!({
+            "default": "global-agent-model",
+            "profiles": {
+                "global-agent-model": {"base_url": format!("http://{addr}/v1"), "model": "global-agent-model"},
+                "project-agent-model": {"base_url": format!("http://{addr}/v1"), "model": "project-agent-model"}
+            }
+        });
+        std::fs::write(config_root.join("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        let tools = crate::tools::Tools::new(&workspace, false, false)?;
+        let (_rt, mut chat) =
+            crate::commands::fixture_chat(&workspace, &workspace.join("db"), &format!("http://{addr}/v1"))?;
+        let mut state = State {
+            live: true,
+            tools: Some(tools.clone()),
+            catalog: Catalog::load(&workspace, Some(&tools)),
+            ..Default::default()
+        };
+        let prompt = |state: &State, text: &str| match state.resolve(text) {
+            Resolved::Custom(command, argument) => command.prompt(argument),
+            _ => panic!("{text} did not resolve to a custom command"),
+        };
+        assert_eq!(prompt(&state, "/shared 任务"), "GLOBAL-CMD 任务");
+        crate::commands::execute(&mut chat, "/agents", "shared", false)?;
+        assert_eq!(
+            chat.settings.agent.as_ref().expect("global same-name agent selected").prompt,
+            "GLOBAL-INSTRUCTION"
+        );
+        let id = chat.runtime.block_on(chat.store.create("trust-panel"))?;
+        chat.id = Some(id.clone());
+        // Prewarm the old model/prompt request path before the trust grant.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(64);
+        chat.runtime.block_on(chat.engine.turn(&id, "before grant", tx))?;
+        let first = seen.lock().unwrap().last().cloned().expect("prewarm request happened");
+        assert_eq!(first["model"], "global-agent-model", "prewarm uses the cached global agent model");
+        assert!(
+            first.pointer("/messages/0/content").and_then(|v| v.as_str()).is_some_and(|s| s.contains("GLOBAL-INSTRUCTION")),
+            "prewarm uses the global agent prompt: {first}"
+        );
+
+        // Save Project permissions through the actual permissions panel: that grants
+        // trust, returns Action::Permissions, and must refresh catalog and agent.
+        state.permissions = Some(PermissionPanel::open(&chat));
+        state.permissions.as_mut().unwrap().edit = Some(Scope::Project);
+        state.selected = 1;
+        let action = state.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Action::Permissions(permissions, notice, session) = action else {
+            panic!("permissions panel project save returns Action::Permissions");
+        };
+        assert!(crate::permissions::trusted(&workspace)?);
+        let mut out = Screen::new(Vec::new(), true);
+        apply_permissions_action(&mut out, &mut chat, &mut state, permissions, &notice, session)?;
+        assert_eq!(prompt(&state, "/shared 任务"), "PROJECT-CMD 任务");
+        assert_eq!(
+            chat.settings.agent.as_ref().expect("project same-name agent refreshed").prompt,
+            "PROJECT-ACTIVE",
+            "cached global same-name agent is replaced by the trusted project definition"
+        );
+        assert_eq!(chat.engine.agent().expect("engine agent refreshed").prompt, "PROJECT-ACTIVE");
+        assert_eq!(chat.engine.model().name, "project-agent-model", "engine model follows the refreshed agent");
+
+        // The next real model request carries the refreshed project model and prompt,
+        // not the cached global model/prompt from the prewarm request.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::progress::Event>(64);
+        chat.runtime.block_on(chat.engine.turn(&id, "after grant", tx))?;
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one prewarm and one post-grant request");
+        let next = requests.last().expect("model request happened");
+        assert_eq!(next["model"], "project-agent-model", "next request uses the refreshed project agent model");
+        assert_ne!(next["model"], first["model"], "post-grant model differs from the prewarmed cached model");
+        let system = next
+            .pointer("/messages/0/content")
+            .and_then(|value| value.as_str())
+            .expect("system message present");
+        assert!(system.contains("PROJECT-ACTIVE"), "next request uses project agent: {system}");
+        assert!(!system.contains("GLOBAL-INSTRUCTION"), "cached global agent leaked into next request: {system}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        Ok(())
+    }
+    #[test]
+    fn terminal53_voice_auto_prefers_ready_native_then_http_without_mirror() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_AUTO25";
+        if std::env::var_os(marker).is_none() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            let root = std::env::temp_dir().join(format!("lyon-voice-auto-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let log_path = root.join("mirror.log");
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let mirror_url = format!("http://{}", listener.local_addr()?);
+            listener.set_nonblocking(true)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let log_thread = log_path.clone();
+            let server = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 1024];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned();
+                            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log_thread) {
+                                let _ = writeln!(file, "{line}");
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_auto_prefers_ready_native_then_http_without_mirror",
+                    marker,
+                    &root,
+                    true,
+                )?;
+                command
+                    .env("LYON_VOICE_MIRROR", &mirror_url)
+                    .env("LYON_VOICE_SKIP_GITEE", "1")
+                    .status()?
+            };
+            stop.store(true, Ordering::Relaxed);
+            let _ = server.join();
+            let mirror_requests = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "auto child exited with {status}");
+            assert!(mirror_requests.trim().is_empty(), "auto recording touched mirror: {mirror_requests:?}");
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let mirror_log = root.join("mirror.log");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        async fn stt_handler(
+            hits: axum::extract::State<Arc<AtomicUsize>>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            hits.0.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({"text": "AUTO-HTTP-OK", "language": "en"})),
+            )
+        }
+        let stt_app = axum::Router::new()
+            .route("/v1/audio/transcriptions", axum::routing::post(stt_handler))
+            .with_state(http_hits.clone());
+        let stt_server = rt.spawn(async move {
+            let _ = axum::serve(listener, stt_app).await;
+        });
+        let sr = 16_000usize;
+        let speech = || {
+            let mut samples = vec![0i16; sr];
+            for i in 0..sr {
+                let t = i as f32 / sr as f32;
+                let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
+                samples.push(((voice + rumble) * 32767.0) as i16);
+            }
+            samples.extend(std::iter::repeat_n(0i16, sr));
+            samples
+        };
+        let cfg = VoiceConfig {
+            source: String::new(),
+            base_url: String::new(),
+            backend: "local".into(),
+            local_engine: "auto".into(),
+            local_http_url: format!("http://{addr}/v1/audio/transcriptions"),
+            language: "en".into(),
+            ..Default::default()
+        };
+        assert!(voice_capture_ready(&cfg, None), "auto local HTTP is ready before setup gate");
+        let first = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None))?;
+        assert_eq!(first.text, "AUTO-HTTP-OK");
+        assert_eq!(first.backend_used, "local-http");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            std::fs::read_to_string(&mirror_log).unwrap_or_default().trim().is_empty(),
+            "auto HTTP fallback must not request the mirror: {:?}",
+            std::fs::read_to_string(&mirror_log)
+        );
+
+        // Ready native assets are tried before the existing HTTP endpoint.
+        // The fixture runtime is a POSIX shell script, so this half only runs on Unix;
+        // Windows still covers the HTTP fallback above without touching the mirror.
+        #[cfg(unix)]
+        {
+            terminal53_install_voice_fixture("sensevoice-small")?;
+            let voice_dir = crate::voice::voice_data_dir();
+            let runtime_root = voice_dir.join("runtime/sherpa-onnx-fixture");
+            let exe = runtime_root.join("bin/sherpa-onnx-offline");
+            std::fs::write(&exe, "#!/bin/sh\nprintf '{\"text\":\"AUTO-NATIVE-OK\",\"lang\":\"en\"}\\n'\n")?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+            }
+            assert!(voice_native_ready("sensevoice-small"));
+            let second = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None))?;
+            assert_eq!(second.text, "AUTO-NATIVE-OK", "ready native model wins in auto order");
+            assert_eq!(second.backend_used, "native:sensevoice-small");
+            assert_eq!(http_hits.load(Ordering::SeqCst), 1, "native success skips HTTP");
+            let file_wav = crate::voice::encode_wav(&speech(), sr as u32);
+            let from_file = rt.block_on(crate::voice::transcribe_audio_bytes(
+                &file_wav,
+                "speech.wav",
+                "audio/wav",
+                1000,
+                &cfg,
+                None,
+                None,
+            ))?;
+            assert_eq!(from_file.text, "AUTO-NATIVE-OK", "ready native wins for explicit audio files in auto");
+            assert_eq!(from_file.backend_used, "native:sensevoice-small");
+            assert_eq!(http_hits.load(Ordering::SeqCst), 1, "native file success skips HTTP");
+            assert_eq!(std::fs::read_to_string(&mirror_log).unwrap_or_default().trim(), "");
+        }
+        stt_server.abort();
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_AUDIO_PROVISION25";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-voice-audio-provision-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let (mirror, stop, server) = voice_loopback_mirror(&root, false)?;
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free",
+                    marker,
+                    &root,
+                    false,
+                )?;
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.status()?
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = server.join();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "audio provisioning child exited with {status}");
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let cfg = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            backend: "local".into(),
+            local_engine: "auto".into(),
+            language: "en".into(),
+            ..Default::default()
+        };
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        cfg.save()?;
+        assert!(!voice_native_ready("sensevoice-small"), "no native assets are installed");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let sr = 16_000usize;
+        let speech = || {
+            let mut samples = vec![0i16; sr];
+            for i in 0..sr {
+                let t = i as f32 / sr as f32;
+                let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
+                samples.push(((voice + rumble) * 32767.0) as i16);
+            }
+            samples.extend(std::iter::repeat_n(0i16, sr));
+            samples
+        };
+
+        // Microphone capture in auto stays download-free when native assets are missing.
+        let mic = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None));
+        assert!(mic.is_err(), "auto microphone capture without a ready local route fails");
+        assert!(!voice_native_ready("sensevoice-small"), "microphone path downloaded native assets");
+        assert!(crate::voice::sherpa_bin_path().is_none(), "microphone path downloaded the runtime");
+        let saved = std::fs::read(&config)?;
+
+        // Explicit /voice <audio-path> keeps legacy auto provisioning.
+        std::fs::write(root.join("speech.wav"), crate::voice::encode_wav(&speech(), sr as u32))?;
+        let mut out = Screen::new(Vec::new(), true);
+        let mut state = State { live: true, ..Default::default() };
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            &mut state,
+            root.as_path(),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            "speech.wav",
+            true,
+        )?;
+        let task = stt.expect("explicit /voice <audio-path> starts a transcription task");
+        let _ = rt.block_on(task);
+        assert!(
+            voice_native_ready("sensevoice-small"),
+            "explicit /voice <audio-path> must provision the native model in auto"
+        );
+        assert_eq!(std::fs::read(&config)?, saved, "audio path provisioning leaves the voice config untouched");
+        let voice_dir = crate::voice::voice_data_dir();
+        assert!(
+            voice_staging(&voice_dir).is_empty(),
+            "audio provisioning leaves no staging: {:?}",
+            voice_staging(&voice_dir)
+        );
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_audio_path_auto_uses_working_http_before_mirror_download() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_AUDIO_HTTP25";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-voice-audio-http-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let log_path = root.join("mirror.log");
+            let (mirror, stop, server) = voice_loopback_mirror_logged(&root, &log_path)?;
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_audio_path_auto_uses_working_http_before_mirror_download",
+                    marker,
+                    &root,
+                    false,
+                )?;
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.status()?
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = server.join();
+            let mirror_requests = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "audio HTTP child exited with {status}");
+            assert!(
+                mirror_requests.trim().is_empty(),
+                "explicit /voice <audio-path> touched the mirror before working HTTP: {mirror_requests:?}"
+            );
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let root = std::path::PathBuf::from(std::env::var_os(marker).expect("isolated root"));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        async fn stt_handler(
+            hits: axum::extract::State<Arc<AtomicUsize>>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            hits.0.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({"text": "AUDIO-HTTP-OK", "language": "en"})),
+            )
+        }
+        let app = axum::Router::new()
+            .route("/v1/audio/transcriptions", axum::routing::post(stt_handler))
+            .with_state(http_hits.clone());
+        let server = rt.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            backend: "local".into(),
+            local_engine: "auto".into(),
+            local_http_url: format!("http://{addr}/v1/audio/transcriptions"),
+            language: "en".into(),
+            ..Default::default()
+        };
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        cfg.save()?;
+        let saved = std::fs::read(&config)?;
+        assert!(!voice_native_ready("sensevoice-small"), "no native assets are installed");
+        let sr = 16_000usize;
+        let mut samples = vec![0i16; sr];
+        for i in 0..sr {
+            let t = i as f32 / sr as f32;
+            let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
+            samples.push(((voice + rumble) * 32767.0) as i16);
+        }
+        samples.extend(std::iter::repeat_n(0i16, sr));
+        std::fs::write(root.join("speech.wav"), crate::voice::encode_wav(&samples, sr as u32))?;
+        let mut out = Screen::new(Vec::new(), true);
+        let mut state = State { live: true, ..Default::default() };
+        let mut rec = None;
+        let mut stt = None;
+        let mut live = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            &mut state,
+            root.as_path(),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live,
+            &mut tick,
+            &mut install,
+            false,
+            "speech.wav",
+            true,
+        )?;
+        let task = stt.expect("explicit /voice <audio-path> starts a transcription task");
+        let result = rt.block_on(task)??;
+        assert_eq!(result.text, "AUDIO-HTTP-OK");
+        assert_eq!(result.backend_used, "local-http");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !voice_native_ready("sensevoice-small"),
+            "working file-path HTTP must run before any missing-native provisioning"
+        );
+        assert!(crate::voice::sherpa_bin_path().is_none());
+        assert!(voice_staging(&crate::voice::voice_data_dir()).is_empty());
+        assert_eq!(std::fs::read(&config)?, saved, "HTTP file transcription leaves config untouched");
+        server.abort();
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal53_voice_microphone_never_provisions_when_native_assets_vanish() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_VANISH25";
+        if std::env::var_os(marker).is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-voice-vanish-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            voice_child_dirs(&root);
+            let (mirror, stop, server) = voice_loopback_mirror(&root, false)?;
+            let status = {
+                let mut command = voice_child_command(
+                    "terminal53_voice_microphone_never_provisions_when_native_assets_vanish",
+                    marker,
+                    &root,
+                    false,
+                )?;
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.status()?
+            };
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = server.join();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "asset-vanish child exited with {status}");
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let cfg = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            backend: "local".into(),
+            local_engine: "auto".into(),
+            language: "en".into(),
+            ..Default::default()
+        };
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        cfg.save()?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        let voice_dir = crate::voice::voice_data_dir();
+        let runtime_dir = voice_dir.join("runtime/sherpa-onnx-fixture");
+        let ws = runtime_dir.join("bin/sherpa-onnx-offline-websocket-server");
+        let script = format!(
+            "#!/bin/sh\nrm -rf '{}' '{}'\nexit 1\n",
+            voice_dir.join("runtime").display(),
+            voice_dir.join("models").display()
+        );
+        std::fs::write(&ws, script)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755))?;
+        }
+        assert!(voice_native_ready("sensevoice-small"), "native assets exist before capture starts");
+        assert!(crate::voice_daemon::sherpa_ws_server_path().is_some());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let sr = 16_000usize;
+        let mut samples = vec![0i16; sr];
+        for i in 0..sr {
+            let t = i as f32 / sr as f32;
+            let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
+            samples.push(((voice + rumble) * 32767.0) as i16);
+        }
+        samples.extend(std::iter::repeat_n(0i16, sr));
+        let result = rt.block_on(crate::voice::transcribe_pcm(samples, &cfg, None, None));
+        assert!(result.is_err(), "capture fails once native assets vanish mid-call");
+        assert!(
+            !voice_native_ready("sensevoice-small"),
+            "microphone path must not re-download native assets after they vanish"
+        );
+        assert!(crate::voice::sherpa_bin_path().is_none(), "runtime was not re-provisioned");
+        assert!(crate::voice::native_model_dir("sensevoice-small").is_none(), "model was not re-provisioned");
+        assert!(voice_staging(&voice_dir).is_empty(), "no staging left after vanished assets");
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_whisper_cli_requires_executable() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_whisper_cli_requires_executable",
+            "LYON_TEST_VOICE_WHISPER25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::VoiceConfig;
+        let root = std::path::PathBuf::from(std::env::var_os("LYON_TEST_VOICE_WHISPER25").expect("isolated root"));
+        let model = root.join("ggml-model.bin");
+        std::fs::write(&model, b"model")?;
+        let cfg = VoiceConfig {
+            source: String::new(),
+            base_url: String::new(),
+            backend: "local".into(),
+            local_engine: " Whisper-CLI ".into(),
+            local_model_path: model.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(
+            !crate::voice::voice_local_capture_ready(&cfg),
+            "model file without a whisper-cli executable is not ready"
+        );
+        assert!(!voice_capture_ready(&cfg, None), "capture preflight requires the executable");
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        cfg.save()?;
+        let before = std::fs::read(&config)?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let mut state = State { live: true, ..Default::default() };
+        let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "missing executable does not start capture: {text}");
+        assert!(state.picker.is_some(), "missing executable prompts configuration: {text}");
+        assert_eq!(std::fs::read(&config)?, before);
+        let bin_dir = root.join("emptybin");
+        let exe = bin_dir.join(if cfg!(windows) { "whisper-cli.exe" } else { "whisper-cli" });
+        std::fs::write(&exe, b"fixture-whisper-cli\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+        }
+        assert!(
+            crate::voice::voice_local_capture_ready(&cfg),
+            "model file plus executable whisper-cli is ready"
+        );
+        assert!(voice_capture_ready(&cfg, None));
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_completion_fills_draft_not_picker_query() -> Result<()> {
+        use crate::voice::{TranscriptionResult, VoiceConfig};
+        let result = TranscriptionResult {
+            text: "dictated words".into(),
+            raw_text: "dictated words".into(),
+            detected_language: "en".into(),
+            backend_used: "test".into(),
+            audio_ms: 1200,
+            stt_ms: 42,
+            polished: false,
+        };
+
+        // Live completion with autosend off while the voice picker is open.
+        let mut state = State {
+            live: true,
+            draft: "existing".into(),
+            cursor: "existing".len(),
+            selected: 2,
+            ..Default::default()
+        };
+        let mut picker = voice_config_picker(&VoiceConfig::default(), None);
+        picker.query = "whisper".into();
+        state.picker = Some(picker);
+        let snapshot = |state: &State| {
+            let picker = state.picker.as_ref().expect("picker present");
+            (picker.kind.clone(), picker.query.clone(), picker.items.clone(), picker.subtitle.clone())
+        };
+        let before = snapshot(&state);
+        apply_live_voice_transcription(&mut state, &result, "✓ 语音识别");
+        assert_eq!(state.draft, "existing dictated words", "live completion appends to the draft");
+        assert_eq!(state.cursor, state.draft.len());
+        assert_eq!(state.selected, 2, "picker selection survives completion");
+        assert_eq!(snapshot(&state), before, "picker and its query stay unchanged");
+        assert!(
+            state.ephemeral_hint.as_ref().is_some_and(|(hint, _)| hint.contains("按 Enter 发送")),
+            "live completion still sets its hint"
+        );
+
+        // Preview completion with autosend off while the voice picker is open.
+        let mut preview = State { live: true, ..Default::default() };
+        let mut picker = voice_config_picker(&VoiceConfig::default(), None);
+        picker.query = "local".into();
+        preview.picker = Some(picker);
+        preview.selected = 1;
+        let preview_before = snapshot(&preview);
+        apply_preview_voice_transcription(&mut preview, &result);
+        assert_eq!(preview.draft, "dictated words", "preview completion fills the draft");
+        assert_eq!(preview.selected, 1);
+        assert_eq!(snapshot(&preview), preview_before, "preview picker and its query stay unchanged");
+        assert!(
+            preview.ephemeral_hint.as_ref().is_some_and(|(hint, _)| hint.contains("已填入输入框")),
+            "preview completion still sets its hint"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_escape_dismisses_picker_before_canceling_stt() -> Result<()> {
+        use crate::voice::{TranscriptionResult, VoiceConfig};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waiting = gate.clone();
+        let mut stt: Option<tokio::task::JoinHandle<Result<TranscriptionResult>>> = Some(handle.spawn(async move {
+            waiting.notified().await;
+            Ok(TranscriptionResult {
+                text: "late".into(),
+                raw_text: "late".into(),
+                detected_language: "en".into(),
+                backend_used: "test".into(),
+                audio_ms: 0,
+                stt_ms: 0,
+                polished: false,
+            })
+        }));
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut state = State { live: true, ..Default::default() };
+        let mut picker = voice_config_picker(&VoiceConfig::default(), None);
+        picker.query = "model".into();
+        state.picker = Some(picker);
+        state.selected = 1;
+        assert!(
+            !voice_esc_cancels(&state, true, &esc),
+            "Esc with the voice picker open dismisses the picker first"
+        );
+        let action = state.key(esc);
+        assert!(matches!(action, Action::None));
+        assert!(state.picker.is_none(), "voice picker dismissed");
+        assert!(
+            stt.is_some() && !stt.as_ref().unwrap().is_finished(),
+            "pending transcription survives picker dismissal"
+        );
+
+        // Without a picker, Esc keeps its normal cancel behavior.
+        assert!(voice_esc_cancels(&state, true, &esc));
+        if voice_esc_cancels(&state, true, &esc)
+            && let Some(task) = stt.take()
+        {
+            task.abort();
+        }
+        assert!(stt.is_none(), "Esc without a picker cancels pending transcription");
+        assert!(!voice_esc_cancels(&State::default(), false, &esc), "idle Esc is unchanged");
+
+        // Normal autosend conditions are preserved.
+        let autosend = VoiceConfig { autosend: true, ..Default::default() };
+        assert!(voice_completion_autosends(&autosend, false, false, false));
+        assert!(!voice_completion_autosends(&autosend, false, true, false), "busy blocks autosend");
+        assert!(!voice_completion_autosends(&autosend, false, false, true), "attached peer blocks autosend");
+        assert!(voice_completion_autosends(&VoiceConfig::default(), true, false, false), "live mode autosends");
+        assert!(!voice_completion_autosends(&VoiceConfig::default(), false, false, false), "autosend off inserts");
+        drop(gate);
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_picker_selection_preserves_draft_cursor_history_after_completion() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_picker_selection_preserves_draft_cursor_history_after_completion",
+            "LYON_TEST_VOICE_SELECT_DONE25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::{TranscriptionResult, VoiceConfig};
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let result = |text: &str| TranscriptionResult {
+            text: text.into(),
+            raw_text: text.into(),
+            detected_language: "en".into(),
+            backend_used: "test".into(),
+            audio_ms: 100,
+            stt_ms: 10,
+            polished: false,
+        };
+
+        // Live completion: transcript is already in the draft while the picker is open.
+        let mut live = State { live: true, history: vec!["older".into()], ..Default::default() };
+        live.picker = Some(voice_config_picker(&VoiceConfig::default(), None));
+        apply_live_voice_transcription(&mut live, &result("live transcript"), "✓ badge");
+        assert_eq!(live.draft, "live transcript");
+        live.cursor = 5;
+        let (command, _) = terminal53_dispatch_voice_picker(
+            &mut live,
+            "use-local sensevoice-small",
+            &handle,
+            None,
+            Path::new("."),
+        )?;
+        assert_eq!(command, "/voice use-local sensevoice-small");
+        assert_eq!(live.draft, "live transcript", "live selection keeps the completed draft");
+        assert_eq!(live.cursor, 5, "live selection keeps the draft cursor");
+        assert_eq!(
+            live.history,
+            vec!["older".to_owned(), "/voice use-local sensevoice-small".to_owned()],
+            "history keeps old entries and records the chosen command"
+        );
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"));
+
+        // Preview completion: selection takes the same actual key + command path.
+        let mut preview = State {
+            draft: "preview base".into(),
+            cursor: "preview base".len(),
+            history: vec!["preview-old".into()],
+            ..Default::default()
+        };
+        preview.picker = Some(voice_config_picker(&VoiceConfig::default(), None));
+        apply_preview_voice_transcription(&mut preview, &result("dictation"));
+        assert_eq!(preview.draft, "preview base dictation");
+        preview.cursor = 4;
+        let (command, _) = terminal53_dispatch_voice_picker(
+            &mut preview,
+            "use-external work",
+            &handle,
+            None,
+            Path::new("."),
+        )?;
+        assert_eq!(command, "/voice use-external work");
+        assert_eq!(preview.draft, "preview base dictation", "preview selection keeps the completed draft");
+        assert_eq!(preview.cursor, 4, "preview selection keeps the draft cursor");
+        assert_eq!(
+            preview.history,
+            vec!["preview-old".to_owned(), "/voice use-external work".to_owned()],
+            "preview history keeps old entries and records the chosen command"
+        );
+        let saved = VoiceConfig::load();
+        assert_eq!(
+            (saved.source.as_str(), saved.external_profile.as_str(), saved.model.as_str()),
+            ("external", "work", "gpt-4o-transcribe")
+        );
+        rt.shutdown_background();
+        Ok(())
+    }
+
+    #[test]
+    fn terminal53_voice_picker_selection_preserves_draft_cursor_history_after_cancellation() -> Result<()> {
+        if voice_isolated_child(
+            "terminal53_voice_picker_selection_preserves_draft_cursor_history_after_cancellation",
+            "LYON_TEST_VOICE_SELECT_CANCEL25",
+        )? {
+            return Ok(());
+        }
+        use crate::voice::{TranscriptionResult, VoiceConfig};
+        let config = crate::voice::config_path().expect("isolated config path");
+        std::fs::create_dir_all(config.parent().unwrap())?;
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let pending = |handle: &tokio::runtime::Handle| {
+            let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+            let waiting = gate.clone();
+            let task: tokio::task::JoinHandle<Result<TranscriptionResult>> = handle.spawn(async move {
+                waiting.notified().await;
+                Ok(TranscriptionResult {
+                    text: "late".into(),
+                    raw_text: "late".into(),
+                    detected_language: "en".into(),
+                    backend_used: "test".into(),
+                    audio_ms: 0,
+                    stt_ms: 0,
+                    polished: false,
+                })
+            });
+            (gate, task)
+        };
+
+        // Live cancellation: Esc dismisses the picker first, next Esc cancels the STT job.
+        let (gate, task) = pending(&handle);
+        let mut stt = Some(task);
+        let mut live = State {
+            live: true,
+            draft: "kept live draft".into(),
+            cursor: 4,
+            history: vec!["before-cancel".into()],
+            ..Default::default()
+        };
+        live.picker = Some(voice_config_picker(&VoiceConfig::default(), None));
+        assert!(!voice_esc_cancels(&live, true, &esc));
+        assert!(matches!(live.key(esc), Action::None));
+        assert!(live.picker.is_none());
+        assert!(stt.is_some() && !stt.as_ref().unwrap().is_finished());
+        assert!(voice_esc_cancels(&live, true, &esc));
+        if let Some(task) = stt.take() {
+            task.abort();
+        }
+        assert!(stt.is_none());
+        let mut out = Screen::new(Vec::new(), true);
+        let mut rec = None;
+        let mut live_mode = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            &mut live,
+            Path::new("."),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live_mode,
+            &mut tick,
+            &mut install,
+            false,
+            "",
+            true,
+        )?;
+        assert!(live.picker.is_some(), "bare /voice reopens the picker after cancellation");
+        let (command, _) = terminal53_dispatch_voice_picker(
+            &mut live,
+            "use-local sensevoice-small",
+            &handle,
+            None,
+            Path::new("."),
+        )?;
+        assert_eq!(command, "/voice use-local sensevoice-small");
+        assert_eq!(live.draft, "kept live draft");
+        assert_eq!(live.cursor, 4);
+        assert_eq!(
+            live.history,
+            vec!["before-cancel".to_owned(), "/voice use-local sensevoice-small".to_owned()]
+        );
+
+        // Preview cancellation: Esc cancels pending STT, then the reopened picker selection.
+        let (gate2, task2) = pending(&handle);
+        let mut stt = Some(task2);
+        let mut preview = State {
+            draft: "kept preview draft".into(),
+            cursor: 5,
+            history: vec!["preview-before".into()],
+            ..Default::default()
+        };
+        assert!(voice_esc_cancels(&preview, true, &esc));
+        if voice_esc_cancels(&preview, true, &esc)
+            && let Some(task) = stt.take()
+        {
+            task.abort();
+        }
+        assert!(stt.is_none());
+        let mut out = Screen::new(Vec::new(), true);
+        let mut rec = None;
+        let mut live_mode = false;
+        let mut tick = 0;
+        let mut install = VoiceInstall::default();
+        handle_voice_local(
+            &mut out,
+            &mut preview,
+            Path::new("."),
+            &handle,
+            None,
+            &mut rec,
+            &mut stt,
+            &mut live_mode,
+            &mut tick,
+            &mut install,
+            false,
+            "",
+            true,
+        )?;
+        assert!(preview.picker.is_some());
+        let (command, _) = terminal53_dispatch_voice_picker(
+            &mut preview,
+            "use-external work",
+            &handle,
+            None,
+            Path::new("."),
+        )?;
+        assert_eq!(command, "/voice use-external work");
+        assert_eq!(preview.draft, "kept preview draft");
+        assert_eq!(preview.cursor, 5);
+        assert_eq!(
+            preview.history,
+            vec!["preview-before".to_owned(), "/voice use-external work".to_owned()]
+        );
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.external_profile, "work");
+        drop(gate);
+        drop(gate2);
+        rt.shutdown_background();
+        Ok(())
+    }
+
 }

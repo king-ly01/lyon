@@ -380,6 +380,21 @@ fn is_null(value: &Value) -> bool {
     value["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("null"))
 }
 
+// Check the declarations actually sent on this attempt. Missing args are
+// valid for zero-argument functions, not for a call with required fields.
+pub(super) fn validate_calls(request: &Value, parts: &[Value]) -> Result<()> {
+    let declarations = request.pointer("/tools/0/functionDeclarations").and_then(Value::as_array);
+    for call in parts.iter().filter(|p| p["kind"] == "call") {
+        let declaration = declarations.and_then(|list| list.iter().find(|d| d["name"] == call["name"]));
+        if let Some(required) = declaration.and_then(|d| d.pointer("/parameters/required")).and_then(Value::as_array)
+            && required.iter().any(|key| key.as_str().is_none_or(|k| call["args"].get(k).is_none()))
+        {
+            return Err("incomplete tool call arguments".into());
+        }
+    }
+    Ok(())
+}
+
 const PART_LIMIT: usize = 1024;
 
 /// One Gemini stream's state: candidate 0's parts in provider order, usage merged
@@ -485,12 +500,21 @@ impl<'a> State<'a> {
     async fn part(&mut self, part: &Value, tx: &Sender<Event>) -> Result<()> {
         if self.parts.len() >= PART_LIMIT { return Err("too many model stream parts".into()); }
         let signature = part.get("thoughtSignature").filter(|s| s.as_str().is_some_and(|s| !s.is_empty()));
-        if let Some(call) = part.get("functionCall").filter(|c| c.is_object()) {
+        if let Some(call) = part.get("functionCall") {
+            // Do not interpret an incomplete argument stream as a complete call,
+            // or silently fall through to text on a malformed oneof.
+            if !call.is_object() || part.get("text").is_some()
+                || call.get("willContinue").is_some_and(|v| v != false)
+                || call.get("partialArgs").is_some()
+                || call.get("id").is_some_and(|v| v.as_str().is_none_or(|id| id.trim().is_empty()))
+            {
+                return Err("invalid tool call".into());
+            }
             self.out.end_thought(tx).await?;
             self.out.emitted = true;
-            let name = call["name"].as_str().filter(|n| !n.is_empty()).ok_or("invalid tool call")?;
+            let name = call["name"].as_str().filter(|n| !n.trim().is_empty()).ok_or("invalid tool call")?;
             let args = match call.get("args") {
-                None | Some(Value::Null) => json!({}),
+                None => json!({}),
                 Some(args) if args.is_object() => args.clone(),
                 Some(_) => return Err("invalid tool call arguments".into()),
             };
@@ -895,6 +919,32 @@ mod tests {
         });
         assert_eq!(cut.unwrap_err().to_string(), "truncated model stream");
         drop(rx);
+    }
+
+    #[test]
+    fn incomplete_calls_cannot_dispatch_or_degrade_to_text() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let secrets = Secrets::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for part in [
+            json!({"functionCall":null,"text":"fallback"}),
+            json!({"functionCall":{"name":"read","args":{}},"text":"mixed"}),
+            json!({"functionCall":{"name":"read","willContinue":true}}),
+            json!({"functionCall":{"name":"read","partialArgs":[{}]}}),
+            json!({"functionCall":{"name":"read","args":null}}),
+            json!({"functionCall":{"name":"read","id":42}}),
+            json!({"functionCall":{"name":"  "}}),
+        ] {
+            let mut state = State::new(&secrets, Ids::new(Api::Gemini, &[]), None, Instant::now());
+            assert!(runtime.block_on(state.part(&part, &tx)).is_err(), "{part}");
+            assert!(state.calls.is_empty());
+        }
+        let body = json!({"tools":[{"functionDeclarations":[{"name":"read_tasks"},
+            {"name":"read", "parameters":{"required":["path"]}}]}]});
+        let zero = json!({"kind":"call","name":"read_tasks","args":{}});
+        let read = json!({"kind":"call","name":"read","args":{"path":"x"}});
+        assert!(validate_calls(&body, &[zero.clone(), read]).is_ok());
+        assert!(validate_calls(&body, &[zero, json!({"kind":"call","name":"read","args":{}})]).is_err());
     }
 
     #[test]

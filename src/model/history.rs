@@ -4,7 +4,7 @@
 //! Everything here works on a copy; the stored history is never mutated.
 use super::{Api, Result, validate_message};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const CONTEXT_UPDATE: &str = "[Context update]\n";
@@ -92,7 +92,10 @@ pub(super) fn canonical(messages: &[Value]) -> Result<Vec<Group>> {
                 let text = message["content"].as_str().ok_or("invalid system instructions")?;
                 if role == "system" && prefix_open {
                     prefix.push(text.to_owned());
-                } else { push_update(&mut groups, &mut pending, text)?; }
+                } else {
+                    prefix_open = false;
+                    push_update(&mut groups, &mut pending, text)?;
+                }
             }
             "user" => {
                 if pending.is_some() { return Err("tool results missing before the next turn".into()); }
@@ -304,13 +307,17 @@ pub(super) fn tools(tools: &[Value]) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// What a decoder needs to allocate call ids the provider left out: the protocol,
-/// how many assistant replies the retained history holds, and every id in use.
+/// What a decoder needs to allocate call ids: the protocol, how many assistant
+/// replies the retained history holds, every id in use, and what each upstream id
+/// of this reply has resolved to.
 #[derive(Clone)]
 pub(super) struct Ids {
     pub api: Api,
     pub assistant: usize,
     pub used: HashSet<String>,
+    /// The canonical id each upstream id of this reply got, so the same upstream
+    /// id again resolves to the same canonical id and stays the duplicate it is.
+    resolved: HashMap<String, String>,
 }
 
 impl Ids {
@@ -323,15 +330,56 @@ impl Ids {
             .filter_map(|c| c["id"].as_str())
             .map(str::to_owned)
             .collect();
-        Self { api, assistant, used }
+        Self { api, assistant, used, resolved: HashMap::new() }
     }
 
-    /// A real id is kept; otherwise a synthetic one is allocated for `call`.
+    /// The same allocator, told every call id the active transcript holds. A
+    /// mid-turn compaction replaces a completed exchange with a summary in the
+    /// request while the exchange, and its id, stay in the transcript: an upstream
+    /// id reused after that must still resolve to a synthetic id, or it would
+    /// collide in the canonical history. Real and synthetic ids alike are the
+    /// canonical `id` of a saved call, so one pass over the transcript reserves both.
+    /// The assistant count stays that of the request: it only names synthetic ids,
+    /// and `used` keeps those unique.
+    pub(super) fn reserving(mut self, transcript: &[Value]) -> Self {
+        self.used.extend(
+            transcript
+                .iter()
+                .filter_map(|m| m["tool_calls"].as_array())
+                .flatten()
+                .filter_map(|c| c["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        );
+        self
+    }
+
+    /// The canonical id of `call`, and the id the provider really returned. A real
+    /// id is kept only while it is free: one that an earlier exchange of the
+    /// retained history already used would collide in the canonical history and
+    /// fail every later turn, so the call gets a synthetic id and the real one is
+    /// kept for the replay. An upstream id repeated inside this one reply resolves
+    /// to what it resolved to before: the decoder refuses that duplicate itself.
     pub(super) fn resolve(&mut self, call: usize, upstream: Option<&str>) -> (String, Option<String>) {
-        match upstream.filter(|id| !id.is_empty()) {
-            Some(id) => (id.to_owned(), Some(id.to_owned())),
-            None => (synthetic_id(self.api, self.assistant, call, &mut self.used), None),
-        }
+        let upstream = upstream.filter(|id| !id.is_empty()).map(str::to_owned);
+        let Some(id) = upstream.as_deref() else {
+            return (synthetic_id(self.api, self.assistant, call, &mut self.used), None);
+        };
+        let kept = self.resolved.get(id).cloned();
+        let canonical = match kept {
+            Some(kept) => kept,
+            None => {
+                let fresh = if self.used.contains(id) {
+                    synthetic_id(self.api, self.assistant, call, &mut self.used)
+                } else {
+                    self.used.insert(id.to_owned());
+                    id.to_owned()
+                };
+                self.resolved.insert(id.to_owned(), fresh.clone());
+                fresh
+            }
+        };
+        (canonical, upstream)
     }
 }
 
@@ -353,6 +401,22 @@ mod tests {
             json!({"role":"tool","tool_call_id":"a","content":"A out","lyon_failed":true}),
             json!({"role":"user","content":"again"}),
         ]
+    }
+
+    #[test]
+    fn tri25_developer_closes_prefix_and_later_systems_are_updates() {
+        let groups = canonical(&[
+            json!({"role":"system","content":"S1"}),
+            json!({"role":"developer","content":"D"}),
+            json!({"role":"system","content":"S2"}),
+            json!({"role":"user","content":"U"}),
+        ])
+        .unwrap();
+        assert_eq!(groups.len(), 4);
+        assert!(matches!(&groups[0], Group::Prefix(p) if p == &["S1".to_owned()]));
+        assert!(matches!(&groups[1], Group::Update(t) if t == "D"));
+        assert!(matches!(&groups[2], Group::Update(t) if t == "S2"));
+        assert!(matches!(&groups[3], Group::User(_)));
     }
 
     #[test]

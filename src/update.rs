@@ -678,23 +678,39 @@ fn unique_previous(exe: &Path) -> PathBuf {
     PathBuf::from(old)
 }
 
-#[cfg(windows)]
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Whether a failed rename is worth retrying: another process briefly holding the file
+/// (typically an antivirus scanner on Windows) reports a permission error, or
+/// `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33), which the standard
+/// library does not map to `PermissionDenied`.
+fn rename_retryable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn retry_rename<F>(mut rename: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
     let delays = [100u64, 200, 400, 800, 1000];
     let mut last_err = None;
     for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        match fs::rename(from, to) {
+        match rename() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if rename_retryable(&err) => {
                 last_err = Some(err);
             }
             Err(err) => return Err(err),
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+}
+
+#[cfg(windows)]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_rename(|| fs::rename(from, to))
 }
 
 fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
@@ -704,24 +720,9 @@ fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::R
             "missing temporary update file",
         ));
     };
-    let delays = [100u64, 200, 400, 800, 1000];
-    let mut last_err = None;
-    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-        match fs::rename(&path, target) {
-            Ok(()) => {
-                temporary.0 = None;
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
+    retry_rename(|| fs::rename(&path, target))?;
+    temporary.0 = None;
+    Ok(())
 }
 /// Marker written next to `exe` after a Windows self-update so startup cleanup only removes
 /// backups created by Lyon's updater and never a user's own `.old` file.
@@ -1025,6 +1026,40 @@ mod tests {
         let mut entries = fs::read_dir(dir).unwrap();
         assert_eq!(entries.next().unwrap().unwrap().file_name(), name.as_ref() as &std::ffi::OsStr);
         assert!(entries.next().is_none());
+    }
+
+    /// Windows sharing/lock violations from a scanner holding the file are retried like
+    /// access denied; genuine failures stop at once.
+    #[test]
+    fn rename_retry_treats_sharing_and_lock_violations_as_transient() {
+        let mut errors = std::collections::VecDeque::from([
+            std::io::Error::from_raw_os_error(32),
+            std::io::Error::from_raw_os_error(33),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        ]);
+        let mut attempts = 0;
+        retry_rename(|| {
+            attempts += 1;
+            match errors.pop_front() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 4);
+    }
+
+    /// Failures other than a transient hold are returned without retrying.
+    #[test]
+    fn rename_retry_stops_on_non_transient_error() {
+        let mut attempts = 0;
+        let error = retry_rename(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(2));
     }
 
     /// A `--dir` ending in a separator still resolves to a directory.

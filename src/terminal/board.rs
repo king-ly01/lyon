@@ -57,11 +57,14 @@ impl Board {
         } else {
             "Ctrl+A 看板"
         };
-        let mut lines = vec![format!(
-            "Agents · {} running · {} done  [{hint}]",
-            count("running"),
-            count("done")
-        )];
+        let mut lines = Vec::new();
+        if !(self.open && budget == 1) {
+            lines.push(format!(
+                "Agents · {} running · {} done  [{hint}]",
+                count("running"),
+                count("done")
+            ));
+        }
         let detail = self.open && self.detail;
         let n = budget
             .saturating_sub(1 + usize::from(detail) * 2)
@@ -123,6 +126,75 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unfinished_board_releases_draft_on_turn_end() {
+        let mut state = State::default();
+        state.insert("next prompt");
+        state.board.update(vec![crate::engine::Snapshot {
+            id: 7, role: "review".into(), model: "local".into(), phase: "tool",
+            current_tool: None, tools_done: 0, elapsed_secs: 1., status: "running", tail: String::new(),
+        }]);
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        state.key(ctrl_a);
+        state.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(state.board.cancel, Some(7));
+
+        SessionPeer::None.finish_turn(&mut state, Vec::new());
+        state.key(ctrl_a);
+        assert_eq!(state.cursor, 0, "Ctrl+A should move to the start of the draft");
+        assert_eq!(state.draft, "next prompt");
+        assert!(state.board.rows.is_empty() && !state.board.active());
+        assert_eq!(state.board.cancel, None);
+    }
+
+    #[test]
+    fn successful_turn_keeps_finished_history_for_the_board() {
+        let mut state = State::default();
+        let done = crate::engine::Snapshot {
+            id: 1, role: "review".into(), model: "local".into(), phase: "finished",
+            current_tool: None, tools_done: 1, elapsed_secs: 1., status: "done", tail: String::new(),
+        };
+        let stale = crate::engine::Snapshot { id: 2, status: "running", ..done.clone() };
+        SessionPeer::None.finish_turn(&mut state, vec![stale, done.clone()]);
+        assert!(!state.board.active());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(state.board.open);
+        assert_eq!(state.board.rows, vec![done]);
+    }
+
+    fn tri09_snapshots() -> Vec<crate::engine::Snapshot> {
+        (0..2)
+            .map(|id| crate::engine::Snapshot {
+                id,
+                role: format!("review{id}"),
+                model: "local".into(),
+                phase: "tool",
+                current_tool: None,
+                tools_done: 1,
+                elapsed_secs: 1.,
+                status: "running",
+                tail: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tri09_single_line_budget_keeps_selected_item_visible() {
+        let mut state = State::default();
+        state.board.update(tri09_snapshots());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        for (code, role) in [(KeyCode::Down, "review1"), (KeyCode::Up, "review0")] {
+            state.key(KeyEvent::new(code, KeyModifiers::NONE));
+            let lines = state.board.lines(80, 6);
+            assert_eq!(lines.len(), 1, "budget is one line: {lines:?}");
+            assert!(
+                lines[0].contains("▶") && lines[0].contains(role),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
     #[test]
     fn board_keys_and_inline_resize() {
         let mut state = State::default();

@@ -137,6 +137,7 @@ impl Book {
             } else {
                 input.text.insert_str(input.cursor, text);
                 input.cursor += text.len();
+                input.align_cursor();
                 self.message = None;
             }
         }
@@ -219,7 +220,7 @@ impl Book {
                 _ => return Next::Stay,
             }
             self.form = None;
-            *selected = self.cursor.min(self.items.len() + 2);
+            *selected = self.cursor.min(self.items.len() + 3);
             return Next::Stay;
         }
         let n = self.items.len();
@@ -308,6 +309,27 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_add_restores_the_advanced_row() {
+        use KeyCode::*;
+        let mut book = Book {
+            tab: 0,
+            items: vec!["command(echo)".into()],
+            form: None,
+            cursor: 4,
+            message: None,
+        };
+        let mut row = 4;
+        let press = |book: &mut Book, row: &mut usize, code| {
+            book.key(KeyEvent::new(code, KeyModifiers::NONE), row, None);
+        };
+        press(&mut book, &mut row, Char('a'));
+        assert_eq!(row, 0);
+        press(&mut book, &mut row, Esc);
+        assert!(book.form.is_none());
+        assert_eq!(row, 4);
+    }
+
+    #[test]
     fn prefix_rules_enter_through_the_editor_as_plain_words_only() {
         use KeyCode::*;
         let root = super::super::tests::permissions_root("book-prefix");
@@ -360,5 +382,83 @@ mod tests {
         );
         assert_eq!(row, 2);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn edit_book(text: &str) -> Book {
+        Book {
+            tab: 0,
+            items: vec![],
+            form: Some(Form::Edit {
+                old: None,
+                input: Field::new(text),
+            }),
+            cursor: 0,
+            message: None,
+        }
+    }
+
+    fn field_text(book: &Book) -> &str {
+        match &book.form {
+            Some(Form::Edit { input, .. }) => input.text.as_str(),
+            _ => panic!("expected edit form"),
+        }
+    }
+
+    #[test]
+    fn lyon_rule_grapheme_25_zwj_insert_realigns_before_delete() {
+        use KeyCode::*;
+        let mut row = 0;
+        let mut book = edit_book("👩⚕️");
+        book.key(KeyEvent::new(Left, KeyModifiers::NONE), &mut row, None);
+        let Some(Form::Edit { input, .. }) = &book.form else { panic!("expected edit form") };
+        assert_eq!(input.cursor, "👩".len(), "cursor sits between the two graphemes");
+
+        book.key(KeyEvent::new(Char('\u{200d}'), KeyModifiers::NONE), &mut row, None);
+        let Some(Form::Edit { input, .. }) = &book.form else { panic!("expected edit form") };
+        assert_eq!(input.text, "👩\u{200d}⚕️");
+        assert_eq!(
+            input.cursor,
+            input.text.len(),
+            "inserting ZWJ joins the cluster and realigns the cursor past it"
+        );
+
+        book.key(KeyEvent::new(Delete, KeyModifiers::NONE), &mut row, None);
+        assert_eq!(field_text(&book), "👩\u{200d}⚕️");
+        book.key(KeyEvent::new(Backspace, KeyModifiers::NONE), &mut row, None);
+        let Some(Form::Edit { input, .. }) = &book.form else { panic!("expected edit form") };
+        assert_eq!((input.text.as_str(), input.cursor), ("", 0));
+    }
+
+    #[test]
+    fn lyon_rule_grapheme_25_preserves_byte_limit_and_control_policy() {
+        use KeyCode::*;
+        let mut row = 0;
+        let mut book = edit_book("");
+        book.insert(&"a".repeat(8189));
+        assert_eq!(field_text(&book).len(), 8189);
+        assert!(book.message.is_none());
+        book.insert("👩");
+        assert_eq!(field_text(&book).len(), 8189, "multi-byte rule input over the limit is rejected whole");
+        assert!(book.message.is_some());
+        book.insert("ab");
+        assert_eq!(field_text(&book).len(), 8191);
+        assert!(book.message.is_none());
+        book.insert("z");
+        assert_eq!(field_text(&book).len(), 8192);
+        assert!(book.message.is_none());
+        book.insert("q");
+        assert_eq!(field_text(&book).len(), 8192);
+        assert!(book.message.is_some());
+
+        let mut book = edit_book("👩");
+        book.key(KeyEvent::new(Char('\n'), KeyModifiers::NONE), &mut row, None);
+        assert_eq!(field_text(&book), "👩");
+        assert!(book.message.is_some());
+        book.insert("a\u{7f}b");
+        assert_eq!(field_text(&book), "👩");
+        assert!(book.message.is_some());
+        book.insert("\u{301}");
+        assert_eq!(field_text(&book), "👩\u{301}");
+        assert!(book.message.is_none());
     }
 }

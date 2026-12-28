@@ -198,6 +198,24 @@ fn refused(output: &Output, text: &str) {
 }
 
 #[test]
+fn ollama_effort_flag_and_unset_reach_the_wire_distinctly() {
+    let dir = std::env::temp_dir().join(format!("lyon-native-effort-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (base, mock) = serve(3, |request| reply(&request.line));
+    for flag in [None, Some("none"), Some("high")] {
+        let mut args = vec!["--api", "ollama", "-p", "hi"];
+        if let Some(level) = flag { args.extend(["--effort", level]); }
+        let output = run(&dir, &[("LYON_RUST_BASE_URL", &base), ("LYON_RUST_MODEL", "qwen3:8b")], &args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    for (request, expected) in mock.join().unwrap().iter().zip([None, Some(json!(false)), Some(json!(true))]) {
+        assert_eq!(request.line, "/api/chat");
+        assert_eq!(request.body.get("think"), expected.as_ref());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_selectors_put_each_protocol_on_the_wire() {
     let dir = std::env::temp_dir().join(format!("lyon-native-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

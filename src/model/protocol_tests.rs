@@ -331,6 +331,74 @@ fn responses_stream(text: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn responses_reject_whitespace_only_without_replay_but_preserve_answers_and_calls() {
+    let blank = " \t\n";
+    for (text, with_call) in [(blank, false), ("ok", false), (" \t\na b\n ", false), (blank, true)] {
+        let mut output = vec![json!({"type":"message","content":[{"type":"output_text","text":text}]})];
+        if with_call {
+            output.push(json!({"type":"function_call","name":"lookup","arguments":"{}","call_id":"c"}));
+        }
+        let response = json!({"status":"completed","output":output});
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":text}),
+            json!({"type":"response.completed","response":response}),
+        );
+        for reply in [Reply::sse(stream), Reply::json("200 OK", response)] {
+            let mock = serve(vec![reply]);
+            let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+            let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+            if text == blank && !with_call {
+                assert!(result.is_err());
+            } else {
+                let (message, _) = result.unwrap();
+                assert_eq!(message["content"], text);
+                if with_call {
+                    assert_eq!(message["tool_calls"][0]["id"], "c");
+                }
+            }
+            assert_eq!(shown, text);
+            assert!(retries.is_empty());
+            assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_require_final_confirmation_of_streamed_text_without_replay() {
+    let message = |text: &str| json!({"type":"message","content":[{"type":"output_text","text":text}]});
+    for (response, expected) in [
+        (json!({}), None),
+        (json!({"output":[]}), None),
+        (json!({"output":[{"type":"message","content":[]}]}), None),
+        (json!({"output":[{"type":"reasoning"},message("Hi")]}), None),
+        (json!({"output":[message("No")]}), None),
+        (json!({"output":[message("H")]}), None),
+        (json!({"output":[message("Hi!")]}), Some("Hi!")),
+    ] {
+        let stream = [
+            json!({"type":"response.output_text.delta","delta":"Hi"}),
+            json!({"type":"response.output_text.done","text":"Hi"}),
+            json!({"type":"response.output_item.done","item":message("Hi")}),
+            json!({"type":"response.completed","response":response}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let mock = serve(vec![Reply::sse(stream)]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, text, _, retries) = turn(&model, &system_and_user()).await;
+        match expected {
+            Some(full) => assert_eq!(result.unwrap().0["content"], full),
+            None => assert!(result.is_err(), "{response}"),
+        }
+        assert_eq!(text, expected.unwrap_or("Hi"));
+        assert!(retries.is_empty());
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+}
+
 fn system_and_user() -> Vec<Value> {
     vec![json!({"role": "system", "content": "S1"}), user("hi")]
 }
@@ -1728,4 +1796,104 @@ fn api_detect_follows_the_precedence_of_plan_section_2() {
         );
     }
     assert_eq!(Api::detect(&url("https://example.com"), ""), Api::Chat);
+}
+
+#[tokio::test]
+async fn responses_replay_only_identical_numbered_deltas() {
+    let item = json!({"type":"function_call","name":"read_file","call_id":"c1","arguments":""});
+    let mut completed = item.clone();
+    completed["arguments"] = json!(r#"{"path":"中文"}"#);
+    for (seq, part, expected) in [(2,"中",true),(2,"文",false),(1,"中",false)] {
+        let stream: String = [
+            json!({"type":"response.output_item.added","sequence_number":0,"item":item}),
+            json!({"type":"response.function_call_arguments.delta","delta":"{\"path\":\""}),
+            json!({"type":"response.function_call_arguments.delta","sequence_number":2,"delta":"中"}),
+            json!({"type":"response.function_call_arguments.delta","sequence_number":seq,"delta":part}),
+            json!({"type":"response.function_call_arguments.delta","sequence_number":3,"delta":"文\"}"}),
+            json!({"type":"response.completed","sequence_number":4,"response":{"status":"completed","output":[completed]}}),
+        ].into_iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mock = serve(vec![Reply::sse(stream)]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, _, _, retries) = turn(&model, &system_and_user()).await;
+        if expected {
+            let (message, _) = result.unwrap();
+            let calls = message["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["id"], "c1");
+            assert_eq!(calls[0]["function"]["arguments"], completed["arguments"]);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("sequence"));
+        }
+        assert!(retries.is_empty());
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn parallel_model_requests_use_provider_start_pace() {
+    let mock = serve((0..3).map(|_| Reply::sse(chat_stream("ok"))).collect());
+    let mut model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+    model.provider = Some(crate::scheduler::Gate::new(crate::scheduler::Policy::default()));
+    let messages = system_and_user();
+    let started = std::time::Instant::now();
+    let (a,b,c) = tokio::join!(turn(&model,&messages),turn(&model,&messages),turn(&model,&messages));
+    for result in [a,b,c] { assert_eq!(result.0.unwrap().0["content"], "ok"); }
+    assert!(started.elapsed() >= Duration::from_millis(190));
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn responses_tool_item_identity_cannot_change_between_snapshots() {
+    for changed in [None, Some(1), Some(2), Some(3)] {
+        let id = |stage| if changed == Some(stage) { "other" } else { "item" };
+        let call = |stage, args: &str| json!({"type":"function_call", "id":id(stage),
+            "call_id":"call", "name":"read_file", "arguments":args});
+        let args = r#"{"path":"中文"}"#;
+        let stream: String = [
+            json!({"type":"response.output_item.added","output_index":0,"item":call(0, "")}),
+            json!({"type":"response.function_call_arguments.delta","item_id":id(1),"output_index":0,"delta":args}),
+            json!({"type":"response.output_item.done","output_index":0,"item":call(2, args)}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[call(3, args)]}}),
+        ].into_iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mock = serve(vec![Reply::sse(stream)]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, _, _, retries) = turn(&model, &system_and_user()).await;
+        if changed.is_some() {
+            assert!(result.unwrap_err().to_string().contains("conflicting response tool item id"));
+        } else {
+            let message = result.unwrap().0;
+            assert_eq!(message["tool_calls"][0]["id"], "call");
+            assert_eq!(message["tool_calls"][0]["function"]["arguments"], args);
+        }
+        assert!(retries.is_empty());
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn chat_retry_boundary_distinguishes_argument_fragments_from_complete_calls() {
+    for (tail, retry) in [("", true), ("}", false)] {
+        let stream: String = [
+            json!({"role":"assistant","content":""}),
+            json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"read_tasks","arguments":"{"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":tail}}]}),
+        ].into_iter().map(|delta| {
+            let event = json!({"choices":[{"index":0,"delta":delta}]});
+            format!("data: {event}\n\n")
+        }).collect();
+        let mut replies = vec![Reply::sse(stream)];
+        if retry { replies.push(Reply::sse(chat_stream("recovered"))); }
+        let mock = serve(replies);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+        let (result, text, _, retries) = turn(&model, &system_and_user()).await;
+        if retry {
+            assert_eq!(result.unwrap().0["content"], "recovered");
+            assert_eq!(text, "recovered");
+        } else {
+            assert!(result.is_err());
+            assert!(text.is_empty());
+        }
+        assert_eq!(retries.len(), usize::from(retry));
+        assert_eq!(mock.hits.load(Ordering::SeqCst), 1 + usize::from(retry));
+    }
 }

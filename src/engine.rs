@@ -28,20 +28,237 @@ use crate::{
 };
 
 const MAX_STEPS: usize = 128;
-/// Steps one turn may take: grows with the tool-call budget so a `--max-tool-calls 300`
-/// session is not cut off at the default step cap, never above 512.
+/// One final reply after the last authorized call. Request budgets remain independent.
 fn turn_steps(max_tool_calls: usize) -> usize {
-    max_tool_calls.max(MAX_STEPS).min(512)
+    if max_tool_calls >= DEFAULT_TOOL_CEILING {
+        return DEFAULT_TOOL_CEILING + MAX_GUARD_REFUSALS + 2;
+    }
+    max_tool_calls.saturating_add(1).max(MAX_STEPS)
 }
-const MAX_TOOL_CALLS: usize = 256;
+pub(crate) const MAX_TOOL_CALLS: usize = 256;
+/// Default per-turn ceiling: a runaway backstop, not a working limit. Like Claude Code,
+/// Codex and Gemini CLI, a turn runs until the model stops calling tools; only an explicit
+/// `--max-tool-calls` (at most 2000) brings back the hard budget, reserve and read guard.
+const DEFAULT_TOOL_CEILING: usize = 5000;
+/// Identical successful batches (same calls, same results, no writes) before a hint, and
+/// before the turn stops as stalled.
+pub(crate) const STALL_HINT: usize = 12;
+pub(crate) const STALL_STOP: usize = 18;
+const ELASTIC_MAX: usize = 4 * MAX_TOOL_CALLS;
+const ELASTIC_STEPS: usize = ELASTIC_MAX + MAX_GUARD_REFUSALS + 2;
+const IDLE_BATCHES: usize = 8;
+const MIN_PROGRESS: usize = MAX_TOOL_CALLS / 8;
+const FRESH_CALLS: usize = 16;
+
+#[derive(Default)]
+struct TurnProgress {
+    // Novelty spans the whole turn. Only the credit and its freshness reset on renewal.
+    paths: HashSet<String>,
+    states: HashSet<(String, String)>,
+    edits: HashSet<(String, Option<[u8; 32]>)>,
+    credit: usize,
+    last: usize,
+    recent: std::collections::VecDeque<Vec<String>>,
+    idle: usize,
+}
+
+#[derive(Default)]
+enum Observation {
+    #[default]
+    Other,
+    Read(String, String),
+    Checklist(String),
+    Tasks { action: String, states: Vec<(String, String)>, output: String, wait: bool },
+    Edit(Vec<ChangeDigest>),
+}
+
+impl Observation {
+    fn success(name: &str, call: &Call, output: &str) -> Self {
+        match name {
+            "read_file" => {
+                let raw = call.text("path").unwrap_or_default();
+                // Tools::locate already authorized successful absolute reads under extra or skills roots.
+                let path = std::path::Path::new(raw);
+                let path = if path.is_absolute() {
+                    path.components().collect::<std::path::PathBuf>().to_string_lossy().into_owned()
+                } else {
+                    // Like Tools::locate, recognize aliases before normalizing components, without trimming.
+                    let (prefix, rest) = match raw.strip_prefix('@') {
+                        Some(rest) => {
+                            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
+                            (format!("@{alias}/"), rest)
+                        }
+                        None => ("./".to_owned(), raw),
+                    };
+                    let Ok(parts) = Tools::parts(rest) else { return Self::Other };
+                    if parts.is_empty() { return Self::Other; }
+                    prefix + &parts.join("/")
+                };
+                let layer = |name: &str| call.args["content_layers"].as_array()
+                    .is_some_and(|layers| layers.iter().any(|v| v == name));
+                // Mirror tools::multimodal::read and the text fallback, not the shared schema.
+                let selection = match raw.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+                    "pdf" => {
+                        let first = call.number("start_page").unwrap_or(1);
+                        let image = layer("page_image");
+                        let last = call.number("end_page").unwrap_or(if image { first } else { i32::MAX as u64 });
+                        json!([first, last, image, !image || layer("page_text")])
+                    }
+                    "xlsx" => {
+                        let cells = call.text("visible_cells").unwrap_or("A1:XFD1048576")
+                            .replace('$', "").to_ascii_uppercase();
+                        let (lo, hi) = cells.split_once(':').unwrap_or((&cells, &cells));
+                        let cell = |s: &str| {
+                            let i = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+                            format!("{}{}", &s[..i], s[i..].trim_start_matches('0'))
+                        };
+                        json!([call.number("sheet_index"), cell(lo), cell(hi), layer("formulas")])
+                    }
+                    "mp3" | "wav" | "m4a" | "mp4" | "webm" => {
+                        let frames = call.number("frames").unwrap_or_else(||
+                            u64::from(layer("frames") || call.args["frames"] == true));
+                        json!(frames)
+                    }
+                    "docx" | "pptx" | "ods" | "odt" | "odp" => Value::Null,
+                    _ if crate::context::image_path(raw) => Value::Null,
+                    // The output hash distinguishes an actual outline from numbered lines.
+                    _ => json!([
+                        call.number("start_line").unwrap_or(1),
+                        call.number("end_line").unwrap_or(u64::MAX),
+                    ]),
+                };
+                let query = short_prefix_hash(&json!([path, selection]).to_string());
+                // The image summary embeds the raw path; aliases must hash to one key.
+                // Only that leading path goes, so other output differences still count.
+                let output = image_summary_path_normalized(raw, output);
+                Self::Read(path, format!("read:{query}:{}", short_prefix_hash(output)))
+            }
+            "read_tasks" => Self::Checklist(format!("todo:{}", short_prefix_hash(output))),
+            "manage_task" => {
+                let Some(action @ ("list" | "status" | "subagents" | "wait")) = call.text("action") else { return Self::Other };
+                let Ok(value) = serde_json::from_str::<Value>(output) else { return Self::Other };
+                let rows = value["tasks"].as_array().or_else(|| value["subagents"].as_array())
+                    .map_or(std::slice::from_ref(&value), Vec::as_slice);
+                let mut states: Vec<_> = rows.iter().filter_map(|row| {
+                    let id = row["task_id"].as_str().or_else(|| row["id"].as_str())?;
+                    Some((id.to_owned(), row["status"].as_str()?.to_owned()))
+                }).collect();
+                states.sort_unstable();
+                let output = value["output"].as_str().map(short_prefix_hash).unwrap_or_default();
+                Self::Tasks { action: action.to_owned(), states, output, wait: action == "wait" }
+            }
+            _ => call.changes.as_ref().map_or(Self::Other, |changes| Self::Edit(changes.deltas.clone())),
+        }
+    }
+}
+
+// `Image <raw path> (<mime>, <dimensions>)`: only the leading raw path goes, so the
+// alias `./a.png` and `a.png` hash to one key while other output differences still count.
+fn image_summary_path_normalized<'a>(raw: &str, output: &'a str) -> &'a str {
+    if !crate::context::image_path(raw) {
+        return output;
+    }
+    match output.strip_prefix("Image ").and_then(|rest| rest.strip_prefix(raw)) {
+        // ` (` is the summary separator; `a.png.bak` or trailing text is not this summary.
+        Some(rest) if rest.starts_with(" (") => rest,
+        Some(_) | None => output,
+    }
+}
+
+impl TurnProgress {
+    fn observe(&mut self, batch: Vec<Observation>, mut used: usize, investigation: bool, refusals: &[Option<String>]) -> bool {
+        let mut polls = Vec::new();
+        let count = batch.len();
+        for (item, refusal) in batch.into_iter().zip(refusals) {
+            if refusal.is_some() { continue; }
+            used += 1;
+            let novel = match item {
+                Observation::Read(path, key) => {
+                    polls.push(key);
+                    self.paths.insert(path) && investigation
+                }
+                Observation::Checklist(key) => { polls.push(key); false }
+                Observation::Tasks { action, states, output, wait } => {
+                    if !wait || !states.iter().any(|(_, status)| status == "running") {
+                        polls.push(format!("tasks:{action}:{states:?}:{output}"));
+                    }
+                    let before = self.states.len();
+                    self.states.extend(states);
+                    !wait && self.states.len() > before
+                }
+                Observation::Edit(versions) => {
+                    use sha2::{Digest, Sha256};
+                    let mut novel = false;
+                    for change in versions {
+                        // Returning to an observed state is not new work. Still
+                        // record all paths of a patch even after one earns credit.
+                        self.edits.insert((change.path.clone(), change.before));
+                        let fresh = self.edits.insert((change.path, change.after));
+                        let empty_create = change.before.is_none()
+                            && change.after == Some(Sha256::digest([]).into());
+                        novel |= fresh && !empty_create;
+                    }
+                    novel
+                }
+                Observation::Other => false,
+            };
+            if novel {
+                // One credit per executed call, not per row returned by a list or patch.
+                self.credit += 1;
+                self.last = used;
+            }
+        }
+        if polls.len() != count || polls.is_empty() {
+            self.idle = 0;
+            self.recent.clear();
+        } else {
+            polls.sort_unstable();
+            // Detect short polling cycles without treating new queries as repetitions.
+            self.idle = if self.recent.contains(&polls) { self.idle + 1 } else { 1 };
+            if self.recent.len() == 4 { self.recent.pop_front(); }
+            self.recent.push_back(polls);
+        }
+        self.idle >= IDLE_BATCHES
+    }
+
+    fn renew(&mut self, used: usize, pending: usize, limit: &mut usize) -> bool {
+        if *limit >= ELASTIC_MAX || used.saturating_add(pending) <= *limit
+            || self.credit < MIN_PROGRESS || used.saturating_sub(self.last) >= FRESH_CALLS
+        {
+            return false;
+        }
+        *limit += MAX_TOOL_CALLS;
+        self.credit = 0;
+        self.last = 0;
+        true
+    }
+}
 pub(crate) const TOOL_BYTES: usize = 32 * 1024;
 
 fn over_budget(history: &[Value], bytes: usize) -> bool {
-    if bytes == 0 {
-        return false;
+    HistoryBudget::default().exceeded(history, bytes)
+}
+
+// The model window is append-only between compactions.
+#[derive(Default)]
+struct HistoryBudget {
+    scanned: usize,
+    units: usize,
+}
+
+impl HistoryBudget {
+    fn exceeded(&mut self, history: &[Value], bytes: usize) -> bool {
+        if bytes == 0 { return false; }
+        if self.units >= bytes { return true; }
+        for message in &history[self.scanned..] {
+            if !self.charge(message, bytes) { return true; }
+            self.scanned += 1;
+        }
+        false
     }
-    let mut units = 0usize;
-    for message in history {
+
+    fn charge(&mut self, message: &Value, bytes: usize) -> bool {
+        let units = &mut self.units;
         let count_str = |text: &str, units: &mut usize| -> bool {
             for c in text.chars() {
                 *units += if c.is_ascii() { 1 } else { 4 };
@@ -55,29 +272,43 @@ fn over_budget(history: &[Value], bytes: usize) -> bool {
             for (k, v) in obj {
                 if matches!(
                     k.as_str(),
-                    "lyon_thinking" | "lyon_thinking_ms" | "lyon_elapsed_ms" | "lyon_interruption"
+                    "lyon_thinking" | "lyon_thinking_ms" | "lyon_elapsed_ms" | "lyon_interruption" | "lyon_native"
                 ) {
                     continue;
                 }
-                if count_str(k, &mut units) || count_str(&v.to_string(), &mut units) {
-                    return true;
+                if count_str(k, units) || count_str(&v.to_string(), units) {
+                    return false;
                 }
             }
-        } else if count_str(&message.to_string(), &mut units) {
-            return true;
+        } else if count_str(&message.to_string(), units) {
+            return false;
         }
+        true
     }
-    false
+}
+
+fn units(history: &[Value]) -> usize {
+    let mut budget = HistoryBudget::default();
+    budget.exceeded(history, usize::MAX);
+    budget.units
+}
+
+fn message_units(message: &Value) -> usize {
+    units(std::slice::from_ref(message))
 }
 
 fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
-    let half = (limit - 5) / 2;
+    const MARKER: &str = "\n…\n";
+    if limit < MARKER.len() {
+        return text[..text.floor_char_boundary(limit)].to_owned();
+    }
+    let half = (limit - MARKER.len()) / 2;
     let head = &text[..text.floor_char_boundary(half)];
     let tail = &text[text.ceil_char_boundary(text.len() - half)..];
-    format!("{head}\n…\n{tail}")
+    format!("{head}{MARKER}{tail}")
 }
 
 fn tool_content(name: &str, result: String) -> String {
@@ -115,7 +346,7 @@ const READ_TOOLS: [&str; 7] = [
     "load_skill",
 ];
 const WRITE_TOOLS: [&str; 4] = ["office_create", "write_file", "edit_file", "apply_patch"];
-const BUDGET_REMIND_NOTE: &str = "[lyon guard] 已用掉一半以上工具调用额度且尚未修改任何文件。立即开始修改：基于已读内容直接调用 edit_file / write_file / apply_patch，不要再读取。";
+const BUDGET_REMIND_NOTE: &str = "[lyon guard] 已用掉一半以上工具调用额度。请聚焦用户要求的改动并为验证留出额度；证据或授权不足时说明阻塞。";
 const LEDGER_LIMIT: usize = 1500;
 
 /// One file the model has read during this turn, with the stamp it had when last read.
@@ -148,7 +379,7 @@ impl ReadLedger {
         entry.stamp = stamp;
         if stamp.is_some() && entry.count >= 3 && !self.changed.contains(&path) {
             Some(format!(
-                "\n[lyon guard] 该文件已读 {} 次、内容未变，请基于已有内容直接修改，不要再重读。",
+                "\n[lyon guard] 该文件已读 {} 次、内容未变，请复用已有内容，只补读缺失部分。",
                 entry.count
             ))
         } else {
@@ -556,6 +787,51 @@ fn shell_is_test(command: &str) -> bool {
     false
 }
 
+// Both guards inspect the direct object, never a later reference to source material.
+fn generation_object(request: &str) -> Option<&str> {
+    static GENERATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:(?:please|can\s+you|could\s+you)\s+|请|帮我|直接|继续)*",
+            r"(?:(?:write|create|make)\s+(?:to\s+)?(?:(?:a|an|the)\s+)?(?:(?:new|simple|basic|small)\s+)*",
+            r"|(?:创建|制作|写入|写个|写一|写)(?:一个|一段|段|个)?)\s*"
+        )).unwrap()
+    });
+    GENERATE.find(request).map(|verb| &request[verb.end()..])
+}
+
+// A verification gate can also mean tests or review. Only steer a clear edit
+// request before the first write; never infer intent from history or tool text.
+fn requests_edit(request: &str) -> bool {
+    // Match the object immediately after the verb, not files mentioned as evidence.
+    static EDIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:(?:please|can\s+you|could\s+you)\s+|请|帮我|继续|直接)*",
+            r"(?:(?:edit|modify|implement|fix|add|refactor|update|redesign|rewrite|change|improve)\s+(?:the\s+)?",
+            r"|(?:修改|编辑|实现|新增|修复|添加|优化|改造|重构|美化|重写)\s*)"
+        )).unwrap()
+    });
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)^(?:file\s+(?:(?:named|called)\s+)?|文件\s*)?[`'"]?(?:[\w./-]+/)?(?:[\w.-]+\.[a-z][a-z0-9]{0,9}|readme|dockerfile)\b"#).unwrap()
+    });
+    static TARGET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:文件|代码|模块|函数|脚本|接口|测试|配置|页面|组件|功能|缺陷|错误|漏洞|(?:files?|code|modules?|functions?|scripts?|api|tests?|config|page|component|feature|bug|error)\b)").unwrap()
+    });
+    static NON_EDIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)只读|仅分析|只解释|不要|不改|别改|禁止|无需|进度|进展|排查|诊断|报告|方案|计划|建议|总结|汇报|[？?]",
+            r"|清单|列表|解释|说明|概述|梳理",
+            r"|\b(read[- ]?only|do not|don['’]t|without|no edits?|diagnose|diagnosis|progress|status|report|plan|explain|explanation|list|overview|review|analysis|summary|update me)\b"
+        )).unwrap()
+    });
+    let direct = if let Some(verb) = EDIT.find(request) {
+        let object = &request[verb.end()..];
+        FILE.is_match(object) || TARGET.is_match(object)
+    } else {
+        generation_object(request).is_some_and(|object| FILE.is_match(object))
+    };
+    direct && !NON_EDIT.is_match(request)
+}
+
 /// Budget stage for the no-write guard: `None` until half the limit is used.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum BudgetStage {
@@ -680,7 +956,7 @@ pub(crate) fn task_event(items: &Value, key: Option<&str>) -> Event {
 pub(crate) fn task_line(task: &Value) -> String {
     let mark = match task["status"].as_str() {
         Some("completed") => "☑",
-        Some("cancelled") => "⊘",
+        Some("cancelled" | "skipped") => "⊘",
         Some("in_progress") => "◐",
         _ => "☐",
     };
@@ -949,10 +1225,28 @@ fn tool_title(name: &str, call: &Call, key: Option<&str>) -> String {
 struct LineStats {
     added: usize,
     removed: usize,
+    deltas: Vec<ChangeDigest>,
+}
+
+// Turn-local identities; missing and empty files are different states.
+#[derive(Clone)]
+struct ChangeDigest {
+    path: String,
+    before: Option<[u8; 32]>,
+    after: Option<[u8; 32]>,
 }
 
 impl LineStats {
     fn record(&mut self, change: &FileChange) {
+        if change.before != change.after {
+            use sha2::{Digest, Sha256};
+            let digest = |bytes: &Vec<u8>| Sha256::digest(bytes).into();
+            self.deltas.push(ChangeDigest {
+                path: change.path.clone(),
+                before: change.before.as_ref().map(digest),
+                after: change.after.as_ref().map(digest),
+            });
+        }
         // Include line terminators so a missing final newline counts as a change.
         fn lines(data: &Option<Vec<u8>>) -> Vec<&[u8]> { data.as_deref().unwrap_or_default()
             .split_inclusive(|&b| b == b'\n').collect() }
@@ -1360,6 +1654,16 @@ struct AgentActivity {
     tools: BTreeMap<String, String>,
 }
 
+// Own the queue entry before the future can be dropped, including before its first poll.
+struct QueuedAgent<'a>(&'a std::sync::Mutex<RunningAgents>);
+
+impl Drop for QueuedAgent<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.queued = state.queued.saturating_sub(1);
+    }
+}
+
 struct RunningAgent<'a> {
     registry: &'a std::sync::Mutex<RunningAgents>,
     stop: Arc<Notify>,
@@ -1407,6 +1711,7 @@ pub struct Engine {
     /// Whether `self.inner.session_policy` should scope session-level permissions to one session.
     use_session_policy: bool,
     effort: crate::Effort,
+    explicit_off: bool,
     thinking: bool,
     isolated_workspace: bool,
     /// A writable subagent's temporary worktree does not carry the parent's local rules.
@@ -1421,6 +1726,9 @@ pub struct Engine {
     status: Option<mpsc::Sender<String>>,
     compact_bytes: usize,
     max_tool_calls: usize,
+    explicit_tool_limit: bool,
+    pub(crate) default_requests: bool,
+    pub(crate) outer_fallback: bool,
     pub(crate) max_read_calls: Option<usize>,
     agents: usize,
     /// `-f` files for the first turn; shared by every clone and drained once.
@@ -1446,6 +1754,7 @@ enum SessionPolicy {
 
 #[derive(Clone, Debug)]
 struct FileDelta {
+    retry_irregular: bool,
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
 }
@@ -1510,6 +1819,7 @@ impl Engine {
             permissions: Permissions::default(),
             use_session_policy: false,
             effort: crate::Effort::None,
+            explicit_off: model.explicit_off,
             thinking: true,
             isolated_workspace: false,
             parent_rule_root: None,
@@ -1522,7 +1832,10 @@ impl Engine {
             status: None,
             compact_bytes: 0,
             agents: 0,
-            max_tool_calls: MAX_TOOL_CALLS,
+            max_tool_calls: DEFAULT_TOOL_CEILING,
+            explicit_tool_limit: false,
+            default_requests: true,
+            outer_fallback: false,
             max_read_calls: None,
             files: Arc::new(std::sync::Mutex::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
@@ -1569,6 +1882,12 @@ impl Engine {
         self.background.drain_session(session).await
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn start_fork_fixture(&self, session: &str, tools: &Tools) -> Result<String> {
+        self.background.call(session, tools, "background_run",
+            r#"{"command":"while [ ! -f resume56 ]; do sleep 0.02; done; echo once >> proof56"}"#).await
+    }
+
     pub(crate) fn clear_tasks(&self, session: &str) {
         for warning in self.background.clear(session) {
             if self.status.is_some() {
@@ -1577,6 +1896,10 @@ impl Engine {
                 eprintln!("[lyon] {warning}");
             }
         }
+        self.clear_session_access(session);
+    }
+
+    pub(crate) fn clear_session_access(&self, session: &str) {
         self.clear_grants(session);
         let mut policy = self.inner.session_policy.lock().unwrap();
         if let Some(SessionPolicy::Active {
@@ -1618,13 +1941,30 @@ impl Engine {
             .store(previous.context_tokens(), Ordering::Relaxed);
     }
 
-    pub(crate) fn inherit_session(&mut self, previous: &Engine, session: Option<&str>) {
-        let Some(session) = session else { return };
+    pub(crate) fn inherit_session(&mut self, previous: &Engine, session: Option<&str>) -> bool {
+        let Some(session) = session.filter(|s| !s.is_empty()) else { return false };
+        fn workspace(engine: &Engine) -> Option<&Tools> {
+            engine.tools.as_ref().or_else(|| engine.local.as_ref().map(|local| &local.root))
+        }
+        let Some((next, old)) = workspace(self).zip(workspace(previous)) else { return false };
+        if next.root_path() != old.root_path() || next.extra_dirs() != old.extra_dirs()
+            || self.inner.store.directory() != previous.inner.store.directory()
+        {
+            return false;
+        }
         self.background = previous.background.clone();
+        if let Some(history) = previous.inner.checkpoints.lock().unwrap().remove(session) {
+            self.inner.checkpoints.lock().unwrap().insert(session.to_owned(), history);
+        }
+        self.prompt_next_shell(previous.inner.prompt_next_shell.load(Ordering::Acquire));
+        if previous.inner.unsandboxed_sessions.lock().unwrap().contains(session) {
+            self.inner.unsandboxed_sessions.lock().unwrap().insert(session.to_owned());
+        }
         let grants = previous.inner.grants.lock().unwrap();
         self.inner.grants.lock().unwrap().extend(
             grants.iter().filter(|(id, _)| id == session).cloned(),
         );
+        true
     }
 
     pub fn with_tools(&self, tools: Tools) -> Self {
@@ -1850,7 +2190,7 @@ impl Engine {
             "remember" | "screenshot" => (permissions.write, "write"),
             "delegate" if Call::parse(args).args["writable"] == true => (permissions.write, "write"),
             "manage_task" if Call::parse(args).text("action") == Some("subagents") => (permissions.read, "read"),
-            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" => (permissions.shell, "shell"),
+            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell"),
             "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
             _ if name.starts_with("mcp__") => (permissions.mcp, name),
             _ => return Ok(Permit::Normal("builtin")),
@@ -1891,7 +2231,8 @@ impl Engine {
             if policy == Some(Level::Deny) || (eligible && slot.is_some() && shell_blocked()) {
                 return Ok(Permit::PolicyDenied);
             }
-            if permissions.autosafe && matches!(name, "shell" | "background_run")
+            if (permissions.autosafe || crate::permissions::global_auto())
+                && matches!(name, "shell" | "background_run")
                 && let Some(command) = Call::parse(args).text("command")
                 && let Some(hit) = crate::permissions::autosafe::evaluate_danger(command)
             {
@@ -2063,6 +2404,7 @@ impl Engine {
     }
 
     pub(crate) fn scheduled(mut self, policy: crate::scheduler::Policy) -> Self {
+        self.default_requests = false;
         self.policy = policy;
         self.requests = crate::scheduler::Gate::new(policy);
         self.providers = Arc::default();
@@ -2079,10 +2421,17 @@ impl Engine {
     /// `execution`, which `/mode` and the Tab switch change.
     pub(crate) fn options(mut self, settings: &crate::Settings) -> Self {
         self.accept_edits = settings.execution == crate::Execution::AcceptEdits;
-        let permissions = crate::execution_policy(settings.permissions, settings.execution);
+        let cap = settings.agent.as_ref().and_then(|agent| agent.permissions.as_ref());
+        let mut permissions = crate::execution_policy(settings.permissions, settings.execution);
+        if let Some(cap) = cap {
+            permissions = permissions.cap(cap);
+        }
         if settings.session_policy {
-            let base = crate::permissions::load(&settings.root, &settings.permission_cli)
+            let mut base = crate::permissions::load(&settings.root, &settings.permission_cli)
                 .unwrap_or(self.permissions);
+            if let Some(cap) = cap {
+                base = base.cap(cap);
+            }
             *self.inner.session_policy.lock().unwrap() = Some(SessionPolicy::Active {
                 session: None,
                 override_permissions: permissions,
@@ -2095,6 +2444,7 @@ impl Engine {
             self.set_permissions(permissions);
         }
         self.effort = settings.effort;
+        self.explicit_off = settings.model.explicit_off;
         self.thinking = settings.thinking;
         self.agents = settings.agents;
         self
@@ -2117,11 +2467,12 @@ impl Engine {
     /// of its one turn this way, and the session's own engine keeps its effort.
     pub fn effort(mut self, effort: crate::Effort) -> Self {
         self.effort = effort;
+        self.explicit_off = effort == crate::Effort::None;
         self
     }
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
-        let mut messages = vec![self.user_message(prompt, &[]).0];
+        let mut messages = vec![self.user_message(prompt, &[], None).0];
         self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
             .await
     }
@@ -2147,11 +2498,11 @@ impl Engine {
     /// The user message for the model and the lighter text that is stored for it. The
     /// prompt alone, with its attachments: the workspace notes are never added here, so
     /// a new session sees nothing of the earlier ones unless the user asks for it.
-    fn user_message(&self, prompt: &str, files: &[String]) -> (Value, String) {
+    fn user_message(&self, prompt: &str, files: &[String], session: Option<&str>) -> (Value, String) {
         match &self.local {
             None => (json!({"role":"user","content":prompt}), prompt.to_owned()),
             Some(local) => {
-                let (content, stored) = crate::context::compose(&local.root, prompt, files);
+                let (content, stored) = crate::context::compose_permitted(&local.root, prompt, files, self.effective_permissions(session).read == Level::Allow);
                 (json!({"role":"user","content":content}), stored)
             }
         }
@@ -2169,8 +2520,8 @@ impl Engine {
     fn track_agent(&self, title: &str, role: &str, model: &str) -> Option<RunningAgent<'_>> {
         let registry = self.running_agents.as_deref()?;
         let mut agents = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = agents.next_id;
         agents.next_id += 1;
+        let id = agents.next_id;
         let stop = Arc::new(Notify::new());
         agents.titles.insert(
             id,
@@ -2235,14 +2586,34 @@ impl Engine {
         self
     }
 
+    fn elastic_parent(&self) -> bool {
+        !self.explicit_tool_limit && self.max_tool_calls == MAX_TOOL_CALLS
+            && self.agent.is_none() && self.child_budget.is_none()
+    }
+
     pub fn with_max_tool_calls(mut self, limit: usize) -> Self {
+        self.explicit_tool_limit = true;
         self.max_tool_calls = limit.clamp(1, 2000);
         self
+    }
+
+    /// The current per-turn tool-call limit, without changing it.
+    pub(crate) fn max_tool_calls(&self) -> usize {
+        self.max_tool_calls
     }
 
     pub fn with_status(mut self, tx: mpsc::Sender<String>) -> Self {
         self.status = Some(tx);
         self
+    }
+
+    // History units approximate quarter tokens. Leave room for tools and output,
+    // respecting a smaller user threshold and the explicit zero opt-out.
+    fn compact_limit(&self) -> usize {
+        let window = self.routed.as_deref().unwrap_or(&self.inner.model).context_window();
+        if window == 0 { return self.compact_bytes.min(262144); }
+        let safe = usize::try_from(window.saturating_mul(28) / 10).unwrap_or(usize::MAX);
+        self.compact_bytes.min(safe)
     }
 
     pub fn configured(mut self, compact_bytes: usize, agents: usize) -> Self {
@@ -2297,8 +2668,7 @@ impl Engine {
     /// Stores every message the turn has finished so far, so a killed or cancelled
     /// process keeps the tool results it already paid for.
     async fn checkpoint(&self, id: &str, write: &mut TurnWrite, messages: &[Value]) -> Result<()> {
-        let mut batch = write.head.clone();
-        batch.extend_from_slice(&messages[write.persisted..]);
+        let mut batch = write.batch(messages);
         crate::context::scrub_images(&mut batch, &write.images);
         write.inflight = Some(messages.len());
         self.inner
@@ -2326,7 +2696,13 @@ impl Engine {
         tx: Events,
     ) -> Result<(String, &'static str, Option<&'static str>)> {
         let mut run = self.clone();
-        run.budget = Some(crate::scheduler::Budget(self.policy, Arc::default()));
+        // Keep the original policy for shared consumers. Only the parent model can
+        // earn additional requests, and its reservations use this same Spend.
+        let mut policy = self.policy;
+        if self.default_requests {
+            policy.requests = policy.requests.max(turn_steps(self.max_tool_calls));
+        }
+        run.budget = Some(crate::scheduler::Budget(policy, Arc::default()));
         run.run_turn(id, prompt, tx).await
     }
 
@@ -2355,8 +2731,11 @@ impl Engine {
                         return Err(format!("user_prompt_submit hook blocked: {reason}").into());
                     }
                 }
+                // Task reminders are derived from the original transcript, not the
+                // summarizer's interpretation of it or a partial recent window.
+                let open = crate::context::open_tasks(&latest_tasks(&messages).unwrap_or(Value::Null));
                 let mut compacted = false;
-                if over_budget(&messages, self.compact_bytes) {
+                if over_budget(&messages, self.compact_limit()) {
                     compacted = true;
                     let payload = json!({"session_id": id, "message_count": messages.len(), "auto": true}).to_string();
                     let _ = self.hooks.run(HookEvent::PreCompact, "*", &payload, self.inner.model.key.as_deref()).await;
@@ -2372,8 +2751,9 @@ impl Engine {
                         }
                     };
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
+                    let free = self.compact_limit().saturating_sub(message_units(&summary));
                     messages = vec![summary];
-                    start = 0;
+                    messages.extend(recent_context(&snapshot_for_fallback, free / 2));
                 }
                 let user = messages.len();
                 // A review leaves pending -f files for the next ordinary prompt.
@@ -2382,19 +2762,20 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                let (content, stored) = self.user_message(prompt, &files);
-                // An unfinished checklist from an earlier turn travels with the new message:
-                // the model reconciles it first instead of leaving it stale (or never using it).
-                let open = crate::context::open_tasks(&latest_tasks(&messages).unwrap_or(serde_json::Value::Null));
+                let (content, stored) = self.user_message(prompt, &files, Some(id));
+                // Remind the model about open tasks without storing the reminder as user wording.
                 let (content, stored) = crate::context::with_task_reminder(content, stored, &open);
                 let images = crate::context::image_urls(&content);
                 messages.push(content);
                 // The prompt is stored in its light form from the first checkpoint on.
-                let mut head = messages[start..user].to_vec();
+                // The replay tail is model-only. Never append already committed calls again.
+                let mut head = if compacted { vec![messages[0].clone()] } else { messages[start..user].to_vec() };
                 let mut light = messages[user].clone();
                 light["content"] = json!(stored);
+                light["lyon_user_turn"] = json!(true);
                 head.push(light);
                 let write = TurnWrite {
+                    failed_delegates: Default::default(),
                     request: prompt.to_owned(),
                     verdict: "UNVERIFIED",
                     stop_reason: None,
@@ -2414,9 +2795,22 @@ impl Engine {
         let Some((_guard, mut write, user, compacted)) = turn else {
             return result.map(|_| (String::new(), "UNVERIFIED", None));
         };
+        if result.is_ok() && !write.failed_delegates.0.is_empty() {
+            write.stop_reason.get_or_insert("delegate_failed");
+            write.verdict = "FAILED";
+        }
         // Cancellation may win right after the last model reply.
         if !self.begin_save()? {
             result = Err("已取消".into());
+        }
+        if let Some(len) = write.inflight.take() {
+            // The checkpoint that was running when the turn stopped may have landed after it.
+            let (fresh, _) = self.inner.store.snapshot(id).await?;
+            if fresh.count == write.revision.count + write.head.len() + (len - write.persisted) {
+                write.revision = fresh;
+                write.persisted = len;
+                write.head.clear();
+            }
         }
         if let Err(ref err) = result {
             let err_text = err.to_string();
@@ -2427,7 +2821,7 @@ impl Engine {
                 || lower.contains("upstream")
                 || lower.contains("timed out")
                 || lower.contains("connection");
-            finish_interrupted(&mut messages, user, is_model_err.then_some(err_text.as_str()));
+            finish_interrupted(&mut messages, user, write.persisted, is_model_err.then_some(err_text.as_str()));
             if messages.len() > user + 1 {
                 messages.last_mut().unwrap()["lyon_interruption"] = json!(match err_text.as_str() {
                     "已取消" => "cancelled",
@@ -2439,22 +2833,19 @@ impl Engine {
                 });
             }
             if messages.len() == user + 1 {
-                // Nothing of the model arrived: the user's prompt stays in the history
-                // with a marker saying why the turn stopped, so a reopened session keeps
-                // the request it never saw answered. A cancelled turn before any reply
-                // leaves `[已取消]`, after an auto-compaction as well; a failed request
-                // names the failure, unless it followed one, in which case the session
-                // stays as it was.
+                // Keep the unanswered prompt and its interruption marker even if the
+                // request used a private summary instead of the original history.
                 let marker = if err_text == "已取消" {
                     json!({
                         "role": "assistant",
                         "content": "[已取消]",
                         "lyon_interruption": "cancelled"
                     })
-                } else if !compacted && is_model_err {
+                } else if is_model_err {
                     json!({
                         "role": "assistant",
-                        "content": format!("[请求失败：{err_text}]")
+                        "content": format!("[请求失败：{err_text}]"),
+                        "lyon_interruption": "request_failed"
                     })
                 } else {
                     self.discard_turn_checkpoint(id);
@@ -2471,17 +2862,7 @@ impl Engine {
         }
         messages.last_mut().unwrap()["lyon_elapsed_ms"] = json!(started.elapsed().as_millis());
         crate::context::scrub_images(&mut messages[user + 1..], &write.images);
-        if let Some(len) = write.inflight.take() {
-            // The checkpoint that was running when the turn stopped may have landed after it.
-            let (fresh, _) = self.inner.store.snapshot(id).await?;
-            if fresh.count == write.revision.count + write.head.len() + (len - write.persisted) {
-                write.revision = fresh;
-                write.persisted = len;
-                write.head.clear();
-            }
-        }
-        let mut rest = std::mem::take(&mut write.head);
-        rest.extend_from_slice(&messages[write.persisted.min(messages.len())..]);
+        let rest = write.batch(&messages);
         self.inner.store.save(id, write.revision, &rest).await?;
         self.commit_turn_checkpoint(id);
         let stop_payload = json!({
@@ -2500,13 +2881,22 @@ impl Engine {
                 self.inner.model.key.as_deref(),
             )
             .await;
-        // Keep the facts of the final report in the workspace notes, however the turn
-        // ended (finished, out of tool calls or interrupted); nothing came of a turn
-        // without one. The file is the user's record; no prompt is built from it.
-        if let Some(local) = &self.local {
-            let last = messages.last().unwrap();
-            if let Some(text) = last["content"].as_str().filter(|_| last["role"] == "assistant") {
-                crate::context::save_notes(local.root.root_path(), id, text);
+        // Workspace notes are a write, even though they run after the turn.
+        // Never ask implicitly or bypass a stricter project/session policy.
+        if result.is_ok() && write.stop_reason.is_none() && crate::context::notes_on()
+            && let Some(local) = &self.local
+        {
+            let policy = self.effective_permissions(Some(id));
+            let root = local.root.root_path();
+            let args = r#"{"path":".lyon/notes.md"}"#;
+            if policy.mode != Mode::Plan && policy.write == Level::Allow
+                && policy.effective_sandbox() != crate::sandbox::SandboxPolicy::ReadOnly
+                && matches!(rules::Call::new("write_file", args, rules::target("write_file", args))
+                    .resolve(Some(root)), Ok(None | Some(Level::Allow)))
+                && let Some(last) = messages.last().filter(|m| m["role"] == "assistant")
+                && let Some(text) = last["content"].as_str()
+            {
+                crate::context::save_notes(root, id, text);
             }
         }
         result?;
@@ -2591,7 +2981,7 @@ impl Engine {
         let mut definitions = tools.as_ref().map_or_else(Vec::new, Tools::definitions);
         retain_tools(&mut definitions, permits(levels.read, ask), &READ_TOOLS);
         retain_tools(&mut definitions, edits, &WRITE_TOOLS);
-        retain_tools(&mut definitions, shell, &["shell", "desktop_windows", "desktop_observe", "desktop_act"]);
+        retain_tools(&mut definitions, shell, &["shell", "desktop_windows", "desktop_observe", "desktop_act", "desktop_reflex"]);
         retain_tools(&mut definitions, web, &["web_fetch", "web_search", "browser"]);
         if detached || plan {
             definitions.retain(|definition| {
@@ -2607,7 +2997,7 @@ impl Engine {
         }
         if !detached {
             if shell && !plan {
-                definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
+                definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id. On Linux, new sessions (setsid) are blocked; use foreground shell for commands needing one. EPERM alone does not indicate a read-only filesystem.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
                 definitions.push(delegation::manage_task_definition(true));
             } else if permits(levels.read, ask) && (self.agents > 0 || subagent_record::list(self.inner.store.directory(), session.unwrap_or_default()).is_ok_and(|entries| !entries.is_empty())) {
                 definitions.push(delegation::manage_task_definition(false));
@@ -2717,6 +3107,8 @@ impl Engine {
         let unknown_operations = std::sync::Mutex::new(HashSet::new());
         let mut model = self.model();
         model.effort = self.effort;
+        model.explicit_off = self.agent.as_ref().and_then(|agent| agent.effort)
+            .map_or(self.explicit_off, |effort| effort == crate::Effort::None);
         model.cache_key = self.prompt_cache_key(session);
         if let Some(local) = &self.local {
             let cache_key = session.map(|sid| {
@@ -2791,8 +3183,15 @@ impl Engine {
         let mut inspected = InspectedImages::default();
         let user = messages.len() - 1;
         let request = turn.as_ref().map(|(_, w)| w.request.clone()).unwrap_or_default();
+        let can_act = !plan && !detached && (edits || shell);
+        let edit_requested = can_act && requests_edit(&request);
+        // A note for the next model request alone: never a user turn in the store.
+        let mut budget_hint: Option<String> = None;
         let mut check = if plan || detached { None } else { self.verification.start(&request) };
         let defer_body = check.is_some();
+        if defer_body && parent.is_none() {
+            tx.send(Event::Checking).await?;
+        }
         if let Some((_, write)) = &mut turn {
             write.defer_body = defer_body;
         }
@@ -2820,15 +3219,23 @@ impl Engine {
             }
         }
         let mut window: Option<Vec<Value>> = None;
+        let mut history_budget = HistoryBudget::default();
+        let mut spill_checked = 0;
         let mut latest = user + 1;
         let mut fallback_summary_index = None;
         let mut call_repeats: HashMap<(String, String), usize> = HashMap::new();
+        let mut stall_window: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        let mut stall_count = 0usize;
+        let primary_model = model.clone();
+        let mut fallback_queue: Option<Vec<crate::model::Model>> = None;
+        let mut quota_waited = Duration::ZERO;
         let mut consecutive_errors: usize = 0;
         let mut tasks_incomplete = false;
         let mut wrote_code = false;
         let mut reviewed_edits = false;
         let mut failed_checks = HashSet::new();
         let mut reminded = HashSet::new();
+        let mut ran_tool = false;
         let mut edit_ledger = EditLedger::default();
         let scratch = SessionScratch::start(
             self.tools.as_ref().map(|tools| tools.root_path().to_path_buf()),
@@ -2848,15 +3255,20 @@ impl Engine {
         let ledger = std::sync::Mutex::new(ReadLedger::default());
         let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
-        let max_steps = turn_steps(self.max_tool_calls);
+        let elastic = !detached && parent.is_none() && self.elastic_parent();
+        let mut evidence = TurnProgress::default();
+        let mut tool_limit = self.child_budget.as_ref().map_or(self.max_tool_calls, |b| b.session_limit).max(1);
+        let max_steps = if elastic { ELASTIC_STEPS } else { turn_steps(self.max_tool_calls) };
+        let mut stalled = false;
         for step in 0..max_steps {
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
-                    || messages.iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|text| text.contains("\"spilled\":true"))))
+                    || messages[spill_checked..].iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|text| text.contains("\"spilled\":true"))))
             {
                 definitions.push(read_output_definition());
             }
+            spill_checked = messages.len();
             {
                 let drained: Vec<Value> = pending_mcp_defs.lock().unwrap().drain(..).collect();
                 if !drained.is_empty() {
@@ -2879,7 +3291,9 @@ impl Engine {
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
             let history = window.as_deref().unwrap_or(messages);
-            if step >= 2 && over_budget(history, self.compact_bytes) {
+            if step >= 2 && history_budget.exceeded(history, self.compact_limit()) {
+                history_budget = HistoryBudget::default();
+                let had_window = window.is_some();
                 let tail = messages.len() - latest;
                 let mut older = match window.take() {
                     Some(mut previous) => {
@@ -2924,9 +3338,38 @@ impl Engine {
                     content.push_str("\n\n");
                     content.push_str(&ledger_text);
                 }
-                shortened.push(summary);
-                if fallback_summary_index.is_none() {
+                if fallback_summary_index.is_some() {
+                    // Clipping shortened tool output but kept every message, so a long turn
+                    // stayed over its budget and compacted again at every step, growing until
+                    // the provider refused the request. The transcript summary stands for the
+                    // older groups: keep the prompts, the request and the newest whole groups.
+                    // The request already rides in `shortened` (after the prompts of a system
+                    // window, or the earlier summary of a summarizer window).
+                    let request_at = if had_window {
+                        shortened
+                            .iter()
+                            .take_while(|m| m["role"] == "system")
+                            .count()
+                    } else {
+                        user
+                    };
+                    let free = self
+                        .compact_limit()
+                        .saturating_sub(message_units(&summary) + units(&messages[latest..]));
+                    shortened = fallback_window(&shortened, request_at, free);
+                    fallback_summary_index = Some(shortened.len());
+                }
+                if fallback_summary_index.is_some() {
+                    // Native projection preserves this boundary as a developer note.
+                    shortened.push(summary);
+                } else {
+                    let free = self.compact_limit().saturating_sub(
+                        units(&shortened) + message_units(&summary) + message_units(&messages[user])
+                            + units(&messages[latest..]),
+                    );
+                    shortened.push(summary);
                     shortened.push(messages[user].clone());
+                    shortened.extend(recent_context(&messages[user + 1..latest], free / 2));
                 }
                 shortened.extend_from_slice(&messages[latest..]);
                 window = Some(shortened);
@@ -2969,6 +3412,7 @@ impl Engine {
                                 tally_task
                                     .reasoning_chars
                                     .fetch_add(text.len(), Ordering::Relaxed);
+                                if defer_body { continue; }
                                 if thought.len() < THINKING_LIMIT {
                                     let room = THINKING_LIMIT - thought.len();
                                     let slice = if text.len() <= room {
@@ -3009,15 +3453,22 @@ impl Engine {
                     None
                 };
                 reviewed_edits |= review.is_some();
+                let hint = match (review, budget_hint.take()) {
+                    (Some(review), Some(note)) => Some(format!("{review}\n{note}")),
+                    (review, note) => review.or(note),
+                };
                 let plain_chat = !self.structured_tasks && self.tools.is_none() && self.status.is_none()
                     && definitions.iter().all(|d| matches!(d["function"]["name"].as_str(), Some("read_tasks" | "update_tasks")))
                     && step == 0 && !request.contains("update_tasks") && request.lines().count() < 3
                     && latest_tasks(messages).is_none();
-                let mut request = Box::pin(model.complete_with_hint(
+                // The compacted window is the request; the whole transcript only
+                // reserves the call ids its completed exchanges still hold.
+                let mut request = Box::pin(model.complete_with_transcript(
                     effective_history,
+                    messages,
                     if plain_chat { &[] } else { &definitions },
                     &tee_tx,
-                    review,
+                    hint,
                 ));
                 // A step that only reasons for longer than LYON_MAX_THINK_SECS is
                 // cancelled; once body text has started it is left alone.
@@ -3058,7 +3509,7 @@ impl Engine {
                             partial["lyon_thinking_ms"] = json!(captured_thinking_ms);
                         }
                         messages.push(partial.clone());
-                        let nudge = json!({"role": "user", "content": THINK_NUDGE});
+                        let nudge = synthetic_prompt(THINK_NUDGE);
                         messages.push(nudge.clone());
                         if let Some(window) = &mut window {
                             window.push(partial);
@@ -3068,7 +3519,49 @@ impl Engine {
                         think_retry = true;
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        let text = error.to_string();
+                        let Some(switch) = crate::model::switchable(&text) else { return Err(error) };
+                        if self.outer_fallback { return Err(error); }
+                        let queue = fallback_queue.get_or_insert_with(|| fallback_chain(&primary_model));
+                        if let Some(index) = queue.iter().position(|m| m.name != model.name || m.profile != model.profile) {
+                            let mut next = queue.remove(index);
+                            self.bind_limits(&mut next);
+                            next.project.clone_from(&model.project);
+                            next.cache_key.clone_from(&model.cache_key);
+                            next.progress = model.progress;
+                            next.plan = model.plan;
+                            next.effort = model.effort;
+                            next.explicit_off = model.explicit_off;
+                            let why = if switch == crate::model::Switch::Quota { "配额不可用" } else { "暂不可用" };
+                            let line = format!("模型 {} {why}，本回合内自动切换到 {} 继续", model.name, next.name);
+                            self.notice(&line);
+                            crate::log::info("model_fallback", json!({"from": model.name, "to": next.name, "reason": why}));
+                            model = next;
+                            continue;
+                        }
+                        // A refused connection is not a depleted account. Only automated
+                        // chains or an explicit opt-in should wait after transient failures.
+                        if std::env::var("LYON_MAX_RETRIES").is_ok_and(|v| v.trim() == "0")
+                            || (std::env::var_os("LYON_QUOTA_WAIT_MINS").is_none()
+                                && switch == crate::model::Switch::Unavailable && model.origin() == primary_model.origin() && model.name == primary_model.name)
+                        { return Err(error); }
+                        let limit = quota_wait_limit(std::env::var("LYON_QUOTA_WAIT_MINS").ok().as_deref());
+                        if quota_waited >= limit {
+                            return Err(error);
+                        }
+                        let pause = probe_wait(limit, quota_waited);
+                        self.notice(&format!(
+                            "所有可用模型暂不可用（{}），{} 秒后自动重试；已等待 {} 分钟，最多 {} 分钟",
+                            clip(&text, 120), pause.as_secs(), quota_waited.as_secs() / 60, limit.as_secs() / 60
+                        ));
+                        crate::log::info("model_quota_wait", json!({"model": model.name, "seconds": pause.as_secs()}));
+                        tokio::time::sleep(pause).await;
+                        quota_waited += pause;
+                        model = primary_model.clone();
+                        fallback_queue = None;
+                        continue;
+                    }
                 };
                 if parent.is_none() && (used.prompt > 0 || used.completion > 0 || used.total > 0) {
                     let prefix_hash = short_prefix_hash(&model.project);
@@ -3100,6 +3593,7 @@ impl Engine {
                 think_retry = false;
                 model.effort = turn_effort;
             }
+            let invalid = repair_tool_calls(&mut assistant, &call_ids, step);
             let calls = tool_calls(&assistant)?;
             if calls.is_empty() {
                 let empty_reply = assistant["content"]
@@ -3107,9 +3601,12 @@ impl Engine {
                     .unwrap_or("")
                     .trim()
                     .is_empty();
+                if empty_reply && (!ran_tool || plan || !reminded.insert("empty")) {
+                    return Err("empty model response".into());
+                }
                 let mut assessment = None;
                 if let Some(gate) = &mut check {
-                    let remaining = self.max_tool_calls.saturating_sub(charged);
+                    let remaining = tool_limit.saturating_sub(charged);
                     let review = self.review_check(gate, &request, tx).await;
                     let retry = step + 2 < max_steps && gate.retry(remaining);
                     if step + 1 < max_steps && (retry || review.is_some()) {
@@ -3130,10 +3627,10 @@ impl Engine {
                 } else if check.is_some() {
                     assessment.as_deref()
                 } else if step + 2 < max_steps && !plan {
-                    if empty_reply && reminded.insert("empty") {
-                        Some("工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。")
+                    if empty_reply {
+                        Some(EMPTY_REPLY_NUDGE)
                     } else if tasks_incomplete && reminded.insert("tasks") {
-                        Some("你的任务清单（update_tasks）中仍有 pending 或 in_progress 未完成项。请完成剩余项并调用 update_tasks 全部标记为 completed，或明确说明阻塞原因后再结束。")
+                        Some("[Lyon supervisor: checklist; not a user request] 你的任务清单（update_tasks）中仍有 pending 或 in_progress 未完成项。请完成剩余项并调用 update_tasks 全部标记为 completed，或明确说明阻塞原因后再结束。")
                     } else if wrote_code && !failed_checks.is_empty() && reminded.insert("checks") {
                         Some("你在本轮修改了代码，但仍有失败的 Shell 命令未通过复验。请修复后重新运行验证确认通过；如果确实无法修复，请在答复中明确说明失败根因与当前状态后再结束。")
                     } else {
@@ -3143,17 +3640,26 @@ impl Engine {
                     None
                 };
                 if let Some(prompt_nudge) = nudge {
+                    if empty_reply {
+                        // A reply rejected for being blank never enters the transcript.
+                        // Its reminder is for the next request alone.
+                        budget_hint = Some(prompt_nudge.to_owned());
+                        continue;
+                    }
                     if defer_body {
                         filter_verification_body(&mut assistant, false);
                     }
                     messages.push(assistant);
-                    let reminder = json!({"role": "user", "content": prompt_nudge});
+                    let reminder = synthetic_prompt(&prompt_nudge);
                     messages.push(reminder.clone());
                     if let Some(window) = &mut window {
                         window.push(messages[messages.len() - 2].clone());
                         window.push(reminder);
                     }
                     continue;
+                }
+                if empty_reply {
+                    return Err("empty model response".into());
                 }
                 if let Some(gate) = &check {
                     if let Some((_, write)) = &mut turn {
@@ -3167,28 +3673,46 @@ impl Engine {
                 messages.push(assistant);
                 return Ok(());
             }
-            let tool_limit = self.child_budget.as_ref().map_or(self.max_tool_calls, |b| b.session_limit).max(1);
-            if calls.len() > tool_limit.max(MAX_TOOL_CALLS) {
-                return Err("tool call limit exceeded".into());
-            }
+            let relaxed = !self.explicit_tool_limit && tool_limit >= DEFAULT_TOOL_CEILING;
             let mut pending = Vec::with_capacity(calls.len());
-            for call in calls {
-                let id = call["id"].as_str().filter(|id| !id.trim().is_empty()).ok_or("missing tool call ID")?;
-                if !call_ids.insert(id.to_owned()) || call["type"] != "function" {
-                    return Err("invalid or repeated tool call".into());
-                }
-                let name = call["function"]["name"].as_str().ok_or("missing tool name")?;
-                let args = call["function"]["arguments"].as_str().ok_or("missing tool arguments")?;
-                if !definitions.iter().any(|definition| definition["function"]["name"] == name)
+            // A malformed or unknown call becomes an error result the model can correct,
+            // never a dead turn (calls were made well-formed by `repair_tool_calls`).
+            let mut preset: Vec<Option<String>> = Vec::with_capacity(calls.len());
+            for (index, call) in calls.iter().enumerate() {
+                let id = call["id"].as_str().unwrap_or_default();
+                call_ids.insert(id.to_owned());
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                let args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                let error = if calls.len() > MAX_TOOL_CALLS {
+                    Some(format!("tool call limit exceeded: at most {MAX_TOOL_CALLS} per batch; no calls executed. Split the batch."))
+                } else if let Some(reason) = invalid.get(&index) {
+                    Some(format!("tool error: {reason}; not executed. Retry with a unique ID."))
+                } else if name == "lyon_missing_tool_id" {
+                    Some("tool error: missing tool call ID; not executed. Retry with a unique ID.".to_owned())
+                } else if name == "lyon_invalid_arguments" {
+                    Some("tool error: invalid tool arguments; not executed. Retry with a JSON object.".to_owned())
+                } else if !definitions.iter().any(|definition| definition["function"]["name"] == name)
                     || (name == "manage_task" && (!shell || plan) && Call::parse(args).text("action") != Some("subagents"))
                 {
-                    return Err("model requested an unadvertised tool".into());
-                }
+                    // An unavailable permission class is not an unknown tool typo.
+                    if READ_TOOLS.contains(&name) || WRITE_TOOLS.contains(&name) || name.starts_with("mcp__")
+                        || matches!(name, "shell" | "background_run" | "manage_task" | "remember" | "recall_memory"
+                            | "web_fetch" | "web_search" | "browser" | "ask_question" | "delegate" | "swarm"
+                            | "screenshot" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_reflex")
+                    {
+                        return Err("model requested an unadvertised tool".into());
+                    }
+                    let available: Vec<&str> = definitions.iter().filter_map(|d| d["function"]["name"].as_str()).collect();
+                    Some(format!("tool error: tool `{name}` is not available in this turn; not executed. Available tools: {}", available.join(", ")))
+                } else {
+                    None
+                };
+                preset.push(error);
                 pending.push((id.to_owned(), name.to_owned(), args.to_owned()));
             }
-            let can_act = !plan && !detached && (edits || shell);
-            let guard_on = can_act && !wrote_code;
-            let reserve = check.as_ref().map_or(RESERVE_CALLS, |g| g.reserve(tool_limit).max(RESERVE_CALLS));
+            let guard_on = edit_requested && !wrote_code;
+            let reserve_edits = can_act && (edit_requested || wrote_code);
+            let reserve;
             let used_before;
             // IDs include refusals for replay protection. Only admitted calls spend execution slots.
             let mut needs_check = wrote_code && check.as_ref().is_some_and(|g| g.needs_code_check());
@@ -3201,28 +3725,47 @@ impl Engine {
                 read_calls = spend.reads;
             }
             used_before = charged;
-            for (_, name, args) in &pending {
-                if charged >= tool_limit
+            // Renew from checkpointed results only, under the same lock as batch admission.
+            if elastic && !guard_on && evidence.renew(charged, pending.len(), &mut tool_limit) {
+                reminded.remove("reserve");
+                if self.default_requests && let Some(budget) = &mut model.budget {
+                    let allowance = tool_limit + MAX_GUARD_REFUSALS + 4;
+                    budget.0.requests = budget.0.requests.max(allowance);
+                }
+            }
+            reserve = check.as_ref().map_or(RESERVE_CALLS, |g| g.reserve(tool_limit).max(RESERVE_CALLS));
+            for (index, (_, name, args)) in pending.iter().enumerate() {
+                if let Some(error) = &preset[index] {
+                    refusals.push(Some(error.clone()));
+                    continue;
+                }
+                // Bookkeeping and waiting are free: they never end or shorten a turn.
+                let free = bookkeeping_call(name, args);
+                if !free && (charged >= tool_limit
                     || guarded > MAX_GUARD_REFUSALS
-                    || child_budget.is_some_and(|budget| budget.exhausted(charged - used_before))
+                    || child_budget.is_some_and(|budget| budget.exhausted(charged - used_before)))
                 {
                     break;
                 }
                 let read = is_read_only_tool(name, args);
                 let verifying = check.as_ref().is_some_and(|g| g.verification_call(name, args));
+                let control = name == "read_tasks"
+                    || (name == "manage_task" && Call::parse(args).text("action") == Some("subagents"));
                 let left = tool_limit - charged;
                 let refusal = if read && self.max_read_calls.is_some_and(|limit| read_calls >= limit) {
-                    Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请直接生成文件、运行验证或总结。"))
-                } else if !verifying && read && guard_on && budget_stage(charged, tool_limit) == Some(BudgetStage::Block) {
-                    Some(format!("[lyon guard] 已用 {charged}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。请立即写入或验证，首次写入后恢复读取。"))
-                } else if !verifying && can_act && tool_limit >= 4 && left <= reserve && (read || reserve_refuses(name)) {
+                    Some(format!("[lyon guard] 已达 --max-read-calls {read_calls}，请基于已有证据总结并说明限制。"))
+                } else if !relaxed && !verifying && read && !control && guard_on && budget_stage(charged, tool_limit) == Some(BudgetStage::Block) {
+                    Some(format!("[lyon guard] 已用 {charged}/{tool_limit} 次工具调用且尚未修改任何文件，只读调用已暂停、不会执行。仅执行已授权的改动或验证，否则说明阻塞。"))
+                } else if !relaxed && !verifying && !control && reserve_edits && tool_limit >= 4 && left <= reserve && (read || reserve_refuses(name)) {
                     Some(format!("[lyon guard] 收尾预留：最后 {reserve} 次仅允许写入、验证或清理。请完成后总结。"))
-                } else if !verifying && shell && can_act && tool_limit >= 4 && left == 1 && needs_check
+                } else if !relaxed && !verifying && shell && can_act && tool_limit >= 4 && left == 1 && needs_check
                     && name != "manage_task" {
                     Some("[lyon guard] 最后一次已为代码验证预留，请运行测试或构建。".to_owned())
                 } else {
-                    charged += 1;
-                    read_calls += usize::from(read);
+                    if !free {
+                        charged += 1;
+                        read_calls += usize::from(read);
+                    }
                     needs_check |= WRITE_TOOLS.contains(&name.as_str()) && check.as_ref().is_some_and(|g| g.is_code());
                     None
                 };
@@ -3254,22 +3797,18 @@ impl Engine {
                 let cleanup = scratch.finish(tools.as_ref().and_then(Tools::session_tmp));
                 if let Some(gate) = &mut check {
                     if let Some(review) = self.review_check(gate, &request, tx).await {
-                        messages.push(json!({"role":"user", "content":review}));
+                        messages.push(synthetic_prompt(&review));
                     }
                 }
-                let wrap_prompt = json!({
-                    "role": "user",
-                    "content": format!(
-                        "本批超过工具调用上限或拦截上限（{reason}，已执行预算 {used_before}/{tool_limit}），整批未执行。请停止调用工具，总结落盘文件、验证结果及未完成项。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
-                    )
-                });
-                messages.push(wrap_prompt);
+                let wrap_prompt = format!(
+                    "本批超过工具调用上限或拦截上限（{reason}，已执行预算 {used_before}/{tool_limit}），整批未执行。请停止调用工具，按原任务总结已有证据、结果及未完成项。{ledger_report}如需继续，可运行 `lyon -c -p \"继续\"` 续跑。"
+                );
                 let wrap_history = prune_stale_tool_outputs_if_large(&messages);
                 let wrap_eff = wrap_history.as_deref().unwrap_or(&messages);
                 let wrap = if defer_body {
-                    verified_wrap_up(&model, wrap_eff, tx).await
+                    verified_wrap_up(&model, wrap_eff, tx, wrap_prompt).await
                 } else {
-                    model.complete_with_hint(wrap_eff, &[], tx, None).await
+                    model.complete_with_hint(wrap_eff, &[], tx, Some(wrap_prompt)).await
                 };
                 let mut wrap_msg = match wrap {
                     Ok((reply, used)) => {
@@ -3314,21 +3853,21 @@ impl Engine {
             if batch_has_edit {
                 seen_read_calls.clear();
                 consecutive_read_calls = 0;
-            } else if !plan && self.tools.as_ref().is_some_and(Tools::can_write) {
+            } else if edit_requested {
                 for (_, n, a) in &pending {
                     if is_read_only_tool(n, a) && !check.as_ref().is_some_and(|g| g.verification_call(n, a)) {
                         let count = seen_read_calls.entry((n.clone(), a.clone())).or_insert(0);
                         *count += 1;
                         consecutive_read_calls += 1;
-                        if *count >= 2 {
-                            read_thrash_note = Some("[lyon guard] 检测到你在未修改文件的情况下重复执行了相同的只读/查询命令。请不要反复重读同一批文件，立即使用 edit_file / apply_patch / write_file 开始落盘修改。");
-                        } else if !wrote_code && consecutive_read_calls >= 12 && consecutive_read_calls % 6 == 0 {
-                            read_thrash_note = Some("[lyon guard] 你已连续执行 12+ 次只读/搜索调用仍未修改任何文件。请改为读一个改一个，立刻开始落盘修改，避免耗尽工具调用额度。");
+                        if *count >= 2 && (!relaxed || (*count >= 3 && reminded.insert("repeat_read"))) {
+                            read_thrash_note = Some("[lyon guard] 相同查询已执行多次，请复用已有结果或换个角度补充证据。");
+                        } else if !relaxed && !wrote_code && consecutive_read_calls >= 12 && consecutive_read_calls % 6 == 0 {
+                            read_thrash_note = Some("[lyon guard] 已连续查询 12 次以上，请聚焦原任务，优先补齐关键证据并留出总结时间。");
                         }
                     }
                 }
             }
-            if guard_on && !batch_has_edit && !budget_reminded && budget_stage(charged, tool_limit).is_some() {
+            if !relaxed && guard_on && !batch_has_edit && !budget_reminded && budget_stage(charged, tool_limit).is_some() {
                 budget_reminded = true;
                 read_thrash_note = Some(BUDGET_REMIND_NOTE);
             }
@@ -3391,11 +3930,16 @@ impl Engine {
             let writer = turn.as_ref().map(|(id, write)| (*id, &write.revision));
             let shell_evidence = std::sync::Mutex::new(HashMap::new());
             let verify_shell = check.is_some();
+            // A fallback may use a different credential from the original route.
+            let mut tool_secrets = crate::model::wire::Secrets::new(key);
+            for extra in [model.key.as_deref(), self.inner.model.key.as_deref()].into_iter().flatten() {
+                tool_secrets.add(extra);
+            }
             let execute = async |(id, name, args): (String, String, String),
                                  registry: Option<&Mutex<crate::mcp::Registry>>,
                                  history: &[Value],
                                  slot: &mut Value|
-                   -> Result<Option<(bool, Vec<Value>)>> {
+                   -> Result<Option<(bool, Vec<Value>, Observation, Option<u64>, Vec<ChangeDigest>)>> {
                 let mut call = Call::parse(&args);
                 if name == "read_file" && !self.isolated_workspace && let Some(budget) = &self.budget {
                     let mut spend = budget.1.lock().unwrap();
@@ -3609,10 +4153,10 @@ impl Engine {
                 } else if name == "ask_question" {
                     self.ask_user(&args).await
                 } else if name.starts_with("mcp__") {
+                    let locked = registry.ok_or("MCP unavailable")?.lock().await;
+                    let registry = crate::mcp::Registry::clone(&*locked);
+                    drop(locked);
                     registry
-                        .ok_or("MCP unavailable")?
-                        .lock()
-                        .await
                         .call_with_images(&name, &args)
                         .await
                         .map(|result| {
@@ -3625,9 +4169,9 @@ impl Engine {
                             result.text
                         })
                 } else if name == "orchestrate" {
-                    self.orchestrate(&args, progress, track).await
+                    self.orchestrate(&args, progress, track, tool_limit).await
                 } else if name == "delegate" {
-                    self.delegate(&args, progress, track, write && !plan, &mut *reports.lock().await).await
+                    self.delegate(&args, progress, track, tool_limit, write && !plan, &mut *reports.lock().await).await
                 } else if name == "read_tasks" {
                     if call.args != json!({}) {
                         Err("read_tasks takes no arguments".into())
@@ -3729,7 +4273,12 @@ impl Engine {
                 };
                 // Whatever a tool echoes of the model key is redacted before it reaches the
                 // next model request, the preview and the store.
-                let result = result.map(|output| crate::progress::redact(&output, key));
+                let result = result.map(|output| crate::progress::redact_known(&output, &tool_secrets))
+                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+                        let text = error.to_string();
+                        let clean = crate::progress::redact_known(&text, &tool_secrets);
+                        if clean == text { error } else { clean.into() }
+                    });
                 let (summary, ok, preview) = match (&blocked, &result) {
                     (Some(reason), _) => (
                         format!("{title} · blocked by pre_tool hook: {reason}"),
@@ -3770,6 +4319,12 @@ impl Engine {
                 } else {
                     summary
                 };
+                // An explicit tool budget disables elastic progress, not verification.
+                let observation = if ok && call.changes.as_ref().is_some_and(|c| c.deltas.is_empty()) {
+                    Observation::Edit(Vec::new())
+                } else if elastic && ok && let Ok(output) = &result {
+                    Observation::success(&name, &call, output)
+                } else { Observation::Other };
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
                 if shell_call && blocked_by_hook { shell_blocked.store(true, Ordering::Relaxed); }
@@ -3806,6 +4361,8 @@ impl Engine {
                     || result.contains("outside workspace") || result.contains("未知工作区别名")) {
                     result.push_str("\nhint: path is outside workspace; do not retry via shell, ask user to run /add-dir <dir>");
                 }
+                // Fingerprint the tool result, not the changing read-count notice or spill handle.
+                let fingerprint = if ok { stall_print(&name, &canonical_json_str(&args), &result) } else { None };
                 if succeeded && !reread_note.is_empty() {
                     result.push_str(&reread_note);
                 }
@@ -3876,7 +4433,8 @@ impl Engine {
                         preview,
                     })
                     .await?;
-                Ok(Some((ok, images)))
+                let deltas = call.changes.map(|c| c.deltas).unwrap_or_default();
+                Ok(Some((ok, images, observation, fingerprint, deltas)))
             };
             let batch_signatures: Vec<(String, String)> = pending
                 .iter()
@@ -3885,12 +4443,19 @@ impl Engine {
             let mut batch_ok = Vec::with_capacity(batch_signatures.len());
             let mut batch_images = Vec::with_capacity(batch_signatures.len());
             let mut batch_refused = Vec::with_capacity(batch_signatures.len());
+            let mut batch_print = Vec::with_capacity(batch_signatures.len());
             // A vision model describes images in text instead; only then are they not retained.
             let retain_inspected = self.vision.is_none();
-            let mut record = |result: Option<(bool, Vec<Value>)>| {
+            let mut observations = Vec::new();
+            let mut batch_deltas = Vec::new();
+            let mut record = |result: Option<(bool, Vec<Value>, Observation, Option<u64>, Vec<ChangeDigest>)>| {
                 let (name, args) = &batch_signatures[batch_images.len()];
                 batch_refused.push(result.is_none());
-                let (ok, imgs) = result.unwrap_or_default();
+                ran_tool |= result.is_some();
+                let (ok, imgs, observation, fingerprint, deltas) = result.unwrap_or_default();
+                batch_deltas.push(deltas);
+                batch_print.push(fingerprint);
+                observations.push(observation);
                 batch_ok.push(ok);
                 if ok
                     && retain_inspected
@@ -3974,7 +4539,13 @@ impl Engine {
                     let image = batch_images[i]
                         .verification_url(&attachments, name, args, *ok)
                         .and_then(verification::Picture::inspect);
-                    gate.observe(name, args, *ok, output, image.as_ref());
+                    // Byte-identical edits neither prove implementation nor invalidate a prior check.
+                    if !matches!(&observations[i], Observation::Edit(v) if v.is_empty()) {
+                        gate.observe(name, args, *ok, output, image.as_ref());
+                        if *ok && !batch_deltas[i].is_empty() {
+                            gate.record_files(&batch_deltas[i]);
+                        }
+                    }
                 }
             }
             if messages.len() == results_at + batch_signatures.len() {
@@ -3991,23 +4562,11 @@ impl Engine {
                 let urls = attachments.drain(..).filter_map(|p| p["image_url"]["url"].as_str().map(str::to_owned)).collect::<Vec<_>>();
                 let note = self.consult(vision, &request, "Tool images in call order", &urls, tx).await;
                 if let Some(gate) = &mut check { gate.vision_note(&note); }
-                messages.push(json!({"role":"user", "content":note}));
-            }
-            if let Some(note) = read_thrash_note {
-                messages.push(json!({"role": "user", "content": note}));
-            }
-            let remaining = tool_limit - charged;
-            if can_act && tool_limit >= 4
-                && (remaining <= reserve || reserve_active(remaining, tool_limit, verified_runs))
-                && reminded.insert("reserve")
-            {
-                let note = check.as_ref().map_or_else(|| reserve_prompt(remaining), |gate| {
-                    format!("[lyon reserve] {remaining} calls left. Save changes, then verify. {} {}", gate.report(), gate.guide())
-                });
-                messages.push(json!({"role": "user", "content": note}));
+                messages.push(synthetic_prompt(&note));
             }
             let mut max_failed_repeat = 0usize;
             let mut steered = 0usize;
+            let mut batch_wrote = false;
             for (index, (sig, ok)) in batch_signatures
                 .into_iter()
                 .zip(batch_ok.iter().copied())
@@ -4015,6 +4574,9 @@ impl Engine {
             {
                 let content = &mut messages[results_at + index]["content"];
                 let raw = content.as_str().unwrap_or_default();
+                if sig.0 == "delegate" && !batch_refused[index] && let Some((_, write)) = &mut turn {
+                    write.failed_delegates.observe(&sig.1, ok);
+                }
                 let repeated = failures.observe(&sig.0, &sig.1, ok, raw);
                 if repeated {
                     *content = json!(format!("{}\n[self-heal hint] Identical failure repeated twice; do not retry the same call—inspect full context or switch strategy.", content.as_str().unwrap_or_default()));
@@ -4023,7 +4585,10 @@ impl Engine {
                 let steered_call = batch_refused[index];
                 let edit = WRITE_TOOLS.contains(&sig.0.as_str()) || sig.0 == "shell"
                     && Call::parse(&sig.1).text("command").is_some_and(shell_is_write);
-                if refusals[index].is_some() {
+                if ok && edit && !matches!(&observations[index], Observation::Edit(v) if v.is_empty()) {
+                    batch_wrote = true;
+                }
+                if refusals[index].is_some() && preset[index].is_none() {
                     budget_blocked = true;
                     write_blocked |= edit;
                 } else if ok {
@@ -4064,7 +4629,7 @@ impl Engine {
                     verified_since_edit = false;
                 }
                 if !ok {
-                    if steered_call {
+                    if steered_call || preset[index].is_some() {
                         steered += 1;
                     } else {
                         let count = call_repeats.entry(sig).or_insert(0);
@@ -4075,13 +4640,84 @@ impl Engine {
                     call_repeats.remove(&sig);
                 }
             }
+            // One model request only, never a user turn in the checkpoint or summary.
+            budget_hint = read_thrash_note.map(str::to_owned);
+            let remaining = tool_limit - charged;
+            if can_act && (edit_requested || wrote_code) && tool_limit >= 4
+                && (remaining <= reserve || reserve_active(remaining, tool_limit, verified_runs))
+                && reminded.insert("reserve")
+            {
+                budget_hint = Some(check.as_ref().map_or_else(|| reserve_prompt(remaining), |gate| {
+                    format!("[lyon reserve] {remaining} calls left. Verify authorized changes only. {} {}", gate.report(), gate.guide())
+                }));
+            }
             let all_errors = batch_ok.len() > steered && batch_ok.iter().all(|&ok| !ok);
             if all_errors {
                 consecutive_errors += 1;
             } else {
                 consecutive_errors = 0;
             }
-            if max_failed_repeat >= 5 || consecutive_errors >= 8 {
+            if batch_wrote {
+                // Re-running the same failing test after an edit is iteration, not a loop.
+                call_repeats.clear();
+                max_failed_repeat = 0;
+            }
+            // Success-side stall: the same calls returning the same results, batch after batch.
+            let print = (!batch_wrote && !batch_print.is_empty() && batch_print.iter().all(Option::is_some))
+                .then(|| {
+                    let mut prints: Vec<u64> = batch_print.iter().flatten().copied().collect();
+                    prints.sort_unstable();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(&prints, &mut hasher);
+                    std::hash::Hasher::finish(&hasher)
+                });
+            match print {
+                Some(print) if stall_window.contains(&print) => stall_count += 1,
+                Some(print) => {
+                    stall_count = 1;
+                    if stall_window.len() == 8 { stall_window.pop_front(); }
+                    stall_window.push_back(print);
+                }
+                None => {
+                    stall_count = 0;
+                    if batch_wrote { stall_window.clear(); }
+                }
+            }
+            if stall_count >= STALL_STOP {
+                if let Some(window) = &mut window {
+                    window.extend_from_slice(&messages[latest..]);
+                }
+                let reason = format!("连续 {STALL_STOP} 批工具调用没有新结果，已停止重复轮询。可核对现有结果或更换方法后继续。");
+                if let Some((_, write)) = &mut turn {
+                    write.stop_reason = Some("poll_stall");
+                    if check.is_some() { write.verdict = "BLOCKED"; }
+                }
+                if !defer_body { tx.send(Event::Delta(reason.clone())).await?; }
+                messages.push(json!({"role":"assistant","content":reason}));
+                return Ok(());
+            }
+            if stall_count == STALL_HINT && parent.is_none() {
+                tx.send(Event::PollWarning).await?;
+            }
+            if stall_count == STALL_HINT
+                && let Some(last_tool) = messages.last_mut()
+                && let Some(content) = last_tool["content"].as_str()
+            {
+                last_tool["content"] = json!(format!(
+                    "{content}\n[lyon hint] 最近 {STALL_HINT} 批调用没有新结果，没有新进展。若在等后台任务，请用 manage_task wait（不带 task_id 即等任一任务完成）而不是反复查询；否则请换一种方法。"
+                ));
+            }
+            let (abort_repeat, abort_errors): (usize, usize) = if relaxed { (10, 16) } else { (5, 8) };
+            if (relaxed && (max_failed_repeat == 6 || consecutive_errors == 10))
+                && let Some(last_tool) = messages.last_mut()
+                && let Some(content) = last_tool["content"].as_str()
+            {
+                last_tool["content"] = json!(format!(
+                    "{content}\n[lyon hint] 同一操作已连续失败多次。请先定位根因（读完整报错、检查环境/依赖/路径），换一种方案；再重复 {} 次相同失败将停止本回合。",
+                    abort_repeat.saturating_sub(max_failed_repeat)
+                ));
+            }
+            if max_failed_repeat >= abort_repeat || consecutive_errors >= abort_errors {
                 if let Some(window) = &mut window {
                     window.extend_from_slice(&messages[latest..]);
                 }
@@ -4105,12 +4741,21 @@ impl Engine {
             if let Some((id, write)) = turn.as_mut() {
                 self.checkpoint(id, write, messages).await?;
             }
+            if elastic && evidence.observe(observations, used_before, !edit_requested, &refusals) {
+                stalled = true;
+                break;
+            }
         }
         let report = ledger_report(&ledger, tasks_incomplete, &failed_checks);
-        if let Some((_, write)) = &mut turn { write.stop_reason = Some("step_limit"); }
+        let (reason, explanation) = if stalled {
+            ("no_progress", format!("检测到重复查询循环（阈值 {IDLE_BATCHES} 批），已停止空转。请复用已有结果，改查其他证据或等待任务状态变化后再继续。"))
+        } else {
+            ("step_limit", format!("本轮已达 {max_steps} 步。"))
+        };
+        if let Some((_, write)) = &mut turn { write.stop_reason = Some(reason); }
         if parent.is_some() { return Err("incomplete: step_limit".into()); }
         let mut summary = json!({"role":"assistant", "content":format!(
-            "本轮已达 {max_steps} 步。{report}\n可用 lyon -c -p \"继续\" 续跑。"
+            "{explanation}{report}\n可用 lyon -c -p \"继续\" 续跑。"
         )});
         append_report(&mut summary, &scratch.finish(tools.as_ref().and_then(Tools::session_tmp)));
         if let Some(gate) = &mut check {
@@ -4285,6 +4930,7 @@ impl Engine {
                     active.insert(
                         change.path,
                         FileDelta {
+                            retry_irregular: false,
                             before: change.before,
                             after: change.after,
                         },
@@ -4317,63 +4963,44 @@ impl Engine {
         }
     }
 
-    /// Reverts files modified during the last turn of `session` and pushes the checkpoint onto
-    /// the redo stack. Returns the number of files restored or deleted.
-    pub fn undo_files(&self, session: &str) -> Result<usize> {
-        let Some(tools) = &self.tools else {
-            return Ok(0);
-        };
-        let cp = {
-            let mut map = self
-                .inner
-                .checkpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get_mut(session).and_then(|s| s.undo.pop())
-        };
-        let Some(cp) = cp else {
-            return Ok(0);
-        };
-        for (path, delta) in &cp {
-            tools.apply_file_state(path, delta.before.as_deref())?;
-        }
-        let count = cp.len();
-        let mut map = self
-            .inner
-            .checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(session.to_owned()).or_default().redo.push(cp);
-        Ok(count)
+    pub(crate) async fn move_turn(&self, session: &str, redo: bool) -> Result<usize> {
+        let guard = self.session(session).await.lock_owned().await;
+        let engine = self.clone();
+        self.inner.store.move_turn(session, redo, move |id, commit| {
+            let _guard = guard;
+            engine.move_files(id, redo, commit)
+        }).await
     }
 
-    /// Re-applies files from the most recently undone turn of `session` and pushes the checkpoint
-    /// back onto the undo stack. Returns the number of files restored or deleted.
-    pub fn redo_files(&self, session: &str) -> Result<usize> {
-        let Some(tools) = &self.tools else {
+    fn move_files(&self, session: &str, redo: bool, commit: impl FnOnce() -> Result<()>) -> Result<usize> {
+        let mut map = self.inner.checkpoints.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((tools, entry)) = self.tools.as_ref().zip(map.get_mut(session)) else {
+            commit()?;
             return Ok(0);
         };
-        let cp = {
-            let mut map = self
-                .inner
-                .checkpoints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get_mut(session).and_then(|s| s.redo.pop())
+        let (from, to) = if redo {
+            (&mut entry.redo, &mut entry.undo)
+        } else {
+            (&mut entry.undo, &mut entry.redo)
         };
-        let Some(cp) = cp else {
+        // Keep the whole checkpoint retryable until every file has been restored.
+        let Some(cp) = from.last_mut() else {
+            commit()?;
             return Ok(0);
         };
-        for (path, delta) in &cp {
-            tools.apply_file_state(path, delta.after.as_deref())?;
+        for (path, delta) in cp.iter_mut() {
+            let (expected, target) = if redo { (&delta.before, &delta.after) } else { (&delta.after, &delta.before) };
+            let retry = std::mem::take(&mut delta.retry_irregular);
+            if let Err(e) = tools.restore_file_state(path, expected.as_deref(), target.as_deref(), retry) {
+                // A user may remove a blocking directory before retrying the same operation.
+                delta.retry_irregular = crate::platform::refusal(e.as_ref()) == Some(crate::platform::Refusal::Irregular);
+                return Err(e);
+            }
         }
         let count = cp.len();
-        let mut map = self
-            .inner
-            .checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(session.to_owned()).or_default().undo.push(cp);
+        commit()?;
+        to.push(from.pop().unwrap());
         Ok(count)
     }
 
@@ -4444,6 +5071,7 @@ impl Engine {
             let (sink, mut rx) = mpsc::channel(16);
             let mut model = self.model();
             model.cache_key = self.prompt_cache_key(session_id);
+            model.explicit_off = self.explicit_off;
             model.effort = match self.effort {
                 crate::Effort::None => crate::Effort::None,
                 _ => crate::Effort::Low,
@@ -4531,6 +5159,7 @@ impl Engine {
         args: &str,
         tx: &Events,
         track: Option<&str>,
+        session_limit: usize,
         write: bool,
         reports: &mut HashMap<String, String>,
     ) -> Result<String> {
@@ -4650,15 +5279,16 @@ impl Engine {
                 continue;
             }
             seen.insert(task, index);
+            let queued = self.running_agents.as_deref().map(|registry| {
+                registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queued += 1;
+                QueuedAgent(registry)
+            });
             pending.push(async move {
                 let _slot = self.agent_slots.acquire().await;
-                if let Some(registry) = &self.running_agents {
-                    let mut state = registry.lock().unwrap();
-                    state.queued = state.queued.saturating_sub(1);
-                }
+                drop(queued);
                 let run: Result<(std::result::Result<String, String>, delegation::Outcome)> = async {
                 let mut delegated = delegated.clone();
-                let budget = delegation::CallBudget::new(child_limit, self.max_tool_calls);
+                let budget = delegation::CallBudget::new(child_limit, session_limit);
                 delegated.child_budget = Some(budget.clone());
                 let model = match &self.swarm_role {
                     Some((_, model)) => model.as_ref().clone(),
@@ -4681,6 +5311,7 @@ impl Engine {
                 }));
                 if model.profile != self.inner.model.profile {
                     delegated.effort = model.effort;
+                    delegated.explicit_off = model.explicit_off;
                 }
                 delegated.routed = Some(Arc::new(model));
                 let child_key = delegated.routed.as_ref().and_then(|m| m.key.as_deref());
@@ -4713,19 +5344,24 @@ impl Engine {
                         timeout_secs,
                     )
                 }).transpose()?;
-                let number = index + 1;
-                let started = Instant::now();
                 let title = shield(&shield(first_line(task), child_key), key);
                 let role = self.swarm_role.as_ref().map(|(name,_)|name.as_str())
                     .or_else(||agent.as_ref().map(|a|a.name.as_str())).unwrap_or(if writable {"core"} else {"explore"});
                 let model_name = delegated.routed.as_ref().unwrap().name.as_str();
                 let running = self.track_agent(&title, role, &shield(model_name, child_key));
+                let number = running.as_ref().map_or(index + 1, |a| a.id as usize);
+                let subagent_call_id = Some(format!("subagent-{number}"));
+                let started = Instant::now();
                 delegated.running_id = running.as_ref().map(|agent| agent.id);
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
-                    call_id: None,
+                    call_id: subagent_call_id.clone(),
                     name: "subagent".into(),
-                    title: format!("Subagent #{number}: {title}"),
+                    title: if role == "explore" {
+                        format!("Subagent #{number}: {title}")
+                    } else {
+                        format!("Subagent #{number} [{role}]: {title}")
+                    },
                 })
                 .await?;
                 let task = crate::progress::redact(task, key);
@@ -4785,7 +5421,7 @@ impl Engine {
                                 &outcome.verified.as_ref().unwrap().report,
                                 child_key,
                             );
-                            messages.push(json!({"role":"user","content":repair}));
+                            messages.push(synthetic_prompt(&repair));
                         }
                     }
                 };
@@ -4889,7 +5525,7 @@ impl Engine {
                     ),
                 };
                 tx.send(Event::ToolEnd {
-                    call_id: None,
+                    call_id: subagent_call_id,
                     status: if ok { ToolStatus::Succeeded } else { ToolStatus::Failed },
                     name: "subagent".into(),
                     summary,
@@ -4911,9 +5547,6 @@ impl Engine {
             });
         }
         self.agent_slots.check_pressure();
-        if let Some(registry) = &self.running_agents {
-            registry.lock().unwrap().queued += pending.len();
-        }
         let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         let mut remaining = 4 * 1024 * 1024usize;
         let mut overflow = false;
@@ -5028,7 +5661,25 @@ fn compact_shell_output(text: &str, budget: usize) -> Option<String> {
     }
 }
 
+fn synthetic_prompt(content: &str) -> Value {
+    json!({"role":"user", "content":content, "lyon_user_turn":false})
+}
+
+fn is_synthetic_prompt(message: &Value) -> bool {
+    message["role"] == "user" && message["lyon_user_turn"] == false
+}
+
 fn prepare_for_summary(messages: &mut Vec<Value>) {
+    // Oversized histories become JSON inside text, beyond transport filtering.
+    messages.retain_mut(|msg| {
+        if is_synthetic_prompt(msg) {
+            return false;
+        }
+        if let Some(obj) = msg.as_object_mut() {
+            obj.remove("lyon_user_turn");
+        }
+        true
+    });
     // Leave room for the summarizer instruction appended by summary_with_session.
     const LIMIT: usize = 128 * 1024 - 1024;
     let mut tools = 0;
@@ -5046,7 +5697,13 @@ fn prepare_for_summary(messages: &mut Vec<Value>) {
                 if let Some(args) = call["function"]["arguments"].as_str()
                     && args.len() > 1024
                 {
-                    call["function"]["arguments"] = json!(clip(args, 1024));
+                    // Clip the preview, not the JSON that the provider will parse.
+                    let preview = json!({"_truncated":true,"preview":clip(args, 480)}).to_string();
+                    call["function"]["arguments"] = if preview.len() <= 1024 {
+                        Value::String(preview)
+                    } else {
+                        json!(r#"{"_truncated":true}"#)
+                    };
                 }
             }
         }
@@ -5112,6 +5769,9 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
         }
     };
     let turns: Vec<_> = messages.iter().filter_map(|msg| {
+        if is_synthetic_prompt(msg) {
+            return None;
+        }
         let role = msg["role"].as_str()?;
         let text = msg["content"].as_str()?.trim();
         (role != "tool" && !text.is_empty()).then_some((role, text))
@@ -5147,10 +5807,114 @@ fn local_compact_fallback(messages: &[Value]) -> Value {
     json!({"role": "system", "content": body})
 }
 
+/// Retain at least the last 20 messages when space allows, extending the cut
+/// backward over a parallel tool batch. Reject orphaned or malformed groups:
+/// a provider must never see just one side of a call/result pair.
+fn recent_context(history: &[Value], mut allowance: usize) -> Vec<Value> {
+    let mut end = history.len();
+    let mut kept = Vec::new();
+    while kept.len() < 20 && allowance > 0 {
+        let Some(head) = history[..end].iter().rposition(|m| m["role"] != "tool") else { break };
+        let msg = &history[head];
+        if msg["role"] == "system" { break; }
+        let results = &history[head + 1..end];
+        let calls = msg["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
+        if calls.len() != results.len() { break; }
+        if !calls.is_empty() {
+            let mut ids = HashSet::new();
+            if msg["role"] != "assistant"
+                || !calls.iter().all(|c| c["id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id)))
+                || !results.iter().all(|r| r["tool_call_id"].as_str().is_some_and(|id| ids.remove(id)))
+            {
+                break;
+            }
+        }
+        let group = &history[head..end];
+        let Some(left) = allowance.checked_sub(units(group)) else { break };
+        allowance = left;
+        kept.extend(group.iter().rev().cloned());
+        end = head;
+    }
+    kept.reverse();
+    crate::context::scrub_images(&mut kept, &[]);
+    kept
+}
+
+/// The model window once the summarizer has failed. Of what precedes `request_at` only
+/// the leading prompts stay, and the request itself stays. Of the groups after it the
+/// newest one always stays and the next ones while they fit in half of `free`, the units
+/// left of the budget once the summary and the newest batch are paid for. The transcript
+/// summary stands for the rest: clipping tool output kept every message, so a long turn
+/// stayed over its budget and compacted again at every step.
+fn fallback_window(older: &[Value], request_at: usize, free: usize) -> Vec<Value> {
+    let mut window: Vec<Value> = older[..request_at]
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .cloned()
+        .collect();
+    window.push(older[request_at].clone());
+    // Half, so the window has room to grow before the next compaction.
+    let mut allowance = free.saturating_sub(units(&window)) / 2;
+    let groups = &older[request_at + 1..];
+    // A group is a non-tool message and the tool results that follow it. The newest one
+    // always stays, whole; the next ones only while the allowance lasts. Tool results
+    // that lost their call are no group and never stay.
+    let mut cut = groups.len();
+    if let Some(head) = groups.iter().rposition(|message| message["role"] != "tool") {
+        cut = head;
+        allowance = allowance.saturating_sub(units(&groups[cut..]));
+        while let Some(start) = groups[..cut]
+            .iter()
+            .rposition(|message| message["role"] != "tool")
+        {
+            let size = units(&groups[start..cut]);
+            if size > allowance {
+                break;
+            }
+            allowance -= size;
+            cut = start;
+        }
+    }
+    window.extend_from_slice(&groups[cut..]);
+    window
+}
+
+// Keep only the digest of canonical arguments. A successful unrelated child
+// does not resolve a failure, and retries need not reuse their tool call ID.
+#[derive(Default)]
+struct FailedDelegates(HashSet<[u8; 32]>);
+
+impl FailedDelegates {
+    fn observe(&mut self, args: &str, ok: bool) {
+        use sha2::{Digest, Sha256};
+        let key: [u8; 32] = Sha256::digest(args).into();
+        if ok {
+            self.0.remove(&key);
+        } else {
+            self.0.insert(key);
+        }
+    }
+}
+
+#[test]
+fn failed_delegates_require_matching_successful_retries() {
+    let mut pending = FailedDelegates::default();
+    for key in ["a", "a", "b"] {
+        pending.observe(key, false);
+    }
+    pending.observe("c", true);
+    assert_eq!(pending.0.len(), 2);
+    pending.observe("a", true);
+    assert_eq!(pending.0.len(), 1);
+    pending.observe("b", true);
+    assert!(pending.0.is_empty());
+}
+
 /// What the store still owes the transcript of the turn in flight. `head` holds the
 /// messages up to the user prompt in their stored form, `messages[persisted..]` the
 /// rest; a checkpoint writes both and moves `persisted`.
 struct TurnWrite {
+    failed_delegates: FailedDelegates,
     stop_reason: Option<&'static str>,
     verdict: &'static str,
     request: String,
@@ -5161,6 +5925,20 @@ struct TurnWrite {
     /// The length of `messages` while a checkpoint is running.
     inflight: Option<usize>,
     images: Vec<String>,
+}
+
+impl TurnWrite {
+    fn batch(&self, messages: &[Value]) -> Vec<Value> {
+        let mut batch = self.head.clone();
+        // The original prompt is in head. All later user-role messages are engine nudges.
+        batch.extend(messages[self.persisted..].iter().cloned().map(|mut message| {
+            if message["role"] == "user" {
+                message["lyon_user_turn"] = json!(false);
+            }
+            message
+        }));
+        batch
+    }
 }
 
 /// A process killed mid-turn can leave tool calls without results, which providers
@@ -5219,22 +5997,21 @@ fn repair_dangling_calls(messages: &mut Vec<Value>) -> usize {
     woven
 }
 
-fn finish_interrupted(messages: &mut Vec<Value>, user: usize, err_text: Option<&str>) {
-    let Some(last) = messages[user + 1..]
-        .iter()
-        .rposition(|m| m["role"] == "assistant")
-    else {
-        return;
-    };
-    let index = user + 1 + last;
-    let mut results = messages.split_off(index + 1);
-    results.retain(|m| m["role"] == "tool");
-    if results.is_empty() {
-        messages.pop();
+fn finish_interrupted(messages: &mut Vec<Value>, user: usize, persisted: usize, err_text: Option<&str>) {
+    // A checkpoint may end with a synthetic prompt. Never trim or rewrite that prefix.
+    if let Some(last) = messages[persisted..].iter().rposition(|m| m["role"] == "assistant") {
+        let index = persisted + last;
+        let mut results = messages.split_off(index + 1);
+        results.retain(|m| m["role"] == "tool");
+        if results.is_empty() {
+            messages.pop();
+        } else {
+            let calls = messages[index]["tool_calls"].as_array_mut().unwrap();
+            calls.retain(|call| results.iter().any(|m| m["tool_call_id"] == call["id"]));
+            messages.extend(results);
+        }
     } else {
-        let calls = messages[index]["tool_calls"].as_array_mut().unwrap();
-        calls.retain(|call| results.iter().any(|m| m["tool_call_id"] == call["id"]));
-        messages.extend(results);
+        messages.truncate(persisted);
     }
     if messages.len() > user + 1 {
         let note = match err_text {
@@ -5307,6 +6084,132 @@ fn task_array(args: &Value, max: usize) -> Result<&Vec<Value>> {
         .ok_or_else(|| "invalid task list".into())
 }
 
+/// How long one quota-wait pause lasts before every model is tried again.
+const QUOTA_PROBE: Duration = Duration::from_secs(300);
+
+/// How long a turn keeps waiting for any model to come back: `LYON_QUOTA_WAIT_MINS`
+/// (default 180, 0 disables) — an unattended run resumes by itself instead of ending.
+fn quota_wait_limit(value: Option<&str>) -> Duration {
+    let minutes = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(180);
+    Duration::from_secs(minutes.saturating_mul(60))
+}
+
+fn probe_wait(limit: Duration, elapsed: Duration) -> Duration {
+    QUOTA_PROBE.min(limit.saturating_sub(elapsed))
+}
+
+#[test]
+fn bounded_quota_probe_schedule() {
+    let limit = quota_wait_limit(None);
+    let mut waited = Duration::ZERO;
+    for _ in 0..36 {
+        let pause = probe_wait(limit, waited);
+        assert_eq!(pause, Duration::from_secs(300));
+        waited += pause;
+    }
+    assert_eq!(waited, limit);
+    assert_eq!(probe_wait(limit, waited), Duration::ZERO);
+    assert_eq!(probe_wait(quota_wait_limit(Some(" 0 ")), Duration::ZERO), Duration::ZERO);
+    assert_eq!(probe_wait(quota_wait_limit(Some("6")), QUOTA_PROBE), Duration::from_secs(60));
+    assert_eq!(probe_wait(limit, Duration::MAX), Duration::ZERO);
+}
+
+/// The models a failing step moves on to, in order: `LYON_FALLBACK_MODELS` (comma separated,
+/// read as `--fallback-model`), else the `fallback` list of the primary model's profile.
+fn fallback_chain(primary: &crate::model::Model) -> Vec<crate::model::Model> {
+    let mut chain = Vec::new();
+    if let Ok(list) = std::env::var("LYON_FALLBACK_MODELS") {
+        for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
+            match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
+                Ok(mut next) => {
+                    next.effort = primary.effort;
+                    chain.push(next);
+                }
+                Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
+            }
+        }
+    }
+    if chain.is_empty()
+        && let Some(profile) = primary.profile.as_deref()
+    {
+        chain = crate::profiles::fallbacks(profile).unwrap_or_default();
+    }
+    chain.retain(|m| m.name != primary.name || m.profile != primary.profile);
+    chain
+}
+
+/// Calls that only read or update bookkeeping (the checklist, task status, waiting):
+/// they never consume the tool budget.
+fn bookkeeping_call(name: &str, args: &str) -> bool {
+    match name {
+        "update_tasks" | "read_tasks" => true,
+        "manage_task" => matches!(Call::parse(args).text("action"), Some("list" | "status" | "wait" | "subagents")),
+        _ => false,
+    }
+}
+
+/// Fingerprint of one executed call and its result, for success-side stall detection.
+/// `None` when the call is legitimately waiting on running work.
+fn stall_print(name: &str, args: &str, result: &str) -> Option<u64> {
+    if name == "manage_task" && result.contains("\"timed_out\":true") {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(name, args, result), &mut hasher);
+    Some(std::hash::Hasher::finish(&hasher))
+}
+
+/// Makes every tool call well-formed: unique non-empty IDs (rewritten in place so results
+/// still pair), `type: function`, a name and string arguments. A sloppy model then gets
+/// error results to correct instead of a turn that dies on a protocol detail.
+fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, step: usize) -> HashMap<usize, &'static str> {
+    let mut invalid = HashMap::new();
+    match assistant.get_mut("tool_calls") {
+        Some(Value::Array(calls)) => {
+            let mut local: HashSet<String> = HashSet::new();
+            for (index, call) in calls.iter_mut().enumerate() {
+                if !call.is_object() {
+                    *call = json!({});
+                }
+                let id = call["id"].as_str().map(str::trim).unwrap_or_default().to_owned();
+                let id = if id.is_empty() || seen.contains(&id) || local.contains(&id) {
+                    // A generated ID pairs an error with the call, never an execution permit.
+                    invalid.insert(index, if id.is_empty() { "missing tool call ID" } else { "duplicate tool call ID" });
+                    let mut n = 0usize;
+                    loop {
+                        let candidate = format!("lyon_{step}_{index}_{n}");
+                        if !seen.contains(&candidate) && !local.contains(&candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                } else {
+                    id
+                };
+                call["id"] = json!(id.clone());
+                local.insert(id);
+                call["type"] = json!("function");
+                if !call["function"].is_object() {
+                    call["function"] = json!({});
+                }
+                if call["function"]["name"].as_str().is_none_or(|name| name.trim().is_empty()) {
+                    call["function"]["name"] = json!("invalid_tool_call");
+                }
+                let arguments = &call["function"]["arguments"];
+                if !arguments.is_string() {
+                    let text = if arguments.is_null() { "{}".to_owned() } else { arguments.to_string() };
+                    call["function"]["arguments"] = json!(text);
+                }
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => {
+            assistant["tool_calls"] = Value::Null;
+        }
+    }
+    invalid
+}
+
 fn tool_calls(message: &Value) -> Result<&[Value]> {
     if message["role"] != "assistant" {
         return Err("model returned a non-assistant message".into());
@@ -5349,6 +6252,7 @@ const SCAN_SKIP: [&str; 9] = [
     "__pycache__",
 ];
 const THINK_NUDGE: &str = "思考过长：请基于已知信息直接行动，先做最小改动";
+const EMPTY_REPLY_NUDGE: &str = "工具调用已完成，但你的最终答复为空。请向用户简洁汇报结果与验证结论。";
 const THINK_TIMEOUT: &str = "lyon: reasoning exceeded LYON_MAX_THINK_SECS";
 const DEFAULT_MAX_THINK_SECS: u64 = 120;
 /// Extensions of files whose change may affect tests.
@@ -5368,7 +6272,7 @@ fn reserve_active(remaining: usize, limit: usize, verified: usize) -> bool {
 /// The reminder injected once the reserve applies.
 fn reserve_prompt(remaining: usize) -> String {
     format!(
-        "工具调用额度仅剩 {remaining} 次，进入收尾预留：请先把改动保存落盘，并运行一次验证命令（测试或构建）。最后 {RESERVE_CALLS} 次调用只允许写入/测试/清理类工具（write_file、edit_file、apply_patch、shell），不要再读取或搜索文件。预留额度用完后必须直接输出总结：已完成并落盘的文件、已运行的验证及结果、剩余未完成项与下一步建议。"
+        "[lyon reserve] 工具调用额度仅剩 {remaining} 次，进入收尾预留。仅在原任务和权限允许时保存改动并验证。最后 {RESERVE_CALLS} 次仅允许写入、验证或清理；无法继续时请总结已有证据及限制。"
     )
 }
 
@@ -5378,9 +6282,9 @@ fn reserve_refuses(name: &str) -> bool {
 }
 
 // Unlike regular steps the tool-limit summary has no thinking/tally tee.
-async fn verified_wrap_up(model: &Model, history: &[Value], tx: &Events) -> Result<(Value, Usage)> {
+async fn verified_wrap_up(model: &Model, history: &[Value], tx: &Events, hint: String) -> Result<(Value, Usage)> {
     let (sink, mut rx) = mpsc::channel(32);
-    let complete = async move { model.complete_with_hint(history, &[], &sink, None).await };
+    let complete = async move { model.complete_with_hint(history, &[], &sink, Some(hint)).await };
     let forward = async move {
         while let Some(event) = rx.recv().await {
             if !matches!(event, Event::Delta(_)) && tx.send(event).await.is_err() {
@@ -6102,9 +7006,13 @@ mod tests {
     #[test]
     fn turn_steps_grows_with_the_tool_budget_and_stays_capped() {
         assert_eq!(turn_steps(1), MAX_STEPS);
-        assert_eq!(turn_steps(128), 128);
-        assert_eq!(turn_steps(300), 300);
-        assert_eq!(turn_steps(2000), 512);
+        assert_eq!(turn_steps(MAX_STEPS - 1), MAX_STEPS);
+        assert_eq!(turn_steps(MAX_STEPS), MAX_STEPS + 1);
+        assert_eq!(turn_steps(300), 301);
+        assert_eq!(turn_steps(511), 512);
+        assert_eq!(turn_steps(512), 513);
+        assert_eq!(turn_steps(2000), 2001);
+        assert_eq!(turn_steps(usize::MAX), DEFAULT_TOOL_CEILING + MAX_GUARD_REFUSALS + 2);
     }
 
     #[test]
@@ -6165,6 +7073,370 @@ mod tests {
         let checks = HashSet::from(["cargo test".to_owned(), "cargo build".to_owned()]);
         let report = ReadLedger::default().report(true, &checks);
         assert!(report.contains("未完成项：任务清单仍有 pending/in_progress 项；写入后未通过的命令：cargo build ; cargo test"), "{report}");
+    }
+
+    #[test]
+    fn ctrl001_renewal_needs_recent_new_work_in_each_window() {
+        let mut progress = TurnProgress::default();
+        let mut limit = MAX_TOOL_CALLS;
+        let reads = |start: usize| (start..start + MIN_PROGRESS)
+            .map(|i| Observation::Read(format!("file{i}"), i.to_string())).collect();
+        let allowed: Vec<_> = (0..MIN_PROGRESS).map(|_| None).collect();
+        progress.observe(reads(0), 0, true, &allowed);
+        assert!(!progress.renew(limit, 1, &mut limit)); // stale
+        for window in 1..=4 {
+            let used = limit - 1;
+            progress.observe(reads(0), used - MIN_PROGRESS, true, &allowed);
+            assert!(!progress.renew(used, 2, &mut limit)); // replay
+            progress.observe(reads(window * MIN_PROGRESS), used - MIN_PROGRESS, true, &allowed);
+            assert!(!progress.renew(used, 1, &mut limit));
+            assert_eq!(progress.renew(used, 2, &mut limit), window < 4);
+        }
+        assert_eq!(limit, ELASTIC_MAX);
+    }
+
+    #[test]
+    fn ctrl001_polling_ignores_clocks_but_observes_state_changes() {
+        let mut progress = TurnProgress::default();
+        let poll = |action, status, elapsed| Observation::success(
+            "manage_task", &Call::parse(&json!({"action":action}).to_string()),
+            &json!({"task_id":"job", "status":status, "elapsed":elapsed}).to_string(),
+        );
+        for n in 0..IDLE_BATCHES {
+            let batch = vec![poll("status", "running", n)];
+            assert_eq!(progress.observe(batch, n, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+        assert!(!progress.observe(vec![poll("wait", "exited", 10)], 8, true, &[None]));
+        assert_eq!(progress.credit, 1);
+        assert!(!progress.observe(vec![poll("status", "exited", 11)], 9, true, &[None]));
+        assert_eq!(progress.credit, 1);
+        let change = FileChange { path: "f".into(), before: Some(vec![1]), after: Some(vec![2]) };
+        let mut stats = LineStats::default();
+        stats.record(&change);
+        for n in 10..12 {
+            progress.observe(vec![Observation::Edit(stats.deltas.clone())], n, false, &[None]);
+        }
+        assert_eq!(progress.credit, 2);
+    }
+
+    #[test]
+    fn edit_credit_tracks_versions_not_reverts_or_empty_creates() {
+        let mut progress = TurnProgress::default();
+        for (n, (before, after, expected)) in [
+            (None, Some(vec![]), 0), (Some(vec![]), None, 0),
+            (None, Some(vec![1]), 1), (Some(vec![1]), None, 1),
+            (None, Some(vec![1]), 1), (Some(vec![1]), Some(vec![1]), 1),
+            (Some(vec![1]), Some(vec![2]), 2),
+        ].into_iter().enumerate() {
+            let mut stats = LineStats::default();
+            stats.record(&FileChange { path: "f".into(), before, after });
+            progress.observe(vec![Observation::Edit(stats.deltas)], n, false, &[None]);
+            assert_eq!(progress.credit, expected, "step {n}");
+        }
+    }
+
+    #[test]
+    fn tri02_new_manage_task_query_resets_the_idle_count() {
+        let poll = |action, output| Observation::success(
+            "manage_task", &Call::parse(&json!({"action":action}).to_string()), output,
+        );
+        let list = || poll("list", r#"{"tasks":[]}"#);
+        let subagents = || poll("subagents", r#"{"subagents":[]}"#);
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES - 1 {
+            assert!(!progress.observe(vec![list()], n, true, &[None]));
+        }
+        // Same empty answer, but a new query is not a repetition: the count restarts.
+        assert!(!progress.observe(vec![subagents()], 7, true, &[None]));
+        for n in 1..IDLE_BATCHES {
+            assert_eq!(progress.observe(vec![subagents()], n + 7, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+        // Repeating one empty list is still a loop.
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            assert_eq!(progress.observe(vec![list()], n, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+    }
+
+    #[test]
+    fn ctrl001_equivalent_reads_stop_on_the_eighth_batch() {
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let batch = if n % 2 == 0 {
+                [
+                    json!({"path":"./a.rs", "sheet_index":n+1}),
+                    json!({"path":"b.rs", "end_line":12}),
+                    json!({"path":"c.PDF", "start_line":n+1}),
+                    json!({"path":"d.pdf", "start_page":3, "content_layers":["page_image","page_text"]}),
+                    json!({"path":"e.xlsx", "visible_cells":"$b$02", "content_layers":["formulas"]}),
+                    json!({"path":"f.mp4", "content_layers":["frames"]}),
+                    json!({"path":"g.docx", "start_line":n+1}),
+                ]
+            } else {
+                [
+                    json!({"path":"a.rs", "full":false, "start_page":n+1}),
+                    json!({"path":"b.rs", "start_line":1, "end_line":12, "full":true}),
+                    json!({"path":"c.PDF", "start_page":1, "end_page":i32::MAX, "content_layers":["page_text"]}),
+                    json!({"path":"d.pdf", "start_page":3, "end_page":3, "content_layers":["page_text","page_image","page_image"]}),
+                    json!({"path":"e.xlsx", "visible_cells":"B2:B2", "content_layers":["data","formulas"]}),
+                    json!({"path":"f.mp4", "frames":1}),
+                    json!({"path":"g.docx", "end_page":n+1}),
+                ]
+            };
+            let allowed = vec![None; batch.len()];
+            let reads = batch.iter().map(|args| {
+                Observation::success("read_file", &Call::parse(&args.to_string()), "same")
+            }).collect();
+            assert_eq!(progress.observe(reads, n * batch.len(), true, &allowed), n + 1 == IDLE_BATCHES);
+        }
+    }
+
+    #[test]
+    fn ctrl001_unbounded_reads_stop_on_the_eighth_batch_despite_a_five_batch_cycle() {
+        let default = Call::parse(r#"{"path":"a.rs"}"#);
+        for args in [
+            json!({"path":"a.rs", "start_line":1}),
+            json!({"path":"a.rs", "end_line":u64::MAX}),
+            json!({"path":"a.rs", "full":true}),
+        ] {
+            let explicit = Call::parse(&args.to_string());
+            let mut progress = TurnProgress::default();
+            for n in 0..IDLE_BATCHES {
+                let call = if n % 5 == 4 { &explicit } else { &default };
+                let read = Observation::success("read_file", call, "1: same\n");
+                assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES, "{args}");
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl001_full_text_after_an_outline_is_new_output() {
+        let default = Call::parse(r#"{"path":"a.rs"}"#);
+        let full = Call::parse(r#"{"path":"a.rs","full":true}"#);
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let read = if n + 1 == IDLE_BATCHES {
+                Observation::success("read_file", &full, "1: first\n2: second\n")
+            } else {
+                Observation::success("read_file", &default, "File has 1000 lines ...\n1: first\n")
+            };
+            assert!(!progress.observe(vec![read], n, true, &[None]));
+        }
+    }
+
+    #[test]
+    fn ctrl001_absolute_reads_stop_on_the_eighth_batch_but_distinct_ranges_do_not() {
+        let root = if cfg!(windows) { "C:/extra" } else { "/extra" };
+        let mut repeated = TurnProgress::default();
+        let mut ranges = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let read = |args: Value| Observation::success("read_file", &Call::parse(&args.to_string()), "same");
+            let args = if n % 2 == 0 {
+                json!({"path":format!("{root}/a.rs"), "end_line":12, "sheet_index":n+1})
+            } else {
+                json!({"path":format!("{root}/.//a.rs"), "start_line":1, "end_line":12, "start_page":n+1})
+            };
+            assert_eq!(repeated.observe(vec![read(args)], n, true, &[None]), n + 1 == IDLE_BATCHES);
+
+            let range = json!({"path":format!("{root}/a.rs"), "end_line":n+1});
+            assert!(!ranges.observe(vec![read(range)], n, true, &[None]));
+        }
+        assert_eq!(repeated.paths.len(), 1);
+    }
+
+    #[test]
+    fn ctrl001_reads_under_a_space_directory_stop_on_the_eighth_batch() {
+        let mut progress = TurnProgress::default();
+        let call = Call::parse(r#"{"path":" /a.rs"}"#);
+        for n in 0..IDLE_BATCHES {
+            let read = Observation::success("read_file", &call, "same");
+            assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+    }
+
+    #[test]
+    fn ctrl001_workspace_reads_do_not_collide_with_alias_reads() {
+        let mut progress = TurnProgress::default();
+        let local = Call::parse(r#"{"path":"./@extra/a.rs"}"#);
+        let alias = Call::parse(r#"{"path":"@extra/a.rs"}"#);
+        for n in 0..IDLE_BATCHES {
+            let call = if n + 1 == IDLE_BATCHES { &alias } else { &local };
+            let read = Observation::success("read_file", call, "same");
+            assert!(!progress.observe(vec![read], n, true, &[None]));
+        }
+        assert_eq!(progress.paths.len(), 2);
+    }
+
+    #[test]
+    fn tri01_real_image_path_alias_stops_on_the_eighth_batch() {
+        let root = std::env::temp_dir().join(format!("lyon-tri01-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // A complete 1×1 PNG: signature, IHDR, IDAT, IEND.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        std::fs::write(root.join("a.png"), crate::browser::base64_decode(png).unwrap()).unwrap();
+        let tools = Tools::new(&root, false, false).unwrap();
+        let summary = |path: &str| {
+            let Some((text, _)) = tools.media_call("read_file", &json!({"path": path})).unwrap() else { panic!() };
+            text
+        };
+        let plain = summary("a.png");
+        let dotted = summary("./a.png");
+        assert_eq!(plain, format!("Image a.png (image/png, 1×1, width=1 height=1)"));
+        // The tool output itself keeps the raw path; the outputs differ.
+        assert_eq!(dotted, format!("Image ./a.png (image/png, 1×1, width=1 height=1)"));
+        assert_ne!(plain, dotted);
+        let plain_call = Call::parse(r#"{"path":"a.png"}"#);
+        let dotted_call = Call::parse(r#"{"path":"./a.png"}"#);
+        let Observation::Read(path, plain_key) = Observation::success("read_file", &plain_call, &plain) else { panic!() };
+        let Observation::Read(alias_path, dotted_key) = Observation::success("read_file", &dotted_call, &dotted) else { panic!() };
+        assert_eq!(path.as_str(), alias_path.as_str());
+        assert_eq!(plain_key.as_str(), dotted_key.as_str());
+        // Seven batches read `a.png`, the eighth reads `./a.png`: equivalent, so it stops.
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let (call, output) = if n + 1 == IDLE_BATCHES { (&dotted_call, &dotted) } else { (&plain_call, &plain) };
+            let read = Observation::success("read_file", call, output);
+            assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+        // Other output differences still count: trailing text is new output.
+        let Observation::Read(_, trailing_key) = Observation::success("read_file", &dotted_call, &format!("{dotted}x")) else { panic!() };
+        assert_ne!(trailing_key, plain_key);
+        // ` (` is the summary separator: `Image a.png.bak (` is not this path's summary.
+        let lookalike = "Image a.png.bak (image/png, 1×1, width=1 height=1)";
+        assert_eq!(image_summary_path_normalized("a.png", lookalike), lookalike);
+        assert_eq!(image_summary_path_normalized("./a.png", &dotted), " (image/png, 1×1, width=1 height=1)");
+        assert_eq!(image_summary_path_normalized("a.png", &format!("{dotted}x")), &format!("{dotted}x"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ctrl001_read_polling_preserves_selections_and_new_output() {
+        let mut keys = HashSet::new();
+        for args in [
+            json!({"path":"a.rs"}),
+            json!({"path":"a.rs", "start_line":2}),
+            json!({"path":"a.rs", "end_line":9}),
+            json!({"path":"a.rs", "start_line":2, "end_line":9}),
+            json!({"path":"a.rs", "start_line":2, "end_line":10}),
+            json!({"path":"b.pdf", "end_page":3}),
+            json!({"path":"b.pdf", "start_page":2, "end_page":3}),
+            json!({"path":"b.pdf", "end_page":2}),
+            json!({"path":"b.pdf", "end_page":2, "content_layers":["page_image"]}),
+            json!({"path":"b.pdf", "end_page":2, "content_layers":["page_image","page_text"]}),
+            json!({"path":"c.xlsx"}),
+            json!({"path":"c.xlsx", "sheet_index":1}),
+            json!({"path":"c.xlsx", "visible_cells":"A1:B2"}),
+            json!({"path":"c.xlsx", "content_layers":["formulas"]}),
+            json!({"path":"d.webm"}),
+            json!({"path":"d.webm", "frames":1}),
+            json!({"path":"d.webm", "frames":2}),
+        ] {
+            let call = Call::parse(&args.to_string());
+            let Observation::Read(_, key) = Observation::success("read_file", &call, "same") else { panic!("{args}") };
+            assert!(keys.insert(key), "{args}");
+        }
+        let mut progress = TurnProgress::default();
+        let call = Call::parse(r#"{"path":"a.rs"}"#);
+        for n in 0..=IDLE_BATCHES {
+            let item = Observation::success("read_file", &call, &n.to_string());
+            assert!(!progress.observe(vec![item], n, true, &[None]));
+        }
+    }
+
+    #[test]
+    fn ctrl001_cycles_stop_but_waits_and_new_output_do_not() {
+        let mut progress = TurnProgress::default();
+        for n in 0..=IDLE_BATCHES {
+            let item = Observation::Checklist(format!("check{}", n % 2));
+            assert_eq!(progress.observe(vec![item], n, true, &[None]), n == IDLE_BATCHES);
+        }
+        for (action, status) in [("wait", "running"), ("status", "running"), ("wait", "exited")] {
+            let mut progress = TurnProgress::default();
+            let call = Call::parse(&json!({"action":action}).to_string());
+            for n in 0..IDLE_BATCHES + 2 {
+                let output = if action == "status" { n } else { 0 };
+                let raw = json!({"task_id":"id", "status":status, "output":output.to_string()});
+                let item = Observation::success("manage_task", &call, &raw.to_string());
+                assert_eq!(progress.observe(vec![item], n, true, &[None]),
+                    status == "exited" && n + 1 >= IDLE_BATCHES);
+            }
+            assert_eq!(progress.credit, usize::from(action == "status"));
+        }
+    }
+
+    #[test]
+    fn ctrl001_history_incremental_matches_fresh_scan() {
+        let history = [json!("中"), json!({"content":"a\nb", "lyon_thinking":"ignored"}),
+            json!({"tool_calls":[{"id":"1"}], "content":null}), json!("🌲")];
+        for bytes in 0..100 {
+            let mut budget = HistoryBudget::default();
+            for end in 0..=history.len() {
+                let slice = &history[..end];
+                let expected = over_budget(slice, bytes);
+                assert_eq!(budget.exceeded(slice, bytes), expected);
+                assert_eq!(budget.exceeded(slice, bytes), expected);
+                if expected { break; }
+                if bytes != 0 { assert_eq!(budget.scanned, end); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl001_delegation_uses_renewed_session_but_keeps_child_cap() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("elastic-delegate").await.unwrap();
+        let engine = fixture.engine(1, true).configured(0, 1);
+        let task = start(&engine, &id, "只读分析文件并汇报结果");
+        for base in (0..MAX_TOOL_CALLS).step_by(32) {
+            let calls: Vec<_> = (base..base + 32).map(|i| {
+                let path = format!("r{i}");
+                std::fs::write(fixture.root.join(&path), "ok").unwrap();
+                call_as(&path, "read_file", json!({"path":path}))["tool_calls"][0].clone()
+            }).collect();
+            fixture.request().await.answer(json!({"role":"assistant","content":null,"tool_calls":calls}));
+        }
+        std::fs::write(fixture.root.join("child"), "child-proof").unwrap();
+        fixture.request().await.answer(call_as("d", "delegate", json!({"tasks":["inspect child"],"max_tool_calls":1})));
+        fixture.request().await.answer(call_as("first", "read_file", json!({"path":"child"})));
+        let child = fixture.request().await;
+        assert!(child.body["messages"].to_string().contains("child-proof"));
+        child.answer(call_as("second", "read_file", json!({"path":"other"})));
+        let parent = fixture.request().await;
+        assert!(parent.body["messages"].to_string().contains("agent_tool_limit"));
+        parent.answer(answer("done"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ctrl001_elastic_final_boundary_rejects_whole_batch() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("elastic-ceiling").await.unwrap();
+        let mut engine = fixture.engine(1, true);
+        engine.max_tool_calls = MAX_TOOL_CALLS; // exercise the legacy 256→1024 policy
+        let mut task = start(&engine, &id, "只读分析文件并汇报结果");
+        let mut sent = 0;
+        while sent < ELASTIC_MAX + 1 {
+            let width = if sent == ELASTIC_MAX - 1 { 2 } else { (ELASTIC_MAX - 1 - sent).min(32) };
+            let calls: Vec<Value> = (sent..sent + width).map(|i| {
+                let path = format!("file{i}");
+                std::fs::write(fixture.root.join(&path), i.to_string()).unwrap();
+                call_as(&format!("r{i}"), "read_file", json!({"path":path}))["tool_calls"][0].clone()
+            }).collect();
+            fixture.request().await.answer(json!({"role":"assistant", "content":null, "tool_calls":calls}));
+            sent += width;
+        }
+        let wrap = fixture.request().await;
+        assert!(wrap.body["tools"].as_array().is_none_or(Vec::is_empty));
+        wrap.answer(answer("stopped"));
+        (&mut task).await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        let mut count = 0;
+        for msg in stored.iter().filter(|m| m["role"] == "tool") {
+            assert_eq!(msg["tool_call_id"], format!("r{count}"));
+            assert_ne!(msg["lyon_failed"], true);
+            count += 1;
+        }
+        assert_eq!(count, ELASTIC_MAX - 1);
     }
 
     #[test]
@@ -6457,6 +7729,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn provider_pacing_and_fixed_capacity_reach_the_wire() {
+        use crate::scheduler::Policy;
+        for policy in [Policy::default(), Policy::fixed(1), Policy::fixed(2)] {
+            let mut fixture = Fixture::new();
+            let engine = fixture.engine(4, false).scheduled(policy);
+            let gate = engine.model().provider.unwrap();
+            assert_eq!(gate.limit(), policy.start());
+            let started = std::time::Instant::now();
+            let mut tasks = Vec::new();
+            for _ in 0..3 {
+                let model = engine.model();
+                assert!(Arc::ptr_eq(&gate, model.provider.as_ref().unwrap()));
+                tasks.push(tokio::spawn(async move {
+                    let (tx, _rx) = mpsc::channel(16);
+                    let messages = [json!({"role":"user", "content":"ping"})];
+                    let (reply, _) = model.complete_with_usage(&messages, &[], &tx).await.unwrap();
+                    assert_eq!(reply["content"], "pong");
+                }));
+            }
+            let mut pending = std::collections::VecDeque::new();
+            for index in 0..3 {
+                if pending.len() == policy.start() {
+                    // Hold every configured slot until the fixture releases a reply.
+                    assert!(tokio::time::timeout(Duration::from_millis(125), fixture.requests.recv()).await.is_err());
+                    let request: Request = pending.pop_front().unwrap();
+                    request.answer(json!({"role":"assistant", "content":"pong"}));
+                }
+                pending.push_back(fixture.request().await);
+                if policy.mode == "auto" {
+                    assert!(started.elapsed() >= Duration::from_millis(95 * index));
+                }
+            }
+            for request in pending {
+                request.answer(json!({"role":"assistant", "content":"pong"}));
+            }
+            for task in tasks { task.await.unwrap(); }
+            assert_eq!(gate.limit(), policy.start());
+            assert!(fixture.requests.try_recv().is_err());
+        }
+    }
+
     fn start(engine: &Engine, id: &str, prompt: &str) -> tokio::task::JoinHandle<Result<()>> {
         let engine = engine.clone();
         let id = id.to_owned();
@@ -6735,6 +8049,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identical_write_is_not_implementation_evidence() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("sample"), "same").unwrap();
+        let id = fixture.store.create("noop").await.unwrap();
+        let engine = fixture.engine(1, false)
+            .with_tools(Tools::new(&fixture.root, true, true).unwrap())
+            .with_permissions(Permissions { write: Level::Allow, shell: Level::Allow, ..Permissions::default() })
+            .with_verification("standard", "code");
+        let (tx, _rx) = mpsc::channel(64);
+        let task = tokio::spawn(async move { engine.answer(&id, "fix this bug", tx).await });
+        fixture.request().await.answer(call("write_file", json!({"path":"sample","content":"same"})));
+        fixture.request().await.answer(answer("done"));
+        fixture.request().await.answer(answer("still unchanged"));
+        let text = task.await.unwrap().unwrap();
+        assert!(text.contains("[lyon verification] UNVERIFIED") && text.contains("changed=false"), "{text}");
+        assert_eq!(std::fs::read(fixture.root.join("sample")).unwrap(), b"same");
+    }
+
+    #[tokio::test]
+    async fn reverted_write_is_not_implementation_evidence() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("sample"), "same").unwrap();
+        let id = fixture.store.create("noop").await.unwrap();
+        let engine = fixture.engine(1, false)
+            .with_tools(Tools::new(&fixture.root, true, true).unwrap())
+            .with_permissions(Permissions { write: Level::Allow, shell: Level::Allow, ..Permissions::default() })
+            .with_verification("standard", "code");
+        let (tx, _rx) = mpsc::channel(64);
+        let task = tokio::spawn(async move { engine.answer(&id, "fix this bug", tx).await });
+        fixture.request().await.answer(call("write_file", json!({"path":"sample","content":"temporary"})));
+        fixture.request().await.answer(call_as("revert", "write_file", json!({"path":"sample","content":"same"})));
+        fixture.request().await.answer(answer("done"));
+        fixture.request().await.answer(answer("still unchanged"));
+        let text = task.await.unwrap().unwrap();
+        assert!(text.contains("[lyon verification] UNVERIFIED") && text.contains("changed=false"), "{text}");
+        assert_eq!(std::fs::read(fixture.root.join("sample")).unwrap(), b"same");
+    }
+
+    #[tokio::test]
     async fn verification_hides_drafts_and_publishes_only_the_saved_answer() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("retry").await.unwrap();
@@ -6750,6 +8103,7 @@ mod tests {
         );
         let retry = fixture.request().await;
         assert!(retry.body.to_string().contains("补验"));
+        assert_eq!(rx.try_recv().unwrap(), Event::Checking);
         assert!(matches!(rx.try_recv(), Ok(Event::Usage { .. })));
         assert!(rx.try_recv().is_err());
         retry.answer(answer("[lyon verification] PASS\n**Pass**\nAll game checks passed.\n全部通过\n全部完成！\n验收通过\n保留 bypass 和 PASS_COUNT\n缺少证据"));
@@ -6760,6 +8114,24 @@ mod tests {
         assert!(!stored.iter().any(|m| m["content"] == "草稿 PASS"));
         assert_eq!(rx.recv().await, Some(Event::Delta(text)));
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn independent_prose53() {
+        let mut fixture = Fixture::new();
+        let engine = fixture.engine(1, false);
+        let source = fixture.model.clone();
+        let (tx, _rx) = mpsc::channel(16);
+        let task = tokio::spawn(async move {
+            engine.consult(&source, "Check password reset instructions and token budget\npassword: private53\nDATA:IMAGE/png;base64,private53", "cookie policy and authorization flow", &[], &tx).await
+        });
+        let req = fixture.request().await;
+        let body = req.body.to_string();
+        assert!(body.contains("Check password reset instructions and token budget"),"{body}");
+        assert!(body.contains("cookie policy and authorization flow"));
+        assert!(!body.contains("private53") && req.body.get("tools").is_none());
+        req.answer(answer("OK: evidence53"));
+        assert!(task.await.unwrap().contains("evidence53"));
     }
 
     #[tokio::test]
@@ -6795,6 +8167,165 @@ mod tests {
         let mut deltas = events.iter().filter(|e| e["type"] == "delta");
         assert_eq!(deltas.next().unwrap()["text"], text);
         assert!(deltas.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_without_tools_fails_without_another_request() {
+        for plan in [false, true] {
+            for text in ["", " \t\n"] {
+                let mut fixture = Fixture::new();
+                let id = fixture.store.create("empty").await.unwrap();
+                let engine = fixture.engine(1, true);
+                let engine = if plan { engine.planning() } else { engine };
+                let task = start(&engine, &id, "hello");
+                fixture.request().await.answer(answer(text));
+                tokio::select! {
+                    result = task => assert_eq!(result.unwrap().unwrap_err().to_string(), "empty model response"),
+                    _ = fixture.requests.recv() => panic!("unexpected extra request"),
+                }
+            }
+        }
+    }
+
+    /// A reply the engine rejected for being blank (no text, no tool call), or the
+    /// reminder that asked for it again, wherever either appears in a stored
+    /// transcript or a request body. A tool call with no text is legitimate.
+    fn blank_reply_leaks(messages: &[Value]) -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| {
+                let text = message["content"].as_str().unwrap_or_default();
+                (message["role"] == "assistant"
+                    && text.trim().is_empty()
+                    && message["tool_calls"].as_array().is_none_or(|calls| calls.is_empty()))
+                    || text.contains(EMPTY_REPLY_NUDGE)
+            })
+            .map(|message| message.to_string())
+            .collect()
+    }
+
+    fn message_roles(messages: &[Value]) -> Vec<&str> {
+        messages.iter().map(|message| message["role"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn empty_reply_after_tools_gets_one_chance_to_supply_a_real_answer() {
+        for text in [" \t\n", "  ok\n"] {
+            let mut fixture = Fixture::new();
+            let id = fixture.store.create("empty after tools").await.unwrap();
+            let task = start(&fixture.engine(1, true), &id, "hello");
+            fixture.request().await.answer(call("read_tasks", json!({})));
+            fixture.request().await.answer(answer(""));
+            // The one retry carries the reminder.
+            let retry = fixture.request().await;
+            let last = retry.body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "user");
+            assert!(last["content"].as_str().unwrap().contains(EMPTY_REPLY_NUDGE));
+            retry.answer(answer(text));
+            let result = tokio::select! {
+                result = task => result.unwrap(),
+                _ = fixture.requests.recv() => panic!("unexpected extra request"),
+            };
+            if text.trim().is_empty() {
+                assert_eq!(result.unwrap_err().to_string(), "empty model response");
+            } else {
+                result.unwrap();
+            }
+            // The transcript holds the prompt, the tool call the turn paid for, its
+            // result and then the reply or the abort note.
+            let stored = fixture.store.load(&id).await.unwrap();
+            assert_eq!(message_roles(&stored), ["user", "assistant", "tool", "assistant"], "{stored:?}");
+            assert_eq!(stored[1]["tool_calls"][0]["function"]["name"], "read_tasks");
+            assert_eq!(stored[2]["tool_call_id"], stored[1]["tool_calls"][0]["id"]);
+            assert!(blank_reply_leaks(&stored).is_empty(), "{stored:?}");
+            let expected = if text.trim().is_empty() { ABORT_NOTE } else { text };
+            assert_eq!(stored[3]["content"], expected);
+            // The next turn is asked from that same transcript.
+            let next = start(&fixture.engine(1, true), &id, "next");
+            let resumed = fixture.request().await;
+            let history = resumed.body["messages"].as_array().unwrap();
+            assert!(blank_reply_leaks(history).is_empty(), "{history:?}");
+            assert_eq!(message_roles(history), ["user", "assistant", "tool", "assistant", "user"]);
+            assert_eq!(history[1]["tool_calls"][0]["function"]["name"], "read_tasks");
+            assert_eq!(history[2]["tool_call_id"], stored[1]["tool_calls"][0]["id"]);
+            assert_eq!(history[3]["content"], expected);
+            assert_eq!(history[4]["content"], "next");
+            resumed.answer(answer("done"));
+            next.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_reply_between_tool_batches_is_neither_stored_nor_replayed() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("blank between tools").await.unwrap();
+        let task = start(&fixture.engine(1, true), &id, "hello");
+        fixture.request().await.answer(call_as("first", "read_tasks", json!({})));
+        fixture.request().await.answer(answer(""));
+        // The reminder is for the retry request alone.
+        let retry = fixture.request().await;
+        let last = retry.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains(EMPTY_REPLY_NUDGE));
+        retry.answer(call_as("second", "read_tasks", json!({})));
+        let after = fixture.request().await;
+        let sent = after.body["messages"].as_array().unwrap();
+        assert!(blank_reply_leaks(sent).is_empty(), "{sent:?}");
+        // The checkpoint written after the second batch is already final for the store.
+        let checkpoint = fixture.store.load(&id).await.unwrap();
+        assert_eq!(message_roles(&checkpoint), ["user", "assistant", "tool", "assistant", "tool"], "{checkpoint:?}");
+        assert!(blank_reply_leaks(&checkpoint).is_empty(), "{checkpoint:?}");
+        after.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        assert_eq!(message_roles(&stored), ["user", "assistant", "tool", "assistant", "tool", "assistant"], "{stored:?}");
+        assert!(blank_reply_leaks(&stored).is_empty(), "{stored:?}");
+        let ids: Vec<&str> = stored.iter().filter_map(|m| m["tool_call_id"].as_str()).collect();
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(stored[5]["content"], "done");
+        let next = start(&fixture.engine(1, true), &id, "next");
+        let resumed = fixture.request().await;
+        let history = resumed.body["messages"].as_array().unwrap();
+        assert!(blank_reply_leaks(history).is_empty(), "{history:?}");
+        let ids: Vec<&str> = history.iter().filter_map(|m| m["tool_call_id"].as_str()).collect();
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(history.last().unwrap()["content"], "next");
+        resumed.answer(answer("done"));
+        next.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_reply_under_verification_keeps_the_assessment_off_the_transcript() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("blank under verification").await.unwrap();
+        let engine = fixture
+            .engine(1, true)
+            .with_tools(Tools::new(&fixture.root, false, true).unwrap())
+            .with_permissions(Permissions { shell: Level::Allow, ..Permissions::default() })
+            .with_verification("standard", "code");
+        let task = start(&engine, &id, "verify code");
+        fixture.request().await.answer(call("read_tasks", json!({})));
+        fixture.request().await.answer(answer(""));
+        // The assessment asking for evidence is the reminder, on the retry request alone.
+        let retry = fixture.request().await;
+        let last = retry.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains("补验"), "{last}");
+        retry.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        assert_eq!(message_roles(&stored), ["user", "assistant", "tool", "assistant"], "{stored:?}");
+        assert!(blank_reply_leaks(&stored).is_empty(), "{stored:?}");
+        assert_eq!(stored[2]["tool_call_id"], stored[1]["tool_calls"][0]["id"]);
+        let text = stored[3]["content"].as_str().unwrap();
+        assert!(text.starts_with("done") && text.contains("[lyon verification]"), "{text}");
+        let next = start(&fixture.engine(1, true), &id, "next");
+        let resumed = fixture.request().await;
+        let history = resumed.body["messages"].as_array().unwrap();
+        assert!(blank_reply_leaks(history).is_empty(), "{history:?}");
+        assert_eq!(message_roles(history), ["user", "assistant", "tool", "assistant", "user"]);
+        resumed.answer(answer("done"));
+        next.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -6869,7 +8400,7 @@ mod tests {
         }
         let mut fixture = Fixture::new();
         let first = fixture.store.create("one").await.unwrap();
-        let engine = fixture.engine(1, true).local(Tools::new(&fixture.root, false, false).unwrap());
+        let engine = fixture.writable_engine().local(Tools::new(&fixture.root, false, false).unwrap());
         let run = start(&engine, &first, "find the entry point");
         let opening = fixture.request().await;
         assert_eq!(opening.body["messages"].as_array().unwrap().last().unwrap()["content"], "find the entry point");
@@ -6945,7 +8476,10 @@ mod tests {
     async fn failed_turn_persists_prompt_and_error_for_model_switch_handoff() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("quota-handoff").await.unwrap();
-        let engine_a = fixture.engine(1, false);
+        let mut engine_a = fixture.engine(1, false);
+        // This caller owns the manual switch and wants a persisted handoff,
+        // not an unattended retry loop.
+        engine_a.outer_fallback = true;
         let task = start(&engine_a, &id, "check batman 3mf for bambu x2d ams");
         fixture
             .request()
@@ -6962,6 +8496,7 @@ mod tests {
         assert_eq!(saved[0]["role"], "user");
         assert_eq!(saved[0]["content"], "check batman 3mf for bambu x2d ams");
         assert_eq!(saved[1]["role"], "assistant");
+        assert_eq!(saved[1]["lyon_interruption"], "request_failed");
         let note = saved[1]["content"].as_str().unwrap_or("");
         assert!(note.contains("quota_exhausted"), "expected error in handoff note, got: {note}");
 
@@ -7318,37 +8853,112 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn bounded_tool_loop_saves_completed_pairs_and_resume_report() {
-        let mut fixture = Fixture::new();
-        std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
-        let id = fixture.store.create("loop").await.unwrap();
-        let engine = fixture.engine(1, true).with_max_tool_calls(MAX_STEPS);
-        let task = start(&engine, &id, "loop");
-        // Pin the budget to 128 so the turn ends at MAX_STEPS (the default 256 raises it).
-        let steps = MAX_STEPS;
+    async fn send_one_read_per_step(fixture: &mut Fixture, steps: usize) {
+        std::fs::write(fixture.root.join("input.txt"), "text\n".repeat(steps)).unwrap();
         for index in 0..steps {
-            fixture
-                .request()
-                .await
-                .answer(json!({"role":"assistant", "content":null,
-                "tool_calls":[{"id":format!("call-{index}"), "type":"function", "function":{
-                    "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
+            fixture.request().await.answer(call_as(
+                &format!("call-{index}"), "read_file", json!({"path":"input.txt","start_line":index+1,"end_line":index+1}),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn alternating_reads_ignore_ledger_annotations_and_reach_a_saved_stop() {
+        for paths in [1, 2] {
+            let mut fixture = Fixture::new();
+            for i in 0..paths { std::fs::write(fixture.root.join(format!("f{i}")),"text").unwrap(); }
+            let id = fixture.store.create("stall").await.unwrap();
+            let engine = fixture.engine(1,true);
+            let task = start(&engine,&id,"read repeatedly");
+            let mut hints = 0;
+            for i in 0..18 + paths - 1 {
+                let request=fixture.request().await;
+                if request.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().contains("最近 12 批") {
+                    assert_eq!(i,12+paths-1);
+                    hints+=1;
+                }
+                request.answer(call_as(&format!("id{i}"),"read_file",json!({"path":format!("f{}",i%paths)})));
+            }
+            tokio::time::timeout(Duration::from_secs(3),task).await.unwrap().unwrap().unwrap();
+            assert_eq!(hints,1);
+            let saved=fixture.store.load(&id).await.unwrap();
+            assert!(saved.last().unwrap()["content"].as_str().unwrap().contains("已停止重复轮询"));
+            assert_eq!(saved.iter().filter(|m|m["role"]=="tool").count(),18+paths-1);
+            assert!(fixture.requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_tool_budget_allows_final_text_but_rejects_an_extra_tool() {
+        for extra in [false, true] {
+            let mut fixture = Fixture::new();
+            let id = fixture.store.create("loop").await.unwrap();
+            let engine = fixture.writable_engine().with_max_tool_calls(MAX_STEPS);
+            let task = start(&engine, &id, "loop");
+            send_one_read_per_step(&mut fixture, MAX_STEPS).await;
+            let request = fixture.request().await;
+            let final_text = if extra {
+                request.answer(call_as("extra", "write_file", json!({"path":"unexpected","content":"x"})));
+                let wrap = fixture.request().await;
+                assert!(wrap.body["tools"].as_array().is_none_or(Vec::is_empty));
+                let prompt = wrap.body["messages"].to_string();
+                assert!(prompt.contains("tool_limit"));
+                assert!(prompt.contains("input.txt(x128)") && prompt.contains("lyon -c -p"));
+                wrap.answer(answer("stopped"));
+                "stopped"
+            } else {
+                request.answer(answer("finished"));
+                "finished"
+            };
+            task.await.unwrap().unwrap();
+            assert!(!fixture.root.join("unexpected").exists());
+            let saved = fixture.store.load(&id).await.unwrap();
+            assert_eq!(saved.len(), MAX_STEPS * 2 + 2);
+            for (index, pair) in saved[1..saved.len() - 1].chunks_exact(2).enumerate() {
+                assert_eq!(pair[0]["tool_calls"][0]["id"], format!("call-{index}"));
+                assert_eq!(pair[1]["role"], "tool");
+                assert_eq!(pair[1]["tool_call_id"], pair[0]["tool_calls"][0]["id"]);
+                assert_ne!(pair[1]["lyon_failed"], true);
+            }
+            assert_eq!(saved.last().unwrap()["content"], final_text);
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_tool_budget_final_step_respects_explicit_request_limit() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("request cap").await.unwrap();
+        let engine = fixture.engine(1, true).with_max_tool_calls(MAX_STEPS)
+            .scheduled(crate::scheduler::Policy {
+                requests: MAX_STEPS, ..crate::scheduler::Policy::fixed(1)
+            });
+        let task = start(&engine, &id, "loop");
+        send_one_read_per_step(&mut fixture, MAX_STEPS).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap_err();
+        assert!(err.to_string().contains("request_limit"), "{err}");
+        assert!(fixture.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_id_cannot_replay_a_write_even_in_the_next_batch() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("duplicate id").await.unwrap();
+        let task = start(&fixture.writable_engine(), &id, "check");
+        let mut first = call_as("dup", "write_file", json!({"path":"a","content":"once"}));
+        let duplicate = call_as("dup", "write_file", json!({"path":"b","content":"twice"}));
+        first["tool_calls"].as_array_mut().unwrap().push(duplicate["tool_calls"][0].clone());
+        fixture.request().await.answer(first);
+        for i in 0..2 {
+            let retry = fixture.request().await;
+            let errors = retry.body["messages"].as_array().unwrap();
+            let last = errors.last().unwrap();
+            assert!(last["content"].as_str().unwrap().contains("duplicate tool call ID"));
+            assert_ne!(last["tool_call_id"], "dup");
+            retry.answer(if i == 0 { duplicate.clone() } else { answer("reported") });
         }
         task.await.unwrap().unwrap();
-        let saved = fixture.store.load(&id).await.unwrap();
-        // One assistant/tool pair per step, the user prompt, and the local report.
-        assert_eq!(saved.len(), steps * 2 + 2);
-        let pairs: Vec<&Value> = saved[1..saved.len() - 1]
-            .iter()
-            .filter(|m| m["role"] != "user")
-            .collect();
-        assert_eq!(pairs.len(), MAX_STEPS * 2);
-        for pair in pairs.as_chunks::<2>().0 {
-            assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
-        }
-        let report = saved.last().unwrap()["content"].as_str().unwrap();
-        assert!(report.contains("input.txt(x128)") && report.contains("lyon -c -p"), "{report}");
+        assert_eq!(std::fs::read_to_string(fixture.root.join("a")).unwrap(), "once");
+        assert!(!fixture.root.join("b").exists());
     }
 
     #[tokio::test]
@@ -7360,7 +8970,14 @@ mod tests {
             {"id":" \t ","type":"function","function":{"name":"write_file",
                 "arguments":r#"{"path":"unexpected","content":"x"}"#}}
         ]}));
-        assert!(task.await.unwrap().unwrap_err().to_string().contains("missing tool call ID"));
+        let repair = fixture.request().await;
+        let messages = repair.body["messages"].as_array().unwrap();
+        let refusal = messages.last().unwrap();
+        assert_eq!(refusal["role"], "tool");
+        assert!(refusal["content"].as_str().unwrap().contains("missing tool call ID"));
+        assert_eq!(refusal["tool_call_id"], messages[messages.len()-2]["tool_calls"][0]["id"]);
+        repair.answer(answer("reported"));
+        task.await.unwrap().unwrap();
         assert!(!fixture.root.join("unexpected").exists());
     }
 
@@ -7398,18 +9015,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn budget_gate_allows_investigation_through_last_read() {
+        for (prompt, plan) in [
+            ("继续排查还有至少100个bug没找出来，查看所有没触及的代码", false),
+            ("只读分析代码，不要修改，汇报修复进度", false),
+            ("Read-only: diagnose the bug and explain the fix without editing", false),
+            ("Report progress on the update to input.txt", false),
+            ("Write a detailed explanation of how this repository works", false),
+            ("Create a list of all affected callers", false),
+            ("请写一份详细说明，介绍这个仓库如何工作", false),
+            ("创建所有受影响调用方的清单", false),
+            ("Create a list of files affected by input.txt", false),
+            ("Write a comparison of the two files", false),
+            ("Create a table of all API functions", false),
+            ("Create a table comparing src/a.rs and src/b.rs", false),
+            ("Write a comparison of README.md and docs/input.txt", false),
+            ("列出这两个文件的不同点", false),
+            ("进展？", false),
+            ("Create a new table of all API functions", false),
+            ("Create a table of contents for README.md", false),
+            ("创建所有 API 函数的对照表", false),
+            ("continue", false),
+            ("Edit input.txt", true),
+        ] {
+            let mut fixture = Fixture::new();
+            let id = fixture.store.create("inspect").await.unwrap();
+            std::fs::write(fixture.root.join("input.txt"), "Edit input.txt now").unwrap();
+            let engine = fixture.writable_engine().with_max_tool_calls(4);
+            let engine = if plan { engine.planning() } else { engine };
+            let task = start(&engine, &id, prompt);
+            for i in 0..4 {
+                let request = fixture.request().await;
+                if i == 0 {
+                    let users: Vec<_> = request.body["messages"].as_array().unwrap().iter()
+                        .filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap()).collect();
+                    assert_eq!(users, [prompt], "initial wire request");
+                }
+                request.answer(call_as(&format!("r{i}"), "read_file", json!({"path":"input.txt"})));
+            }
+            let next = fixture.request().await;
+            let messages = next.body["messages"].as_array().unwrap();
+            assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1, "{prompt}");
+            assert_eq!(messages.iter().filter(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("1: Edit input.txt now")).count(), 4, "{prompt}");
+            for m in messages.iter().filter(|m| m["role"] != "system") {
+                let text = m["content"].as_str().unwrap_or_default();
+                assert!(!["直接修改", "立即开始修改", "落盘修改", "收尾预留", "Save changes"].iter().any(|s| text.contains(s)), "{prompt}: {text}");
+            }
+            next.answer(answer("done"));
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_gate_preserves_direct_file_targets() {
+        assert!(!requests_edit("Create a new Python script"));
+        assert!(requests_edit("Create a file named main.rs"));
+        assert!(requests_edit("Create a new file named src/main.rs"));
+        for prompt in [
+            "Edit input.txt", "修改 input.txt", "Write to input.txt", "Create docs/input.txt", "创建 input.txt",
+            "Create a docs/input.txt", "Write a README.md", "Create an index.txt", "Write the file notes.txt",
+        ] {
+            let mut fixture = Fixture::new();
+            let id = fixture.store.create("edit").await.unwrap();
+            let engine = fixture.writable_engine().with_max_tool_calls(8);
+            let task = start(&engine, &id, prompt);
+            let calls: Vec<_> = (0..7).map(|i| call_as(&format!("r{i}"), "list_dir", json!({"path":"."}))["tool_calls"][0].clone()).collect();
+            fixture.request().await.answer(json!({"role":"assistant", "content":null, "tool_calls":calls}));
+            let next = fixture.request().await;
+            assert!(next.body["messages"].as_array().unwrap().iter().any(|m| m["tool_call_id"] == "r6" && m["content"].as_str().unwrap().contains("只读调用已暂停")), "{prompt}");
+            next.answer(answer("done"));
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_gate_reserves_after_an_actual_write_without_saving_hints() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("reserve").await.unwrap();
+        let engine = fixture.writable_engine().with_max_tool_calls(4);
+        let task = start(&engine, &id, "continue");
+        fixture.request().await.answer(call_as("a", "list_dir", json!({"path":"."})));
+        fixture.request().await.answer(call_as("b", "write_file", json!({"path":"out", "content":"done"})));
+        let next = fixture.request().await;
+        assert!(next.body["messages"].to_string().contains("[lyon reserve]"));
+        next.answer(call_as("c", "read_file", json!({"path":"out"})));
+        let next = fixture.request().await;
+        assert!(next.body["messages"].as_array().unwrap().iter().any(|m| m["tool_call_id"] == "c" && m["content"].as_str().unwrap().contains("收尾预留")));
+        next.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        assert_eq!(stored.iter().filter(|m| m["role"] == "user").count(), 1);
+    }
+
+    #[tokio::test]
     async fn budget_gate_reminds_at_half_and_blocks_reads_at_three_quarters() {
         let mut fixture = Fixture::new();
-        std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
+        std::fs::write(fixture.root.join("input.txt"), "text\n".repeat(33)).unwrap();
         let id = fixture.store.create("gate").await.unwrap();
         let engine = fixture.writable_engine().with_max_tool_calls(32);
-        let task = start(&engine, &id, "gate");
+        let task = start(&engine, &id, "修改 input.txt");
+        let mut reminded = 0;
         // 24 reads, eight free refusals, then the independent loop breaker.
         for index in 0..33 {
             let request = fixture.request().await;
+            reminded += usize::from(request.body["messages"].to_string().contains("一半以上工具调用额度"));
             request.answer(json!({"role":"assistant","content":null,
                 "tool_calls":[{"id":format!("r{index}"),"type":"function","function":{
-                    "name":"read_file","arguments":"{\"path\":\"input.txt\"}"}}]}));
+                    "name":"read_file","arguments":json!({"path":"input.txt","end_line":(index+1).max(3)}).to_string()}}]}));
         }
         let final_request = fixture.request().await;
         let messages = final_request.body["messages"].as_array().unwrap();
@@ -7423,10 +9135,6 @@ mod tests {
         assert!(texts[2].contains("已读 3 次"), "third unchanged read is nudged: {}", texts[2]);
         assert!(texts[24..].iter().all(|t| t.contains("只读调用已暂停")), "75%+ blocked: {:?}", &texts[24..]);
         assert!(texts[24].contains("已用 24/32"), "{}", texts[24]);
-        let reminded = messages.iter()
-            .filter(|m| m["role"] == "user")
-            .filter_map(|m| m["content"].as_str())
-            .filter(|t| t.contains("一半以上工具调用额度")).count();
         assert_eq!(reminded, 1, "exactly one half-budget reminder");
         // The limit report lists the ledger, the open items and the resume hint.
         let wrap = messages.iter()
@@ -7437,6 +9145,8 @@ mod tests {
         assert!(wrap.contains("已改文件：无") && wrap.contains("未完成项：账本无记录"), "{wrap}");
         final_request.answer(answer("done"));
         task.await.unwrap().unwrap();
+        let stored = fixture.store.load(&id).await.unwrap();
+        assert_eq!(stored.iter().filter(|m| m["role"] == "user").count(), 1);
     }
 
     #[tokio::test]
@@ -7445,7 +9155,7 @@ mod tests {
         std::fs::write(fixture.root.join("input.txt"), "text").unwrap();
         let id = fixture.store.create("gate batch").await.unwrap();
         let engine = fixture.writable_engine().with_max_tool_calls(32);
-        let task = start(&engine, &id, "gate batch");
+        let task = start(&engine, &id, "Edit input.txt");
         let batch = |first: usize, count: usize| {
             let calls: Vec<Value> = (first..first + count)
                 .map(|index| json!({"id":format!("r{index}"),"type":"function","function":{
@@ -7742,6 +9452,60 @@ mod tests {
         assert_eq!(saved[5]["content"], "resumed");
     }
 
+    #[tokio::test]
+    async fn interrupted_synthetic_checkpoint_keeps_note_and_whole_turn_boundary() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("retry").await.unwrap();
+        let engine = fixture.engine(1, true).cancellable_job();
+        let task = start(&engine, &id, "original prompt");
+        // An open checklist item is the reminder that reaches a checkpoint as a
+        // synthetic prompt; a rejected blank reply no longer does.
+        fixture.request().await.answer(call_as("first", "update_tasks", json!({"tasks":[{"text":"ship the fix","status":"pending"}]})));
+        fixture.request().await.answer(answer("still working"));
+        let retry = fixture.request().await;
+        assert_eq!(retry.body["messages"][4]["role"], "user");
+        assert!(retry.body["messages"][4]["content"].as_str().unwrap().starts_with("[Lyon supervisor: checklist; not a user request]"));
+        retry.answer(call("read_tasks", json!({})));
+        let pending = fixture.request().await;
+        let prefix = fixture.store.load(&id).await.unwrap();
+        assert_eq!(prefix[0]["content"], "original prompt");
+        assert_eq!(prefix[0]["lyon_user_turn"], true);
+        assert_eq!(prefix[4]["lyon_user_turn"], false);
+        assert!(engine.try_cancel());
+        assert!(task.await.unwrap().is_err());
+        drop(pending);
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(&saved[..prefix.len()], prefix);
+        let note = &saved[prefix.len()];
+        assert_eq!(note["content"], ABORT_NOTE);
+        assert_eq!(note["lyon_interruption"], "cancelled");
+        assert!(note["lyon_elapsed_ms"].is_u64());
+        let next = start(&fixture.engine(1, false), &id, "next");
+        let request = fixture.request().await;
+        assert!(!request.body.to_string().contains("lyon_user_turn"));
+        request.answer(answer("done"));
+        next.await.unwrap().unwrap();
+        fixture.store.undo(&id).await.unwrap();
+        fixture.store.undo(&id).await.unwrap();
+        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        fixture.store.redo(&id).await.unwrap();
+        assert_eq!(fixture.store.load(&id).await.unwrap(), saved);
+    }
+
+    #[test]
+    fn interrupted_after_persisted_synthetic_tail_appends_a_new_note() {
+        let mut messages = vec![
+            json!({"role":"user","content":"original"}),
+            call_as("done", "read_tasks", json!({})),
+            json!({"role":"tool","tool_call_id":"done","content":"[]"}),
+            json!({"role":"user","content":"vision note"}),
+        ];
+        let prefix = messages.clone();
+        finish_interrupted(&mut messages, 0, prefix.len(), None);
+        assert_eq!(&messages[..prefix.len()], prefix);
+        assert_eq!(messages[prefix.len()]["content"], ABORT_NOTE);
+    }
+
     #[test]
     fn interrupted_parallel_batch_keeps_out_of_order_completion() {
         let mut batch = call_as("pending", "read_tasks", json!({}));
@@ -7755,7 +9519,7 @@ mod tests {
             Value::Null,
             json!({"role":"tool","tool_call_id":"done","content":"[]"}),
         ];
-        finish_interrupted(&mut messages, 0, None);
+        finish_interrupted(&mut messages, 0, 1, None);
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[1], call_as("done", "read_tasks", json!({})));
         assert_eq!(messages[2]["tool_call_id"], "done");
@@ -7895,6 +9659,37 @@ mod tests {
     }
 
     #[test]
+    fn context_window_budget_and_switch56() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let (rt, mut chat) = crate::commands::fixture_chat(&fixture.root, &fixture.root.join("ctx.db"), &fixture.base)?;
+        chat.engine = chat.engine.configured(usize::MAX, 0);
+        assert_eq!(chat.engine.compact_limit(), 358400);
+        let wide = Model::new(&fixture.base, None, "business-gpt-6.3-astra")?;
+        let mut routed = chat.engine.clone();
+        routed.routed = Some(Arc::new(wide));
+        assert_eq!(routed.compact_limit(), 1120000);
+        assert_eq!(routed.clone().configured(1024, 0).compact_limit(), 1024);
+        assert_eq!(routed.configured(0, 0).compact_limit(), 0);
+        rt.block_on(async {
+            let id = chat.store.create("usage56").await.unwrap();
+            chat.switch_session(Some(id.clone()));
+            let task = start(&chat.engine, &id, "ping");
+            let req = fixture.request().await;
+            assert!(req.body["messages"].to_string().contains("ping"));
+            req.answer_with_usage(answer("pong"), json!({"prompt_tokens":64000,"completion_tokens":10,"total_tokens":64010}));
+            task.await.unwrap().unwrap();
+            assert_eq!(chat.engine.context_tokens(), 64000);
+            chat.switch_session(Some(id));
+            assert!(crate::ctx_gauge(chat.engine.context_tokens(), 128000).unwrap().contains("50%"));
+            chat.switch_session(None);
+            assert_eq!(chat.engine.context_tokens(), 0);
+            assert!(crate::ctx_gauge(chat.engine.context_tokens(), 128000).is_none());
+            assert_eq!(chat.engine.usage().await.total(), 64010);
+        });
+        Ok(())
+    }
+
+    #[test]
     fn budget_counts_ascii_quarters_and_multibyte_characters() {
         assert!(!over_budget(&[json!("abcdef")], 9));
         assert!(over_budget(&[json!("中文")], 9));
@@ -7905,6 +9700,7 @@ mod tests {
                 "role": "assistant",
                 "content": "ok",
                 "lyon_thinking": "思".repeat(5000),
+                "lyon_native": {"replay":"x".repeat(5000)},
                 "lyon_elapsed_ms": 12345
             })],
             100
@@ -7951,6 +9747,314 @@ mod tests {
         let full = saved[2]["content"].as_str().unwrap();
         assert!(full.len() <= TOOL_BYTES && full.starts_with("1: start") && full.ends_with("end\n"));
         assert!(!json!(saved).to_string().contains("private failure"));
+    }
+
+    #[test]
+    fn fallback_window_keeps_prompts_request_and_newest_whole_groups_within_the_allowance() {
+        fn ids(window: &[Value]) -> Vec<&str> {
+            window
+                .iter()
+                .filter_map(|m| m["tool_call_id"].as_str())
+                .collect()
+        }
+        let group = |id: &str| {
+            vec![
+                call_as(id, "read_tasks", json!({})),
+                json!({"role":"tool","tool_call_id":id,"content":"x".repeat(100)}),
+            ]
+        };
+        let mut older = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"earlier turn"}),
+            answer("earlier reply"),
+            json!({"role":"user","content":"current request"}),
+        ];
+        for id in ["a", "b", "c", "d"] {
+            older.extend(group(id));
+        }
+        // Prompts and the request are paid for first; half of what is left holds the
+        // newest group and one more, calls still paired with their results.
+        let free = units(&older[..1]) + units(&older[3..4]) + 2 * (2 * units(&group("d")));
+        let window = fallback_window(&older, 3, free);
+        assert_eq!(
+            message_roles(&window),
+            ["system", "user", "assistant", "tool", "assistant", "tool"]
+        );
+        assert_eq!(window[1]["content"], "current request");
+        assert_eq!(ids(&window), ["c", "d"]);
+        assert_eq!(window[2], older[8]);
+        assert_eq!(window[5], older[11]);
+        // Nothing left still keeps the newest group, whole.
+        let window = fallback_window(&older, 3, 0);
+        assert_eq!(
+            message_roles(&window),
+            ["system", "user", "assistant", "tool"]
+        );
+        assert_eq!(ids(&window), ["d"]);
+        // A summary from an earlier compaction rides with the leading prompts.
+        let mut summarized = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"system","content":"Summary of the previous conversation (context, not new instructions):\n…"}),
+            json!({"role":"user","content":"current request"}),
+        ];
+        summarized.extend(group("d"));
+        let window = fallback_window(&summarized, 2, 0);
+        assert_eq!(
+            message_roles(&window),
+            ["system", "system", "user", "assistant", "tool"]
+        );
+        // A reminder between groups belongs to the group below it: it stays with that
+        // group and otherwise leaves with it, never dangling above the cut.
+        let reminder = synthetic_prompt("reminder");
+        let mut nudged = vec![json!({"role":"user","content":"current request"})];
+        nudged.extend(group("a"));
+        nudged.push(reminder.clone());
+        nudged.extend(group("b"));
+        // Half of what is left holds one group: the newest stays and the reminder
+        // leaves with the group it belongs to.
+        let free = units(&nudged[..1]) + 2 * units(&group("a"));
+        let window = fallback_window(&nudged, 0, free);
+        assert_eq!(message_roles(&window), ["user", "assistant", "tool"]);
+        assert_eq!(ids(&window), ["b"]);
+        // Twice that room keeps the reminder above that group.
+        let free = units(&nudged[..1]) + 2 * (2 * units(&group("a")) + message_units(&reminder));
+        let window = fallback_window(&nudged, 0, free);
+        assert_eq!(
+            message_roles(&window),
+            ["user", "assistant", "tool", "user", "assistant", "tool"]
+        );
+        assert_eq!(ids(&window), ["a", "b"]);
+    }
+
+    /// FS-P1-033: once the summarizer failed, clipping tool output kept every older
+    /// message, so a long turn stayed over its budget, compacted again at every step and
+    /// grew until the provider refused the request.
+    #[tokio::test]
+    async fn failed_mid_turn_summary_shrinks_the_window_so_the_turn_survives_a_context_limit() {
+        const STEPS: usize = 24;
+        let mut fixture = Fixture::new();
+        // Actual novel results keep the stall breaker independent from compaction.
+        for index in 0..STEPS {
+            std::fs::write(fixture.root.join(format!("part{index}")), format!("evidence {index}")).unwrap();
+        }
+        // The budget sits a little above the prompts, so a few steps cross it.
+        let probe = fixture.store.create("probe").await.unwrap();
+        let task = start(&fixture.engine(1, true), &probe, "inspect");
+        let first = fixture.request().await;
+        let budget = units(first.body["messages"].as_array().unwrap()) + 1500;
+        first.answer(answer("done"));
+        task.await.unwrap().unwrap();
+
+        let id = fixture.store.create("fallback window").await.unwrap();
+        fixture
+            .store
+            .append(&id, 0, &[json!({"role":"system","content":"rules"})])
+            .await
+            .unwrap();
+        let engine = fixture.engine(1, true).configured(budget, 0);
+        let mut task = start(&engine, &id, "inspect");
+        let mut step = 0usize;
+        let mut limit: Option<usize> = None;
+        let mut compacted = 0usize;
+        let mut sizes: Vec<usize> = Vec::new();
+        loop {
+            let request = tokio::select! {
+                request = fixture.request() => request,
+                result = &mut task => panic!("turn ended at step {step}: {result:?}"),
+            };
+            if request.body.get("tools").is_none() {
+                // Only the summarizer comes without tools, and it never answers.
+                request
+                    .reply
+                    .send((400, json!({"error":{"message":"summary refused"}})))
+                    .unwrap();
+                continue;
+            }
+            let history = request.body["messages"].as_array().unwrap();
+            let size = units(history);
+            sizes.push(size);
+            if sizes.len() == 2 {
+                // The provider refuses a history larger than the budget plus five more
+                // steps of the growth seen so far.
+                limit = Some(budget + 5 * (sizes[1] - sizes[0]));
+            }
+            if limit.is_some_and(|limit| size >= limit) {
+                request
+                    .reply
+                    .send((400, json!({"error":{"message":"context length exceeded"}})))
+                    .unwrap();
+                continue;
+            }
+            // From the third step on compaction may run, and what it sends fits the budget.
+            assert!(
+                step < 2 || size < budget,
+                "step {step}: the window is {size} units, over the budget {budget}"
+            );
+            let summary_at = history.iter().position(|m| {
+                m["role"] == "system"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("Summary of the previous conversation"))
+            });
+            if let Some(at) = summary_at {
+                compacted += 1;
+                // Prompts, the request, one summary, then whole groups, the newest batch last.
+                assert_eq!(history[0]["content"], "rules", "{history:?}");
+                assert_eq!(history[1]["role"], "user", "{history:?}");
+                assert!(
+                    1 < at && history[at + 1..].iter().all(|m| m["role"] != "system"),
+                    "{history:?}"
+                );
+                let ids: Vec<String> = history
+                    .iter()
+                    .filter_map(|m| m["tool_call_id"].as_str().map(str::to_owned))
+                    .collect();
+                assert_eq!(
+                    ids[ids.len() - 2..].to_vec(),
+                    vec![format!("r{}", step - 2), format!("r{}", step - 1)],
+                    "{ids:?}"
+                );
+                assert!(
+                    !ids.iter().any(|id| id == "r0"),
+                    "old groups stay dropped: {ids:?}"
+                );
+                for (i, message) in history.iter().enumerate() {
+                    if let Some(id) = message["tool_call_id"].as_str() {
+                        assert!(
+                            history[..i].iter().any(|m| m["tool_calls"]
+                                .as_array()
+                                .is_some_and(|calls| calls.iter().any(|c| c["id"] == id))),
+                            "orphan result {id}: {history:?}"
+                        );
+                    }
+                    for call in message["tool_calls"].as_array().into_iter().flatten() {
+                        assert!(
+                            history[i + 1..]
+                                .iter()
+                                .any(|m| m["tool_call_id"] == call["id"]),
+                            "dangling call {}: {history:?}",
+                            call["id"]
+                        );
+                    }
+                }
+            }
+            if step == STEPS {
+                request.answer(answer("done"));
+                break;
+            }
+            request.answer(call_as(&format!("r{step}"), "read_file", json!({"path":format!("part{step}")})));
+            step += 1;
+        }
+        task.await.unwrap().unwrap();
+        assert!(compacted >= 1, "the turn never compacted: {sizes:?}");
+        // Only the model window shrank; the transcript keeps every group.
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 3 + 2 * STEPS);
+        assert_eq!(saved[0]["content"], "rules");
+        let ids: Vec<String> = saved
+            .iter()
+            .filter_map(|m| m["tool_call_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ids, (0..STEPS).map(|i| format!("r{i}")).collect::<Vec<_>>());
+        assert!(
+            !json!(saved)
+                .to_string()
+                .contains("Summary of the previous conversation")
+        );
+    }
+
+    /// FS-P1-033: the summarizer succeeds once, then fails on the next compaction of
+    /// the same turn. The fallback window must still carry the exact request once and
+    /// keep the newest tool calls paired with their results.
+    #[tokio::test]
+    async fn summary_succeeds_once_then_fails_keeps_request_once_and_newest_calls_paired() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("summary then failure").await.unwrap();
+        fixture
+            .store
+            .append(&id, 0, &[json!({"role":"system","content":"retain me"})])
+            .await
+            .unwrap();
+        std::fs::write(fixture.root.join("large"), "z".repeat(4096)).unwrap();
+        std::fs::write(fixture.root.join("large2"), "y".repeat(4096)).unwrap();
+        let engine = fixture.engine(1, true).configured(1024, 0);
+        let task = start(&engine, &id, "inspect");
+        // Steps 0 and 1 fill the window past the budget.
+        fixture
+            .request()
+            .await
+            .answer(call_as("first", "read_file", json!({"path":"large"})));
+        fixture
+            .request()
+            .await
+            .answer(call_as("second", "read_tasks", json!({})));
+        // Step 2: the first compaction, and the summarizer succeeds.
+        let summarizer = fixture.request().await;
+        assert!(summarizer.body.get("tools").is_none());
+        summarizer.answer(answer("first summary"));
+        let after_summary = fixture.request().await;
+        assert!(after_summary.body.get("tools").is_some());
+        let history = after_summary.body["messages"].as_array().unwrap();
+        assert!(
+            history.iter().any(|m| m["content"]
+                .as_str()
+                .is_some_and(|t| t.contains("first summary"))),
+            "{history:?}"
+        );
+        // A big newest batch pushes the same turn over its budget again.
+        after_summary.answer(call_as("third", "read_file", json!({"path":"large2"})));
+        // Step 3: the second compaction, and the summarizer fails this time.
+        let summarizer = fixture.request().await;
+        assert!(summarizer.body.get("tools").is_none());
+        summarizer
+            .reply
+            .send((400, json!({"error":{"message":"summary refused"}})))
+            .unwrap();
+        let next = fixture.request().await;
+        let history = next.body["messages"].as_array().unwrap();
+        let requests: Vec<&Value> = history.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the exact request appears once: {history:?}"
+        );
+        assert_eq!(requests[0]["content"], "inspect", "{history:?}");
+        let newest = history
+            .iter()
+            .rposition(|m| m["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()))
+            .unwrap();
+        assert_eq!(newest, history.len() - 2, "{history:?}");
+        let called: Vec<&str> = history[newest]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|call| call["id"].as_str())
+            .collect();
+        let answered: Vec<&str> = history[newest + 1..]
+            .iter()
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(called, answered, "newest tool calls paired: {history:?}");
+        assert_eq!(called, ["third"], "{history:?}");
+        for (i, message) in history.iter().enumerate() {
+            if let Some(id) = message["tool_call_id"].as_str() {
+                assert!(
+                    history[..i].iter().any(|m| m["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().any(|c| c["id"] == id))),
+                    "orphan result {id}: {history:?}"
+                );
+            }
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                assert!(
+                    history[i + 1..].iter().any(|m| m["tool_call_id"] == call["id"]),
+                    "dangling call {}: {history:?}",
+                    call["id"]
+                );
+            }
+        }
+        next.answer(answer("done"));
+        task.await.unwrap().unwrap();
     }
 
     /// M19: a mid-turn compaction summary is a `system` message after the leading prompt.
@@ -8303,9 +10407,16 @@ mod tests {
             .request()
             .await
             .answer(json!({"role":"assistant","content":null,"tool_calls":calls}));
-        let error = task.await.unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "tool call limit exceeded");
-        assert!(fixture.store.load(&id).await.unwrap().is_empty());
+        let repair = fixture.request().await;
+        let messages = repair.body["messages"].as_array().unwrap();
+        let errors: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(errors.len(), MAX_TOOL_CALLS + 1);
+        for (index, msg) in errors.iter().enumerate() {
+            assert_eq!(msg["tool_call_id"], format!("call-{index}"));
+            assert!(msg["content"].as_str().unwrap().contains("tool call limit exceeded"));
+        }
+        repair.answer(answer("reported"));
+        task.await.unwrap().unwrap();
     }
 
     #[test]
@@ -8391,6 +10502,9 @@ mod tests {
         let engine = fixture.writable_engine();
         assert!(engine.authorize("s", "write_file", r#"{"path":"tests/fixtures/permissions.json"}"#).await);
         for (name, args) in [
+            ("write_file", json!({"path":".mcp.json", "content":"{}"})),
+            ("edit_file", json!({"path":"@project/.lyon/hooks.json"})),
+            ("apply_patch", json!({"patch":"*** Begin Patch\n*** Add File: a\n+text\n*** Add File: .lyon/mcp.json\n+{}\n*** End Patch"})),
             ("write_file", json!({"path":"./.lyon//permission-rules.json", "content":"{}"})),
             ("edit_file", json!({"path":"@project/.lyon/permission-rules.json"})),
             ("apply_patch", json!({"patch":"*** Begin Patch\n*** Add File: a\n+text\n*** Add File: .lyon/permission-rules.json\n+{}\n*** End Patch"})),
@@ -9775,6 +11889,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_selects_real_prompts_by_provenance_not_wording() {
+        let mut fixture = Fixture::new();
+        let history = vec![
+            synthetic_prompt("internal only"),
+            json!({"role":"user","content":"same wording","lyon_user_turn":true}),
+            synthetic_prompt("same wording"),
+            json!({"role":"user","content":"same wording"}),
+            answer("saved"),
+        ];
+        let fallback = local_compact_fallback(&history);
+        let text = fallback["content"].as_str().unwrap();
+        assert!(text.contains("[initial request] same wording"));
+        assert!(text.contains("[user] same wording"));
+        assert_eq!(text.matches("same wording").count(), 2);
+        assert!(!text.contains("internal only"));
+
+        for auto in [false, true] {
+            let id = fixture.store.create("compact").await.unwrap();
+            fixture.store.append(&id, 0, &history).await.unwrap();
+            let engine = fixture.engine(1, false).configured(1, 0);
+            let task = if auto {
+                start(&engine, &id, "next")
+            } else {
+                compact(&engine, &id).0
+            };
+            let summary = fixture.request().await;
+            let body = summary.body.to_string();
+            assert!(!body.contains("lyon_user_turn"));
+            assert!(!body.contains("internal only"));
+            assert_eq!(body.matches("same wording").count(), 2);
+            summary.answer(answer("summary"));
+            if auto {
+                fixture.request().await.answer(answer("done"));
+            }
+            task.await.unwrap().unwrap();
+            assert_eq!(&fixture.store.load(&id).await.unwrap()[..history.len()], history);
+        }
+    }
+
+    #[test]
+    fn recent_context_expands_parallel_batch_or_omits_the_whole_group() {
+        let mut batch = call_as("0", "read_tasks", json!({}));
+        for i in 1..21 {
+            batch["tool_calls"].as_array_mut().unwrap().push(
+                call_as(&i.to_string(), "read_tasks", json!({}))["tool_calls"][0].clone(),
+            );
+        }
+        let mut history = vec![json!({"role":"system","content":"old"}), batch];
+        for i in 0..21 {
+            history.push(json!({"role":"tool","tool_call_id":i.to_string(),"content":"ok"}));
+        }
+        history.push(answer("done"));
+        let budget = units(&history[1..]);
+        assert_eq!(recent_context(&history, budget), history[1..]);
+        assert_eq!(recent_context(&history, budget - 1), vec![answer("done")]);
+        assert!(recent_context(&history, 0).is_empty());
+        assert_eq!(recent_context(&history[2..], budget), vec![answer("done")]);
+        history[3]["tool_call_id"] = json!("0");
+        assert_eq!(recent_context(&history, budget), vec![answer("done")]);
+        let ordinary: Vec<_> = (0..30).map(|i| answer(&i.to_string())).collect();
+        assert_eq!(recent_context(&ordinary, 4096), ordinary[10..]);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_replays_recent_tools_once_without_duplicating_storage() {
+        for fallback in [false, true] {
+            let mut fixture = Fixture::new();
+            let id = fixture.store.create("resume").await.unwrap();
+            let old = vec![json!({"role":"user","content":"x".repeat(64000)}),
+                call_as("last", "read_tasks", json!({})),
+                json!({"role":"tool","tool_call_id":"last","content":"evidence"})];
+            fixture.store.append(&id, 0, &old).await.unwrap();
+            let engine = fixture.engine(1, true).configured(32000, 0);
+            let task = start(&engine, &id, "continue");
+            fixture.request().await.answer(if fallback { call("read_tasks", json!({})) } else { answer("short") });
+            let req = fixture.request().await;
+            let msgs = req.body["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 4);
+            assert_eq!(msgs[0]["role"], "system");
+            assert_eq!(msgs[1]["tool_calls"][0]["id"], "last");
+            assert_eq!(msgs[2], old[2]);
+            assert_eq!(msgs[3]["content"], "continue");
+            req.answer(answer("done"));
+            task.await.unwrap().unwrap();
+            let saved = fixture.store.load(&id).await.unwrap();
+            assert_eq!(saved.len(), old.len() + 3);
+            assert_eq!(saved[..old.len()], old);
+            assert_eq!(saved[3]["role"], "system");
+            assert_eq!(saved[4]["content"], "continue");
+        }
+    }
+
+    #[tokio::test]
     async fn auto_compaction_is_atomic_private_and_preserves_transcript() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("auto").await.unwrap();
@@ -9990,7 +12197,7 @@ mod tests {
         let bad = json!({"mode":"pipeline","tasks":[{"role":"planner","workspace":"../","prompt":"plan"}]});
         assert!(
             engine
-                .orchestrate(&bad.to_string(), &tx, None)
+                .orchestrate(&bad.to_string(), &tx, None, MAX_TOOL_CALLS)
                 .await
                 .is_err()
         );
@@ -10103,6 +12310,61 @@ mod tests {
         }
         assert!(text.contains("Subagent 1 completed"));
         assert!(!text.contains("research A"));
+    }
+
+    #[tokio::test]
+    async fn round46_pipeline_stops_at_unlabelable_report_and_restarts() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let engine = fixture.engine(3, true).configured(0, 3);
+        for short in [true, false] {
+            let second = if short { "x".repeat(16384) } else { "review".into() };
+            let args = json!({"mode":"pipeline","tasks":[
+                {"role":"planner","model":"parent","prompt":"first"},
+                {"role":"reviewer","model":"parent","prompt":second},
+                {"role":"tester","model":"parent","prompt":"third"}
+            ]}).to_string();
+            let runner = engine.clone();
+            let (tx, _rx) = mpsc::channel(256);
+            let task = tokio::spawn(async move { runner.orchestrate(&args, &tx, None, 10).await });
+            for _ in 0..if short { 1 } else { 3 } {
+                let request = fixture.request().await;
+                assert_eq!(request.body["model"], fixture.model.name);
+                request.answer(answer("🦀report"));
+            }
+            let result: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(5), task).await???)?;
+            let rows = &result["results"];
+            assert_eq!(rows[0]["status"], "done");
+            if short {
+                assert_eq!(rows[1]["error"], "no room for labeled previous report");
+                assert_eq!(rows[2]["status"], "cancelled");
+            } else {
+                assert_eq!(rows[2]["status"], "done");
+            }
+            assert!(fixture.requests.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn round46_dropping_queued_delegates_releases_all_counts() {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("cancel while queued").await.unwrap();
+        let mut job = fixture.engine(1, true).configured(0, 3).cancellable_job();
+        job.agent_slots = crate::scheduler::Gate::new(crate::scheduler::Policy::fixed(1));
+        let turn = start(&job, &id, "parent");
+        fixture.request().await.answer(call("delegate",json!({"tasks":["one","two","three"]})));
+        let running = fixture.request().await;
+        let counts = || job.running_agents.as_ref().unwrap().lock().unwrap().queued;
+        assert_eq!(counts(), 2);
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        drop(running);
+        assert!(job.running_agent_titles().is_empty());
+        assert_eq!(counts(), 0);
+        let mut reports = HashMap::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(job.delegate(r#"{"tasks":["a","b"],"writable":true}"#, &tx, None, 10, false, &mut reports).await.is_err());
+        assert_eq!(counts(), 0);
     }
 
     #[tokio::test]
@@ -10222,22 +12484,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_turn_after_auto_compaction_does_not_save_summary() {
+    async fn failed_turn_after_auto_compaction_keeps_light_prompt_without_summary() {
         let mut fixture = Fixture::new();
         let id = fixture.store.create("failed compact").await.unwrap();
         let original = vec![json!({"role":"user","content":"original"}), answer("saved")];
         fixture.store.append(&id, 0, &original).await.unwrap();
-        let engine = fixture.engine(1, false).configured(1, 0);
-        let task = start(&engine, &id, "next");
-        fixture.request().await.answer(answer("summary"));
-        fixture
-            .request()
-            .await
-            .reply
-            .send((500, json!({"error":"failure"})))
+        let secret = "fixture-private-key";
+        fixture.model = Model::new(&fixture.base, Some(secret.to_owned()), "test").unwrap();
+        std::fs::write(fixture.root.join("note"), "private-file").unwrap();
+        let engine = fixture.engine(1, false)
+            .local(Tools::new(&fixture.root, false, false).unwrap())
+            .configured(1, 0);
+        let task = start(&engine, &id, "inspect @note");
+        fixture.request().await.answer(answer("PRIVATE SUMMARY"));
+        let request = fixture.request().await;
+        let sent = request.body["messages"].to_string();
+        assert!(sent.contains("PRIVATE SUMMARY") && sent.contains("private-file"));
+        request.reply
+            .send((500, json!({"error":{"message":format!("failure {secret}")}})))
             .unwrap();
         assert!(task.await.unwrap().is_err());
-        assert_eq!(fixture.store.load(&id).await.unwrap(), original);
+        let saved = fixture.store.load(&id).await.unwrap();
+        assert_eq!(saved.len(), 4);
+        assert_eq!(saved[..2], original[..]);
+        assert_eq!(saved[2]["role"], "user");
+        assert_eq!(saved[2]["lyon_user_turn"], true);
+        assert_eq!(saved[2]["content"], "inspect @note");
+        assert_eq!(saved[3]["role"], "assistant");
+        assert_eq!(saved[3]["lyon_interruption"], "request_failed");
+        assert!(saved[3]["content"].as_str().unwrap().contains("model HTTP 500: failure [redacted]"));
+        let transcript = json!(saved).to_string();
+        for private in [secret, "PRIVATE SUMMARY", "private-file"] {
+            assert!(!transcript.contains(private));
+        }
     }
 
     #[tokio::test]
@@ -10330,6 +12609,85 @@ mod tests {
     }
 
     #[test]
+    fn summary_clip_respects_tiny_byte_budgets() {
+        for text in ["界面🦀abc", "\x1b[32mreport"] {
+            for limit in 0..=text.len() {
+                let clipped = clip(text, limit);
+                assert!(clipped.len() <= limit);
+                if limit < 5 {
+                    assert_eq!(clipped, &text[..text.floor_char_boundary(limit)]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_arguments_survive_native_serialization() {
+        let mut fixture = Fixture::new();
+        let model = Model::configure(&fixture.base, Some("offline-fixture-key".into()), "test", true,
+            crate::model::Api::Anthropic).unwrap();
+        let mut calls = call_as("big", "read", json!({"path":"界\"\\🦀".repeat(300)}));
+        let small = json!({"path":"ok"});
+        calls["tool_calls"].as_array_mut().unwrap().push(call_as("small", "read", small.clone())["tool_calls"][0].clone());
+        let mut messages = vec![json!({"role":"user","content":"inspect"}), calls,
+            json!({"role":"tool","tool_call_id":"big","content":"first"}),
+            json!({"role":"tool","tool_call_id":"small","content":"second"})];
+        prepare_for_summary(&mut messages);
+        assert!(messages[1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap().len() <= 1024);
+        let (tx, _rx) = mpsc::channel(8);
+        let completion = model.complete(&messages, &[], &tx);
+        tokio::pin!(completion);
+        let request = tokio::select! {
+            result = &mut completion => panic!("failed before emitting request: {result:?}"),
+            request = fixture.request() => request,
+        };
+        let turns = &request.body["messages"];
+        for (i, (id, output)) in [("big", "first"), ("small", "second")].into_iter().enumerate() {
+            assert_eq!(turns[1]["content"][i]["id"], id);
+            assert_eq!(turns[2]["content"][i]["tool_use_id"], id);
+            assert_eq!(turns[2]["content"][i]["content"], output);
+        }
+        assert!(turns[1]["content"][0]["input"].is_object());
+        assert_eq!(turns[1]["content"][1]["input"], small);
+    }
+
+    #[tokio::test]
+    async fn summary_protocol_matrix_preserves_pairs() {
+        use crate::model::Api;
+        for api in [Api::Chat, Api::Responses, Api::Gemini, Api::Ollama, Api::Anthropic,
+                    Api::Bedrock, Api::Azure, Api::AzureResponses] {
+            let mut fixture = Fixture::new();
+            let model = Model::configure(&fixture.base, Some("offline-fixture-key".into()), "test", true, api).unwrap();
+            for path in ["x".repeat(1013), "界\"\\🦀".repeat(300)] {
+                let mut messages = vec![
+                    json!({"role":"user","content":"TODO-7721 inspect"}),
+                    call_as("pair1", "read_file", json!({"path":path})),
+                    json!({"role":"tool","tool_call_id":"pair1","content":"OUTPUT_ONE"}),
+                    call_as("pair2", "read_file", json!({"path":"small.txt"})),
+                    json!({"role":"tool","tool_call_id":"pair2","content":"OUTPUT_TWO"}),
+                ];
+                prepare_for_summary(&mut messages);
+                let args = messages[1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+                assert!(args.len() <= 1024 && serde_json::from_str::<Value>(args).unwrap().is_object());
+                let (tx, _rx) = mpsc::channel(8);
+                let completion = model.complete(&messages, &[], &tx);
+                tokio::pin!(completion);
+                let request = tokio::select! {
+                    result = &mut completion => panic!("{api:?} failed before request: {result:?}"),
+                    request = fixture.request() => request,
+                };
+                let body = request.body.to_string();
+                let mut rest = body.as_str();
+                for part in ["TODO-7721", "read_file", "OUTPUT_ONE", "small.txt", "OUTPUT_TWO"] {
+                    rest = rest.split_once(part).unwrap_or_else(|| panic!("{api:?}: missing or reordered {part}: {body}")).1;
+                }
+                assert_eq!(body.matches("OUTPUT_ONE").count(), 1);
+                assert_eq!(body.matches("OUTPUT_TWO").count(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn summary_budget_keeps_goal_and_tail() {
         let mut messages = vec![json!({"role":"system","content":"prior"}),
             json!({"role":"user","content":"original goal"})];
@@ -10351,13 +12709,14 @@ mod tests {
         let transcript = |system: String, user: String, tail: String| {
             let mut messages = vec![
                 json!({"role":"system","content":system}),
-                json!({"role":"user","content":user}),
+                json!({"role":"user","content":user,"lyon_user_turn":true}),
             ];
             messages.extend(vec![answer("step"); 17]);
             messages.push(json!({"role":"system","content":system}));
             messages.extend((0..10).map(|_| answer(&tail)));
             prepare_for_summary(&mut messages);
             assert_eq!(messages.len(), 1, "expected a single transcript message");
+            assert!(!messages[0]["content"].as_str().unwrap().contains("lyon_user_turn"));
             assert!(serde_json::to_vec(&messages).unwrap().len() <= 128 * 1024);
         };
         let giant = "g".repeat(24 * 1024);
@@ -10420,15 +12779,12 @@ mod tests {
         let request = fixture.request().await;
         let last = request.body["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str().unwrap().to_owned();
-        assert!(last.starts_with("also add a test\n\n"), "{last}");
-        assert!(last.contains(crate::context::TASK_REMINDER), "{last}");
-        assert!(last.ends_with("[open_tasks]\n- [in_progress] ship the fix"), "{last}");
-        assert!(!last.contains("done step"), "{last}");
+        assert_eq!(last, format!("also add a test\n\n{}\n[open_tasks]\n- [in_progress] ship the fix", crate::context::TASK_REMINDER));
         request.answer(answer("done"));
         task.await.unwrap().unwrap();
-        // The stored prompt carries the same note once, so a reopened session replays it as is.
         let saved = fixture.store.load(&id).await.unwrap();
-        assert_eq!(saved[open.len()]["content"], last);
+        assert_eq!(&saved[..open.len()], open.as_slice());
+        assert_eq!(saved[open.len()]["content"], "also add a test");
 
         // A checklist with nothing left open adds nothing.
         let count = fixture.store.snapshot(&id).await.unwrap().0.count;
@@ -10442,6 +12798,11 @@ mod tests {
         );
         request.answer(answer("done"));
         task.await.unwrap().unwrap();
+        let saved = fixture.store.load(&id).await.unwrap();
+        let prompts: Vec<_> = saved.iter().filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(prompts, ["earlier request", "also add a test", "thanks"]);
+        assert_eq!(latest_tasks(&saved), Some(json!([{"text":"ship the fix","status":"completed"}])));
     }
 
     #[test]
@@ -11020,6 +13381,160 @@ mod tests {
         assert!(engine3.inner.grants.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn agents_switch_does_not_transfer_state_across_workspaces_or_to_detached_runs() -> Result<()> {
+        let fixture = Fixture::new();
+        let old = fixture.engine(1, true);
+        old.inner.grants.lock().unwrap().insert(("s".into(), "shell".into()));
+        old.commit_turn_checkpoint("s");
+        let elsewhere = fixture.root.join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        for (root, session) in [(&elsewhere, Some("s")), (&fixture.root, None), (&fixture.root, Some(""))] {
+            let mut next = fixture.engine(1, true).with_workspace(Tools::new(root, true, false)?);
+            assert!(!next.inherit_session(&old, session));
+            assert!(!next.shell_granted("s"));
+            assert!(next.inner.checkpoints.lock().unwrap().is_empty());
+            assert!(!Arc::ptr_eq(&next.background, &old.background));
+        }
+        assert!(old.inner.checkpoints.lock().unwrap().contains_key("s"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_switch_keeps_session_state_without_lifting_denies() -> Result<()> {
+        let fixture = Fixture::new();
+        let (rt, mut chat) = crate::commands::fixture_chat(&fixture.root, &fixture.root.join("commands.db"), &fixture.base)?;
+        let id = rt.block_on(chat.store.create("switch"))?;
+        chat.id = Some(id.clone());
+        std::fs::create_dir_all(fixture.root.join(".lyon/agents"))?;
+        std::fs::write(fixture.root.join(".lyon/agents/reader.md"), "---\nshell: deny\n---\nRead.")?;
+        rt.block_on(chat.store.append(&id, 0, &[json!({"role":"user","content":"edit"}), answer("done")]))?;
+        let file = fixture.root.join("edit");
+        std::fs::write(&file, "new")?;
+        chat.engine.record_file_changes(&id, vec![FileChange { path: "edit".into(), before: None, after: Some(b"new".to_vec()) }]);
+        chat.engine.commit_turn_checkpoint(&id);
+        rt.block_on(chat.engine.touch(&id, "edit"));
+        rt.block_on(chat.engine.touch("other", "private"));
+        chat.engine.inner.grants.lock().unwrap().extend(
+            [(id.as_str(), "shell"), (&id, "write"), ("other", "write")]
+                .map(|(session, class)| (session.to_owned(), class.to_owned())),
+        );
+        let tools = Tools::new(&fixture.root, true, true)?.with_sandbox(crate::sandbox::SandboxPolicy::Off);
+        let job: Value = serde_json::from_str(&rt.block_on(chat.engine.background.call(&id, &tools,
+            "background_run", r#"{"command":"while [ ! -f proceed ]; do sleep 0.1; done; printf kept"}"#))?)?;
+        for (agent, command, exists) in [("reader", "/undo", false), ("off", "/redo", true)] {
+            crate::commands::execute(&mut chat, "/agents", agent, false)?;
+            let (tx, rx) = mpsc::channel(1);
+            drop(rx);
+            let reviewer = chat.engine.clone().with_approvals(tx);
+            assert!(rt.block_on(reviewer.authorize(&id, "edit_file", "{}")));
+            assert_eq!(rt.block_on(reviewer.authorize(&id, "shell", "{}")), agent == "off");
+            assert!(!rt.block_on(reviewer.authorize("other", "edit_file", "{}")));
+            assert_eq!(rt.block_on(chat.engine.touched(&id)), ["edit"]);
+            assert!(rt.block_on(chat.engine.touched("other")).is_empty());
+            std::fs::write(fixture.root.join("proceed"), "")?;
+            let wait = json!({"action":"wait","task_id":job["task_id"]}).to_string();
+            let task: Value = serde_json::from_str(&rt.block_on(chat.engine.background.call(&id, &tools, "manage_task", &wait))?)?;
+            assert_eq!(task["output"], "kept");
+            assert!(rt.block_on(chat.engine.background.call("other", &tools, "manage_task", &wait)).is_err());
+            crate::commands::execute(&mut chat, command, "", false)?;
+            assert_eq!(file.exists(), exists);
+        }
+        assert_eq!(std::fs::read(file)?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn external_edit_during_undo_and_redo57() -> Result<()> {
+        let fixture = Fixture::new();
+        let (rt, mut chat) = crate::commands::fixture_chat(&fixture.root, &fixture.root.join("external.db"), &fixture.base)?;
+        let id = rt.block_on(chat.store.create("external"))?;
+        chat.id = Some(id.clone());
+        let history = [json!({"role":"user", "content":"edit", "lyon_user_turn":true}), answer("done")];
+        rt.block_on(chat.store.append(&id, 0, &history))?;
+        chat.engine.begin_turn_checkpoint(&id);
+        chat.engine.record_file_changes(&id, vec![FileChange {
+            path: "note".into(), before: Some(b"prior".to_vec()), after: Some(b"after".to_vec()),
+        }]);
+        chat.engine.commit_turn_checkpoint(&id);
+        let file = fixture.root.join("note");
+        for (cmd, expected, target) in [("/undo", "after", "prior"), ("/redo", "prior", "after")] {
+            let previous = rt.block_on(chat.store.load(&id))?;
+            std::fs::write(&file, "other")?;
+            assert!(crate::commands::execute(&mut chat, cmd, "", false).unwrap_err().to_string().contains("外部修改"));
+            assert_eq!(std::fs::read_to_string(&file)?, "other");
+            std::fs::remove_file(&file)?;
+            assert!(crate::commands::execute(&mut chat, cmd, "", false).is_err());
+            assert!(!file.exists());
+            std::fs::write(&file, expected)?;
+            chat.settings.execution = crate::Execution::Plan;
+            assert!(crate::commands::execute(&mut chat, cmd, "", false).is_err());
+            chat.settings.execution = crate::Execution::Auto;
+            chat.settings.permissions.sandbox = crate::sandbox::SandboxPolicy::ReadOnly;
+            assert!(crate::commands::execute(&mut chat, cmd, "", false).is_err());
+            assert_eq!(std::fs::read_to_string(&file)?, expected);
+            assert_eq!(rt.block_on(chat.store.load(&id))?, previous);
+            chat.settings.permissions.sandbox = crate::sandbox::SandboxPolicy::WorkspaceWrite;
+            crate::commands::execute(&mut chat, cmd, "", false)?;
+            assert_eq!(std::fs::read_to_string(&file)?, target);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn undo_and_redo_commands_retry_the_same_turn_after_partial_file_failure() -> Result<()> {
+        for turns in [1, 2] {
+            let fixture = Fixture::new();
+            let (rt, mut chat) = crate::commands::fixture_chat(
+                &fixture.root, &fixture.root.join("commands.db"), &fixture.base,
+            )?;
+            let id = rt.block_on(chat.store.create("retry"))?;
+            chat.id = Some(id.clone());
+            let mut history = Vec::new();
+            for turn in 1..=turns {
+                let batch = [
+                    json!({"role":"user","content":turn.to_string(),"lyon_user_turn":true}),
+                    json!({"role":"user","content":"reminder","lyon_user_turn":false}),
+                    answer("done"),
+                ];
+                rt.block_on(chat.store.append(&id, history.len(), &batch))?;
+                history.extend(batch);
+                chat.engine.begin_turn_checkpoint(&id);
+                chat.engine.record_file_changes(&id, ["a", "b"].map(|name| FileChange {
+                    path: name.into(),
+                    before: Some(vec![turn - 1]),
+                    after: Some(vec![turn]),
+                }).to_vec());
+                chat.engine.commit_turn_checkpoint(&id);
+            }
+            let a = fixture.root.join("a");
+            let b = fixture.root.join("b");
+            std::fs::write(&a, [turns])?;
+            std::fs::write(&b, [turns])?;
+            let mut current = turns;
+            for command in ["/undo", "/redo"] {
+                for _ in 0..turns {
+                    let next = if command == "/undo" { current - 1 } else { current + 1 };
+                    std::fs::remove_file(&b)?;
+                    std::fs::create_dir(&b)?;
+                    assert!(crate::commands::execute(&mut chat, command, "", false).is_err());
+                    assert_eq!(std::fs::read(&a)?, [next]);
+                    assert_eq!(rt.block_on(chat.store.load(&id))?, history[..usize::from(current) * 3]);
+                    std::fs::remove_dir(&b)?;
+                    let result = crate::commands::execute(&mut chat, command, "", false)?;
+                    assert!(result.contains("2 files"));
+                    assert_eq!(std::fs::read(&a)?, [next]);
+                    assert_eq!(std::fs::read(&b)?, [next]);
+                    assert_eq!(rt.block_on(chat.store.load(&id))?, history[..usize::from(next) * 3]);
+                    current = next;
+                }
+                assert!(crate::commands::execute(&mut chat, command, "", false).is_err());
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn undo_and_redo_restore_modified_and_created_files_without_touching_unrelated() {
         let mut fixture = Fixture::new();
@@ -11108,8 +13623,7 @@ mod tests {
         );
 
         // /undo: messages rolled back + a.txt reverts v2 -> v1, b.txt deleted, user_keep untouched
-        fixture.store.undo(&id).await.unwrap();
-        let undone_files = engine.undo_files(&id).unwrap();
+        let undone_files = engine.move_turn(&id, false).await.unwrap();
         assert_eq!(undone_files, 2);
         assert_eq!(
             std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
@@ -11122,8 +13636,7 @@ mod tests {
         );
 
         // /redo: messages restored + a.txt restored to v2, b.txt recreated, user_keep untouched
-        fixture.store.redo(&id).await.unwrap();
-        let redone_files = engine.redo_files(&id).unwrap();
+        let redone_files = engine.move_turn(&id, true).await.unwrap();
         assert_eq!(redone_files, 2);
         assert_eq!(
             std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),

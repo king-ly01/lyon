@@ -15,9 +15,9 @@
 //! hash and the task by id, with the exit code the process gave or `null` when none is
 //! known; the command, the output and every PID stay out of it. Observed ends are
 //! audited before saving. Recovery saves `interrupted` first to avoid duplicate audits
-//! on retry. Audit failures are logged and reported without restarting the task.
+//! on retry. Failed audits remain payable at next ownership, never by restarting the task.
 
-use crate::{Result, platform::Group, store::Store, tools::Tools};
+use crate::{Result, store::Store, tools::Tools};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,40 +31,24 @@ use tokio::{io::{AsyncRead, AsyncReadExt}, sync::watch};
 mod record;
 
 #[cfg(not(target_os = "linux"))]
-type Tree = Group;
+type Tree = crate::platform::Group;
 
 #[cfg(target_os = "linux")]
-struct Tree {
-    _group: Group,
-    _watch: tokio::process::Child,
-}
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::Tree;
 
 #[cfg(target_os = "linux")]
-impl Tree {
-    fn prepare(shell: &mut tokio::process::Command) -> Result<Self> {
-        crate::sandbox::seccomp::keep_task_group(shell.as_std_mut())?;
-        // The host alone holds the write end. EOF also arrives on SIGKILL, when
-        // Rust destructors cannot run. The watcher targets only its own group.
-        let mut watcher = tokio::process::Command::new("/bin/sh");
-        watcher.env_clear().current_dir("/")
-            .args(["-c", "read -r ignored; kill -KILL 0"])
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-            .process_group(0);
-        let child = watcher.spawn()?;
-        let group = Group::of(&child).ok_or("could not secure background process group")?;
-        shell.process_group(child.id().ok_or("missing watcher PID")? as i32);
-        Ok(Self { _group: group, _watch: child })
-    }
-}
+const SESSION_HINT: &str = "EPERM 本身不能说明文件系统只读。请核查后台进程组（setsid / setpgid）、沙箱策略及已有副作用，再决定是否重试。";
 
 const OUTPUT: usize = 32 * 1024;
 const MAX_RUNNING: usize = 16;
 const MAX_FINISHED: usize = 32;
 /// How long `action: "wait"` holds a call when `timeout_secs` is not given.
-const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+const DEFAULT_WAIT: Duration = Duration::from_secs(30);
 /// The longest `action: "wait"` holds a call, whatever `timeout_secs` asks for; the task
 /// itself keeps running and a later call sees how it ended.
-const MAX_WAIT: Duration = Duration::from_secs(60);
+const MAX_WAIT: Duration = Duration::from_secs(600);
 /// Why a record from a previous run has no exit status.
 const INTERRUPTED: &str = "The original Lyon host did not record a final status. Execution \
     and side effects are unknown; verify the process and artifacts before retrying. \
@@ -104,8 +88,15 @@ impl Status {
     }
 }
 
+type Slot = Arc<Mutex<Option<Session>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(super) struct Tasks {
-    sessions: Mutex<HashMap<String, Session>>,
+    // Never wait for a slot or perform disk I/O while holding the directory lock.
+    sessions: Mutex<HashMap<String, Slot>>,
     /// The directory of per-session record files; `None` keeps every record in memory only.
     dir: Option<PathBuf>,
     /// The store whose execution audit takes every final state; `None` audits nothing.
@@ -178,7 +169,11 @@ struct State {
 impl Drop for Task {
     fn drop(&mut self) {
         // The monitor also owns the state. Don't wait for it to run before killing.
-        self.state.lock().unwrap().tree.take();
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tree
+            .take();
     }
 }
 
@@ -197,8 +192,9 @@ impl Tasks {
     }
 
     pub(super) fn clear(&self, session: &str) -> Vec<String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let Some(mut tasks) = sessions.remove(session) else {
+        let Some(slot) = self.existing(session) else { return Vec::new() };
+        let mut guard = lock(&slot);
+        let Some(mut tasks) = guard.take() else {
             return Vec::new();
         };
         let mut warnings = Vec::new();
@@ -215,25 +211,29 @@ impl Tasks {
             }
         }
         self.save(session, &tasks);
+        drop(tasks); // Release the record owner before allowing a new claim.
+        self.remove_empty(session, &slot);
         warnings
     }
 
     pub(super) async fn drain_session(&self, session: &str) -> Vec<Value> {
         let pending: Vec<_> = {
-            let sessions = self.sessions.lock().unwrap();
-            let Some(tasks) = sessions.get(session) else { return Vec::new() };
+            let Some(slot) = self.existing(session) else { return Vec::new() };
+            let guard = lock(&slot);
+            let Some(tasks) = guard.as_ref() else { return Vec::new() };
             tasks.tasks.iter().filter_map(|task| {
-                let state = task.state.lock().unwrap();
+                let state = lock(&task.state);
                 (!state.restored && !state.settled).then(|| state.settled_tx.subscribe())
             }).collect()
         };
         for mut done in pending {
             let _ = done.wait_for(|done| *done).await;
         }
-        let sessions = self.sessions.lock().unwrap();
-        let Some(tasks) = sessions.get(session) else { return Vec::new() };
+        let Some(slot) = self.existing(session) else { return Vec::new() };
+        let guard = lock(&slot);
+        let Some(tasks) = guard.as_ref() else { return Vec::new() };
         tasks.tasks.iter().filter_map(|task| {
-            let state = task.state.lock().unwrap();
+            let state = lock(&task.state);
             if state.restored { return None; }
             let mut value = snapshot(&task.id, &state, false);
             value["audit_written"] = json!(task.audit_written);
@@ -274,33 +274,33 @@ impl Tasks {
                 action == "kill",
                 text("task_id").ok_or("missing task_id")?,
             ),
-            Some("wait") => {
-                self.wait(
-                    session,
-                    text("task_id").ok_or("missing task_id")?,
-                    args.get("timeout_secs"),
-                )
-                .await
-            }
+            Some("wait") => match text("task_id") {
+                Some("all") => self.wait_group(session, args.get("timeout_secs"), true).await,
+                None | Some("" | "any" | "*") => self.wait_group(session, args.get("timeout_secs"), false).await,
+                Some(id) => self.wait(session, id, args.get("timeout_secs")).await,
+            },
             _ => Err("action must be list, status, wait or kill".into()),
         }
     }
 
     fn start(self: &Arc<Self>, session: &str, tools: &Tools, command: &str) -> Result<String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let tasks = self.session(&mut sessions, session)?;
+        let slot = self.slot(session);
+        let mut guard = lock(&slot);
+        let tasks = self.session(session, &slot, &mut guard)?;
         prune_finished(&mut tasks.tasks);
         if tasks.tasks.iter().filter(|task| task.is_running()).count() >= MAX_RUNNING {
             return Err(
                 crate::t!("后台任务已达上限（{}），请先停止部分任务。", MAX_RUNNING).into(),
             );
         }
+        // Reserve space for every live task's terminal status and debt marker.
+        if tasks.tasks.len() >= 256 { return Err("background audit backlog full; recover pending audits first".into()); }
         let number = tasks.next;
         let next = number.checked_add(1).ok_or("background task IDs exhausted")?;
         if let Some(dir) = &self.dir && tasks._owner.is_some() {
             let mut entries: Vec<_> = tasks.tasks.iter().map(Task::record_entry).collect();
             entries.push(record::Entry {
-                id: format!("task-{number}"), status: Status::Running, code: None,
+                audit_pending: false, id: format!("task-{number}"), status: Status::Running, code: None,
                 started_at: crate::log::now_ms(), finished_at: None,
             });
             record::save(dir, session, &record::Record { next, tasks: entries })?;
@@ -319,8 +319,9 @@ impl Tasks {
     }
 
     fn list(&self, session: &str) -> Result<String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let tasks = self.session(&mut sessions, session)?;
+        let slot = self.slot(session);
+        let mut guard = lock(&slot);
+        let tasks = self.session(session, &slot, &mut guard)?;
         let before = tasks.tasks.len();
         prune_finished(&mut tasks.tasks);
         if tasks.tasks.len() != before {
@@ -331,8 +332,9 @@ impl Tasks {
     }
 
     fn status(&self, session: &str, kill: bool, id: &str) -> Result<String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let tasks = self.session(&mut sessions, session)?;
+        let slot = self.slot(session);
+        let mut guard = lock(&slot);
+        let tasks = self.session(session, &slot, &mut guard)?;
         let task = tasks
             .tasks
             .iter_mut()
@@ -361,8 +363,9 @@ impl Tasks {
         // Only the shared state comes along: a `Task` owns its tree, and dropping one
         // here would end the very task the call waits for.
         let (id, state) = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let tasks = self.session(&mut sessions, session)?;
+            let slot = self.slot(session);
+            let mut guard = lock(&slot);
+            let tasks = self.session(session, &slot, &mut guard)?;
             let task = tasks
                 .tasks
                 .iter()
@@ -371,26 +374,91 @@ impl Tasks {
             (task.id.clone(), task.state.clone())
         };
         let started = Instant::now();
-        let mut settled = state.lock().unwrap().settled_tx.subscribe();
+        let mut settled = lock(&state).settled_tx.subscribe();
         if !*settled.borrow() {
             // Dropping this future (a cancelled turn) leaves the task alone.
             let _ = tokio::time::timeout(bound, settled.changed()).await;
         }
-        let state = state.lock().unwrap();
+        let state = lock(&state);
         let mut value = snapshot(&id, &state, true);
         value["waited_ms"] = json!(started.elapsed().as_millis() as u64);
         value["timed_out"] = json!(!state.settled);
         Ok(value.to_string())
     }
 
-    /// The session's tasks, read back from its record the first time this process
-    /// touches it.
-    fn session<'a>(&self, sessions: &'a mut HashMap<String, Session>, key: &str) -> Result<&'a mut Session> {
-        use std::collections::hash_map::Entry;
-        Ok(match sessions.entry(key.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(self.open(key)?),
-        })
+    // Freeze membership at call time. Watch retains the last value even when
+    // a task settles between the snapshot and the first poll of the receiver.
+    async fn wait_group(&self, session: &str, timeout: Option<&Value>, all: bool) -> Result<String> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        let bound = wait_bound(timeout)?;
+        let running: Vec<_> = {
+            let slot = self.slot(session);
+            let mut guard = lock(&slot);
+            self.session(session, &slot, &mut guard)?.tasks.iter().filter_map(|task| {
+                let state = lock(&task.state);
+                (!state.settled).then(|| (task.id.clone(), task.state.clone(), state.settled_tx.subscribe()))
+            }).collect()
+        };
+        if running.is_empty() {
+            let mut idle: Value = serde_json::from_str(&self.list(session)?)?;
+            idle["timed_out"] = json!(false);
+            idle["still_running"] = json!([]);
+            idle["status"] = json!("idle");
+            return Ok(idle.to_string());
+        }
+        let started = Instant::now();
+        let mut waits: FuturesUnordered<_> = running.iter().map(|(_, _, rx)| {
+            let mut rx = rx.clone();
+            async move { let _ = rx.wait_for(|done| *done).await; }
+        }).collect();
+        let _ = tokio::time::timeout(bound, async {
+            while waits.next().await.is_some() {
+                if !all { break; }
+            }
+        }).await;
+        let mut pending = Vec::new();
+        let mut finished = Vec::new();
+        for (id, state, _) in &running {
+            let state = lock(&state);
+            if !state.settled {
+                pending.push(id);
+            } else if all || finished.is_empty() {
+                finished.push(snapshot(id, &state, !all));
+            }
+        }
+        let timed_out = if all { !pending.is_empty() } else { finished.is_empty() };
+        let mut result = if all { json!({"tasks":finished}) } else { finished.pop().unwrap_or_else(|| json!({})) };
+        result["timed_out"] = json!(timed_out);
+        result["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+        result["still_running"] = json!(pending);
+        Ok(result.to_string())
+    }
+
+    fn existing(&self, key: &str) -> Option<Slot> {
+        lock(&self.sessions).get(key).cloned()
+    }
+
+    fn slot(&self, key: &str) -> Slot {
+        lock(&self.sessions).entry(key.to_owned()).or_default().clone()
+    }
+
+    // Called with an empty slot locked. A queued caller must reuse that same slot.
+    fn remove_empty(&self, key: &str, slot: &Slot) {
+        let mut sessions = lock(&self.sessions);
+        if Arc::strong_count(slot) == 2 {
+            sessions.remove(key);
+        }
+    }
+
+    fn session<'a>(&self, key: &str, slot: &Slot, current: &'a mut Option<Session>) -> Result<&'a mut Session> {
+        if let Some(tasks) = current { return Ok(tasks); }
+        match self.open(key) {
+            Ok(tasks) => Ok(current.insert(tasks)),
+            Err(error) => {
+                self.remove_empty(key, slot);
+                Err(error)
+            }
+        }
     }
 
     /// The session as a previous run left it: tasks it lost read `interrupted` — each
@@ -402,8 +470,13 @@ impl Tasks {
         };
         let owner = record::claim(dir, key)?;
         let mut notices = VecDeque::new();
-        let record = record::load(dir, key, |entry| {
-            self.notify_final(key, &mut notices, entry, "recovery");
+        let record = record::load(dir, key, |entry, newly_lost| {
+            if newly_lost {
+                self.notify_final(key, &mut notices, entry, "recovery")
+            } else {
+                // A retry is not a new task completion: no duplicate user notice.
+                self.audit(key, entry, "recovery")
+            }
         })
         .map_err(|error| format!(
             "Cannot recover background/{key}.json: {error}. Task history was not reset; verify existing work before retrying."
@@ -440,12 +513,18 @@ impl Tasks {
     }
 
     pub(super) fn take_notice(&self, key: &str) -> Option<String> {
-        self.sessions.try_lock().ok()?.get_mut(key)?.notices.pop_front()
+        let slot = self.existing(key)?;
+        match slot.try_lock() {
+            Ok(mut guard) => guard.as_mut()?.notices.pop_front(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_mut()?.notices.pop_front(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn settled(&self, key: &str, state: &Arc<Mutex<State>>) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(tasks) = sessions.get_mut(key)
+        let Some(slot) = self.existing(key) else { return };
+        let mut guard = lock(&slot);
+        if let Some(tasks) = guard.as_mut()
             && let Some(task) = tasks.tasks.iter_mut().find(|task| Arc::ptr_eq(&task.state, state))
             && task.audit_written.is_none()
         {
@@ -473,7 +552,7 @@ impl Tasks {
     /// lost by a previous run.
     ///
     /// Written once, best effort. `false` when the store refused it, or for a registry
-    /// without one (`None`): nothing is retried, nothing already done is undone, and
+    /// without one (`None`): only the audit is retried on recovery, and
     /// the task's command is never run again on its account. The refusal is logged, by
     /// hash, and the caller lets the task's notice say so.
     fn audit(&self, key: &str, entry: &record::Entry, origin: &str) -> bool {
@@ -526,13 +605,13 @@ fn wait_bound(timeout: Option<&Value>) -> Result<Duration> {
 }
 
 fn prune_finished(tasks: &mut Vec<Task>) {
-    let finished = tasks.iter().filter(|task| task.state.lock().unwrap().settled).count();
+    let finished = tasks.iter().filter(|task| lock(&task.state).settled).count();
     let mut excess = finished.saturating_sub(MAX_FINISHED);
     if excess == 0 {
         return;
     }
     tasks.retain(|task| {
-        if excess > 0 && task.state.lock().unwrap().settled {
+        if excess > 0 && task.audit_written == Some(true) && lock(&task.state).settled {
             excess -= 1;
             false
         } else {
@@ -559,7 +638,14 @@ fn snapshot(id: &str, state: &State, output: bool) -> Value {
             value["output"] = Value::Null;
         } else {
             let bytes: Vec<u8> = state.output.iter().copied().collect();
-            value["output"] = json!(String::from_utf8_lossy(&bytes));
+            let text = String::from_utf8_lossy(&bytes);
+            #[cfg(target_os = "linux")]
+            if state.code.is_some_and(|code| code != 0)
+                && (text.contains("Operation not permitted") || text.contains("EPERM"))
+            {
+                value["hint"] = json!(SESSION_HINT);
+            }
+            value["output"] = json!(text);
             value["truncated"] = json!(state.truncated);
         }
     }
@@ -568,15 +654,15 @@ fn snapshot(id: &str, state: &State, output: bool) -> Value {
 
 impl Task {
     fn is_running(&self) -> bool {
-        self.state.lock().unwrap().status == Status::Running
+        lock(&self.state).status == Status::Running
     }
 
     fn snapshot(&self, output: bool) -> Value {
-        snapshot(&self.id, &self.state.lock().unwrap(), output)
+        snapshot(&self.id, &lock(&self.state), output)
     }
 
     fn kill(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if state.tree.take().is_none() { return false; }
         state.status = Status::Killed;
         state.finished_at = Some(crate::log::now_ms());
@@ -595,9 +681,10 @@ impl Task {
     }
 
     fn entry(&self) -> record::Entry {
-        let state = self.state.lock().unwrap();
+        let state = lock(&self.state);
         record::Entry {
             id: self.id.clone(),
+            audit_pending: self.audit_written == Some(false),
             status: state.status,
             code: state.code,
             started_at: state.started_at,
@@ -609,7 +696,7 @@ impl Task {
     fn restored(entry: record::Entry) -> Self {
         Self {
             id: entry.id,
-            audit_written: Some(true),
+            audit_written: Some(!entry.audit_pending),
             state: Arc::new(Mutex::new(State {
                 tree: None,
                 status: entry.status,
@@ -636,28 +723,11 @@ impl Task {
         shell
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         #[cfg(not(target_os = "linux"))]
-        crate::platform::own_group(&mut shell);
+        crate::platform::own_group(shell.kill_on_drop(true));
         #[cfg(target_os = "linux")]
         let tree = Tree::prepare(&mut shell)?;
-        #[cfg(target_os = "linux")]
-        {
-            let host = std::process::id();
-            // Arm before exec and close the race if the host died before prctl.
-            unsafe {
-                shell.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() as u32 != host {
-                        return Err(std::io::ErrorKind::Interrupted.into());
-                    }
-                    Ok(())
-                });
-            }
-        }
         let mut child = shell.spawn()?;
         #[cfg(not(target_os = "linux"))]
         let tree = Tree::of(&child).ok_or("could not secure background process tree")?;
@@ -686,7 +756,7 @@ impl Task {
             tokio::join!(
                 async {
                     let exit = child.wait().await;
-                    let mut state = state.lock().unwrap();
+                    let mut state = lock(&state);
                     if state.status == Status::Running {
                         state.code = exit.as_ref().ok().and_then(|status| status.code());
                         state.status = if exit.is_ok() { Status::Exited } else { Status::Failed };
@@ -702,7 +772,7 @@ impl Task {
             if let Some(tasks) = owner.upgrade() {
                 tasks.settled(&session, &state);
             }
-            let mut state = state.lock().unwrap();
+            let mut state = lock(&state);
             state.settled = true;
             state.settled_tx.send_replace(true);
         });
@@ -713,9 +783,14 @@ impl Task {
 async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
     let mut buf = [0; 4096];
     while let Ok(n @ 1..) = pipe.read(&mut buf).await {
-        let mut state = state.lock().unwrap();
-        let discard = (state.output.len() + n).saturating_sub(OUTPUT);
+        let mut state = lock(&state);
+        let mut discard = (state.output.len() + n).saturating_sub(OUTPUT);
         state.truncated |= discard > 0;
+        // A cut may land inside a UTF-8 sequence; drop its leading continuation
+        // bytes too so the kept tail never starts with half a character.
+        while discard < state.output.len() && state.output[discard] & 0xC0 == 0x80 {
+            discard += 1;
+        }
         state.output.drain(..discard);
         state.output.extend(&buf[..n]);
     }
@@ -732,6 +807,39 @@ mod tests {
     const LONG: &str = "ping -n 31 127.0.0.1 >nul";
     #[cfg(unix)]
     const LONG: &str = "sleep 30";
+    #[cfg(target_os = "linux")]
+    const PID_COMMAND: &str = "python3 -c 'import os,time\n\
+     os.setpgrp()\n\
+     f=open(\"pid.tmp\",\"w\")\n\
+     f.write(str(os.getpid()))\n\
+     f.close()\n\
+     os.replace(\"pid.tmp\",\"pid\")\n\
+     time.sleep(30)'";
+    // Non-Linux unix probes stay in the launcher's process group, as in
+    // `kill_clear_and_drop_stop_tree_and_are_session_scoped`.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const PID_COMMAND: &str = "python3 -c 'import os,time\n\
+     f=open(\"pid.tmp\",\"w\")\n\
+     f.write(str(os.getpid()))\n\
+     f.close()\n\
+     os.replace(\"pid.tmp\",\"pid\")\n\
+     time.sleep(30)'";
+
+    #[cfg(unix)]
+    async fn ready_pid(path: &Path) -> i32 {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(pid) = text.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
 
     fn tools() -> Tools {
         let tools = Tools::new(std::path::Path::new("."), false, true).unwrap();
@@ -879,9 +987,37 @@ mod tests {
         names
     }
 
+    #[test]
+    fn slow_session_does_not_block_siblings57() {
+        let tasks = Arc::new(Tasks::default());
+        tasks.list("slow").unwrap();
+        let slot = tasks.existing("slow").unwrap();
+        let held = lock(&slot);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = tasks.clone();
+        let handle = std::thread::spawn(move || tx.send(worker.list("fast").is_ok()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(tasks.take_notice("slow").is_none());
+        drop(held);
+        handle.join().unwrap();
+        let _ = std::thread::spawn(move || {
+            let _guard = slot.lock().unwrap();
+            panic!("poison slot");
+        }).join();
+        let worker = tasks.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = worker.sessions.lock().unwrap();
+            panic!("poison directory");
+        }).join();
+        assert!(tasks.list("slow").is_ok());
+        assert!(tasks.clear("slow").is_empty());
+        assert!(tasks.existing("slow").is_none());
+        assert!(tasks.list("fast").is_ok());
+    }
+
     /// Whether the task at `index` of session `a` still leads a live tree.
     fn armed(tasks: &Arc<Tasks>, index: usize) -> bool {
-        tasks.sessions.lock().unwrap()["a"].tasks[index]
+        tasks.sessions.lock().unwrap()["a"].lock().unwrap().as_ref().unwrap().tasks[index]
             .state
             .lock()
             .unwrap()
@@ -916,13 +1052,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn background_descendants_stay_in_group() {
+    async fn background_allows_nested_groups_but_not_new_sessions() {
         let tasks = memory();
-        let command = "python3 -c 'import os
-for detach in (os.setsid, lambda: os.setpgid(0,0)):
- try: detach()
- except PermissionError: continue
- raise AssertionError(detach)' & wait $!";
+        let command = "python3 -c 'import os, subprocess
+os.setpgid(0, 0)
+assert os.getpgrp() == os.getpid()
+subprocess.run([\"/bin/sh\", \"-c\", \"exit 0\"], preexec_fn=os.setpgrp, check=True)
+pid = os.fork()
+if not pid:
+ try: os.setsid()
+ except PermissionError: os._exit(0)
+ os._exit(1)
+assert os.waitpid(pid, 0)[1] == 0'";
         let id = run(&tasks, "a", command).await;
         let result = manage(&tasks, "a", "wait", &id, None).await.unwrap();
         assert_eq!(result["exit_code"], 0, "{result}");
@@ -934,7 +1075,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         const NAME: &str = "engine::background::tests::host_loss_stops_grandchildren_before_delayed_write";
         if std::env::var_os("LYON_TEST_BACKGROUND_HOST").is_some() {
             let tasks = memory();
-            run(&tasks, "a", "(echo ready > ready; sleep 2; echo leaked > late) & wait").await;
+            run(&tasks, "a", "python3 -c 'import os,time; os.setpgrp(); open(\"ready\",\"w\"); time.sleep(2); open(\"late\",\"w\")' & wait").await;
             sleep(Duration::from_secs(10)).await;
             return;
         }
@@ -991,6 +1132,21 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn session_failure_keeps_stderr_and_explains_background_restriction() {
+        let tasks = memory();
+        let command = "python3 -c 'import subprocess; subprocess.run([\"true\"], start_new_session=True)'";
+        let id = run(&tasks, "a", command).await;
+        let result = manage(&tasks, "a", "wait", &id, None).await.unwrap();
+        assert_eq!(result["exit_code"], 1);
+        assert!(result["output"].as_str().unwrap().contains("Operation not permitted"));
+        assert!(result["hint"].as_str().is_some_and(|s| s.contains("setsid")));
+        let id = run(&tasks, "a", "echo 'Operation not permitted'").await;
+        let result = manage(&tasks, "a", "wait", &id, None).await.unwrap();
+        assert!(result.get("hint").is_none());
+    }
+
     #[tokio::test]
     async fn exit_drains_both_streams_and_clear_removes_history() {
         let tasks = memory();
@@ -1023,11 +1179,30 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(result["truncated"], true);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tri06_truncation_keeps_whole_utf8_characters() {
+        let tasks = memory();
+        // `é` + 32762 `a` + `éEND` is OUTPUT + 1 bytes: the cut lands on the
+        // second byte of the leading `é`, whose orphaned continuation must go too.
+        let id = run(&tasks, "a", "printf 'é%032762d' 0 | tr 0 a; printf 'éEND'").await;
+        let result = manage(&tasks, "a", "wait", &id, None).await.unwrap();
+        assert_eq!(result["timed_out"], false);
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["truncated"], true);
+        let output = result["output"].as_str().unwrap();
+        assert_eq!(output, format!("{}éEND", "a".repeat(32762)));
+        assert!(!output.contains('\u{FFFD}'));
+        assert!(output.len() <= OUTPUT, "{}", output.len());
+    }
+
     #[tokio::test]
     async fn kill_clear_and_drop_stop_tree_and_are_session_scoped() {
         for method in ["kill", "clear", "drop"] {
             let tasks = memory();
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
+            let command = "python3 -c 'import os,time; os.setpgrp(); print(\"ready\",flush=True); time.sleep(30)' & wait";
+            #[cfg(all(unix, not(target_os = "linux")))]
             let command = "sleep 30 & echo ready; wait";
             #[cfg(windows)]
             let command = "echo ready & ping -n 30 127.0.0.1";
@@ -1041,7 +1216,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
                 manage(&tasks, "b", "list", &id, None).await.unwrap()["tasks"],
                 json!([])
             );
-            let state = Arc::downgrade(&tasks.sessions.lock().unwrap()["a"].tasks[0].state);
+            let state = Arc::downgrade(&tasks.sessions.lock().unwrap()["a"].lock().unwrap().as_ref().unwrap().tasks[0].state);
             match method {
                 "kill" => {
                     assert_eq!(
@@ -1049,7 +1224,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
                         "killed"
                     );
                     assert!(
-                        tasks.sessions.lock().unwrap()["a"].tasks[0]
+                        tasks.sessions.lock().unwrap()["a"].lock().unwrap().as_ref().unwrap().tasks[0]
                             .state
                             .lock()
                             .unwrap()
@@ -1116,6 +1291,34 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         for bad in [json!(-1), json!(1.5), json!("10"), json!(true)] {
             assert!(wait_bound(Some(&bad)).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn group_wait54() {
+        let tasks = memory();
+        let wait = |key, seconds| {
+            let tasks = tasks.clone();
+            async move { manage(&tasks, "a", "wait", &json!(key), Some(json!(seconds))).await.unwrap() }
+        };
+        assert_eq!(wait("any", 600).await["status"], "idle");
+        let first = run(&tasks, "a", LONG).await;
+        let second = run(&tasks, "a", LONG).await;
+        for key in ["all", "any", first.as_str().unwrap()] {
+            assert_eq!(wait(key, 0).await["timed_out"], true);
+            assert!(tokio::time::timeout(Duration::from_millis(15), wait(key, 60)).await.is_err());
+        }
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            manage(&tasks, "a", "kill", &second, None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            manage(&tasks, "a", "kill", &first, None).await.unwrap();
+        };
+        let (any, all, _) = tokio::join!(wait("any", 600), wait("all", 60), stop);
+        assert_eq!(any["task_id"], second);
+        assert_eq!(all["timed_out"], false);
+        assert_eq!(all["tasks"][0]["task_id"], first);
+        assert_eq!(all["tasks"][1]["task_id"], second);
+        assert_eq!(wait("all", 0).await["status"], "idle");
     }
 
     #[tokio::test]
@@ -1299,7 +1502,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
         assert_eq!(waited["status"], "interrupted");
         assert_eq!(waited["timed_out"], false);
         let session = tasks.sessions.lock().unwrap();
-        assert!(session["a"].tasks[0].state.lock().unwrap().tree.is_none());
+        assert!(session["a"].lock().unwrap().as_ref().unwrap().tasks[0].state.lock().unwrap().tree.is_none());
         drop(session);
         // The file now says so explicitly, and never held the command or a PID.
         let saved = read(&dir, "a");
@@ -1549,7 +1752,7 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
 
         let cleared = run(&tasks, "a", "sleep 30").await;
         assert_eq!(cleared, "task-2");
-        let state = Arc::downgrade(&tasks.sessions.lock().unwrap()["a"].tasks[1].state);
+        let state = Arc::downgrade(&tasks.sessions.lock().unwrap()["a"].lock().unwrap().as_ref().unwrap().tasks[1].state);
         tasks.clear("a");
         // The monitor outlives the registry entry and finds nobody to tell.
         timeout(Duration::from_secs(3), async {
@@ -1710,6 +1913,43 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unpaid_live_exit_and_kill_survive_restart_without_duplicate_audit56() {
+        let (tasks, dir, store) = persisted("retry56");
+        let sink = dir.join("execution-audit");
+        std::fs::write(&sink, "refused").unwrap();
+        let a = run(&tasks, "session", "exit 7").await;
+        let b = run(&tasks, "session", LONG).await;
+        manage(&tasks, "session", "kill", &b, None).await.unwrap();
+        for id in [&a, &b] {
+            manage(&tasks, "session", "wait", id, None).await.unwrap();
+        }
+        drop(tasks);
+        let debt = read(&dir, "session");
+        assert_eq!(debt["tasks"].as_array().unwrap().len(), 2);
+        assert!(debt["tasks"].as_array().unwrap().iter().all(|t| t["audit_pending"] == true));
+        for attempt in 0..4 {
+            if attempt == 1 { std::fs::remove_file(&sink).unwrap(); }
+            if attempt == 2 {
+                // Simulate losing the final checkpoint after both commits.
+                crate::platform::atomic_config(&dir.join("background/session.json"), debt.to_string().as_bytes()).unwrap();
+            }
+            let tasks = Arc::new(Tasks::persisting(&store));
+            assert_eq!(status(&tasks, "session", &a).await["exit_code"], 7);
+            assert_eq!(status(&tasks, "session", &b).await["status"], "killed");
+            assert!(tasks.take_notice("session").is_none());
+            if attempt == 0 { continue; }
+            let events = finals(&dir);
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().any(|e| e["task_id"] == a && e["exit_code"] == 7));
+            assert!(events.iter().any(|e| e["task_id"] == b && e["status"] == "killed"));
+            assert!(!read(&dir,"session").to_string().contains("audit_pending"));
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_refused_recovery_audit_is_reported_once_and_never_again() {
         let (tasks, dir, store) = persisted("audit-lost-refused");
         let id = run(&tasks, "a", LONG).await;
@@ -1816,6 +2056,97 @@ for detach in (os.setsid, lambda: os.setpgid(0,0)):
             .unwrap();
         let output = child.wait_with_output().await.unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A poisoned task state must still have its guard taken and its real process tree
+    /// killed when the task drops during unwind. The old double panic aborts, so this
+    /// runs inside a child test process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_p2_g3_c04_background_poisoned_drop_cleans_up_process_in_child() {
+        const NAME: &str =
+            "engine::background::tests::fs_p2_g3_c04_background_poisoned_drop_cleans_up_process_in_child";
+        if std::env::var_os("LYON_TEST_FS_P2_G3_C04_BACKGROUND").is_some() {
+            let tasks = memory();
+            run(&tasks, "a", PID_COMMAND).await;
+            let pid = rustix::process::Pid::from_raw(ready_pid(Path::new("pid")).await).unwrap();
+            assert!(
+                rustix::process::test_kill_process(pid).is_ok(),
+                "the background process did not start"
+            );
+            let state = tasks.sessions.lock().unwrap()["a"].lock().unwrap().as_ref().unwrap().tasks[0].state.clone();
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _state = state.lock().unwrap();
+                panic!("poison background task state");
+            }));
+            assert!(poisoned.is_err());
+            assert!(state.is_poisoned());
+            let unwind = std::thread::spawn(move || {
+                let _tasks = tasks;
+                panic!("unwind through Task::drop");
+            });
+            assert!(unwind.join().is_err());
+            timeout(Duration::from_secs(3), async {
+                while rustix::process::test_kill_process(pid).is_ok() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the process survived a poisoned Task::drop");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-background-poison-drop-{}-{}",
+            std::process::id(),
+            crate::log::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("LYON_TEST_FS_P2_G3_C04_BACKGROUND", "1")
+            .current_dir(&dir)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "poisoned background drop aborted or failed in child: {stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("test {NAME} ... ok")) && stdout.contains("1 passed"),
+            "the child test did not run exactly once; stdout: {stdout}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_p2_g3_c04_background_normal_drop_cleans_up_process() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-background-normal-drop-{}-{}",
+            std::process::id(),
+            crate::log::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let tools = Tools::new(&dir, false, true).unwrap();
+        let tasks = memory();
+        tasks.start("a", &tools, PID_COMMAND).unwrap();
+        let pid =
+            rustix::process::Pid::from_raw(ready_pid(&dir.join("pid")).await).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_ok());
+        drop(tasks);
+        timeout(Duration::from_secs(3), async {
+            while rustix::process::test_kill_process(pid).is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the process survived a normal Task::drop");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

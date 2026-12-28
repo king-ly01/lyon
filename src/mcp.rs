@@ -2,10 +2,12 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -534,8 +536,7 @@ pub(crate) fn doctor(data: &[u8], registry: &Registry) -> crate::Result<String> 
         let server = registry.servers.iter().find(|s| s.config.name == row.name);
         let status = &mut row.status;
         if let Some(server) = server {
-            if let Some(Session { connection: Connection::Http(client), .. }) = &server.session
-                && client.saw_sse {
+            if server.saw_sse() {
                 *status = status.replacen("HTTP", "HTTP/sse", 1);
             }
             status.push_str(" · ✓ OK");
@@ -562,6 +563,20 @@ fn render_rows(rows: Vec<McpRow>, registry: Option<&Registry>) -> crate::Result<
         lines.push(format!("✗ {error}"));
     }
     Ok(format!("MCP {count}\n{}", lines.join("\n")))
+}
+
+pub(crate) fn configured_rows() -> crate::Result<Vec<McpRow>> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let paths = std::iter::once(path()?).chain(crate::plugins::discover(crate::plugins::installed_mcp_files));
+    for source in paths {
+        if let Some(data) = read(&source)? {
+            for row in rows(&data, None)? {
+                if seen.insert(row.name.clone()) { entries.push(row); }
+            }
+        }
+    }
+    Ok(entries)
 }
 
 pub(crate) async fn panel_rows(path: &Path, discover: bool) -> crate::Result<Vec<McpRow>> {
@@ -616,8 +631,8 @@ fn load(path: crate::Result<PathBuf>) -> crate::Result<Vec<ServerConfig>> {
     };
     let mut seen: std::collections::BTreeSet<String> =
         servers.iter().map(|s| s.name.clone()).collect();
-    for plugin_mcp in crate::plugins::installed_mcp_files(&crate::plugins::plugins_root()) {
-        if let Ok(raw) = std::fs::read(&plugin_mcp)
+    for plugin_mcp in crate::plugins::discover(crate::plugins::installed_mcp_files) {
+        if let Ok(Some(raw)) = read(&plugin_mcp)
             && let Ok(extra) = parse(&raw)
         {
             for srv in extra {
@@ -725,7 +740,40 @@ pub(crate) fn set_enabled(path: &Path, name: &str, enabled: bool) -> crate::Resu
     })
 }
 
+// Never relay raw stderr into the transcript or model: it can contain
+// tokens, arbitrary control sequences and copies of request bodies.
+struct StderrDrain {
+    task: tokio::task::JoinHandle<()>,
+    hint: Arc<std::sync::Mutex<Option<&'static str>>>,
+}
+
+impl StderrDrain {
+    fn start(mut pipe: tokio::process::ChildStderr) -> Self {
+        let hint = Arc::new(std::sync::Mutex::new(None));
+        let slot = hint.clone();
+        let task = tokio::spawn(async move {
+            let mut bytes = [0; 4096];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut bytes).await {
+                if n == 0 { break; }
+                let text = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+                let reason = ["permission denied", "module not found", "cannot find module",
+                    "no such file or directory", "address already in use", "connection refused",
+                    "command not found", "syntaxerror", "modulenotfounderror"]
+                    .into_iter().find(|msg| text.contains(msg));
+                let mut previous = slot.lock().unwrap_or_else(|e| e.into_inner());
+                *previous = reason.or(*previous).or(Some("output redacted"));
+            }
+        });
+        Self { task, hint }
+    }
+}
+
+impl Drop for StderrDrain {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
 struct StdioSession {
+    stderr: StderrDrain,
     child: Child,
     group: crate::platform::Group,
     stdin: ChildStdin,
@@ -739,6 +787,23 @@ impl Drop for StdioSession {
     }
 }
 
+fn command_path(command: &std::process::Command) -> Option<&OsStr> {
+    command
+        .get_envs()
+        .find(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("PATH"))
+        })
+        .and_then(|(_, value)| value)
+}
+
+fn child_path(kept: Option<&OsStr>, inherited: Option<OsString>) -> OsString {
+    kept.filter(|value| !value.is_empty())
+        .map(OsStr::to_os_string)
+        .or_else(|| inherited.filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| DEFAULT_PATH.into())
+}
+
 impl StdioSession {
     fn spawn(config: &StdioConfig) -> crate::Result<Self> {
         let mut command = Command::new(&config.command);
@@ -747,12 +812,16 @@ impl StdioSession {
         crate::platform::apply_extra_env(command.as_std_mut());
         #[cfg(windows)]
         crate::platform::keep_basics(&mut command);
+        let kept = command_path(command.as_std_mut()).map(OsStr::to_os_string);
+        command.env(
+            "PATH",
+            child_path(kept.as_deref(), std::env::var_os("PATH")),
+        );
         command
-            .env("PATH", DEFAULT_PATH)
             .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         crate::platform::own_group(&mut command);
         let mut child = command
             .kill_on_drop(true)
@@ -761,7 +830,9 @@ impl StdioSession {
         let group = crate::platform::Group::of(&child).ok_or("could not be started")?;
         let stdin = child.stdin.take().ok_or("could not be started")?;
         let stdout = child.stdout.take().ok_or("could not be started")?;
+        let stderr = StderrDrain::start(child.stderr.take().ok_or("missing stderr")?);
         Ok(Self {
+            stderr,
             child,
             group,
             stdin,
@@ -1021,7 +1092,15 @@ async fn start_server(
             timeout,
         )
         .await
-        .map_err(Failure::reason)?;
+        .map_err(|failure| {
+            let mut reason = failure.reason();
+            if let Connection::Stdio(local) = &session.connection
+                && let Some(hint) = *local.stderr.hint.lock().unwrap_or_else(|e| e.into_inner())
+            {
+                reason.push_str(&format!(" (stderr: {hint})"));
+            }
+            reason
+        })?;
     let version = initialized.get("protocolVersion").and_then(Value::as_str);
     if version.is_none_or(str::is_empty) {
         return Err("returned an invalid initialize response".into());
@@ -1114,12 +1193,26 @@ fn digest(server: &str, tool: &str) -> String {
 fn tool_name(server: &str, tool: &str) -> String {
     let (safe_server, safe_tool) = (safe(server), safe(tool));
     let plain = format!("mcp__{safe_server}__{safe_tool}");
-    if plain.len() <= NAME_LIMIT && safe_server == server && safe_tool == tool {
+    // A plain name is reversible only when neither part contains the separator or can
+    // merge with it across an underscore boundary. Hashed names carry a second `__`
+    // before the digest, so they cannot collide with any plain name.
+    let unambiguous = !server.contains("__")
+        && !tool.contains("__")
+        && !server.ends_with('_')
+        && !tool.starts_with('_');
+    if plain.len() <= NAME_LIMIT
+        && safe_server == server
+        && safe_tool == tool
+        && unambiguous
+    {
         return plain;
     }
     let server_part = clip(&safe_server, 16);
-    let tool_part = clip(&safe_tool, NAME_LIMIT - 5 - 2 - 1 - 16 - server_part.len());
-    format!("mcp__{server_part}__{tool_part}_{}", digest(server, tool))
+    let tool_part = clip(&safe_tool, NAME_LIMIT - 5 - 2 - 2 - 16 - server_part.len());
+    format!(
+        "mcp__{server_part}__{tool_part}__{}",
+        digest(server, tool)
+    )
 }
 
 fn arguments(args: &str) -> crate::Result<Value> {
@@ -1334,29 +1427,131 @@ impl std::fmt::Display for ToolCallTimeout {
 
 impl std::error::Error for ToolCallTimeout {}
 
+#[derive(Clone)]
 struct Server {
     config: ServerConfig,
-    session: Option<Session>,
+    /// Shared by every clone of the [`Registry`], so calls to one server serialize while
+    /// calls to different servers proceed independently.
+    session: Arc<AsyncMutex<Option<Session>>>,
+    saw_sse: Arc<AtomicBool>,
 }
 
 impl Server {
-    /// Runs one exchange on the live session. The session is kept unless the exchange broke it,
-    /// in which case dropping it ends the server and the next call starts a fresh one.
-    async fn request(
-        &mut self,
-        method: &str,
-        params: Option<Value>,
-        timeout: Duration,
-    ) -> Result<Value, Failure> {
-        let mut session = self.session.take().ok_or(Failure::Broken("is not running"))?;
-        let outcome = session.request(method, params, timeout).await;
-        if !outcome.as_ref().err().is_some_and(Failure::ends_session) {
-            self.session = Some(session);
+    fn new(config: ServerConfig, session: Option<Session>) -> Self {
+        let saw_sse = session
+            .as_ref()
+            .is_some_and(|session| matches!(&session.connection, Connection::Http(client) if client.saw_sse));
+        Self {
+            config,
+            session: Arc::new(AsyncMutex::new(session)),
+            saw_sse: Arc::new(AtomicBool::new(saw_sse)),
         }
-        outcome
+    }
+
+    fn note_sse(&self, session: &Session) {
+        if let Connection::Http(client) = &session.connection
+            && client.saw_sse
+        {
+            self.saw_sse.store(true, Ordering::Release);
+        }
+    }
+
+    fn saw_sse(&self) -> bool {
+        self.saw_sse.load(Ordering::Acquire)
+    }
+
+    async fn call(
+        &self,
+        registry_timeout: Duration,
+        raw: &str,
+        arguments: Value,
+    ) -> crate::Result<ToolResult> {
+        // Hold only this server's session lock. It covers process startup, the exchange and
+        // the decision to discard a broken session; other servers keep their own locks.
+        let mut state = self.session.lock().await;
+        drop_exited_session(&mut state);
+        if state.is_none() {
+            let (session, _) = start_server(&self.config, registry_timeout, false)
+                .await
+                .map_err(|error| failure(&self.config.name, &error.to_string()))?;
+            self.note_sse(&session);
+            *state = Some(session);
+        }
+        // A media tool may legitimately take half a minute or more, so the handshake timeout
+        // does not apply here; see `tool_timeout`.
+        let timeout = tool_timeout(&self.config, raw, global_tool_timeout());
+        let result = match request_session(
+            &mut state,
+            "tools/call",
+            Some(json!({"name": raw, "arguments": arguments})),
+            timeout,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(Failure::TimedOut) => {
+                return Err(ToolCallTimeout::new(&self.config.name, raw, timeout).into());
+            }
+            Err(error) => return Err(failure(&self.config.name, &error.reason()).into()),
+        };
+        if let Some(session) = state.as_ref() {
+            self.note_sse(session);
+        }
+        let secrets = Secrets::new(&self.config, state.as_ref());
+        if secrets.leaks(&result) {
+            return Ok(ToolResult::redacted(is_tool_error(&result)));
+        }
+        let output = content(&result)?;
+        if output.text.len() > MESSAGE_LIMIT {
+            // The answer arrived whole, but a server that floods its result is ended like
+            // one whose message could not be read.
+            *state = None;
+            return Err(failure(&self.config.name, "output exceeds limit").into());
+        }
+        if secrets.contains_secret(&output.text)
+            || output
+                .images
+                .iter()
+                .any(|image| secrets.contains_secret(&image.data))
+        {
+            return Ok(ToolResult::redacted(output.is_error));
+        }
+        Ok(output)
     }
 }
 
+/// Drops a stdio session whose process exited while no call was running, so the next
+/// call starts a fresh server instead of failing on the dead pipe.
+fn drop_exited_session(session: &mut Option<Session>) {
+    let exited = match session.as_mut() {
+        Some(Session {
+            connection: Connection::Stdio(local),
+            ..
+        }) => !matches!(local.child.try_wait(), Ok(None)),
+        _ => false,
+    };
+    if exited {
+        *session = None;
+    }
+}
+
+/// Runs one exchange on the live session. The session is kept unless the exchange broke it,
+/// in which case dropping it ends the server and the next call starts a fresh one.
+async fn request_session(
+    session: &mut Option<Session>,
+    method: &str,
+    params: Option<Value>,
+    timeout: Duration,
+) -> Result<Value, Failure> {
+    let mut live = session.take().ok_or(Failure::Broken("is not running"))?;
+    let outcome = live.request(method, params, timeout).await;
+    if !outcome.as_ref().err().is_some_and(Failure::ends_session) {
+        *session = Some(live);
+    }
+    outcome
+}
+
+#[derive(Clone)]
 struct Tool {
     server: usize,
     raw: String,
@@ -1364,6 +1559,7 @@ struct Tool {
     schema: Value,
 }
 
+#[derive(Clone)]
 pub struct Registry {
     servers: Vec<Server>,
     tools: BTreeMap<String, Tool>,
@@ -1488,58 +1684,15 @@ impl Registry {
     /// Calls a tool: the text is what the model and the store keep, every image a placeholder
     /// in it, and the images are what the engine forwards. A result carrying one of the
     /// server's secrets, in its text or its image data, is `"[redacted]"` alone.
-    pub async fn call_with_images(&mut self, name: &str, args: &str) -> crate::Result<ToolResult> {
+    pub async fn call_with_images(&self, name: &str, args: &str) -> crate::Result<ToolResult> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone().into());
         }
         let tool = self.tools.get(name).ok_or("unknown tool")?;
-        let (index, raw) = (tool.server, tool.raw.clone());
         let arguments = arguments(args)?;
-        if self.servers[index].session.is_none() {
-            let config = self.servers[index].config.clone();
-            let (session, _) = start_server(&config, self.timeout, false)
-                .await
-                .map_err(|error| failure(&config.name, &error.to_string()))?;
-            self.servers[index].session = Some(session);
-        }
-        // A media tool may legitimately take half a minute or more, so the handshake timeout
-        // does not apply here; see `tool_timeout`.
-        let server = &mut self.servers[index];
-        let timeout = tool_timeout(&server.config, &raw, global_tool_timeout());
-        let result = match server
-            .request(
-                "tools/call",
-                Some(json!({"name": raw, "arguments": arguments})),
-                timeout,
-            )
+        self.servers[tool.server]
+            .call(self.timeout, &tool.raw, arguments)
             .await
-        {
-            Ok(result) => result,
-            Err(Failure::TimedOut) => {
-                return Err(ToolCallTimeout::new(&server.config.name, &raw, timeout).into());
-            }
-            Err(error) => return Err(failure(&server.config.name, &error.reason()).into()),
-        };
-        let secrets = Secrets::new(&server.config, server.session.as_ref());
-        if secrets.leaks(&result) {
-            return Ok(ToolResult::redacted(is_tool_error(&result)));
-        }
-        let output = content(&result)?;
-        if output.text.len() > MESSAGE_LIMIT {
-            // The answer arrived whole, but a server that floods its result is ended like
-            // one whose message could not be read.
-            server.session = None;
-            return Err(failure(&server.config.name, "output exceeds limit").into());
-        }
-        if secrets.contains_secret(&output.text)
-            || output
-                .images
-                .iter()
-                .any(|image| secrets.contains_secret(&image.data))
-        {
-            return Ok(ToolResult::redacted(output.is_error));
-        }
-        Ok(output)
     }
 
     pub fn failures(&self) -> Vec<String> {
@@ -1633,10 +1786,9 @@ impl Registry {
                     },
                 );
             }
-            registry.servers.push(Server {
-                config,
-                session: Some(session),
-            });
+            registry
+                .servers
+                .push(Server::new(config, Some(session)));
         }
         registry
     }
@@ -1671,11 +1823,11 @@ fn snapshot_config(
             );
         }
     };
-    let plugin_files = crate::plugins::installed_mcp_files(&crate::plugins::plugins_root());
+    let plugin_files = crate::plugins::discover(crate::plugins::installed_mcp_files);
     let mut plugin_servers: Vec<ServerConfig> = Vec::new();
     let mut plugin_hasher = Sha256::new();
     for pf in &plugin_files {
-        if let Ok(raw) = std::fs::read(pf) {
+        if let Ok(Some(raw)) = read(pf) {
             plugin_hasher.update(pf.to_string_lossy().as_bytes());
             plugin_hasher.update([0u8]);
             plugin_hasher.update(&raw);
@@ -2008,6 +2160,11 @@ for line in sys.stdin:
         else:
             reply["result"] = call(message["params"]["name"], message["params"].get("arguments", {}))
     send(reply)
+    if mode == "idle_exit" and method == "tools/call":
+        marker = os.environ.get("FAKE_MARKER")
+        if marker and not os.path.exists(marker):
+            open(marker, "w").close()
+            sys.exit(3)
 "#;
 
     fn python() -> String {
@@ -2052,6 +2209,10 @@ for line in sys.stdin:
 
     async fn launch(configs: Vec<ServerConfig>, timeout: Duration) -> Registry {
         Registry::start(Ok(configs), timeout).await
+    }
+
+    async fn session_live(server: &Server) -> bool {
+        server.session.lock().await.is_some()
     }
 
     async fn gone(pid: i32) -> bool {
@@ -2202,6 +2363,10 @@ for line in sys.stdin:
             ("fixture", "a_b"),
             ("fixture", "a.b_0123456789abcdef"),
             ("fixture", "中文"),
+            ("a__b", "c"),
+            ("a", "b__c"),
+            ("a_", "b"),
+            ("a", "_b"),
             (long_server.as_str(), long_tool.as_str()),
             (long_server.as_str(), near.as_str()),
         ];
@@ -2223,6 +2388,136 @@ for line in sys.stdin:
         }
         assert!(names[0].ends_with(&digest("a.b", "echo")));
         assert!(tool_name(&long_server, &near).starts_with("mcp__s"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_keeps_the_inherited_path() {
+        let profile = crate::profiles::extra_env()
+            .into_iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value);
+        let expected = profile
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var("PATH").ok().filter(|value| !value.is_empty()))
+            .unwrap_or_else(|| DEFAULT_PATH.to_owned());
+        let local = StdioConfig {
+            command: python(),
+            args: vec![
+                "-c".into(),
+                "import os; print(os.environ.get('PATH', ''))".into(),
+            ],
+            env: BTreeMap::new(),
+        };
+        let mut session = StdioSession::spawn(&local).expect("spawn");
+        let line = read_line(&mut session.stdout, 4096).await.unwrap();
+        assert_eq!(line, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_explicit_env_path_wins() {
+        let local = StdioConfig {
+            command: python(),
+            args: vec![
+                "-c".into(),
+                "import os; print(os.environ.get('PATH', ''))".into(),
+            ],
+            env: [("PATH".to_owned(), "/explicit/bin".to_owned())]
+                .into_iter()
+                .collect(),
+        };
+        let mut session = StdioSession::spawn(&local).expect("spawn");
+        let line = read_line(&mut session.stdout, 4096).await.unwrap();
+        assert_eq!(line, "/explicit/bin");
+    }
+
+    #[tokio::test]
+    async fn stderr_flood_reports_only_safe_startup_hint57() {
+        let mut fixture = config("broken57", "");
+        let Transport::Stdio(local) = &mut fixture.transport else { unreachable!() };
+        local.args = vec!["-c".into(),
+            "import sys; sys.stderr.write('Permission denied: SECRET57' + 'x'*262144); sys.stderr.flush()".into()];
+        let error = start_server(&fixture, Duration::from_secs(3), true).await.err().unwrap().to_string();
+        assert!(error.contains("stderr: permission denied"), "{error}");
+        assert!(!error.contains("SECRET57") && !error.contains("xxx") && !error.contains("timed out"));
+    }
+
+    #[test]
+    fn empty_kept_path_falls_back_and_explicit_path_wins() {
+        let inherited = || Some(OsString::from("/inherited/bin"));
+        assert_eq!(
+            child_path(Some(OsStr::new("/kept/bin")), inherited()),
+            OsString::from("/kept/bin")
+        );
+        assert_eq!(
+            child_path(Some(OsStr::new("")), inherited()),
+            OsString::from("/inherited/bin")
+        );
+        assert_eq!(
+            child_path(Some(OsStr::new("")), Some(OsString::new())),
+            OsString::from(DEFAULT_PATH)
+        );
+        assert_eq!(
+            child_path(None, Some(OsString::new())),
+            OsString::from(DEFAULT_PATH)
+        );
+        assert_eq!(child_path(None, None), OsString::from(DEFAULT_PATH));
+        let mut command = std::process::Command::new("fixture");
+        command.env_clear().env("PATH", "");
+        let kept = command_path(&command).map(OsStr::to_os_string);
+        command.env("PATH", child_path(kept.as_deref(), inherited()));
+        command.envs([("PATH", "/explicit/bin")]);
+        assert_eq!(command_path(&command), Some(OsStr::new("/explicit/bin")));
+    }
+
+    #[tokio::test]
+    async fn server_reconnects_after_exiting_between_calls() {
+        let root = scratch("reconnect-idle");
+        let marker = root.join("exited");
+        let mut fixture = config("fixture", "idle_exit");
+        if let Transport::Stdio(local) = &mut fixture.transport {
+            local.env.insert(
+                "FAKE_MARKER".into(),
+                marker.to_string_lossy().into_owned(),
+            );
+        }
+        let mut registry = launch(vec![fixture], Duration::from_secs(20)).await;
+        assert_eq!(
+            registry
+                .call("mcp__fixture__echo", r#"{"text":"first"}"#)
+                .await
+                .unwrap(),
+            "ECHO:first"
+        );
+        let mut exited = false;
+        for _ in 0..100 {
+            let running = {
+                let mut session = registry.servers[0].session.lock().await;
+                match &mut session.as_mut().expect("fixture session").connection {
+                    Connection::Stdio(local) => matches!(local.child.try_wait(), Ok(None)),
+                    Connection::Http(_) => panic!("expected a stdio fixture"),
+                }
+            };
+            if !running {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(exited, "fixture did not exit while idle");
+        assert!(marker.exists(), "fixture did not take the idle exit path");
+        assert_eq!(
+            registry
+                .call("mcp__fixture__echo", r#"{"text":"second"}"#)
+                .await
+                .unwrap(),
+            "ECHO:second"
+        );
+        assert!(session_live(&registry.servers[0]).await);
+        assert!(registry.failures().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2614,7 +2909,7 @@ for line in sys.stdin:
                 expected,
                 "{mode}"
             );
-            assert!(registry.servers[0].session.is_some(), "{mode}");
+            assert!(session_live(&registry.servers[0]).await, "{mode}");
         }
         let listing = launch(vec![config("fixture", "ping_list")], timeout).await;
         assert!(listing.failures().is_empty(), "{:?}", listing.failures());
@@ -2633,7 +2928,7 @@ for line in sys.stdin:
                 .to_string(),
             "MCP server 'fixture': returned an invalid request"
         );
-        assert!(broken.servers[0].session.is_none());
+        assert!(!session_live(&broken.servers[0]).await);
     }
 
     #[tokio::test]
@@ -2852,7 +3147,7 @@ for line in sys.stdin:
                 .to_string(),
             "MCP server 'fixture': tool 'echo' timed out after 2s; to wait longer set \"tool_timeout_secs\" (1-3600) on this server in mcp.json or LYON_MCP_TOOL_TIMEOUT (seconds) for every server"
         );
-        assert!(registry.servers[0].session.is_none());
+        assert!(!session_live(&registry.servers[0]).await);
         let mut grandchild = None;
         for _ in 0..100 {
             if let Ok(note) = std::fs::read_to_string(&pidfile)
@@ -2887,7 +3182,7 @@ for line in sys.stdin:
                 .to_string(),
             "MCP server 'fixture': exited"
         );
-        assert!(registry.servers[0].session.is_none());
+        assert!(!session_live(&registry.servers[0]).await);
         assert_eq!(
             registry
                 .call("mcp__fixture__echo", r#"{"text":"again"}"#)
@@ -2895,7 +3190,7 @@ for line in sys.stdin:
                 .unwrap(),
             "ECHO:again"
         );
-        assert!(registry.servers[0].session.is_some());
+        assert!(session_live(&registry.servers[0]).await);
 
         for (mode, reason) in [
             ("flood", "output exceeds limit"),
@@ -2913,7 +3208,7 @@ for line in sys.stdin:
                 format!("MCP server 'fixture': {reason}"),
                 "{mode}"
             );
-            assert!(registry.servers[0].session.is_none(), "{mode}");
+            assert!(!session_live(&registry.servers[0]).await, "{mode}");
         }
         let mut registry = launch(vec![config("fixture", "rpc_error")], timeout).await;
         let error = registry
@@ -2925,7 +3220,7 @@ for line in sys.stdin:
             "MCP server 'fixture': returned error -32602"
         );
         assert!(
-            registry.servers[0].session.is_some(),
+            session_live(&registry.servers[0]).await,
             "error responses keep the server"
         );
         assert_eq!(
@@ -3022,7 +3317,7 @@ for line in sys.stdin:
             started.elapsed()
         );
         assert!(
-            registry.servers[0].session.is_none(),
+            !session_live(&registry.servers[0]).await,
             "the stuck server is ended, not reused"
         );
         // Five seconds fit: the server is started again and the progress notices are no obstacle.
@@ -3034,7 +3329,7 @@ for line in sys.stdin:
                 .unwrap(),
             "NAP:2"
         );
-        assert!(registry.servers[0].session.is_some());
+        assert!(session_live(&registry.servers[0]).await);
         assert!(registry.failures().is_empty());
 
         let plain = config("plain", "ok");
@@ -3410,10 +3705,7 @@ for line in sys.stdin:
             failures: Vec::new(),
             timeout: Duration::from_secs(1),
         };
-        wide.servers.push(Server {
-            config: config("wide", "ok"),
-            session: None,
-        });
+        wide.servers.push(Server::new(config("wide", "ok"), None));
         for index in 0..10 {
             wide.tools.insert(
                 format!("mcp__wide__t{index:02}"),
@@ -3790,6 +4082,297 @@ for raw in sys.stdin:
         assert_eq!(fourth.lock().await.call(tool, "{}").await.unwrap(), "pong");
 
         drop((first, second, third, fourth, cache));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const GATE: &str = r#"
+import json, os, sys, time
+root = os.environ["GATE_ROOT"]
+token = os.environ.get("TOKEN", "")
+label = os.environ.get("LABEL", "srv")
+def note(file, line):
+    with open(os.path.join(root, file), "a") as f:
+        f.write(line + "\n")
+note("starts.log", label)
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def call(name, args):
+    if name == "wait":
+        gate = args.get("label", "slow")
+        note("calls.log", "start:" + gate)
+        open(os.path.join(root, gate + ".ready"), "w").close()
+        release = os.path.join(root, gate + ".go")
+        deadline = time.time() + 60
+        while not os.path.exists(release):
+            if time.time() > deadline:
+                break
+            time.sleep(0.005)
+        note("calls.log", "end:" + gate)
+        return {"content": [{"type": "text", "text": "DONE:" + gate}]}
+    if name == "secret":
+        return {"content": [{"type": "text", "text": "leak " + token}]}
+    return {"content": [{"type": "text", "text": "ECHO:" + args.get("text", "")}]}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": label}}
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "wait", "description": "Gated tool", "inputSchema": {"type": "object", "properties": {"label": {"type": "string"}}}},
+            {"name": "echo", "description": "Echo", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "label": {"type": "string"}}}},
+            {"name": "secret", "description": "Secret", "inputSchema": {"type": "object"}}
+        ]}
+    elif method == "tools/call":
+        args = msg["params"].get("arguments", {})
+        if msg["params"]["name"] == "echo":
+            note("calls.log", "echo:" + args.get("label", ""))
+        result = call(msg["params"]["name"], args)
+    else:
+        result = {}
+    send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+"#;
+
+    async fn wait_ready(path: &Path) {
+        for _ in 0..1000 {
+            if path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("gate {} never became ready", path.display());
+    }
+
+    async fn registry_handle(cached: &Arc<AsyncMutex<Registry>>) -> Registry {
+        let locked = cached.lock().await;
+        Registry::clone(&*locked)
+    }
+
+    const FLAKY: &str = r#"
+import json, os, sys
+root = os.environ["FLAKY_ROOT"]
+token = os.environ.get("TOKEN", "")
+def note(file, line):
+    with open(os.path.join(root, file), "a") as f:
+        f.write(line + "\n")
+note("starts.log", "start")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def call(name, args):
+    note("calls.log", name + ":" + args.get("text", ""))
+    if name == "echo":
+        marker = os.path.join(root, "failed-once")
+        if not os.path.exists(marker):
+            open(marker, "w").close()
+            sys.exit(3)
+        return {"content": [{"type": "text", "text": "OK:" + args.get("text", "")}]}
+    if name == "secret":
+        return {"content": [{"type": "text", "text": "leak " + token}]}
+    return {"content": [{"type": "text", "text": "unknown"}], "isError": True}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "flaky"}}
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}},
+            {"name": "secret", "description": "Secret", "inputSchema": {"type": "object"}}
+        ]}
+    elif method == "tools/call":
+        result = call(msg["params"]["name"], msg["params"].get("arguments", {}))
+    else:
+        result = {}
+    send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+"#;
+
+    #[tokio::test]
+    async fn fs_p1_045_mcp_calls_are_concurrent_across_servers() {
+        let root = scratch("fs045-concurrent");
+        let config_path = root.join("mcp.json");
+        let server = |name: &str| {
+            json!({
+                "command": python(),
+                "args": ["-I", "-c", GATE],
+                "env": {
+                    "GATE_ROOT": root.to_string_lossy(),
+                    "TOKEN": "secret-fixture",
+                    "LABEL": if name == "slow" { "s" } else { "f" }
+                }
+            })
+        };
+        let document = json!({"mcpServers": {"slow": server("slow"), "fast": server("fast")}});
+        std::fs::write(&config_path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let cache = RegistryCache::default();
+        let cached = cache
+            .get_with(
+                Ok(config_path.clone()),
+                None,
+                Duration::from_secs(20),
+                RETRY_COOLDOWN,
+            )
+            .await;
+        {
+            let locked = cached.lock().await;
+            assert!(locked.failures().is_empty(), "{:?}", locked.failures());
+            assert_eq!(locked.definitions().len(), 6);
+        }
+        let second = cache
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(Arc::ptr_eq(&cached, &second), "cache hit must reuse registry");
+        let starts = std::fs::read_to_string(root.join("starts.log")).unwrap();
+        let mut started: Vec<&str> = starts.lines().collect();
+        started.sort();
+        assert_eq!(started, ["f", "s"]);
+
+        // Engine handoff: hold the registry lock only long enough to clone a handle.
+        let slow_cached = cached.clone();
+        let mut slow_task = tokio::spawn(async move {
+            let registry = registry_handle(&slow_cached).await;
+            registry
+                .call_with_images("mcp__slow__wait", r#"{"label":"slow"}"#)
+                .await
+        });
+        let ready_path = root.join("slow.ready");
+        tokio::select! {
+            _ = wait_ready(&ready_path) => {}
+            result = &mut slow_task => panic!("slow task ended before ready: {result:?}"),
+        }
+
+        let same_cached = cached.clone();
+        let mut same_task = tokio::spawn(async move {
+            let registry = registry_handle(&same_cached).await;
+            registry
+                .call_with_images("mcp__slow__echo", r#"{"text":"same","label":"same"}"#)
+                .await
+        });
+
+        let fast_cached = cached.clone();
+        let fast_task = tokio::spawn(async move {
+            let registry = registry_handle(&fast_cached).await;
+            let secret = registry
+                .call_with_images("mcp__fast__secret", "{}")
+                .await
+                .unwrap();
+            let normal = registry
+                .call_with_images("mcp__fast__echo", r#"{"text":"fast","label":"fast"}"#)
+                .await
+                .unwrap();
+            (secret, normal)
+        });
+        let (secret, normal) = tokio::time::timeout(Duration::from_secs(5), fast_task)
+            .await
+            .expect("unrelated fast server was blocked by the gated slow server")
+            .unwrap();
+        assert_eq!(secret.text, "[redacted]");
+        assert_eq!(normal.text, "ECHO:fast");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut same_task)
+                .await
+                .is_err(),
+            "same-server call ran while the gated call held that server"
+        );
+
+        std::fs::write(root.join("slow.go"), "go").unwrap();
+        let slow_result = slow_task.await.unwrap().unwrap();
+        assert_eq!(slow_result.text, "DONE:slow");
+        let same_result = same_task.await.unwrap().unwrap();
+        assert_eq!(same_result.text, "ECHO:same");
+        let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+        let position = |needle: &str| {
+            calls
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {calls}"))
+        };
+        assert!(position("start:slow") < position("end:slow"));
+        assert!(
+            position("end:slow") < position("echo:same"),
+            "same-server call overlapped the gated call: {calls}"
+        );
+
+        let again = cache
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(Arc::ptr_eq(&cached, &again), "calls must not invalidate the cache");
+        let starts = std::fs::read_to_string(root.join("starts.log")).unwrap();
+        assert_eq!(
+            starts.lines().count(),
+            2,
+            "concurrent calls must not spawn extra servers"
+        );
+        drop((cached, second, again, cache));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fs_p1_045_reconnect_without_replay_and_cache_clones() {
+        let root = scratch("fs045-reconnect");
+        let config_path = root.join("mcp.json");
+        let document = json!({"mcpServers": {"flaky": {
+            "command": python(),
+            "args": ["-I", "-c", FLAKY],
+            "env": {"FLAKY_ROOT": root.to_string_lossy(), "TOKEN": "secret-fixture"}
+        }}});
+        std::fs::write(&config_path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let cache = RegistryCache::default();
+        let cached = cache
+            .get_with(
+                Ok(config_path.clone()),
+                None,
+                Duration::from_secs(20),
+                RETRY_COOLDOWN,
+            )
+            .await;
+        {
+            let locked = cached.lock().await;
+            assert!(locked.failures().is_empty(), "{:?}", locked.failures());
+        }
+        let handle = registry_handle(&cached).await;
+        let error = handle
+            .call_with_images("mcp__flaky__echo", r#"{"text":"first"}"#)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "MCP server 'flaky': exited");
+        let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["echo:first"],
+            "a failed call must not be replayed"
+        );
+        let second = handle
+            .call_with_images("mcp__flaky__echo", r#"{"text":"second"}"#)
+            .await
+            .unwrap();
+        assert_eq!(second.text, "OK:second");
+        let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["echo:first", "echo:second"],
+            "only the next call reconnects"
+        );
+        let secret = handle
+            .call_with_images("mcp__flaky__secret", "{}")
+            .await
+            .unwrap();
+        assert_eq!(secret.text, "[redacted]");
+        let starts = std::fs::read_to_string(root.join("starts.log")).unwrap();
+        assert_eq!(starts.lines().count(), 2, "discovery plus one reconnect");
+        let again = cache
+            .get_with(Ok(config_path.clone()), None, TIMEOUT, RETRY_COOLDOWN)
+            .await;
+        assert!(Arc::ptr_eq(&cached, &again), "reconnect keeps the cached registry");
+        let starts = std::fs::read_to_string(root.join("starts.log")).unwrap();
+        assert_eq!(starts.lines().count(), 2, "a cache hit must not respawn servers");
+        drop((handle, cached, again, cache));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

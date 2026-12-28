@@ -53,21 +53,30 @@ pub struct Chat {
 
 impl Chat {
     fn switch_session(&mut self, next: Option<String>) {
+        self.switch_after_park(next, false);
+    }
+
+    fn switch_after_park(&mut self, next: Option<String>, parked: bool) {
         if self.id != next {
+            self.engine.reset_context_tokens();
             self.preset = None;
             if let Some(previous) = &self.id {
-                self.engine.clear_tasks(previous);
-                if self.settings.session_policy {
-                    let base = permissions::load(&self.settings.root, &self.settings.permission_cli)
-                        .unwrap_or_else(|_| permissions::Permissions {
-                            mode: permissions::Mode::Plan,
-                            read: permissions::Level::Deny,
-                            ..Default::default()
-                        });
-                    self.settings.session_policy = false;
-                    self.settings.set_permissions(base);
-                    self.engine = self.engine.clone().options(&self.settings);
+                if parked {
+                    self.engine.clear_session_access(previous);
+                } else {
+                    self.engine.clear_tasks(previous);
                 }
+            }
+            if self.settings.session_policy {
+                let base = permissions::load(&self.settings.root, &self.settings.permission_cli)
+                    .unwrap_or_else(|_| permissions::Permissions {
+                        mode: permissions::Mode::Plan,
+                        read: permissions::Level::Deny,
+                        ..Default::default()
+                    });
+                self.settings.session_policy = false;
+                self.settings.set_permissions(base);
+                self.engine = self.engine.clone().options(&self.settings);
             }
             self.id = next;
         }
@@ -284,6 +293,14 @@ impl Settings {
         };
     }
 
+    fn apply_child_env(&self) {
+        let allow_tmp = self.execution != Execution::Plan
+            && self.permissions.mode != permissions::Mode::Plan
+            && self.permissions.effective_sandbox() != sandbox::SandboxPolicy::ReadOnly
+            && self.permissions.write != permissions::Level::Deny;
+        profiles::set_env_profile(self.model.profile.as_deref(), &self.root, allow_tmp);
+    }
+
     fn sandbox_status(&self) -> String {
         let policy = match self.execution {
             Execution::Plan => sandbox::SandboxPolicy::ReadOnly,
@@ -320,12 +337,16 @@ impl Settings {
 
     /// The engine for `model` under these settings, the agent's prompt included.
     fn engine_for(&self, model: model::Model, store: &store::Store) -> Result<engine::Engine> {
-        let engine = engine::Engine::new(model, store.clone(), self.tools.clone(), self.jobs)?
+        let mut engine = engine::Engine::new(model, store.clone(), self.tools.clone(), self.jobs)?
             .scheduled(self.schedule)
             .configured(self.compact_bytes, self.agents)
             .options(self)
             .with_files(self.files.clone())
             .with_hooks(self.hooks.clone());
+        // A saved scheduler policy is binding even if it explicitly requests 512.
+        engine.default_requests = self.schedule.requests == scheduler::Policy::default().requests
+            && platform::config_root().and_then(|root| platform::open_config(&root.join("scheduler")))
+                .is_ok_and(|file| file.is_none());
         let engine = if let Some(options) = VERIFICATION.get() {
             engine
                 .with_review_models(options.vision.clone(), options.review.clone())
@@ -359,17 +380,12 @@ fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
     next.model = model;
     let mut engine = next.engine(&chat.store)?;
     engine.inherit_session(&chat.engine, chat.id.as_deref());
-    profiles::set_env_profile(next.model.profile.as_deref(), &next.root);
+    next.apply_child_env();
     chat.settings = next;
     // The rebuilt engine continues the run's token count.
     chat.runtime.block_on(engine.inherit_usage(&chat.engine));
     chat.engine = engine;
     Ok(crate::t!("已选择 {}，下次发送时使用。", name))
-}
-
-/// The effort a run starts with: what `--effort` set, else the model's own.
-fn startup_effort(flag: Option<Effort>, model: &model::Model) -> Effort {
-    flag.unwrap_or(model.effort)
 }
 
 // `exclusive` would also reject configuration supplied by the environment.
@@ -429,9 +445,9 @@ struct Args {
     /// 只读导入旧版快照，-s 可指定会话
     #[arg(long, conflicts_with_all = ["db", "replay_limit"])]
     import: Option<PathBuf>,
-    /// 自动压缩的上下文字节阈值，0 关闭
-    #[arg(long, default_value_t = 262144)]
-    compact_bytes: usize,
+    /// 自动压缩阈值（默认模型上下文的 70%；可指定更小的字节上限，0 关闭）
+    #[arg(long)]
+    compact_bytes: Option<usize>,
     /// 允许模型并发委派的子任务数，0 关闭
     #[arg(long,value_parser=clap::value_parser!(u16).range(0..=2048))]
     agents: Option<u16>,
@@ -536,7 +552,7 @@ struct Args {
     /// 沙箱隔离策略：workspace-write、read-only 或 off
     #[arg(long, value_enum)]
     sandbox: Option<sandbox::SandboxPolicy>,
-    /// 单轮最大工具调用次数上限（1–2000，默认 256，预算拦截不扣执行次数）
+    /// 单轮工具调用硬上限（1–2000，显式设置即固定）。默认主控最多 5000 次，连续重复会提前停止；预算拦截不扣执行次数。
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2000))]
     max_tool_calls: Option<u16>,
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
@@ -661,7 +677,7 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
                     None => model::Model::new(base, key, name)?,
                 };
                 // Without a profile the saved preference is the only thing above the default.
-                model.effort = profiles::preference().unwrap_or(Effort::None);
+                model.apply_effort(profiles::preference());
                 Some(model)
             }
             // A native protocol without an address or a profile of that name: the
@@ -670,7 +686,7 @@ fn selected_model(args: &Args) -> Result<Option<model::Model>> {
                 let api = overrides.native().expect("checked above");
                 let (base, key) = native_direct(api, &overrides, args.runtime_info)?;
                 let mut model = model::Model::configure(&base, key, name, false, api)?;
-                model.effort = profiles::preference().unwrap_or(Effort::None);
+                model.apply_effort(profiles::preference());
                 Some(model)
             }
             (None, Some(name)) => Some(profiles::selection(args.runtime_info)?.spec(name)?),
@@ -1093,7 +1109,7 @@ fn execution_report(policy: permissions::Permissions, root: &std::path::Path, ex
     serde_json::json!({
         "workspace_is_home":home.as_deref()==Some(root),
         "background_group_guard": cfg!(target_os = "linux").then_some(serde_json::json!({
-            "requires_no_new_privs":true, "blocked_syscalls":["setsid", "setpgid"]
+            "requires_no_new_privs":true, "blocked_syscalls":["setsid"], "cleanup":"subreaper"
         })),
         "global_auto_approve":auto,"approval_defaults":approvals,
         "sources":Field::ALL.iter().map(|field| (field.name(), sources.get(*field))).collect::<std::collections::BTreeMap<_,_>>(),
@@ -1199,6 +1215,9 @@ fn permission_cli(args: &Args) -> permissions::Change {
 }
 
 fn run() -> Result<()> {
+    // First operation, before the runtime or any helper threads are started.
+    #[cfg(target_os = "linux")]
+    let inherited_lock = unsafe { detached::take_lock_env() };
     #[cfg(windows)]
     platform::drop_backup_privileges()?;
     #[cfg(windows)]
@@ -1220,7 +1239,7 @@ fn run() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     if args.detached_turn {
-        detached::adopt_lock()?;
+        detached::adopt_lock(inherited_lock)?;
     }
     #[cfg(target_os = "linux")]
     if let Some(id) = &args.follow_run {
@@ -1276,12 +1295,9 @@ fn run() -> Result<()> {
         }
         if args.probe {
             let results = runtime()?.block_on(profiles::probe_profiles())?;
-            for result in &results {
-                if json {
-                    println!("{}", result.to_json());
-                } else {
-                    println!("{}", result.line());
-                }
+            let rendered = probe_output(&results, args.output_format);
+            if !rendered.is_empty() {
+                println!("{rendered}");
             }
             return Ok(());
         }
@@ -1323,7 +1339,7 @@ fn run() -> Result<()> {
     if let Some(cmd) = args.cluster.take() {
         let model = if matches!(cmd, cluster::Cluster::Worker { .. }) {
             selected_model(&args)?.map(|mut model| {
-                model.effort = startup_effort(args.effort, &model);
+                model.apply_effort(args.effort);
                 model.plan = args.execution == Execution::Plan;
                 model
             })
@@ -1404,11 +1420,6 @@ fn run() -> Result<()> {
             return Ok(());
         }
     }
-    if let Some(model) = &model
-        && let Some(profile) = &model.profile
-    {
-        profiles::set_env_profile(Some(profile), &std::env::current_dir()?);
-    }
     let runtime = runtime()?;
     let store = store::Store::open(&match args.store {
         Some(path) => path,
@@ -1465,8 +1476,9 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let model = model
+    let mut model = model
         .ok_or_else(|| crate::t!("请设置 --profile 或 LYON_RUST_BASE_URL 与 LYON_RUST_MODEL"))?;
+    model.apply_effort(effort_flag);
     let live = args.prompt.is_none() && args.batch.is_none();
     // An added directory is only useful to the model, so the flag brings read access along.
     let allow_read = args.allow_read || !args.add_dir.is_empty();
@@ -1530,12 +1542,12 @@ fn run() -> Result<()> {
         permission_cli,
         root,
         execution,
-        effort: startup_effort(effort_flag, &model),
+        effort: model.effort,
         thinking: true,
         tools,
         jobs,
         schedule,
-        compact_bytes: args.compact_bytes,
+        compact_bytes: args.compact_bytes.unwrap_or(usize::MAX),
         agents: args.agents.map(usize::from).unwrap_or(if live { schedule.tasks } else { 0 }),
         files,
         model,
@@ -1545,6 +1557,7 @@ fn run() -> Result<()> {
     VERIFICATION.set(Verification::resolve(
         args.vision_model.as_deref(), args.review_model.as_deref(), args.quality, args.verify, false,
     )?).map_err(|_| "验证选项已初始化")?;
+    settings.apply_child_env();
     let engine = settings.engine(&store)?;
     let mut chat = Chat {
         preset: None,
@@ -1647,6 +1660,27 @@ fn models_json(choices: &[profiles::ModelChoice], format: Output) -> String {
     }
 }
 
+/// `--list-models --probe` output: one JSON array under `--output-format json`, one
+/// object per line under `stream-json`, the tab-separated line under `text`.
+fn probe_output(results: &[profiles::ProbeResult], format: Output) -> String {
+    match format {
+        Output::Json => serde_json::Value::Array(
+            results.iter().map(profiles::ProbeResult::to_json).collect(),
+        )
+        .to_string(),
+        Output::StreamJson => results
+            .iter()
+            .map(|result| result.to_json().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Output::Text => results
+            .iter()
+            .map(profiles::ProbeResult::line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
 /// The models a `-p` turn falls back to, in order: the `--fallback-model` list when
 /// given, else the `fallback` list of the main model's profile. Each takes the same
 /// `--api` and `--effort` the main model took, so a bad name stops the run before any
@@ -1684,7 +1718,7 @@ fn fallback_models(
         .map(|mut model| {
             let pinned = model.profile.as_deref().is_some_and(profiles::pins_api);
             overrides.apply(&mut model, pinned)?;
-            model.effort = startup_effort(effort, &model);
+            model.apply_effort(effort);
             Ok(model)
         })
         .collect()
@@ -1803,6 +1837,7 @@ async fn ask_with_fallback(
         chat.id = Some(chat.store.create(&title).await?);
     }
     loop {
+        chat.engine.outer_fallback = !fallbacks.is_empty();
         // A switch builds a fresh engine. Only the remaining chain can supply its image reviewer.
         let options = VERIFICATION.get();
         if let Some(vision) = fallback_vision(&chat.engine.model(), &fallbacks, options, vision::cached) {
@@ -1921,7 +1956,10 @@ struct ToolCounts {
 impl ToolCounts {
     fn record(&mut self, event: &progress::Event) {
         use progress::ToolStatus;
-        if let progress::Event::ToolEnd { call_id: Some(_), status, .. } = event {
+        // A subagent end carrying an id belongs to the delegate tool's child, not a tool call.
+        if let progress::Event::ToolEnd { call_id: Some(_), name, status, .. } = event
+            && name != "subagent"
+        {
             match status {
                 ToolStatus::Succeeded => self.succeeded += 1,
                 ToolStatus::Partial => self.partial += 1,
@@ -1998,13 +2036,51 @@ async fn ask_turn(
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let mut engine = chat.engine.clone();
     engine.structured_tasks = format == Some(Output::StreamJson);
+    // A terminal streams the answer as it arrives. Anything a `-p` run can pipe its
+    // Text output to sees nothing until the turn is confirmed, so an aborted or
+    // unconfirmed response leaves the pipe empty instead of leaking the text the
+    // completion event then withdrew; the whole final answer is written once below.
+    let live_text = format == Some(Output::Text) && io::stdout().is_terminal();
     let answer = engine.answer_with_verdict(&id, &prompt, tx);
     // False while no request of this turn has answered: a refusal then is a startup
     // failure, the one case `-p` answers with alternatives.
     let mut progressed = false;
     let mut active_text_tools: Vec<(Option<String>, String)> = Vec::new();
     let (answer, output) = tokio::join!(answer, async {
-        while let Some(event) = rx.recv().await {
+        // A single slow-start notice, not model content or proof of progress.
+        let mut first = matches!(format, Some(Output::Text | Output::StreamJson));
+        loop {
+            let event = if first {
+                first = false;
+                match tokio::time::timeout(std::time::Duration::from_millis(750), rx.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        let text = match crate::i18n::current() {
+                            crate::i18n::Lang::ZhCn => "处理本轮请求：正在等待模型首次响应，收到后自动继续，无需操作。",
+                            crate::i18n::Lang::ZhTw => "處理本輪請求：正在等待模型首次回應，收到後自動繼續，無需操作。",
+                            _ => "Processing this request. Waiting for the model’s first response. Work will continue automatically. No action needed.",
+                        };
+                        if format == Some(Output::Text) {
+                            // Diagnostics must never contaminate a redirected answer.
+                            let elapsed = started.elapsed().as_millis();
+                            let _ = writeln!(io::stderr(), "[lyon: {elapsed} ms] {text}");
+                            continue;
+                        }
+                        let notice = serde_json::json!({
+                            "type":"progress", "source":"system", "phase":"waiting",
+                            "goal":"respond_to_request", "step":"first_response", "waiting_for":"model", "next":"continue_turn",
+                            "elapsed_ms":started.elapsed().as_millis(), "action_required":false,
+                            "session":id, "text":text,
+                        });
+                        if let Err(error) = writeln!(io::stdout(), "{notice}") {
+                            chat.engine.try_cancel();
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                }
+            } else { rx.recv().await };
+            let Some(event) = event else { break };
             tools.record(&event);
             if matches!(
                 event,
@@ -2018,10 +2094,15 @@ async fn ask_turn(
             }
             let written = if format == Some(Output::Text) {
                 match &event {
-                    progress::Event::Delta(chunk) => {
+                    // Only a terminal is shown the deltas live; a pipe gets the
+                    // confirmed final answer instead, never the unconfirmed stream.
+                    progress::Event::PollWarning => writeln!(io::stderr(), "{}", progress::poll_label()),
+                    progress::Event::Checking => writeln!(io::stderr(), "{}", progress::checking_label()),
+                    progress::Event::Delta(chunk) if live_text => {
                         let mut out = io::stdout().lock();
                         write!(out, "{}", clean(chunk)).and_then(|()| out.flush())
                     }
+                    progress::Event::Delta(_) => Ok(()),
                     progress::Event::ToolStart { call_id, title, .. } => {
                         active_text_tools.push((call_id.clone(), title.clone()));
                         Ok(())
@@ -2142,7 +2223,12 @@ async fn ask_turn(
         serde_json::json!({"session": id, "model": model_name, "elapsed_ms": elapsed_ms, "usage": usage.to_json()}),
     );
     if format == Some(Output::Text) {
-        writeln!(io::stdout())?;
+        if live_text {
+            writeln!(io::stdout())?;
+        } else {
+            // The buffered pipe: the whole answer, and only now that it is confirmed.
+            writeln!(io::stdout(), "{}", text)?;
+        }
     }
     if matches!(format, Some(Output::Json | Output::StreamJson)) {
         writeln!(
@@ -2164,7 +2250,12 @@ async fn ask_turn(
         )?;
     }
     if let Some(reason) = stop_reason {
-        return Err(format!("[lyon] {reason}: 本轮预算受限，任务未完成。可用 lyon -s {id} -p \"继续\" 续跑。").into());
+        let cause = match reason {
+            "delegate_failed" => "仍有子任务失败",
+            "poll_stall" | "no_progress" => "重复操作未取得进展",
+            _ => "本轮预算受限",
+        };
+        return Err(format!("[lyon] {reason}: {cause}，任务未完成。可用 lyon -s {id} -p \"继续\" 续跑。").into());
     }
     Ok((id, text))
 }
@@ -2315,6 +2406,17 @@ fn format_tokens_short(n: u64) -> String {
     }
 }
 
+fn active_model_label(chat: &Chat) -> String {
+    let model = chat.engine.model();
+    let spec = model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.origin()));
+    if !spec.is_configurable() {
+        return model.name.clone();
+    }
+    let effort = chat.settings.effort;
+    let effective = if effort == Effort::None { effort } else { spec.clamp(effort) };
+    format!("{} · {}", model.name, spec.display_label(effective))
+}
+
 fn idle_label(chat: Option<&Chat>) -> String {
     let path = directory(chat);
     let dir = path
@@ -2324,9 +2426,8 @@ fn idle_label(chat: Option<&Chat>) -> String {
     let text = match chat {
         Some(c) => {
             let mut base = format!(
-                "● {} · {} · {dir} · {}",
-                c.engine.model().name,
-                label(c.settings.effort),
+                "● {} · {dir} · {}",
+                active_model_label(c),
                 label(c.settings.execution)
             );
             let ctx_tokens = c.engine.context_tokens();
@@ -2467,6 +2568,65 @@ mod tests {
         assert_eq!(counts.to_json(), json!({"succeeded":1,"failed":1,"blocked":1,"unknown":1}));
     }
 
+    fn tri42_end(id: Option<&str>, name: &str, status: progress::ToolStatus) -> progress::Event {
+        progress::Event::ToolEnd {
+            call_id: id.map(str::to_owned),
+            name: name.into(),
+            status,
+            ok: status == progress::ToolStatus::Succeeded,
+            summary: String::new(),
+            elapsed: std::time::Duration::ZERO,
+            preview: vec![],
+        }
+    }
+
+    #[test]
+    fn tri42_tool_counts_skip_subagent_ends_with_ids() {
+        use progress::ToolStatus;
+        use serde_json::json;
+        let zero = json!({"succeeded":0,"failed":0,"blocked":0,"unknown":0});
+
+        let mut counts = ToolCounts::default();
+        let subagent = tri42_end(Some("sub-1"), "subagent", ToolStatus::Succeeded);
+        counts.record(&subagent);
+        assert_eq!(counts.to_json(), zero);
+        assert!(matches!(
+            &subagent,
+            progress::Event::ToolEnd { call_id: Some(id), .. } if id == "sub-1"
+        ));
+        counts.record(&tri42_end(Some("call-1"), "delegate", ToolStatus::Succeeded));
+        assert_eq!(
+            counts.to_json(),
+            json!({"succeeded":1,"failed":0,"blocked":0,"unknown":0})
+        );
+
+        for status in [
+            ToolStatus::Succeeded,
+            ToolStatus::Partial,
+            ToolStatus::Failed,
+            ToolStatus::Blocked,
+            ToolStatus::Unknown,
+        ] {
+            let mut counts = ToolCounts::default();
+            counts.record(&tri42_end(Some("sub-2"), "subagent", status));
+            assert_eq!(counts.to_json(), zero);
+            assert_eq!(counts.partial, 0);
+        }
+
+        let mut counts = ToolCounts::default();
+        counts.record(&tri42_end(Some("a"), "shell", ToolStatus::Succeeded));
+        counts.record(&tri42_end(Some("b"), "shell", ToolStatus::Partial));
+        counts.record(&tri42_end(Some("c"), "shell", ToolStatus::Failed));
+        counts.record(&tri42_end(Some("d"), "shell", ToolStatus::Blocked));
+        counts.record(&tri42_end(Some("e"), "shell", ToolStatus::Unknown));
+        counts.record(&tri42_end(None, "shell", ToolStatus::Succeeded));
+        counts.record(&tri42_end(None, "subagent", ToolStatus::Succeeded));
+        assert_eq!(
+            counts.to_json(),
+            json!({"succeeded":1,"failed":1,"blocked":1,"unknown":1,"partial":1})
+        );
+    }
+
     #[test]
     fn invalid_options_and_cli_credentials_are_rejected() {
         for args in [
@@ -2533,6 +2693,107 @@ mod tests {
             ["openai/gpt-4o", "local"]
         );
         assert_eq!(models_json(&choices, Output::Text), "");
+    }
+
+    /// CTR-07: `--list-models --probe --output-format json` with multiple providers is
+    /// one JSON array, not one object per line; `stream-json` keeps one object per line
+    /// and the text format keeps its tab-separated lines.
+    #[test]
+    fn ctr07_probe_output_is_one_json_array() -> Result<()> {
+        let listing = br#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#.to_vec();
+        let (base, requests, handle) =
+            serve(vec![("200 OK", listing.clone()), ("200 OK", listing)]);
+        let root = std::env::temp_dir().join(format!("lyon-ctr07-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let xdg = root.join("xdg");
+        let data = root.join("data");
+        let dir = xdg.join("lyon-rust");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&data)?;
+        let config = serde_json::json!({
+            "profiles": {
+                "alpha": {"base_url": base.clone(), "model": "model-a", "no_proxy": true},
+                "beta": {"base_url": base.clone(), "model": "model-b", "no_proxy": true},
+            }
+        });
+        std::fs::write(dir.join("profiles.json"), serde_json::to_vec(&config)?)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::ctr07_probe_output_child", "--nocapture"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("XDG_DATA_HOME", &data)
+            .env("APPDATA", &xdg)
+            .env("LOCALAPPDATA", &data)
+            .env("LYON_CTR07_PROBE_BASE", &base)
+            .env_remove("LYON_API")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        handle.join().expect("loopback server thread");
+        let mut seen = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            seen.push(request);
+        }
+        assert_eq!(seen.len(), 2, "one model-list request per configured profile");
+        assert!(
+            seen.iter().all(|request| request.starts_with("GET ") && request.contains("/models")),
+            "{seen:?}"
+        );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ctr07_probe_output_child() {
+        if std::env::var_os("LYON_CTR07_PROBE_BASE").is_none() {
+            return;
+        }
+        let results = runtime()
+            .expect("runtime")
+            .block_on(profiles::probe_profiles())
+            .expect("probe profiles");
+        let names: Vec<&str> = results.iter().map(|result| result.profile.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert!(
+            results.iter().all(|result| result.status == profiles::ProbeStatus::Ok),
+            "{:?}",
+            results.iter().map(|result| result.line()).collect::<Vec<_>>()
+        );
+
+        let json = probe_output(&results, Output::Json);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|error| {
+            panic!(
+                "--output-format json must be one valid JSON document with multiple profiles: {error}: {json:?}"
+            )
+        });
+        let rows = parsed.as_array().unwrap_or_else(|| {
+            panic!("--output-format json must print one JSON array: {json}")
+        });
+        assert_eq!(
+            rows.iter().map(|row| row["profile"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        assert!(rows.iter().all(|row| row["status"] == "ok"), "{rows:?}");
+
+        let stream = probe_output(&results, Output::StreamJson);
+        let stream_rows: Vec<serde_json::Value> = stream
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per stream-json line"))
+            .collect();
+        assert_eq!(stream_rows.len(), 2);
+        assert!(stream_rows.iter().all(serde_json::Value::is_object));
+
+        let text = probe_output(&results, Output::Text);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("alpha\tmodel-a\t"), "{:?}", lines[0]);
+        assert!(lines[1].starts_with("beta\tmodel-b\t"), "{:?}", lines[1]);
     }
 
     /// Serves one connection per reply, in order, and returns every request it read.
@@ -2767,6 +3028,138 @@ mod tests {
         Ok(())
     }
 
+    /// A piped `-p --output-format text` turn prints the confirmed final answer only:
+    /// the deltas a terminal would stream are held back, so a response whose completion
+    /// withdraws the output (deltas, then `response.completed` with `output: []`) leaves
+    /// the pipe empty instead of leaking the unconfirmed text — the compare-24 candidate
+    /// leak. Both cases run exactly once, against a real loopback server.
+    #[cfg(unix)]
+    #[test]
+    fn piped_text_prints_the_confirmed_answer_only() -> Result<()> {
+        const UNCONFIRMED: &str = "LYON_UNCONFIRMED_DELTA";
+        const ANSWER: &str = "LYON_CONFIRMED_FINAL";
+
+        /// The Responses SSE bytes for one text answer: the streamed delta, then a
+        /// completion whose output either confirms the message or is empty.
+        fn stream(text: &str, confirm: bool) -> Vec<u8> {
+            use serde_json::json;
+            let part = json!({"type":"output_text","text":text,"annotations":[]});
+            let message = json!({"id":"m","type":"message","role":"assistant",
+                "status":"completed","content":[part]});
+            let output = confirm.then(|| json!([message])).unwrap_or_else(|| json!([]));
+            let events = [
+                json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"id":"m","type":"message","role":"assistant",
+                        "status":"in_progress","content":[]}}),
+                json!({"type":"response.output_text.delta","output_index":0,
+                    "content_index":0,"delta":text}),
+                json!({"type":"response.completed","response":
+                    {"id":"r","status":"completed","output":output}}),
+            ];
+            events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
+        }
+
+        /// Runs `f` with the process stdout attached to a fresh pipe, and returns its
+        /// result plus the bytes written to that pipe. The suite runs in parallel, so a
+        /// line another test writes to raw stdout may land here too; assertions use
+        /// unique markers rather than exact bytes.
+        fn piped<T>(f: impl FnOnce() -> T) -> (T, Vec<u8>) {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+            let saved = unsafe { libc::dup(1) };
+            assert!(saved >= 0, "dup: {}", io::Error::last_os_error());
+            io::stdout().flush().expect("flush before capture");
+            assert_eq!(unsafe { libc::dup2(fds[1], 1) }, 1, "redirect stdout");
+            let result = f();
+            let _ = io::stdout().flush();
+            assert_eq!(unsafe { libc::dup2(saved, 1) }, 1, "restore stdout");
+            unsafe { libc::close(saved) };
+            unsafe { libc::close(fds[1]) };
+            // Every byte this run wrote is already in the buffer; the drain is
+            // non-blocking so a process spawned elsewhere during the window, holding
+            // the write end, cannot hang the read.
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut quiet = 0;
+            while quiet < 5 {
+                let read =
+                    unsafe { libc::read(fds[0], chunk.as_mut_ptr().cast(), chunk.len()) };
+                if read > 0 {
+                    captured.extend_from_slice(&chunk[..read as usize]);
+                    quiet = 0;
+                } else {
+                    quiet += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            unsafe { libc::close(fds[0]) };
+            (result, captured)
+        }
+
+        /// One piped Text turn per payload: the loopback server, the Responses-API
+        /// fixture chat, and the stdout the turn wrote, with exactly one request.
+        fn turn(payload: Vec<u8>, tag: &'static str) -> (Result<(String, String)>, Vec<u8>) {
+            let (base, requests, handle) = serve(vec![("200 OK", payload)]);
+            let (rt, chat, root) = print_chat(&base, tag).expect("fixture chat");
+            let mut responses = chat.settings.model.clone();
+            responses.set_api(model::Api::Responses).expect("responses api");
+            let engine = chat
+                .settings
+                .engine_for(responses.clone(), &chat.store)
+                .expect("responses engine")
+                .cancellable_job();
+            let mut chat = Chat { engine, ..chat };
+            chat.settings.model = responses;
+            let (answer, stdout) = piped(|| {
+                rt.block_on(ask_turn(
+                    &chat,
+                    "reply exactly".into(),
+                    Some(Output::Text),
+                    false,
+                    &mut None,
+                    &mut ToolCounts::default(),
+                ))
+            });
+            drop((chat, rt));
+            handle.join().expect("loopback server thread");
+            let request = requests.recv().expect("one request per turn");
+            assert!(
+                request.starts_with("POST /v1/responses "),
+                "the turn did not use the Responses endpoint: {request}"
+            );
+            assert!(requests.try_recv().is_err(), "exactly one request per turn");
+            let _ = std::fs::remove_dir_all(&root);
+            (answer, stdout)
+        }
+
+        let leaked = |stdout: &[u8], marker: &str| {
+            stdout.windows(marker.len()).any(|window| window == marker.as_bytes())
+        };
+
+        // Unconfirmed: the delta streams, but the completion carries no output, so
+        // the turn fails and the pipe must not carry the delta the model withdrew.
+        let (answer, stdout) = turn(stream(UNCONFIRMED, false), "unconfirmed-text");
+        let error = answer.err().expect("the unconfirmed turn fails").to_string();
+        assert!(error.contains("unconfirmed response text"), "{error}");
+        assert!(
+            !leaked(&stdout, UNCONFIRMED),
+            "the unconfirmed delta leaked to the pipe: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+
+        // Confirmed: the pipe carries the final answer the turn resolved to.
+        let (answer, stdout) = turn(stream(ANSWER, true), "confirmed-text");
+        let (_, text) = answer.expect("the confirmed turn succeeds");
+        assert_eq!(text, ANSWER);
+        assert!(
+            leaked(&stdout, ANSWER),
+            "the confirmed final answer is missing from the pipe: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        Ok(())
+    }
+
     #[test]
     fn yolo_is_visible_and_keeps_plan_read_only() {
         let help = Args::try_parse_from(["Lyon", "--help"]).err().unwrap().to_string();
@@ -2954,8 +3347,9 @@ mod tests {
     #[test]
     fn permission_flags_fold_into_the_cli_overlay() {
         let empty = Args::try_parse_from(["Lyon"]).unwrap();
-        assert_eq!(empty.compact_bytes, 262144);
-        assert_eq!(Args::try_parse_from(["Lyon", "--compact-bytes=0"]).unwrap().compact_bytes, 0);
+        assert_eq!(empty.compact_bytes, None);
+        assert_eq!(Args::try_parse_from(["Lyon", "--compact-bytes=262144"]).unwrap().compact_bytes, Some(262144));
+        assert_eq!(Args::try_parse_from(["Lyon", "--compact-bytes=0"]).unwrap().compact_bytes, Some(0));
         assert!(permission_cli(&empty).is_empty());
         let args =
             Args::try_parse_from(["Lyon", "--allow-web", "--mode", "plan", "--effort", "low"])
@@ -3007,11 +3401,13 @@ mod tests {
         let model = model::Model::new("http://127.0.0.1:1", None, "fixture")?;
         let mut resolved = model.clone();
         resolved.effort = Effort::High;
-        assert_eq!(startup_effort(args.effort, &model), Effort::None);
-        assert_eq!(startup_effort(args.effort, &resolved), Effort::High);
+        assert_eq!((model.effort, model.explicit_off), (Effort::None, false));
+        resolved.apply_effort(args.effort);
+        assert_eq!(resolved.effort, Effort::High);
         let args = Args::try_parse_from(["Lyon", "--effort", "max"]).unwrap();
         assert_eq!(args.effort, Some(Effort::Max));
-        assert_eq!(startup_effort(args.effort, &resolved), Effort::Max);
+        resolved.apply_effort(args.effort);
+        assert_eq!(resolved.effort, Effort::Max);
         assert!(
             Args::try_parse_from(["Lyon", "--effort", "HIGH"]).is_err(),
             "the flag reads the level like /effort does"
@@ -3036,6 +3432,10 @@ mod tests {
         assert_eq!(chat.settings.effort, Effort::High);
         assert_eq!(chat.settings.model.profile.as_deref(), Some("gpt"));
         assert_eq!(chat.engine.model().name, "gpt-5");
+        assert!(idle_label(Some(&chat)).contains("gpt-5 · high"));
+        connect(&mut chat, model::Model::new("http://127.0.0.1:1", None, "gpt-4o")?)?;
+        let status = idle_label(Some(&chat));
+        assert!(status.contains("gpt-4o") && !status.contains(" · none · "), "{status}");
         let mut plain = model::Model::new("http://127.0.0.1:1", None, "fixture")?;
         plain.effort = Effort::None;
         connect(&mut chat, plain)?;
@@ -3397,3 +3797,25 @@ mod tests {
         );
     }
 }
+
+/// Keep process-wide PATH, display, and config fixtures out of sibling tests.
+/// The named child runs one test only, including when the parent suite is parallel.
+#[cfg(test)]
+fn run_env_fixture_in_child() -> bool {
+    const KEY: &str = "LYON_TEST_ISOLATED_FIXTURE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named Rust test thread");
+    if std::env::var(KEY).as_deref() == Ok(name) { return false; }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--color=never"])
+        .env(KEY, name)
+        .output().expect("start isolated fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(&format!("test {name} ..."))
+        && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "isolated test {name} failed: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
+
+#[cfg(test)]
+mod contract52;

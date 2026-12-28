@@ -173,13 +173,13 @@ Windows 试验入口 `/permissions trial <命令>` 仅在本地主终端逐次�
 
 `lyon -p "任务"` 启动时在 stderr 打印会话 ID。中断后在同一工作区运行 `lyon -s <ID> -p "继续"`，或用 `lyon -c -p "继续"` 恢复最近会话。工具批次执行后保存检查点；中断时仍在执行的外部操作应先核对结果。`--fallback-model a,b` 或 profile 的 `"fallback":["a","b"]` 可在配额耗尽或连续连接失败时按顺序接管同一会话。
 
-`--max-tool-calls` 默认 256，范围 1–2000。可执行修改的任务从 4 次预算起，尚无写入时过半提醒、到 75% 暂停只读探索；最后两次留给写入、验证和清理。代码验收中已修改且可用 Shell 时，最后一次优先留给测试或构建。预算拦截不扣执行额度，但保留调用 ID，单轮第 9 次预算拦截触发收尾。`lyon --allow-write --max-read-calls 0 -p "生成 hello.txt，内容为 hello"` 可跳过只读探索；该开关不授予权限。超过 400 行的文本默认先返回大纲，可指定行号或 `full=true`。
+默认仅设 5000 次防失控上限；显式指定 `--max-tool-calls`（1–2000）时启用硬预算。可执行修改的任务从 4 次预算起，尚无写入时过半提醒、到 75% 暂停只读探索；最后两次留给写入、验证和清理。代码验收中已修改且可用 Shell 时，最后一次优先留给测试或构建。预算拦截不扣执行额度，但保留调用 ID，单轮第 9 次预算拦截触发收尾。`lyon --allow-write --max-read-calls 0 -p "生成 hello.txt，内容为 hello"` 可跳过只读探索；该开关不授予权限。超过 400 行的文本默认先返回大纲，可指定行号或 `full=true`。
 
 `-p` 因工具上限、步数上限、反复拦截或预算拦截后未恢复而停止，即使生成了总结也返回非零，JSON `result.ok=false`，`stop_reason` 分别为 `tool_limit`、`step_limit`、`guard_limit`、`budget_guard`。正常用完最后一次并完成回合不是超限。业务验收仍看 `verification` 和 `--strict-verify`。
 
 流式模型请求默认最多等待 120 秒接收响应头，之后每收到一块数据就重新计时，限制的是相邻数据块之间的等待时间，不是整个请求的总时长。Kimi 等模型处理长请求时若迟迟未返回响应头，可设置 `LYON_MODEL_IDLE_SECS=300`。取值为 1–3600 的整数秒，未设置、无效或越界时使用默认值 120 秒。连接超时仍为 12 秒；此设置不影响模型列表、探测或纯思考限时。
 
-`LYON_MAX_THINK_SECS` 默认 120，设为 0 取消纯思考限时。工作区笔记写在 `.lyon/notes.md`，设置 `LYON_NO_NOTES=1` 关闭。Lyon 清理自己创建的会话临时目录；达到上限时会列出新出现的 `.tmp-*` 目录供核对。
+`LYON_MAX_THINK_SECS` 默认 120，设为 0 取消纯思考限时。仅在明确允许写入、非计划且非只读模式下，成功完成的工作区笔记写在 `.lyon/notes.md`，设置 `LYON_NO_NOTES=1` 关闭。Lyon 清理自己创建的会话临时目录；达到上限时会列出新出现的 `.tmp-*` 目录供核对。
 
 每个配置可选 `api`。未指定时，按最终模型 ID 为 GPT-5/6、o3/o4、codex 选择 `responses`，其余使用 `chat`；自动选择的协议不写入配置。显式 `--api` 优先于配置中的 `api`。`/responses` 返回 404 或 405 时，本次会话内改走 `/chat/completions` 重试并记住该选择。Lyon 将系统提示转换成 `instructions`，把对话、图片和工具结果转换成 `input`，流式接收正文、思考摘要和函数调用，并累计响应中的 token 用量。两种协议共用会话记录。
 
@@ -444,7 +444,7 @@ Streamable HTTP 客户端只接受 HTTPS，回环测试可使用 `http://127.0.0
 
 `/clear` 在备用屏幕清理当前界面，在 inline 仅重置当前输入，保留滚动历史。
 
-`/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Lyon 不会发送 `stream_options`。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
+`/stats`、`/usage`、`/cost` 显示本进程内累计的 token：模型响应中的 `usage` 字段按轮累加，流式响应取最后一个含 `usage` 的分块，非流式直接读取，Chat 流默认发送 `stream_options.include_usage=true`，网关明确返回 400 不支持该字段时移除它重试一次。模型未返回 `usage` 时按字符数除以 3 估算，并标注「未返回 usage，估算」。统计随进程退出清零。
 
 配置模型后，`/new` 新建会话，`/resume [ID]` 切换会话，`/history [关键词]` 或 Ctrl+R 搜索当前会话的输入，Enter 填入草稿。`/compact` 请求模型生成私有摘要，后续请求从摘要继续，原文仍可回放。Lyon 按约 4 个 ASCII 字符或 1 个非 ASCII 字符折算 1 个 token。`--compact-bytes` 默认 196608，约为 49152 个 token，0 关闭自动压缩。单条长文本超过 32 KiB 时只保存头尾。Shell 分别裁剪标准输出和错误输出。委派结果按子任务分配约 64 KiB 总文本预算，保留数组顺序。回合内摘要失败时，Lyon 在模型请求中缩短旧工具输出，保留最近一组调用和结果并继续回答。
 
@@ -488,7 +488,7 @@ Linux 可在启动前设 `LYON_PRIVATE_TMP=1`，让 `workspace-write` 使用 Bub
 
 - 文件安全：Unix 以目录描述符为根，`openat` + `NOFOLLOW` 逐级打开，目录列表也经描述符读取；Windows 先 `canonicalize`，再对每一级用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并检查句柄，符号链接、junction 与其他 reparse point 一律拒绝，普通文件还要求单个硬链接（`GetFileInformationByHandle`）。Windows 上中间各级是先按路径检查再使用，检查与使用之间的间隙没有消除，不如 Unix 的描述符逐级打开严密。配置写入都是临时文件 + 原子替换。
 - 进程：Unix 使用进程组，Windows 使用 Job Object。前台 `shell` 的启动器正常成功退出后，独立启动的桌面应用可以继续运行。超时或取消时清理进程树；`background_run` 的子进程随任务结束。
-- Linux 后台任务使用独立进程组。即使关闭文件沙箱，也会启用 NoNewPrivs，并用 seccomp 禁止 `setsid` 和 `setpgid`。需要新会话或自行分组的程序可能报 `Operation not permitted`，请改用前台 `shell`。后台过滤支持 x86_64 和 aarch64，无法安装过滤器时不启动任务。
+- Linux 后台任务使用独立会话，允许 `setpgid` 创建子进程组。每个任务由独立的 subreaper 回收后代。即使关闭文件沙箱，也会启用 NoNewPrivs，并用 seccomp 禁止 `setsid`。需要新会话的程序可能报 `Operation not permitted`，请改用前台 `shell`。后台过滤支持 x86_64 和 aarch64，无法安装过滤器时不启动任务。
 - 路径显示：Windows 的 verbatim 路径在状态栏、欢迎行、`/settings`、`/permissions`、`/debug` 等处去掉系统前缀，`\\?\C:\dir` 显示为 `C:\dir`，`\\?\UNC\server\share\dir` 显示为 `\\server\share\dir`。
 - Shell：Windows 使用 `cmd.exe /C`。单次无沙箱审批及桌面应用启动方式见 [Shell 写入范围](#shell-写入范围)。Windows PowerShell 5.1 执行不含 UTF-8 BOM 的 `.ps1` 时按本地 ANSI 代码页解析，含中文等非 ASCII 字符的脚本会报 `Missing closing '}'` 等语法错误；`write_file` 写入含非 ASCII 文本的 `.ps1` 时自动加上 BOM，`powershell -File` 可直接运行，纯 ASCII 脚本和已带 BOM 的脚本保持原样。
 - `/editor` 与 `/terminal`：Unix 下子进程取得终端前台，Ctrl-Z 挂起的子进程会被结束并回收；Windows 下子进程共享控制台，直接等待其退出。
@@ -541,3 +541,7 @@ python3 -I tests/bench.py target/release/lyon-rust
 ```
 
 `slash.py` 使用 tmux 检查预览和实时模式下的分页、缩放、鼠标与键盘补全。`terminal.py`、`assistant.py` 和 `live.py` 使用真实 PTY 或 tmux。`context.py` 测试直连与代理对照、请求内容和回放。`mcp.py` 启动本地 stdio 服务。`hooks.py` 对发布二进制检查 `--add-dir` 的别名与越界拒绝、阻塞型和 post_tool 钩子、符号链接 `hooks.json` 使启动失败，以及 `--agent` 的提示与 effort。`delegation.py`、`workspaces.py` 和 `users.py` 依次验证子请求同时在途、独立目录中的真实文件写入和 Shell 测试，以及在线用户的权限与配额，需要足够的文件描述符和临时磁盘空间。`bench.py` 在隔离的临时 HOME、回环模型和空会话库上测量冷启动、1000 条历史恢复、峰值 RSS 和首个流式 token 延迟，输出 Markdown 表格；`--samples N` 调整样本数。见[验收记录](../VALIDATION.md)。
+
+### `manage_task` · `wait`
+
+`{"action":"wait","task_id":"all","timeout_secs":60}` waits for the tasks running when the call starts. Later tasks are not included. Use `any` (or omit `task_id`) for the first completion, or supply a specific task ID. `timeout_secs: 0` checks immediately. A timeout or cancelled wait leaves the tasks running. For `all`, `tasks` contains completed snapshots and `still_running` lists pending IDs. An empty group returns `status: idle`.

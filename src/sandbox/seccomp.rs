@@ -1,7 +1,7 @@
 use std::{io, os::unix::process::CommandExt, process::Command};
 
-pub(crate) fn keep_task_group(command: &mut Command) -> crate::Result<()> {
-    install(command, &[libc::SYS_setsid, libc::SYS_setpgid], false)
+pub(crate) fn keep_task_session(command: &mut Command) -> crate::Result<()> {
+    install(command, &[libc::SYS_setsid], false)
 }
 
 pub(super) fn restrict(mut command: Command) -> crate::Result<Command> {

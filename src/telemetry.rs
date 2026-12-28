@@ -79,15 +79,7 @@ fn active_endpoint(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("lyon-rust"));
-    }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("lyon-rust"))
+    crate::platform::config_root().ok()
 }
 
 fn generate_uuid_v4() -> String {
@@ -161,29 +153,37 @@ fn today_utc() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+// A missing record is recoverable; unsafe links or unreadable records are not.
+fn read_record(path: &Path) -> crate::Result<Option<String>> {
+    use std::io::Read;
+    let Some(file) = crate::platform::open_config(path)? else { return Ok(None) };
+    let mut raw = String::new();
+    file.take(4097).read_to_string(&mut raw)?;
+    if raw.len() > 4096 {
+        return Err("oversized telemetry record".into());
+    }
+    Ok(Some(raw))
+}
+
 pub fn load_or_create_install_id(dir: &Path) -> Option<String> {
     let path = dir.join("installation_id");
-    if let Ok(existing) = fs::read_to_string(&path) {
+    let _guard = crate::platform::config_lock(&path).ok()?;
+    if let Some(existing) = read_record(&path).ok()? {
         let trimmed = existing.trim();
         if is_uuid(trimmed) {
             return Some(trimmed.to_owned());
         }
     }
-    let _ = fs::create_dir_all(dir);
     let id = generate_uuid_v4();
-    let _ = fs::write(&path, format!("{id}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    crate::platform::atomic_config(&path, format!("{id}\n").as_bytes()).ok()?;
     Some(id)
 }
 
 fn should_ping_today(dir: &Path, today: &str) -> bool {
-    let path = dir.join("telemetry-state.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return true;
+    let raw = match read_record(&dir.join("telemetry-state.json")) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return true;
@@ -192,10 +192,9 @@ fn should_ping_today(dir: &Path, today: &str) -> bool {
 }
 
 fn mark_pinged_today(dir: &Path, today: &str) {
-    let _ = fs::create_dir_all(dir);
     let path = dir.join("telemetry-state.json");
     let payload = json!({ "last_day": today });
-    let _ = fs::write(&path, payload.to_string());
+    let _ = crate::platform::atomic_config(&path, payload.to_string().as_bytes());
 }
 
 /// Spawns a detached background daily heartbeat, but only when `LYON_TELEMETRY=1` opted in, no
@@ -480,5 +479,52 @@ mod tests {
             0,
             "the redirect target must never be contacted"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_records {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn concurrent_id_and_private_atomic_state() {
+        let dir = std::env::temp_dir().join(generate_uuid_v4());
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..12).map(|_| scope.spawn(|| load_or_create_install_id(&dir))).collect();
+            let id = load_or_create_install_id(&dir).unwrap();
+            for job in jobs {
+                assert_eq!(job.join().unwrap().as_deref(), Some(id.as_str()));
+            }
+        });
+        mark_pinged_today(&dir, "2001-01-01");
+        let old = fs::File::open(dir.join("telemetry-state.json")).unwrap();
+        mark_pinged_today(&dir, "2001-01-02");
+        assert!(std::io::read_to_string(old).unwrap().contains("2001-01-01"));
+        assert!(!should_ping_today(&dir, "2001-01-02"));
+        for (name, mode) in [("", 0o700), ("installation_id", 0o600), ("telemetry-state.json", 0o600)] {
+            assert_eq!(fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777, mode);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuse_linked_or_oversized_records() {
+        let dir = std::env::temp_dir().join(generate_uuid_v4());
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("sentinel");
+        let id = generate_uuid_v4();
+        fs::write(&target, &id).unwrap();
+        for name in ["installation_id", "telemetry-state.json"] {
+            symlink(&target, dir.join(name)).unwrap();
+        }
+        assert_eq!(load_or_create_install_id(&dir), None);
+        assert!(!should_ping_today(&dir, "x"));
+        mark_pinged_today(&dir, "x");
+        assert_eq!(fs::read_to_string(&target).unwrap(), id);
+        fs::remove_file(dir.join("installation_id")).unwrap();
+        fs::write(dir.join("installation_id"), [b' '; 4097]).unwrap();
+        assert_eq!(load_or_create_install_id(&dir), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

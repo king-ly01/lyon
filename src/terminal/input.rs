@@ -49,14 +49,16 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
         let has_tasks = state.turn_active && !state.task_steps.is_empty();
         let has_act = state.activity.has_live();
         if has_tasks && has_act {
-            let task_budget = (max_panel / 2).max(2);
-            let act_budget = max_panel.saturating_sub(task_budget).max(1);
+            let task_budget = if max_panel >= 5 { 3 } else { 2 }.min(max_panel);
+            let act_budget = max_panel.saturating_sub(task_budget);
             dock_panel.extend(state.task_panel_lines(width, task_budget, color));
-            dock_panel.extend(state.activity.lines(width, act_budget, color));
+            if act_budget > 0 {
+                dock_panel.extend(state.activity.lines(width, act_budget, color));
+            }
         } else if has_tasks && max_panel >= 2 {
             dock_panel.extend(state.task_panel_lines(width, max_panel.min(6), color));
         } else if has_act {
-            dock_panel.extend(state.activity.lines(width, max_panel.min(5), color));
+            dock_panel.extend(state.activity.lines(width, max_panel.min(6), color));
         } else if state.board.active() {
             dock_panel.extend(state.board.lines(width, rows));
         }
@@ -104,15 +106,23 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                     writeln!(out)?;
                 }
                 queue!(out, cursor::MoveUp(grow), cursor::SavePosition)?;
+                set_scroll_bottom(out, rows.saturating_sub(FOOTER + reserved_above))?;
             } else {
-                // Shrinking the dock: clear freed rows cleanly before redrawing.
+                // Reclaim rows freed by any overlay, including a wrapped draft.
+                // Only alternate-screen redraw is safe: replaying into native
+                // scrollback duplicates the transcript. Preserve manual scroll.
                 let old_top = rows.saturating_sub(FOOTER + old_reserved);
                 queue!(out, cursor::MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
+                let dock_shrunk = !interactive_menu && state.last_dock_panel_rows > dock_panel.len() as u16;
+                if (!out.inline || dock_shrunk) && state.scroll.is_none() {
+                    repaint_scroll_region(out, columns, rows, reserved_above)?;
+                } else {
+                    set_scroll_bottom(out, rows.saturating_sub(FOOTER + reserved_above))?;
+                }
             }
-            let scroll_bottom = rows.saturating_sub(FOOTER + reserved_above).max(1);
-            write!(out, "\x1b[1;{scroll_bottom}r")?;
             state.menu_rows = reserved_above;
         }
+        state.last_dock_panel_rows = if interactive_menu { 0 } else { dock_panel.len() as u16 };
         let top = rows.saturating_sub(FOOTER + reserved_above);
         state.prompt_top = Some(top);
         queue!(
@@ -254,12 +264,16 @@ pub(super) fn wrap_prompt_lines(
     let mut cursor_placed = false;
 
     for (idx, ch) in text.grapheme_indices(true) {
-        if idx == cursor {
-            cursor_row = plain_rows.len() - 1;
-            cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
-            cursor_placed = true;
-        }
-        if ch == "\n" {
+        let inside_grapheme = cursor > idx && cursor < idx + ch.len();
+        // `\r\n` comes out of `grapheme_indices` as one cluster and a lone `\r` as its
+        // own: neither equals `"\n"`, so both must end the row here, or the raw
+        // carriage return reaches the terminal and pushes the dock down.
+        if ch == "\n" || ch == "\r\n" || ch == "\r" {
+            if idx == cursor {
+                cursor_row = plain_rows.len() - 1;
+                cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
+                cursor_placed = true;
+            }
             plain_rows.push((String::new(), 0));
             continue;
         }
@@ -269,10 +283,21 @@ pub(super) fn wrap_prompt_lines(
         if last.1 > 0 && last.1 + cw > avail {
             plain_rows.push((String::new(), 0));
         }
+        let row_idx = plain_rows.len() - 1;
         let last = plain_rows.last_mut().unwrap();
+        if idx == cursor {
+            cursor_row = row_idx;
+            cursor_col = (prefix_w + last.1).min(width);
+            cursor_placed = true;
+        }
         if last.1 + cw <= avail || last.1 == 0 {
             last.0.push_str(disp);
             last.1 += cw;
+        }
+        if inside_grapheme {
+            cursor_row = plain_rows.len() - 1;
+            cursor_col = (prefix_w + plain_rows[cursor_row].1).min(width);
+            cursor_placed = true;
         }
     }
     if !cursor_placed {
@@ -320,6 +345,27 @@ pub(super) fn wrap_prompt_lines(
     }
 }
 
+#[cfg(test)]
+mod tri11_tests {
+    use super::wrap_prompt_lines;
+
+    #[test]
+    fn tri11_cursor_inside_grapheme_snaps_to_grapheme_end() {
+        let text = "e\u{0301}abc\nxyz";
+        let wrapped = wrap_prompt_lines(text, 1, 20, 6, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 3));
+        assert_ne!((wrapped.cursor_row, wrapped.cursor_col), (1, 5));
+        assert_eq!(wrapped.lines, ["› e\u{0301}abc", "  xyz"]);
+    }
+
+    #[test]
+    fn tri11_cursor_on_grapheme_boundary_is_unchanged() {
+        let text = "e\u{0301}abc\nxyz";
+        let wrapped = wrap_prompt_lines(text, 3, 20, 6, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 3));
+    }
+}
+
 // Hard row boundaries belong outside DECAWM-off. In particular, never leave
 // autowrap disabled while returning to the streaming transcript.
 pub(super) fn inline_line(out: &mut impl Write, text: &str, newline: bool) -> io::Result<()> {
@@ -361,15 +407,15 @@ pub(super) fn build_inline_plain_footer(
     hint_label: &str,
     hint_right: &str,
 ) -> (InlineFooterCache, Vec<usize>) {
-    let divider = if !state.checklist.is_empty() {
+    let divider = if !state.running_agent_titles.is_empty() {
+        let line = state.input_divider(width, false);
+        styled(inline_clip(&line, width), "1", color)
+    } else if !state.checklist.is_empty() {
         styled(inline_clip(&state.checklist, width), "1", color)
     } else if state.board.active() {
         styled(&"─".repeat(inline_rule_width(width)), "2", color)
-    } else if state.running_agent_titles.is_empty() {
-        state.input_divider(inline_rule_width(width), color)
     } else {
-        let line = state.input_divider(width, false);
-        styled(inline_clip(&line, width), "1", color)
+        state.input_divider(inline_rule_width(width), color)
     };
     let divider_w = measure(&divider, usize::MAX, 0, |_| {}).1;
 
@@ -641,4 +687,148 @@ pub(super) fn draw_input_row_inline(
         state.prompt_top = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_p1_001_soft_wrap_boundary_cursor_stays_on_next_row() {
+        // width 8 leaves 6 usable cells after the 2-cell prompt prefix.
+        // "abcde" fills 5 cells; the wide "中" (2 cells) wraps to the next row.
+        let wrapped = wrap_prompt_lines("abcde中", 5, 8, 4, None, false);
+        assert_eq!(wrapped.lines, ["› abcde", "  中"]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 2));
+
+        // Same boundary with an ASCII grapheme that no longer fits.
+        let wrapped = wrap_prompt_lines("abcdefg", 6, 8, 4, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 2));
+
+        // Cursor before a newline, mid-row and at end of draft stay unchanged.
+        let wrapped = wrap_prompt_lines("abc\ndef", 3, 8, 4, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 5));
+        let wrapped = wrap_prompt_lines("abcde中", 2, 8, 4, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 4));
+        let text = "abcde中";
+        let wrapped = wrap_prompt_lines(text, text.len(), 8, 4, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 4));
+    }
+
+    #[test]
+    fn r_ui_p0_002_crlf_breaks_row_like_lf() {
+        // "\r\n" is one grapheme cluster: it must end the row like "\n" does, instead
+        // of reaching the terminal raw and pushing the dock down.
+        let wrapped = wrap_prompt_lines("abc\r\ndef", 3, 8, 4, None, false);
+        assert_eq!(wrapped.lines, ["› abc", "  def"]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 5));
+
+        // The cursor just past the cluster opens the next row.
+        let wrapped = wrap_prompt_lines("abc\r\ndef", 5, 8, 4, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 2));
+
+        // A lone carriage return ends the row the same way.
+        let wrapped = wrap_prompt_lines("abc\rdef", 7, 8, 4, None, false);
+        assert_eq!(wrapped.lines, ["› abc", "  def"]);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 5));
+    }
+}
+
+#[cfg(test)]
+mod editor235_qa {
+    use super::*;
+
+    #[test]
+    fn editor235_wrap_prompt_lines_crlf_matches_lf_and_cursor() {
+        let cases: &[(usize, usize, (usize, usize))] = &[
+            (0, 0, (0, 2)),
+            (1, 1, (0, 3)),
+            (2, 2, (0, 4)),
+            (3, 3, (0, 5)),
+            (4, 5, (1, 2)),
+            (6, 7, (1, 4)),
+            (7, 8, (1, 5)),
+        ];
+        for &(lf_cursor, crlf_cursor, expected) in cases {
+            let lf_wrapped = wrap_prompt_lines("abc\ndef", lf_cursor, 8, 4, None, false);
+            let crlf_wrapped = wrap_prompt_lines("abc\r\ndef", crlf_cursor, 8, 4, None, false);
+            assert_eq!(lf_wrapped.lines, ["› abc", "  def"], "LF lines at {lf_cursor}");
+            assert_eq!(
+                crlf_wrapped.lines, lf_wrapped.lines,
+                "CRLF lines at {crlf_cursor}"
+            );
+            assert_eq!(
+                (lf_wrapped.cursor_row, lf_wrapped.cursor_col),
+                expected,
+                "LF cursor at {lf_cursor}"
+            );
+            assert_eq!(
+                (crlf_wrapped.cursor_row, crlf_wrapped.cursor_col),
+                expected,
+                "CRLF cursor at {crlf_cursor} equals LF {lf_cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor235_wrap_prompt_lines_lone_cr_matches_lf_and_cursor() {
+        let cases: &[(usize, (usize, usize))] = &[
+            (0, (0, 2)),
+            (1, (0, 3)),
+            (2, (0, 4)),
+            (3, (0, 5)),
+            (4, (1, 2)),
+            (6, (1, 4)),
+            (7, (1, 5)),
+        ];
+        for &(cursor, expected) in cases {
+            let lf_wrapped = wrap_prompt_lines("abc\ndef", cursor, 8, 4, None, false);
+            let cr_wrapped = wrap_prompt_lines("abc\rdef", cursor, 8, 4, None, false);
+            assert_eq!(lf_wrapped.lines, ["› abc", "  def"]);
+            assert_eq!(
+                cr_wrapped.lines, lf_wrapped.lines,
+                "lone CR lines at {cursor}"
+            );
+            assert_eq!(
+                (lf_wrapped.cursor_row, lf_wrapped.cursor_col),
+                expected
+            );
+            assert_eq!(
+                (cr_wrapped.cursor_row, cr_wrapped.cursor_col),
+                expected,
+                "lone CR cursor at {cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor235_wrap_prompt_lines_trailing_crlf_and_cr_cursor() {
+        let lf = wrap_prompt_lines("abc\n", 3, 8, 4, None, false);
+        assert_eq!(lf.lines, ["› abc", "  "]);
+        assert_eq!((lf.cursor_row, lf.cursor_col), (0, 5));
+        let lf_end = wrap_prompt_lines("abc\n", 4, 8, 4, None, false);
+        assert_eq!((lf_end.cursor_row, lf_end.cursor_col), (1, 2));
+
+        let crlf = wrap_prompt_lines("abc\r\n", 3, 8, 4, None, false);
+        assert_eq!(crlf.lines, lf.lines, "trailing CRLF ends the row");
+        assert_eq!((crlf.cursor_row, crlf.cursor_col), (0, 5));
+        let crlf_end = wrap_prompt_lines("abc\r\n", 5, 8, 4, None, false);
+        assert_eq!(crlf_end.lines, lf.lines);
+        assert_eq!(
+            (crlf_end.cursor_row, crlf_end.cursor_col),
+            (1, 2),
+            "cursor after CRLF opens the next row"
+        );
+
+        let cr = wrap_prompt_lines("abc\r", 3, 8, 4, None, false);
+        assert_eq!(cr.lines, lf.lines, "trailing lone CR ends the row");
+        assert_eq!((cr.cursor_row, cr.cursor_col), (0, 5));
+        let cr_end = wrap_prompt_lines("abc\r", 4, 8, 4, None, false);
+        assert_eq!(cr_end.lines, lf.lines);
+        assert_eq!(
+            (cr_end.cursor_row, cr_end.cursor_col),
+            (1, 2),
+            "cursor after lone CR opens the next row"
+        );
+    }
 }

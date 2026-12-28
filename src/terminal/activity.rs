@@ -4,6 +4,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DONE_LINGER: Duration = Duration::from_millis(1200);
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
+// Same cell measure as `inline_clip` (ambiguous-width glyphs such as `·` count as 2),
+// so a row budgeted to exactly `width` is never clipped by the final pass.
+fn cjk_cells(s: &str) -> usize {
+    s.width_cjk().max(s.width())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActivityKind {
     Tool,
@@ -201,6 +207,8 @@ pub(super) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str
 pub(super) struct ActivityMarquee {
     items: Vec<ActivityItem>,
     tick: usize,
+    subagent_done_keys: std::collections::HashSet<String>,
+    subagent_tools_by_key: std::collections::HashMap<String, usize>,
 }
 
 impl ActivityMarquee {
@@ -215,19 +223,33 @@ impl ActivityMarquee {
     pub(super) fn prune(&mut self) -> bool {
         let now = Instant::now();
         let before = self.items.len();
+        let mut removed = Vec::new();
         self.items.retain(|it| {
-            it.status == "running"
-                || it.finished.is_some_and(|t| now.saturating_duration_since(t) < DONE_LINGER)
+            let keep = it.status == "running"
+                || it.finished.is_some_and(|t| now.saturating_duration_since(t) < DONE_LINGER);
+            if !keep {
+                removed.push(it.key.clone());
+            }
+            keep
         });
+        for key in &removed {
+            self.subagent_done_keys.remove(key);
+            self.subagent_tools_by_key.remove(key);
+        }
         self.items.len() != before
     }
 
     pub(super) fn clear_tools(&mut self) {
-        self.items.retain(|it| it.kind != ActivityKind::Tool);
+        // Tools and subagents belong to the finished turn; background jobs span turns.
+        self.items.retain(|it| it.kind == ActivityKind::Background);
+        self.subagent_done_keys.clear();
+        self.subagent_tools_by_key.clear();
     }
 
     pub(super) fn clear_all(&mut self) {
         self.items.clear();
+        self.subagent_done_keys.clear();
+        self.subagent_tools_by_key.clear();
     }
 
     pub(super) fn on_tool_start(&mut self, call_id: Option<&str>, name: &str, title: &str) {
@@ -268,21 +290,19 @@ impl ActivityMarquee {
             ToolStatus::Failed | ToolStatus::Blocked => "failed",
             ToolStatus::Unknown => "done",
         };
-        let key_exact = call_id.filter(|s| !s.is_empty()).map(|id| format!("tool:{id}"));
-        let idx = key_exact
-            .as_deref()
-            .and_then(|k| self.items.iter().position(|it| it.key == k && it.status == "running"))
-            .or_else(|| {
-                title.and_then(|t| {
-                    let k = format!("tool:{t}");
-                    self.items.iter().position(|it| it.key == k && it.status == "running")
+        let idx = if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+            let k = format!("tool:{id}");
+            self.items.iter().position(|it| {
+                it.key == k && it.kind == ActivityKind::Tool && it.status == "running"
+            })
+        } else {
+            title.and_then(|t| {
+                let k = format!("tool:{t}");
+                self.items.iter().position(|it| {
+                    it.key == k && it.kind == ActivityKind::Tool && it.status == "running"
                 })
             })
-            .or_else(|| {
-                self.items
-                    .iter()
-                    .position(|it| it.kind == ActivityKind::Tool && it.status == "running")
-            });
+        };
         if let Some(i) = idx {
             let item = &mut self.items[i];
             item.status = st;
@@ -294,6 +314,8 @@ impl ActivityMarquee {
     pub(super) fn sync_agents(&mut self, snapshots: &[crate::engine::Snapshot]) {
         let now = Instant::now();
         let mut active_keys = std::collections::HashSet::new();
+        let mut done_keys = std::collections::HashSet::new();
+        let mut tools_by_key = std::collections::HashMap::new();
         for snap in snapshots {
             let key = format!("agent:{}", snap.id);
             active_keys.insert(key.clone());
@@ -321,7 +343,11 @@ impl ActivityMarquee {
             } else {
                 format!("{phase} · {}", clip(&tail_snip, 36))
             };
-            let label = format!("Agent:{} ({})", safe(&snap.role), safe(&snap.model));
+            let label = format!("#{} [{}] ({})", snap.id, safe(&snap.role), safe(&snap.model));
+            tools_by_key.insert(key.clone(), snap.tools_done);
+            if st != "running" {
+                done_keys.insert(key.clone());
+            }
             if let Some(item) = self.items.iter_mut().find(|it| it.key == key) {
                 let was_running = item.status == "running";
                 item.label = label;
@@ -355,8 +381,22 @@ impl ActivityMarquee {
             {
                 item.status = "done";
                 item.finished = Some(now);
+                self.subagent_done_keys.insert(item.key.clone());
             }
         }
+        // Keep only this turn's snapshots plus the rows still lingering on screen.
+        for item in self
+            .items
+            .iter()
+            .filter(|it| it.kind == ActivityKind::Subagent)
+        {
+            tools_by_key.entry(item.key.clone()).or_insert(item.tools_done);
+            if item.status != "running" {
+                done_keys.insert(item.key.clone());
+            }
+        }
+        self.subagent_done_keys = done_keys;
+        self.subagent_tools_by_key = tools_by_key;
     }
 
     pub(super) fn sync_background<'a>(&mut self, bg: impl Iterator<Item = (&'a str, &'a str, Duration)>) {
@@ -436,15 +476,56 @@ impl ActivityMarquee {
         });
 
         let total = visible.len();
-        let show_more = total > max_rows;
-        let slot_count = if show_more && max_rows >= 2 {
-            max_rows - 1
+        let sub_running = self
+            .items
+            .iter()
+            .filter(|it| it.kind == ActivityKind::Subagent && it.status == "running")
+            .count();
+        let sub_done_in_items = self
+            .items
+            .iter()
+            .filter(|it| it.kind == ActivityKind::Subagent && it.status != "running")
+            .count();
+        let sub_done = self.subagent_done_keys.len().max(sub_done_in_items);
+        let sub_tools: usize = if !self.subagent_tools_by_key.is_empty() {
+            self.subagent_tools_by_key.values().sum()
         } else {
-            max_rows.min(total)
+            self.items
+                .iter()
+                .filter(|it| it.kind == ActivityKind::Subagent)
+                .map(|it| it.tools_done)
+                .sum()
+        };
+        let has_sub_header = (sub_running + sub_done) > 0 && max_rows >= 2;
+        let rows_for_items = if has_sub_header { max_rows - 1 } else { max_rows };
+        let show_more = total > rows_for_items && rows_for_items >= 2;
+        let slot_count = if show_more {
+            rows_for_items - 1
+        } else {
+            rows_for_items.min(total)
         };
         let spin = SPINNER[self.tick % SPINNER.len()];
-        let mut out = Vec::with_capacity(slot_count + usize::from(show_more));
+        let mut out = Vec::with_capacity(
+            usize::from(has_sub_header) + slot_count + usize::from(show_more),
+        );
+        if has_sub_header {
+            let is_en = crate::i18n::current() == crate::i18n::Lang::En;
+            let hdr_plain = if is_en {
+                if sub_tools > 0 {
+                    format!("  ▸ Subagents · {sub_running} running · {sub_done} done · {sub_tools} tools (Ctrl+A)")
+                } else {
+                    format!("  ▸ Subagents · {sub_running} running · {sub_done} done (Ctrl+A)")
+                }
+            } else if sub_tools > 0 {
+                format!("  ▸ 子代理 · {sub_running} 运行中 · {sub_done} 已完成 · {sub_tools} 工具调用 (Ctrl+A 看板)")
+            } else {
+                format!("  ▸ 子代理 · {sub_running} 运行中 · {sub_done} 已完成 (Ctrl+A 看板)")
+            };
+            out.push(styled(inline_clip(&hdr_plain, width), "1;36", color));
+        }
 
+        let overflow_running = visible.iter().skip(slot_count)
+            .filter(|it| it.status == "running").count();
         for item in visible.into_iter().take(slot_count) {
             let elapsed_s = item
                 .elapsed_override
@@ -468,17 +549,17 @@ impl ActivityMarquee {
 
             let mut show_clock = true;
             let mut prefix_plain = format!("  {glyph} [{}] ", item.started_clock);
-            if prefix_plain.width() + right_plain.width() + 10 > width {
+            if cjk_cells(&prefix_plain) + cjk_cells(&right_plain) + 10 > width {
                 right_plain = format!("{time_str} · {state_word}");
             }
-            if prefix_plain.width() + right_plain.width() + 10 > width {
+            if cjk_cells(&prefix_plain) + cjk_cells(&right_plain) + 10 > width {
                 right_plain = time_str.clone();
             }
-            if prefix_plain.width() + right_plain.width() + 8 > width {
+            if cjk_cells(&prefix_plain) + cjk_cells(&right_plain) + 8 > width {
                 show_clock = false;
                 prefix_plain = format!("  {glyph} ");
             }
-            let reserved = prefix_plain.width() + right_plain.width() + 1;
+            let reserved = cjk_cells(&prefix_plain) + cjk_cells(&right_plain) + 1;
             let body_budget = width.saturating_sub(reserved).max(4);
             let body_full = if item.detail.is_empty() {
                 item.label.clone()
@@ -486,7 +567,7 @@ impl ActivityMarquee {
                 format!("{} · {}", item.label, item.detail)
             };
             let body_clipped = inline_clip(&body_full, body_budget).to_owned();
-            let used = prefix_plain.width() + body_clipped.width() + right_plain.width();
+            let used = cjk_cells(&prefix_plain) + cjk_cells(&body_clipped) + cjk_cells(&right_plain);
             let gap = width.saturating_sub(used).max(1);
 
             if color {
@@ -512,8 +593,8 @@ impl ActivityMarquee {
                 out.push(inline_clip(&row, width).to_owned());
             }
         }
-        if show_more && out.len() < max_rows {
-            let extra = format!("  … +{} active (Ctrl+A 看板)", total - slot_count);
+        if show_more && overflow_running > 0 && out.len() < max_rows {
+            let extra = format!("  … +{overflow_running} active (Ctrl+A 看板)",);
             out.push(styled(inline_clip(&extra, width), "2", color));
         }
         out
@@ -570,11 +651,20 @@ mod tests {
             Duration::from_secs(25),
         )));
         let lines = m.lines(100, 4, true);
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         let plain: Vec<String> = lines.iter().map(|l| strip_ansi_line(l)).collect();
-        assert!(plain[0].contains("Agent:QA-Reviewer (6.3-astra)") && plain[0].contains("3 tools") && plain[0].contains("running"), "{plain:?}");
-        assert!(plain[1].contains("BgTask(abcdef12") && plain[1].contains("running"), "{plain:?}");
-        assert!(plain[2].contains("Bash(cargo build --release)") && plain[2].contains("running"), "{plain:?}");
+        assert!(
+            (plain[0].contains("子代理") || plain[0].contains("Subagents"))
+                && plain[0].contains("1")
+                && plain[0].contains("3"),
+            "missing live subagent summary header: {plain:?}"
+        );
+        assert!(plain[1].contains("#1 [QA-Reviewer] (6.3-astra)") && plain[1].contains("3 tools") && plain[1].contains("running"), "{plain:?}");
+        assert!(plain[2].contains("BgTask(abcdef12") && plain[2].contains("running"), "{plain:?}");
+        assert!(plain[3].contains("Bash(cargo build --release)") && plain[3].contains("running"), "{plain:?}");
+        for max_r in [1usize, 2, 3] {
+            assert!(m.lines(80, max_r, false).len() <= max_r);
+        }
         for p in &plain {
             assert!(p.width() <= 100, "overflowed 100 cols: {p:?}");
         }
@@ -582,5 +672,227 @@ mod tests {
         for l in m.lines(42, 2, false) {
             assert!(l.width() <= 42, "overflowed 42 cols: {l:?}");
         }
+    }
+
+    #[test]
+    fn tri12_overflow_counts_only_unshown_running_items() {
+        let mut m = ActivityMarquee::default();
+        m.on_tool_start(Some("r1"), "read_file", "Read src/a.rs");
+        m.on_tool_start(Some("r2"), "read_file", "Read src/b.rs");
+        m.on_tool_start(Some("r3"), "read_file", "Read src/c.rs");
+        m.on_tool_done(Some("r1"), None, crate::progress::ToolStatus::Succeeded, Duration::from_millis(300));
+        m.on_tool_done(Some("r2"), None, crate::progress::ToolStatus::Succeeded, Duration::from_millis(400));
+
+        let plain: Vec<String> = m.lines(100, 2, false);
+        assert_eq!(plain.len(), 1, "overflow hint is suppressed, so only the running slot is shown: {plain:?}");
+        assert!(plain[0].contains("Read(src/c.rs)") && plain[0].contains("running"), "{plain:?}");
+        assert!(
+            !plain.iter().any(|l| l.contains("active")),
+            "finished items must not be counted as active overflow: {plain:?}"
+        );
+
+        let single = m.lines(100, 1, false);
+        assert_eq!(single.len(), 1, "{single:?}");
+        assert!(single[0].contains("Read(src/c.rs)") && single[0].contains("running"), "{single:?}");
+
+        m.advance_tick();
+        let wide = m.lines(100, 3, false);
+        assert_eq!(wide.len(), 3, "{wide:?}");
+        assert!(wide[0].contains("running") && wide[1].contains("done") && wide[2].contains("done"), "{wide:?}");
+    }
+
+    #[test]
+    fn tri12_overflow_counts_all_when_everything_is_running() {
+        let mut m = ActivityMarquee::default();
+        for i in 1..=4 {
+            m.on_tool_start(Some(&format!("w{i}")), "read_file", &format!("Read src/{i}.rs"));
+        }
+        for (rows, expect) in [(4usize, None), (3, Some(2)), (2, Some(3))] {
+            let plain = m.lines(100, rows, false);
+            assert_eq!(plain.len(), rows, "rows={rows}: {plain:?}");
+            match expect {
+                Some(n) => assert!(
+                    plain.last().unwrap().contains(&format!("+{n} active")),
+                    "rows={rows}: {plain:?}"
+                ),
+                None => assert!(
+                    !plain.iter().any(|l| l.contains("active")),
+                    "rows={rows}: {plain:?}"
+                ),
+            }
+            assert!(plain.iter().filter(|l| l.contains("running")).count() >= rows - 1, "rows={rows}: {plain:?}");
+        }
+    }
+
+    #[test]
+    fn tri12_cjk_ambiguous_cells_keep_state_word_within_100_cols() {
+        let mut m = ActivityMarquee::default();
+        for i in 1..=3 {
+            m.on_tool_start(Some(&format!("d{i}")), "read_file", &format!("Read src/{i}.rs"));
+        }
+        for color in [false, true] {
+            for rows in [1usize, 2, 3] {
+                let lines = m.lines(100, rows, color);
+                assert_eq!(lines.len(), rows, "rows={rows}: {lines:?}");
+                for l in &lines {
+                    let plain = strip_ansi_line(l);
+                    assert!(cjk_cells(&plain) <= 100 && plain.width() <= 100, "overflowed 100 cols: {plain:?}");
+                    if plain.contains("running") {
+                        assert!(plain.ends_with("running"), "state word clipped at 100 cols: {plain:?}");
+                    }
+                }
+            }
+        }
+        let two = m.lines(100, 2, false);
+        assert!(two[1].contains("+2 active"), "{two:?}");
+    }
+
+    fn snapshot(id: u64, status: &'static str, tools_done: usize) -> crate::engine::Snapshot {
+        crate::engine::Snapshot {
+            id,
+            role: "QA-Reviewer".into(),
+            model: "6.3-astra".into(),
+            phase: if status == "running" { "tool" } else { "finished" },
+            current_tool: None,
+            tools_done,
+            elapsed_secs: 1.0,
+            status,
+            tail: String::new(),
+        }
+    }
+
+    fn plain_lines(lines: &[String]) -> Vec<String> {
+        lines.iter().map(|line| strip_ansi_line(line)).collect()
+    }
+
+    #[test]
+    fn round46_four_agents_finish_once() {
+        let mut m = ActivityMarquee::default();
+        let mut rows = (1..=4).map(|id| snapshot(id, "running", 1)).collect::<Vec<_>>();
+        m.sync_agents(&rows);
+        for i in [3, 0, 2, 1] {
+            rows[i] = snapshot(i as u64 + 1, "done", 2);
+            m.sync_agents(&rows);
+        }
+        m.sync_agents(&rows);
+        let lines = plain_lines(&m.lines(120, 3, false));
+        assert!(lines[0].contains("4 已完成") || lines[0].contains("4 done"), "{lines:?}");
+        assert!(lines[0].contains("8 工具调用") || lines[0].contains("8 tools"), "{lines:?}");
+        m.clear_tools();
+        m.sync_agents(&[]);
+        assert!(m.items.is_empty());
+    }
+
+    #[test]
+    fn subagent_counts_and_tools_reset_when_the_turn_ends() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)]);
+        let live = plain_lines(&m.lines(120, 4, false));
+        assert!(
+            live[0].contains("2 运行中") || live[0].contains("2 running"),
+            "{live:?}"
+        );
+        assert!(
+            live[0].contains("8 工具调用") || live[0].contains("8 tools"),
+            "{live:?}"
+        );
+
+        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)]);
+        let done = plain_lines(&m.lines(120, 4, false));
+        assert!(
+            (done[0].contains("2 已完成") && done[0].contains("8 工具调用"))
+                || (done[0].contains("2 done") && done[0].contains("8 tools")),
+            "{done:?}"
+        );
+
+        m.clear_tools();
+        assert!(m.items.iter().all(|it| it.kind != ActivityKind::Subagent));
+        m.sync_agents(&[]);
+
+        m.on_tool_start(Some("next-1"), "shell", "Shell cargo test");
+        let tool_only = plain_lines(&m.lines(120, 3, false));
+        assert!(
+            !tool_only
+                .iter()
+                .any(|line| line.contains("子代理") || line.contains("Subagents")),
+            "stale subagent summary leaked into a later turn: {tool_only:?}"
+        );
+
+        m.sync_agents(&[snapshot(1, "running", 1)]);
+        let next = plain_lines(&m.lines(120, 4, false));
+        assert!(
+            (next[0].contains("1 运行中")
+                && next[0].contains("0 已完成")
+                && next[0].contains("1 工具调用"))
+                || (next[0].contains("1 running")
+                    && next[0].contains("0 done")
+                    && next[0].contains("1 tools")),
+            "new turn inherited stale subagent counters: {next:?}"
+        );
+    }
+
+    #[test]
+    fn subagent_header_names_the_existing_board_shortcut() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "running", 0)]);
+        {
+            let _guard = crate::i18n::scoped(crate::i18n::Lang::ZhCn);
+            let lines = plain_lines(&m.lines(120, 3, false));
+            assert!(lines[0].contains("Ctrl+A"), "{lines:?}");
+            assert!(!lines[0].contains("Ctrl+B"), "{lines:?}");
+        }
+        {
+            let _guard = crate::i18n::scoped(crate::i18n::Lang::En);
+            let lines = plain_lines(&m.lines(120, 3, false));
+            assert!(lines[0].contains("Ctrl+A"), "{lines:?}");
+            assert!(!lines[0].contains("Ctrl+B"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn tool_end_without_call_id_does_not_complete_an_unrelated_tool() {
+        use crate::progress::ToolStatus;
+        let mut m = ActivityMarquee::default();
+        m.on_tool_start(Some("c1"), "shell", "Shell sleep 5");
+        m.on_tool_start(Some("c2"), "shell", "Shell echo done");
+        m.on_tool_done(None, Some("echo done"), ToolStatus::Succeeded, Duration::from_millis(50));
+        let c1 = m.items.iter().find(|it| it.key == "tool:c1").expect("c1");
+        assert_eq!(c1.status, "running", "a call_id-less end completed an unrelated tool");
+        let c2 = m.items.iter().find(|it| it.key == "tool:c2").expect("c2");
+        assert_eq!(c2.status, "running", "call_id-less end should not guess between running tools");
+
+        m.on_tool_done(Some("c2"), Some("echo done"), ToolStatus::Succeeded, Duration::from_millis(50));
+        let c1 = m.items.iter().find(|it| it.key == "tool:c1").expect("c1");
+        let c2 = m.items.iter().find(|it| it.key == "tool:c2").expect("c2");
+        assert_eq!(c1.status, "running");
+        assert_eq!(c2.status, "done");
+
+        m.on_tool_start(None, "shell", "Shell check");
+        m.on_tool_done(None, Some("Shell check"), ToolStatus::Succeeded, Duration::from_millis(10));
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.key == "tool:Shell check" && it.status == "done"));
+    }
+
+    #[test]
+    fn new_turn_before_lingering_rows_expire_excludes_stale_subagent_totals_and_tools() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)]);
+        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)]);
+        m.clear_tools();
+
+        // The next turn's #1 starts before the previous turn's #1 and #2 rows expire.
+        m.sync_agents(&[snapshot(1, "running", 1)]);
+        let lines = plain_lines(&m.lines(120, 4, false));
+        assert!(
+            (lines[0].contains("1 运行中")
+                && lines[0].contains("0 已完成")
+                && lines[0].contains("1 工具调用"))
+                || (lines[0].contains("1 running")
+                    && lines[0].contains("0 done")
+                    && lines[0].contains("1 tools")),
+            "new turn counted lingering prior subagents: {lines:?}"
+        );
     }
 }

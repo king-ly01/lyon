@@ -5,6 +5,7 @@ use crate::profiles::{self, Provider};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::FutureExt;
 use std::{borrow::Cow, time::Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 const FIELD_LIMIT: usize = 4096;
 const MODEL_ID_LIMIT: usize = 256;
@@ -48,33 +49,43 @@ impl Field {
         let added: String = clean.chars().take(room).collect();
         self.text.insert_str(self.cursor, &added);
         self.cursor += added.len();
+        self.align_cursor();
     }
 
-    pub(super) fn backspace(&mut self) {
-        if let Some((previous, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.text.drain(previous..self.cursor);
-            self.cursor = previous;
+    // An edit can join the graphemes on either side of the cursor.
+    pub(super) fn align_cursor(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = self.text.grapheme_indices(true)
+                .find(|(i, _)| *i >= self.cursor).map_or(self.text.len(), |(i, _)| i);
         }
     }
 
+    pub(super) fn backspace(&mut self) {
+        let end = self.cursor;
+        self.left();
+        self.text.drain(self.cursor..end);
+        self.align_cursor();
+    }
+
     pub(super) fn delete(&mut self) {
-        if let Some(c) = self.text[self.cursor..].chars().next() {
-            self.text.drain(self.cursor..self.cursor + c.len_utf8());
+        if let Some(g) = self.text[self.cursor..].graphemes(true).next() {
+            self.text.drain(self.cursor..self.cursor + g.len());
+            self.align_cursor();
         }
     }
 
     pub(super) fn left(&mut self) {
         self.cursor = self.text[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i);
     }
 
     pub(super) fn right(&mut self) {
         self.cursor += self.text[self.cursor..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(0, char::len_utf8);
+            .map_or(0, str::len);
     }
 
     pub(super) fn delete_before_cursor(&mut self) {
@@ -171,12 +182,32 @@ fn clean_user_base_url(raw: &str) -> String {
         })
         .collect();
     s = s.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>')).trim().to_owned();
+    if let Some((scheme, rest)) = s.split_once("://")
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    {
+        return format!("{}://{rest}", scheme.to_ascii_lowercase());
+    }
     if s.is_empty() || s.contains("://") || s.contains(char::is_whitespace) {
         return s;
     }
     let host_part = s.split('/').next().unwrap_or("");
     let host_only = host_part.split(':').next().unwrap_or("");
-    if host_only == "localhost" || host_only == "127.0.0.1" {
+    // A private host may require HTTP or HTTPS. Require the user to choose instead
+    // of silently sending credentials over an inferred plaintext connection.
+    if let Ok(url) = reqwest::Url::parse(&format!("https://{s}"))
+        && let Some(ip) = url.host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+    {
+        if ip.is_loopback() {
+            return format!("http://{s}");
+        }
+        if match ip {
+            std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+            std::net::IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+        } {
+            return s;
+        }
+    }
+    if host_only.eq_ignore_ascii_case("localhost") {
         format!("http://{s}")
     } else if host_only.contains('.') && !host_part.starts_with('.') && !s.starts_with('/') {
         format!("https://{s}")
@@ -290,7 +321,7 @@ impl Connect {
                         *selected = 0;
                     }
                     KeyCode::Backspace => {
-                        self.picker.query.pop();
+                        super::pop_grapheme(&mut self.picker.query);
                         *selected = 0;
                     }
                     KeyCode::Up | KeyCode::Down if count > 0 => {
@@ -320,7 +351,9 @@ impl Connect {
                     }
                     _ => (),
                 }
-                if matches!(key.code, KeyCode::Backspace | KeyCode::Char(_)) {
+                if matches!(key.code, KeyCode::Backspace | KeyCode::Char(_))
+                    && !(control && key.code == KeyCode::Char('s'))
+                {
                     self.notice = None;
                 }
                 if self.step != before {
@@ -672,7 +705,7 @@ impl Connect {
             self.api = Api::detect(&root.expect("checked above"), "");
         }
         self.base = base.to_owned();
-        self.reuse = profiles::can_reuse(provider, &self.base);
+        self.reuse = profiles::can_reuse(provider, &self.base, self.api);
         self.field = Field::default();
         self.notice = None;
         if self.pinned() && matches!(self.api, Api::Azure | Api::AzureResponses) {
@@ -716,7 +749,7 @@ impl Connect {
         };
         let bearer = self.api != Api::Bedrock || auth == wire::AuthMode::Bearer;
         if bearer {
-            self.reuse = profiles::can_reuse(provider, &self.base);
+            self.reuse = profiles::can_reuse(provider, &self.base, self.api);
             self.step = Step::Key;
             return Outcome::Keep;
         }
@@ -795,7 +828,9 @@ impl Connect {
         let mut job = self.job.take().unwrap();
         let task = job.task.take().unwrap();
         drop(job);
-        let (pending, result) = task
+        // An exhausted Tokio task budget can yield Pending even on a finished
+        // JoinHandle. Only harvest this already-finished task unconstrained.
+        let (pending, result) = tokio::task::unconstrained(task)
             .now_or_never()
             .and_then(|joined| joined.ok())
             .unwrap_or_else(|| {
@@ -837,6 +872,7 @@ impl Connect {
 }
 
 fn scrub(text: &str, secret: &str) -> String {
+    let secret = secret.trim();
     if secret.is_empty() {
         text.to_owned()
     } else {
@@ -1195,6 +1231,38 @@ mod tests {
     }
 
     #[test]
+    fn grapheme_edits_in_connect_picker_and_field() {
+        let runtime = runtime();
+        let mut connect = Connect::start(runtime.handle().clone());
+        let emoji = "👩‍⚕️";
+        insert(&mut connect, &format!("a{emoji}"));
+        key(&mut connect, KeyCode::Backspace);
+        assert_eq!(connect.prompt().0, "a");
+
+        connect.step = Step::Base;
+        insert(&mut connect, &format!("a{emoji}{emoji}z"));
+        key(&mut connect, KeyCode::Home);
+        key(&mut connect, KeyCode::Right);
+        key(&mut connect, KeyCode::Right);
+        assert_eq!(connect.field.cursor, 1 + emoji.len());
+        let (text, cursor) = connect.prompt();
+        let wrapped = crate::terminal::wrap_prompt_lines(&text, cursor, 16, 2, None, false);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (0, 5));
+        key(&mut connect, KeyCode::Left);
+        assert_eq!(connect.field.cursor, 1);
+        key(&mut connect, KeyCode::Delete);
+        assert_eq!(connect.field.text, format!("a{emoji}z"));
+        key(&mut connect, KeyCode::Right);
+        key(&mut connect, KeyCode::Backspace);
+        assert_eq!((&*connect.field.text, connect.field.cursor), ("az", 1));
+
+        connect.field = Field::new("👩⚕️");
+        key(&mut connect, KeyCode::Left);
+        key(&mut connect, KeyCode::Char('\u{200d}'));
+        assert_eq!((&*connect.field.text, connect.field.cursor), (emoji, emoji.len()));
+    }
+
+    #[test]
     fn key_step_masks_input_and_escape_cancels_every_step() {
         let runtime = runtime();
         let mut connect = Connect::start(runtime.handle().clone());
@@ -1344,6 +1412,44 @@ mod tests {
             connect.pending.is_some(),
             "a manual ID still saves after a failure"
         );
+    }
+
+    #[test]
+    fn tri18_ctrl_s_on_overlong_model_id_keeps_notice_until_edit() {
+        let runtime = runtime();
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut connect = at_key_step(
+            &runtime,
+            "custom",
+            Some(&format!("http://127.0.0.1:{port}/v1")),
+        );
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert_eq!(connect.step, Step::Discover);
+        let Polled::Failed(_) = settle(&mut connect) else {
+            panic!("a closed port must fail");
+        };
+        assert_eq!(connect.step, Step::Model);
+        assert!(connect.notice.is_none());
+
+        insert(&mut connect, &"x".repeat(MODEL_ID_LIMIT + 1));
+        assert!(connect.notice.is_none());
+        assert!(matches!(ctrl(&mut connect, KeyCode::Char('s')), Outcome::Keep));
+        assert!(connect.chosen.is_none(), "an overlong ID must not save");
+        let notice = connect.notice.as_deref().unwrap_or_default();
+        assert!(
+            notice.contains(&MODEL_ID_LIMIT.to_string()) && !notice.is_empty(),
+            "Ctrl+S must keep the overlong notice: {notice:?}"
+        );
+
+        key(&mut connect, KeyCode::Backspace);
+        assert!(
+            connect.notice.is_none(),
+            "editing clears the notice"
+        );
+        assert_eq!(connect.picker.query.len(), MODEL_ID_LIMIT);
     }
 
     #[test]
@@ -2303,4 +2409,278 @@ mod tests {
         assert_eq!(clean_user_base_url("localhost:11434/v1"), "http://localhost:11434/v1");
         assert_eq!(clean_user_base_url("ftp://host/v1"), "ftp://host/v1");
     }
+}
+
+#[cfg(test)]
+mod connect261 {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn key(connect: &mut Connect, code: KeyCode) -> Outcome {
+        connect.key(KeyEvent::new(code, KeyModifiers::NONE), &mut 0)
+    }
+
+    fn ctrl(connect: &mut Connect, code: KeyCode) -> Outcome {
+        connect.key(KeyEvent::new(code, KeyModifiers::CONTROL), &mut 0)
+    }
+
+    fn enter(connect: &mut Connect) -> Outcome {
+        key(connect, KeyCode::Enter)
+    }
+
+    fn insert(connect: &mut Connect, text: &str) {
+        let mut selected = 0;
+        connect.insert(text, &mut selected);
+    }
+
+    fn pick(connect: &mut Connect, id: &str) {
+        insert(connect, id);
+        let mut selected = connect
+            .picker()
+            .unwrap()
+            .matches()
+            .iter()
+            .position(|&index| connect.picker.items[index].key == id)
+            .unwrap_or(0);
+        assert!(
+            matches!(
+                connect.key(
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    &mut selected
+                ),
+                Outcome::Keep
+            ),
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+    }
+
+    fn at_key_step(
+        runtime: &tokio::runtime::Runtime,
+        provider: &str,
+        base: Option<&str>,
+    ) -> Connect {
+        let mut connect = Connect::start(runtime.handle().clone());
+        pick(&mut connect, provider);
+        assert_eq!(connect.step, Step::Base);
+        if let Some(base) = base {
+            ctrl(&mut connect, KeyCode::Char('u'));
+            insert(&mut connect, base);
+        }
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+        assert_eq!(connect.step, Step::Key);
+        connect
+    }
+
+    fn assert_ui_thread_context() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "the terminal UI loop runs on a synchronous thread outside any tokio runtime context"
+        );
+        assert!(
+            tokio::task::coop::has_budget_remaining(),
+            "outside a tokio task the cooperative budget is unconstrained"
+        );
+    }
+
+    fn wait_task_finished(connect: &Connect) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if connect
+                .job
+                .as_ref()
+                .unwrap()
+                .task
+                .as_ref()
+                .unwrap()
+                .is_finished()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "discovery task never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn spawn_immediate_listener(
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).unwrap();
+                assert!(read > 0, "client closed before sending its request");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            assert!(
+                request.starts_with(b"GET /v1/models HTTP/1.1"),
+                "{request:?}"
+            );
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            socket.flush().unwrap();
+        });
+        (origin, handle)
+    }
+
+    #[test]
+    fn connect261_ui_sync_pending_then_completed_poll_preserves_discovery_result() {
+        let runtime = runtime();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (request_seen_tx, request_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).unwrap();
+                assert!(read > 0, "client closed before sending its request");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            assert!(
+                request.starts_with(b"GET /v1/models HTTP/1.1"),
+                "{request:?}"
+            );
+            request_seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let body = r#"{"data":[{"id":"qa261-model"}]}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            socket.flush().unwrap();
+        });
+
+        let mut connect = at_key_step(&runtime, "custom", Some(&format!("{origin}/v1")));
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+        assert_eq!(connect.step, Step::Discover);
+        assert!(connect.discovering());
+
+        // Same synchronous context as the UI loops: no tokio runtime entry.
+        assert_ui_thread_context();
+        assert!(
+            connect.poll().is_none(),
+            "discovery is still waiting on the gated local endpoint"
+        );
+        request_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            connect.poll().is_none(),
+            "response has not been released yet, so the task is still pending"
+        );
+
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        wait_task_finished(&connect);
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "polling after completion still happens outside the runtime, as in live_loop"
+        );
+        let polled = connect
+            .poll()
+            .expect("a completed task must be harvested on the first poll outside the runtime");
+        let Polled::Ready = polled else {
+            panic!("completed local discovery must not report the interrupted fallback");
+        };
+        assert!(!connect.discovering());
+        assert_eq!(connect.step, Step::Model);
+        assert!(!connect.failed && !connect.manual);
+        assert_eq!(connect.picker().unwrap().items.len(), 1);
+        assert_eq!(connect.picker().unwrap().items[0].label, "qa261-model");
+        assert!(connect.pending.is_some());
+        assert_eq!(
+            connect.pending.as_ref().unwrap().base_url(),
+            format!("{origin}/v1")
+        );
+        let entries = vec![("qa261-model".to_owned(), String::new())];
+        let hint = connect.hint(&entries, 1, entries.len());
+        assert!(hint.contains("选择模型"), "{hint}");
+    }
+
+    #[test]
+    fn connect261_exhausted_coop_budget_preserves_completed_result() {
+        let runtime = runtime();
+        let (origin, server) = spawn_immediate_listener(r#"{"data":[{"id":"qa261-synthetic"}]}"#);
+        let mut connect = at_key_step(&runtime, "custom", Some(&format!("{origin}/v1")));
+        assert!(
+            matches!(enter(&mut connect), Outcome::Keep),
+            "{}",
+            connect.notice.clone().unwrap_or_default()
+        );
+        assert_eq!(connect.step, Step::Discover);
+        server.join().unwrap();
+        wait_task_finished(&connect);
+        assert_ui_thread_context();
+
+        // Synthetic control: enter a runtime task and exhaust tokio's cooperative
+        // budget before calling the real Connect::poll on the completed JoinHandle.
+        runtime.block_on(async move {
+            let mut consumed = 0;
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::coop::consume_budget().await;
+                consumed += 1;
+                assert!(consumed < 10_000);
+            }
+            // Negative control on the very same handle, borrowed not consumed.
+            let handle = connect.job.as_mut().unwrap().task.as_mut().unwrap();
+            assert!(handle.is_finished());
+            assert!(handle.now_or_never().is_none(), "the raw join should yield when out of budget");
+            assert!(matches!(connect.poll(), Some(Polled::Ready)));
+            assert!(!connect.failed && !connect.manual && !connect.discovering());
+            assert_eq!(connect.step, Step::Model);
+            assert_eq!(connect.pending.as_ref().unwrap().base_url(), format!("{origin}/v1"));
+            assert_eq!(connect.picker().unwrap().items[0].label, "qa261-synthetic");
+            assert!(connect.poll().is_none(), "only harvest once");
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn round46_endpoint_and_scrub() {
+    assert_eq!(clean_user_base_url("HTTPS://Test.example/v1"), "https://Test.example/v1");
+    assert_eq!(clean_user_base_url("[::1]:11434"), "http://[::1]:11434");
+    assert_eq!(clean_user_base_url("192.168.0.4:9000"), "192.168.0.4:9000");
+    assert_eq!(clean_user_base_url("http://10.0.0.8/v1"), "http://10.0.0.8/v1");
+    assert_eq!(clean_user_base_url("example.org/v1"), "https://example.org/v1");
+    assert_eq!(scrub("denied: fake-key", "  fake-key\t"), "denied: •••");
+    assert_eq!(scrub("normal text", "   "), "normal text");
 }
