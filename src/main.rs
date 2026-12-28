@@ -400,6 +400,7 @@ fn connect(chat: &mut Chat, mut model: model::Model) -> Result<String> {
     next.model = model;
     let mut engine = next.engine(&chat.store)?;
     engine.inherit_session(&chat.engine, chat.id.as_deref());
+    chat.engine.stage_handoff(engine.model());
     next.apply_child_env();
     chat.settings = next;
     // The rebuilt engine continues the run's token count.

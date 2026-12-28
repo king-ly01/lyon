@@ -20,6 +20,7 @@ const APPLICATION_ID: i64 = 0x4c594f4e;
 const PINNED: &str = "pinned.json";
 const PINNED_LIMIT: usize = 64 * 1024;
 
+#[derive(Clone)]
 pub struct Revision {
     pub count: usize,
     updated: i64,

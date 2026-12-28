@@ -596,7 +596,8 @@ pub(super) async fn round(
 ) -> std::result::Result<Result<()>, &'static str> {
     let (sink, rx) = mpsc::channel(16);
     // Keep the nested turn out of the parent's already-deep polling stack.
-    let work = Box::pin(engine.run_messages(messages, &sink, None, Some(tx), track));
+    let snapshot = engine.request_snapshot();
+    let work = Box::pin(engine.run_messages(messages, &sink, None, Some(tx), track, snapshot));
     deliver(engine, work, rx, tx, deadline).await
 }
 

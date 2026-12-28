@@ -3975,16 +3975,26 @@ impl BoundSchedule {
 
     fn run(&mut self, runtime: &tokio::runtime::Handle, argument: &str, scope: ScheduleScope) -> String {
         let trimmed = argument.trim();
-        let text = crate::commands::schedule(&mut self.inner, runtime, trimmed);
-        if let Some(id) = trimmed.strip_prefix("cancel ").and_then(|rest| rest.trim().parse::<u64>().ok()) {
-            self.scopes.remove(&id);
-            self.pending.retain(|(pending_id, _, _)| *pending_id != id);
-        } else if trimmed != "list"
-            && let Some(id) = extract_scheduled_id(&text)
-        {
-            self.scopes.insert(id, scope);
+        let outcome = crate::commands::schedule(&mut self.inner, runtime, trimmed);
+        match &outcome {
+            crate::commands::ScheduleOutcome::Added { id, .. } => {
+                self.scopes.insert(*id, scope);
+            }
+            crate::commands::ScheduleOutcome::Cancelled { id, .. } => {
+                self.scopes.remove(id);
+            }
+            crate::commands::ScheduleOutcome::Missing { id, .. } => {
+                let before = self.pending.len();
+                self.pending.retain(|(pending_id, _, pending_scope)| {
+                    pending_id != id || pending_scope != &scope
+                });
+                if self.pending.len() < before {
+                    return crate::commands::cancelled_text(*id);
+                }
+            }
+            crate::commands::ScheduleOutcome::Listed(_) | crate::commands::ScheduleOutcome::Usage(_) => {}
         }
-        text
+        outcome.text().to_owned()
     }
 
     fn materialize(&mut self, previous: &ScheduleScope, id: &str) {
@@ -4028,12 +4038,6 @@ impl BoundSchedule {
     fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
     fn next_deadline(&self) -> Option<std::time::Instant> { self.inner.next_deadline() }
-}
-
-fn extract_scheduled_id(text: &str) -> Option<u64> {
-    let hash = text.find('#')?;
-    let digits: String = text[hash + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { None } else { digits.parse().ok() }
 }
 
 const LOADING_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -4087,9 +4091,8 @@ async fn manual_update_check() -> Result<String> {
 }
 
 /// Connects `model`, remembers it for its profile and shows the notice. While a turn is
-/// running, the notice also says the running turn finishes on the model it started with
-/// and the new one applies from the next message: the job holds its own engine, and the
-/// replacement is what the next send uses.
+/// running, the new model is handed off to apply at the next request boundary rather
+/// than splitting an in-flight response.
 fn connect_and_remember(
     out: &mut Screen<impl Write>,
     chat: &mut crate::Chat,
@@ -4109,7 +4112,7 @@ fn connect_and_remember(
     } else {
         line(out, &crate::t!("已选择 {}，下次发送时使用。", selected))?;
     }
-    if running { line(out, &crate::t!("已切换模型。当前任务将继续安全完成，新模型从下一条消息生效。按 Ctrl+C 可取消当前任务。"))?; }
+    if running { line(out, &crate::t!("已切换模型。新模型将在当前请求结束后的下一个请求边界生效，当前请求不会中途截断。按 Ctrl+C 可取消当前任务。"))?; }
     Ok(())
 }
 
@@ -16565,6 +16568,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn boost_after_model_switch_keeps_boosted_effort() -> Result<()> {
+        let root = scratch("boost-after-switch");
+        let recorder = Recorder::new();
+        let (rt, mut chat) =
+            crate::commands::fixture_chat(&root, &root.join("sessions.db"), &recorder.url)?;
+        let mut model = crate::model::Model::new(&recorder.url, None, "fixture")?;
+        model.effort = crate::Effort::Low;
+        crate::connect(&mut chat, model)?;
+        assert_eq!(chat.settings.effort, crate::Effort::Low);
+
+        let mut queue = std::collections::VecDeque::new();
+        let mut out = Screen::new(Vec::new(), false);
+        boost(&mut out, &mut chat, &mut BoundSchedule::new(), &mut queue, "--effort high 切换后推进")?;
+        let mut active = start_job(&chat, queue.pop_front().unwrap());
+        rt.block_on(async {
+            loop {
+                tokio::select! {
+                    result = &mut active.task => break result,
+                    _ = active.events.recv() => (),
+                    _ = active.notices.recv() => (),
+                }
+            }
+        })??;
+
+        let body = recorder.body();
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
+        assert_eq!(chat.settings.effort, crate::Effort::Low);
+        drop(chat);
+        drop(rt);
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     /// `/boost` under an agent that fixes its own effort: the turn runs at that effort,
     /// as every turn of the agent does, and the line after the queued one says so, while
     /// the session's own effort is not touched. Without such an agent nothing is added.
@@ -19263,6 +19300,38 @@ mod tests {
         sched.pending.push((99, "stale".into(), scope_a));
         assert_eq!(sched.cancel_except(Some(&scope_cd)), 1);
         assert!(sched.pop_matching(&scope_cd).is_none());
+    }
+
+    #[test]
+    fn bound_schedule_cancel_covers_armed_and_harvested_prompts_after_real_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let scope = ScheduleScope { session_id: Some("deadline".into()), workspace_root: "/tmp/ws".into() };
+        let mut sched = BoundSchedule::new();
+        let fired = sched.run(rt.handle(), "1 due", scope.clone());
+        assert!(fired.contains("#1"), "{fired}");
+        let cancelled = sched.run(rt.handle(), "1 dropped", scope.clone());
+        assert!(cancelled.contains("#2"), "{cancelled}");
+        let armed_cancel = sched.run(rt.handle(), "cancel 2", scope.clone());
+        assert_eq!(armed_cancel, crate::commands::cancelled_text(2));
+        assert!(sched.next_deadline().is_some());
+        // The dropped timer's deadline is crossed; it must never fire or become pending.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1200)).await; });
+        sched.harvest_fired(&scope);
+        assert_eq!(sched.pop_matching(&scope), Some((1, "due".into())));
+        assert!(sched.pop_matching(&scope).is_none(), "cancelled stale timer must not fire");
+        assert!(sched.inner.fired.try_recv().is_err());
+        assert!(sched.next_deadline().is_none());
+        // Now arm another and cancel it after its prompt was harvested (timer gone, prompt pending).
+        sched.run(rt.handle(), "1 second", scope.clone());
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(1200)).await; });
+        sched.harvest_fired(&scope);
+        assert_eq!(sched.pending.len(), 1);
+        let pending_cancel = sched.run(rt.handle(), "cancel 3", scope.clone());
+        assert_eq!(pending_cancel, crate::commands::cancelled_text(3));
+        assert!(!sched.has_pending());
+        assert!(sched.next_deadline().is_none());
+        let missing = sched.run(rt.handle(), "cancel 3", scope);
+        assert!(missing.contains("没有定时任务"), "{missing}");
     }
 
     #[test]

@@ -54,10 +54,15 @@ fn parse(mut xml: &str) -> Result<Node> {
             return Err("XML complexity limit".into());
         }
         if !value.is_empty() {
-            stack.last_mut().unwrap().children.push(Node {
-                value: decode(value)?,
-                ..Node::default()
-            });
+            let decoded = decode(value)?;
+            if stack.len() == 1 && decoded.trim().is_empty() {
+                // formatting whitespace around the document element
+            } else {
+                stack.last_mut().unwrap().children.push(Node {
+                    value: decoded,
+                    ..Node::default()
+                });
+            }
         }
         if rest.starts_with("!--") {
             xml = rest.split_once("-->").ok_or("bad comment")?.1;
@@ -112,6 +117,9 @@ fn parse(mut xml: &str) -> Result<Node> {
         let (tag, mut attrs) = raw_tag
             .split_once(char::is_whitespace)
             .unwrap_or((raw_tag, ""));
+        if tag.is_empty() || tag.starts_with('!') || tag.contains('<') {
+            return Err("bad XML tag".into());
+        }
         let mut node = Node {
             tag: local(tag).into(),
             ..Node::default()
@@ -149,9 +157,23 @@ fn parse(mut xml: &str) -> Result<Node> {
     if stack.len() != 1 {
         return Err("incomplete XML".into());
     }
-    Ok(stack.pop().unwrap())
+    if !xml.trim().is_empty() {
+        return Err("trailing content after XML document".into());
+    }
+    let root = stack.pop().unwrap();
+    let mut elements = root.children.iter().filter(|n| !n.tag.is_empty());
+    elements.next().ok_or("empty XML document")?;
+    if elements.next().is_some()
+        || root.children.iter().any(|n| n.tag.is_empty() && !n.value.trim().is_empty())
+    {
+        return Err("XML document must have one root element".into());
+    }
+    Ok(root)
 }
 impl Node {
+    fn root(&self) -> Option<&Node> {
+        self.children.iter().find(|n| !n.tag.is_empty())
+    }
     fn attr(&self, k: &str) -> &str {
         self.attrs
             .iter()
@@ -222,6 +244,22 @@ impl Parts<'_> {
             .checked_sub(s.len())
             .ok_or("archive decompression limit")?;
         parse(&s)
+    }
+    fn xml_root(&mut self, name: &str, expected: &str) -> Result<Node> {
+        let node = self.xml(name)?;
+        if node.root().map(|root| root.tag.as_str()) != Some(expected) {
+            return Err(format!("{name}: expected XML root <{expected}>").into());
+        }
+        Ok(node)
+    }
+    fn text(&mut self, name: &str, cap: usize) -> Result<String> {
+        let file = self.zip.by_name(name).map_err(|_| format!("missing {name}"))?;
+        let mut s = String::new();
+        file.take(cap as u64 + 1).read_to_string(&mut s)?;
+        if s.len() > cap {
+            return Err(format!("{name}: package entry too large").into());
+        }
+        Ok(s)
     }
     fn optional(&mut self, name: &str) -> Result<Node> {
         if self.zip.file_names().any(|n| n == name) {
@@ -441,21 +479,48 @@ fn target(dir: &str, r: &Node) -> Result<String> {
     }
     Ok(parts.join("/"))
 }
-fn related(rels: &Node, node: &Node, dir: &str) -> Result<String> {
+/// The two OOXML relationship-type namespaces (transitional and strict).
+const REL_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/",
+];
+/// Only a full relationship-type URI in a supported OOXML namespace names a part type;
+/// suffix matching would accept an unrelated `http://evil.invalid/relationships/slide`.
+fn relation_type(rel: &Node, kind: &str) -> bool {
+    let value = rel.attr("Type");
+    REL_NAMESPACES
+        .iter()
+        .any(|namespace| value.strip_prefix(namespace).is_some_and(|rest| rest == kind))
+}
+fn related(rels: &Node, node: &Node, dir: &str, expected_type: &str) -> Result<String> {
     let id = node.attr("rel_id");
-    let r = rels
-        .all("Relationship")
-        .into_iter()
-        .find(|r| !id.is_empty() && r.attr("Id") == id)
-        .ok_or("unresolved Office relationship")?;
+    if id.is_empty() {
+        return Err("unresolved Office relationship".into());
+    }
+    let mut matches = rels.all("Relationship").into_iter().filter(|r| r.attr("Id") == id);
+    let r = matches.next().ok_or("unresolved Office relationship")?;
+    if matches.next().is_some() {
+        return Err(format!("ambiguous Office relationship id: {id}").into());
+    }
+    if !relation_type(r, expected_type) {
+        return Err(format!("invalid Office relationship type for {id}: expected {expected_type}").into());
+    }
     target(dir, r)
 }
 fn xlsx(p: &mut Parts, v: &Value, out: &mut String) -> Result<()> {
-    let book = p.xml("xl/workbook.xml")?;
-    let rels = p.optional("xl/_rels/workbook.xml.rels")?;
+    let book = p.xml_root("xl/workbook.xml", "workbook")?;
+    let rels = if p.zip.file_names().any(|n| n == "xl/_rels/workbook.xml.rels") {
+        p.xml_root("xl/_rels/workbook.xml.rels", "Relationships")?
+    } else {
+        Node::default()
+    };
     // Style and header metadata are read back, not silently dropped: fonts, fills,
     // number formats and bold headers survive a read/edit/write round trip.
-    let styles = p.optional("xl/styles.xml")?;
+    let styles = if p.zip.file_names().any(|n| n == "xl/styles.xml") {
+        p.xml_root("xl/styles.xml", "styleSheet")?
+    } else {
+        Node::default()
+    };
     let num_fmts: Vec<String> = styles
         .all("numFmts")
         .iter()
@@ -471,8 +536,11 @@ fn xlsx(p: &mut Parts, v: &Value, out: &mut String) -> Result<()> {
         .filter(|font| font.first("b").is_some())
         .count();
     let styled = !num_fmts.is_empty() || bold > 0;
-    let strings = p
-        .optional("xl/sharedStrings.xml")?
+    let strings = if p.zip.file_names().any(|n| n == "xl/sharedStrings.xml") {
+        p.xml_root("xl/sharedStrings.xml", "sst")?
+    } else {
+        Node::default()
+    }
         .all("si")
         .iter()
         .map(|n| n.runs())
@@ -514,14 +582,14 @@ fn xlsx(p: &mut Parts, v: &Value, out: &mut String) -> Result<()> {
         let path = if sheet.attr("rel_id").is_empty() || rels.children.is_empty() {
             format!("xl/worksheets/sheet{n}.xml")
         } else {
-            related(&rels, sheet, "xl")?
+            related(&rels, sheet, "xl", "worksheet")?
         };
-        let data = p.xml(&path)?;
+        let data = p.xml_root(&path, "worksheet")?;
         let Some(grid) = data
-            .first("worksheet")
+            .root()
             .and_then(|w| w.children.iter().find(|c| c.tag == "sheetData"))
         else {
-            continue;
+            return Err(format!("{path}: worksheet has no sheetData").into());
         };
         let mut y = 0usize;
         for row in grid.children.iter().filter(|n| n.tag == "row") {
@@ -623,6 +691,65 @@ fn xlsx(p: &mut Parts, v: &Value, out: &mut String) -> Result<()> {
 /// pages, when requested, come from `pdftoppm`. A native Word/Excel renderer is
 /// never claimed, so the model cannot over-trust the readback.
 const PROVENANCE: &str = "Renderer: native_xml\n";
+fn package_manifest(p: &mut Parts, ext: &str, main: &str) -> Result<()> {
+    let expected_type = match ext {
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        _ => return Err(format!("unsupported office format: {ext}").into()),
+    };
+    let names: std::collections::HashSet<String> =
+        p.zip.file_names().map(str::to_owned).collect();
+    let types = p.xml_root("[Content_Types].xml", "Types")?;
+    let mut overrides = std::collections::HashSet::new();
+    let mut main_type = None;
+    for node in types.all("Override") {
+        let part = node.attr("PartName").trim_start_matches('/');
+        let content_type = node.attr("ContentType");
+        if part.is_empty() || !overrides.insert(part.to_owned()) || content_type.is_empty() {
+            return Err(format!("invalid {ext} package: malformed content-type override").into());
+        }
+        if !names.contains(part) {
+            return Err(format!("invalid {ext} package: content-type names missing part {part}").into());
+        }
+        if part == main {
+            main_type = Some(content_type);
+        }
+    }
+    if main_type != Some(expected_type) {
+        return Err(format!("invalid {ext} package: wrong main content type").into());
+    }
+    let rels = p.xml_root("_rels/.rels", "Relationships")?;
+    let mut ids = std::collections::HashSet::new();
+    let mut office = 0;
+    for rel in rels.all("Relationship") {
+        let id = rel.attr("Id");
+        if id.is_empty() || !ids.insert(id.to_owned()) {
+            return Err(format!("invalid {ext} package: duplicate or empty relationship id").into());
+        }
+        let kind = rel.attr("Type");
+        if kind.is_empty() {
+            return Err(format!("invalid {ext} package: relationship without a type").into());
+        }
+        if rel.attr("TargetMode") == "External" {
+            continue;
+        }
+        let target = target("", rel)?;
+        if !names.contains(&target) {
+            return Err(format!("invalid {ext} package: relationship target {target} is missing").into());
+        }
+        if relation_type(rel, "officeDocument") {
+            office += 1;
+            if target != main {
+                return Err(format!("invalid {ext} package: officeDocument relationship does not name {main}").into());
+            }
+        }
+    }
+    if office != 1 {
+        return Err(format!("invalid {ext} package: missing officeDocument relationship").into());
+    }
+    Ok(())
+}
 fn office(bytes: &[u8], ext: &str, v: &Value) -> Result<String> {
     let mut p = Parts {
         // A truncated or corrupt archive is reported as damaged, not as a
@@ -631,62 +758,85 @@ fn office(bytes: &[u8], ext: &str, v: &Value) -> Result<String> {
             .map_err(|e| format!("corrupt or truncated {ext} archive: {e}"))?,
         left: 32 << 20,
     };
+    // An unrelated ZIP is not an Office/ODF document just because a same-named part was
+    // dropped into it: require the package family's own container entries.
+    let names: Vec<String> = p.zip.file_names().map(str::to_owned).collect();
+    let mut unique = std::collections::HashSet::new();
+    if names.len() != p.zip.len() || names.iter().any(|name| !unique.insert(name.as_str())) {
+        return Err(format!("invalid {ext} package: duplicate ZIP entries").into());
+    }
+    let owned = match ext {
+        "docx" => names.iter().any(|n| n.starts_with("word/")),
+        "xlsx" => names.iter().any(|n| n.starts_with("xl/")),
+        "pptx" => names.iter().any(|n| n == "ppt/presentation.xml" || n.starts_with("ppt/slides/")),
+        _ => names.iter().any(|n| n == "content.xml")
+            && (names.iter().any(|n| n == "mimetype") || names.iter().any(|n| n.starts_with("META-INF/"))),
+    };
+    if !owned {
+        return Err(format!("not a valid {ext} package: required package entries are missing").into());
+    }
+    match ext {
+        "docx" | "xlsx" | "pptx" => {
+            let main = match ext {
+                "docx" => "word/document.xml",
+                "xlsx" => "xl/workbook.xml",
+                _ => "ppt/presentation.xml",
+            };
+            package_manifest(&mut p, ext, main)?;
+        }
+        "odt" | "ods" | "odp" => {
+            let expected = match ext {
+                "odt" => "application/vnd.oasis.opendocument.text",
+                "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+                _ => "application/vnd.oasis.opendocument.presentation",
+            };
+            let mime = p.text("mimetype", 128)?;
+            if mime != expected {
+                return Err(format!("not a valid {ext} package: mimetype must be {expected}").into());
+            }
+        }
+        _ => return Err(format!("unsupported office format: {ext}").into()),
+    }
     let mut out = String::new();
     match ext {
-        "docx" => blocks(&p.xml("word/document.xml")?, &mut out, false, false)?,
+        "docx" => blocks(&p.xml_root("word/document.xml", "document")?, &mut out, false, false)?,
         "xlsx" => xlsx(&mut p, v, &mut out)?,
         "pptx" => {
             let mut slides = Vec::new();
-            let has_manifest = p.zip.file_names().any(|s| s == "ppt/presentation.xml");
-            if has_manifest {
-                let main = p.xml("ppt/presentation.xml")?;
-                let rels = p.optional("ppt/_rels/presentation.xml.rels")?;
-                if let Some(list) = main.first("sldIdLst") {
-                    for slide in list.children.iter().filter(|s| s.tag == "sldId") {
-                        slides.push(related(&rels, slide, "ppt")?);
-                    }
-                }
-            } else {
-                let mut ids = p
-                    .zip
-                    .file_names()
-                    .filter_map(|s| {
-                        s.strip_prefix("ppt/slides/slide")?
-                            .strip_suffix(".xml")?
-                            .parse::<usize>()
-                            .ok()
-                    })
-                    .collect::<Vec<_>>();
-                ids.sort_unstable();
-                slides.extend(
-                    ids.into_iter()
-                        .map(|id| format!("ppt/slides/slide{id}.xml")),
-                );
+            let main = p.xml_root("ppt/presentation.xml", "presentation")?;
+            let rels = p.xml_root("ppt/_rels/presentation.xml.rels", "Relationships")?;
+            let list = main
+                .first("sldIdLst")
+                .ok_or("not a valid pptx package: missing sldIdLst")?;
+            for slide in list.children.iter().filter(|s| s.tag == "sldId") {
+                slides.push(related(&rels, slide, "ppt", "slide")?);
+            }
+            if slides.is_empty() {
+                return Err("not a valid pptx package: presentation has no slides".into());
             }
             for (i, path) in slides.iter().enumerate() {
                 out += &format!("## Slide {}\n", i + 1);
-                blocks(&p.xml(path)?, &mut out, false, false)?;
+                blocks(&p.xml_root(path, "sld")?, &mut out, false, false)?;
                 let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-                let rels =
-                    p.optional(format!("{dir}/_rels/{file}.rels").trim_start_matches('/'))?;
+                let rel_path = format!("{dir}/_rels/{file}.rels").trim_start_matches('/').to_owned();
+                let rels = if p.zip.file_names().any(|n| n == rel_path) {
+                    p.xml_root(&rel_path, "Relationships")?
+                } else {
+                    Node::default()
+                };
                 let notes = if let Some(r) = rels
                     .all("Relationship")
                     .into_iter()
-                    .find(|r| r.attr("Type").ends_with("/notesSlide"))
+                    .find(|r| relation_type(r, "notesSlide"))
                 {
-                    p.xml(&target(dir, r)?)?
-                } else if !has_manifest && rels.children.is_empty() {
-                    p.optional(&format!(
-                        "ppt/notesSlides/notesSlide{}",
-                        file.trim_start_matches("slide")
-                    ))?
+                    p.xml_root(&target(dir, r)?, "notes")?
                 } else {
                     continue;
                 };
                 blocks(&notes, &mut out, false, false)?;
             }
         }
-        _ => blocks(&p.xml("content.xml")?, &mut out, true, false)?,
+        _ => blocks(&p.xml_root("content.xml", "document-content")?, &mut out, true, false)?,
     }
     Ok(out)
 }
@@ -740,16 +890,138 @@ pub(crate) fn safe_media_reason(stderr: &[u8]) -> Option<&'static str> {
 fn convert(program: &str, args: &[&str], bytes: &[u8]) -> Result<Vec<u8>> {
     convert_limited(program, args, bytes, 4 << 20)
 }
+
+fn unescape_pdf_literal(s: &[u8]) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] != b'\\' || i + 1 >= s.len() {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match s[i] {
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'(' | b')' | b'\\' => out.push(s[i]),
+            b'\r' => {
+                if i + 1 < s.len() && s[i + 1] == b'\n' { i += 1; }
+            }
+            b'\n' => {}
+            c if (b'0'..=b'7').contains(&c) => {
+                let mut value = c - b'0';
+                for _ in 0..2 {
+                    if i + 1 < s.len() && (b'0'..=b'7').contains(&s[i + 1]) {
+                        i += 1;
+                        value = value.wrapping_mul(8).wrapping_add(s[i] - b'0');
+                    } else {
+                        break;
+                    }
+                }
+                out.push(value);
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Literal-string fallback for simple PDFs when `pdftotext` is absent.
+fn pdf_literals(data: &[u8], start: u64, end: u64) -> String {
+    use std::sync::LazyLock;
+    static BLOCKS: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new(r"(?s)\bBT\b(.*?)\bET\b").unwrap());
+    const BUDGET: usize = 64 * 1024;
+    let mut out = String::new();
+    let mut truncated = false;
+    fn append(out: &mut String, truncated: &mut bool, text: &str) -> bool {
+        if *truncated { return false; }
+        let room = BUDGET.saturating_sub(out.len());
+        if text.len() > room {
+            let mut cut = room.min(text.len());
+            while cut > 0 && !text.is_char_boundary(cut) { cut -= 1; }
+            out.push_str(&text[..cut]);
+            out.push_str("\n... (truncated)");
+            *truncated = true;
+            false
+        } else {
+            out.push_str(text);
+            true
+        }
+    }
+    let mut page = 0u64;
+    let mut rest = data;
+    loop {
+        let (stream, tail) = match rest.windows(b"endstream".len()).position(|w| w == b"endstream") {
+            Some(i) => (&rest[..i], Some(&rest[i + b"endstream".len()..])),
+            None => (rest, None),
+        };
+        if !BLOCKS.is_match(stream) {
+            // A stream contributes a page only when it has a text block.
+        } else {
+            page += 1;
+            if page >= start && (end == 0 || page <= end) {
+                for block in BLOCKS.captures_iter(stream) {
+                    let content = &block[1];
+                    let mut i = 0;
+                    while i < content.len() {
+                        if content[i] != b'(' { i += 1; continue; }
+                        let mut end = i + 1;
+                        while end < content.len() {
+                            if content[end] == b'\\' {
+                                end += 2;
+                            } else if content[end] == b')' {
+                                break;
+                            } else if content[end] == b'(' {
+                                break;
+                            } else {
+                                end += 1;
+                            }
+                        }
+                        if end >= content.len() || content[end] != b')' {
+                            i = end.max(i + 1);
+                            continue;
+                        }
+                        if !append(&mut out, &mut truncated, &unescape_pdf_literal(&content[i + 1..end])) { break; }
+                        if !append(&mut out, &mut truncated, " ") { break; }
+                        i = end + 1;
+                    }
+                    if truncated || !append(&mut out, &mut truncated, "\n") { break; }
+                }
+            }
+        }
+        match tail {
+            Some(tail) if !truncated => rest = tail,
+            _ => break,
+        }
+    }
+    out.trim().to_owned()
+}
 /// A missing `ffmpeg`/`ffprobe` (or one that cannot be executed) is reported as an
 /// install problem, not as a raw OS error the model cannot act on.
-fn convert_spawn_error(program: &str, error: std::io::Error) -> Box<dyn std::error::Error + Send + Sync> {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => {
-            format!("{program} is not installed; media conversion is unavailable").into()
+#[derive(Debug)]
+struct SpawnError {
+    program: String,
+    kind: std::io::ErrorKind,
+    error: std::io::Error,
+}
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            std::io::ErrorKind::NotFound => write!(f, "{} is not installed; media conversion is unavailable", self.program),
+            std::io::ErrorKind::PermissionDenied => write!(f, "{} is not executable", self.program),
+            _ => write!(f, "{}: {}", self.program, self.error),
         }
-        std::io::ErrorKind::PermissionDenied => format!("{program} is not executable").into(),
-        _ => format!("{program}: {error}").into(),
     }
+}
+impl std::error::Error for SpawnError {}
+fn convert_spawn_error(program: &str, error: std::io::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(SpawnError { program: program.to_owned(), kind: error.kind(), error })
 }
 fn convert_limited(program: &str, args: &[&str], bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
     convert_before(program, args, bytes, limit, CONVERT_TIMEOUT)
@@ -844,6 +1116,138 @@ fn kill_group(child: &mut std::process::Child) {
 }
 // image2pipe concatenates frames. Walk chunks instead of searching compressed
 // pixels for a delimiter; never return partial or surplus images to the model.
+fn png_crc(kind: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in kind.iter().chain(payload) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+/// Validate a complete PNG: chunk bounds, CRCs, IHDR/IDAT/IEND order and that the
+/// zlib stream decompresses to exactly the scanline count implied by the header.
+pub(crate) fn validate_png(data: &[u8]) -> Result<()> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("missing PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut ihdr: Option<(u32, u32, u8, u8, u8, u8, u8)> = None;
+    let mut idat = Vec::new();
+    let mut seen_idat = false;
+    let mut ended = false;
+    while pos < data.len() {
+        let header = data.get(pos..pos + 8).ok_or("truncated PNG chunk")?;
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        if size > 64 << 20 {
+            return Err("PNG chunk exceeds limit".into());
+        }
+        let end = pos.checked_add(12 + size).ok_or("invalid PNG length")?;
+        let chunk = data.get(pos..end).ok_or("truncated PNG chunk")?;
+        let kind = &header[4..];
+        let payload = &chunk[8..8 + size];
+        let expected = u32::from_be_bytes(chunk[8 + size..].try_into().unwrap());
+        if png_crc(kind, payload) != expected {
+            return Err("corrupt PNG chunk CRC".into());
+        }
+        match kind {
+            b"IHDR" => {
+                if pos != 8 || size != 13 || ihdr.is_some() {
+                    return Err("invalid PNG header".into());
+                }
+                let w = u32::from_be_bytes(payload[0..4].try_into().unwrap());
+                let h = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                let depth = payload[8];
+                let color = payload[9];
+                if w == 0 || h == 0 || !matches!(depth, 1 | 2 | 4 | 8 | 16) || color > 6
+                    || payload[10] != 0 || payload[11] != 0 || !matches!(payload[12], 0 | 1)
+                {
+                    return Err("invalid PNG header".into());
+                }
+                ihdr = Some((w, h, depth, color, payload[10], payload[11], payload[12]));
+            }
+            b"IDAT" => {
+                if ihdr.is_none() || ended {
+                    return Err("invalid PNG chunk order".into());
+                }
+                seen_idat |= size > 0;
+                idat.extend_from_slice(payload);
+            }
+            b"IEND" => {
+                if size != 0 || !seen_idat || ended {
+                    return Err("invalid PNG end".into());
+                }
+                ended = true;
+                pos = end;
+                break;
+            }
+            _ => {
+                if ihdr.is_none() || [b'p', b'l', b't', b'e'].as_slice() == kind {
+                    return Err("invalid PNG chunk order".into());
+                }
+            }
+        }
+        pos = end;
+    }
+    if !ended || pos != data.len() {
+        return Err("incomplete or trailing PNG data".into());
+    }
+    let (w, h, depth, color, _, _, interlace) = ihdr.unwrap();
+    let channels: u64 = match color { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => return Err("unsupported PNG color type".into()) };
+    let legal_depth = match color {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !legal_depth || interlace > 1 {
+        return Err("unsupported PNG header".into());
+    }
+    let passes = png_passes(w, h, depth, channels, interlace)?;
+    let expected = passes.iter().try_fold(0u64, |total, &(_, rows, row)| {
+        rows.checked_mul(row + 1).and_then(|n| total.checked_add(n))
+    }).filter(|n| *n <= 64 << 20).ok_or("PNG image exceeds limit")?;
+    let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
+    let mut decoded = Vec::new();
+    decoder.by_ref().take(expected + 1).read_to_end(&mut decoded)?;
+    if decoded.len() as u64 != expected || decoder.read(&mut [0u8; 1])? != 0 {
+        return Err("PNG pixel data is incomplete".into());
+    }
+    let mut offset = 0usize;
+    for (_, rows, row) in passes {
+        for _ in 0..rows {
+            if decoded[offset] > 4 {
+                return Err("invalid PNG filter type".into());
+            }
+            offset += row as usize + 1;
+        }
+    }
+    Ok(())
+}
+fn png_passes(w: u32, h: u32, depth: u8, channels: u64, interlace: u8) -> Result<Vec<(u64, u64, u64)>> {
+    if interlace == 0 {
+        let width = u64::from(w);
+        let row = (width * channels * u64::from(depth)).div_ceil(8);
+        return Ok(vec![(width, u64::from(h), row)]);
+    }
+    let (xs, ys, dx, dy) = (
+        [0u64, 4, 0, 2, 0, 1, 0],
+        [0u64, 0, 4, 0, 2, 0, 1],
+        [8u64, 8, 4, 4, 2, 2, 1],
+        [8u64, 8, 8, 4, 4, 2, 2],
+    );
+    let mut passes = Vec::new();
+    for i in 0..7 {
+        let width = if u64::from(w) > xs[i] { (u64::from(w) - xs[i] + dx[i] - 1) / dx[i] } else { 0 };
+        let rows = if u64::from(h) > ys[i] { (u64::from(h) - ys[i] + dy[i] - 1) / dy[i] } else { 0 };
+        let row = (width * channels * u64::from(depth)).div_ceil(8);
+        if rows > 0 && width > 0 {
+            passes.push((width, rows, row));
+        }
+    }
+    Ok(passes)
+}
 fn split_frames(mut data: &[u8], count: usize) -> Result<Vec<&[u8]>> {
     let mut frames = Vec::new();
     for _ in 0..count {
@@ -867,7 +1271,9 @@ fn split_frames(mut data: &[u8], count: usize) -> Result<Vec<&[u8]>> {
                 b"IDAT" => pixels |= size > 0,
                 b"IEND" => {
                     if size != 0 || !pixels { return Err("invalid PNG end".into()); }
-                    frames.push(&data[..end]);
+                    let frame = &data[..end];
+                    validate_png(frame)?;
+                    frames.push(frame);
                     data = &data[end..];
                     break;
                 }
@@ -930,6 +1336,41 @@ pub(crate) fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
     }
     None
 }
+fn pdf_text_fallback(converted: Result<Vec<u8>>, bytes: &[u8], first: u64, last: u64) -> Result<Vec<u8>> {
+    match converted {
+        Ok(raw) => Ok(raw),
+        Err(error) => {
+            let missing = error
+                .downcast_ref::<SpawnError>()
+                .is_some_and(|e| e.kind == std::io::ErrorKind::NotFound);
+            if !missing {
+                return Err(error);
+            }
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(format!(
+                    "unsupported format or missing decoder: pdftotext unavailable and file is not a valid PDF: {error}"
+                )
+                .into());
+            }
+            let text = pdf_literals(bytes, first, last);
+            if text.is_empty() {
+                return Err("pdftotext unavailable and PDF contains no extractable text".into());
+            }
+            Ok(text.into_bytes())
+        }
+    }
+}
+
+fn parse_probe(out: &str) -> Result<Value> {
+    let parsed: Value = serde_json::from_str(out).map_err(|_| "malformed ffprobe JSON")?;
+    let streams = parsed.get("streams").and_then(Value::as_array)
+        .ok_or("malformed ffprobe JSON: missing streams array")?;
+    if streams.iter().any(|s| s.get("codec_type").and_then(Value::as_str).is_none()) {
+        return Err("malformed ffprobe JSON: stream missing codec_type".into());
+    }
+    Ok(parsed)
+}
+
 pub(super) fn read(tools: &Tools, tool: &str, v: &Value) -> Result<Option<(String, Vec<String>)>> {
     let path = v["path"].as_str().ok_or("missing path")?;
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -983,9 +1424,7 @@ pub(super) fn read(tools: &Tools, tool: &str, v: &Value) -> Result<Option<(Strin
         return Err("media exceeds 64 MiB".into());
     }
     let mut attach = |png: Vec<u8>| -> Result<()> {
-        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("no PNG frame available".into());
-        }
+        validate_png(&png).map_err(|e| format!("no complete PNG frame available: {e}"))?;
         images.push(format!(
             "data:image/png;base64,{}",
             crate::context::base64(&png)
@@ -1014,11 +1453,12 @@ pub(super) fn read(tools: &Tools, tool: &str, v: &Value) -> Result<Option<(Strin
                 if visual { "pdftoppm" } else { "pdftotext" }
             );
             if !visual || layer(v, "page_text") {
-                let raw = convert(
+                let converted = convert(
                     "pdftotext",
                     &["-f", &first.to_string(), "-l", &last.to_string(), "-", "-"],
                     &bytes,
-                )?;
+                );
+                let raw = pdf_text_fallback(converted, &bytes, first, last)?;
                 for (i, page) in String::from_utf8_lossy(&raw)
                     .split_terminator('\x0c')
                     .enumerate()
@@ -1083,13 +1523,12 @@ pub(super) fn read(tools: &Tools, tool: &str, v: &Value) -> Result<Option<(Strin
                 probe.extend(["-read_intervals", intervals]);
             }
             probe.push("cache:pipe:0");
-            let out = String::from_utf8(convert("ffprobe", &probe, &bytes)?)?;
-            let has_video = serde_json::from_str::<Value>(&out)
-                .ok()
-                .and_then(|probe| {
-                    Some(probe["streams"].as_array()?.iter().any(|stream| stream["codec_type"] == "video"))
-                })
-                .unwrap_or(false);
+            let out = String::from_utf8(convert("ffprobe", &probe, &bytes)?)
+                .map_err(|_| "ffprobe returned non-UTF-8 JSON")?;
+            let parsed = parse_probe(&out)?;
+            let streams = parsed.get("streams").and_then(Value::as_array)
+                .ok_or("malformed ffprobe JSON: missing streams array")?;
+            let has_video = streams.iter().any(|stream| stream["codec_type"] == "video");
             if count != 0 && !has_video {
                 return Err("no video stream to extract frames from; read audio with frames 0 (metadata only)".into());
             }
@@ -1185,14 +1624,60 @@ mod eco05_timeout {
 }
 
 #[cfg(test)]
+fn fixture_base(parts: &[(&str, &str)], ext: &str) -> Vec<(String, String)> {
+    let wrap = |name: &str, body: &str| -> String {
+        let tag = body.trim_start().trim_start_matches('<');
+        let local = tag.split([' ', '>', '/', '\n', '\t']).next().unwrap_or("");
+        let local = local.rsplit(':').next().unwrap_or(local);
+        if matches!(local, "p" | "tbl" | "t" | "table") {
+            match (ext, name) {
+                ("docx", "word/document.xml") => format!("<w:document>{body}</w:document>"),
+                ("pptx", n) if n.starts_with("ppt/slides/slide") && n.ends_with(".xml") => {
+                    format!("<p:sld>{body}</p:sld>")
+                }
+                ("odt" | "ods" | "odp", "content.xml") => {
+                    format!("<office:document-content>{body}</office:document-content>")
+                }
+                _ => body.to_owned(),
+            }
+        } else {
+            body.to_owned()
+        }
+    };
+    let mut out: Vec<(String, String)> =
+        parts.iter().map(|&(n, b)| (n.to_owned(), wrap(n, b))).collect();
+    let main = match ext {
+        "docx" => Some(("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")),
+        "xlsx" => Some(("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")),
+        "pptx" => Some(("ppt/presentation.xml", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml")),
+        _ => None,
+    };
+    if let Some((main, content_type)) = main {
+        if !out.iter().any(|(n, _)| n == "[Content_Types].xml") {
+            out.push((
+                "[Content_Types].xml".into(),
+                format!(r#"<Types><Override PartName="/{main}" ContentType="{content_type}"/></Types>"#),
+            ));
+        }
+        if !out.iter().any(|(n, _)| n == "_rels/.rels") {
+            out.push((
+                "_rels/.rels".into(),
+                format!(r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{main}"/></Relationships>"#),
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 mod batch45 {
     use super::*;
     use serde_json::json;
     fn read_parts(parts: &[(&str, &str)], ext: &str, v: Value) -> Result<String> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for &(name, s) in parts {
+        for (name, body) in fixture_base(parts, ext) {
             z.start_file(name, zip::write::FileOptions::default())?;
-            z.write_all(s.as_bytes())?;
+            z.write_all(body.as_bytes())?;
         }
         office(&z.finish()?.into_inner(), ext, &v)
     }
@@ -1369,14 +1854,16 @@ mod batch45 {
     }
     #[test]
     fn odf_spaces() {
-        let s = read_parts(&[("content.xml", r"<p>A<s c='3'/>B</p>")], "ods", json!({}));
+        let s = read_parts(&[("mimetype", "application/vnd.oasis.opendocument.spreadsheet"), ("content.xml", r"<p>A<s c='3'/>B</p>")], "ods", json!({}));
         let s = s.unwrap();
         assert!(s.contains("A   B"), "{s:?}");
     }
     #[test]
     fn odf_covered() {
         let s = read_parts(
-            &[(
+            &[
+                ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+                (
                 "content.xml",
                 r"<table><table-row><table-cell><p>A</p></table-cell><covered-table-cell/><table-cell><p>B</p></table-cell></table-row></table>",
             )],
@@ -1389,7 +1876,9 @@ mod batch45 {
     #[test]
     fn odf_repeat() {
         let s = read_parts(
-            &[(
+            &[
+                ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+                (
                 "content.xml",
                 r"<table><table-row><table-cell number-columns-repeated='2'><p>A</p></table-cell></table-row></table>",
             )],
@@ -1402,7 +1891,9 @@ mod batch45 {
     #[test]
     fn odf_rows() {
         let s = read_parts(
-            &[(
+            &[
+                ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+                (
                 "content.xml",
                 r"<table><table-row number-rows-repeated='2'><table-cell><p>A</p></table-cell></table-row></table>",
             )],
@@ -1422,7 +1913,7 @@ mod batch45 {
                 ),
                 (
                     "xl/_rels/workbook.xml.rels",
-                    "<Relationships><Relationship Id='x' Target='./worksheets/sheet1.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='x' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='./worksheets/sheet1.xml'/></Relationships>",
                 ),
                 (
                     "xl/worksheets/sheet1.xml",
@@ -1445,7 +1936,7 @@ mod batch45 {
                 ),
                 (
                     "xl/_rels/workbook.xml.rels",
-                    "<Relationships><Relationship Id='x' TargetMode='External' Target='worksheets/sheet1.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='x' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' TargetMode='External' Target='worksheets/sheet1.xml'/></Relationships>",
                 ),
                 (
                     "xl/worksheets/sheet1.xml",
@@ -1489,7 +1980,7 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
@@ -1522,7 +2013,7 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
@@ -1555,7 +2046,7 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
@@ -1588,13 +2079,13 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
                 (
                     "ppt/slides/_rels/slide1.xml.rels",
-                    "<Relationships><Relationship Id='n' Type='rel/notesSlide' Target='../notesSlides/notesSlide1.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='n' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide' Target='../notesSlides/notesSlide1.xml'/></Relationships>",
                 ),
                 (
                     "ppt/notesSlides/notesSlide1.xml",
@@ -1621,13 +2112,13 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
                 (
                     "ppt/slides/_rels/slide1.xml.rels",
-                    "<Relationships><Relationship Id='n' Type='rel/notesSlide' Target='../notes/custom.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='n' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide' Target='../notes/custom.xml'/></Relationships>",
                 ),
                 (
                     "ppt/notesSlides/notesSlide1.xml",
@@ -1654,7 +2145,7 @@ mod batch45 {
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
-                    "<Relationships><Relationship Id='a' Target='slides/slide1.xml'/><Relationship Id='b' Target='slides/slide2.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/></Relationships>",
                 ),
                 ("ppt/slides/slide1.xml", "<p><t>A</t></p>"),
                 ("ppt/slides/slide2.xml", "<p><t>B</t></p>"),
@@ -1676,7 +2167,213 @@ mod batch45 {
         );
         assert!(s.is_err());
     }
+
+    #[test]
+    fn malformed_xml_parts_are_rejected_and_empty_body_is_preserved() {
+        for bad in ["", "<a><b></a>", "<a/><b/>", "<a>", "text only", "<a x='1>bad</a>"] {
+            assert!(read_parts(&[("word/document.xml", bad)], "docx", json!({})).is_err(), "{bad:?}");
+        }
+        let ok = read_parts(&[("word/document.xml", "<w:document><w:body/></w:document>")], "docx", json!({}));
+        assert!(ok.is_ok(), "{ok:?}");
+        // A presentation must contain its presentation part, not an unrelated ZIP.
+        let unrelated = read_parts(&[("word/document.xml", "<w:document><w:body/></w:document>")], "pptx", json!({}));
+        assert!(unrelated.is_err());
+    }
+
+    #[test]
+    fn office_package_manifests_and_duplicate_entries_are_enforced() {
+        let base = fixture_base(
+            &[("word/document.xml", "<w:document><w:body><p><t>Doc</t></p></w:body></w:document>")],
+            "docx",
+        );
+        let pack = |parts: &[(String, String)]| -> Result<String> {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in parts {
+                z.start_file(name.as_str(), zip::write::FileOptions::default())?;
+                z.write_all(body.as_bytes())?;
+            }
+            office(&z.finish()?.into_inner(), "docx", &json!({}))
+        };
+        assert!(pack(&base).is_ok());
+        let without = |name: &str| -> Vec<(String, String)> {
+            base.iter().filter(|(n, _)| n != name).cloned().collect()
+        };
+        assert!(pack(&without("[Content_Types].xml")).is_err());
+        assert!(pack(&without("_rels/.rels")).is_err());
+        let mut wrong_type = base.clone();
+        for (name, body) in &mut wrong_type {
+            if name == "[Content_Types].xml" {
+                *body = body.replace("wordprocessingml.document.main+xml", "wrong.main+xml");
+            }
+        }
+        assert!(pack(&wrong_type).is_err());
+        let mut missing_target = base.clone();
+        for (name, body) in &mut missing_target {
+            if name == "_rels/.rels" {
+                *body = body.replace("word/document.xml", "word/missing.xml");
+            }
+        }
+        assert!(pack(&missing_target).is_err());
+        let mut duplicate = base.clone();
+        duplicate.push(("word/document.xml".into(), "<w:document/>".into()));
+        assert!(pack(&duplicate).unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn office_format_matrix_accepts_valid_and_rejects_truncated_and_wrong_packages() {
+        let valid: [(&str, &[(&str, &str)]); 4] = [
+            ("docx", &[("word/document.xml", "<w:document><w:body><p><t>Doc</t></p></w:body></w:document>")]),
+            ("xlsx", &[("xl/workbook.xml", "<workbook><sheets><sheet name='S'/></sheets></workbook>"), ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>")]),
+            ("pptx", &[
+                ("ppt/presentation.xml", "<presentation xmlns:r='rels'><sldIdLst><sldId id='1' r:id='r1'/></sldIdLst></presentation>"),
+                ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id='r1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide1.xml'/></Relationships>"),
+                ("ppt/slides/slide1.xml", "<p:sld><p><t>Slide</t></p></p:sld>"),
+            ]),
+            ("ods", &[("mimetype", "application/vnd.oasis.opendocument.spreadsheet"), ("content.xml", "<office:document-content><table:table><table:table-row><table:table-cell><text:p>Ods</text:p></table:table-cell></table:table-row></table:table></office:document-content>")]),
+        ];
+        let mut blobs = Vec::new();
+        for (ext, parts) in valid {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, body) in fixture_base(parts, ext) { z.start_file(name, zip::write::FileOptions::default()).unwrap(); z.write_all(body.as_bytes()).unwrap(); }
+            let bytes = z.finish().unwrap().into_inner();
+            let text = office(&bytes, ext, &json!({})).unwrap_or_else(|e| panic!("{ext} valid: {e}"));
+            assert!(!text.trim().is_empty(), "{ext}: {text:?}");
+            assert!(office(&bytes[..bytes.len() / 2], ext, &json!({})).is_err(), "{ext} truncated");
+            assert!(office(&bytes[..bytes.len() - 1], ext, &json!({})).is_err(), "{ext} tail truncated");
+            assert!(office(b"not a zip", ext, &json!({})).is_err(), "{ext} wrong format");
+            blobs.push((ext, bytes));
+        }
+        // Each valid package is wrong input for every other OOXML format.
+        assert!(office(&blobs[0].1, "xlsx", &json!({})).is_err());
+        assert!(office(&blobs[1].1, "pptx", &json!({})).is_err());
+        assert!(office(&blobs[2].1, "docx", &json!({})).is_err());
+        assert!(office(&blobs[0].1, "ods", &json!({})).is_err());
+    }
+
+    #[test]
+    fn parse_probe_rejects_malformed_and_incomplete_json() {
+        assert!(parse_probe("not json").is_err());
+        assert!(parse_probe("{}").unwrap_err().to_string().contains("missing streams"));
+        assert!(parse_probe(r#"{"streams":[{}]}"#).unwrap_err().to_string().contains("missing codec_type"));
+        assert!(parse_probe(r#"{"streams":[{"codec_type":"video"},{"codec_type":"audio"}]}"#).is_ok());
+    }
+
+    fn png_chunk(kind: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&png_crc(kind, payload).to_be_bytes());
+        out
+    }
+
+    fn tiny_png_mode(idat: &[u8], w: u32, h: u32, interlace: u8) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, interlace]);
+        out.extend(png_chunk(b"IHDR", &ihdr));
+        out.extend(png_chunk(b"IDAT", idat));
+        out.extend(png_chunk(b"IEND", &[]));
+        out
+    }
+    fn tiny_png(idat: &[u8], w: u32, h: u32) -> Vec<u8> {
+        tiny_png_mode(idat, w, h, 0)
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn validate_png_requires_complete_pixels_and_crcs() {
+        let valid = tiny_png(&zlib(&[0, 1, 2, 3, 4]), 1, 1);
+        validate_png(&valid).unwrap();
+        let mut bad_crc = valid.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 1;
+        assert!(validate_png(&bad_crc).unwrap_err().to_string().contains("CRC"));
+        assert!(validate_png(&valid[..valid.len() - 12]).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(validate_png(&trailing).is_err());
+        // Correct chunk CRC, but fewer decoded scanline bytes than the header promises.
+        let short = tiny_png(&zlib(&[0, 1, 2, 3]), 1, 1);
+        assert!(validate_png(&short).is_err());
+        // Exactly the promised bytes and nothing beyond them.
+        let long = tiny_png(&zlib(&[0, 1, 2, 3, 4, 0]), 1, 1);
+        assert!(validate_png(&long).is_err());
+        // Real Adam7 (3x3 RGBA): six rows across passes 1,4,5,6,7 with exact pass sizes.
+        let mut raw = Vec::new();
+        for width in [1usize, 1, 2, 1, 1, 3] {
+            raw.push(0);
+            raw.resize(raw.len() + width * 4, 7);
+        }
+        let adam7 = tiny_png_mode(&zlib(&raw), 3, 3, 1);
+        validate_png(&adam7).unwrap();
+        let mut bad_filter = raw.clone();
+        let last_row = bad_filter.len() - 13;
+        bad_filter[last_row] = 5;
+        assert!(validate_png(&tiny_png_mode(&zlib(&bad_filter), 3, 3, 1)).is_err());
+        let mut short = raw.clone();
+        short.truncate(raw.len() - 2);
+        assert!(validate_png(&tiny_png_mode(&zlib(&short), 3, 3, 1)).is_err());
+    }
+
+    #[test]
+    fn pdf_fallback_is_limited_to_missing_converter_and_real_pdf() {
+        let pdf = b"%PDF-1.4\nstream\nBT (hello) Tj ET\nendstream\n";
+        let not_found = || -> Result<Vec<u8>> {
+            Err(Box::new(SpawnError {
+                program: "pdftotext".into(),
+                kind: std::io::ErrorKind::NotFound,
+                error: std::io::Error::from(std::io::ErrorKind::NotFound),
+            }))
+        };
+        let out = pdf_text_fallback(not_found(), pdf, 1, 1).unwrap();
+        assert_eq!(out, b"hello");
+        assert!(pdf_text_fallback(not_found(), b"not pdf", 1, 1).is_err());
+        assert!(pdf_text_fallback(not_found(), b"%PDF-1.4\n", 1, 1).is_err());
+        let denied = || -> Result<Vec<u8>> {
+            Err(Box::new(SpawnError {
+                program: "pdftotext".into(),
+                kind: std::io::ErrorKind::PermissionDenied,
+                error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            }))
+        };
+        let err = pdf_text_fallback(denied(), pdf, 1, 1).unwrap_err().to_string();
+        assert!(err.contains("executable"), "{err}");
+        let ok = pdf_text_fallback(Ok(b"converted".to_vec()), b"anything", 1, 1).unwrap();
+        assert_eq!(ok, b"converted");
+        #[cfg(unix)]
+        {
+            let partial = convert_before(
+                "sh",
+                &["-c", "printf partial; exit 2"],
+                b"",
+                4 << 20,
+                CONVERT_TIMEOUT,
+            );
+            assert!(partial.is_err(), "failed converter output must be discarded");
+        }
+    }
+
+    #[test]
+    fn split_frames_boundaries_and_extra_frames() {
+        let one = tiny_png(&zlib(&[0, 1, 2, 3, 4]), 1, 1);
+        let two = [one.clone(), one.clone()].concat();
+        assert_eq!(split_frames(&two, 2).unwrap().len(), 2);
+        assert!(split_frames(&two, 1).is_err());
+        assert!(split_frames(&one, 2).is_err());
+        assert!(split_frames(&two, 0).is_err());
+        assert!(split_frames(b"not png", 1).is_err());
+        let mut trailing = one.clone();
+        trailing.push(0);
+        assert!(split_frames(&trailing, 1).is_err());
+    }
 }
+
 #[cfg(test)]
 mod batch45_media {
     use super::*;
@@ -1724,6 +2421,90 @@ fn accept45_bounds() {
     assert_eq!(dimensions(&png), Some((1, 2)));
     png[15] = 0;
     assert_eq!(dimensions(&png), None);
+}
+
+#[cfg(test)]
+#[test]
+fn office_relationships_reject_duplicate_ids_and_wrong_types() {
+    const SLIDE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+    const NOTES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
+    let slide_doc = parse("<sldId r:id='a'/>").unwrap();
+    let slide = slide_doc.root().unwrap();
+    let duplicate = parse(&format!(
+        "<Relationships><Relationship Id='a' Type='{SLIDE}' Target='slides/slide1.xml'/><Relationship Id='a' Type='{SLIDE}' Target='slides/slide2.xml'/></Relationships>"
+    ))
+    .unwrap();
+    let err = related(&duplicate, &slide, "ppt", "slide").unwrap_err().to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+    let wrong = parse(&format!(
+        "<Relationships><Relationship Id='a' Type='{NOTES}' Target='notesSlides/notesSlide1.xml'/></Relationships>"
+    ))
+    .unwrap();
+    let err = related(&wrong, &slide, "ppt", "slide").unwrap_err().to_string();
+    assert!(err.contains("relationship type"), "{err}");
+    let ok = parse(&format!(
+        "<Relationships><Relationship Id='a' Type='{SLIDE}' Target='slides/slide1.xml'/></Relationships>"
+    ))
+    .unwrap();
+    assert_eq!(related(&ok, &slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
+}
+
+#[cfg(test)]
+#[test]
+fn office_relationships_require_a_supported_namespace() {
+    let slide_doc = parse("<sldId r:id='a'/>").unwrap();
+    let slide = slide_doc.root().unwrap();
+    let rel = |kind: &str| {
+        parse(&format!(
+            "<Relationships><Relationship Id='a' Type='{kind}' Target='slides/slide1.xml'/></Relationships>"
+        ))
+        .unwrap()
+    };
+    for rogue in [
+        "http://evil.invalid/relationships/slide",
+        "http://evil.invalid/slide",
+        "https://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide/extra",
+        "/slide",
+    ] {
+        let err = related(&rel(rogue), &slide, "ppt", "slide").unwrap_err().to_string();
+        assert!(err.contains("relationship type"), "{rogue}: {err}");
+    }
+    // The strict OOXML namespace is supported alongside the transitional one.
+    let strict = rel("http://purl.oclc.org/ooxml/officeDocument/relationships/slide");
+    assert_eq!(related(&strict, &slide, "ppt", "slide").unwrap(), "ppt/slides/slide1.xml");
+    // A package whose root `officeDocument` relation lives in a foreign namespace is refused.
+    let bad: [(&str, &str); 2] = [
+        ("[Content_Types].xml", "<Types><Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>"),
+        ("word/document.xml", "<w:document><w:body><p><t>Doc</t></p></w:body></w:document>"),
+    ];
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in fixture_base(&bad, "docx") {
+        z.start_file(name, zip::write::FileOptions::default()).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    let mut bytes = z.finish().unwrap().into_inner();
+    let mut src = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+    let mut rebuilt = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..src.len() {
+        let mut file = src.by_index(i).unwrap();
+        let name = file.name().to_owned();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut body).unwrap();
+        let mut body = body;
+        if name == "_rels/.rels" {
+            let text = String::from_utf8(body).unwrap().replace(
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+                "http://evil.invalid/relationships/officeDocument",
+            );
+            body = text.into_bytes();
+        }
+        rebuilt.start_file(name, zip::write::FileOptions::default()).unwrap();
+        rebuilt.write_all(&body).unwrap();
+    }
+    bytes = rebuilt.finish().unwrap().into_inner();
+    let err = office(&bytes, "docx", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(err.contains("officeDocument"), "{err}");
 }
 
 #[cfg(test)]
@@ -1801,9 +2582,9 @@ mod eco02_readback {
     use serde_json::json;
     fn read_parts(parts: &[(&str, &str)], ext: &str, v: Value) -> Result<String> {
         let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for &(name, s) in parts {
+        for (name, body) in fixture_base(parts, ext) {
             z.start_file(name, zip::write::FileOptions::default())?;
-            z.write_all(s.as_bytes())?;
+            z.write_all(body.as_bytes())?;
         }
         office(&z.finish()?.into_inner(), ext, &v)
     }

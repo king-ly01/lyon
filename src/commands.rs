@@ -1946,22 +1946,48 @@ pub(crate) fn parse_delay(text: &str) -> Result<Duration> {
 
 /// One `/schedule` argument: `<delay> <prompt>` schedules the prompt, `list` lists what
 /// is pending and `cancel <编号>` takes one back. Whatever happened is a line to print.
-pub(crate) fn schedule(schedule: &mut Schedule, runtime: &tokio::runtime::Handle, argument: &str) -> String {
+/// What a `/schedule` command did, so callers never parse localized confirmation text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleOutcome {
+    Listed(String),
+    Added { id: u64, text: String },
+    Cancelled { id: u64, text: String },
+    Missing { id: u64, text: String },
+    Usage(String),
+}
+
+impl ScheduleOutcome {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Listed(text) | Self::Added { text, .. } | Self::Cancelled { text, .. }
+            | Self::Missing { text, .. } | Self::Usage(text) => text,
+        }
+    }
+}
+
+pub(crate) fn cancelled_text(id: u64) -> String {
+    crate::t!("已取消 #{id}", id = id)
+}
+
+pub(crate) fn schedule(schedule: &mut Schedule, runtime: &tokio::runtime::Handle, argument: &str) -> ScheduleOutcome {
     let argument = argument.trim();
-    if argument == "list" { return schedule.list(std::time::Instant::now()); }
+    if argument == "list" { return ScheduleOutcome::Listed(schedule.list(std::time::Instant::now())); }
     if let Some(id) = argument.strip_prefix("cancel ")
         && let Ok(id) = id.trim().parse::<u64>()
     {
-        return schedule.cancel(id).unwrap_or_else(|| crate::t!("没有定时任务 #{id}", id = id));
+        return match schedule.cancel(id) {
+            Some(text) => ScheduleOutcome::Cancelled { id, text },
+            None => ScheduleOutcome::Missing { id, text: crate::t!("没有定时任务 #{id}", id = id) },
+        };
     }
     if let Some((delay, prompt)) = argument.split_once(char::is_whitespace)
         && let Ok(delay) = parse_delay(delay)
         && !prompt.trim().is_empty()
-        && let Ok((_, text)) = schedule.add(runtime, delay, prompt.trim().to_owned())
+        && let Ok((id, text)) = schedule.add(runtime, delay, prompt.trim().to_owned())
     {
-        return text;
+        return ScheduleOutcome::Added { id, text };
     }
-    crate::i18n::text(SCHEDULE_USAGE).to_owned()
+    ScheduleOutcome::Usage(crate::i18n::text(SCHEDULE_USAGE).to_owned())
 }
 
 /// One prompt waiting for its deadline.
@@ -4898,8 +4924,8 @@ mod tests {
     fn schedule_argument_schedules_lists_and_cancels() -> Result<()> {
         let rt = crate::runtime()?;
         let handle = rt.handle().clone();
-        let run = |target: &mut Schedule, argument: &str| schedule(target, &handle, argument);
-        let mut schedule = Schedule::new();
+        let run = |target: &mut Schedule, argument: &str| schedule(target, &handle, argument).text().to_owned();
+        let mut armed = Schedule::new();
         for argument in [
             "",
             "30",
@@ -4915,27 +4941,43 @@ mod tests {
             "abc x",
             "5    ",
         ] {
-            assert_eq!(run(&mut schedule, argument), SCHEDULE_USAGE, "{argument:?}");
+            assert_eq!(run(&mut armed, argument), SCHEDULE_USAGE, "{argument:?}");
         }
-        assert_eq!(run(&mut schedule, "list"), "暂无定时任务");
-        assert_eq!(run(&mut schedule, "cancel 1"), "没有定时任务 #1");
+        assert_eq!(run(&mut armed, "list"), "暂无定时任务");
+        assert_eq!(run(&mut armed, "cancel 1"), "没有定时任务 #1");
         assert_eq!(
-            run(&mut schedule, "2m 你好"),
+            run(&mut armed, "2m 你好"),
             "已安排 #1：2 分钟后发送 你好"
         );
         assert_eq!(
-            run(&mut schedule, " 30   再见 "),
+            run(&mut armed, " 30   再见 "),
             "已安排 #2：30 秒后发送 再见"
         );
-        let listed = run(&mut schedule, "list");
+        let listed = run(&mut armed, "list");
         assert!(
             listed.starts_with("定时任务：\n#2 · 剩余 30 秒 · 再见\n#1 · 剩余 120 秒 · 你好"),
             "{listed}"
         );
-        assert_eq!(run(&mut schedule, "cancel 1"), "已取消 #1");
-        assert_eq!(run(&mut schedule, "cancel 1"), "没有定时任务 #1");
-        assert!(run(&mut schedule, "list").starts_with("定时任务：\n#2 · 剩余 30 秒 · 再见"));
-        assert_eq!(run(&mut schedule, "60 x"), "已安排 #3：1 分钟后发送 x");
+        assert_eq!(run(&mut armed, "cancel 1"), "已取消 #1");
+        assert_eq!(run(&mut armed, "cancel 1"), "没有定时任务 #1");
+        assert!(run(&mut armed, "list").starts_with("定时任务：\n#2 · 剩余 30 秒 · 再见"));
+        assert_eq!(run(&mut armed, "60 x"), "已安排 #3：1 分钟后发送 x");
+        // Typed IDs are independent of localized confirmation text.
+        let mut typed = Schedule::new();
+        assert_eq!(
+            schedule(&mut typed, &handle, "5 y"),
+            ScheduleOutcome::Added { id: 1, text: "已安排 #1：5 秒后发送 y".to_owned() }
+        );
+        assert_eq!(
+            schedule(&mut typed, &handle, "cancel 1"),
+            ScheduleOutcome::Cancelled { id: 1, text: "已取消 #1".to_owned() }
+        );
+        assert_eq!(
+            schedule(&mut typed, &handle, "cancel 1"),
+            ScheduleOutcome::Missing { id: 1, text: "没有定时任务 #1".to_owned() }
+        );
+        assert!(matches!(schedule(&mut typed, &handle, "list"), ScheduleOutcome::Listed(_)));
+        assert!(matches!(schedule(&mut typed, &handle, ""), ScheduleOutcome::Usage(_)));
         Ok(())
     }
 }

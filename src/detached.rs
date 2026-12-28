@@ -348,6 +348,30 @@ fn leader_start(pid: i32) -> Result<u64> {
     stat_start(&std::fs::read(format!("{path}/stat"))?, pid).ok_or_else(|| "invalid run leader".into())
 }
 
+/// Signals exactly the process bound to the pidfd after re-reading its identity,
+/// so PID reuse between a check and the signal cannot redirect cancellation.
+#[cfg(target_os = "linux")]
+fn signal_leader(pid: i32, start: u64, signal: i32) -> Result<()> {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let raw = Pid::from_raw(pid).ok_or("invalid run leader")?;
+    let pidfd = pidfd_open(raw, PidfdFlags::empty()).map_err(io::Error::from)?;
+    if pid == std::process::id() as i32 || leader_start(pid)? != start {
+        return Err("run identity changed".into());
+    }
+    let signal = match signal {
+        libc::SIGTERM => Signal::TERM,
+        libc::SIGKILL => Signal::KILL,
+        _ => return Err("invalid signal".into()),
+    };
+    pidfd_send_signal(&pidfd, signal).map_err(io::Error::from)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_leader(_pid: i32, _start: u64, _signal: i32) -> Result<()> {
+    Err("pidfd-bound cancellation unsupported on this platform".into())
+}
+
 pub fn cancel(id: &str) -> Result<()> {
     let status = cancel_at(&platform::data_root()?, id)?;
     println!("{}", json!({"run_id":id,"status":status}));
@@ -369,16 +393,12 @@ fn cancel_at(root: &Path, id: &str) -> Result<&'static str> {
     let start = record["starttime"].as_u64().ok_or("missing run start time")?;
     let audit = private_dir(&platform::open_absolute_dir(root)?, "execution-audit", true)?;
     for (signal, seconds) in [(libc::SIGTERM, 3), (libc::SIGKILL, 2)] {
-        let identity = leader_start(pid);
         if ended(&lock)? {
             if signal == libc::SIGTERM { return Ok("already_ended"); }
             break;
         }
-        if identity? != start || pid == std::process::id() as i32 { return Err("run identity changed".into()); }
-        // SAFETY: pid is a validated positive session and group leader greater than one.
-        if unsafe { libc::kill(-pid, signal) } != 0 {
-            let error = io::Error::last_os_error();
-            if !ended(&lock)? { return Err(error.into()); }
+        if let Err(error) = signal_leader(pid, start, signal) {
+            if !ended(&lock)? { return Err(error); }
             break;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
@@ -540,6 +560,30 @@ mod tests {
     }
 
     #[test]
+    fn pidfd_cancellation_rejects_identity_mismatch_and_invalid_signals_before_sending() -> Result<()> {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10").stdin(Stdio::null());
+        #[cfg(target_os = "linux")]
+        // SAFETY: setsid is async-signal-safe.
+        unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
+        let mut child = cmd.spawn()?;
+        let pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        {
+            let start = leader_start(pid)?;
+            assert!(signal_leader(pid, start + 1, libc::SIGTERM).unwrap_err().to_string().contains("identity changed"));
+            assert!(signal_leader(pid, start, 99).is_err());
+            assert!(signal_leader(std::process::id() as i32, start, libc::SIGTERM).is_err());
+            assert!(child.try_wait()?.is_none(), "failed checks must not signal the child");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(signal_leader(pid, 1, libc::SIGTERM).unwrap_err().to_string().contains("unsupported"));
+        child.kill()?;
+        child.wait()?;
+        Ok(())
+    }
+
+    #[test]
     fn cancel_rejects_reuse_then_stops_own_session() -> Result<()> {
         use std::os::unix::process::ExitStatusExt;
         let (root, dir) = root("cancel");
@@ -655,6 +699,58 @@ mod tests {
         // SAFETY: `fd` is open.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn real_worker_launch_running_follow_ended_and_failed() -> Result<()> {
+        let (root, dir) = root("worker");
+        let events_path = root.join("runs").join(format!("{ID}.jsonl"));
+        dir.create_exclusive(format!("{ID}.jsonl"))?;
+        let mut lock = dir.create_exclusive(format!("{ID}.lock"))?;
+        lock.try_lock()?;
+        lock.write_all(json!({"pid":0,"started_at":7}).to_string().as_bytes())?;
+        let quoted = events_path.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "sleep 0.4; printf '%s' '{RESULT}' >> '{quoted}'; sleep 0.4; printf '%s' '{END}' >> '{quoted}'"
+        );
+        let mut child = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::from(lock.try_clone()?))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(lock);
+        // The process holds the lock, so launch is observable as running before the first event.
+        assert_eq!(list_at(&root)?, json!([{"run_id":ID,"status":"running","started_at":7}]));
+        let mut followed = Vec::new();
+        follow_run(&root, ID, &mut followed)?;
+        assert_eq!(followed, format!("{RESULT}{END}").as_bytes());
+        assert!(child.wait()?.success());
+        assert_eq!(list_at(&root)?, json!([{"run_id":ID,"status":"ended","started_at":7}]));
+
+        // A real failed worker is surfaced as a failed follow, not a success.
+        let bad = "ffffffffffffffffffffffffffffffff";
+        let bad_path = root.join("runs").join(format!("{bad}.jsonl"));
+        dir.create_exclusive(format!("{bad}.jsonl"))?;
+        let lock = dir.create_exclusive(format!("{bad}.lock"))?;
+        lock.try_lock()?;
+        let quoted = bad_path.to_string_lossy().replace('\'', "'\\''");
+        let error = "{\"type\":\"error\",\"ok\":false}\n";
+        let script = format!("printf '%s' '{error}' >> '{quoted}'; exit 3");
+        let mut child = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::from(lock.try_clone()?))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(lock);
+        let mut out = Vec::new();
+        assert!(follow_run(&root, bad, &mut out).is_err());
+        assert!(String::from_utf8_lossy(&out).contains("error"));
+        assert!(!child.wait()?.success());
+        assert_eq!(follow_run(&root, "not-a-run-id", &mut Vec::new()).unwrap_err().to_string(), "invalid run id");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

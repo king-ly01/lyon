@@ -49,15 +49,20 @@ pub(crate) struct Wakeup {
     /// A periodic wakeup re-arms itself by this many milliseconds after firing.
     pub every_ms: Option<u64>,
     pub enabled: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub reason: String,
 }
 
 /// The committed state of one session's mailbox.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Mailbox {
+    pub session: String,
+    pub workspace: String,
     pub next: u64,
     pub messages: Vec<Message>,
     pub wakeups: Vec<Wakeup>,
+    pub closed: Vec<String>,
 }
 
 impl Mailbox {
@@ -97,6 +102,12 @@ impl Mailbox {
     pub(crate) fn send(&mut self, from: &str, to: &str, body: &str, message_id: Option<&str>) -> Result<Sent> {
         if !valid_peer(from) || !valid_peer(to) {
             return Err(NOT_A_PEER.into());
+        }
+        if from != PARENT && self.closed.iter().any(|p| p == from) {
+            return Err("peer session has ended; mailbox is read-only after exit".into());
+        }
+        if to != PARENT && self.closed.iter().any(|p| p == to) {
+            return Err("recipient peer has exited; delivery rejected".into());
         }
         if from == to {
             return Err("a peer cannot send a message to itself".into());
@@ -185,11 +196,14 @@ impl Mailbox {
         if !valid_peer(peer) {
             return Err(NOT_A_PEER.into());
         }
+        if peer != PARENT && self.closed.iter().any(|p| p == peer) {
+            return Err("peer session has ended; mailbox is read-only after exit".into());
+        }
         if every_ms.is_some_and(|e| e < 1_000) {
             return Err("every_ms must be at least 1000".into());
         }
-        if reason.len() > 512 {
-            return Err("wakeup reason must be at most 512 bytes".into());
+        if reason.len() > 512 || reason.contains('\0') {
+            return Err("wakeup reason must be at most 512 bytes without NUL".into());
         }
         let enabled = self.wakeups.iter().filter(|w| w.peer == peer && w.enabled).count();
         if enabled >= MAX_WAKEUPS_PER_PEER {
@@ -199,6 +213,12 @@ impl Mailbox {
             return Err(format!("the mailbox holds {MAX_WAKEUPS} enabled wakeups; cancel some before scheduling more").into());
         }
         self.prune(u64::MAX);
+        while self.wakeups.len() >= MAX_WAKEUPS {
+            let Some(index) = self.wakeups.iter().position(|w| !w.enabled) else {
+                return Err(format!("the mailbox holds {MAX_WAKEUPS} wakeups; cancel some before scheduling more").into());
+            };
+            self.wakeups.remove(index);
+        }
         self.next = self.next.checked_add(1).ok_or("mailbox sequence exhausted")?;
         let id = format!("w-{}", self.next);
         self.wakeups.push(Wakeup {
@@ -207,6 +227,7 @@ impl Mailbox {
             at_ms,
             every_ms,
             enabled: true,
+            cancelled: false,
             reason: reason.to_owned(),
         });
         Ok(id)
@@ -214,10 +235,12 @@ impl Mailbox {
 
     /// Cancels one wakeup by ID; `false` when no enabled wakeup of `peer` has that ID.
     pub(crate) fn cancel(&mut self, peer: &str, id: &str) -> bool {
-        match self.wakeups.iter_mut().find(|w| w.id == id && w.peer == peer && w.enabled) {
+        match self.wakeups.iter_mut().find(|w| w.id == id && w.peer == peer && !w.cancelled) {
             Some(wakeup) => {
+                let was_enabled = wakeup.enabled;
                 wakeup.enabled = false;
-                true
+                wakeup.cancelled = true;
+                was_enabled
             }
             None => false,
         }
@@ -228,9 +251,12 @@ impl Mailbox {
     pub(crate) fn cancel_all(&mut self, peer: &str) -> usize {
         let mut stopped = 0;
         for wakeup in &mut self.wakeups {
-            if wakeup.peer == peer && wakeup.enabled {
+            if wakeup.peer == peer && !wakeup.cancelled {
+                if wakeup.enabled {
+                    stopped += 1;
+                }
                 wakeup.enabled = false;
-                stopped += 1;
+                wakeup.cancelled = true;
             }
         }
         stopped
@@ -243,20 +269,23 @@ impl Mailbox {
     /// one peer reading never consumes another's wakeup.
     pub(crate) fn due(&mut self, peer: &str, now_ms: u64) -> Vec<Wakeup> {
         let mut fired = Vec::new();
+        if peer != PARENT && self.closed.iter().any(|p| p == peer) {
+            return fired;
+        }
         for wakeup in &mut self.wakeups {
-            if !wakeup.enabled || wakeup.peer != peer || wakeup.at_ms > now_ms {
+            if !wakeup.enabled || wakeup.cancelled || wakeup.peer != peer || wakeup.at_ms > now_ms {
                 continue;
             }
             fired.push(wakeup.clone());
             match wakeup.every_ms {
-                Some(every) => {
+                Some(every) if every > 0 => {
                     // Catch up in whole periods so a late wake re-arms past `now` on the
                     // original grid instead of drifting into the past.
                     let elapsed = now_ms - wakeup.at_ms;
                     let periods = (elapsed / every) + 1;
                     wakeup.at_ms = wakeup.at_ms.saturating_add(periods.saturating_mul(every));
                 }
-                None => wakeup.enabled = false,
+                _ => wakeup.enabled = false,
             }
         }
         fired
@@ -281,55 +310,102 @@ impl Mailbox {
     fn to_json(&self) -> Value {
         json!({
             "version": VERSION,
+            "session": self.session,
+            "workspace": self.workspace,
             "next": self.next,
             "messages": self.messages.iter().map(|m| json!({
                 "id": m.id, "from": m.from, "to": m.to, "body": m.body, "at_ms": m.at_ms, "delivered": m.delivered,
             })).collect::<Vec<_>>(),
             "wakeups": self.wakeups.iter().map(|w| json!({
-                "id": w.id, "peer": w.peer, "at_ms": w.at_ms, "every_ms": w.every_ms, "enabled": w.enabled, "reason": w.reason,
+                "id": w.id, "peer": w.peer, "at_ms": w.at_ms, "every_ms": w.every_ms, "enabled": w.enabled,
+                "cancelled": w.cancelled, "reason": w.reason,
             })).collect::<Vec<_>>(),
+            "closed": self.closed,
         })
     }
 
-    fn from_json(value: &Value) -> Option<Mailbox> {
+    fn from_json(value: &Value, session: &str, workspace: &str) -> Result<Mailbox> {
         if value["version"].as_u64() != Some(VERSION) {
-            return None;
+            return Err("unsupported mailbox version; refusing to reset".into());
         }
-        let mut next = value["next"].as_u64()?;
+        if value["session"].as_str() != Some(session) || value["workspace"].as_str() != Some(workspace) {
+            return Err("mailbox identity does not match this session/workspace".into());
+        }
+        let mut next = value["next"].as_u64().ok_or("malformed mailbox sequence")?;
         let mut messages = Vec::new();
-        for item in value["messages"].as_array()? {
+        let mut ids = std::collections::BTreeSet::new();
+        for item in value["messages"].as_array().ok_or("malformed mailbox messages")? {
             let (Some(id), Some(from), Some(to), Some(body)) = (
                 item["id"].as_str(),
                 item["from"].as_str(),
                 item["to"].as_str(),
                 item["body"].as_str(),
             ) else {
-                continue;
+                return Err("malformed stored message".into());
             };
+            if !valid_message_id(id) || !ids.insert(id.to_owned()) || !valid_peer(from) || !valid_peer(to)
+                || from == to || !valid_body(body)
+            {
+                return Err("invalid stored message".into());
+            }
             next = next.max(id.strip_prefix("m-").and_then(|n| n.parse().ok()).unwrap_or(0));
             messages.push(Message {
                 id: id.to_owned(),
                 from: from.to_owned(),
                 to: to.to_owned(),
                 body: body.to_owned(),
-                at_ms: item["at_ms"].as_u64().unwrap_or(0),
-                delivered: item["delivered"].as_bool().unwrap_or(false),
+                at_ms: item["at_ms"].as_u64().ok_or("malformed message timestamp")?,
+                delivered: item["delivered"].as_bool().ok_or("malformed message delivery state")?,
             });
         }
+        if messages.len() > MAX_MESSAGES {
+            return Err("mailbox holds too many messages".into());
+        }
         let mut wakeups = Vec::new();
-        for item in value["wakeups"].as_array()? {
-            let (Some(id), Some(peer)) = (item["id"].as_str(), item["peer"].as_str()) else { continue };
+        let mut wake_ids = std::collections::BTreeSet::new();
+        for item in value["wakeups"].as_array().ok_or("malformed mailbox wakeups")? {
+            let (Some(id), Some(peer)) = (item["id"].as_str(), item["peer"].as_str()) else {
+                return Err("malformed stored wakeup".into());
+            };
+            let every = match &item["every_ms"] {
+                Value::Null => None,
+                Value::Number(n) => Some(n.as_u64().filter(|e| *e >= 1_000).ok_or("invalid stored wakeup every_ms")?),
+                _ => return Err("invalid stored wakeup every_ms".into()),
+            };
+            let enabled = item["enabled"].as_bool().ok_or("malformed wakeup enabled state")?;
+            let cancelled = item["cancelled"].as_bool().ok_or("malformed wakeup cancellation state")?;
+            if !valid_message_id(id) || !wake_ids.insert(id.to_owned()) || !valid_peer(peer)
+                || enabled && cancelled
+                || item["reason"].as_str().map_or(true, |r| r.len() > 512 || r.contains('\0'))
+            {
+                return Err("invalid stored wakeup".into());
+            }
             next = next.max(id.strip_prefix("w-").and_then(|n| n.parse().ok()).unwrap_or(0));
             wakeups.push(Wakeup {
                 id: id.to_owned(),
                 peer: peer.to_owned(),
-                at_ms: item["at_ms"].as_u64().unwrap_or(0),
-                every_ms: item["every_ms"].as_u64(),
-                enabled: item["enabled"].as_bool().unwrap_or(false),
-                reason: item["reason"].as_str().unwrap_or_default().to_owned(),
+                at_ms: item["at_ms"].as_u64().ok_or("malformed wakeup timestamp")?,
+                every_ms: every,
+                enabled,
+                cancelled,
+                reason: item["reason"].as_str().ok_or("malformed wakeup reason")?.to_owned(),
             });
         }
-        Some(Mailbox { next, messages, wakeups })
+        if wakeups.len() > MAX_WAKEUPS {
+            return Err("mailbox holds too many wakeups".into());
+        }
+        let mut closed = Vec::new();
+        for peer in value["closed"].as_array().ok_or("malformed closed-peer list")? {
+            let peer = peer.as_str().ok_or("malformed closed-peer list")?;
+            if !valid_peer(peer) || closed.iter().any(|p| p == peer) {
+                return Err("malformed closed-peer list".into());
+            }
+            closed.push(peer.to_owned());
+        }
+        if closed.len() > MAX_MESSAGES {
+            return Err("malformed closed-peer list".into());
+        }
+        Ok(Mailbox { session: session.to_owned(), workspace: workspace.to_owned(), next, messages, wakeups, closed })
     }
 }
 
@@ -340,6 +416,8 @@ pub(crate) const PARENT: &str = "parent";
 /// user, written atomically under an exclusive lock on the session directory.
 pub(crate) struct Store {
     dir: platform::Dir,
+    session: String,
+    workspace: String,
 }
 
 impl Store {
@@ -367,6 +445,18 @@ impl Store {
 
     /// Opens (creating if needed) the session's mailbox directory.
     pub(crate) fn open(store: &Path, session: &str) -> Result<Store> {
+        let workspace = store
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve mailbox workspace: {error}"))?
+            .to_string_lossy()
+            .into_owned();
+        Self::open_in(store, session, &workspace)
+    }
+
+    pub(crate) fn open_in(store: &Path, session: &str, workspace: &str) -> Result<Store> {
+        if workspace.is_empty() {
+            return Err("mailbox workspace binding is empty".into());
+        }
         let dir = Self::session_dir(store, session, true)?.ok_or("missing mailbox directory")?;
         #[cfg(unix)]
         {
@@ -376,7 +466,7 @@ impl Store {
                 return Err("mailbox directory must be private to the current user".into());
             }
         }
-        Ok(Store { dir })
+        Ok(Store { dir, session: session.to_owned(), workspace: workspace.to_owned() })
     }
 
     /// Runs `edit` under the exclusive session lock and commits the result atomically;
@@ -389,6 +479,11 @@ impl Store {
         let _guard = self.dir.lock()?;
         let mut mailbox = self.load()?;
         let value = edit(&mut mailbox)?;
+        self.write_mailbox(&mut mailbox)?;
+        Ok(value)
+    }
+
+    fn write_mailbox(&self, mailbox: &mut Mailbox) -> Result<()> {
         let mut bytes = serde_json::to_vec(&mailbox.to_json())?;
         if bytes.len() as u64 > MAX_FILE {
             let (delivered, disabled) = mailbox.prune(MAX_FILE);
@@ -403,12 +498,46 @@ impl Store {
         }
         self.dir.write("mailbox.json", &bytes, private_mode())?;
         self.dir.sync_all()?;
-        Ok(value)
+        Ok(())
+    }
+
+    /// Polls, revalidates, and dispatches due wakeups while the mailbox
+    /// transaction lock is still held, so cancellation, close, or identity changes
+    /// cannot slip between the final check and `on_fire`.
+    fn dispatch(&self, now_ms: u64, mut on_fire: impl FnMut(Vec<(String, Vec<Wakeup>)>)) -> Result<()> {
+        let _guard = self.dir.lock()?;
+        let mut mailbox = self.load()?;
+        let fired = poll_mailbox(&mut mailbox, now_ms);
+        let verified = revalidate_mailbox(&mailbox, fired, now_ms);
+        self.write_mailbox(&mut mailbox)?;
+        if !verified.is_empty() {
+            on_fire(verified);
+        }
+        Ok(())
+    }
+
+    /// Rechecks the acting peer's terminal state under the same transaction lock as the
+    /// mutation, so a concurrent `close_peer` cannot race a send or wakeup change.
+    pub(crate) fn update_open<T>(
+        &self,
+        peer: &str,
+        edit: impl FnOnce(&mut Mailbox) -> Result<T>,
+    ) -> Result<T> {
+        self.update(|mailbox| {
+            if peer != PARENT && mailbox.closed.iter().any(|p| p == peer) {
+                return Err("peer session has ended; mailbox is read-only after exit".into());
+            }
+            edit(mailbox)
+        })
     }
 
     fn load(&self) -> Result<Mailbox> {
         let Some((file, _)) = self.dir.open_file("mailbox.json")? else {
-            return Ok(Mailbox::default());
+            return Ok(Mailbox {
+                session: self.session.clone(),
+                workspace: self.workspace.clone(),
+                ..Mailbox::default()
+            });
         };
         #[cfg(unix)]
         {
@@ -423,13 +552,44 @@ impl Store {
         if bytes.len() as u64 > MAX_FILE {
             return Err("mailbox file too large".into());
         }
-        Mailbox::from_json(&serde_json::from_slice(&bytes)?).ok_or_else(|| "unsupported mailbox version; refusing to reset".into())
+        Mailbox::from_json(&serde_json::from_slice(&bytes)?, &self.session, &self.workspace)
     }
 
     /// A consistent read (the lock is taken so a writer is never read half-way).
     pub(crate) fn read(&self) -> Result<Mailbox> {
         let _guard = self.dir.lock()?;
         self.load()
+    }
+
+    /// Marks a peer terminal: cancels its wakeups, drops undelivered messages
+    /// addressed to it, and records the exit so later sends/reads are refused.
+    /// Messages the peer already sent to others stay deliverable.
+    pub(crate) fn close_peer(&self, peer: &str) -> Result<usize> {
+        if !valid_peer(peer) {
+            return Err("invalid peer".into());
+        }
+        self.update(|mailbox| {
+            let before = mailbox.messages.len();
+            mailbox.messages.retain(|m| m.to != peer);
+            let after_messages = mailbox.messages.len();
+            mailbox.messages.truncate(MAX_MESSAGES);
+            let removed = before.saturating_sub(after_messages)
+                + after_messages.saturating_sub(mailbox.messages.len());
+            let wakes = mailbox.wakeups.len();
+            mailbox.wakeups.retain(|w| w.peer != peer);
+            if !mailbox.closed.iter().any(|p| p == peer) {
+                if mailbox.closed.len() >= MAX_MESSAGES {
+                    mailbox.closed.remove(0);
+                }
+                mailbox.closed.push(peer.to_owned());
+            }
+            Ok(removed + wakes.saturating_sub(mailbox.wakeups.len()))
+        })
+    }
+
+    pub(crate) fn is_closed(&self, peer: &str) -> Result<bool> {
+        let _guard = self.dir.lock()?;
+        Ok(self.load()?.closed.iter().any(|p| p == peer))
     }
 }
 
@@ -452,19 +612,25 @@ impl WakeupDispatcher {
 
     /// Fires every wakeup due at `now_ms`, for all peers, one batch per peer.
     pub(crate) fn poll(&self, now_ms: u64) -> Result<Vec<(String, Vec<Wakeup>)>> {
-        if self.store.read()?.wakeups.iter().all(|wakeup| !wakeup.enabled || wakeup.at_ms > now_ms) {
+        if self.store.read()?.wakeups.iter().all(|wakeup| {
+            !wakeup.enabled || wakeup.cancelled || wakeup.at_ms > now_ms
+        }) {
             return Ok(Vec::new());
         }
-        self.store.update(|mailbox| {
-            let mut fired = Vec::new();
-            for peer in mailbox.peers() {
-                let due = mailbox.due(&peer, now_ms);
-                if !due.is_empty() {
-                    fired.push((peer, due));
-                }
-            }
-            Ok(fired)
-        })
+        self.store.update(|mailbox| Ok(poll_mailbox(mailbox, now_ms)))
+    }
+
+    /// Revalidates a polled batch against the committed session/workspace, peer
+    /// liveness, cancellation markers, and deadlines immediately before dispatch.
+    pub(crate) fn revalidate(&self, fired: Vec<(String, Vec<Wakeup>)>, now_ms: u64) -> Result<Vec<(String, Vec<Wakeup>)>> {
+        if fired.is_empty() {
+            return Ok(fired);
+        }
+        let mailbox = self.store.read()?;
+        if mailbox.session != self.store.session || mailbox.workspace != self.store.workspace {
+            return Ok(Vec::new());
+        }
+        Ok(revalidate_mailbox(&mailbox, fired, now_ms))
     }
 
     /// Runs [`WakeupDispatcher::poll`] every tick until `stop` turns true, passing
@@ -480,15 +646,58 @@ impl WakeupDispatcher {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    let fired = self.poll(now_ms())?;
-                    if !fired.is_empty() {
-                        on_fire(fired);
-                    }
+                    let now = now_ms();
+                    self.store.dispatch(now, &mut on_fire)?;
                 }
                 _ = stop.wait_for(|value| *value) => return Ok(()),
             }
         }
     }
+}
+
+fn poll_mailbox(mailbox: &mut Mailbox, now_ms: u64) -> Vec<(String, Vec<Wakeup>)> {
+    let mut fired = Vec::new();
+    for peer in mailbox.peers() {
+        let due = mailbox.due(&peer, now_ms);
+        if !due.is_empty() {
+            fired.push((peer, due));
+        }
+    }
+    fired
+}
+
+/// Final check against committed state: each polled wakeup must still belong to
+/// the same live peer, be due, uncancelled, and in the exact post-poll state
+/// (periodic re-armed strictly past `now`; one-shot spent at its polled deadline).
+fn revalidate_mailbox(mailbox: &Mailbox, fired: Vec<(String, Vec<Wakeup>)>, now_ms: u64) -> Vec<(String, Vec<Wakeup>)> {
+    let mut verified = Vec::new();
+    for (peer, wakeups) in fired {
+        if mailbox.closed.iter().any(|p| p == &peer) {
+            continue;
+        }
+        let keep: Vec<Wakeup> = wakeups
+            .into_iter()
+            .filter(|batch| {
+                if batch.at_ms > now_ms || batch.peer != peer {
+                    return false;
+                }
+                let Some(current) = mailbox.wakeups.iter().find(|w| w.id == batch.id && w.peer == peer) else {
+                    return false;
+                };
+                if current.cancelled || current.every_ms != batch.every_ms {
+                    return false;
+                }
+                match current.every_ms {
+                    Some(_) => current.enabled && current.at_ms > now_ms && current.at_ms > batch.at_ms,
+                    None => !current.enabled && current.at_ms == batch.at_ms,
+                }
+            })
+            .collect();
+        if !keep.is_empty() {
+            verified.push((peer, keep));
+        }
+    }
+    verified
 }
 
 #[cfg(unix)]
@@ -735,6 +944,170 @@ mod tests {
     }
 
     #[test]
+    fn agy_gap07_close_peer_cleans_terminal_state_and_refuses_invalid_peer() {
+        let store = temp_store("close");
+        let s = Store::open(&store, "s1").unwrap();
+        s.update(|b| {
+            b.send(PARENT, "sub-1", "inspect", Some("job-1")).map(|_| ())?;
+            b.send("sub-1", PARENT, "finding", Some("reply-1")).map(|_| ())?;
+            b.send(PARENT, "sub-2", "keep", Some("other-1")).map(|_| ())?;
+            b.schedule("sub-1", 1_000, None, "child wake").map(|_| ())?;
+            b.schedule(PARENT, 2_000, None, "parent wake").map(|_| ())
+        }).unwrap();
+        assert_eq!(s.close_peer("sub-1").unwrap(), 2);
+        assert!(s.is_closed("sub-1").unwrap());
+        assert!(!s.is_closed("sub-2").unwrap());
+        assert!(s.close_peer("../escape").is_err());
+        assert!(s.close_peer("bad peer").is_err());
+        let reloaded = Store::open(&store, "s1").unwrap().read().unwrap();
+        assert!(reloaded.messages.iter().all(|m| m.to != "sub-1"), "queued child mail dropped");
+        assert_eq!(reloaded.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["reply-1", "other-1"]);
+        assert!(reloaded.wakeups.iter().all(|w| w.peer != "sub-1"), "child wakeups cancelled");
+        let parent_wakes = reloaded.wakeups.iter().filter(|w| w.peer == PARENT && w.enabled).count();
+        assert_eq!(parent_wakes, 1, "parent wake untouched");
+        assert_eq!(reloaded.wakeups.iter().filter(|w| w.enabled).count(), 1);
+        assert!(reloaded.wakeups.iter().filter(|w| w.peer == "sub-1").all(|w| !w.enabled), "no stale child wake");
+        // Repeating close is harmless and keeps the terminal marker durable.
+        assert_eq!(s.close_peer("sub-1").unwrap(), 0);
+        assert!(Store::open(&store, "s1").unwrap().is_closed("sub-1").unwrap());
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn mailbox_identity_rejects_cross_session_and_workspace_transplants() {
+        let store = temp_store("identity");
+        let a = Store::open_in(&store, "s1", "/workspace/a").unwrap();
+        a.update(|b| b.schedule(PARENT, 1_000, None, "a").map(|_| ())).unwrap();
+        let wrong_workspace = Store::open_in(&store, "s1", "/workspace/b").unwrap();
+        assert!(wrong_workspace.read().unwrap_err().to_string().contains("identity"));
+        let right = Store::open_in(&store, "s1", "/workspace/a").unwrap();
+        assert!(right.read().is_ok());
+        std::fs::copy(path_for(&store, "s1").unwrap(), {
+            let path = path_for(&store, "s2").unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        })
+        .unwrap();
+        let other_session = Store::open_in(&store, "s2", "/workspace/a").unwrap();
+        assert!(other_session.read().unwrap_err().to_string().contains("identity"));
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn mailbox_rejects_invalid_wakeup_periods_and_corrupt_stored_periods() {
+        let store = temp_store("period");
+        let s = Store::open(&store, "s1").unwrap();
+        assert!(s.update(|b| b.schedule(PARENT, 1_000, Some(0), "zero").map(|_| ())).is_err());
+        assert!(s.update(|b| b.schedule(PARENT, 1_000, Some(999), "fast").map(|_| ())).is_err());
+        assert!(s.update(|b| b.schedule(PARENT, 1_000, Some(1_000), "ok").map(|_| ())).is_ok());
+        for bad in ["0", "999", "\"1000\""] {
+            let path = path_for(&store, "s1").unwrap();
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            value["wakeups"][0]["every_ms"] = serde_json::from_str(bad).unwrap();
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(s.read().is_err(), "stored every_ms {bad} must be rejected");
+            bytes.clear();
+        }
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn mailbox_rejects_malformed_stored_cancellation_flags() {
+        let store = temp_store("cancelled");
+        let s = Store::open(&store, "s1").unwrap();
+        s.update(|b| b.schedule(PARENT, 1_000, None, "armed").map(|_| ())).unwrap();
+        for bad in ["1", "\"false\"", "null"] {
+            let path = path_for(&store, "s1").unwrap();
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            value["wakeups"][0]["cancelled"] = serde_json::from_str(bad).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(s.read().is_err(), "stored cancelled {bad} must be rejected");
+        }
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn mailbox_prunes_cancelled_wakeups_before_accepting_the_64th_replacement() {
+        let store = temp_store("wakeup-boundary");
+        let s = Store::open(&store, "s1").unwrap();
+        s.update(|b| {
+            for n in 0..MAX_WAKEUPS {
+                let peer = format!("sub-{}", n / MAX_WAKEUPS_PER_PEER + 1);
+                b.schedule(&peer, 1_000 + n as u64, None, "armed")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let first = s.read().unwrap().wakeups[0].id.clone();
+        s.update(|b| {
+            assert!(b.cancel("sub-1", &first));
+            Ok(())
+        })
+        .unwrap();
+        s.update(|b| b.schedule("sub-1", 2_000, None, "replacement").map(|_| ())).unwrap();
+        assert!(s.update(|b| b.schedule("sub-99", 2_000, None, "overflow").map(|_| ())).is_err());
+        let reloaded = s.read().unwrap();
+        assert_eq!(reloaded.wakeups.len(), MAX_WAKEUPS);
+        assert!(reloaded.wakeups.iter().all(|w| w.enabled && !w.cancelled));
+        assert!(reloaded.wakeups.iter().all(|w| w.id != first));
+        assert!(reloaded.wakeups.iter().any(|w| w.reason == "replacement"));
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
+    fn mailbox_close_is_atomic_and_revalidates_cancelled_or_unarmed_wakeups() {
+        let store = temp_store("revalidate");
+        let s = Store::open(&store, "s1").unwrap();
+        s.update(|b| {
+            b.schedule("sub-1", 1_000, None, "due").map(|_| ())?;
+            b.schedule("sub-2", 1_000, Some(1_000), "periodic").map(|_| ())
+        })
+        .unwrap();
+        let dispatcher = WakeupDispatcher::new(Store::open(&store, "s1").unwrap(), 10);
+        let polled = dispatcher.poll(1_000).unwrap();
+        assert_eq!(polled.len(), 2);
+        // Cancellation after poll but before the final check suppresses delivery.
+        s.update(|b| {
+            for (peer, wakeups) in &polled {
+                for wakeup in wakeups {
+                    let _ = b.cancel(peer, &wakeup.id);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(dispatcher.revalidate(polled, 1_000).unwrap().is_empty());
+        s.update(|b| b.schedule("sub-1", 2_000, None, "closed").map(|_| ())).unwrap();
+        s.close_peer("sub-1").unwrap();
+        let before = s.read().unwrap();
+        let err = s
+            .update_open("sub-1", |b| b.send("sub-1", PARENT, "late", None).map(|_| ()))
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+        let after = s.read().unwrap();
+        assert_eq!(after.messages.len(), before.messages.len());
+        assert!(after.wakeups.iter().all(|w| w.peer != "sub-1"));
+        let mut fired = Vec::new();
+        s.dispatch(3_000, |batches| fired.extend(batches)).unwrap();
+        assert!(fired.is_empty());
+        let wrong = Store::open_in(&store, "s1", "/elsewhere").unwrap();
+        let wrong = WakeupDispatcher::new(wrong, 10);
+        assert!(wrong.revalidate(vec![("parent".into(), vec![])], 3_000).is_err());
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
     fn agy_gap07_concurrent_writers_serialize_without_loss() {
         let store = temp_store("concurrent");
         let a = Store::open(&store, "c").unwrap();
@@ -787,8 +1160,8 @@ mod tests {
         box_.send(PARENT, "sub-1", "hi", None).unwrap();
         box_.schedule("sub-1", 1, None, "r").unwrap();
         let json = box_.to_json();
-        assert_eq!(Mailbox::from_json(&json), Some(box_.clone()));
-        assert!(Mailbox::from_json(&json!({"version": 99})).is_none(), "an unknown version is refused, never reset");
+        assert_eq!(Mailbox::from_json(&json, "", "").unwrap(), box_);
+        assert!(Mailbox::from_json(&json!({"version": 99}), "", "").is_err(), "an unknown version is refused, never reset");
         assert_eq!(box_.peers(), ["parent", "sub-1"], "the parent is listed for a child reader");
     }
 

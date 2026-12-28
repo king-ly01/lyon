@@ -784,8 +784,13 @@ fn is_mailbox_action(action: &str) -> bool {
     matches!(action, "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup")
 }
 
+fn is_semantic_grep(name: &str, args: &str) -> bool {
+    name == "grep_search" && Call::parse(args).args["semantic"] == true
+}
+
 /// Read-only tools blocked by the 75% no-write gate.
 fn is_read_only_tool(name: &str, args: &str) -> bool {
+    if is_semantic_grep(name, args) { return false; }
     if name == "manage_task" && Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) { return true; }
     if matches!(name, "read_tasks" | "recall_memory" | "web_fetch" | "web_search") {
         return true;
@@ -1862,6 +1867,36 @@ impl Drop for RunningAgent<'_> {
     }
 }
 
+/// The model, effort and client selected together at a request boundary.
+#[derive(Clone)]
+struct RequestSnapshot {
+    model: Model,
+    effort: crate::Effort,
+    explicit_off: bool,
+}
+
+impl RequestSnapshot {
+    fn capture(mut model: Model, effort: crate::Effort, explicit_off: bool) -> Self {
+        model.effort = effort;
+        model.explicit_off = explicit_off;
+        Self { model, effort, explicit_off }
+    }
+    fn model(&self) -> Model {
+        let mut model = self.model.clone();
+        model.effort = self.effort;
+        model.explicit_off = self.explicit_off;
+        model
+    }
+    /// Whether both snapshots select the same endpoint, credential and client. Effort is
+    /// deliberately excluded: the running engine decides its own effort (`/boost`).
+    fn same_model(&self, other: &RequestSnapshot) -> bool {
+        self.model.name == other.model.name
+            && self.model.base == other.model.base
+            && self.model.key == other.model.key
+            && self.model.profile == other.model.profile
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) structured_tasks: bool,
@@ -1895,6 +1930,9 @@ pub struct Engine {
     commit: Option<Arc<AtomicU8>>,
     cancel: Arc<Notify>,
     steering: SteeringChannel,
+    /// Model selected for the next request boundary, shared by clones and by a
+    /// replacement engine built from `/models` while a turn is still running.
+    handoff: Arc<std::sync::Mutex<Option<RequestSnapshot>>>,
     running_agents: Option<Arc<std::sync::Mutex<RunningAgents>>>,
     running_id: Option<u64>,
     /// This engine's peer name in the session mailbox: the parent's default, or the
@@ -1903,6 +1941,10 @@ pub struct Engine {
     /// The session whose mailbox a delegated child addresses: its parent's track, since
     /// the child has no stored conversation of its own.
     peer_session: Option<String>,
+    /// The parent's authoritative workspace binding for a delegated child's mailbox, so
+    /// the child and parent/terminal cleanup address the same mailbox identity even
+    /// when the child works in an isolated worktree.
+    peer_workspace: Option<String>,
     /// Where a child's worker publishes the model it actually finished on (after any
     /// runtime fallback) so the completion audit names the real model.
     active_model: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -2087,10 +2129,12 @@ impl Engine {
             commit: None,
             cancel: Arc::new(Notify::new()),
             steering: SteeringChannel::from_env(),
+            handoff: Arc::new(std::sync::Mutex::new(None)),
             running_agents: None,
             running_id: None,
             peer: None,
             peer_session: None,
+            peer_workspace: None,
             active_model: None,
             swarm_role: None,
             status: None,
@@ -2263,7 +2307,7 @@ impl Engine {
         *current = None;
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| "the wakeup loop needs a tokio runtime")?;
-        let store = mailbox::Store::open(self.inner.store.directory(), session)?;
+        let store = mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())?;
         let dispatcher = mailbox::WakeupDispatcher::new(store, WAKEUP_TICK_MS);
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let status = self.status.clone();
@@ -2334,6 +2378,9 @@ impl Engine {
     }
 
     pub(crate) fn inherit_session(&mut self, previous: &Engine, session: Option<&str>) -> bool {
+        // The replacement engine shares the previous engine's boundary slot, so a turn
+        // still running on the old engine consumes the switch that was selected last.
+        self.handoff = previous.handoff.clone();
         let Some(session) = session.filter(|s| !s.is_empty()) else { return false };
         fn workspace(engine: &Engine) -> Option<&Tools> {
             engine.tools.as_ref().or_else(|| engine.local.as_ref().map(|local| &local.root))
@@ -2620,32 +2667,101 @@ impl Engine {
     ) -> Result<Permit> {
         let session_id = (!session.is_empty()).then_some(session);
         let permissions = self.effective_permissions(session_id);
-        let (level, class) = match name {
-            _ if READ_TOOLS.contains(&name) => (permissions.read, "read"),
-            "recall_memory" => (permissions.read, "read"),
-            _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write"),
-            "remember" | "screenshot" => (permissions.write, "write"),
+        // Semantic search launches a workspace-configured executable and needs workspace
+        // write access, so it requires two capabilities at once: the stricter one is the
+        // primary class, the other stays required through `extra` and is checked on its own.
+        let (level, class, extra) = match name {
+            _ if is_semantic_grep(name, args) => {
+                if permissions.write >= permissions.shell {
+                    (permissions.write, "write", Some((permissions.shell, "shell")))
+                } else {
+                    (permissions.shell, "shell", Some((permissions.write, "write")))
+                }
+            }
+            _ if READ_TOOLS.contains(&name) => (permissions.read, "read", None),
+            "recall_memory" => (permissions.read, "read", None),
+            _ if WRITE_TOOLS.contains(&name) => (permissions.write, "write", None),
+            "remember" | "screenshot" => (permissions.write, "write", None),
             // Read-only delegation is covered by the read level; a writable task or an
             // explicit capability is asked for through `class_override` below, so these
             // names must never fall through to the `builtin` catch-all.
             "delegate" | "orchestrate" if Call::parse(args).args["writable"] == true
                 || Call::parse(args).args["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|t| t["writable"] == true)) =>
             {
-                (permissions.write, "write")
+                (permissions.write, "write", None)
             }
-            "delegate" | "orchestrate" => (permissions.read, "read"),
-            "manage_task" if Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) => (permissions.read, "read"),
-            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell"),
-            "web_fetch" | "web_search" | "browser" => (permissions.web, "web"),
-            _ if name.starts_with("mcp__") => (permissions.mcp, name),
+            "delegate" | "orchestrate" => (permissions.read, "read", None),
+            "manage_task" if Call::parse(args).text("action").is_some_and(|a| a == "subagents" || is_mailbox_action(a)) => (permissions.read, "read", None),
+            "shell" | "background_run" | "manage_task" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => (permissions.shell, "shell", None),
+            "web_fetch" | "web_search" | "browser" => (permissions.web, "web", None),
+            _ if name.starts_with("mcp__") => (permissions.mcp, name, None),
             _ => return Ok(Permit::Normal("builtin")),
         };
-        let (level, class) = class_override.unwrap_or((level, class));
-        if level == Level::Deny || (permissions.mode == Mode::Plan && class != "read")
-            || (class == "write" && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
+        let (level, class, extra) = match class_override {
+            Some((level, class)) => (level, class, None),
+            None => (level, class, extra),
+        };
+        // Every capability the call needs faces the policy gates, not only the primary one.
+        fn denied(level: Level, class: &str, permissions: &Permissions) -> bool {
+            level == Level::Deny
+                || (permissions.mode == Mode::Plan && class != "read")
+                || (class == "write"
+                    && permissions.effective_sandbox() == crate::sandbox::SandboxPolicy::ReadOnly)
+        }
+        if denied(level, class, &permissions)
+            || extra.is_some_and(|(level, class)| denied(level, class, &permissions))
         {
             return Ok(Permit::PolicyDenied);
         }
+        // Semantic search needs both capabilities at once, and each keeps its own level and
+        // session grant: neither an `Allow` level nor a grant for the primary class covers the
+        // other. When the second one still lacks consent, each capability is asked for on its
+        // own named prompt, so a `Session` answer can only ever grant the capability the user
+        // was actually shown, never the other one as well.
+        if let Some((extra_level, extra_class)) = extra {
+            let extra_granted = session_id.is_some_and(|id| {
+                self.inner.grants.lock().unwrap().contains(&(id.to_owned(), extra_class.to_owned()))
+            });
+            if extra_level != Level::Allow && !extra_granted {
+                let primary = self
+                    .authorize_one(session, name, args, level, class, Some(class), allow_prompt, mcp_identity, sandbox_choice, audit_id)
+                    .await?;
+                if !matches!(primary, Permit::Normal(_)) {
+                    return Ok(primary);
+                }
+                let second = self
+                    .authorize_one(session, name, args, extra_level, extra_class, Some(extra_class), allow_prompt, mcp_identity, sandbox_choice, audit_id)
+                    .await?;
+                return Ok(if matches!(second, Permit::Normal(_)) { primary } else { second });
+            }
+        }
+        // The remaining capability always names itself: with the other one already allowed or
+        // granted, a query-only prompt would let a `Session` answer complete the privilege
+        // pair without the user ever seeing which capability it granted.
+        let capability_label = class_override
+            .map(|(_, capability)| capability)
+            .or_else(|| is_semantic_grep(name, args).then_some(class));
+        self.authorize_one(session, name, args, level, class, capability_label, allow_prompt, mcp_identity, sandbox_choice, audit_id)
+            .await
+    }
+
+    /// One capability, one consent: the shared authorization body. A call needing a second
+    /// capability runs through here once per capability, each with its own grant and prompt.
+    async fn authorize_one(
+        &self,
+        session: &str,
+        name: &str,
+        args: &str,
+        level: Level,
+        class: &str,
+        capability_label: Option<&str>,
+        allow_prompt: bool,
+        mcp_identity: Option<&str>,
+        sandbox_choice: SandboxChoice,
+        audit_id: Option<u64>,
+    ) -> Result<Permit> {
+        let session_id = (!session.is_empty()).then_some(session);
+        let permissions = self.effective_permissions(session_id);
         if (WRITE_TOOLS.contains(&name) || name == "screenshot")
             && let Some(tools) = &self.tools
             && patch_paths(name, &Call::parse(args)).iter().any(|path| rules::protected(tools, path))
@@ -2706,12 +2822,14 @@ impl Engine {
             let force_ask = sandbox_choice.is_required() || prompt_once || policy == Some(Level::Ask);
             // `accept_edits` covers file edits only: handing a child the write capability is
             // never implied by it, the user is asked (interactive) or refused (headless).
-            if !force_ask && (level == Level::Allow
-                || (self.accept_edits && WRITE_TOOLS.contains(&name)))
+            if !force_ask
+                && (level == Level::Allow || (self.accept_edits && WRITE_TOOLS.contains(&name)))
             {
                 return Ok(Permit::Normal(if level == Level::Allow { "effective_policy" } else { "accept_edits" }));
             }
-            if !force_ask && grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g)) {
+            if !force_ask
+                && grant.as_ref().is_some_and(|g| self.inner.grants.lock().unwrap().contains(g))
+            {
                 return Ok(Permit::Normal("session_grant"));
             }
             let Some(tx) = self.approvals.as_ref().filter(|_| allow_prompt) else { return Ok(Permit::NoReviewer) };
@@ -2720,7 +2838,8 @@ impl Engine {
                 if permissions.mode != Mode::Plan && crate::permissions::global_auto() {
                     return Ok(Permit::Normal("global_auto"));
                 }
-            }            if slot.is_some() { break (tx, force_ask, allow_session); }
+            }
+            if slot.is_some() { break (tx, force_ask, allow_session); }
             slot = Some(self.inner.approval_slot.lock().await);
         };
         let mut data = serde_json::from_str::<Value>(args).unwrap_or_default();
@@ -2740,8 +2859,8 @@ impl Engine {
         let summary = if name.starts_with("mcp__") || matches!(name, "delegate" | "orchestrate") {
             redact_arguments(&mut data);
             // A capability prompt names what the child would receive, not just the call.
-            match class_override {
-                Some((_, capability)) => format!("child {capability}: {data}"),
+            match capability_label {
+                Some(capability) => format!("child {capability}: {data}"),
                 None if matches!(name, "delegate" | "orchestrate") && class != "read" => format!("child {class}: {data}"),
                 None => data.to_string(),
             }
@@ -2762,6 +2881,12 @@ impl Engine {
                 .chars()
                 .flat_map(char::escape_debug)
                 .collect()
+        };
+        // Every prompt of a two-capability call names the capability it grants, even when the
+        // other capability is already allowed or granted.
+        let summary = match (is_semantic_grep(name, args), capability_label) {
+            (true, Some(capability)) => format!("{capability}: {summary}"),
+            _ => summary,
         };
         let summary = if sandbox_choice.is_required() && let Some(reason) = data["justification"].as_str() {
             format!("command: {summary} · justification: {}", reason.escape_debug())
@@ -2836,6 +2961,8 @@ impl Engine {
                 Permit::Normal("review_always")
             }
             Ok(Decision::Session) if !force_ask && current != Some(Level::Ask) => {
+                // Only the capability this prompt was about: every other one is asked for on
+                // its own prompt.
                 if let Some(grant) = grant {
                     self.inner.grants.lock().unwrap().insert(grant);
                 }
@@ -2849,6 +2976,12 @@ impl Engine {
     pub(crate) fn model(&self) -> Model {
         let mut model = self.routed.as_deref().unwrap_or(&self.inner.model).clone();
         self.bind_limits(&mut model);
+        let (effort, explicit_off) = self.agent.as_ref().and_then(|agent| agent.effort).map_or(
+            (self.effort, self.explicit_off),
+            |effort| (effort, effort == crate::Effort::None),
+        );
+        model.effort = effort;
+        model.explicit_off = explicit_off;
         model
     }
 
@@ -2929,7 +3062,8 @@ impl Engine {
 
     pub async fn btw(&self, prompt: &str, tx: Events) -> Result<()> {
         let mut messages = vec![self.user_message(prompt, &[], None).0];
-        self.supervise(self.run_messages(&mut messages, &tx, None, None, None))
+        let snapshot = self.request_snapshot();
+        self.supervise(self.run_messages(&mut messages, &tx, None, None, None, snapshot))
             .await
     }
 
@@ -2988,6 +3122,31 @@ impl Engine {
 
     pub fn set_steer_mode(&self, mode: DeliveryMode) {
         self.steering.set_mode(mode);
+    }
+
+    /// Stages a model switch for the next request boundary of a running turn.
+    pub(crate) fn stage_handoff(&self, model: Model) {
+        let snapshot = RequestSnapshot::capture(model.clone(), model.effort, model.explicit_off);
+        *self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+    }
+
+    fn take_handoff(&self) -> Option<RequestSnapshot> {
+        self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Atomically selects the next request's model, effort and client without sharing a
+    /// consumable slot between the primary engine and delegated clones.
+    fn request_snapshot(&self) -> RequestSnapshot {
+        let model = self.model();
+        let own = RequestSnapshot::capture(model.clone(), model.effort, model.explicit_off);
+        if let Some(snapshot) = self.take_handoff() {
+            // A staged switch onto the model this engine already runs is consumed without
+            // changing anything, so the engine's own effort (a per-turn `/boost`) applies.
+            if !snapshot.same_model(&own) {
+                return snapshot;
+            }
+        }
+        own
     }
 
     /// Keep the live swarm row and the completion audit on the model a worker is really on.
@@ -3119,8 +3278,8 @@ impl Engine {
 
     // History units approximate quarter tokens. Leave room for tools and output,
     // respecting a smaller user threshold and the explicit zero opt-out.
-    fn compact_limit(&self) -> usize {
-        let window = self.routed.as_deref().unwrap_or(&self.inner.model).context_window();
+    fn compact_limit(&self, model: &Model) -> usize {
+        let window = model.context_window();
         if window == 0 { return self.compact_bytes.min(262144); }
         let safe = usize::try_from(window.saturating_mul(28) / 10).unwrap_or(usize::MAX);
         self.compact_bytes.min(safe)
@@ -3181,10 +3340,26 @@ impl Engine {
         let mut batch = write.batch(messages);
         crate::context::scrub_images(&mut batch, &write.images);
         write.inflight = Some(messages.len());
-        self.inner
+        let result = self.inner
             .store
             .save_more(id, &mut write.revision, &batch)
-            .await?;
+            .await;
+        {
+            let mut report = write.checkpoint_report.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &result {
+                Ok(()) => {
+                    report.revision = Some(write.revision.clone());
+                    report.durable = true;
+                    report.error = None;
+                }
+                Err(error) => {
+                    report.durable = false;
+                    report.error = Some(error.to_string());
+                }
+            }
+        }
+        result?;
         write.inflight = None;
         write.persisted = messages.len();
         write.head.clear();
@@ -3237,6 +3412,8 @@ impl Engine {
             .supervise(async {
                 let guard = self.session(id).await.lock_owned().await;
                 let (expected, history) = self.inner.store.snapshot(id).await?;
+                let snapshot = self.request_snapshot();
+                let model = snapshot.model();
                 messages = history;
                 let mut start = messages.len();
                 // Placeholders closing a dangling tail are new messages of this turn, so they
@@ -3257,13 +3434,13 @@ impl Engine {
                 // summarizer's interpretation of it or a partial recent window.
                 let open = crate::context::open_tasks(&latest_tasks(&messages).unwrap_or(Value::Null));
                 let mut compacted = false;
-                if over_budget(&messages, self.compact_limit()) {
+                if over_budget(&messages, self.compact_limit(&model)) {
                     compacted = true;
                     let payload = json!({"session_id": id, "message_count": messages.len(), "auto": true}).to_string();
                     let _ = self.hooks.run(HookEvent::PreCompact, "*", &payload, self.inner.model.key.as_deref()).await;
                     let snapshot_for_fallback = messages.clone();
                     let mut summary = match self
-                        .summary_with_session(std::mem::take(&mut messages), &tx, Some(id))
+                        .summary_with_session(std::mem::take(&mut messages), &tx, Some(id), Some(&model))
                         .await
                     {
                         Ok(s) => s,
@@ -3273,7 +3450,7 @@ impl Engine {
                         }
                     };
                     crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
-                    let free = self.compact_limit().saturating_sub(message_units(&summary));
+                    let free = self.compact_limit(&model).saturating_sub(message_units(&summary));
                     messages = vec![summary];
                     messages.extend(recent_context(&snapshot_for_fallback, free / 2));
                 }
@@ -3307,10 +3484,11 @@ impl Engine {
                     revision: expected,
                     inflight: None,
                     images,
+                    checkpoint_report: std::sync::Mutex::new(CheckpointReport::default()),
                 };
                 let (_, write, ..) = turn.insert((guard, write, user, compacted));
                 self.begin_turn_checkpoint(id);
-                self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id))
+                self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id), snapshot)
                     .await
             })
             .await;
@@ -3497,6 +3675,7 @@ impl Engine {
         mut turn: Option<(&str, &mut TurnWrite)>,
         parent: Option<&Events>,
         track: Option<&str>,
+        snapshot: RequestSnapshot,
     ) -> Result<()> {
         let session = turn.as_ref().map(|(id, _)| *id);
         let detached = session.is_none();
@@ -3560,7 +3739,7 @@ impl Engine {
             if shell && !plan {
                 definitions.push(json!({"type":"function","function":{"name":"background_run","description":"Start a shell command in the background. Returns a task_id. On Linux, new sessions (setsid) are blocked; use foreground shell for commands needing one. EPERM alone does not indicate a read-only filesystem.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}));
                 definitions.push(delegation::manage_task_definition(true));
-            } else if permits(levels.read, ask) && (self.agents > 0 || subagent_record::list(self.inner.store.directory(), session.unwrap_or_default()).is_ok_and(|entries| !entries.is_empty())) {
+            } else if permits(levels.read, ask) && (self.agents > 0 || subagent_record::list_in(self.inner.store.directory(), session.unwrap_or_default(), &self.subagent_workspace()).is_ok_and(|entries| !entries.is_empty())) {
                 definitions.push(delegation::manage_task_definition(false));
             }
             if self.tools.is_some() && !self.isolated_workspace {
@@ -3701,10 +3880,10 @@ impl Engine {
         let mut budget_blocked = false;
         let mut write_blocked = false;
         let unknown_operations = std::sync::Mutex::new(HashSet::new());
-        let mut model = self.model();
-        model.effort = self.effort;
-        model.explicit_off = self.agent.as_ref().and_then(|agent| agent.effort)
-            .map_or(self.explicit_off, |effort| effort == crate::Effort::None);
+        let mut model = snapshot.model();
+        self.bind_limits(&mut model);
+        self.attribute_model(&model.name);
+        let mut turn_effort = model.effort;
         model.cache_key = self.prompt_cache_key(session);
         if let Some(local) = &self.local {
             let cache_key = session.map(|sid| {
@@ -3740,7 +3919,7 @@ impl Engine {
             if let Some(proj) = cached_proj {
                 model.project = proj;
                 if let Some(agent) = &self.agent {
-                    model.effort = agent.effort.unwrap_or(self.effort);
+                    model.effort = agent.effort.unwrap_or(turn_effort);
                 }
             } else {
                 let root = local.root.clone();
@@ -3753,7 +3932,7 @@ impl Engine {
                         "\n\nYou are acting as the custom agent \"{}\".\n{}\n\n{}\n",
                         agent.name, agent.description, agent.prompt
                     ));
-                    model.effort = agent.effort.unwrap_or(self.effort);
+                    model.effort = agent.effort.unwrap_or(turn_effort);
                 }
                 if let Some(k) = cache_key {
                     if let Ok(mut map) = self.inner.system_prompts.lock() {
@@ -3770,6 +3949,7 @@ impl Engine {
                 }
             }
         }
+        turn_effort = model.effort;
         model.plan = plan && !detached;
         model.progress = parent.is_none().then_some(self.thinking);
         let key = self.routed.as_deref().unwrap_or(&self.inner.model).key.as_deref();
@@ -3838,7 +4018,6 @@ impl Engine {
         let mut verified_runs = 0usize;
         let mut verified_since_edit = false;
         let shell_blocked = std::sync::atomic::AtomicBool::new(false);
-        let turn_effort = model.effort;
         let mut think_retry = false;
         let think_limit = Duration::from_secs(max_think_secs());
         let mut seen_read_calls: std::collections::HashMap<(String, String), usize> =
@@ -3873,6 +4052,23 @@ impl Engine {
             }
             let step = step_index;
             step_index += 1;
+            if let Some(next) = self.take_handoff() {
+                // A staged switch replaces the turn's model at the next boundary. When it
+                // lands on the model the turn already runs, the turn's own effort (the
+                // per-turn `/boost`) stays authoritative.
+                let current = RequestSnapshot::capture(model.clone(), turn_effort, self.explicit_off);
+                if !next.same_model(&current) {
+                    let mut next = next.model();
+                    next.project.clone_from(&model.project);
+                    next.cache_key.clone_from(&model.cache_key);
+                    next.plan = model.plan;
+                    next.progress = model.progress;
+                    self.bind_limits(&mut next);
+                    model = next;
+                    turn_effort = model.effort;
+                    self.attribute_model(&model.name);
+                }
+            }
             if !detached && permits(levels.read, ask)
                 && !definitions.iter().any(|d| d["function"]["name"] == "read_tool_output")
                 && (request.contains("read_tool_output") || request.contains("out-")
@@ -3903,7 +4099,7 @@ impl Engine {
             // Only shrink the model window. The transcript and read_tasks still
             // see every group. Never split a batch or summarize the newest one.
             let history = window.as_deref().unwrap_or(messages);
-            if step >= 2 && history_budget.exceeded(history, self.compact_limit()) {
+            if step >= 2 && history_budget.exceeded(history, self.compact_limit(&model)) {
                 history_budget = HistoryBudget::default();
                 let had_window = window.is_some();
                 let tail = messages.len() - latest;
@@ -3920,7 +4116,7 @@ impl Engine {
                     .summary(LEDGER_LIMIT);
                 let (mut shortened, mut summary) =
                     if fallback_summary_index.is_none()
-                        && let Ok(summary) = self.summary(older.clone(), tx).await
+                        && let Ok(summary) = self.summary_with_session(older.clone(), tx, None, Some(&model)).await
                     {
                         let systems: Vec<_> = messages[..user]
                             .iter()
@@ -3966,7 +4162,7 @@ impl Engine {
                         user
                     };
                     let free = self
-                        .compact_limit()
+                        .compact_limit(&model)
                         .saturating_sub(message_units(&summary) + units(&messages[latest..]));
                     shortened = fallback_window(&shortened, request_at, free);
                     fallback_summary_index = Some(shortened.len());
@@ -3975,7 +4171,7 @@ impl Engine {
                     // Native projection preserves this boundary as a developer note.
                     shortened.push(summary);
                 } else {
-                    let free = self.compact_limit().saturating_sub(
+                    let free = self.compact_limit(&model).saturating_sub(
                         units(&shortened) + message_units(&summary) + message_units(&messages[user])
                             + units(&messages[latest..]),
                     );
@@ -5835,12 +6031,15 @@ impl Engine {
     async fn peer_mailbox(&self, call: &Call, session: &str) -> Result<String> {
         let me = self.peer.as_deref().unwrap_or(mailbox::PARENT);
         let session = self.peer_session.as_deref().unwrap_or(session);
-        let store = mailbox::Store::open(self.inner.store.directory(), session)?;
+        let store = mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())?;
         let reply = match call.text("action") {
             Some("send_message") => {
                 let to = call.text("to").unwrap_or_default();
                 let body = call.text("body").unwrap_or("");
-                store.update(|box_| {
+                if to == me {
+                    return Err("cannot send a message to self".into());
+                }
+                store.update_open(me, |box_| {
                     let known = box_.peers();
                     let sent = box_.send(me, to, body, call.text("message_id"))?;
                     let mut reply = json!({"action":"send_message","from":me,"to":to,"result":sent});
@@ -5860,7 +6059,7 @@ impl Engine {
             Some("read_messages") => {
                 // Only this peer's wakeups fire on its own read; every other peer's alarm
                 // stays armed for that peer, under the same lock as the delivery.
-                let (messages, fired, peers, armed) = store.update(|box_| {
+                let (messages, fired, peers, armed) = store.update_open(me, |box_| {
                     let fired = box_.due(me, crate::log::now_ms());
                     let peers = box_.peers();
                     let armed = box_.wakeups.iter().filter(|w| w.enabled && w.peer == me).cloned().collect::<Vec<_>>();
@@ -5884,22 +6083,36 @@ impl Engine {
                 };
                 let every_ms = call.number("every_ms").or_else(|| call.text("every_ms").and_then(|v| v.parse().ok()));
                 let reason = call.text("reason").unwrap_or("").to_owned();
-                let id = store.update(|box_| box_.schedule(me, at_ms, every_ms, &reason))?;
+                let id = store.update_open(me, |box_| box_.schedule(me, at_ms, every_ms, &reason))?;
                 json!({"action":"schedule_wakeup","peer":me,"wakeup_id":id,"at_ms":at_ms,"every_ms":every_ms})
             }
             Some("cancel_wakeup") => match call.text("wakeup_id") {
                 Some(id) => {
-                    let cancelled = store.update(|box_| Ok(box_.cancel(me, id)))?;
+                    let cancelled = store.update_open(me, |box_| Ok(box_.cancel(me, id)))?;
                     json!({"action":"cancel_wakeup","wakeup_id":id,"cancelled":cancelled})
             }
                 None => {
-                    let cancelled = store.update(|box_| Ok(box_.cancel_all(me)))?;
+                    let cancelled = store.update_open(me, |box_| Ok(box_.cancel_all(me)))?;
                     json!({"action":"cancel_wakeup","peer":me,"cancelled":cancelled})
                 }
             },
             _ => return Err("unknown mailbox action".into()),
         };
         Ok(reply.to_string())
+    }
+
+    fn subagent_workspace(&self) -> String {
+        if let Some(workspace) = &self.peer_workspace {
+            return workspace.clone();
+        }
+        let root = self
+            .tools
+            .as_ref()
+            .map(|tools| tools.root_path().to_path_buf())
+            .or_else(|| self.local.as_ref().map(|local| local.root.root_path().to_path_buf()))
+            .unwrap_or_else(|| self.inner.store.directory().to_path_buf());
+        let root = root.canonicalize().unwrap_or(root);
+        crate::platform::display_path(&root)
     }
 
     async fn call_tool(
@@ -5914,7 +6127,7 @@ impl Engine {
         match name {
             "manage_task" if call.text("action") == Some("subagents") => {
                 let mut recovered = Vec::new();
-                let entries = subagent_record::recover(self.inner.store.directory(), session, |entry| {
+                let entries = subagent_record::recover_in(self.inner.store.directory(), session, &self.subagent_workspace(), |entry| {
                     recovered.push(entry.clone());
                 })?;
                 let session_hash = (!session.is_empty()).then(|| short_prefix_hash(session));
@@ -6172,6 +6385,8 @@ impl Engine {
     async fn compact_inner(&self, id: &str, tx: Events) -> Result<()> {
         let session = self.session(id).await;
         let _session = session.lock().await;
+        let snapshot = self.request_snapshot();
+        let model = snapshot.model();
         let (expected, messages) = self.inner.store.snapshot(id).await?;
         if expected.count == 0 {
             return Ok(());
@@ -6186,7 +6401,7 @@ impl Engine {
                 self.inner.model.key.as_deref(),
             )
             .await;
-        let mut summary = self.summary_with_session(messages, &tx, Some(id)).await?;
+        let mut summary = self.summary_with_session(messages, &tx, Some(id), Some(&model)).await?;
         crate::context::scrub_images(std::slice::from_mut(&mut summary), &[]);
         if !self.begin_save()? {
             return Err("已取消".into());
@@ -6195,7 +6410,7 @@ impl Engine {
     }
 
     async fn summary(&self, messages: Vec<Value>, tx: &Events) -> Result<Value> {
-        self.summary_with_session(messages, tx, None).await
+        self.summary_with_session(messages, tx, None, None).await
     }
 
     async fn summary_with_session(
@@ -6203,6 +6418,7 @@ impl Engine {
         mut messages: Vec<Value>,
         tx: &Events,
         session_id: Option<&str>,
+        snapshot: Option<&Model>,
     ) -> Result<Value> {
         let started = Instant::now();
         self.notice(crate::t!("正在压缩对话…"));
@@ -6213,13 +6429,8 @@ impl Engine {
         }));
         let (assistant, used) = {
             let (sink, mut rx) = mpsc::channel(16);
-            let mut model = self.model();
+            let mut model = snapshot.cloned().unwrap_or_else(|| self.request_snapshot().model());
             model.cache_key = self.prompt_cache_key(session_id);
-            model.explicit_off = self.explicit_off;
-            model.effort = match self.effort {
-                crate::Effort::None => crate::Effort::None,
-                _ => crate::Effort::Low,
-            };
             let completion = tokio::time::timeout(
                 Duration::from_secs(120),
                 model.complete_with_usage(&messages, &[], &sink),
@@ -6399,6 +6610,7 @@ impl Engine {
         );
         let key = self.inner.model.key.as_deref();
         let mut delegated = self.clone();
+        delegated.handoff = Arc::new(std::sync::Mutex::new(None));
         delegated.local = None;
         delegated.agent = agent.clone();
         delegated.effort = agent
@@ -6476,6 +6688,7 @@ impl Engine {
                 drop(queued);
                 let run: Result<(std::result::Result<String, String>, delegation::Outcome)> = async {
                 let mut delegated = delegated.clone();
+                delegated.handoff = Arc::new(std::sync::Mutex::new(None));
                 let budget = delegation::CallBudget::new(child_limit, session_limit);
                 delegated.child_budget = Some(budget.clone());
                 let model = match &self.swarm_role {
@@ -6541,9 +6754,10 @@ impl Engine {
                     delegated.tools = self.tools.as_ref().map(|tools| tools.with_read_and_shell().with_sandbox(read_only));
                 }
                 let run = track.map(|track| {
-                    subagent_record::begin_run(
+                    subagent_record::begin_run_in(
                         self.inner.store.directory(),
                         track,
+                        &self.subagent_workspace(),
                         &task_hash,
                         agent.as_ref().map(|agent| agent.name.as_str()),
                         delegated.permissions,
@@ -6562,6 +6776,10 @@ impl Engine {
                 delegated.running_id = running.as_ref().map(|agent| agent.id);
                 delegated.peer = run.as_ref().map(|run| run.id.clone());
                 delegated.peer_session = track.filter(|_| delegated.peer.is_some()).map(str::to_owned);
+                delegated.peer_workspace = delegated
+                    .peer_session
+                    .as_ref()
+                    .map(|_| self.subagent_workspace());
                 self.notice(&format!("Subagent {number} started"));
                 tx.send(Event::ToolStart {
                     call_id: subagent_call_id.clone(),
@@ -6750,6 +6968,18 @@ impl Engine {
                         "attempt":attempt, "agent_index":number, "error":error.to_string()
                     }));
                     self.notice(&format!("子任务 #{number} 终态保存失败，请核对运行记录"));
+                }
+                if let (Some(peer), Some(session)) =
+                    (delegated.peer.as_deref(), delegated.peer_session.as_deref())
+                {
+                    match mailbox::Store::open_in(self.inner.store.directory(), session, &self.subagent_workspace())
+                        .and_then(|store| store.close_peer(peer))
+                    {
+                        Ok(_) => {}
+                        Err(error) => crate::log::record("warn", "subagent.mailbox_close_failed", json!({
+                            "attempt": attempt, "agent_index": number, "error": error.to_string()
+                        })),
+                    }
                 }
                 pending_agent.0 = None;
                 let final_status = if outcome.cancelled {
@@ -7223,6 +7453,14 @@ struct TurnWrite {
     /// The length of `messages` while a checkpoint is running.
     inflight: Option<usize>,
     images: Vec<String>,
+    checkpoint_report: std::sync::Mutex<CheckpointReport>,
+}
+
+#[derive(Clone, Default)]
+struct CheckpointReport {
+    revision: Option<crate::store::Revision>,
+    durable: bool,
+    error: Option<String>,
 }
 
 impl TurnWrite {
@@ -10827,7 +11065,14 @@ mod tests {
         fixture.request().await.answer(delegate());
         let child = fixture.request().await;
         assert!(!child.body["tools"].to_string().contains("\"shell\""));
-        child.answer(call(
+        assert!(child.body["tools"].to_string().contains("\"manage_task\""));
+        child.answer(call_as(
+            "m1",
+            "manage_task",
+            json!({"action":"send_message","to":"parent","body":"child progress"}),
+        ));
+        fixture.request().await.answer(call_as(
+            "w1",
             "write_file",
             json!({"path":"new.txt","content":"isolated\n"}),
         ));
@@ -10859,6 +11104,12 @@ mod tests {
         git(&["worktree", "remove", "--force", path]);
         next.answer(answer("done"));
         task.await??;
+        let mailbox = engine
+            .peer_mailbox(&Call::parse(r#"{"action":"read_messages"}"#), &id)
+            .await?;
+        let mailbox: Value = serde_json::from_str(&mailbox)?;
+        assert_eq!(mailbox["messages"][0]["from"], "sub-1");
+        assert_eq!(mailbox["messages"][0]["body"], "child progress");
         std::fs::write(repo.join("dirty"), "untracked")?;
         assert!(crate::commands::worktree::create(&repo, 1).is_err());
         std::fs::remove_file(repo.join("dirty"))?;
@@ -11823,13 +12074,14 @@ mod tests {
         let mut fixture = Fixture::new();
         let (rt, mut chat) = crate::commands::fixture_chat(&fixture.root, &fixture.root.join("ctx.db"), &fixture.base)?;
         chat.engine = chat.engine.configured(usize::MAX, 0);
-        assert_eq!(chat.engine.compact_limit(), 358400);
+        assert_eq!(chat.engine.compact_limit(&chat.engine.model()), 358400);
         let wide = Model::new(&fixture.base, None, "business-gpt-6.3-astra")?;
         let mut routed = chat.engine.clone();
         routed.routed = Some(Arc::new(wide));
-        assert_eq!(routed.compact_limit(), 1120000);
-        assert_eq!(routed.clone().configured(1024, 0).compact_limit(), 1024);
-        assert_eq!(routed.configured(0, 0).compact_limit(), 0);
+        assert_eq!(routed.compact_limit(&routed.model()), 1120000);
+        assert_eq!(routed.clone().configured(1024, 0).compact_limit(&routed.model()), 1024);
+        let unlimited = routed.clone().configured(0, 0);
+        assert_eq!(unlimited.compact_limit(&unlimited.model()), 0);
         rt.block_on(async {
             let id = chat.store.create("usage56").await.unwrap();
             chat.switch_session(Some(id.clone()));
@@ -11846,6 +12098,104 @@ mod tests {
             assert!(crate::ctx_gauge(chat.engine.context_tokens(), 128000).is_none());
             assert_eq!(chat.engine.usage().await.total(), 64010);
         });
+        Ok(())
+    }
+
+    #[test]
+    fn request_snapshot_is_atomic_and_isolated_from_delegated_clones() -> Result<()> {
+        let fixture = Fixture::new();
+        let engine = fixture.engine(1, false);
+        let mut staged = fixture.model.clone();
+        staged.name = "staged-model".into();
+        staged.effort = crate::Effort::High;
+        staged.explicit_off = false;
+        engine.stage_handoff(staged);
+        // A delegated clone must not consume the primary engine's staged boundary.
+        let mut delegated = engine.clone();
+        delegated.handoff = Arc::new(std::sync::Mutex::new(None));
+        let child = delegated.request_snapshot();
+        assert_eq!(child.model().name, fixture.model.name);
+        let parent = engine.request_snapshot();
+        assert_eq!(parent.model().name, "staged-model");
+        assert_eq!(parent.model().effort, crate::Effort::High);
+        assert!(engine.request_snapshot().model().name == fixture.model.name);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consecutive_model_switches_hand_the_latest_model_to_a_running_turn() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let id = fixture.store.create("switch-chain").await?;
+        let engine = fixture.engine(1, true);
+        std::fs::write(fixture.root.join("note"), "ok")?;
+        let task = start(&engine, &id, "ping");
+        let first = fixture.request().await;
+        assert_eq!(first.body["model"], fixture.model.name);
+        // A→B→C while the turn waits for its first reply: each rebuild inherits the
+        // previous engine, and the running turn must still adopt the switch made last.
+        let switched = |name: &str, previous: &Engine, session: &str| -> Result<Engine> {
+            let mut model = fixture.model.clone();
+            model.name = name.into();
+            let tools = Tools::new(&fixture.root, false, false)?;
+            let mut next = Engine::new(model, fixture.store.clone(), Some(tools), 1)?;
+            next.inherit_session(previous, Some(session));
+            previous.stage_handoff(next.model());
+            Ok(next)
+        };
+        let b = switched("model-b", &engine, &id)?;
+        let _c = switched("model-c", &b, &id)?;
+        first.answer(call_as("r1", "read_file", json!({"path": "note"})));
+        let second = fixture.request().await;
+        assert_eq!(second.body["model"], "model-c");
+        second.answer(answer("done"));
+        task.await.unwrap().unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_reports_durable_revision_and_never_mutates_prior_report() -> Result<()> {
+        let fixture = Fixture::new();
+        let engine = fixture.engine(1, false);
+        let id = fixture.store.create("checkpoint").await?;
+        let (revision, _) = fixture.store.snapshot(&id).await?;
+        let head = vec![json!({"role":"user","content":"start"})];
+        let mut write = TurnWrite {
+            failed_delegates: Default::default(),
+            stop_reason: None,
+            verdict: "UNVERIFIED",
+            request: "start".into(),
+            defer_body: false,
+            head: head.clone(),
+            persisted: head.len(),
+            revision,
+            inflight: None,
+            images: Vec::new(),
+            checkpoint_report: std::sync::Mutex::new(CheckpointReport::default()),
+        };
+        let mut messages = head;
+        engine.checkpoint(&id, &mut write, &messages).await?;
+        let first = write.checkpoint_report.lock().unwrap().clone();
+        assert!(first.durable);
+        assert!(first.error.is_none());
+        let first_revision = first.revision.clone().unwrap();
+        assert_eq!(first_revision.count, 1);
+        messages.push(answer("done"));
+        engine.checkpoint(&id, &mut write, &messages).await?;
+        let second = write.checkpoint_report.lock().unwrap().clone();
+        assert!(second.durable);
+        assert_eq!(second.revision.as_ref().unwrap().count, 2);
+        assert_eq!(first.revision.as_ref().unwrap().count, 1);
+        assert_eq!(first_revision.count, 1);
+        assert_eq!(fixture.store.load(&id).await?.len(), 2);
+        // Stale writer revision fails durably closed without overwriting last good revision.
+        fixture.store.append(&id, 2, &[answer("external")]).await?;
+        messages.push(answer("late"));
+        assert!(engine.checkpoint(&id, &mut write, &messages).await.is_err());
+        let failed = write.checkpoint_report.lock().unwrap().clone();
+        assert!(!failed.durable);
+        assert!(failed.error.as_deref().unwrap_or_default().contains("reload"));
+        assert_eq!(failed.revision.as_ref().unwrap().count, 2);
+        assert_eq!(fixture.store.load(&id).await?.len(), 3);
         Ok(())
     }
 
@@ -13045,6 +13395,271 @@ mod tests {
         ] {
             assert!(engine.check_permission("s", name, &args.to_string()).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn semantic_grep_checks_write_permission_not_authorized_tools_capability() {
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::semantic_grep_checks_write_permission_not_authorized_tools_capability",
+            "LYON_TEST_SEMANTIC_ROOT",
+        ) else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let engine = fixture
+            .engine(1, false)
+            .with_permissions(Permissions {
+                shell: Level::Allow,
+                write: Level::Ask,
+                ..Permissions::default()
+            })
+            .with_approvals(tx);
+        let args = r#"{"query":"needle","semantic":true}"#;
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("semantic grep must ask for write permission")
+                    .unwrap();
+                assert_eq!(approval.name, "grep_search");
+                assert_eq!(approval.summary, "write: needle");
+                approval.reply.send(Decision::Deny).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Denied);
+
+        // With only shell authorized, interactive `Tools::authorized()` must not make
+        // semantic grep runnable: it also requires workspace write permission.
+        let (tx, _rx) = mpsc::channel(2);
+        let denied = fixture
+            .engine(1, false)
+            .with_permissions(Permissions {
+                shell: Level::Allow,
+                write: Level::Deny,
+                ..Permissions::default()
+            })
+            .with_approvals(tx);
+        let permit = denied
+            .authorize_call("s", "grep_search", args, None, SandboxChoice::None, None)
+            .await
+            .unwrap();
+        assert!(permit == Permit::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn semantic_grep_names_the_remaining_capability_when_the_other_is_consented() {
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::semantic_grep_names_the_remaining_capability_when_the_other_is_consented",
+            "LYON_TEST_SEMANTIC_LABEL_ROOT",
+        ) else {
+            return;
+        };
+        let args = r#"{"query":"needle","semantic":true}"#;
+        // Whichever capability is already consented (by level or by session grant), the one
+        // prompt left still names the capability it grants.
+        for (write, shell, granted, expected) in [
+            (Level::Ask, Level::Allow, None, "write: needle"),
+            (Level::Allow, Level::Ask, None, "shell: needle"),
+            (Level::Ask, Level::Ask, Some("write"), "shell: needle"),
+            (Level::Ask, Level::Ask, Some("shell"), "write: needle"),
+        ] {
+            let (tx, mut rx) = mpsc::channel(2);
+            let engine = fixture
+                .engine(1, false)
+                .with_permissions(Permissions { shell, write, ..Permissions::default() })
+                .with_approvals(tx);
+            if let Some(capability) = granted {
+                engine.inner.grants.lock().unwrap().insert(("s".into(), capability.into()));
+            }
+            let (result, ()) = tokio::join!(
+                engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+                async {
+                    let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .expect("the remaining capability must be asked for")
+                        .unwrap();
+                    assert_eq!(approval.name, "grep_search");
+                    assert_eq!(approval.summary, expected);
+                    approval.reply.send(Decision::Session).unwrap();
+                }
+            );
+            assert!(matches!(result.unwrap(), Permit::Normal(_)));
+            let remaining = expected.split(':').next().unwrap();
+            assert!(
+                engine.inner.grants.lock().unwrap().contains(&("s".into(), remaining.into())),
+                "the session answer must grant only the capability the prompt named"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_grep_needs_both_write_and_shell_approval() {
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::semantic_grep_needs_both_write_and_shell_approval",
+            "LYON_TEST_SEMANTIC_BOTH_ROOT",
+        ) else {
+            return;
+        };
+        let args = r#"{"query":"needle","semantic":true}"#;
+        let ask = || {
+            let (tx, rx) = mpsc::channel(2);
+            let engine = fixture
+                .engine(1, false)
+                .with_permissions(Permissions {
+                    shell: Level::Ask,
+                    write: Level::Ask,
+                    ..Permissions::default()
+                })
+                .with_approvals(tx);
+            (engine, rx)
+        };
+        // A write-only session grant (from an approved edit) must not bypass the shell
+        // approval semantic search also needs, even when both levels are `Ask`.
+        let (engine, mut rx) = ask();
+        engine.inner.grants.lock().unwrap().insert(("s".into(), "write".into()));
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("a write-only grant must not bypass the shell approval")
+                    .unwrap();
+                assert_eq!(approval.name, "grep_search");
+                approval.reply.send(Decision::Deny).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Denied);
+        // Symmetrically, a shell-only grant must not bypass the write approval.
+        let (engine, mut rx) = ask();
+        engine.inner.grants.lock().unwrap().insert(("s".into(), "shell".into()));
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("a shell-only grant must not bypass the write approval")
+                    .unwrap();
+                approval.reply.send(Decision::Deny).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Denied);
+        // Both grants together let the call run without asking.
+        let (engine, _rx) = ask();
+        {
+            let mut grants = engine.inner.grants.lock().unwrap();
+            grants.insert(("s".into(), "write".into()));
+            grants.insert(("s".into(), "shell".into()));
+        }
+        let permit = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+        )
+        .await
+        .expect("no approval is needed once both capabilities are granted")
+        .unwrap();
+        assert!(permit == Permit::Normal("session_grant"));
+    }
+
+    #[tokio::test]
+    async fn semantic_grep_session_consent_is_scoped_to_the_prompted_capability() {
+        let Some(fixture) = Fixture::in_private_config_root(
+            "engine::tests::semantic_grep_session_consent_is_scoped_to_the_prompted_capability",
+            "LYON_TEST_SEMANTIC_CONSENT_ROOT",
+        ) else {
+            return;
+        };
+        let args = r#"{"query":"needle","semantic":true}"#;
+        let ask = || {
+            let (tx, rx) = mpsc::channel(4);
+            let engine = fixture
+                .engine(1, false)
+                .with_permissions(Permissions {
+                    shell: Level::Ask,
+                    write: Level::Ask,
+                    ..Permissions::default()
+                })
+                .with_approvals(tx);
+            (engine, rx)
+        };
+        // Both capabilities need consent, so each is asked for on its own named prompt, and a
+        // session answer covers only the capability that prompt was about.
+        let (engine, mut rx) = ask();
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let write = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("semantic grep must ask for write")
+                    .unwrap();
+                assert_eq!(write.name, "grep_search");
+                assert_eq!(write.summary, "write: needle");
+                write.reply.send(Decision::Session).unwrap();
+                let shell = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("semantic grep must ask for shell on its own prompt")
+                    .unwrap();
+                assert_eq!(shell.name, "grep_search");
+                assert_eq!(shell.summary, "shell: needle");
+                shell.reply.send(Decision::Once).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Normal("review_session"));
+        {
+            let grants = engine.inner.grants.lock().unwrap();
+            assert!(grants.contains(&("s".into(), "write".into())));
+            assert!(!grants.contains(&("s".into(), "shell".into())), "shell was approved once only");
+        }
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "shell", r#"{"command":"echo hi"}"#, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("a shell call must still ask after the semantic grep session answer")
+                    .unwrap();
+                assert_eq!(approval.name, "shell");
+                approval.reply.send(Decision::Deny).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Denied);
+        // Symmetrically, a session answer on the shell prompt must not grant write.
+        let (engine, mut rx) = ask();
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "grep_search", args, None, SandboxChoice::None, None),
+            async {
+                let write = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("semantic grep must ask for write")
+                    .unwrap();
+                assert_eq!(write.summary, "write: needle");
+                write.reply.send(Decision::Once).unwrap();
+                let shell = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("semantic grep must ask for shell on its own prompt")
+                    .unwrap();
+                assert_eq!(shell.summary, "shell: needle");
+                shell.reply.send(Decision::Session).unwrap();
+            }
+        );
+        let permit = result.unwrap();
+        assert!(matches!(permit, Permit::Normal("review_once" | "review_session")));
+        {
+            let grants = engine.inner.grants.lock().unwrap();
+            assert!(grants.contains(&("s".into(), "shell".into())));
+            assert!(!grants.contains(&("s".into(), "write".into())), "write was approved once only");
+        }
+        let (result, ()) = tokio::join!(
+            engine.authorize_call("s", "write_file", r#"{"path":"a.txt"}"#, None, SandboxChoice::None, None),
+            async {
+                let approval = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("a write call must still ask after the semantic grep session answer")
+                    .unwrap();
+                assert_eq!(approval.name, "write_file");
+                approval.reply.send(Decision::Deny).unwrap();
+            }
+        );
+        assert!(result.unwrap() == Permit::Denied);
     }
 
     #[tokio::test]

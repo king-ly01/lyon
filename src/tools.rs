@@ -2,6 +2,7 @@ pub(crate) mod multimodal;
 mod office_write;
 mod patch;
 mod search;
+mod semantic;
 mod symbol_index;
 #[cfg(unix)]
 mod shell_pool;
@@ -615,8 +616,8 @@ impl Tools {
             ),
             (
                 "grep_search",
-                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. symbol: true treats query as a single identifier and lists likely declarations before references (40 each, lexical). Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
-                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"symbol":{"type":"boolean"}}),
+                "Search file contents within the root for query and return matching lines as path:line: content. The query is a regular expression when it compiles as one, otherwise it is matched literally; regex: false forces a literal search. symbol: true treats query as a single identifier and lists likely declarations before references (40 each, lexical). semantic: true opts into a workspace-authorized .lyon/lsp.json provider and verifies locations against source, explicitly labeling lexical fallback when unavailable. Optional path limits the search to a directory or file; case_insensitive defaults to false. Skips .git, target, node_modules, links and binary files.",
+                json!({"query":{"type":"string"},"path":{"type":"string"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"symbol":{"type":"boolean"},"semantic":{"type":"boolean"}}),
                 json!(["query"]),
             ),
         ];
@@ -1012,6 +1013,7 @@ impl Tools {
                         args["case_insensitive"].as_bool().unwrap_or(false),
                         args["regex"].as_bool().unwrap_or(true),
                         args["symbol"].as_bool().unwrap_or(false),
+                        args["semantic"].as_bool().unwrap_or(false),
                     )?,
                     Vec::new(),
                 ));
@@ -1360,6 +1362,7 @@ impl Tools {
         case_insensitive: bool,
         regex_enabled: bool,
         symbol: bool,
+        semantic: bool,
     ) -> crate::Result<String> {
         let mut declarations = Vec::new();
         let mut references = Vec::new();
@@ -1538,95 +1541,103 @@ impl Tools {
         // What the walk could not see is said here too, so "No matches." means the whole
         // tree was searched.
         output.push_str(&budget.notes("pass \"path\" to search one directory"));
-        Ok(if output.is_empty() {
+        let result = if output.is_empty() {
             "No matches.".to_owned()
         } else if self.spill_capture {
             output
         } else {
             fit_output(output)
-        })
+        };
+        if semantic {
+            return match semantic::search(self, query, path)? {
+                semantic::Semantic::Hits(text) => Ok(text),
+                semantic::Semantic::Unavailable(reason) => {
+                    Ok(format!("Search: lexical fallback (semantic provider unavailable: {reason})\n{result}"))
+                }
+            };
+        }
+        Ok(result)
     }
 
     pub(crate) fn shell_command(&self, command: &str) -> crate::Result<tokio::process::Command> {
-        let command = tokio::process::Command::from(
-            {
-                let configured = crate::profiles::extra_env();
-                let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
-                // Workspace-write under bubblewrap writes temporary files into a private
-                // tmpfs mounted at /tmp, so no .lyon-tmp directory is created in the workspace.
-                let private_tmp = self.sandbox.private_tmp_namespace();
-                let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
-                    let path = PathBuf::from(value);
-                    let dir = platform::open_absolute_dir(&path)?;
-                    Some((path, dir))
-                } else {
-                    None
-                };
-                let mut cmd = self.sandbox.shell(
-                    command,
-                    (&self.root_path, &self.root),
-                    self.extra
-                        .iter()
-                        .map(|d| (d.path.as_path(), d.dir.as_ref()))
-                        .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
-                )?;
-                cmd.env_clear();
-                if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
-                    || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
-                    self.session_tmp.get_or_init(|| {
-                        SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
-                            let unique = format!("p{}-{}", std::process::id(), platform::serial());
-                            SessionTmp::create(&self.root_path, &unique)
-                        }).ok()
-                    }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
+        Ok(self.shell_std(command)?.into())
+    }
+
+    /// A sandbox-confined shell process for internal helpers that need direct stdio.
+    pub(crate) fn shell_std(&self, command: &str) -> crate::Result<std::process::Command> {
+        let configured = crate::profiles::extra_env();
+        let custom = configured.iter().find(|(name, _)| name == "TMPDIR");
+        // Workspace-write under bubblewrap writes temporary files into a private
+        // tmpfs mounted at /tmp, so no .lyon-tmp directory is created in the workspace.
+        let private_tmp = self.sandbox.private_tmp_namespace();
+        let tmp_root = if self.sandbox == SandboxPolicy::WorkspaceWrite && let Some((_, value)) = custom {
+            let path = PathBuf::from(value);
+            let dir = platform::open_absolute_dir(&path)?;
+            Some((path, dir))
+        } else {
+            None
+        };
+        let mut cmd = self.sandbox.shell(
+            command,
+            (&self.root_path, &self.root),
+            self.extra
+                .iter()
+                .map(|d| (d.path.as_path(), d.dir.as_ref()))
+                .chain(tmp_root.as_ref().map(|(p, d)| (p.as_path(), d))),
+        )?;
+        cmd.env_clear();
+        if custom.is_none() && !private_tmp && (self.sandbox == SandboxPolicy::WorkspaceWrite
+            || (self.sandbox == SandboxPolicy::Off && !SessionTmp::system_takes_files())) {
+            self.session_tmp.get_or_init(|| {
+                SessionTmp::create(&self.root_path, &self.session).or_else(|_| {
+                    let unique = format!("p{}-{}", std::process::id(), platform::serial());
+                    SessionTmp::create(&self.root_path, &unique)
+                }).ok()
+            }).as_ref().ok_or("cannot create a private workspace temporary directory")?;
+        }
+        #[cfg(windows)]
+        {
+            platform::keep_basics_std(&mut cmd);
+            cmd.env("PATH", build_shell_path());
+        }
+        #[cfg(unix)]
+        {
+            // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
+            // the system takes no files. The profile's own `env` and `tmpdir` follow.
+            platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
+        }
+        // The test-only executor: a stub directory in front of `PATH`, so a test that
+        // names a real destructive tool runs only the stub it planted there.
+        #[cfg(test)]
+        if let Some(stub) = &self.shell_path {
+            let inherited =                 .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
+                .and_then(|(_, v)| v)
+                .map(std::env::split_paths)
+                .into_iter()
+                .flatten();
+            let joined = std::env::join_paths(std::iter::once(stub.clone()).chain(inherited))
+                .unwrap_or_else(|_| std::ffi::OsString::from(stub));
+            cmd.env("PATH", joined);
+        }
+        // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
+        // basics that a shell child inherits, always as the constant `1`, so a
+        // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
+        // through `shell`, `background_run` and the warm pool worker alike.
+        if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
+            cmd.env("LYON_PSTACK_CHILD", marker);
+        }
+        if private_tmp {
+            // Default to the namespace /tmp; an explicit profile setting stays.
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                    cmd.env(key, "/tmp");
                 }
-                #[cfg(windows)]
-                {
-                    platform::keep_basics_std(&mut cmd);
-                    cmd.env("PATH", build_shell_path());
-                }
-                #[cfg(unix)]
-                {
-                    // HOME, USER, LANG, PATH and TMPDIR: the workspace's own directory when
-                    // the system takes no files. The profile's own `env` and `tmpdir` follow.
-                    platform::keep_basics_std(&mut cmd, self.session_tmp().as_deref());
-                }
-                // The test-only executor: a stub directory in front of `PATH`, so a test that
-                // names a real destructive tool runs only the stub it planted there.
-                #[cfg(test)]
-                if let Some(stub) = &self.shell_path {
-                    let inherited = cmd
-                        .get_envs()
-                        .find(|(k, _)| *k == std::ffi::OsStr::new("PATH"))
-                        .and_then(|(_, v)| v)
-                        .map(std::env::split_paths)
-                        .into_iter()
-                        .flatten();
-                    let joined = std::env::join_paths(std::iter::once(stub.clone()).chain(inherited))
-                        .unwrap_or_else(|_| std::ffi::OsString::from(stub));
-                    cmd.env("PATH", joined);
-                }
-                // LYON-PSTACK-144: the nested-dispatch marker is the one variable beyond the
-                // basics that a shell child inherits, always as the constant `1`, so a
-                // nested dispatcher's guard (`if os.getenv('LYON_PSTACK_CHILD')`) sees it
-                // through `shell`, `background_run` and the warm pool worker alike.
-                if let Some(marker) = nested_marker(std::env::var_os("LYON_PSTACK_CHILD").as_deref()) {
-                    cmd.env("LYON_PSTACK_CHILD", marker);
-                }
-                if private_tmp {
-                    // Default to the namespace /tmp; an explicit profile setting stays.
-                    for key in ["TMPDIR", "TEMP", "TMP"] {
-                        if !configured.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
-                            cmd.env(key, "/tmp");
-                        }
-                    }
-                } else if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
-                    for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
-                }
-                cmd
-            },
-        );
-        Ok(command)
+            }
+        } else if custom.is_none() && let Some(tmp_path) = self.session_tmp() {
+            for key in ["TMPDIR", "TEMP", "TMP"] { cmd.env(key, &tmp_path); }
+        }
+        Ok(cmd)
     }
 
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
@@ -2393,6 +2404,7 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
                 ("case_insensitive", Kind::Flag),
                 ("regex", Kind::Flag),
                 ("symbol", Kind::Flag),
+                ("semantic", Kind::Flag),
             ],
         ),
         "office_create" => (
@@ -3362,13 +3374,21 @@ mod tests {
             zip.finish()?;
             Ok(())
         };
-        for path in ["example.odt", "example.ods", "example.odp"] {
+        for (path, kind) in [
+            ("example.odt", "text"),
+            ("example.ods", "spreadsheet"),
+            ("example.odp", "presentation"),
+        ] {
+            let mimetype = format!("application/vnd.oasis.opendocument.{kind}");
             package(
                 path,
-                &[(
-                    "content.xml",
-                    "<office:body><text:h>标题</text:h><text:p>A &amp; B</text:p><table:table><table:table-row><table:table-cell><text:p>42</text:p></table:table-cell></table:table-row></table:table></office:body>",
-                )],
+                &[
+                    ("mimetype", mimetype.as_str()),
+                    (
+                        "content.xml",
+                        "<office:document-content><office:body><text:h>标题</text:h><text:p>A &amp; B</text:p><table:table><table:table-row><table:table-cell><text:p>42</text:p></table:table-cell></table:table-row></table:table></office:body></office:document-content>",
+                    ),
+                ],
             )?;
             let data = call(&tools, "read_file", json!({"path":path})).await?;
             assert!(data.contains("标题") && data.contains("A & B") && data.contains("| 42 |"));
@@ -3377,12 +3397,20 @@ mod tests {
             "r.xlsx",
             &[
                 (
+                    "[Content_Types].xml",
+                    "<Types><Override PartName='/xl/workbook.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'/></Types>",
+                ),
+                (
+                    "_rels/.rels",
+                    "<Relationships><Relationship Id='rId1' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='xl/workbook.xml'/></Relationships>",
+                ),
+                (
                     "xl/workbook.xml",
                     "<workbook><sheets><sheet name='Budget' r:id='rId2'/></sheets></workbook>",
                 ),
                 (
                     "xl/_rels/workbook.xml.rels",
-                    "<Relationships><Relationship Id='rId2' Target='worksheets/sheet7.xml'/></Relationships>",
+                    "<Relationships><Relationship Id='rId2' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet' Target='worksheets/sheet7.xml'/></Relationships>",
                 ),
                 (
                     "xl/sharedStrings.xml",
@@ -3521,16 +3549,21 @@ mod tests {
                 ))
                 .args(["--headless", "--convert-to", "pdf", path])
                 .output()?;
-            let calc_missing = path.ends_with(".xlsx")
-                && !root.0.join(pdf).is_file()
-                && String::from_utf8_lossy(&output.stderr)
-                    .contains("source file could not be loaded");
-            if calc_missing {
+            // Reopen the produced package independently of our own reader: a valid ZIP
+            // with its XML parts must exist even where LibreOffice is unavailable.
+            {
                 let mut z = zip::ZipArchive::new(std::fs::File::open(root.0.join(path))?)?;
-                let mut s1 = String::new();
-                std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml")?, &mut s1)?;
-                assert!(s1.contains("<f>SUM(D2:D4)</f>"), "{s1}");
-                continue;
+                let main = match path.rsplit('.').next().unwrap() {
+                    "docx" => "word/document.xml",
+                    "xlsx" => "xl/worksheets/sheet1.xml",
+                    _ => "ppt/slides/slide1.xml",
+                };
+                let mut xml = String::new();
+                std::io::Read::read_to_string(&mut z.by_name(main)?, &mut xml)?;
+                assert!(xml.contains('<') && xml.contains("</"), "{main}: {xml}");
+                if path.ends_with(".xlsx") {
+                    assert!(xml.contains("<f>SUM(D2:D4)</f>"), "{xml}");
+                }
             }
             assert!(
                 output.status.success() && root.0.join(pdf).is_file(),
@@ -3906,32 +3939,62 @@ mod tests {
                         json!(["command"]).to_string()
                     );
                 }
-                assert_eq!(
-                    call(
-                        &tools,
-                        "write_file",
-                        json!({"path":"file", "content":"hello"})
-                    )
-                    .await
-                    .is_ok(),
-                    write
-                );
-                assert_eq!(
+                let marker = root.0.join(format!("shell-{write}-{shell}"));
+                let _ = std::fs::remove_file(&marker);
+                let write_result = call(
+                    &tools,
+                    "write_file",
+                    json!({"path":"file", "content":"hello"}),
+                )
+                .await;
+                if write {
+                    write_result.unwrap();
+                    assert_eq!(std::fs::read_to_string(root.0.join("file")).unwrap(), "hello");
+                } else {
+                    assert_eq!(write_result.unwrap_err().to_string(), "tool permission denied");
+                    assert!(!root.0.join("file").exists(), "denied write must leave no file");
+                }
+                let edit_result = if write {
                     call(
                         &tools,
                         "edit_file",
-                        json!({"path":"file", "target":"hello", "replacement":"hi"})
+                        json!({"path":"file", "target":"hello", "replacement":"hi"}),
                     )
                     .await
-                    .is_ok(),
-                    write
-                );
-                assert_eq!(
-                    call(&tools, "shell", json!({"command":"printf hello"}))
-                        .await
-                        .is_ok(),
-                    shell
-                );
+                } else {
+                    std::fs::write(root.0.join("edit-denied-target"), "hello").unwrap();
+                    call(
+                        &tools,
+                        "edit_file",
+                        json!({"path":"edit-denied-target", "target":"hello", "replacement":"hi"}),
+                    )
+                    .await
+                };
+                if write {
+                    edit_result.unwrap();
+                    assert_eq!(std::fs::read_to_string(root.0.join("file")).unwrap(), "hi");
+                } else {
+                    assert_eq!(edit_result.unwrap_err().to_string(), "tool permission denied");
+                    assert_eq!(
+                        std::fs::read_to_string(root.0.join("edit-denied-target")).unwrap(),
+                        "hello",
+                        "denied edit must not change bytes"
+                    );
+                }
+                let shell_result = call(
+                    &tools,
+                    "shell",
+                    json!({"command": format!("printf hello; printf x > '{}'", marker.display())}),
+                )
+                .await;
+                if shell {
+                    let output = shell_result.unwrap();
+                    assert!(output.contains("hello"), "{output}");
+                    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x");
+                } else {
+                    assert_eq!(shell_result.unwrap_err().to_string(), "tool permission denied");
+                    assert!(!marker.exists(), "denied shell must not execute");
+                }
                 for (name, args) in [
                     ("find_files", json!({"pattern":"file"})),
                     ("grep_search", json!({"query":"hi"})),
@@ -3940,10 +4003,12 @@ mod tests {
                 }
             }
         }
-        assert!(
+        assert_eq!(
             call(&root.tools(true, true), "unknown", json!({}))
                 .await
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            "unknown tool"
         );
         assert!(
             call(
