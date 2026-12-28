@@ -2289,6 +2289,9 @@ fn goal_prompt(task: &str) -> String {
 enum Notice {
     Line(String),
     Status(String),
+    /// The engine's completion notice: released through the gate at once, so the
+    /// last pending fact never outlives the turn.
+    Finished,
     Ignore,
 }
 
@@ -2297,7 +2300,9 @@ fn classify(notice: &str) -> Notice {
     let notice = safe(notice).replace(['\n', '\t'], " ");
     if notice.starts_with(['☐', '◐', '☑']) {
         Notice::Line(notice.trim_end().to_owned())
-    } else if notice.starts_with("Working ·") || notice.starts_with("Finished after") {
+    } else if notice.starts_with("Finished after") {
+        Notice::Finished
+    } else if notice.starts_with("Working ·") {
         Notice::Ignore
     } else { Notice::Status(notice) }
 }
@@ -2311,6 +2316,11 @@ struct Running {
     questions: tokio::sync::mpsc::Receiver<crate::engine::Question>,
     started: std::time::Instant,
     status: String,
+    /// Per-turn identity and ordering for every event this host publishes.
+    envelope: crate::progress::Envelope,
+    task_id: String,
+    /// Transcript announcements fire only on a changed fact; the timer redraws alone.
+    gate: crate::progress::StatusGate,
 }
 
 struct BackgroundRun {
@@ -3045,10 +3055,17 @@ fn enqueue(
         return Ok(());
     }
     let prompt_copy = text.clone();
+    // The prompt row opens the task (seq 1) under the session's envelope; the job
+    // that runs it continues the same envelope, so its first event is seq 2.
+    let head = chat.open_turn(&prompt_copy);
     queue_job(out, chat, schedule, queue, text, |id, prompt| Job::Turn { id, prompt })?;
     sync_session_peer(peer, chat.id.as_deref(), &chat.runtime, out)?;
     if let SessionPeer::Host { broker, .. } = peer {
-        broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+        if let Some(task_id) = head.task_id {
+            broker.publish_stamped(crate::broker::WireEvent::Prompt { text: prompt_copy }, &task_id, head.task_seq);
+        } else {
+            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+        }
     }
     Ok(())
 }
@@ -4228,10 +4245,19 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         reply.finish(&mut out)?;
                         if queue.len() < 8 {
                             let prompt_copy = prompt.clone();
+                            let head = chat.open_turn(&prompt_copy);
                             queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
                                 Job::Turn { id, prompt }
                             })?;
-                            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            if let Some(task_id) = head.task_id {
+                                broker.publish_stamped(
+                                    crate::broker::WireEvent::Prompt { text: prompt_copy },
+                                    &task_id,
+                                    head.task_seq,
+                                );
+                            } else {
+                                broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
+                            }
                             redraw = true;
                         }
                     }
@@ -4564,8 +4590,36 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             notes.push(text);
                         }
                     }
-                    Notice::Status(status) => active.status = status,
-                    _ => (),
+                    Notice::Status(status) => {
+                        // Status text is the local timer/status label: always kept for the
+                        // redraw, never broadcast as a semantic event on its own. The
+                        // transcript announcement goes through the gate below, which sees
+                        // the full label (status, tool, queue) on every loop pass.
+                        active.status = status.clone();
+                    }
+                    Notice::Finished => {
+                        // Completion is a fact of its own and never waits for the
+                        // interval; whatever was pending is dropped with the turn.
+                        if let Some(fact) = active.gate.poll(std::time::Instant::now(), &notice, true)
+                            && notes.last() != Some(&fact)
+                        {
+                            notes.push(fact);
+                        }
+                    }
+                    Notice::Ignore => (),
+                }
+            }
+            // The gate is the only path from status text to the transcript. It is
+            // polled on every pass with the label currently on screen (status, tool
+            // and queue, without the timer or spinner): a changed fact inside the
+            // quiet interval is held and the tick on a later pass releases it, so a
+            // pending fact can never stay silent. An unchanged fact is silent.
+            if !finished {
+                let label = active.status_label(queue.len());
+                if let Some(fact) = active.gate.poll(std::time::Instant::now(), &label, false)
+                    && notes.last() != Some(&fact)
+                {
+                    notes.push(fact);
                 }
             }
             if !notes.is_empty() || !active.events.is_empty() || finished {
@@ -4578,7 +4632,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         break;
                     };
                     if let SessionPeer::Host { broker, .. } = &peer {
-                        broker.publish(crate::broker::WireEvent::Progress(event.clone()));
+                        let stamp = active.envelope.stamp();
+                        broker.publish_stamped(crate::broker::WireEvent::Progress(event.clone()), &active.task_id, stamp.task_seq);
                     }
                     redraw |= state.task_progress(&event);
                     redraw |= state.record_activity(&event);
@@ -7241,7 +7296,7 @@ fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()>
             return Ok(());
         }
         let (columns, rows) = terminal::size()?;
-        if state.scroll.is_none() {
+        if !out.inline && state.scroll.is_none() {
             repaint_scroll_region(out, columns, rows, 0)?;
             state.menu_rows = 0;
             return Ok(());
@@ -15088,6 +15143,7 @@ mod tests {
         );
         assert_eq!(classify("◐ 写代码"), Notice::Line("◐ 写代码".into()));
         assert_eq!(classify("Working · 3s elapsed"), Notice::Ignore);
+        assert_eq!(classify("Finished after 9s"), Notice::Finished);
         assert_eq!(
             classify("Tool write_file completed"),
             Notice::Status("Tool write_file completed".into())
@@ -15096,6 +15152,72 @@ mod tests {
             classify("Compacting conversation"),
             Notice::Status("Compacting conversation".into())
         );
+    }
+
+    /// The running loop's gate integration: the status label is polled on every
+    /// pass, the engine's completion notice is a forced release, and the timer
+    /// never needs a notice to let a pending fact out. This is the exact
+    /// classification and gate sequence the loop performs.
+    #[test]
+    fn w4_msg06_running_loop_releases_pending_facts_through_the_timer() {
+        use crate::progress::{StatusGate, fact_of};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut gate = StatusGate::new(Duration::from_secs(60));
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut transcript: Vec<String> = Vec::new();
+        let label = |elapsed: u64, status: &str, queued: usize| {
+            format!("⠋ {elapsed}s · {status} · 排队 {queued} · Ctrl+C 取消")
+        };
+        // One loop pass: exactly the classification and gate call the main loop makes.
+        let mut pass = |now: Instant, status: &str, queued: usize, notice: Option<&str>| -> Vec<String> {
+            let mut notes = Vec::new();
+            if let Some(notice) = notice {
+                match classify(notice) {
+                    Notice::Finished => {
+                        if let Some(fact) = gate.poll(now, notice, true) {
+                            notes.push(fact);
+                        }
+                    }
+                    Notice::Ignore => (),
+                    _ => unreachable!("not part of this scenario"),
+                }
+            } else {
+                let label = label(now.duration_since(t0).as_secs(), status, queued);
+                if let Some(fact) = gate.poll(now, &label, false) {
+                    notes.push(fact);
+                }
+            }
+            notes
+        };
+        transcript.extend(pass(at(0), "调用工具: read a.rs", 0, None));
+        assert_eq!(transcript, vec![fact_of(&label(0, "调用工具: read a.rs", 0))]);
+        // Passes with only the clock moving: silent, but the queue count is a fact
+        // that waits for the interval and is released by the tick, not by a notice.
+        transcript.extend(pass(at(30), "调用工具: read b.rs", 0, None));
+        transcript.extend(pass(at(45), "调用工具: read b.rs", 1, None));
+        assert_eq!(transcript.len(), 1, "inside the quiet window nothing is announced");
+        transcript.extend(pass(at(59), "调用工具: read b.rs", 1, Some("Working · 59s elapsed")));
+        assert_eq!(transcript.len(), 1, "Working is not a fact");
+        transcript.extend(pass(at(60), "调用工具: read b.rs", 1, None));
+        assert_eq!(
+            transcript.last().map(String::as_str),
+            Some(fact_of(&label(60, "调用工具: read b.rs", 1)).as_str()),
+            "the tick releases the newest pending fact at the interval"
+        );
+        // A completion inside the quiet window is forced and replaces what was pending.
+        transcript.extend(pass(at(70), "调用工具: shell", 0, None));
+        transcript.extend(pass(at(71), "调用工具: shell", 0, Some("Finished after 71s")));
+        assert_eq!(transcript.last().map(String::as_str), Some("Finished after"));
+        // The label's fact (changed at 70s while the completion was pending) waits
+        // for the interval after the completion and is released by the timer alone.
+        transcript.extend(pass(at(72), "调用工具: shell", 0, None));
+        assert_eq!(transcript.len(), 3, "{transcript:?}");
+        transcript.extend(pass(at(130), "调用工具: shell", 0, None));
+        assert_eq!(transcript.len(), 3, "not yet eligible");
+        transcript.extend(pass(at(131), "调用工具: shell", 0, None));
+        assert_eq!(transcript.len(), 4, "{transcript:?}");
+        assert_eq!(transcript.last().map(String::as_str), Some(fact_of(&label(131, "调用工具: shell", 0)).as_str()));
     }
 
     #[test]
@@ -18888,6 +19010,7 @@ mod tests {
             store,
             id: Some(session_a.clone()),
             runtime: rt.handle().clone(),
+            envelope: Default::default(),
         };
 
         let control = chat.engine.clone().cancellable_job();
@@ -18923,7 +19046,10 @@ mod tests {
             questions,
             started: std::time::Instant::now(),
             status: "思考中".to_owned(),
-        });
+                envelope: Default::default(),
+                task_id: String::new(),
+                gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
+            });
         let mut queue = std::collections::VecDeque::from([Job::Turn {
             id: session_a.clone(),
             prompt: "queued for A".to_owned(),
@@ -19095,6 +19221,7 @@ mod tests {
                 store,
                 id: Some(a.clone()),
                 runtime: rt.handle().clone(),
+                envelope: Default::default(),
             };
             let control = chat.engine.clone().cancellable_job();
             let (event_tx, events) = tokio::sync::mpsc::channel(16);
@@ -19125,8 +19252,11 @@ mod tests {
                 notices,
                 approvals,
                 questions,
-                started: std::time::Instant::now(),
-                status: "思考中".to_owned(),
+            started: std::time::Instant::now(),
+            status: "思考中".to_owned(),
+                envelope: Default::default(),
+                task_id: String::new(),
+                gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
             });
             Ok(Self {
                 rt,
@@ -24568,8 +24698,26 @@ mod w4_04_ui_ux_plan {
     #[test]
     fn pinned_overlay_shrink_replays_bounded_visible_region_and_keeps_review() {
         let (columns, rows) = (80u16, 24u16);
+        // Inline native-scrollback mode must NOT replay transcript lines when an overlay
+        // closes (doing so duplicates history into scrollback and breaks /memory & /connect).
+        let mut inline_out: Screen<Vec<u8>> = Screen::new(Vec::new(), true);
+        inline_out.set_mode(Mode::Inline);
+        inline_out.width = usize::from(columns);
+        inline_out.rows = rows;
+        inline_out.append("history alpha\nhistory omega\n").unwrap();
+        let mut inline_state = State::default();
+        inline_state.draft = "word ".repeat(80);
+        draw_input_at(&mut inline_out, &mut inline_state, columns, rows).unwrap();
+        inline_state.draft = "short".into();
+        inline_out.writer.clear();
+        draw_input_at(&mut inline_out, &mut inline_state, columns, rows).unwrap();
+        let inline_raw = String::from_utf8(inline_out.writer).unwrap();
+        assert_eq!(inline_state.menu_rows, 0);
+        assert!(!inline_raw.contains("history alpha"), "inline shrink must not duplicate history: {inline_raw:?}");
+        assert!(inline_raw.contains("\x1b[J") && inline_raw.contains("short"), "inline shrink must clear and redraw prompt: {inline_raw:?}");
+
         let mut out: Screen<Vec<u8>> = Screen::new(Vec::new(), true);
-        out.set_mode(Mode::Inline);
+        out.set_mode(Mode::Alternate);
         out.pinned_dock = true;
         out.width = usize::from(columns);
         out.rows = rows;

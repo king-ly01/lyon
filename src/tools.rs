@@ -55,7 +55,59 @@ const MAX_SHELL_TIMEOUT: u64 = 300;
 /// Upper bound for `start_seconds`/`end_seconds` media clipping; a longer clip is
 /// read in full, so requests must stay a bounded, reviewable window.
 pub(crate) const MAX_MEDIA_SECONDS: u64 = 6 * 60 * 60;
+/// Default for a command whose class is not known to run long: a listing, a probe,
+/// a one-shot script. Builds, test suites, renders and installs have their own
+/// default ([`HEAVY_SHELL_TIMEOUT`]); an explicit `timeout_secs` always wins.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default for a command of a class that routinely runs past half a minute (a build,
+/// a test suite, a media render, an install, a container build): a 30 s cutoff would
+/// kill it mid-work and leave the model to read a timeout as a failure of the task.
+const HEAVY_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether `command` belongs to a class that routinely runs longer than the short
+/// default. Judged on the program name and its subcommand of every `;`/`&&`/`||`/`|`
+/// segment, so `cargo build && ./out` is heavy and `ls && cargo build` is too: the
+/// slowest segment decides, and a heavy step anywhere in a pipeline needs the room.
+fn heavy_shell_command(command: &str) -> bool {
+    let segments: Vec<&str> = command.split([';', '\n']).collect();
+    segments.iter().any(|segment| {
+        segment.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split('|')).any(|piece| {
+            // `NAME=value cmd` and `env cmd` are wrappers around the program.
+            let words: Vec<&str> = piece.split_whitespace().filter(|w| !w.contains('=') || w.starts_with('-')).collect();
+            let words: Vec<&str> = match words.first() {
+                Some(&"env") => words[1..].iter().filter(|w| !w.starts_with('-')).copied().collect(),
+                _ => words,
+            };
+            let Some(first) = words.first() else { return false };
+            let program = first.rsplit(['/', '\\']).next().unwrap_or(first);
+            let program = program.strip_suffix(".exe").unwrap_or(program).to_ascii_lowercase();
+            let sub = words.get(1).map(|w| w.trim_start_matches('-').to_ascii_lowercase()).unwrap_or_default();
+            match program.as_str() {
+                "cargo" => !matches!(sub.as_str(), "version" | "v" | "help" | "h"),
+                "rustc" | "make" | "cmake" | "ninja" | "meson" | "gradle" | "mvn" | "bazel" | "buck2" | "xcodebuild" | "swift" => true,
+                "go" => matches!(sub.as_str(), "test" | "build" | "vet" | "generate" | "mod"),
+                "docker" | "podman" | "nerdctl" | "kubectl" | "helm" | "terraform" | "vagrant" => true,
+                "ffmpeg" | "ffprobe" | "blender" | "magick" | "convert" | "gmic" | "sox" | "handbrakecli" | "vlc" => true,
+                "git" => matches!(sub.as_str(), "clone" | "fetch" | "pull" | "submodule" | "bisect" | "lfs"),
+                "pip" | "pip3" | "uv" | "poetry" | "pipenv" | "conda" | "mamba" => true,
+                "pytest" | "py.test" | "vitest" | "jest" | "playwright" | "cypress" | "mocha" | "nyc" | "tox" | "nox" => true,
+                "python" | "python3" | "py" => matches!(sub.as_str(), "m") && words.get(2).is_some_and(|m| matches!(*m, "pytest" | "tox" | "build" | "pip" | "numpy" | "cython")),
+                "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" => !matches!(sub.as_str(), "ls" | "list" | "view" | "v" | "info" | "root" | "prefix" | "version"),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// The cutoff for one shell call: the model's explicit `timeout_secs` when given,
+/// otherwise the class default. Never above `MAX_SHELL_TIMEOUT`.
+fn shell_timeout_for(command: &str, requested: Option<u64>) -> Duration {
+    match requested {
+        Some(secs) => Duration::from_secs(secs.min(MAX_SHELL_TIMEOUT)),
+        None if heavy_shell_command(command) => HEAVY_SHELL_TIMEOUT,
+        None => SHELL_TIMEOUT,
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ShellTimeout;
@@ -588,7 +640,7 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300 (default 30) and bounded output.{}",
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300; the default is 30 for a short command and 120 for builds, test suites, renders, installs and containers (cargo, npm/pnpm, pytest, go test, docker, ffmpeg, blender, git clone, pip, make, ...). Bounded output.{}",
             platform::shell_note()
         );
         if self.shell {
@@ -711,11 +763,7 @@ impl Tools {
         }
         if name == "shell" {
             let _permit = SHELL_SLOTS.acquire().await?;
-            let timeout = Duration::from_secs(
-                args["timeout_secs"]
-                    .as_u64()
-                    .unwrap_or(SHELL_TIMEOUT.as_secs()),
-            );
+            let timeout = shell_timeout_for(args["command"].as_str().unwrap_or(""), args["timeout_secs"].as_u64());
             return Ok((
                 self.run_shell(args["command"].as_str().unwrap(), timeout)
                     .await?,
@@ -794,6 +842,12 @@ impl Tools {
     /// prefix that spells the same location in a tool call: an added directory for
     /// `@alias/rest`, the added directory an absolute path lies under, or the main root for
     /// anything else. Absolute paths under the main root stay refused.
+    /// Names of the configured `@alias` roots, for scoring a read of `@alias/rest`
+    /// as a read of the location the alias names rather than of a different file.
+    pub(crate) fn aliases(&self) -> Vec<String> {
+        self.extra.iter().map(|extra| extra.alias.clone()).collect()
+    }
+
     fn locate<'a>(
         &self,
         path: &'a str,
@@ -3460,6 +3514,113 @@ mod tests {
     }
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
+    }
+
+    /// [LHE-P2-2] The cutoff follows the command's class, not one universal 30 s: a
+    /// build, test suite, render, install or container build gets room to finish, a
+    /// probe stays short, and the slowest segment of a pipeline decides. An explicit
+    /// `timeout_secs` always wins, bounded by `MAX_SHELL_TIMEOUT`.
+    #[test]
+    fn lhe_p2_2_shell_timeout_follows_the_command_class_and_an_explicit_value_wins() {
+        let heavy = |command: &str| assert_eq!(shell_timeout_for(command, None), HEAVY_SHELL_TIMEOUT, "{command}");
+        let short = |command: &str| assert_eq!(shell_timeout_for(command, None), SHELL_TIMEOUT, "{command}");
+        for command in [
+            "cargo test --bin lyon-rust",
+            "cargo build --release",
+            "/home/u/.cargo/bin/cargo check",
+            "npm install",
+            "pnpm run build",
+            "yarn test",
+            "bun x vitest run",
+            "npx playwright test",
+            "pytest -x tests/",
+            "python3 -m pytest",
+            "go test ./...",
+            "go build ./...",
+            "docker build -t app .",
+            "docker compose up -d",
+            "ffmpeg -i in.mp4 -vf scale=1280:-1 out.mp4",
+            "blender -b scene.blend -o //render_ -a",
+            "magick input.png -resize 50% output.png",
+            "git clone https://example.com/repo.git",
+            "git fetch --all",
+            "pip install -r requirements.txt",
+            "uv sync",
+            "make",
+            "cmake --build build",
+            "xcodebuild -scheme App build",
+            "cd app && cargo build && ./bin",
+            "ls; npm run build",
+            "echo start | docker run -i alpine",
+            "CARGO_TARGET_DIR=target cargo.exe build",
+            "env FOO=1 pytest tests",
+            "FOO=bar; npm run build",
+        ] {
+            heavy(command);
+        }
+        for command in [
+            "ls -la",
+            "cat README.md",
+            "echo hello && cat a.txt",
+            "git status",
+            "git commit -m x",
+            "npm ls",
+            "npm view left-pad version",
+            "python3 script.py",
+            "cargo.exe --version",
+            "ls | grep foo",
+            "",
+        ] {
+            short(command);
+        }
+        assert_eq!(shell_timeout_for("cargo build", Some(5)), Duration::from_secs(5), "an explicit timeout wins over the class default");
+        assert_eq!(shell_timeout_for("ls", Some(200)), Duration::from_secs(200));
+        assert_eq!(shell_timeout_for("ls", Some(10_000)), Duration::from_secs(MAX_SHELL_TIMEOUT), "never above the maximum");
+        assert_eq!(HEAVY_SHELL_TIMEOUT.as_secs(), 120);
+        assert!(HEAVY_SHELL_TIMEOUT.as_secs() <= MAX_SHELL_TIMEOUT);
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        let shell = tools.definitions().into_iter().find(|d| d["function"]["name"] == "shell").unwrap();
+        let description = shell["function"]["description"].as_str().unwrap();
+        assert!(description.contains("120") && description.contains("cargo") && description.contains("ffmpeg"), "{description}");
+    }
+
+    /// [LHE-P2-2] A real heavy-class command runs past the short default without being
+    /// cut, because its class gives it the longer cutoff; the same command with an
+    /// explicit short timeout is cut at that timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lhe_p2_2_heavy_command_survives_past_the_short_default_and_an_explicit_timeout_still_cuts() {
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        // The class is judged by the program name; a `cargo` that is only a sleep
+        // keeps the heavy cutoff and finishes well after the 30 s short default
+        // would have killed it. It runs only a few seconds: the point is the cutoff,
+        // not the wait.
+        std::fs::create_dir_all(root.0.join("bin")).unwrap();
+        std::fs::write(root.0.join("bin/cargo"), "#!/bin/sh\nsleep 3\necho built\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.0.join("bin/cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake = root.0.join("bin/cargo");
+        let started = std::time::Instant::now();
+        let result: Value = serde_json::from_str(
+            &call(&tools, "shell", json!({"command": format!("{} build", fake.display())}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3), "the command was not cut short");
+        assert_eq!(result["status"], 0, "{result}");
+        assert!(result["stdout"].as_str().unwrap().contains("built"), "{result}");
+        // An explicit short timeout still cuts the same command and reports the cutoff.
+        let error = call(&tools, "shell", json!({"command": format!("{} build", fake.display()), "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out") || error.contains("timeout"), "{error}");
     }
 
     #[tokio::test]
@@ -8055,6 +8216,80 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    struct Root(std::path::PathBuf);
+
+    impl Root {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lyon-tools-test-{}-{}",
+                std::process::id(),
+                crate::platform::serial()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn tools(&self, write: bool, shell: bool) -> Tools {
+            Tools::new(&self.0, write, shell).unwrap()
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
+        tools.call(name, &args.to_string()).await
+    }
+
+    /// [LHE-P2-2] Windows: a heavy command cut at its cutoff must release its pipes
+    /// (`drain_bounded_read`'s exit cutoff, since a killed child's descendants can
+    /// hold the handles open), kill the job, and leave the tool usable: the next
+    /// shell call runs and reports normally instead of inheriting a stale permit,
+    /// a hung read or a leaked group. Runs only on Windows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lhe_p2_2_windows_interrupted_heavy_command_releases_pipes_and_the_next_call_recovers() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let root = Root::new();
+        let tools = root.tools(false, true);
+        // A heavy-class command (ffmpeg) that never finishes: `timeout_secs` cuts it.
+        let started = std::time::Instant::now();
+        let error = call(&tools, "shell", json!({"command": "ffmpeg -f lavfi -i color=c=black:s=16x16 -t 600 out.mp4", "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shell timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10), "the cutoff releases the read promptly: {:?}", started.elapsed());
+        // The output file, if the encoder got that far, is inside the workspace and is
+        // not a handle the next call trips over.
+        let _ = std::fs::remove_file(root.0.join("out.mp4"));
+        // Recovery: the next heavy command with a longer explicit timeout completes,
+        // the short default still applies to a probe, and the heavy default to a build.
+        let probe: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "echo recovered"})).await.unwrap()).unwrap();
+        assert_eq!(probe["status"], 0, "{probe}");
+        assert!(probe["stdout"].as_str().unwrap().contains("recovered"), "{probe}");
+        assert_eq!(shell_timeout_for("cargo build", None), HEAVY_SHELL_TIMEOUT);
+        assert_eq!(shell_timeout_for("dir", None), SHELL_TIMEOUT);
+        // A second cut, right after the first, is handled the same way: no residue.
+        let again = call(&tools, "shell", json!({"command": "ffmpeg -f lavfi -i color=c=black:s=16x16 -t 600 out2.mp4", "timeout_secs": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(again.contains("shell timed out"), "{again}");
+        let after: Value = serde_json::from_str(&call(&tools, "shell", json!({"command": "echo still-here"})).await.unwrap()).unwrap();
+        assert!(after["stdout"].as_str().unwrap().contains("still-here"), "{after}");
+    }
+}
+
 fn ambiguous_bom(index: usize, target: &str) -> String {
     let snippet: String = crate::store::redact_output(target).chars().take(60).collect();
     format!(

@@ -636,6 +636,38 @@ impl Runner {
 /// Only a real runner invocation, never an echo, file-existence probe or masked exit.
 pub(super) fn is_check_command(command: &str) -> bool { check_command(command).is_some() }
 
+/// The verdict of a named test command's output, for progress scoring: `Some(passed)`
+/// when the command is a recognized test runner and its output is a real run (a
+/// nonzero status or a reported failure is a failure; a run that collected no tests
+/// is not a verdict). `None` for anything else, which earns no test credit.
+pub(super) fn test_outcome(command: &str, output: &str) -> Option<bool> {
+    let runner = check_command(command)?;
+    if !output.trim_start().starts_with('{') {
+        return Some(false);
+    }
+    let result = serde_json::Deserializer::from_str(output).into_iter::<Value>().next().and_then(|r| r.ok())?;
+    // Only a completed run carries an integer exit status. A background launch
+    // returns `{"status":"running"}` and is not a verdict yet.
+    let Some(status) = result["status"].as_i64() else {
+        return None;
+    };
+    if status != 0 {
+        return Some(false);
+    }
+    let stdout = result["stdout"].as_str().unwrap_or_default();
+    let stderr = result["stderr"].as_str().unwrap_or_default();
+    if ["test result: FAILED", "FAILED (", "--- FAIL:", "FAIL:"]
+        .iter()
+        .any(|marker| stdout.contains(marker) || stderr.contains(marker))
+    {
+        return Some(false);
+    }
+    if runner.no_tests(stdout, stderr) {
+        return None;
+    }
+    Some(true)
+}
+
 fn check_command(command: &str) -> Option<Runner> {
     if command.contains([';', '|', '&', '`', '$', '\n', '>', '<']) { return None; }
     let words = shell_tokens(command);

@@ -992,8 +992,27 @@ impl Model {
             let request = self.client.post(url.clone()).headers(headers).body(bytes);
             // The reservation lives until this attempt is answered: a failure gives the
             // estimate back, a reply replaces it with the usage the provider reported.
-            let reservation = self.budget.as_ref().map(|budget| budget.request(estimate)).transpose()?;
-            let response = match request.send().await {
+            let reservation = match self.budget.as_ref() {
+                Some(budget) => Some(budget.admit(estimate).await?),
+                None => None,
+            };
+            let deadline = reservation
+                .as_ref()
+                .and_then(crate::scheduler::Reservation::deadline)
+                .map(tokio::time::Instant::from_std);
+            let sent = match deadline {
+                Some(at) => match tokio::time::timeout_at(at, request.send()).await {
+                    Ok(sent) => sent,
+                    Err(_) => {
+                        if let Some(budget) = &self.budget {
+                            budget.mark_deadline();
+                        }
+                        return Err("deadline".into());
+                    }
+                },
+                None => request.send().await,
+            };
+            let response = match sent {
                 Ok(response) => response,
                 Err(error) => {
                     let retryable = error.is_timeout() || error.is_connect() || error.is_request();
@@ -1017,9 +1036,19 @@ impl Model {
                 // ends before the model produced anything is worth another attempt, exactly
                 // like a request that never got its headers.
                 let result = if legacy {
-                    self.read_response(response, api.codec(), key, requested, tx, !tools.is_empty()).await
+                    let read = self.read_response(response, api.codec(), key, requested, tx, !tools.is_empty());
+                    match deadline {
+                        Some(at) => match tokio::time::timeout_at(at, read).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if let Some(budget) = &self.budget { budget.mark_deadline(); }
+                                return Err("deadline".into());
+                            }
+                        },
+                        None => read.await,
+                    }
                 } else {
-                    async {
+                    let read = async {
                         let reply =
                             wire::read_native(response, &route, &secrets, ids.clone(), self.progress, requested, tx).await?;
                         if api == Api::Gemini { gemini::validate_calls(&body, &reply.parts)?; }
@@ -1028,13 +1057,22 @@ impl Model {
                             message["lyon_native"] = wire::envelope(api, &source, &reply.parts)?;
                         }
                         Ok((message, reply.usage))
+                    };
+                    match deadline {
+                        Some(at) => match tokio::time::timeout_at(at, read).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if let Some(budget) = &self.budget { budget.mark_deadline(); }
+                                return Err("deadline".into());
+                            }
+                        },
+                        None => read.await,
                     }
-                    .await
                 };
                 let first = result.as_ref().err().and_then(|error| error.downcast_ref::<FirstDelta>()).cloned();
                 let Some(first) = first else {
                     let (message, usage) = result?;
-                    if let Some(reservation) = reservation { reservation.settle(usage.total()); }
+                    if let Some(reservation) = reservation { reservation.settle_usage(usage.prompt, usage.completion, usage.total()); }
                     return Ok((message, usage));
                 };
                 let text = if first.timeout {
@@ -4149,9 +4187,8 @@ mod tests {
             ("200 OK", ok.into_bytes()),
         ]);
         let mut model = Model::without_proxy(&base, None, "test").unwrap();
-        let budget = crate::scheduler::Budget(
+        let budget = crate::scheduler::Budget::new(
             crate::scheduler::Policy { requests: 2, ..crate::scheduler::Policy::default() },
-            Arc::default(),
         );
         model.budget = Some(budget.clone());
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -4185,9 +4222,8 @@ mod tests {
             br#"{"error":{"message":"overloaded"}}"#.to_vec(),
         )]);
         let mut model = Model::without_proxy(&base, None, "test").unwrap();
-        let budget = crate::scheduler::Budget(
+        let budget = crate::scheduler::Budget::new(
             crate::scheduler::Policy { requests: 1, ..crate::scheduler::Policy::default() },
-            Arc::default(),
         );
         model.budget = Some(budget.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -4218,9 +4254,8 @@ mod tests {
             "test",
         )
         .unwrap();
-        let budget = crate::scheduler::Budget(
+        let budget = crate::scheduler::Budget::new(
             crate::scheduler::Policy { requests: 1, ..crate::scheduler::Policy::default() },
-            Arc::default(),
         );
         model.budget = Some(budget.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(16);

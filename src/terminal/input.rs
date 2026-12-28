@@ -134,7 +134,8 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                 // review keeps its own viewport.
                 let old_top = rows.saturating_sub(FOOTER + old_reserved);
                 queue!(out, cursor::MoveTo(0, old_top), Clear(ClearType::FromCursorDown))?;
-                if state.scroll.is_none() {
+                let dock_shrunk = !interactive_menu && state.last_dock_panel_rows > dock_panel.len() as u16;
+                if (!out.inline || dock_shrunk) && state.scroll.is_none() {
                     repaint_scroll_region(out, columns, rows, reserved_above)?;
                 } else {
                     set_scroll_bottom(out, rows.saturating_sub(FOOTER + reserved_above))?;

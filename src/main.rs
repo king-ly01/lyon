@@ -49,9 +49,18 @@ pub struct Chat {
     pub store: store::Store,
     pub id: Option<String>,
     pub runtime: tokio::runtime::Handle,
+    /// Per-turn identity shared by the submit side and the job that runs the prompt,
+    /// so the prompt row and the job's first event are ordered rows of one task.
+    pub(crate) envelope: std::sync::Arc<std::sync::Mutex<crate::progress::Envelope>>,
 }
 
 impl Chat {
+    /// Opens the turn for a prompt about to be queued: the stamp names the task the
+    /// prompt row is journaled under, and the job continues the same envelope.
+    pub(crate) fn open_turn(&self, prompt: &str) -> crate::progress::Stamp {
+        self.envelope.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open_turn(prompt)
+    }
+
     fn switch_session(&mut self, next: Option<String>) {
         self.switch_after_park(next, false);
     }
@@ -566,6 +575,18 @@ struct Args {
     /// 单轮工具调用硬上限（1–2000，显式设置即固定）。默认主控最多 5000 次，连续重复会提前停止；预算拦截不扣执行次数。
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=2000))]
     max_tool_calls: Option<u16>,
+    /// 单轮费用硬上限（正整数费用单位）；未指定不限制
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_cost_units: Option<u64>,
+    /// 每千输入 token 的费用单位（需配合 --max-cost-units）
+    #[arg(long, allow_hyphen_values = true)]
+    cost_in_per_ktok: Option<i64>,
+    /// 每千输出 token 的费用单位（需配合 --max-cost-units）
+    #[arg(long, allow_hyphen_values = true)]
+    cost_out_per_ktok: Option<i64>,
+    /// 单轮截止时间，例如 30s、2m、500ms；未指定不限制
+    #[arg(long, value_parser = parse_timeout_value)]
+    turn_timeout: Option<std::time::Duration>,
     /// 生成优先：限制每轮只读探索次数，0 表示直接写入（仍需授权）
     #[arg(long, requires = "single_prompt")]
     max_read_calls: Option<usize>,
@@ -1577,9 +1598,20 @@ fn run() -> Result<()> {
         store,
         id,
         runtime: runtime.handle().clone(),
+        envelope: Default::default(),
     };
     if let Some(limit) = args.max_tool_calls {
         chat.engine = chat.engine.with_max_tool_calls(limit.into());
+    }
+    if let Some(units) = args.max_cost_units {
+        chat.engine = chat.engine.with_cost_limit(
+            units,
+            args.cost_in_per_ktok.unwrap_or(0).max(0) as u64,
+            args.cost_out_per_ktok.unwrap_or(0).max(0) as u64,
+        );
+    }
+    if let Some(timeout) = args.turn_timeout {
+        chat.engine = chat.engine.with_turn_timeout(timeout);
     }
     chat.engine.max_read_calls = args.max_read_calls;
     if let Some(path) = args.batch {
@@ -1598,7 +1630,6 @@ fn run() -> Result<()> {
             engine: chat.engine.cancellable_job(),
             ..chat
         };
-        // Name the session before any work starts, so an interrupted run can be resumed.
         if prompt.trim().is_empty() {
             return Err(crate::t!("输入不能为空").into());
         }
@@ -1770,11 +1801,34 @@ async fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize
         Some(limit) => engine.with_max_tool_calls(limit),
         None => engine,
     };
+    let engine = engine.inherit_hard_limits(&chat.engine);
     Ok(Chat {
         settings,
         engine: engine.cancellable_job(),
         ..chat.clone()
     })
+}
+
+fn parse_timeout_value(raw: &str) -> std::result::Result<std::time::Duration, String> {
+    let raw = raw.trim();
+    let (number, scale) = if let Some(value) = raw.strip_suffix("ms") {
+        (value, 1)
+    } else if let Some(value) = raw.strip_suffix('s') {
+        (value, 1_000)
+    } else if let Some(value) = raw.strip_suffix('m') {
+        (value, 60_000)
+    } else {
+        (raw, 1_000)
+    };
+    let amount: u64 = number
+        .parse()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "--turn-timeout must be a positive duration".to_owned())?;
+    let millis = amount
+        .checked_mul(scale)
+        .ok_or_else(|| "--turn-timeout must be a positive duration".to_owned())?;
+    Ok(std::time::Duration::from_millis(millis))
 }
 
 /// Whether the session's active turn already holds the user's request; a `-f` file
@@ -2068,6 +2122,11 @@ async fn ask_turn(
     let (answer, output) = tokio::join!(answer, async {
         // A single slow-start notice, not model content or proof of progress.
         let mut first = matches!(format, Some(Output::Text | Output::StreamJson));
+        // Every event of this turn carries the same task id and an increasing task_seq,
+        // so a piped stream-json consumer and an attached terminal replay the same trace.
+        let mut envelope = progress::Envelope::default();
+        let stamp0 = envelope.begin_for(&prompt);
+        let task_id = stamp0.task_id.clone().unwrap_or_default();
         loop {
             let event = if first {
                 first = false;
@@ -2089,7 +2148,7 @@ async fn ask_turn(
                             "type":"progress", "source":"system", "phase":"waiting",
                             "goal":"respond_to_request", "step":"first_response", "waiting_for":"model", "next":"continue_turn",
                             "elapsed_ms":started.elapsed().as_millis(), "action_required":false,
-                            "session":id, "text":text,
+                            "session":id, "text":text, "category":"meta", "task_id":task_id, "task_seq":envelope.stamp().task_seq,
                         });
                         if let Err(error) = writeln!(io::stdout(), "{notice}") {
                             chat.engine.try_cancel();
@@ -2165,7 +2224,7 @@ async fn ask_turn(
                     _ => continue,
                 }
             } else if format == Some(Output::StreamJson) {
-                writeln!(io::stdout(), "{}", event.json(&id))
+                writeln!(io::stdout(), "{}", event.stamped_json(&id, &envelope.stamp()))
             } else {
                 continue;
             };
@@ -2174,8 +2233,12 @@ async fn ask_turn(
                 return Err(error);
             }
         }
-        Ok(())
+        // The terminal records below close the same stamped trace: the last
+        // per-task sequence the stream emitted, so `task_seq` stays monotonic.
+        Ok(envelope.stamp())
     });
+    // The stamp of the stream's last record, for the terminal `error`/`result` payloads.
+    let stamp = output.as_ref().map(|s| s.clone()).unwrap_or_default();
     let background = if tools.detached && answer.is_ok() && output.is_ok() {
         match tokio::time::timeout(std::time::Duration::from_secs(3600), chat.engine.drain_tasks(&id)).await {
             Ok(tasks) => write_background_finals(io::stdout().lock(), &id, tasks),
@@ -2218,6 +2281,8 @@ async fn ask_turn(
                     "type": "error",
                     "session": id,
                     "ok": false,
+                    "task_id": stamp.task_id.clone().unwrap_or_default(),
+                    "task_seq": stamp.task_seq,
                     "tools": tools.to_json(),
                     "model": model_name,
                     "elapsed_ms": elapsed_ms,
@@ -2266,6 +2331,8 @@ async fn ask_turn(
                 "type": "result",
                 "session": id,
                 "ok": stop_reason.is_none(),
+                "task_id": stamp.task_id.clone().unwrap_or_default(),
+                "task_seq": stamp.task_seq,
                 "stop_reason": stop_reason,
                 "verification": tools.verdict,
                 "tools": tools.to_json(),

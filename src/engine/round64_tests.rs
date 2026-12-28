@@ -1225,3 +1225,53 @@ async fn r64_policy_denied_escalation_with_reviewer_is_refused_by_name() -> Resu
     task.await.unwrap()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn run_06_hard_budget_enforced() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let engine = r64_parent_engine(&fixture, &fixture.root, false, false)?
+        .with_cost_limit(1_000_000, 1, 1);
+    let id = fixture.store.create("budget").await?;
+    std::fs::write(fixture.root.join("note.txt"), "hello")?;
+    let (tx, _rx) = mpsc::channel(64);
+    let run = {
+        let engine = engine.clone();
+        let id = id.clone();
+        tokio::spawn(async move { engine.answer_with_verdict(&id, "inspect", tx).await })
+    };
+    fixture.request().await.answer_with_usage(
+        call_as("read_1", "read_file", json!({"path": "note.txt"})),
+        json!({"prompt_tokens": 500_000_000, "completion_tokens": 500_000_000, "total_tokens": 1_000_000_000}),
+    );
+    let (_, _, reason) = run.await.unwrap()?;
+    assert_eq!(reason, Some("cost_limit"));
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "no model request may follow an exhausted monetary cap"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_06_deadline_stops_a_slow_model_request() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let engine = r64_parent_engine(&fixture, &fixture.root, false, false)?
+        .with_turn_timeout(Duration::from_millis(60));
+    let id = fixture.store.create("deadline").await?;
+    let (tx, _rx) = mpsc::channel(64);
+    let run = {
+        let engine = engine.clone();
+        let id = id.clone();
+        tokio::spawn(async move { engine.answer_with_verdict(&id, "wait", tx).await })
+    };
+    let held = fixture.request().await;
+    let (_, _, reason) = tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert_eq!(reason, Some("deadline"));
+    drop(held);
+    assert!(fixture.requests.try_recv().is_err());
+
+    Ok(())
+}

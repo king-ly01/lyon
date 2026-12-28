@@ -45,6 +45,9 @@ pub struct Policy {
     pub tasks: usize,
     pub tokens: u64,
     pub requests: usize,
+    pub cost: u64,
+    pub price_in: u64,
+    pub price_out: u64,
 }
 
 impl Default for Policy {
@@ -55,6 +58,9 @@ impl Default for Policy {
             tasks: 64,
             tokens: 0,
             requests: 512,
+            cost: 0,
+            price_in: 0,
+            price_out: 0,
         }
     }
 }
@@ -128,6 +134,7 @@ impl Policy {
             tasks,
             tokens,
             requests,
+            ..
         } = policy;
         let mode = if matches!(mode, "auto" | "manual") {
             format!("{mode} {ceiling}")
@@ -326,12 +333,32 @@ pub struct Spend {
     pub tokens: u64,
     /// What the requests still in flight reserved against the token cap.
     pub in_flight: u64,
+    pub cost: u64,
+    pub denied: Option<&'static str>,
 }
 
+pub const MAX_PRICE_PER_KTOK: u64 = 1_000_000;
+
 #[derive(Clone)]
-pub struct Budget(pub Policy, pub Arc<Mutex<Spend>>);
+pub struct Budget(
+    pub Policy,
+    pub Arc<Mutex<Spend>>,
+    pub Arc<tokio::sync::Mutex<()>>,
+    pub Option<Instant>,
+);
 
 impl Budget {
+    pub fn new(mut policy: Policy) -> Self {
+        policy.price_in = policy.price_in.min(MAX_PRICE_PER_KTOK);
+        policy.price_out = policy.price_out.min(MAX_PRICE_PER_KTOK);
+        Self(policy, Arc::default(), Arc::default(), None)
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.3 = deadline;
+        self
+    }
+
     /// Admits one request against the shared limits. The request is counted, and its
     /// `estimate` is reserved against the token cap together with everything spent and
     /// everything other requests still in flight reserved: requests that run at the
@@ -339,7 +366,48 @@ impl Budget {
     /// request that is never answered does not spend the cap. What the provider
     /// reports later replaces the estimate through [`Reservation::settle`].
     pub fn request(&self, estimate: u64) -> Result<Reservation> {
+        self.reserve(estimate, None)
+    }
+
+    /// Serializes requests under a monetary cap, matching the turn's single shared
+    /// spending window: concurrent callers wait their turn and later admissions see
+    /// the settled cost instead of all passing against the same stale total.
+    pub async fn admit(&self, estimate: u64) -> Result<Reservation> {
+        let gate = if self.0.cost > 0 {
+            Some(self.2.clone().lock_owned().await)
+        } else {
+            None
+        };
+        self.reserve(estimate, gate)
+    }
+
+    fn reserve(
+        &self,
+        estimate: u64,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Reservation> {
         let mut spend = self.1.lock().unwrap();
+        if let Some(deadline) = self.3 {
+            if spend.denied.is_none() && Instant::now() >= deadline {
+                spend.denied = Some("deadline");
+            }
+            if let Some(reason) = spend.denied {
+                return Err(format!("shared {reason} reached").into());
+            }
+        }
+        if self.0.cost > 0 {
+            let rate = self.0.price_in.max(self.0.price_out);
+            let prospective = estimate.saturating_mul(rate).saturating_add(999) / 1000;
+            if spend.denied.is_none()
+                && (spend.cost >= self.0.cost
+                    || spend.cost.saturating_add(prospective) > self.0.cost)
+            {
+                spend.denied = Some("cost_limit");
+            }
+            if let Some(reason) = spend.denied {
+                return Err(format!("shared {reason} reached").into());
+            }
+        }
         if spend.requests >= self.0.requests {
             return Err("shared request_limit reached".into());
         }
@@ -358,7 +426,24 @@ impl Budget {
             budget: self.clone(),
             estimate,
             held: true,
+            deadline: self.3,
+            _gate: gate,
         })
+    }
+
+    pub fn mark_deadline(&self) {
+        let mut spend = self.1.lock().unwrap();
+        if spend.denied.is_none() {
+            spend.denied = Some("deadline");
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        self.1.lock().unwrap().denied
+    }
+
+    pub fn cost_spent(&self) -> u64 {
+        self.1.lock().unwrap().cost
     }
 }
 
@@ -369,17 +454,34 @@ pub struct Reservation {
     budget: Budget,
     estimate: u64,
     held: bool,
+    deadline: Option<Instant>,
+    _gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Reservation {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Records `usage` tokens as spent and releases the estimate.
-    pub fn settle(mut self, usage: u64) {
+    pub fn settle(self, usage: u64) {
+        self.settle_usage(0, 0, usage);
+    }
+
+    pub fn settle_usage(mut self, prompt: u64, completion: u64, usage: u64) {
         let mut spend = self.budget.1.lock().unwrap();
         if self.held {
             self.held = false;
             spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
         }
         spend.tokens = spend.tokens.saturating_add(usage);
+        if self.budget.0.cost > 0 {
+            let numerator = prompt
+                .saturating_mul(self.budget.0.price_in)
+                .saturating_add(completion.saturating_mul(self.budget.0.price_out));
+            let charge = numerator.saturating_add(999) / 1000;
+            spend.cost = spend.cost.saturating_add(charge);
+        }
     }
 
     fn release(&mut self) {
@@ -435,7 +537,7 @@ mod tests {
 
     #[test]
     fn in_flight_estimates_count_against_the_token_cap_until_settled() {
-        let budget = Budget(Policy { tokens: 1000, ..Policy::default() }, Arc::default());
+        let budget = Budget::new(Policy { tokens: 1000, ..Policy::default() });
         let admitted = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| budget.request(400)))
@@ -848,7 +950,7 @@ mod tests {
             let state = gate.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(state.active, 0, "a poisoned Slot::drop must still release the slot");
 
-            let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+            let budget = Budget::new(Policy { tokens: 100, ..Policy::default() });
             let reservation = budget.request(50).unwrap();
             let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _spend = budget.1.lock().unwrap();
@@ -889,9 +991,118 @@ mod tests {
         drop(slot);
         assert_eq!(gate.state.lock().unwrap().active, 0);
 
-        let budget = Budget(Policy { tokens: 100, ..Policy::default() }, Arc::default());
+        let budget = Budget::new(Policy { tokens: 100, ..Policy::default() });
         let reservation = budget.request(50).unwrap();
         drop(reservation);
         assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_boundary_matrix() {
+        for (steps, want_ok, want_deny) in [(999usize, 999, false), (1000, 1000, false), (1001, 1000, true)] {
+            let budget = Budget::new(Policy { cost: 1000, price_in: 1, price_out: 1, requests: 2000, ..Policy::default() });
+            let mut admitted = 0;
+            let mut denied = false;
+            for _ in 0..steps {
+                match budget.admit(10).await {
+                    Ok(reservation) => {
+                        admitted += 1;
+                        reservation.settle_usage(500, 500, 1000);
+                    }
+                    Err(error) => {
+                        assert!(error.to_string().contains("cost_limit"), "{error}");
+                        denied = true;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(admitted, want_ok, "steps={steps}");
+            assert_eq!(denied, want_deny, "steps={steps}");
+            assert!(budget.cost_spent() <= 1000);
+            if want_deny {
+                assert_eq!(budget.stop_reason(), Some("cost_limit"));
+                assert!(budget.admit(1).await.is_err(), "a denied cap stays closed");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_concurrent_reservations_share_one_cap() {
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let budget = budget.clone();
+            tasks.spawn(async move {
+                match tokio::time::timeout(Duration::from_millis(80), budget.admit(1)).await {
+                    Ok(Ok(reservation)) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        reservation.settle_usage(1000, 0, 1000);
+                        true
+                    }
+                    Ok(Err(error)) => {
+                        assert!(error.to_string().contains("cost_limit"), "{error}");
+                        false
+                    }
+                    Err(_) => false,
+                }
+            });
+        }
+        let mut admitted = 0;
+        while let Some(result) = tasks.join_next().await {
+            admitted += usize::from(result.unwrap());
+        }
+        assert!(admitted <= 10, "admitted {admitted} reservations past a cap of 10");
+        assert_eq!(budget.cost_spent(), (admitted as u64) * 1);
+        assert_eq!(budget.stop_reason(), Some("cost_limit"));
+    }
+
+    #[tokio::test]
+    async fn run_06_deadline_stops_and_is_not_refunded() {
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let budget = Budget::new(Policy { cost: 100, price_in: 1, price_out: 1, ..Policy::default() })
+            .with_deadline(Some(deadline));
+        let reservation = budget.admit(1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        reservation.settle_usage(500, 500, 1000);
+        assert_eq!(budget.cost_spent(), 1, "work dispatched before the deadline is charged");
+        let error = budget.admit(1).await.err().unwrap().to_string();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(budget.admit(1).await.is_err(), "settling does not reopen an expired deadline");
+        assert_eq!(budget.stop_reason(), Some("deadline"));
+    }
+
+    #[tokio::test]
+    async fn run_06_cost_limit_prices_are_bounded_and_round_up() {
+        let budget = Budget::new(Policy {
+            cost: 100,
+            price_in: u64::MAX,
+            price_out: MAX_PRICE_PER_KTOK + 1,
+            ..Policy::default()
+        });
+        assert_eq!(budget.0.price_in, MAX_PRICE_PER_KTOK);
+        assert_eq!(budget.0.price_out, MAX_PRICE_PER_KTOK);
+        let rounded = Budget::new(Policy { cost: 100, price_in: 1, price_out: 0, ..Policy::default() });
+        rounded.admit(1).await.unwrap().settle_usage(1, 0, 1);
+        assert_eq!(rounded.cost_spent(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_06_single_request_cannot_admit_past_remaining_cost() {
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        // 15k tokens at 1/k is prospective cost 15 against a hard limit of 10.
+        let error = budget.admit(15_000).await.err().unwrap().to_string();
+        assert!(error.contains("cost_limit"), "{error}");
+        assert_eq!(budget.stop_reason(), Some("cost_limit"));
+        assert_eq!(budget.cost_spent(), 0, "a refused request is never charged");
+
+        let budget = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        budget.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
+        assert_eq!(budget.cost_spent(), 6);
+        let error = budget.admit(5_000).await.err().unwrap().to_string();
+        assert!(error.contains("cost_limit"), "{error}");
+        let exact = Budget::new(Policy { cost: 10, price_in: 1, price_out: 1, ..Policy::default() });
+        exact.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
+        exact.admit(4_000).await.unwrap().settle_usage(4_000, 0, 4_000);
+        assert_eq!(exact.cost_spent(), 10);
     }
 }

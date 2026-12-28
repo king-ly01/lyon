@@ -59,6 +59,9 @@ struct TurnProgress {
     paths: HashSet<String>,
     states: HashSet<(String, String)>,
     edits: HashSet<(String, Option<[u8; 32]>)>,
+    /// Named shell-test outcomes: a test whose verdict changed (pass → fail or the
+    /// reverse) is new evidence; the same verdict again is a rerun and earns nothing.
+    checks: HashSet<(String, bool)>,
     credit: usize,
     last: usize,
     recent: std::collections::VecDeque<Vec<String>>,
@@ -71,32 +74,48 @@ enum Observation {
     Other,
     Read(String, String),
     Checklist(String),
+    /// A named test command with its verdict, so a failing run and a passing run of
+    /// the same test are two distinct facts and a repeat of either is not.
+    ShellTest(String, bool),
     Tasks { action: String, states: Vec<(String, String)>, output: String, wait: bool },
     Edit(Vec<ChangeDigest>),
 }
 
+/// The identity a read path scores under: an absolute path keeps its normalized
+/// components (mapped to `@alias/rest` under a configured extra root); a relative
+/// path is `./`-prefixed; `@alias/rest` keeps its alias prefix whether configured
+/// or not, so two alias roots and the workspace-relative spelling stay distinct.
+fn read_identity(raw: &str, aliases: &[(String, std::path::PathBuf)]) -> Option<String> {
+    let path = std::path::Path::new(raw);
+    if path.is_absolute() {
+        let normalized = path.components().collect::<std::path::PathBuf>();
+        for (alias, root) in aliases {
+            if let Ok(rest) = normalized.strip_prefix(root) {
+                let parts = Tools::parts(rest.to_str()?).ok()?;
+                return Some(if parts.is_empty() { format!("@{alias}") } else { format!("@{alias}/{}", parts.join("/")) });
+            }
+        }
+        return Some(normalized.to_string_lossy().into_owned());
+    }
+    let (prefix, rest) = match raw.strip_prefix('@') {
+        Some(rest) => {
+            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
+            (format!("@{alias}/"), rest)
+        }
+        None => ("./".to_owned(), raw),
+    };
+    let parts = Tools::parts(rest).ok()?;
+    if parts.is_empty() { return None; }
+    Some(prefix + &parts.join("/"))
+}
+
 impl Observation {
-    fn success(name: &str, call: &Call, output: &str) -> Self {
+    fn success(name: &str, call: &Call, output: &str, aliases: &[(String, std::path::PathBuf)]) -> Self {
         match name {
             "read_file" => {
                 let raw = call.text("path").unwrap_or_default();
                 // Tools::locate already authorized successful absolute reads under extra or skills roots.
-                let path = std::path::Path::new(raw);
-                let path = if path.is_absolute() {
-                    path.components().collect::<std::path::PathBuf>().to_string_lossy().into_owned()
-                } else {
-                    // Like Tools::locate, recognize aliases before normalizing components, without trimming.
-                    let (prefix, rest) = match raw.strip_prefix('@') {
-                        Some(rest) => {
-                            let (alias, rest) = rest.split_once('/').unwrap_or((rest, "."));
-                            (format!("@{alias}/"), rest)
-                        }
-                        None => ("./".to_owned(), raw),
-                    };
-                    let Ok(parts) = Tools::parts(rest) else { return Self::Other };
-                    if parts.is_empty() { return Self::Other; }
-                    prefix + &parts.join("/")
-                };
+                let Some(path) = read_identity(raw, aliases) else { return Self::Other };
                 let layer = |name: &str| call.args["content_layers"].as_array()
                     .is_some_and(|layers| layers.iter().any(|v| v == name));
                 // Mirror tools::multimodal::read and the text fallback, not the shared schema.
@@ -203,6 +222,13 @@ impl TurnProgress {
                         novel |= fresh && !empty_create;
                     }
                     novel
+                }
+                Observation::ShellTest(name, passed) => {
+                    // A verdict not yet seen for this test is new evidence (a failure
+                    // most of all); the same verdict again is a rerun without credit
+                    // and, like any repeated poll, counts toward the idle stop.
+                    polls.push(format!("test:{name}:{passed}"));
+                    self.checks.insert((name, passed))
                 }
                 Observation::Other => false,
             };
@@ -1885,6 +1911,10 @@ pub struct Engine {
     compact_bytes: usize,
     max_tool_calls: usize,
     explicit_tool_limit: bool,
+    cost_limit: u64,
+    cost_in_per_ktok: u64,
+    cost_out_per_ktok: u64,
+    turn_timeout: Option<Duration>,
     pub(crate) default_requests: bool,
     pub(crate) outer_fallback: bool,
     pub(crate) max_read_calls: Option<usize>,
@@ -2021,6 +2051,10 @@ impl Engine {
             agents: 0,
             max_tool_calls: DEFAULT_TOOL_CEILING,
             explicit_tool_limit: false,
+            cost_limit: 0,
+            cost_in_per_ktok: 0,
+            cost_out_per_ktok: 0,
+            turn_timeout: None,
             default_requests: true,
             outer_fallback: false,
             max_read_calls: None,
@@ -2939,6 +2973,26 @@ impl Engine {
         self
     }
 
+    pub fn with_cost_limit(mut self, units: u64, price_in: u64, price_out: u64) -> Self {
+        self.cost_limit = units;
+        self.cost_in_per_ktok = price_in;
+        self.cost_out_per_ktok = price_out;
+        self
+    }
+
+    pub(crate) fn inherit_hard_limits(mut self, other: &Engine) -> Self {
+        self.cost_limit = other.cost_limit;
+        self.cost_in_per_ktok = other.cost_in_per_ktok;
+        self.cost_out_per_ktok = other.cost_out_per_ktok;
+        self.turn_timeout = other.turn_timeout;
+        self
+    }
+
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = Some(timeout);
+        self
+    }
+
     /// The current per-turn tool-call limit, without changing it.
     pub(crate) fn max_tool_calls(&self) -> usize {
         self.max_tool_calls
@@ -3044,7 +3098,11 @@ impl Engine {
         if self.default_requests {
             policy.requests = policy.requests.max(turn_steps(self.max_tool_calls));
         }
-        run.budget = Some(crate::scheduler::Budget(policy, Arc::default()));
+        policy.cost = self.cost_limit;
+        policy.price_in = self.cost_in_per_ktok;
+        policy.price_out = self.cost_out_per_ktok;
+        let deadline = self.turn_timeout.map(|timeout| Instant::now() + timeout);
+        run.budget = Some(crate::scheduler::Budget::new(policy).with_deadline(deadline));
         run.run_turn(id, prompt, tx).await
     }
 
@@ -3137,6 +3195,25 @@ impl Engine {
         let Some((_guard, mut write, user, compacted)) = turn else {
             return result.map(|_| (String::new(), "UNVERIFIED", None));
         };
+        if let Err(error) = &result {
+            let text = error.to_string();
+            let reason = if text.contains("cost_limit") {
+                Some("cost_limit")
+            } else if text.contains("deadline") {
+                Some("deadline")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                write.stop_reason = Some(reason);
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!("[已停止：{reason}]"),
+                    "lyon_interruption": reason,
+                }));
+                result = Ok(());
+            }
+        }
         if result.is_ok() && !write.failed_delegates.0.is_empty() {
             write.stop_reason.get_or_insert("delegate_failed");
             write.verdict = "FAILED";
@@ -3607,6 +3684,10 @@ impl Engine {
         let mut budget_reminded = false;
         let pending_mcp_defs: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
         let elastic = !detached && parent.is_none() && self.elastic_parent();
+        // Scoring is not a privilege of the elastic ceiling: every host turn records
+        // what its tools showed, so a loop of re-reads stops under an explicit budget too.
+        let scoring = !detached && parent.is_none();
+        let aliases = tools.as_ref().map(Tools::extra_dirs).unwrap_or_default();
         let mut evidence = TurnProgress::default();
         let mut tool_limit = self.child_budget.as_ref().map_or(self.max_tool_calls, |b| b.session_limit).max(1);
         let mut max_steps = if elastic { ELASTIC_STEPS } else { turn_steps(self.max_tool_calls) };
@@ -4996,11 +5077,25 @@ impl Engine {
                 } else {
                     summary
                 };
-                // An explicit tool budget disables elastic progress, not verification.
+                // Progress scoring runs for every turn of the host, not only under
+                // the elastic ceiling: an explicit budget still needs the idle-loop
+                // stop, and a named test's verdict is evidence whether it passed or failed.
                 let observation = if ok && call.changes.as_ref().is_some_and(|c| c.deltas.is_empty()) {
                     Observation::Edit(Vec::new())
-                } else if elastic && ok && let Ok(output) = &result {
-                    Observation::success(&name, &call, output)
+                } else if scoring && allowed && matches!(name.as_str(), "shell" | "background_run")
+                    && let Some(command) = call.args["command"].as_str()
+                    && shell_is_test(command)
+                {
+                    match &result {
+                        // A run that collected no tests is not a verdict: only a real
+                        // pass/fail outcome earns named-test credit.
+                        Ok(output) => verification::test_outcome(command, output)
+                            .map(|passed| Observation::ShellTest(command.trim().to_owned(), passed))
+                            .unwrap_or(Observation::Other),
+                        Err(_) => Observation::ShellTest(command.trim().to_owned(), false),
+                    }
+                } else if scoring && ok && let Ok(output) = &result {
+                    Observation::success(&name, &call, output, &aliases)
                 } else { Observation::Other };
                 let succeeded = result.is_ok();
                 let blocked_by_hook = blocked.is_some();
@@ -5512,7 +5607,7 @@ impl Engine {
             if let Some((id, write)) = turn.as_mut() {
                 self.checkpoint(id, write, messages).await?;
             }
-            if elastic && evidence.observe_free(observations, used_before, !edit_requested, &refusals, &admitted_free) {
+            if scoring && evidence.observe_free(observations, used_before, !edit_requested, &refusals, &admitted_free) {
                 stalled = true;
                 break;
             }
@@ -8134,6 +8229,7 @@ mod tests {
         let poll = |action, status, elapsed| Observation::success(
             "manage_task", &Call::parse(&json!({"action":action}).to_string()),
             &json!({"task_id":"job", "status":status, "elapsed":elapsed}).to_string(),
+            &[],
         );
         for n in 0..IDLE_BATCHES {
             let batch = vec![poll("status", "running", n)];
@@ -8168,6 +8264,180 @@ mod tests {
         }
     }
 
+    /// [RUN-01] Replay of the read-heavy incident: 32 batches, 140 `read_file` calls,
+    /// 84 distinct files, 40 alias re-reads and 8 polling batches re-reading a growing
+    /// log. The legacy guard compared raw call arguments, so the growing log looked
+    /// like 8 identical batches and the turn stopped on batch 13 of 32. The sanitized
+    /// identity (`Observation::success`) keys a read by path and content, so the
+    /// growing log is new output each time, so the turn never stalls and completes
+    /// all 32 batches within its budget.
+    #[test]
+    fn run01_incident_replay_sanitized_reads_continue_where_the_legacy_guard_stopped_at_13_of_32() {
+        // Batches 0..=4 and 13..=31 read fresh files (84 calls); batches 13..=31 and
+        // batch 4 re-read the previous fresh file through an alias (40 calls); batches
+        // 5..=12 poll two logs whose content grows between polls (16 calls).
+        let mut log_len = 0;
+        let mut next_fresh = 0;
+        // Each batch with the log length its polls observe.
+        let batches: Vec<(Vec<Call>, usize)> = (0..32)
+            .map(|b| {
+                let mut calls = Vec::new();
+                if (0..=4).contains(&b) || (13..32).contains(&b) {
+                    // The 24 fresh batches alternate 4 and 3 new files: 84 in all.
+                    let position = if b <= 4 { b } else { 5 + (b - 13) };
+                    let files = if position % 2 == 0 { 4 } else { 3 };
+                    let base = next_fresh;
+                    next_fresh += files;
+                    for f in base..base + files {
+                        calls.push(Call::parse(&json!({ "path": format!("src/mod_{f:03}.rs") }).to_string()));
+                    }
+                    if b >= 13 || b == 4 {
+                        let alias = if b % 2 == 0 { format!("./src/mod_{base:03}.rs") } else { format!("@root/src/mod_{base:03}.rs") };
+                        calls.push(Call::parse(&json!({ "path": alias }).to_string()));
+                        calls.push(Call::parse(&json!({ "path": format!("src/mod_{:03}.rs", base + 1), "start_line": 2, "end_line": 30 }).to_string()));
+                    }
+                } else {
+                    log_len += 1;
+                    for log in ["build.log", "test.log"] {
+                        calls.push(Call::parse(&json!({ "path": log }).to_string()));
+                    }
+                }
+                (calls, log_len)
+            })
+            .collect();
+        let total: usize = batches.iter().map(|(c, _)| c.len()).sum();
+        assert_eq!(total, 140, "the incident's call count");
+        let modules: HashSet<String> = batches.iter().flat_map(|(c, _)| c).map(|c| c.text("path").unwrap().to_owned())
+            .filter(|p| p.starts_with("src/mod_") || p.starts_with("./src/mod_") || p.starts_with("@root/src/mod_"))
+            .map(|p| p.rsplit('/').next().unwrap().to_owned()).collect();
+        assert_eq!(modules.len(), 84, "84 distinct modules");
+        let output = |call: &Call, log_len: usize| {
+            let path = call.text("path").unwrap();
+            if path.ends_with(".log") { format!("L1: line {log_len}") } else { format!("L1: fn {}() {{}}", path.rsplit('/').next().unwrap().replace(".rs", "")) }
+        };
+
+        // ---- Legacy guard: raw arguments decide identity; the growing log is invisible.
+        let mut seen_raw = HashSet::new();
+        let mut idle = 0;
+        let mut recent: std::collections::VecDeque<Vec<String>> = Default::default();
+        let mut legacy_stop = None;
+        for (b, (calls, _)) in batches.iter().enumerate() {
+            let mut polls = calls.iter().map(|c| c.text("path").unwrap().to_owned()).collect::<Vec<_>>();
+            polls.sort_unstable();
+            idle = if recent.contains(&polls) { idle + 1 } else { 1 };
+            if recent.len() == 4 { recent.pop_front(); }
+            recent.push_back(polls);
+            seen_raw.extend(calls.iter().map(|c| c.text("path").unwrap().to_owned()));
+            if idle >= IDLE_BATCHES {
+                legacy_stop = Some(b + 1);
+                break;
+            }
+        }
+        assert_eq!(legacy_stop, Some(13), "the incident stopped on batch 13 of 32");
+
+        // ---- Current guard: sanitized identities (path and content); no stall, no
+        // renewal needed: 140 calls stay under the budget, the turn just completes.
+        let mut progress = TurnProgress::default();
+        let mut limit = MAX_TOOL_CALLS;
+        let mut used = 0usize;
+        for (b, (calls, log_len)) in batches.iter().enumerate() {
+            let roots = [("root".to_owned(), std::path::PathBuf::from("/workspace/root"))];
+            let batch: Vec<Observation> = calls.iter().map(|c| Observation::success("read_file", c, &output(c, *log_len), &roots)).collect();
+            assert!(batch.iter().all(|o| matches!(o, Observation::Read(_, _))), "every call is a read");
+            let refused: Vec<Option<String>> = calls.iter().map(|_| None).collect();
+            let stalled = progress.observe(batch, used, true, &refused);
+            used += calls.len();
+            assert!(!stalled, "batch {b}: a growing log is new output, not a repeated poll");
+            assert!(!progress.renew(used, 0, &mut limit));
+        }
+        assert_eq!(used, total);
+        assert_eq!(limit, MAX_TOOL_CALLS, "no renewal: the workload never reached the budget");
+        // The workload is established by the sanitizer's identities, with nothing
+        // filtered out: 84 workspace modules, 10 modules reached through `@root`,
+        // plus the two logs that were polled. Alias spellings keep their root prefix.
+        let bare = |p: &String| p.trim_start_matches("./").to_owned();
+        assert_eq!(progress.paths.len(), 96, "84 workspace modules + 10 @root modules + 2 logs");
+        assert_eq!(progress.paths.iter().filter(|p| p.starts_with("@root/")).count(), 10, "alias root identity is preserved");
+        let module_paths: HashSet<String> = progress.paths.iter().map(bare).filter(|p| p.contains("mod_")).collect();
+        assert_eq!(module_paths.len(), 94, "84 workspace modules + 10 alias-root modules");
+        for n in 0..84 {
+            assert!(module_paths.contains(&format!("src/mod_{n:03}.rs")), "module {n} is an identity");
+        }
+        let logs: HashSet<String> = progress.paths.iter().map(bare).filter(|p| p.ends_with(".log")).collect();
+        assert_eq!(logs, HashSet::from(["build.log".to_owned(), "test.log".to_owned()]));
+        // A log polled with growing content is keyed by content: each poll of a log is
+        // the same path with a new key, so the two logs are two paths, not sixteen.
+        assert_eq!(progress.paths.iter().map(bare).filter(|p| p.ends_with(".log")).count(), 2);
+        // The same log read twice with the same content is still a repeated poll: the
+        // sanitizer keys content, not the clock.
+        let log = Call::parse(r#"{"path":"build.log"}"#);
+        let mut progress = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let read = Observation::success("read_file", &log, "L1: line 7", &[]);
+            assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
+        }
+    }
+
+    /// [RUN-01] In production the alias table comes from `Tools`, not from the test.
+    /// A configured `@alias` keeps its alias prefix, absolute paths under that root
+    /// map to the same `@alias/...` identity, and a relative path stays `./...`.
+    /// An alias that is not configured keeps its own spelling too.
+    #[test]
+    fn run01_alias_identity_comes_from_the_configured_tools_and_unknown_aliases_stay_distinct() {
+        let root = std::env::temp_dir().join(format!("lyon_run01_alias_{}", std::process::id()));
+        let added = std::env::temp_dir().join(format!("lyon_run01_added_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(added.join("src")).unwrap();
+        std::fs::write(added.join("src/mod_000.rs"), "pub fn a() {}\n").unwrap();
+        let tools = Tools::new(&root, true, true).unwrap().with_dir(&added).unwrap();
+        let aliases = tools.aliases();
+        let alias_roots = tools.extra_dirs();
+        let added_name = added.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(aliases, vec![added_name.clone()], "the alias is the added directory's name");
+        let alias_read = format!("@{added_name}/src/mod_000.rs");
+        let read = |path: &str, content: &str| Observation::success("read_file", &Call::parse(&json!({ "path": path }).to_string()), content, &alias_roots);
+        // `@added/src/mod_000.rs` and an absolute path under the added directory name
+        // the same file and keep the alias root prefix.
+        let Observation::Read(alias_path, key) = read(&alias_read, "pub fn a() {}\n") else { panic!() };
+        let Observation::Read(abs_path, abs_key) = read(&added.join("src/mod_000.rs").to_string_lossy(), "pub fn a() {}\n") else { panic!() };
+        assert_eq!(alias_path, format!("@{added_name}/src/mod_000.rs"), "a configured alias keeps its root prefix");
+        assert_eq!(abs_path, alias_path, "an absolute path under the alias root maps to the same identity");
+        assert_eq!(key, abs_key, "the same content through an alias earns the same key");
+        // Through the alias, a second read of the same file is a repeat: it is not a new
+        // identity and does not earn credit, so it does count as polling.
+        let mut progress = TurnProgress::default();
+        let mut repeats = 0;
+        for n in 0..IDLE_BATCHES {
+            let obs = read(&alias_read, "pub fn a() {}\n");
+            if progress.observe(vec![obs], n, true, &[None]) { repeats += 1; }
+        }
+        assert!(repeats >= 1, "the same file through its alias is a repeated poll and trips the idle stop");
+        // An unknown alias is refused by the tool and keeps its own identity: it is not
+        // silently the same file as a relative path with the same tail.
+        let Observation::Read(unknown, _) = read("@nosuch/src/mod_000.rs", "pub fn a() {}\n") else { panic!() };
+        assert_eq!(unknown, "@nosuch/src/mod_000.rs");
+        let Observation::Read(relative, _) = read("src/mod_000.rs", "pub fn a() {}\n") else { panic!() };
+        assert_eq!(relative, "./src/mod_000.rs");
+        assert_ne!(relative, alias_path, "workspace-relative and alias-root paths are distinct identities");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(added);
+    }
+
+    #[test]
+    fn run01_configured_aliases_and_relative_paths_stay_distinct() {
+        let aliases = [
+            ("a".to_owned(), std::path::PathBuf::from("/workspace/a")),
+            ("b".to_owned(), std::path::PathBuf::from("/workspace/b")),
+        ];
+        let a = read_identity("@a/src/lib.rs", &aliases);
+        let b = read_identity("@b/src/lib.rs", &aliases);
+        let rel = read_identity("src/lib.rs", &aliases);
+        assert_eq!(a.as_deref(), Some("@a/src/lib.rs"));
+        assert_eq!(b.as_deref(), Some("@b/src/lib.rs"));
+        assert_eq!(rel.as_deref(), Some("./src/lib.rs"));
+        assert!(a != b && a != rel && b != rel, "{a:?} {b:?} {rel:?}");
+    }
+
     #[test]
     fn r64_free_pagination_neither_earns_credit_nor_counts_as_polling() {
         // A page of a spill is free: it is not new work and not a repeated poll. Even
@@ -8177,6 +8447,7 @@ mod tests {
                 "read_tool_output",
                 &Call::parse(&json!({"output_id":"out-1","offset_line":n}).to_string()),
                 "L1: same\n",
+                &[],
             )
         };
         let mut progress = TurnProgress::default();
@@ -8271,6 +8542,7 @@ mod tests {
     fn tri02_new_manage_task_query_resets_the_idle_count() {
         let poll = |action, output| Observation::success(
             "manage_task", &Call::parse(&json!({"action":action}).to_string()), output,
+            &[],
         );
         let list = || poll("list", r#"{"tasks":[]}"#);
         let subagents = || poll("subagents", r#"{"subagents":[]}"#);
@@ -8317,7 +8589,7 @@ mod tests {
             };
             let allowed = vec![None; batch.len()];
             let reads = batch.iter().map(|args| {
-                Observation::success("read_file", &Call::parse(&args.to_string()), "same")
+                Observation::success("read_file", &Call::parse(&args.to_string()), "same", &[])
             }).collect();
             assert_eq!(progress.observe(reads, n * batch.len(), true, &allowed), n + 1 == IDLE_BATCHES);
         }
@@ -8335,7 +8607,7 @@ mod tests {
             let mut progress = TurnProgress::default();
             for n in 0..IDLE_BATCHES {
                 let call = if n % 5 == 4 { &explicit } else { &default };
-                let read = Observation::success("read_file", call, "1: same\n");
+                let read = Observation::success("read_file", call, "1: same\n", &[]);
                 assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES, "{args}");
             }
         }
@@ -8348,9 +8620,9 @@ mod tests {
         let mut progress = TurnProgress::default();
         for n in 0..IDLE_BATCHES {
             let read = if n + 1 == IDLE_BATCHES {
-                Observation::success("read_file", &full, "1: first\n2: second\n")
+                Observation::success("read_file", &full, "1: first\n2: second\n", &[])
             } else {
-                Observation::success("read_file", &default, "File has 1000 lines ...\n1: first\n")
+                Observation::success("read_file", &default, "File has 1000 lines ...\n1: first\n", &[])
             };
             assert!(!progress.observe(vec![read], n, true, &[None]));
         }
@@ -8362,7 +8634,7 @@ mod tests {
         let mut repeated = TurnProgress::default();
         let mut ranges = TurnProgress::default();
         for n in 0..IDLE_BATCHES {
-            let read = |args: Value| Observation::success("read_file", &Call::parse(&args.to_string()), "same");
+            let read = |args: Value| Observation::success("read_file", &Call::parse(&args.to_string()), "same", &[]);
             let args = if n % 2 == 0 {
                 json!({"path":format!("{root}/a.rs"), "end_line":12, "sheet_index":n+1})
             } else {
@@ -8381,7 +8653,7 @@ mod tests {
         let mut progress = TurnProgress::default();
         let call = Call::parse(r#"{"path":" /a.rs"}"#);
         for n in 0..IDLE_BATCHES {
-            let read = Observation::success("read_file", &call, "same");
+            let read = Observation::success("read_file", &call, "same", &[]);
             assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
         }
     }
@@ -8393,7 +8665,7 @@ mod tests {
         let alias = Call::parse(r#"{"path":"@extra/a.rs"}"#);
         for n in 0..IDLE_BATCHES {
             let call = if n + 1 == IDLE_BATCHES { &alias } else { &local };
-            let read = Observation::success("read_file", call, "same");
+            let read = Observation::success("read_file", call, "same", &[]);
             assert!(!progress.observe(vec![read], n, true, &[None]));
         }
         assert_eq!(progress.paths.len(), 2);
@@ -8419,19 +8691,19 @@ mod tests {
         assert_ne!(plain, dotted);
         let plain_call = Call::parse(r#"{"path":"a.png"}"#);
         let dotted_call = Call::parse(r#"{"path":"./a.png"}"#);
-        let Observation::Read(path, plain_key) = Observation::success("read_file", &plain_call, &plain) else { panic!() };
-        let Observation::Read(alias_path, dotted_key) = Observation::success("read_file", &dotted_call, &dotted) else { panic!() };
+        let Observation::Read(path, plain_key) = Observation::success("read_file", &plain_call, &plain, &[]) else { panic!() };
+        let Observation::Read(alias_path, dotted_key) = Observation::success("read_file", &dotted_call, &dotted, &[]) else { panic!() };
         assert_eq!(path.as_str(), alias_path.as_str());
         assert_eq!(plain_key.as_str(), dotted_key.as_str());
         // Seven batches read `a.png`, the eighth reads `./a.png`: equivalent, so it stops.
         let mut progress = TurnProgress::default();
         for n in 0..IDLE_BATCHES {
             let (call, output) = if n + 1 == IDLE_BATCHES { (&dotted_call, &dotted) } else { (&plain_call, &plain) };
-            let read = Observation::success("read_file", call, output);
+            let read = Observation::success("read_file", call, output, &[]);
             assert_eq!(progress.observe(vec![read], n, true, &[None]), n + 1 == IDLE_BATCHES);
         }
         // Other output differences still count: trailing text is new output.
-        let Observation::Read(_, trailing_key) = Observation::success("read_file", &dotted_call, &format!("{dotted}x")) else { panic!() };
+        let Observation::Read(_, trailing_key) = Observation::success("read_file", &dotted_call, &format!("{dotted}x"), &[]) else { panic!() };
         assert_ne!(trailing_key, plain_key);
         // ` (` is the summary separator: `Image a.png.bak (` is not this path's summary.
         let lookalike = "Image a.png.bak (image/png, 1×1, width=1 height=1)";
@@ -8464,13 +8736,13 @@ mod tests {
             json!({"path":"d.webm", "frames":2}),
         ] {
             let call = Call::parse(&args.to_string());
-            let Observation::Read(_, key) = Observation::success("read_file", &call, "same") else { panic!("{args}") };
+            let Observation::Read(_, key) = Observation::success("read_file", &call, "same", &[]) else { panic!("{args}") };
             assert!(keys.insert(key), "{args}");
         }
         let mut progress = TurnProgress::default();
         let call = Call::parse(r#"{"path":"a.rs"}"#);
         for n in 0..=IDLE_BATCHES {
-            let item = Observation::success("read_file", &call, &n.to_string());
+            let item = Observation::success("read_file", &call, &n.to_string(), &[]);
             assert!(!progress.observe(vec![item], n, true, &[None]));
         }
     }
@@ -8488,7 +8760,7 @@ mod tests {
             for n in 0..IDLE_BATCHES + 2 {
                 let output = if action == "status" { n } else { 0 };
                 let raw = json!({"task_id":"id", "status":status, "output":output.to_string()});
-                let item = Observation::success("manage_task", &call, &raw.to_string());
+                let item = Observation::success("manage_task", &call, &raw.to_string(), &[]);
                 assert_eq!(progress.observe(vec![item], n, true, &[None]),
                     status == "exited" && n + 1 >= IDLE_BATCHES);
             }
@@ -10085,22 +10357,99 @@ mod tests {
             let id = fixture.store.create("stall").await.unwrap();
             let engine = fixture.engine(1,true);
             let task = start(&engine,&id,"read repeatedly");
-            let mut hints = 0;
-            for i in 0..18 + paths - 1 {
+            for i in 0..IDLE_BATCHES + paths - 1 {
                 let request=fixture.request().await;
-                if request.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().contains("最近 12 批") {
-                    assert_eq!(i,12+paths-1);
-                    hints+=1;
-                }
                 request.answer(call_as(&format!("id{i}"),"read_file",json!({"path":format!("f{}",i%paths)})));
             }
             tokio::time::timeout(Duration::from_secs(3),task).await.unwrap().unwrap().unwrap();
-            assert_eq!(hints,1);
             let saved=fixture.store.load(&id).await.unwrap();
-            assert!(saved.last().unwrap()["content"].as_str().unwrap().contains("已停止重复轮询"));
-            assert_eq!(saved.iter().filter(|m|m["role"]=="tool").count(),18+paths-1);
+            assert!(saved.last().unwrap()["content"].as_str().unwrap().contains("重复查询循环"));
+            assert_eq!(saved.iter().filter(|m|m["role"]=="tool").count(),IDLE_BATCHES + paths - 1);
             assert!(fixture.requests.try_recv().is_err());
         }
+    }
+
+    /// [RUN-08] Scoring is not a privilege of the elastic ceiling. Under an explicit
+    /// tool budget (which disables elastic renewal) a turn that keeps re-reading the
+    /// same unchanged file still trips the idle stop: it ends with `no_progress` after
+    /// `IDLE_BATCHES` repeated batches instead of burning the whole budget.
+    #[tokio::test]
+    async fn run08_explicit_budget_turn_still_scores_repeats_and_stops_no_progress() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.root.join("same.txt"), "unchanged\n").unwrap();
+        let id = fixture.store.create("explicit budget loop").await.unwrap();
+        let budget = 40;
+        let engine = fixture.engine(1, true).with_max_tool_calls(budget);
+        let task = start(&engine, &id, "read it again");
+        let mut requests = 0;
+        let mut served = Vec::new();
+        loop {
+            // Either the engine asks for the next step, or the turn ends by itself.
+            let req = tokio::select! {
+                req = fixture.requests.recv() => match req { Some(req) => req, None => break },
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if task.is_finished() { break; }
+                    continue;
+                }
+            };
+            requests += 1;
+            let last = req.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or_default().to_owned();
+            served.push(last);
+            let with_tools = req.body["tools"].as_array().is_some_and(|t| !t.is_empty());
+            if !with_tools {
+                req.answer(answer("stopped"));
+                continue;
+            }
+            req.answer(call_as(&format!("r{requests}"), "read_file", json!({"path":"same.txt"})));
+            assert!(requests <= budget, "the turn did not stop before its budget");
+        }
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert!(fixture.requests.try_recv().is_err(), "no request after the stop");
+        // The eighth output is what trips the stop, so it never prompts a request:
+        // seven tool outputs are served back, eight tool rows are saved.
+        let tool_rows = served.iter().filter(|t| t.contains("unchanged")).count();
+        assert_eq!(tool_rows, IDLE_BATCHES - 1, "the idle threshold of identical reads, then the stop: {served:?}");
+        let saved = fixture.store.load(&id).await.unwrap();
+        let final_text = saved.last().unwrap()["content"].as_str().unwrap();
+        assert!(requests < budget, "the idle stop fires long before the budget: {requests} requests");
+        assert!(final_text.contains("重复查询循环"), "the stop is reported as the no_progress reason: {final_text}");
+        assert_eq!(saved.iter().filter(|m| m["role"] == "tool").count(), IDLE_BATCHES, "one tool row per repeated read");
+    }
+
+    /// [RUN-08] A named test command is evidence by verdict: a pass and a failure of
+    /// the same test are two facts; repeating either earns nothing, so a loop of
+    /// identical failing runs is an idle loop and not progress.
+    #[test]
+    fn run08_named_shell_test_verdicts_earn_credit_once_each_including_failures() {
+        let mut progress = TurnProgress::default();
+        let run = |passed: bool| Observation::ShellTest("cargo test".to_owned(), passed);
+        assert!(!progress.observe(vec![run(false)], 1, true, &[None]));
+        assert_eq!(progress.credit, 1, "a failing run is new evidence");
+        assert!(!progress.observe(vec![run(false)], 2, true, &[None]));
+        assert_eq!(progress.credit, 1, "the same failing run again is a rerun: no credit");
+        assert!(!progress.observe(vec![run(true)], 3, true, &[None]));
+        assert_eq!(progress.credit, 2, "the same test passing is a new fact");
+        assert!(!progress.observe(vec![run(true)], 4, true, &[None]));
+        assert_eq!(progress.credit, 2, "and its rerun is not");
+        // Different tests are different facts: a second suite failing is still evidence.
+        let other = Observation::ShellTest("npm test".to_owned(), false);
+        assert!(!progress.observe(vec![other], 5, true, &[None]));
+        assert_eq!(progress.credit, 3);
+        // A loop of one failing test: eight identical verdicts trip the idle stop.
+        let mut looped = TurnProgress::default();
+        for n in 0..IDLE_BATCHES {
+            let stopped = looped.observe(vec![run(false)], n + 1, true, &[None]);
+            assert_eq!(stopped, n + 1 == IDLE_BATCHES, "batch {n}");
+        }
+        // The verdict comes from the runner's output, not from the exit code alone:
+        // a run that collected no tests is not a verdict and earns no credit.
+        assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"running 0 tests\n","stderr":""}"#), None);
+        assert_eq!(verification::test_outcome("cargo test", r#"{"status":101,"stdout":"test result: FAILED\n","stderr":""}"#), Some(false));
+        assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"test result: FAILED. 1 passed; 1 failed\n","stderr":""}"#), Some(false), "reported failures are a failure even behind status 0");
+        assert_eq!(verification::test_outcome("cargo test", r#"{"status":0,"stdout":"test result: ok. 3 passed\n","stderr":""}"#), Some(true));
+        assert_eq!(verification::test_outcome("cargo test", "command timed out"), Some(false), "a tool error is a failed run");
+        assert_eq!(verification::test_outcome("cargo test", r#"{"task_id":"bg-1","status":"running"}"#), None, "a background launch is not a verdict yet");
+        assert_eq!(verification::test_outcome("ls", "x"), None, "not a test command");
     }
 
     #[tokio::test]

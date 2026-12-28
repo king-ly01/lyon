@@ -2078,7 +2078,7 @@ pub(crate) fn fixture_chat(root: &Path, store: &Path, url: &str) -> Result<(toki
     };
     let engine = settings.engine(&store)?;
     let runtime = rt.handle().clone();
-    Ok((rt, Chat { preset: None, engine, settings, store, id: None, runtime }))
+    Ok((rt, Chat { preset: None, engine, settings, store, id: None, runtime, envelope: Default::default() }))
 }
 
 #[cfg(test)]
@@ -2449,6 +2449,7 @@ mod tests {
             store,
             id: None,
             runtime: rt.handle().clone(),
+            envelope: Default::default(),
         };
         for (name, arg) in [
             ("/agents", "2048"),

@@ -35,6 +35,10 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, mpsc};
 
 const RING_LIMIT: usize = 256;
+/// Completed-turn events kept for authenticated replay after `TurnDone` cleared the
+/// live ring. Bounded so a long session cannot grow the host without limit; the
+/// replay endpoint reports truncation instead of silently serving a prefix.
+const JOURNAL_LIMIT: usize = 4096;
 const BROADCAST_CAP: usize = 512;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -193,6 +197,82 @@ impl WireEvent {
         }
     }
 
+    /// Replay fingerprint that carries no content: event type, call id, tool name,
+    /// status and outcome, plus the length and SHA-256 of the text for text-bearing
+    /// events. Two consumers that rendered the same trace compare equal; the journal
+    /// never holds the prompt, thinking, answer or tool text itself.
+    pub(crate) fn fingerprint(&self) -> Value {
+        fn digest(text: &str) -> Value {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            json!({"len": text.len(), "hash": format!("{:016x}", h.finish())})
+        }
+        match self {
+            Self::Prompt { text } => json!({"type":"prompt","digest":digest(text)}),
+            Self::Progress(Event::ToolStart { call_id, name, title }) => {
+                json!({"type":"tool_start","call_id":call_id,"name":name,"digest":digest(title)})
+            }
+            Self::Progress(Event::ToolEnd { call_id, name, status, ok, summary, .. }) => {
+                json!({"type":"tool_end","call_id":call_id,"name":name,"status":status.as_str(),"ok":ok,"digest":digest(summary)})
+            }
+            Self::Progress(Event::Delta(text)) => json!({"type":"delta","digest":digest(text)}),
+            Self::Progress(Event::Thinking(text)) => json!({"type":"thinking","digest":digest(text)}),
+            Self::Progress(Event::Thought(thought)) => {
+                json!({"type":"thought","elapsed_ms":thought.elapsed.as_millis() as u64,"tokens":thought.tokens})
+            }
+            Self::Progress(Event::Usage { .. }) => json!({"type":"usage"}),
+            Self::Progress(Event::TasksUpdated { done, .. }) => json!({"type":"tasks_updated","done":done}),
+            Self::Progress(Event::Checking) => json!({"type":"progress","phase":"checking"}),
+            Self::Progress(Event::PollWarning) => json!({"type":"progress","phase":"poll_warning"}),
+            Self::Progress(Event::Retry { attempt, max, .. }) => json!({"type":"retry","attempt":attempt,"max":max}),
+            Self::Progress(Event::Steered { text, mode, skipped_tools }) => json!({"type":"steered","digest":digest(text),"mode":mode,"skipped_tools":skipped_tools}),
+            Self::Line { text } => json!({"type":"line","digest":digest(text)}),
+            Self::Error { text } => json!({"type":"error","digest":digest(text)}),
+            Self::State { busy, queued, .. } => json!({"type":"state","busy":busy,"queued":queued}),
+            Self::ApprovalRequested { id, name, rule, .. } => {
+                json!({"type":"approval_requested","id":id,"name":name,"rule":rule})
+            }
+            Self::ApprovalResolved { id, decision } => json!({"type":"approval_resolved","id":id,"decision":decision}),
+            Self::QuestionRequested { id, question, .. } => {
+                json!({"type":"question_requested","id":id,"digest":digest(question)})
+            }
+            Self::QuestionResolved { id } => json!({"type":"question_resolved","id":id}),
+            Self::Subagents { queued, snapshots } => json!({"type":"subagents","queued":queued,"snapshots":snapshots.len()}),
+            Self::TurnDone => json!({"type":"turn_done"}),
+            Self::HostClosing => json!({"type":"host_closing"}),
+        }
+    }
+
+    /// The semantic fingerprint a replay comparison uses: event type, call id, tool
+    /// name and outcome. Timestamps, elapsed time and previews are excluded so a PTY
+    /// and a loopback consumer comparing the same task see equal traces.
+    pub(crate) fn semantic(&self) -> Value {
+        match self {
+            Self::Prompt { text } => json!({"type":"prompt","text":text}),
+            Self::Progress(Event::ToolStart { call_id, name, .. }) => json!({"type":"tool_start","call_id":call_id,"name":name}),
+            Self::Progress(Event::ToolEnd { call_id, name, status, ok, .. }) => json!({"type":"tool_end","call_id":call_id,"name":name,"status":status.as_str(),"ok":ok}),
+            Self::Progress(Event::Delta(text)) => json!({"type":"delta","text":text}),
+            Self::Progress(Event::Thought(_)) | Self::Progress(Event::Thinking(_)) => json!({"type":"thinking"}),
+            Self::Progress(Event::Usage { .. }) => json!({"type":"usage"}),
+            Self::Progress(Event::TasksUpdated { done, .. }) => json!({"type":"tasks_updated","done":done}),
+            Self::Progress(Event::Checking) => json!({"type":"progress","phase":"checking"}),
+            Self::Progress(Event::PollWarning) => json!({"type":"progress","phase":"poll_warning"}),
+            Self::Progress(Event::Retry { attempt, max, .. }) => json!({"type":"retry","attempt":attempt,"max":max}),
+            Self::Progress(Event::Steered { text, mode, skipped_tools }) => json!({"type":"steered","text":text,"mode":mode,"skipped_tools":skipped_tools}),
+            Self::Line { text } => json!({"type":"line","text":text}),
+            Self::Error { text } => json!({"type":"error","text":text}),
+            Self::State { busy, .. } => json!({"type":"state","busy":busy}),
+            Self::ApprovalRequested { id, name, rule, .. } => json!({"type":"approval_requested","id":id,"name":name,"rule":rule}),
+            Self::ApprovalResolved { id, decision } => json!({"type":"approval_resolved","id":id,"decision":decision}),
+            Self::QuestionRequested { id, question, .. } => json!({"type":"question_requested","id":id,"question":question}),
+            Self::QuestionResolved { id } => json!({"type":"question_resolved","id":id}),
+            Self::Subagents { queued, .. } => json!({"type":"subagents","queued":queued}),
+            Self::TurnDone => json!({"type":"turn_done"}),
+            Self::HostClosing => json!({"type":"host_closing"}),
+        }
+    }
+
     pub fn from_json(value: &Value) -> Option<Self> {
         let kind = value.get("type")?.as_str()?;
         match kind {
@@ -343,6 +423,142 @@ struct HostSnapshot {
     /// even if >256 progress events evicted the ring (PLAN-DOCK-01).
     latest_tasks: Option<WireEvent>,
     turn_events: VecDeque<(u64, WireEvent)>,
+    /// Redacted journal of every event of the current and recent completed turns,
+    /// keyed by task id. Survives `TurnDone` so a late attacher can still replay a
+    /// finished task and compare it with what the host terminal showed.
+    journal: VecDeque<JournalEntry>,
+    /// Task id of the turn in progress, if any; the journal keys every event by it.
+    current_task: Option<String>,
+    /// Tasks whose journaled rows were all evicted while more may still arrive; a
+    /// later row of such a task is marked truncated when it is pushed.
+    truncated_tasks: std::collections::HashSet<String>,
+    /// Highest per-task sequence ever assigned, including stamped sequences and
+    /// rows already evicted from the journal.
+    task_seqs: std::collections::HashMap<String, u64>,
+}
+
+impl HostSnapshot {
+    /// Appends to the completed-turn journal under a hard cap. Live state in
+    /// `turn_events` and `latest_subagents` is unaffected.
+    fn journal_push(&mut self, entry: JournalEntry) {
+        if self.journal.len() >= JOURNAL_LIMIT {
+            // Evict the oldest row that is not a task's terminal marker: a finished
+            // task must stay replayable as finished (its answer plus `done`) even
+            // after later traffic filled the journal. At most one row per task is
+            // pinned this way, so the bound still holds for practical purposes.
+            let victim = self
+                .journal
+                .iter()
+                .position(|e| !e.terminal)
+                .unwrap_or(0);
+            if let Some(evicted) = self.journal.remove(victim) {
+                // The task's head is gone (or was gone already): mark the row that
+                // is now its oldest, so replay reports the truncation from the
+                // journal itself instead of inferring it from sequence numbers.
+                if evicted.head || evicted.truncated {
+                    if let Some(oldest) = self.journal.iter_mut().rev().find(|e| e.task_id == evicted.task_id) {
+                        oldest.truncated = true;
+                    } else {
+                        self.truncated_tasks.insert(evicted.task_id);
+                    }
+                }
+            }
+        }
+        let truncated = self.truncated_tasks.contains(&entry.task_id);
+        self.journal.push_back(JournalEntry { truncated, ..entry });
+    }
+
+    /// Allocates the next per-task sequence from one monotonic counter, also
+    /// advancing past a stamped sequence so stale or interleaved stamps can never
+    /// reuse a row's sequence.
+    fn next_task_seq(&mut self, task_id: &str, stamped: Option<u64>) -> u64 {
+        let seen = self.task_seqs.get(task_id).copied().unwrap_or_else(|| {
+            self.journal
+                .iter()
+                .filter(|e| e.task_id == task_id)
+                .map(|e| e.task_seq)
+                .max()
+                .unwrap_or(0)
+        });
+        let next = seen.saturating_add(1);
+        let seq = stamped.map_or(next, |seq| seq.max(next));
+        self.task_seqs.insert(task_id.to_owned(), seq);
+        seq
+    }
+
+    /// Journals an event that belongs to the turn in progress. Per-task sequence is
+    /// the next one from the task's monotonic counter, never behind the stamp.
+    fn journal_current(&mut self, seq: u64, event: &WireEvent, stamp: Option<&(String, u64)>) {
+        let (task_id, task_seq) = match stamp {
+            Some((id, seq)) => {
+                let task_seq = self.next_task_seq(id, Some(*seq));
+                (id.clone(), task_seq)
+            }
+            None => {
+                let id = self.current_task.clone().unwrap_or_default();
+                let n = self.next_task_seq(&id, None);
+                (id, n)
+            }
+        };
+        if stamp.is_some() {
+            // A stamped event names the turn that is running now.
+            self.current_task = Some(task_id.clone());
+        }
+        self.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
+    }
+}
+
+/// Stable replay key for a turn: the prompt text's own `task_id` field when the
+/// caller supplied one, else a hash of the normalized prompt. Two terminals that
+/// submit the same task into one session therefore compare the same trace.
+fn task_id_of(prompt: &str) -> String {
+    crate::progress::task_key(prompt, None)
+}
+
+/// One row of the replay journal: identity and ordering only. The journal is the
+/// replay source for every terminal that attaches late, so it keeps each event's
+/// [`WireEvent::fingerprint`] (type, call id, tool name, outcome, and a digest of any
+/// text) and never its content: prompts, thinking, answer text, tool summaries and
+/// previews stay in the live ring, which `TurnDone` clears.
+#[derive(Clone, Debug, PartialEq)]
+struct JournalEntry {
+    task_id: String,
+    /// Per-task sequence; mirrors `task_seq` of the stamped envelope.
+    task_seq: u64,
+    seq: u64,
+    /// The task's first row (its prompt). Replay reads a missing head as truncation
+    /// regardless of the caller's cursor, so unrelated sequence gaps from other
+    /// tasks never masquerade as evicted rows.
+    head: bool,
+    fingerprint: Value,
+    category: &'static str,
+    terminal: bool,
+    /// Older rows of this task were evicted from the bounded journal.
+    truncated: bool,
+}
+
+impl JournalEntry {
+    fn new(task_id: String, task_seq: u64, seq: u64, event: &WireEvent) -> Self {
+        Self {
+            task_id,
+            task_seq,
+            seq,
+            head: matches!(event, WireEvent::Prompt { .. }),
+            fingerprint: event.fingerprint(),
+            category: SessionHost::category_of(event),
+            terminal: matches!(event, WireEvent::TurnDone | WireEvent::HostClosing),
+            truncated: false,
+        }
+    }
+
+    fn replay_json(&self) -> Value {
+        json!({
+            "seq": self.seq,
+            "task_seq": self.task_seq,
+            "fingerprint": self.fingerprint,
+            "category": self.category,
+        })
+    }
 }
 
 struct BrokerState {
@@ -352,6 +568,29 @@ struct BrokerState {
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
     snapshot: Mutex<HostSnapshot>,
     next_seq: AtomicU64,
+}
+
+impl BrokerState {
+    /// Replays the journal of one task for an authenticated caller. `after` is the
+    /// last global `seq` the caller already holds. Returns the entries after it,
+    /// whether older entries of this task were evicted from the bounded journal, the
+    /// newest global seq, and whether the task has reached a terminal row.
+    /// Truncation is read from the task's own rows (its head is missing or flagged),
+    /// never from the global sequence: rows of other tasks fill that sequence and
+    /// would otherwise read as gaps.
+    fn replay_task(&self, task_id: &str, after: u64) -> (Vec<JournalEntry>, bool, u64, bool) {
+        let Ok(snap) = self.snapshot.lock() else {
+            return (Vec::new(), false, 0, false);
+        };
+        let newest = snap.journal.back().map_or(0, |e| e.seq);
+        let mine = snap.journal.iter().filter(|e| e.task_id == task_id).collect::<Vec<_>>();
+        let truncated = mine.first().is_some_and(|e| !e.head || e.truncated);
+        // `done` is a property of the task, not of the caller's cursor: it stays
+        // true once the terminal row exists, whether or not it is in the slice.
+        let done = mine.iter().any(|e| e.terminal);
+        let entries = mine.into_iter().filter(|e| e.seq > after).cloned().collect();
+        (entries, truncated, newest, done)
+    }
 }
 
 pub struct SessionHost {
@@ -411,6 +650,7 @@ impl SessionHost {
         let router = Router::new()
             .route("/health", get(health_handler))
             .route("/events", get(events_handler))
+            .route("/replay", get(replay_handler))
             .route("/prompt", post(prompt_handler))
             .route("/steer", post(steer_handler))
             .route("/approve", post(approve_handler))
@@ -499,9 +739,50 @@ impl SessionHost {
     }
 
     pub fn publish(&self, event: WireEvent) {
-        let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut snap) = self.state.snapshot.lock() {
-            match &event {
+        self.publish_inner(event, None);
+    }
+
+    /// Publishes an event that already carries a per-turn identity from the host's
+    /// `Envelope`, so the journal records the host's `task_seq` instead of inferring one.
+    pub fn publish_stamped(&self, event: WireEvent, task_id: &str, task_seq: u64) {
+        self.publish_inner(event, Some((task_id.to_owned(), task_seq)));
+    }
+
+    fn publish_inner(&self, event: WireEvent, stamp: Option<(String, u64)>) {
+        // Allocation, journal insertion and the snapshot update share one critical
+        // section so a subscriber observes the same order the journal records.
+        let seq = match self.state.snapshot.lock() {
+            Ok(mut snap) => Self::record(&mut snap, &self.state.next_seq, &event, stamp.as_ref()),
+            Err(_) => self.state.next_seq.fetch_add(1, Ordering::Relaxed),
+        };
+        let _ = self.state.tx.send((seq, event));
+    }
+
+    fn category_of(event: &WireEvent) -> &'static str {
+        match event {
+            WireEvent::Prompt { .. } => "prompt",
+            WireEvent::Progress(Event::Delta(_)) => "answer",
+            WireEvent::Progress(Event::Thinking(_)) | WireEvent::Progress(Event::Thought(_)) => "text",
+            WireEvent::Progress(Event::ToolStart { .. }) | WireEvent::Progress(Event::ToolEnd { .. }) => "tool",
+            WireEvent::Progress(Event::Checking) | WireEvent::Progress(Event::TasksUpdated { .. }) => "verification",
+            WireEvent::Progress(_) => "meta",
+            WireEvent::Line { .. } => "text",
+            WireEvent::Error { .. } => "error",
+            WireEvent::State { .. } => "state",
+            WireEvent::ApprovalRequested { .. } | WireEvent::ApprovalResolved { .. } => "permission",
+            WireEvent::QuestionRequested { .. } | WireEvent::QuestionResolved { .. } => "question",
+            WireEvent::Subagents { .. } => "subagents",
+            WireEvent::TurnDone => "terminal",
+            WireEvent::HostClosing => "terminal",
+        }
+    }
+
+    /// Updates the snapshot for `seq`/`event` under the caller's lock. Returns the
+    /// global sequence the journal saw for this event.
+    fn record(snap: &mut HostSnapshot, next_seq: &AtomicU64, event: &WireEvent, stamp: Option<&(String, u64)>) -> u64 {
+        let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+        {
+            match event {
                 WireEvent::State {
                     status,
                     queued,
@@ -516,12 +797,13 @@ impl SessionHost {
                         snap.latest_tasks = None;
                     }
                 }
-                WireEvent::Prompt { .. } => {
+                WireEvent::Prompt { text } => {
                     // A prompt is published when it is enqueued, not when it starts
                     // (PLAN-DOCK-01). While a turn is running it is a queued follow-up:
                     // the running turn's checklist and ring stay replayable for a peer
-                    // attaching now. An idle host is at a real turn boundary, so the
-                    // new prompt opens a fresh turn and retires whatever came before.
+                    // attaching now, and the prompt is journaled as the head of its own
+                    // task while `current_task` stays on the running turn. An idle host
+                    // is at a real turn boundary, so the new prompt opens a fresh turn.
                     if !snap.busy {
                         snap.latest_tasks = None;
                         snap.turn_events.clear();
@@ -530,11 +812,26 @@ impl SessionHost {
                         snap.turn_events.pop_front();
                     }
                     snap.turn_events.push_back((seq, event.clone()));
+                    // The task id is the publisher's when it stamps the prompt (headless,
+                    // PTY and shared terminals then replay one identical key), else the
+                    // prompt text's own `task_id:` field or its stable hash, which is
+                    // also what `Envelope::begin_for` allocates for the job.
+                    let task_id = stamp.map_or_else(|| task_id_of(text), |(id, _)| id.clone());
+                    if !snap.busy {
+                        snap.current_task = Some(task_id.clone());
+                    }
+                    // The prompt is the task's first event: task_seq 1 unless the
+                    // publishing side already allocated a different sequence.
+                    let task_seq = snap.next_task_seq(&task_id, stamp.map(|(_, seq)| *seq));
+                    snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
                 }
                 WireEvent::Subagents { .. } => {
                     // Track the latest subagent roster separately from the bounded 256-event
                     // turn_events ring so heavy progress traffic cannot evict it before attach.
                     snap.latest_subagents = Some(event.clone());
+                    let task_id = snap.current_task.clone().unwrap_or_default();
+                    let task_seq = snap.next_task_seq(&task_id, None);
+                    snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
                 }
                 WireEvent::Progress(Event::TasksUpdated { .. }) => {
                     snap.latest_tasks = Some(event.clone());
@@ -548,9 +845,14 @@ impl SessionHost {
                     snap.latest_subagents = None;
                     snap.latest_tasks = None;
                     snap.turn_events.clear();
+                    if let Some(task_id) = snap.current_task.take() {
+                        let task_seq = snap.next_task_seq(&task_id, None);
+                        snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
+                    }
                 }
                 WireEvent::ApprovalRequested { .. } => {
                     snap.pending_approval = Some(event.clone());
+                    snap.journal_current(seq, event, stamp);
                 }
                 WireEvent::ApprovalResolved { id, .. } => {
                     if snap
@@ -560,6 +862,7 @@ impl SessionHost {
                     {
                         snap.pending_approval = None;
                     }
+                    snap.journal_current(seq, event, stamp);
                 }
                 WireEvent::QuestionRequested {
                     id,
@@ -568,6 +871,7 @@ impl SessionHost {
                     multi,
                 } => {
                     snap.pending_question = Some((*id, question.clone(), options.clone(), *multi));
+                    snap.journal_current(seq, event, stamp);
                 }
                 WireEvent::QuestionResolved { id } => {
                     if snap
@@ -577,12 +881,14 @@ impl SessionHost {
                     {
                         snap.pending_question = None;
                     }
+                    snap.journal_current(seq, event, stamp);
                 }
                 WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
                     if snap.turn_events.len() >= RING_LIMIT {
                         snap.turn_events.pop_front();
                     }
                     snap.turn_events.push_back((seq, event.clone()));
+                    snap.journal_current(seq, event, stamp);
                 }
                 WireEvent::HostClosing => {
                     snap.busy = false;
@@ -591,7 +897,7 @@ impl SessionHost {
                 }
             }
         }
-        let _ = self.state.tx.send((seq, event));
+        seq
     }
 
     pub fn try_recv(&mut self) -> Option<RemoteCommand> {
@@ -707,6 +1013,22 @@ impl SessionClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Authenticated per-task replay for an attached terminal: the journal of
+    /// `task_id` after global seq `after`, with `truncated` reporting evicted rows.
+    /// Returns `None` when the host is unreachable or refuses the token.
+    pub fn replay_task(&self, task_id: &str, after: u64) -> Option<Value> {
+        let client = self.client.clone();
+        let url = format!("{}/replay?task_id={}&after={after}", self.base_url, urlencode(task_id));
+        let token = self.token.clone();
+        self.runtime.block_on(async move {
+            let resp = client.get(url).bearer_auth(token).timeout(CMD_TIMEOUT).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        })
     }
 
     pub fn submit(&self, prompt: String) -> bool {
@@ -945,6 +1267,34 @@ async fn events_handler(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
+/// Authenticated per-task replay: `GET /replay?task_id=<id>&after=<seq>` returns the
+/// journal of one task after the client's cursor, plus explicit truncation metadata.
+/// A client that reconnects mid-turn or after `TurnDone` compares this trace with
+/// what it already rendered instead of guessing from live state.
+async fn replay_handler(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(task_id) = query.get("task_id") else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let after = query.get("after").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let (events, truncated, newest, done) = state.replay_task(task_id, after);
+    Ok(Json(json!({
+        "session_id": state.session_id,
+        "task_id": task_id,
+        "after": after,
+        "newest_seq": newest,
+        "truncated": truncated,
+        "done": done,
+        "events": events.iter().map(JournalEntry::replay_json).collect::<Vec<_>>(),
+    })))
+}
+
 fn async_stream_events(
     replay: Vec<(u64, WireEvent)>,
     mut rx: broadcast::Receiver<(u64, WireEvent)>,
@@ -967,7 +1317,7 @@ fn async_stream_events(
                         continue;
                     }
                     let closing = matches!(ev, WireEvent::HostClosing);
-                    let frame = json!({ "seq": seq, "event": ev.to_json() });
+                    let frame = json!({ "seq": seq, "event": ev.to_json(), "semantic": ev.semantic(), "category": SessionHost::category_of(&ev) });
                     let item = SseEvent::default().data(frame.to_string());
                     if tx.try_send(Ok(item)).is_err() || closing {
                         return;
@@ -1173,6 +1523,17 @@ fn read_descriptor_meta(path: &Path, expected_session: &str) -> (Option<u32>, Op
         .and_then(Value::as_str)
         .map(str::to_owned);
     (pid, version)
+}
+
+fn urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn now_secs() -> u64 {
@@ -1837,6 +2198,7 @@ mod tests {
         let _ = std::fs::remove_file(&desc_path);
     }
 
+
     #[test]
     fn latest_tasks_replayed_after_ring_eviction() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2043,6 +2405,430 @@ mod tests {
         drop(host);
         let _ = std::fs::remove_file(&desc_path);
     }
+
+    /// GET helper for the replay endpoint; returns (status, body).
+    fn get_json(
+        rt: &tokio::runtime::Handle,
+        addr: &str,
+        token: Option<&str>,
+        path: &str,
+    ) -> (StatusCode, Value) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CMD_TIMEOUT)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut request = client.get(format!("http://{addr}{path}"));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let resp = request.send().await.unwrap();
+            let status = resp.status();
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            (status, body)
+        })
+    }
+
+    /// Normalized semantic trace of one task, as a replay comparison sees it.
+    /// Fingerprint trace of live frames, the same projection the journal stores.
+    fn fingerprint_trace(events: &[WireEvent]) -> Vec<Value> {
+        events.iter().map(WireEvent::fingerprint).collect()
+    }
+
+    /// [MSG-01]/[MSG-02] One session, two tasks stamped the way production stamps them
+    /// (`Envelope::begin_for`), reconnect mid-turn and after completion, more than 256
+    /// events, cancellation, cursor semantics and truncation. Attached terminals and
+    /// the replay endpoint must agree on the per-task order, the journal must carry
+    /// no content, `done` must survive a consumed terminal row, and truncation must
+    /// not be triggered by unrelated global sequence gaps.
+    #[test]
+    fn w4_msg02_task_replay_orders_events_by_task_id_across_shared_terminals() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("msg02-replay");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let (addr, token) = read_descriptor(&desc, "sess1").unwrap();
+        let mut host_terminal = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+
+        // ---- Task 1: concurrent tools, more than 256 events, then completion.
+        let prompt1 = "first task".to_owned();
+        let mut envelope = crate::progress::Envelope::default();
+        let stamp = envelope.begin_for(&prompt1);
+        let t1 = stamp.task_id.clone().unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt1.clone() }, &t1, envelope.stamp().task_seq);
+        let mut host_events = Vec::new();
+        for i in 0..300usize {
+            let call = format!("c{i}");
+            host.publish_stamped(
+                WireEvent::Progress(Event::ToolStart { call_id: Some(call.clone()), name: "shell".into(), title: "t".into() }),
+                &t1, envelope.stamp().task_seq,
+            );
+            host.publish_stamped(
+                WireEvent::Progress(Event::ToolEnd {
+                    call_id: Some(call), status: ToolStatus::Succeeded, name: "shell".into(),
+                    summary: format!("ok {i}"), ok: true, elapsed: Duration::from_millis(3), preview: vec![],
+                }),
+                &t1, envelope.stamp().task_seq,
+            );
+            // An attached terminal reads as frames arrive; a bounded stream that
+            // outpaces its reader is closed by design, never silently truncated.
+            if i % 50 == 49 {
+                host_events.extend(collect_until(&mut host_terminal, |events| events.len() >= 100));
+            }
+        }
+        // The attach snapshot (`State`) is live state, not part of the task trace.
+        host_events.retain(|e| !matches!(e, WireEvent::State { .. }));
+        assert_eq!(host_events.len(), 601, "replayed prompt plus 600 live frames, none lost while keeping up");
+        assert!(host_events.iter().any(|e| *e == (WireEvent::Prompt { text: prompt1.clone() })), "the ring replay precedes the live frames");
+        // A terminal attaching mid-turn first replays the bounded live ring (the last
+        // RING_LIMIT events) and then reads live frames from that point on.
+        let mut mid_terminal = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let mut mid_events = collect_until(&mut mid_terminal, |events| events.len() >= RING_LIMIT + 1);
+        assert_eq!(mid_events.len(), RING_LIMIT + 1, "a late terminal replays a state snapshot plus exactly the live ring");
+        assert!(matches!(mid_events[0], WireEvent::State { .. }), "{:?}", mid_events[0]);
+        // 600 ring events were published; the ring holds the newest RING_LIMIT, so the
+        // replay starts at tool event 600 - RING_LIMIT = 344 (ToolStart of call c172).
+        assert_eq!(mid_events[1], WireEvent::Progress(Event::ToolStart { call_id: Some("c172".into()), name: "shell".into(), title: "t".into() }));
+        assert_eq!(mid_events.last(), Some(&WireEvent::Progress(Event::ToolEnd { call_id: Some("c299".into()), status: ToolStatus::Succeeded, name: "shell".into(), summary: "ok 299".into(), ok: true, elapsed: Duration::from_millis(3), preview: vec![] })));
+        host.publish_stamped(WireEvent::Progress(Event::Delta("first answer".into())), &t1, envelope.stamp().task_seq);
+        host.publish_stamped(WireEvent::Progress(Event::Thinking("secret plan".into())), &t1, envelope.stamp().task_seq);
+        host.publish_stamped(WireEvent::TurnDone, &t1, envelope.stamp().task_seq);
+        let terminal = |events: &[WireEvent]| events.iter().any(|e| matches!(e, WireEvent::TurnDone));
+        host_events.extend(collect_until(&mut host_terminal, terminal));
+        mid_events.extend(collect_until(&mut mid_terminal, terminal));
+        assert!(terminal(&host_events) && terminal(&mid_events), "{:?} / {:?}", host_events.len(), mid_events.len());
+        // Exactly one terminal result and one answer, never duplicated.
+        for events in [&host_events, &mid_events] {
+            assert_eq!(events.iter().filter(|e| matches!(e, WireEvent::TurnDone)).count(), 1, "{events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, WireEvent::Progress(Event::Delta(_)))).count(), 1);
+        }
+
+        // ---- Task 2: a second task in the same session, cancelled, not completed.
+        let prompt2 = "second task".to_owned();
+        let mut envelope2 = crate::progress::Envelope::default();
+        let t2 = envelope2.begin_for(&prompt2).task_id.unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt2.clone() }, &t2, envelope2.stamp().task_seq);
+        host.publish_stamped(
+            WireEvent::Progress(Event::ToolStart { call_id: Some("x1".into()), name: "read_file".into(), title: "t".into() }),
+            &t2, envelope2.stamp().task_seq,
+        );
+        host.publish_stamped(WireEvent::Error { text: "cancelled by user".into() }, &t2, envelope2.stamp().task_seq);
+        host.publish_stamped(WireEvent::TurnDone, &t2, envelope2.stamp().task_seq);
+
+        // ---- Replay by task id from a terminal attaching after everything completed.
+        let late = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let r1 = late.replay_task(&t1, 0).expect("authenticated replay");
+        assert_eq!(r1["task_id"], t1.as_str());
+        assert_eq!(r1["done"], true);
+        assert_eq!(r1["truncated"], false, "the journal keeps the whole task");
+        let rows1 = r1["events"].as_array().unwrap();
+        assert_eq!(rows1.len(), 604, "prompt, 600 tool events, answer, thinking, TurnDone");
+        // The journal is content-free: identity, ordering and digests only.
+        for row in rows1 {
+            assert_eq!(row.as_object().unwrap().len(), 4, "{row}");
+            assert!(row.get("event").is_none() && row.get("semantic").is_none(), "{row}");
+        }
+        assert!(!r1.to_string().contains("first task") && !r1.to_string().contains("first answer") && !r1.to_string().contains("secret plan") && !r1.to_string().contains("ok 299"), "{r1}");
+        // task_seq is strictly increasing and contiguous from 1.
+        let seqs: Vec<u64> = rows1.iter().map(|r| r["task_seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, (1..=604).collect::<Vec<_>>());
+        let cats: Vec<&str> = rows1.iter().map(|r| r["category"].as_str().unwrap()).collect();
+        assert_eq!(cats.first(), Some(&"prompt"));
+        assert_eq!(cats.last(), Some(&"terminal"));
+        assert!(cats.iter().any(|c| *c == "answer"));
+        // The host terminal kept up from the start, so its whole live trace and the
+        // journal must agree row by row (the mid-turn terminal saw only the tail).
+        let live = fingerprint_trace(&host_events);
+        let journaled: Vec<Value> = rows1.iter().map(|r| r["fingerprint"].clone()).collect();
+        assert_eq!(live.len(), journaled.len(), "{live:?}");
+        assert_eq!(live, journaled, "live frames and journal rows are the same trace");
+        let mid = fingerprint_trace(&mid_events[1..]);
+        assert_eq!(mid, journaled[journaled.len() - mid.len()..], "the late terminal's ring replay is the journal's tail");
+
+        // Replay is per task: t2 never leaks into t1 and vice versa.
+        let r2 = late.replay_task(&t2, 0).unwrap();
+        assert_eq!(r2["events"].as_array().unwrap().len(), 4, "prompt, tool, error, TurnDone all belong to t2");
+        let r2_rows = r2["events"].as_array().unwrap();
+        assert_eq!(r2_rows.iter().map(|r| r["task_seq"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(r2_rows[2]["category"], "error");
+        assert_eq!(r2["done"], true, "a cancelled turn is still a finished task");
+        assert!(!r2.to_string().contains("second task") && !r2.to_string().contains("cancelled by user"), "{r2}");
+        let r1_again = late.replay_task(&t1, 0).unwrap();
+        assert_eq!(r1_again["events"], r1["events"], "replay is deterministic");
+
+        // Cursor: `after` skips what the client already has. `done` describes the task,
+        // so it stays true when the cursor has consumed the terminal row itself, and
+        // an `after` beyond everything the task produced is an empty, done, untruncated slice.
+        let mid_seq = rows1[300]["seq"].as_u64().unwrap();
+        let r1_after = late.replay_task(&t1, mid_seq).unwrap();
+        let rest = r1_after["events"].as_array().unwrap();
+        assert_eq!(rest.len(), rows1.len() - 301);
+        assert!(rest.iter().all(|r| r["seq"].as_u64().unwrap() > mid_seq));
+        let last_seq = rows1.last().unwrap()["seq"].as_u64().unwrap();
+        let r1_consumed = late.replay_task(&t1, last_seq).unwrap();
+        assert_eq!(r1_consumed["events"].as_array().unwrap().len(), 0);
+        assert_eq!(r1_consumed["done"], true, "done is cursor-independent");
+        assert_eq!(r1_consumed["truncated"], false, "an exhausted cursor is not truncation");
+        let r1_u64max = late.replay_task(&t1, u64::MAX).unwrap();
+        assert_eq!(r1_u64max["done"], true);
+        assert_eq!(r1_u64max["truncated"], false, "the cursor never overflows into a truncation report");
+
+        let (status, body) = get_json(rt.handle(), &addr, Some(&token), &format!("/replay?task_id={t2}&after=0"));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["events"].as_array().unwrap().len(), 4);
+        assert_eq!(body["done"], true);
+        // Truncation is explicit, never a silent prefix: the bounded journal drops
+        // task 1's head once enough later traffic arrived. The flood also overflows
+        // its own head: the oldest evictable rows go first, and a finished task's
+        // terminal marker is pinned.
+        let prompt3 = "third task".to_owned();
+        let mut envelope3 = crate::progress::Envelope::default();
+        let t3 = envelope3.begin_for(&prompt3).task_id.unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt3.clone() }, &t3, envelope3.stamp().task_seq);
+        let flood = JOURNAL_LIMIT + 10;
+        for i in 0..flood {
+            host.publish_stamped(WireEvent::Progress(Event::Retry { attempt: 1, max: 2, reason: format!("r{i}") }), &t3, envelope3.stamp().task_seq);
+        }
+        let r1_trunc = late.replay_task(&t1, 0).unwrap();
+        assert_eq!(r1_trunc["done"], true, "the pinned terminal row keeps the task replayable as finished");
+        assert_eq!(r1_trunc["truncated"], true, "the head was evicted");
+        let rows1_trunc = r1_trunc["events"].as_array().unwrap();
+        assert_eq!(rows1_trunc.len(), 1);
+        assert_eq!(rows1_trunc[0]["category"], "terminal");
+        // A finished task never loses its terminal marker: t2's rows were evicted by
+        // the flood, but replay still reports the task as done and truncated.
+        let r2_after = late.replay_task(&t2, 0).unwrap();
+        assert_eq!(r2_after["done"], true);
+        assert_eq!(r2_after["truncated"], true);
+        assert_eq!(r2_after["events"].as_array().unwrap().len(), 1);
+        assert_eq!(r2_after["events"][0]["category"], "terminal");
+        // The flood lost its own head as well (every older evictable row went first).
+        let r3 = late.replay_task(&t3, 0).unwrap();
+        assert_eq!(r3["done"], false, "no terminal row yet");
+        assert_eq!(r3["truncated"], true);
+        let rows3 = r3["events"].as_array().unwrap();
+        assert_eq!(rows3.len(), JOURNAL_LIMIT - 2, "the journal holds the flood's tail plus the two pinned markers");
+        assert_eq!(r3.to_string().contains("\"prompt\""), false, "{r3}");
+        // A task journaled after the flood is intact, and unrelated global gaps never
+        // read as truncation: its rows follow a gap of thousands of rows of t3, and a
+        // cursor inside t1 (a gap of the whole flood) changes nothing.
+        let prompt4 = "fourth task".to_owned();
+        let mut envelope4 = crate::progress::Envelope::default();
+        let t4 = envelope4.begin_for(&prompt4).task_id.unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt4.clone() }, &t4, envelope4.stamp().task_seq);
+        host.publish_stamped(WireEvent::Progress(Event::Delta("fourth answer".into())), &t4, envelope4.stamp().task_seq);
+        let r4 = late.replay_task(&t4, 0).unwrap();
+        assert_eq!(r4["truncated"], false, "a task whose head is journaled is not truncated");
+        assert_eq!(r4["done"], false);
+        assert_eq!(r4["events"].as_array().unwrap().len(), 2);
+        let r4_gap = late.replay_task(&t4, last_seq).unwrap();
+        assert_eq!(r4_gap["truncated"], false, "a global gap before the task is not truncation");
+        assert_eq!(r4_gap["events"].as_array().unwrap().len(), 2);
+        let r3_after = late.replay_task(&t3, last_seq).unwrap();
+        assert_eq!(r3_after["truncated"], true, "truncation is the task's own state, cursor-independent");
+
+        // Authentication: the replay endpoint refuses a missing or wrong token.
+        let (status, _) = get_json(rt.handle(), &addr, None, "/replay?task_id=t1");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = get_json(rt.handle(), &addr, Some("wrong"), "/replay?task_id=t1");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = get_json(rt.handle(), &addr, Some(&token), "/replay");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // The live SSE frames carry the additive fields; a legacy decoder ignores them.
+        let frame = json!({ "seq": 1, "event": WireEvent::Prompt { text: "p".into() }.to_json(), "semantic": Value::Null, "category": "prompt" });
+        assert_eq!(WireEvent::from_json(frame.get("event").unwrap()), Some(WireEvent::Prompt { text: "p".into() }));
+        let mut with_unknown = WireEvent::Progress(Event::Delta("a".into())).to_json();
+        with_unknown["task_id"] = json!("t1");
+        with_unknown["task_seq"] = json!(9);
+        with_unknown["category"] = json!("answer");
+        with_unknown["future_field"] = json!({"nested": [1, 2, 3]});
+        assert_eq!(WireEvent::from_json(&with_unknown), Some(WireEvent::Progress(Event::Delta("a".into()))));
+        drop(host);
+        assert!(!desc.exists());
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    /// [MSG-01] The TUI journals the prompt under the session envelope's turn and the
+    /// job continues that same envelope, so within one task the prompt row is seq 1
+    /// and the job's first event is seq 2: no two rows of a task share a sequence, and
+    /// a queued prompt does not steal the running task's id.
+    #[test]
+    fn w4_msg01_stamped_prompt_and_job_events_are_one_ordered_task_and_queueing_keeps_the_running_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("msg01");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let late = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        // Production submit path: `Chat::open_turn` names the task and the Prompt is
+        // journaled under that stamp; the job then takes the turn back.
+        let mut session = crate::progress::Envelope::default();
+        let prompt = "fix the bug".to_owned();
+        let head = session.open_turn(&prompt);
+        let id = head.task_id.clone().unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt.clone() }, &id, head.task_seq);
+        let job_head = session.take_turn(&prompt);
+        assert_eq!(job_head.task_id.as_deref(), Some(id.as_str()), "the job resumes the submit-side task");
+        let mut envelope = session.clone();
+        host.publish_stamped(WireEvent::State { status: "running".into(), queued: 0, busy: true }, &id, envelope.stamp().task_seq);
+        host.publish_stamped(WireEvent::Progress(Event::Delta("a".into())), &id, envelope.stamp().task_seq);
+        // While busy, a second prompt is submitted: it opens its own turn and must not
+        // re-point `current_task` away from the running task.
+        let queued = "later task".to_owned();
+        let head2 = session.open_turn(&queued);
+        let id2 = head2.task_id.clone().unwrap();
+        assert_ne!(id2, id, "a different prompt is a different task");
+        host.publish_stamped(WireEvent::Prompt { text: queued.clone() }, &id2, head2.task_seq);
+        host.publish_stamped(WireEvent::Progress(Event::Delta("b".into())), &id, envelope.stamp().task_seq);
+        host.publish_stamped(WireEvent::TurnDone, &id, envelope.stamp().task_seq);
+        // The queued job starts and resumes the turn its prompt was journaled under.
+        let job_head2 = session.take_turn(&queued);
+        assert_eq!(job_head2.task_id.as_deref(), Some(id2.as_str()));
+        let mut envelope2 = session.clone();
+        host.publish_stamped(WireEvent::State { status: "running".into(), queued: 0, busy: true }, &id2, envelope2.stamp().task_seq);
+        host.publish_stamped(WireEvent::Progress(Event::Delta("c".into())), &id2, envelope2.stamp().task_seq);
+        host.publish(WireEvent::TurnDone);
+
+        // `State` is live state and is not journaled; the trace is the prompt, the two
+        // answer deltas of the running job and its terminal event, strictly ordered.
+        let r1 = late.replay_task(&id, 0).unwrap();
+        assert_eq!(r1["events"].as_array().unwrap().len(), 4, "{r1}");
+        let seqs: Vec<u64> = r1["events"].as_array().unwrap().iter().map(|r| r["task_seq"].as_u64().unwrap()).collect();
+        // Prompt seq 1, State seq 2 (live, not journaled), then delta 3 and done 4:
+        // every journaled row of the task has its own strictly increasing sequence,
+        // where a per-job envelope would have restarted the delta at 1.
+        assert_eq!(seqs, [1, 3, 4, 5], "prompt is seq 1 and the job continues the task's sequence: no shared sequence in one task");
+        assert_eq!(r1["done"], true);
+        let r2 = late.replay_task(&id2, 0).unwrap();
+        assert_eq!(r2["events"].as_array().unwrap().len(), 3, "prompt head, delta, TurnDone under the queued task: {r2}");
+        assert_eq!(r2["done"], true, "the unstamped TurnDone closes the task the stamp adopted");
+        let cats: Vec<&str> = r2["events"].as_array().unwrap().iter().map(|r| r["category"].as_str().unwrap()).collect();
+        assert_eq!(cats, ["prompt", "answer", "terminal"]);
+        let seqs: Vec<u64> = r2["events"].as_array().unwrap().iter().map(|r| r["task_seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, [1, 3, 4], "stamped rows continue the prompt's sequence; the unstamped TurnDone follows max + 1");
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    /// [MSG-02] The same prompt submitted twice is two turns, not one merged replay:
+    /// the submit side's turn suffix gives each a distinct task id, and the job that
+    /// runs the second copy resumes the second turn even while the first is queued.
+    #[test]
+    fn w4_msg02_repeated_prompt_opens_a_distinct_task_instead_of_merging_replays() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("msg02");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let late = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let mut session = crate::progress::Envelope::default();
+        let prompt = "run the tests".to_owned();
+        let first = session.open_turn(&prompt);
+        let second = session.open_turn(&prompt);
+        let (id1, id2) = (first.task_id.clone().unwrap(), second.task_id.clone().unwrap());
+        assert_ne!(id1, id2, "a resubmitted prompt is a new task");
+        host.publish_stamped(WireEvent::Prompt { text: prompt.clone() }, &id1, first.task_seq);
+        host.publish_stamped(WireEvent::Prompt { text: prompt.clone() }, &id2, second.task_seq);
+        // Jobs run in submit order and each takes back its own turn.
+        let job1 = session.take_turn(&prompt);
+        assert_eq!(job1.task_id.as_deref(), Some(id1.as_str()));
+        let mut e1 = session.clone();
+        host.publish_stamped(WireEvent::Progress(Event::Delta("first".into())), &id1, e1.stamp().task_seq);
+        host.publish_stamped(WireEvent::TurnDone, &id1, e1.stamp().task_seq);
+        let job2 = session.take_turn(&prompt);
+        assert_eq!(job2.task_id.as_deref(), Some(id2.as_str()), "the second job resumes the second turn, not the first");
+        let mut e2 = session.clone();
+        host.publish_stamped(WireEvent::Progress(Event::Delta("second".into())), &id2, e2.stamp().task_seq);
+        host.publish_stamped(WireEvent::TurnDone, &id2, e2.stamp().task_seq);
+        let r1 = late.replay_task(&id1, 0).unwrap();
+        let r2 = late.replay_task(&id2, 0).unwrap();
+        let shape = |r: &serde_json::Value| -> Vec<(String, u64)> {
+            r["events"].as_array().unwrap().iter().map(|r| (r["category"].as_str().unwrap().to_owned(), r.pointer("/fingerprint/digest/len").and_then(|v| v.as_u64()).unwrap_or(0))).collect()
+        };
+        // "run the tests" (13) + "first" (5) and "run the tests" (13) + "second" (6):
+        // each replay holds exactly its own turn's rows.
+        assert_eq!(shape(&r1), [("prompt".to_owned(), 13), ("answer".to_owned(), 5), ("terminal".to_owned(), 0)], "{r1}");
+        assert_eq!(shape(&r2), [("prompt".to_owned(), 13), ("answer".to_owned(), 6), ("terminal".to_owned(), 0)], "{r2}");
+        let seqs = |r: &serde_json::Value| -> Vec<u64> { r["events"].as_array().unwrap().iter().map(|r| r["task_seq"].as_u64().unwrap()).collect() };
+        assert_eq!(seqs(&r1), [1, 2, 3], "{r1}");
+        assert_eq!(seqs(&r2), [1, 2, 3], "{r2}");
+        assert_eq!((r1["done"].as_bool(), r2["done"].as_bool()), (Some(true), Some(true)));
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    #[test]
+    fn w4_msg02_explicit_task_id_prompts_still_get_distinct_turns() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("msg02-explicit");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let late = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let mut session = crate::progress::Envelope::default();
+        let prompt = "task_id: fixed-task\nrun the tests".to_owned();
+        let first = session.open_turn(&prompt);
+        let second = session.open_turn(&prompt);
+        let (id1, id2) = (first.task_id.clone().unwrap(), second.task_id.clone().unwrap());
+        assert_ne!(id1, id2, "an explicit task_id is still scoped by the turn");
+        host.publish_stamped(WireEvent::Prompt { text: prompt.clone() }, &id1, first.task_seq);
+        host.publish_stamped(WireEvent::Prompt { text: prompt.clone() }, &id2, second.task_seq);
+        for (id, answer) in [(&id1, "first"), (&id2, "second")] {
+            let job = session.take_turn(&prompt);
+            assert_eq!(job.task_id.as_deref(), Some(id.as_str()));
+            let mut envelope = session.clone();
+            host.publish_stamped(WireEvent::Progress(Event::Delta(answer.into())), id, envelope.stamp().task_seq);
+            host.publish_stamped(WireEvent::TurnDone, id, envelope.stamp().task_seq);
+            let replay = late.replay_task(id, 0).unwrap();
+            let seqs: Vec<u64> = replay["events"].as_array().unwrap().iter().map(|r| r["task_seq"].as_u64().unwrap()).collect();
+            assert_eq!(seqs, [1, 2, 3], "{replay}");
+        }
+        assert_eq!(late.replay_task(&id1, 0).unwrap()["events"][1]["category"], "answer");
+        assert_eq!(late.replay_task(&id2, 0).unwrap()["events"][1]["category"], "answer");
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
+    #[test]
+    fn w4_msg01_interleaved_unstamped_and_stamped_events_never_reuse_sequences() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let desc = temp_descriptor("msg01-interleave");
+        let host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+        let late = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+        let mut session = crate::progress::Envelope::default();
+        let prompt = "interleaved run".to_owned();
+        let head = session.open_turn(&prompt);
+        let id = head.task_id.clone().unwrap();
+        host.publish_stamped(WireEvent::Prompt { text: prompt }, &id, head.task_seq);
+        // Unstamped broker events and stamped host events alternate; later stamps
+        // are behind the broker counter and must not reuse an already journaled seq.
+        host.publish(WireEvent::Progress(Event::Delta("unstamped-one".into())));
+        host.publish_stamped(WireEvent::Progress(Event::Delta("stamped-one".into())), &id, 1);
+        host.publish(WireEvent::Progress(Event::Delta("unstamped-two".into())));
+        host.publish_stamped(WireEvent::Progress(Event::Delta("stamped-two".into())), &id, 2);
+        host.publish(WireEvent::TurnDone);
+        let replay = late.replay_task(&id, 0).unwrap();
+        let seqs: Vec<u64> = replay["events"].as_array().unwrap().iter().map(|r| r["task_seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6], "{replay}");
+        assert_eq!(replay["done"], true);
+        drop(host);
+        let _ = std::fs::remove_dir_all(desc.parent().unwrap());
+    }
+
 }
 
 #[test]

@@ -11,7 +11,7 @@ use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -858,8 +858,8 @@ pub fn default_install_dir() -> PathBuf {
 /// Whether `lyon install` should also fetch the built-in voice bundle: `--skip-voice`
 /// or `LYON_SKIP_VOICE=1` opts out; the pinned runtime and model are SHA-256 verified
 /// by `voice::install_builtin_voice` before anything is unpacked.
-fn voice_requested(skip_voice: bool) -> bool {
-    !(skip_voice || std::env::var_os("LYON_SKIP_VOICE").is_some_and(|v| v == "1"))
+fn voice_requested(skip_voice: bool, skip_voice_env: Option<&OsStr>) -> bool {
+    !(skip_voice || skip_voice_env.is_some_and(|v| v == "1"))
 }
 
 /// Copies the running executable into `dir` (created when missing) as `lyon`
@@ -870,7 +870,7 @@ fn voice_requested(skip_voice: bool) -> bool {
 /// skipped) installs the offline `sensevoice-small` model + `sherpa-onnx` v2.0.4
 /// runtime. Voice is an add-on: a failure is reported, the CLI install still counts.
 pub fn install_with_voice(dir: &Path, skip_voice: bool) -> Result<String> {
-    install_with(dir, skip_voice, voice_installer)
+    install_with(dir, skip_voice, std::env::var_os("LYON_SKIP_VOICE").as_deref(), voice_installer)
 }
 
 /// Runs the voice installer from synchronous code that may or may not sit inside
@@ -912,11 +912,13 @@ fn run_voice_installer(
     }
     on_private_thread()
 }
-/// `install_with_voice` with the voice installer injected, so the add-on
-/// semantics are testable without a network: every voice outcome (installed,
-/// unsupported host, or any error) is folded into one report line and the CLI
-/// install still succeeds once the executable is in place.
-fn install_with<F>(dir: &Path, skip_voice: bool, run_voice: F) -> Result<String>
+/// `install_with_voice` with the voice installer and the opt-out setting injected, so
+/// the add-on semantics are testable without a network and without touching the
+/// process environment: every voice outcome (installed, unsupported host, or any
+/// error) is folded into one report line and the CLI install still succeeds once the
+/// executable is in place. `skip_voice_env` is the value of `LYON_SKIP_VOICE` as the
+/// caller observed it.
+fn install_with<F>(dir: &Path, skip_voice: bool, skip_voice_env: Option<&OsStr>, run_voice: F) -> Result<String>
 where
     F: FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
 {
@@ -924,7 +926,7 @@ where
         Ok(report) => report,
         Err(error) => return Err(error),
     };
-    if !voice_requested(skip_voice) {
+    if !voice_requested(skip_voice, skip_voice_env) {
         return Ok(format!("{report}\n{}", crate::t!("已跳过离线语音模型（--skip-voice）")));
     }
     let voice_line = match run_voice() {
@@ -1086,6 +1088,36 @@ mod tests {
         }
     }
 
+    /// The `LYON_SKIP_VOICE` setting a test wants `install_with` to observe. Tests
+    /// hand it to the function directly, so the process environment is never
+    /// mutated: that is unsound on Unix once other threads read it, and a mutex
+    /// only ever covered the tests that knew about it.
+    #[derive(Clone, Copy, Debug)]
+    enum SkipVoice {
+        Unset,
+        One,
+    }
+
+    impl SkipVoice {
+        fn as_env(self) -> Option<&'static OsStr> {
+            match self {
+                Self::Unset => None,
+                Self::One => Some(OsStr::new("1")),
+            }
+        }
+    }
+
+    /// `install_with_voice`'s observable behaviour with the network installer and
+    /// the opt-out setting replaced by explicit values.
+    fn install_under(
+        dir: &Path,
+        skip_voice: bool,
+        skip_voice_env: SkipVoice,
+        run_voice: impl FnOnce() -> Result<Option<(PathBuf, PathBuf, PathBuf)>>,
+    ) -> Result<String> {
+        install_with(dir, skip_voice, skip_voice_env.as_env(), run_voice)
+    }
+
     #[test]
     fn install_fixture_removes_its_files_on_drop() {
         let path = scratch_path();
@@ -1225,7 +1257,7 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 assert_eq!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::CurrentThread);
-                super::install_with(&owned_dir, false, || super::run_voice_installer(refused)).expect("install succeeds despite the voice failure")
+                super::install_with(&owned_dir, false, None, || super::run_voice_installer(refused)).expect("install succeeds despite the voice failure")
             })
         };
         assert!(report.contains("download refused") && report.contains("稍后可在 /voice 中重试"), "{report}");
@@ -1250,6 +1282,48 @@ mod tests {
         assert!(super::run_voice_installer(refused).err().unwrap().to_string().contains("download refused"));
     }
 
+    /// `LYON_SKIP_VOICE=1` is the documented opt-out: the voice installer never runs
+    /// and the report says so, even without `--skip-voice`. The setting is passed in
+    /// explicitly, so the process environment is never mutated. Only `1` opts out;
+    /// `true`, `0` and an empty value leave the add-on on.
+    #[test]
+    fn skip_voice_env_opts_out_of_the_voice_installer() {
+        for env in [SkipVoice::Unset, SkipVoice::One] {
+            let fixture = scratch();
+            let mut ran = false;
+            let report = install_under(
+                fixture.0.as_path(),
+                false,
+                env,
+                || {
+                    ran = true;
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            let name = if cfg!(windows) { "lyon.exe" } else { "lyon" };
+            assert!(fs::read(fixture.0.join(name)).is_ok(), "the executable is installed anyway ({env:?})");
+            if env as u8 == SkipVoice::One as u8 {
+                assert!(!ran, "the opt-out must not run the installer ({env:?})");
+                assert!(report.contains("已跳过离线语音模型"), "{report}");
+            } else {
+                assert!(ran, "without the opt-out the installer runs ({env:?})");
+                assert!(report.contains("暂无预编译语音运行时"), "{report}");
+            }
+        }
+        for other in ["true", "0", "", "yes"] {
+            let fixture = scratch();
+            let report = install_with(fixture.0.as_path(), false, Some(OsStr::new(other)), || Ok(None)).unwrap();
+            assert!(report.contains("暂无预编译语音运行时"), "{other:?} is not the opt-out: {report}");
+        }
+        let fixture = scratch();
+        let report = install_under(fixture.0.as_path(), true, SkipVoice::Unset, || {
+            unreachable!("--skip-voice must not run the installer")
+        })
+        .unwrap();
+        assert!(report.contains("已跳过离线语音模型"), "{report}");
+    }
+
     /// Voice is an add-on: a runtime that fails to build, a download error or an
     /// unsupported host never fails `lyon install` once the executable is in place;
     /// each outcome is reported on its own line and the executable is intact.
@@ -1261,18 +1335,18 @@ mod tests {
         let runtime_build_failure = || -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
             Err(std::io::Error::other("无法启动下载运行时：no reactor").into())
         };
-        let report = install_with(dir, false, runtime_build_failure).expect("install succeeds despite the voice failure");
+        let report = install_under(dir, false, SkipVoice::Unset, runtime_build_failure).expect("install succeeds despite the voice failure");
         let installed = fs::read(dir.join(name)).unwrap();
         assert!(!installed.is_empty(), "the executable was installed before the voice step");
         assert!(report.contains("无法启动下载运行时"), "{report}");
         assert!(report.contains("稍后可在 /voice 中重试"), "{report}");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1, "nothing half-installed is left behind");
 
-        let unsupported = install_with(dir, false, || Ok(None)).unwrap();
+        let unsupported = install_under(dir, false, SkipVoice::Unset, || Ok(None)).unwrap();
         assert!(unsupported.contains("暂无预编译语音运行时"), "{unsupported}");
         assert!(fs::read(dir.join(name)).unwrap() == installed, "the executable is untouched");
 
-        let ok = install_with(dir, false, || {
+        let ok = install_under(dir, false, SkipVoice::Unset, || {
             Ok(Some((PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c"))))
         })
         .unwrap();
@@ -1285,7 +1359,7 @@ mod tests {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(1).build().unwrap();
             rt.block_on(async {
                 tokio::task::spawn_blocking(move || {
-                    install_with(&owned_dir, false, || {
+                    install_under(&owned_dir, false, SkipVoice::Unset, || {
                         match tokio::runtime::Handle::try_current() {
                             Ok(handle) => tokio::task::block_in_place(|| handle.block_on(async { Err::<Option<(PathBuf, PathBuf, PathBuf)>, _>("download refused".into()) })),
                             Err(_) => unreachable!("spawn_blocking runs inside the runtime"),

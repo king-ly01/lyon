@@ -339,6 +339,13 @@ impl Decoder {
                     self.events.push_back(press(KeyCode::Esc, KeyModifiers::NONE));
                     continue;
                 }
+                b'/' => {
+                    // `lyon` has no Alt+/ binding; treating ESC / as Alt+/ swallows
+                    // a quick Esc that cancels a picker right before typing a slash command.
+                    self.buf.drain(..1);
+                    self.events.push_back(press(KeyCode::Esc, KeyModifiers::NONE));
+                    continue;
+                }
                 _ => {
                     let Some(len) = self.normal_len_at(1) else { break };
                     let b = self.buf[1];
@@ -674,6 +681,23 @@ mod tests {
         assert!(feed(&mut decoder, b"\x1b").is_empty());
         assert!(decoder.take_lone_esc());
         assert_eq!(code(decoder.pop().unwrap()), (KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn esc_followed_immediately_by_slash_emits_esc_then_slash() {
+        let mut decoder = Decoder::default();
+        let events = feed(&mut decoder, b"\x1b/new");
+        let codes: Vec<_> = events.into_iter().map(code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                (KeyCode::Esc, KeyModifiers::NONE),
+                (KeyCode::Char('/'), KeyModifiers::NONE),
+                (KeyCode::Char('n'), KeyModifiers::NONE),
+                (KeyCode::Char('e'), KeyModifiers::NONE),
+                (KeyCode::Char('w'), KeyModifiers::NONE),
+            ]
+        );
     }
 
     #[test]

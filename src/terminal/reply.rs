@@ -902,6 +902,14 @@ pub(super) fn start_job(chat: &crate::Chat, job: Job) -> Running {
         .with_questions(question_tx);
     let control = engine.clone();
     let status = job.label();
+    let prompt = match &job {
+        Job::Turn { prompt, .. }
+        | Job::Swarm { prompt, .. }
+        | Job::Plan { prompt, .. }
+        | Job::Boost { prompt, .. }
+        | Job::SideQuestion { prompt } => prompt.clone(),
+        Job::Compact { .. } | Job::Review { .. } => String::new(),
+    };
     let (tx, events) = tokio::sync::mpsc::channel(128);
     let task = chat.runtime.spawn(async move {
         let result = match job {
@@ -922,6 +930,14 @@ pub(super) fn start_job(chat: &crate::Chat, job: Job) -> Running {
         };
         result.map_err(|error| error.to_string())
     });
+    // The submit side journaled the prompt under this envelope's turn; the job takes
+    // that turn back so its first event is seq 2 of the same task, never a second
+    // seq 1, and two queued copies of one prompt stay two tasks.
+    let (task_id, envelope) = {
+        let mut shared = chat.envelope.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stamp = shared.take_turn(&prompt);
+        (stamp.task_id.unwrap_or_default(), shared.clone())
+    };
     Running {
         task,
         events,
@@ -931,6 +947,9 @@ pub(super) fn start_job(chat: &crate::Chat, job: Job) -> Running {
         questions,
         started: std::time::Instant::now(),
         status,
+        envelope,
+        task_id,
+        gate: crate::progress::StatusGate::new(std::time::Duration::from_secs(60)),
     }
 }
 
