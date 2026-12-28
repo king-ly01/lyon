@@ -23,6 +23,7 @@ tar = "0.4"
 # zip 2 的 deflate 特性还会编译 zopfli，更新器用不到。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 regex = "1"
+lyon-contracts = { path = "../apex-shared/lyon-contracts/rust" }
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
@@ -33,9 +34,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.29", features = ["osc52"] }
-
-[dev-dependencies]
-lyon-contracts = { path = "../apex-shared/lyon-contracts/rust" }
 
 [profile.release]
 strip = true

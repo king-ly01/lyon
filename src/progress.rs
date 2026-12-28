@@ -149,6 +149,10 @@ pub enum Event {
         prefix_hash: String,
     },
     Steered {
+        turn_id: String,
+        checkpoint: String,
+        delivered: Vec<lyon_contracts::steering::SteeringItem>,
+        queue_depth_after: usize,
         text: String,
         mode: String,
         skipped_tools: usize,
@@ -205,8 +209,20 @@ impl Event {
                 "elapsed_ms":elapsed.as_millis(), "preview":preview
             }),
             Self::Usage { usage, prefix_hash } => json!({"type":"usage","usage":usage.to_json(),"prefix_hash":prefix_hash}),
-            Self::Steered { text, mode, skipped_tools } => json!({
+            Self::Steered {
+                turn_id,
+                checkpoint,
+                delivered,
+                queue_depth_after,
+                text,
+                mode,
+                skipped_tools,
+            } => json!({
                 "type": "steered",
+                "turn_id": turn_id,
+                "checkpoint": checkpoint,
+                "delivered": delivered,
+                "queue_depth_after": queue_depth_after,
                 "text": text,
                 "mode": mode,
                 "skipped_tools": skipped_tools,
@@ -215,6 +231,39 @@ impl Event {
         value["session"] = json!(session);
         value["ts_ms"] = json!(crate::log::now_ms());
         value
+    }
+
+    /// Projects `Event::Steered` into its canonical `lyon-contracts` `SteeredEvent` JSON payload.
+    pub fn contract_steered_json(&self) -> Option<Value> {
+        match self {
+            Self::Steered {
+                turn_id,
+                checkpoint,
+                delivered,
+                queue_depth_after,
+                mode,
+                ..
+            } => {
+                let contract_mode = match mode.as_str() {
+                    "all" => lyon_contracts::steering::DeliveryMode::All,
+                    _ => lyon_contracts::steering::DeliveryMode::OneAtATime,
+                };
+                let contract_cp = match checkpoint.as_str() {
+                    "cp2_tool_wave_skip" => lyon_contracts::steering::SteeringCheckpoint::Cp2ToolWaveSkip,
+                    "cp3_pre_finish" => lyon_contracts::steering::SteeringCheckpoint::Cp3PreFinish,
+                    _ => lyon_contracts::steering::SteeringCheckpoint::Cp1ThinkingSoftCancel,
+                };
+                let ev = lyon_contracts::steering::SteeredEvent {
+                    turn_id: turn_id.clone(),
+                    checkpoint: contract_cp,
+                    delivered: delivered.clone(),
+                    mode: Some(contract_mode),
+                    queue_depth_after: Some(*queue_depth_after as u32),
+                };
+                serde_json::to_value(&ev).ok()
+            }
+            _ => None,
+        }
     }
 }
 

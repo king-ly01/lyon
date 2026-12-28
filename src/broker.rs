@@ -85,10 +85,44 @@ pub enum WireEvent {
     HostClosing,
 }
 
+/// One-shot acknowledgment channel returned to `POST /steer` once the host admits or rejects
+/// the steering instruction against the active turn's `SteeringChannel`.
+#[derive(Clone, Debug)]
+pub struct SteerResponder(
+    Arc<Mutex<Option<tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>>>>,
+);
+
+impl SteerResponder {
+    fn new(tx: tokio::sync::oneshot::Sender<lyon_contracts::steering::SteerHttpResponse>) -> Self {
+        Self(Arc::new(Mutex::new(Some(tx))))
+    }
+
+    pub fn respond(&self, response: lyon_contracts::steering::SteerHttpResponse) {
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(response);
+        }
+    }
+}
+
+impl PartialEq for SteerResponder {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum RemoteCommand {
     Submit { prompt: String },
-    Steer { prompt: String },
+    Steer {
+        turn_id: String,
+        prompt: String,
+        source: Option<lyon_contracts::steering::SteeringSource>,
+        priority: Option<lyon_contracts::steering::SteeringPriority>,
+        mode: Option<lyon_contracts::steering::DeliveryMode>,
+        reply: SteerResponder,
+    },
     Approve { id: u64, decision: Decision },
     AnswerQuestion { id: u64, answer: Option<String> },
     SetEffort { effort: crate::Effort },
@@ -98,6 +132,7 @@ pub enum RemoteCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerPostResult {
     Accepted,
+    Closed,
     Unsupported,
     Rejected,
     Disconnected,
@@ -150,8 +185,20 @@ impl WireEvent {
                     "preview": preview,
                 }),
                 Event::Usage { usage, prefix_hash } => json!({"type": "usage", "usage": usage.to_json(), "prefix_hash": prefix_hash}),
-                Event::Steered { text, mode, skipped_tools } => json!({
+                Event::Steered {
+                    turn_id,
+                    checkpoint,
+                    delivered,
+                    queue_depth_after,
+                    text,
+                    mode,
+                    skipped_tools,
+                } => json!({
                     "type": "steered",
+                    "turn_id": turn_id,
+                    "checkpoint": checkpoint,
+                    "delivered": delivered,
+                    "queue_depth_after": queue_depth_after,
                     "text": text,
                     "mode": mode,
                     "skipped_tools": skipped_tools,
@@ -215,11 +262,29 @@ impl WireEvent {
                 }))
             }
             "steered" => Some(Self::Progress(Event::Steered {
+                turn_id: value
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("turn")
+                    .to_owned(),
+                checkpoint: value
+                    .get("checkpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cp1_thinking_soft_cancel")
+                    .to_owned(),
+                delivered: value
+                    .get("delivered")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                queue_depth_after: value
+                    .get("queue_depth_after")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
                 text: value.get("text")?.as_str()?.to_owned(),
                 mode: value
                     .get("mode")
                     .and_then(Value::as_str)
-                    .unwrap_or("one")
+                    .unwrap_or("one-at-a-time")
                     .to_owned(),
                 skipped_tools: value
                     .get("skipped_tools")
@@ -732,36 +797,84 @@ impl SessionClient {
         })
     }
 
-    pub fn steer(&self, prompt: String) -> SteerPostResult {
+    /// Sends a canonical `lyon-contracts` `SteerHttpRequest` to `POST /steer` and returns the
+    /// parsed `SteerHttpResponse` (synthesizing the canonical HTTP 404 legacy fallback when the
+    /// remote host predates `/steer`).
+    pub fn steer_contract(
+        &self,
+        req: &lyon_contracts::steering::SteerHttpRequest,
+    ) -> std::result::Result<lyon_contracts::steering::SteerHttpResponse, ()> {
         let client = self.client.clone();
         let url = format!("{}/steer", self.base_url);
         let token = self.token.clone();
         let closed = self.closed.clone();
+        let payload = req.clone();
         self.runtime.block_on(async move {
             match client
                 .post(url)
                 .bearer_auth(token)
                 .timeout(CMD_TIMEOUT)
-                .json(&json!({ "text": prompt }))
+                .json(&payload)
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => SteerPostResult::Accepted,
-                Ok(resp)
-                    if matches!(
-                        resp.status(),
-                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                    ) =>
-                {
-                    SteerPostResult::Unsupported
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if matches!(code, 404 | 405) {
+                        return Ok(lyon_contracts::steering::SteerHttpResponse {
+                            status: 404,
+                            accepted: false,
+                            item_id: None,
+                            queue_depth: None,
+                            fallback: Some("queue_next_turn".to_owned()),
+                            error: Some("legacy host does not support POST /steer".to_owned()),
+                        });
+                    }
+                    if let Ok(parsed) = resp
+                        .json::<lyon_contracts::steering::SteerHttpResponse>()
+                        .await
+                    {
+                        return Ok(parsed);
+                    }
+                    let mapped_status = match code {
+                        200..=299 => 200,
+                        409 => 409,
+                        410 => 410,
+                        _ => 422,
+                    };
+                    Ok(lyon_contracts::steering::SteerHttpResponse {
+                        status: mapped_status,
+                        accepted: mapped_status == 200,
+                        item_id: None,
+                        queue_depth: None,
+                        fallback: None,
+                        error: (mapped_status != 200)
+                            .then(|| format!("host returned HTTP {code}")),
+                    })
                 }
-                Ok(_) => SteerPostResult::Rejected,
                 Err(_) => {
                     closed.store(true, Ordering::Release);
-                    SteerPostResult::Disconnected
+                    Err(())
                 }
             }
         })
+    }
+
+    pub fn steer(&self, prompt: String) -> SteerPostResult {
+        let req = lyon_contracts::steering::SteerHttpRequest {
+            turn_id: self.session_id.clone(),
+            text: prompt,
+            source: Some(lyon_contracts::steering::SteeringSource::Broker),
+            priority: Some(lyon_contracts::steering::SteeringPriority::UserSteer),
+            mode: Some(lyon_contracts::steering::DeliveryMode::OneAtATime),
+        };
+        match self.steer_contract(&req) {
+            Ok(resp) if resp.accepted && resp.status == 200 => SteerPostResult::Accepted,
+            Ok(resp) if resp.status == 404 => SteerPostResult::Unsupported,
+            Ok(resp) if resp.status == 410 => SteerPostResult::Closed,
+            Ok(_) => SteerPostResult::Rejected,
+            Err(()) => SteerPostResult::Disconnected,
+        }
     }
 
     pub fn approve(&self, id: u64, decision: Decision) {
@@ -1032,21 +1145,104 @@ async fn prompt_handler(State(state): State<Arc<BrokerState>>, request: Request)
     StatusCode::ACCEPTED
 }
 
-async fn steer_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
-    let body = match json_body(&state, request).await {
+fn steer_json_response(
+    resp: lyon_contracts::steering::SteerHttpResponse,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = StatusCode::from_u16(resp.status as u16).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+    (status, axum::Json(resp)).into_response()
+}
+
+async fn steer_handler(
+    State(state): State<Arc<BrokerState>>,
+    request: Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut body = match json_body(&state, request).await {
         Ok(body) => body,
-        Err(status) => return status,
+        Err(StatusCode::UNAUTHORIZED) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => {
+            return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+                status: 422,
+                accepted: false,
+                item_id: None,
+                queue_depth: None,
+                fallback: None,
+                error: Some("invalid JSON steering request".to_owned()),
+            });
+        }
     };
-    let Some(text) = body.get("text").and_then(Value::as_str) else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if text.trim().is_empty() {
-        return StatusCode::BAD_REQUEST;
+    // Backwards-compatible default: if a legacy client omits `turn_id`, fill the host session id;
+    // if `turn_id` is explicitly provided as empty, contract validation rejects it with 422.
+    if let Some(obj) = body.as_object_mut()
+        && !obj.contains_key("turn_id")
+    {
+        obj.insert("turn_id".to_owned(), json!(state.session_id));
     }
-    let _ = state.cmd_tx.send(RemoteCommand::Steer {
-        prompt: text.to_owned(),
-    });
-    StatusCode::ACCEPTED
+    if let Err(err) = lyon_contracts::validate("steering", "SteerHttpRequest", &body) {
+        return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+            status: 422,
+            accepted: false,
+            item_id: None,
+            queue_depth: None,
+            fallback: None,
+            error: Some(err.to_string()),
+        });
+    }
+    let parsed: lyon_contracts::steering::SteerHttpRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+                status: 422,
+                accepted: false,
+                item_id: None,
+                queue_depth: None,
+                fallback: None,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+    if parsed.text.trim().is_empty() || parsed.turn_id.trim().is_empty() {
+        return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+            status: 422,
+            accepted: false,
+            item_id: None,
+            queue_depth: None,
+            fallback: None,
+            error: Some("steering text and turn_id must not be blank".to_owned()),
+        });
+    }
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let cmd = RemoteCommand::Steer {
+        turn_id: parsed.turn_id,
+        prompt: parsed.text,
+        source: parsed.source,
+        priority: parsed.priority,
+        mode: parsed.mode,
+        reply: SteerResponder::new(reply_tx),
+    };
+    if state.cmd_tx.send(cmd).is_err() {
+        return steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+            status: 410,
+            accepted: false,
+            item_id: None,
+            queue_depth: None,
+            fallback: Some("queue_next_turn".to_owned()),
+            error: Some("session host command channel closed".to_owned()),
+        });
+    }
+    match tokio::time::timeout(CMD_TIMEOUT, reply_rx).await {
+        Ok(Ok(resp)) => steer_json_response(resp),
+        Ok(Err(_)) | Err(_) => steer_json_response(lyon_contracts::steering::SteerHttpResponse {
+            status: 410,
+            accepted: false,
+            item_id: None,
+            queue_depth: None,
+            fallback: Some("queue_next_turn".to_owned()),
+            error: Some("session host did not acknowledge steering request".to_owned()),
+        }),
+    }
 }
 
 async fn approve_handler(State(state): State<Arc<BrokerState>>, request: Request) -> StatusCode {
@@ -2059,17 +2255,39 @@ fn poll_warning_uses_local_text_and_requires_system_source() {
 
 #[test]
 fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
-    let ev = WireEvent::Progress(Event::Steered {
+    use lyon_contracts::generated::steering as cs;
+    use lyon_contracts::validate;
+
+    let delivered = vec![cs::SteeringItem {
+        id: 1,
         text: "focus on tests".into(),
-        mode: "one".into(),
+        priority: cs::SteeringPriority::UserSteer,
+        source: cs::SteeringSource::Broker,
+        created_at_ms: Some(1_767_225_600_000),
+        seq: Some(1),
+        checkpoint: Some(cs::SteeringCheckpoint::Cp2ToolWaveSkip),
+    }];
+    let ev = WireEvent::Progress(Event::Steered {
+        turn_id: "sess-1".into(),
+        checkpoint: "cp2_tool_wave_skip".into(),
+        delivered: delivered.clone(),
+        queue_depth_after: 0,
+        text: "focus on tests".into(),
+        mode: "one-at-a-time".into(),
         skipped_tools: 2,
     });
     let encoded = ev.to_json();
     assert_eq!(encoded["type"], "steered");
     assert_eq!(encoded["skipped_tools"], 2);
     assert_eq!(WireEvent::from_json(&encoded), Some(ev));
+    validate("steering", "SteeredEvent", &encoded)
+        .expect("WireEvent::to_json(Event::Steered) must satisfy lyon-contracts SteeredEvent");
 
     let pub_json = Event::Steered {
+        turn_id: "sess-1".into(),
+        checkpoint: "cp1_thinking_soft_cancel".into(),
+        delivered,
+        queue_depth_after: 1,
         text: "focus on tests".into(),
         mode: "all".into(),
         skipped_tools: 1,
@@ -2079,6 +2297,8 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     assert_eq!(pub_json["mode"], "all");
     assert_eq!(pub_json["skipped_tools"], 1);
     assert_eq!(pub_json["session"], "sess-1");
+    validate("steering", "SteeredEvent", &pub_json)
+        .expect("Event::Steered::json must satisfy lyon-contracts SteeredEvent");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -2090,29 +2310,167 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     let desc_path = descriptor_path(&sid).unwrap();
     let client = SessionClient::try_attach(&sid, rt.handle()).unwrap();
 
-    assert_eq!(client.steer("switch to rust".into()), SteerPostResult::Accepted);
+    // Live admission loop backed by a real SteeringChannel (200 accept, 409 full, 410 closed).
+    let channel = crate::engine::SteeringChannel::new(crate::engine::DeliveryMode::OneAtATime);
+    let ch_srv = channel.clone();
+    let stop_pump = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop_pump.clone();
+    let pump = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            if let Some(cmd) = host.try_recv() {
+                if let RemoteCommand::Steer {
+                    prompt,
+                    source,
+                    priority,
+                    reply,
+                    ..
+                } = cmd
+                {
+                    let src = source
+                        .map(crate::engine::SteeringSource::from_contract)
+                        .unwrap_or(crate::engine::SteeringSource::Broker);
+                    let prio = priority
+                        .map(crate::engine::SteeringPriority::from_contract)
+                        .unwrap_or(crate::engine::SteeringPriority::UserSteer);
+                    match ch_srv.push_with_priority(prompt, prio, src) {
+                        Ok(item) => {
+                            let depth = ch_srv.counts().0 as u32;
+                            reply.respond(cs::SteerHttpResponse {
+                                status: 200,
+                                accepted: true,
+                                item_id: Some(item.id),
+                                queue_depth: Some(depth),
+                                fallback: None,
+                                error: None,
+                            });
+                        }
+                        Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
+                            reply.respond(cs::SteerHttpResponse {
+                                status: 410,
+                                accepted: false,
+                                item_id: None,
+                                queue_depth: None,
+                                fallback: Some("queue_next_turn".to_owned()),
+                                error: Some(err.to_owned()),
+                            });
+                        }
+                        Err(err) => {
+                            reply.respond(cs::SteerHttpResponse {
+                                status: 409,
+                                accepted: false,
+                                item_id: None,
+                                queue_depth: Some(ch_srv.counts().0 as u32),
+                                fallback: None,
+                                error: Some(err.to_owned()),
+                            });
+                        }
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        drop(host);
+    });
+
+    // 0) Capture actual wire HTTP body sent by SessionClient::steer via a raw loopback spy server.
+    let spy_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let spy_slot = spy_body.clone();
+    let spy_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let spy_addr = spy_listener.local_addr().unwrap();
+    let spy_router = Router::new()
+        .route("/health", get(|| async { axum::Json(json!({"session_id": "spy-turn", "pid": std::process::id(), "version": "0.38.4"})) }))
+        .route("/events", get(|| async { Sse::new(futures_util::stream::pending::<std::result::Result<SseEvent, std::convert::Infallible>>()) }))
+        .route("/steer", post(move |body: String| {
+            let slot = spy_slot.clone();
+            async move {
+                *slot.lock().unwrap() = Some(body);
+                (StatusCode::OK, axum::Json(cs::SteerHttpResponse {
+                    status: 200,
+                    accepted: true,
+                    item_id: Some(7),
+                    queue_depth: Some(1),
+                    fallback: None,
+                    error: None,
+                }))
+            }
+        }));
+    let spy_srv = rt.spawn(async move { let _ = axum::serve(spy_listener, spy_router).await; });
+    let spy_dir = std::env::temp_dir().join(format!("lyon-spy-steer-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&spy_dir);
+    let spy_desc = spy_dir.join("spy-turn.json");
+    write_descriptor(&spy_desc, &json!({
+        "pid": std::process::id(), "version": "0.38.4", "addr": spy_addr.to_string(),
+        "token": "spy-tok", "session_id": "spy-turn", "started_at": now_secs(),
+    })).unwrap();
+    let spy_client = SessionClient::try_attach_at("spy-turn", &spy_desc, rt.handle()).unwrap();
+    assert_eq!(spy_client.steer("real wire steer".into()), SteerPostResult::Accepted);
+    let raw_wire = spy_body.lock().unwrap().clone().expect("captured real POST /steer wire JSON");
+    let wire_val: Value = serde_json::from_str(&raw_wire).unwrap();
+    validate("steering", "SteerHttpRequest", &wire_val)
+        .expect("actual SessionClient::steer wire request JSON must validate against lyon-contracts");
+    drop(spy_client);
+    spy_srv.abort();
+    let _ = std::fs::remove_dir_all(&spy_dir);
+
+    // 1) Valid SteerHttpRequest -> real HTTP 200 SteerHttpResponse validated by lyon-contracts.
+    let req_ok = cs::SteerHttpRequest {
+        turn_id: sid.clone(),
+        text: "switch to rust".into(),
+        source: Some(cs::SteeringSource::Broker),
+        priority: Some(cs::SteeringPriority::UserSteer),
+        mode: Some(cs::DeliveryMode::OneAtATime),
+    };
+    validate("steering", "SteerHttpRequest", &serde_json::to_value(&req_ok).unwrap()).unwrap();
+    let resp_ok = client.steer_contract(&req_ok).expect("HTTP 200 response");
+    assert_eq!(resp_ok.status, 200);
+    assert!(resp_ok.accepted);
+    assert_eq!(resp_ok.item_id, Some(1));
+    assert_eq!(resp_ok.queue_depth, Some(1));
+    validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp_ok).unwrap())
+        .expect("real 200 SteerHttpResponse must validate");
+
+    // 2) Empty text -> real HTTP 422 SteerHttpResponse validated by lyon-contracts.
+    let req_empty = cs::SteerHttpRequest {
+        turn_id: sid.clone(),
+        text: "   ".into(),
+        source: Some(cs::SteeringSource::Broker),
+        priority: Some(cs::SteeringPriority::UserSteer),
+        mode: Some(cs::DeliveryMode::OneAtATime),
+    };
+    let resp_422 = client.steer_contract(&req_empty).expect("HTTP 422 response");
+    assert_eq!(resp_422.status, 422);
+    assert!(!resp_422.accepted);
+    validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp_422).unwrap())
+        .expect("real 422 SteerHttpResponse must validate");
     assert_eq!(client.steer("   ".into()), SteerPostResult::Rejected);
     assert!(!client.is_closed());
 
-    let mut received = None;
-    for _ in 0..40 {
-        if let Some(cmd) = host.try_recv() {
-            received = Some(cmd);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    // 3) Fill capacity to 16 -> 17th steer returns real HTTP 409 SteerHttpResponse validated by lyon-contracts.
+    for i in 1..crate::engine::steering::STEER_CAPACITY {
+        assert_eq!(client.steer(format!("fill-{i}")), SteerPostResult::Accepted);
     }
-    assert_eq!(
-        received,
-        Some(RemoteCommand::Steer {
-            prompt: "switch to rust".into()
-        })
-    );
+    let resp_409 = client.steer_contract(&req_ok).expect("HTTP 409 response");
+    assert_eq!(resp_409.status, 409);
+    assert!(!resp_409.accepted);
+    validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp_409).unwrap())
+        .expect("real 409 SteerHttpResponse must validate");
+
+    // 4) Close channel -> real HTTP 410 SteerHttpResponse validated by lyon-contracts & SteerPostResult::Closed.
+    channel.close();
+    let resp_410 = client.steer_contract(&req_ok).expect("HTTP 410 response");
+    assert_eq!(resp_410.status, 410);
+    assert!(!resp_410.accepted);
+    validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp_410).unwrap())
+        .expect("real 410 SteerHttpResponse must validate");
+    assert_eq!(client.steer("after close".into()), SteerPostResult::Closed);
+
+    stop_pump.store(true, Ordering::Release);
+    pump.join().unwrap();
     drop(client);
-    drop(host);
     let _ = std::fs::remove_file(&desc_path);
 
-    // Legacy host without POST /steer returns HTTP 404 -> graceful Unsupported, NOT closed.
+    // 5) Legacy host without POST /steer returns HTTP 404 -> graceful Unsupported + canonical 404 fallback contract, NOT closed.
     let legacy_listener = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
@@ -2146,6 +2504,20 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     )
     .unwrap();
     let legacy_client = SessionClient::try_attach_at("legacy", &legacy_desc, rt.handle()).unwrap();
+    let resp_404 = legacy_client
+        .steer_contract(&cs::SteerHttpRequest {
+            turn_id: "legacy".into(),
+            text: "mid-turn steer".into(),
+            source: Some(cs::SteeringSource::Broker),
+            priority: Some(cs::SteeringPriority::UserSteer),
+            mode: Some(cs::DeliveryMode::OneAtATime),
+        })
+        .expect("HTTP 404 fallback response");
+    assert_eq!(resp_404.status, 404);
+    assert!(!resp_404.accepted);
+    assert_eq!(resp_404.fallback.as_deref(), Some("queue_next_turn"));
+    validate("steering", "SteerHttpResponse", &serde_json::to_value(&resp_404).unwrap())
+        .expect("real 404 fallback SteerHttpResponse must validate");
     assert_eq!(
         legacy_client.steer("mid-turn steer".into()),
         SteerPostResult::Unsupported
@@ -2157,4 +2529,36 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     drop(legacy_client);
     legacy_srv.abort();
     let _ = std::fs::remove_dir_all(&legacy_dir);
+
+    // 6) Host command channel closed (cmd_rx dropped) -> steer_handler returns real HTTP 410 SteerHttpResponse.
+    let (tx_ev, _) = broadcast::channel(4);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    drop(cmd_rx);
+    let dead_state = Arc::new(BrokerState {
+        session_id: "dead-turn".into(),
+        token: "tok".into(),
+        tx: tx_ev,
+        cmd_tx,
+        snapshot: Mutex::new(HostSnapshot::default()),
+        next_seq: AtomicU64::new(1),
+    });
+    let dead_req = Request::builder()
+        .method("POST")
+        .uri("/steer")
+        .header("authorization", "Bearer tok")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"turn_id": "dead-turn", "text": "late steer"}).to_string(),
+        ))
+        .unwrap();
+    let dead_resp = rt.block_on(steer_handler(State(dead_state), dead_req));
+    assert_eq!(dead_resp.status(), StatusCode::GONE);
+    let dead_bytes = rt
+        .block_on(axum::body::to_bytes(dead_resp.into_body(), 16 * 1024))
+        .unwrap();
+    let dead_val: Value = serde_json::from_slice(&dead_bytes).unwrap();
+    assert_eq!(dead_val["status"], 410);
+    assert_eq!(dead_val["accepted"], false);
+    validate("steering", "SteerHttpResponse", &dead_val)
+        .expect("closed-channel 410 SteerHttpResponse must validate against lyon-contracts");
 }

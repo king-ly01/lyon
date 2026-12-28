@@ -859,7 +859,7 @@ impl Reply {
             }
             crate::progress::Event::TasksUpdated { .. } => Ok(()),
             crate::progress::Event::Usage { usage,.. } => {self.usage=self.usage.saturating_add(&usage);Ok(())},
-            Update::Steered { text, mode, skipped_tools } => {
+            Update::Steered { text, mode, skipped_tools, .. } => {
                 self.finish(out)?;
                 *status = crate::t!("转向思考中").to_owned();
                 let preview = headline(&text);

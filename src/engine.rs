@@ -3755,9 +3755,19 @@ impl Engine {
                             budget_hint = None;
                             think_retry = false;
                             model.effort = turn_effort;
+                            let turn_id = turn
+                                .as_ref()
+                                .map(|(id, _)| (*id).to_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("turn-{step}"));
+                            let cp = lyon_contracts::steering::SteeringCheckpoint::Cp1ThinkingSoftCancel;
                             tx.send(Event::Steered {
+                                turn_id,
+                                checkpoint: cp.as_str().to_owned(),
+                                delivered: steering::to_contract_items(&items, cp),
+                                queue_depth_after: self.steering.counts().0,
                                 text: steering::steering_summary_text(&items),
-                                mode: self.steering.mode().as_str().to_owned(),
+                                mode: self.steering.mode().as_contract_str().to_owned(),
                                 skipped_tools: 0,
                             })
                             .await?;
@@ -3906,9 +3916,19 @@ impl Engine {
                             seen_read_calls.clear();
                             consecutive_read_calls = 0;
                             budget_hint = None;
+                            let turn_id = turn
+                                .as_ref()
+                                .map(|(id, _)| (*id).to_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("turn-{step}"));
+                            let cp = lyon_contracts::steering::SteeringCheckpoint::Cp3PreFinish;
                             tx.send(Event::Steered {
+                                turn_id,
+                                checkpoint: cp.as_str().to_owned(),
+                                delivered: steering::to_contract_items(&items, cp),
+                                queue_depth_after: self.steering.counts().0,
                                 text: steering::steering_summary_text(&items),
-                                mode: self.steering.mode().as_str().to_owned(),
+                                mode: self.steering.mode().as_contract_str().to_owned(),
                                 skipped_tools: 0,
                             })
                             .await?;
@@ -4029,9 +4049,19 @@ impl Engine {
                         seen_read_calls.clear();
                         consecutive_read_calls = 0;
                         budget_hint = None;
+                        let turn_id = turn
+                            .as_ref()
+                            .map(|(id, _)| (*id).to_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("turn-{step}"));
+                        let cp = lyon_contracts::steering::SteeringCheckpoint::Cp3PreFinish;
                         tx.send(Event::Steered {
+                            turn_id,
+                            checkpoint: cp.as_str().to_owned(),
+                            delivered: steering::to_contract_items(&items, cp),
+                            queue_depth_after: self.steering.counts().0,
                             text: steering::steering_summary_text(&items),
-                            mode: self.steering.mode().as_str().to_owned(),
+                            mode: self.steering.mode().as_contract_str().to_owned(),
                             skipped_tools: 0,
                         })
                         .await?;
@@ -5186,9 +5216,19 @@ impl Engine {
                     budget_hint = None;
                     think_retry = false;
                     model.effort = turn_effort;
+                    let turn_id = turn
+                        .as_ref()
+                        .map(|(id, _)| (*id).to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("turn-{step}"));
+                    let cp = lyon_contracts::steering::SteeringCheckpoint::Cp2ToolWaveSkip;
                     tx.send(Event::Steered {
+                        turn_id,
+                        checkpoint: cp.as_str().to_owned(),
+                        delivered: steering::to_contract_items(&cp2_items, cp),
+                        queue_depth_after: self.steering.counts().0,
                         text: steering::steering_summary_text(&cp2_items),
-                        mode: self.steering.mode().as_str().to_owned(),
+                        mode: self.steering.mode().as_contract_str().to_owned(),
                         skipped_tools,
                     })
                     .await?;
@@ -15272,8 +15312,12 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Event::Delta(t) => deltas.push_str(&t),
-                Event::Steered { text, .. } => {
+                Event::Steered { ref text, ref checkpoint, .. } => {
                     assert_eq!(text, "also add metrics");
+                    assert_eq!(checkpoint, "cp3_pre_finish");
+                    let ev_json = ev.json(&id);
+                    lyon_contracts::validate("steering", "SteeredEvent", &ev_json)
+                        .expect("live CP3 Event::Steered must validate against lyon-contracts");
                     saw_steered = true;
                 }
                 _ => {}
@@ -15984,6 +16028,282 @@ mod tests {
         );
         assert!(ev_p95 < 100.0, "CP1 Event::Steered latency exceeded 100ms: {ev_p95:.2}ms");
         assert!(r2_p95 < 100.0, "CP1 re-dispatch latency exceeded 100ms: {r2_p95:.2}ms");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn p0_contracts_live_engine_cp1_cp2_cp3_and_wire_conform() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use lyon_contracts::validate;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        // 1. Live CP1 soft-cancel: capture actual Event::Steered, actual Event::json, actual wire request, and persisted user message.
+        let thinking_started = Arc::new(Notify::new());
+        let captured_wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ts = thinking_started.clone();
+        let cw = captured_wire.clone();
+        let rc = req_count.clone();
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, body: String| {
+                    let ts = ts.clone();
+                    let cw = cw.clone();
+                    let rc = rc.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        cw.lock().await.push(parsed);
+                        let n = rc.fetch_add(1, Ordering::SeqCst);
+                        let (chunk_tx, chunk_rx) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"pondering...\"}}]}
+
+".to_owned(),
+                            ));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                ts.notify_waiters();
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                drop(chunk_tx);
+                            });
+                        } else {
+                            let _ = chunk_tx.send(Ok(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"plan B done\"},\"finish_reason\":\"stop\"}]}
+
+".to_owned(),
+                            ));
+                            let _ = chunk_tx.send(Ok("data: [DONE]
+
+".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("lyon-p0-live-cp1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("sessions.sqlite")).unwrap();
+        let id = store.create("p0-live-cp1").await?;
+        let model = Model::new(&base, None, "test-model")?;
+        let engine = Engine::new(model, store.clone(), None, 1)?.cancellable_job();
+        let (tx, mut rx) = mpsc::channel(64);
+        let run_engine = engine.clone();
+        let run_id = id.clone();
+        let handle = tokio::spawn(async move { run_engine.turn(&run_id, "start plan A", tx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), thinking_started.notified())
+            .await
+            .expect("thinking started");
+        engine.steer("switch to plan B", SteeringSource::Terminal).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle).await.expect("cp1 turn done")??;
+
+        let mut cp1_event = None;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::Steered { .. }) {
+                cp1_event = Some(ev);
+            }
+        }
+        let cp1_ev = cp1_event.expect("real CP1 Event::Steered emitted");
+        let cp1_pub_json = cp1_ev.json(&id);
+        validate("steering", "SteeredEvent", &cp1_pub_json)
+            .expect("live CP1 Event::json must validate as lyon-contracts SteeredEvent");
+        let cp1_contract_json = cp1_ev.contract_steered_json().expect("contract_steered_json");
+        validate("steering", "SteeredEvent", &cp1_contract_json)
+            .expect("live CP1 contract_steered_json must validate");
+        assert_eq!(cp1_contract_json["checkpoint"], "cp1_thinking_soft_cancel");
+        assert_eq!(cp1_contract_json["turn_id"], id);
+        assert_eq!(cp1_contract_json["delivered"][0]["text"], "switch to plan B");
+        assert_eq!(cp1_contract_json["delivered"][0]["source"], "terminal");
+        assert_eq!(cp1_contract_json["delivered"][0]["priority"], 4);
+
+        // Verify real wire request stripped lyon_steering AND real persisted message satisfies SteeringUserMessage.
+        let reqs = captured_wire.lock().await;
+        assert_eq!(reqs.len(), 2);
+        let wire_stripped = !reqs[1].to_string().contains("lyon_steering");
+        assert!(wire_stripped, "real wire request must strip lyon_steering");
+        let saved = store.load(&id).await?;
+        let persisted_steer = saved
+            .iter()
+            .find(|m| m.get("lyon_steering").is_some())
+            .expect("persisted steering user message");
+        let user_msg_payload = json!({
+            "text": persisted_steer["content"],
+            "lyon_steering": persisted_steer["lyon_steering"].is_string(),
+            "stripped_before_model": wire_stripped,
+            "source": cp1_contract_json["delivered"][0]["source"],
+            "priority": cp1_contract_json["delivered"][0]["priority"],
+        });
+        validate("steering", "SteeringUserMessage", &user_msg_payload)
+            .expect("real persisted + wire-stripped SteeringUserMessage must validate");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2. Live CP2 tool-wave skip: capture REAL Event::Steered (cp2_tool_wave_skip) + REAL skipped_tool_result from Store!
+        let mut fixture = Fixture::new();
+        let cp2_id = fixture.store.create("p0-live-cp2").await?;
+        let cp2_engine = Engine::new(
+            fixture.model.clone(),
+            fixture.store.clone(),
+            Some(Tools::new(&fixture.root, true, true)?),
+            1,
+        )?
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            write: Level::Allow,
+            shell: Level::Allow,
+            sandbox: crate::sandbox::SandboxPolicy::Off,
+            ..Permissions::default()
+        });
+        let (tx2, mut rx2) = mpsc::channel(64);
+        let run_e2 = cp2_engine.clone();
+        let run_id2 = cp2_id.clone();
+        let h2 = tokio::spawn(async move { run_e2.turn(&run_id2, "run tools", tx2).await });
+
+        #[cfg(unix)]
+        let (c1, c2) = ("sleep 0.05 && printf ok1 > p0_c1.txt", "printf bad2 > p0_c2.txt");
+        #[cfg(windows)]
+        let (c1, c2) = (
+            "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 50; Set-Content -NoNewline p0_c1.txt ok1\"",
+            "powershell -NoProfile -Command \"Set-Content -NoNewline p0_c2.txt bad2\"",
+        );
+        fixture.request().await.answer(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_live_1", "type": "function", "function": {"name": "shell", "arguments": json!({"command": c1}).to_string()}},
+                {"id": "call_live_2", "type": "function", "function": {"name": "shell", "arguments": json!({"command": c2}).to_string()}}
+            ]
+        }));
+
+        let steer_e = cp2_engine.clone();
+        let collector = tokio::spawn(async move {
+            let mut steered = None;
+            while let Some(ev) = rx2.recv().await {
+                if let Event::ToolStart { ref name, .. } = ev && name == "shell" {
+                    let _ = steer_e.steer("skip second tool", SteeringSource::Voice);
+                } else if matches!(ev, Event::Steered { .. }) {
+                    steered = Some(ev);
+                }
+            }
+            steered
+        });
+
+        let req2 = fixture.request().await;
+        req2.answer(answer("cp2 pivot done"));
+        h2.await??;
+
+        let cp2_ev = collector.await.unwrap().expect("real CP2 Event::Steered emitted");
+        let cp2_pub_json = cp2_ev.json(&cp2_id);
+        validate("steering", "SteeredEvent", &cp2_pub_json)
+            .expect("live CP2 Event::json must validate as SteeredEvent");
+        assert_eq!(cp2_pub_json["checkpoint"], "cp2_tool_wave_skip");
+        assert_eq!(cp2_pub_json["delivered"][0]["source"], "voice");
+        assert_eq!(cp2_pub_json["skipped_tools"], 1);
+
+        let cp2_saved = fixture.store.load(&cp2_id).await?;
+        let real_skipped = cp2_saved
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_live_2")
+            .expect("real CP2 skipped tool message persisted in store");
+        validate("steering", "SkippedToolResult", real_skipped)
+            .expect("real CP2 skipped_tool_result must validate directly against lyon-contracts");
+
+        // 3. Live CP3 pre-finish: body delta already streamed before steer -> strictly cp3_pre_finish.
+        let body_started = Arc::new(Notify::new());
+        let steer_pushed = Arc::new(Notify::new());
+        let cp3_rc = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bs = body_started.clone();
+        let sp = steer_pushed.clone();
+        let rc3 = cp3_rc.clone();
+        let app3 = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |AxumState(()): AxumState<()>, _body: String| {
+                    let bs = bs.clone();
+                    let sp = sp.clone();
+                    let rc3 = rc3.clone();
+                    async move {
+                        let n = rc3.fetch_add(1, Ordering::SeqCst);
+                        let (tx_c, rx_c) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                        if n == 0 {
+                            let _ = tx_c.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part 1 \"}}]}
+
+".to_owned()));
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                bs.notify_waiters();
+                                let _ = tokio::time::timeout(Duration::from_secs(5), sp.notified()).await;
+                                let _ = tx_c.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Part 2\"},\"finish_reason\":\"stop\"}]}
+
+".to_owned()));
+                                let _ = tx_c.send(Ok("data: [DONE]
+
+".to_owned()));
+                            });
+                        } else {
+                            let _ = tx_c.send(Ok("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CP3 done\"},\"finish_reason\":\"stop\"}]}
+
+".to_owned()));
+                            let _ = tx_c.send(Ok("data: [DONE]
+
+".to_owned()));
+                        }
+                        let stream = futures_util::stream::unfold(rx_c, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
+                        Response::builder().status(200).header("content-type", "text/event-stream").body(Body::from_stream(stream)).unwrap()
+                    }
+                }),
+            )
+            .with_state(());
+        let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base3 = format!("http://{}/v1", l3.local_addr().unwrap());
+        let srv3 = tokio::spawn(async move { let _ = axum::serve(l3, app3).await; });
+        let root3 = std::env::temp_dir().join(format!("lyon-p0-live-cp3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root3);
+        std::fs::create_dir_all(&root3).unwrap();
+        let store3 = Store::open(&root3.join("sessions.sqlite")).unwrap();
+        let cp3_id = store3.create("p0-live-cp3").await?;
+        let model3 = Model::new(&base3, None, "test-model")?;
+        let cp3_engine = Engine::new(model3, store3, None, 1)?.cancellable_job();
+        let (tx3, mut rx3) = mpsc::channel(64);
+        let run_e3 = cp3_engine.clone();
+        let run_id3 = cp3_id.clone();
+        let h3 = tokio::spawn(async move { run_e3.turn(&run_id3, "initial cp3", tx3).await });
+        tokio::time::timeout(Duration::from_secs(5), body_started.notified()).await.expect("body started");
+        cp3_engine.steer("follow up at cp3", SteeringSource::Terminal).unwrap();
+        steer_pushed.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), h3).await.expect("cp3 turn done")??;
+        let mut cp3_ev = None;
+        while let Ok(ev) = rx3.try_recv() {
+            if matches!(ev, Event::Steered { .. }) {
+                cp3_ev = Some(ev);
+            }
+        }
+        let cp3_pub = cp3_ev.expect("real CP3 Event::Steered emitted").json(&cp3_id);
+        validate("steering", "SteeredEvent", &cp3_pub)
+            .expect("live CP3 Event::json must validate as SteeredEvent");
+        assert_eq!(cp3_pub["checkpoint"], "cp3_pre_finish");
+        srv3.abort();
+        let _ = std::fs::remove_dir_all(&root3);
+
         Ok(())
     }
 }

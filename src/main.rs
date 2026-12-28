@@ -2106,7 +2106,7 @@ async fn ask_turn(
                     // confirmed final answer instead, never the unconfirmed stream.
                     progress::Event::PollWarning => writeln!(io::stderr(), "{}", progress::poll_label()),
                     progress::Event::Checking => writeln!(io::stderr(), "{}", progress::checking_label()),
-                    progress::Event::Steered { text, mode, skipped_tools } => {
+                    progress::Event::Steered { text, mode, skipped_tools, .. } => {
                         let skip_note = if *skipped_tools > 0 {
                             format!(", skipped={skipped_tools}")
                         } else {

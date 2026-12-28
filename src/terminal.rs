@@ -3107,6 +3107,9 @@ fn submit_steer(
                 line(out, &msg)?;
                 return Ok(SteerOutcome::Accepted);
             }
+            crate::broker::SteerPostResult::Closed => {
+                return Ok(SteerOutcome::Closed);
+            }
             crate::broker::SteerPostResult::Unsupported => {
                 if restore_draft_on_err {
                     state.draft = text;
@@ -4232,14 +4235,51 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             redraw = true;
                         }
                     }
-                    crate::broker::RemoteCommand::Steer { prompt } => {
+                    crate::broker::RemoteCommand::Steer {
+                        turn_id,
+                        prompt,
+                        source,
+                        priority,
+                        mode,
+                        reply: steer_reply,
+                    } => {
                         close_menu(&mut out, &mut state)?;
                         out.restore()?;
                         reply.finish(&mut out)?;
                         if let Some(active) = &running {
-                            match active.job.steer(prompt.clone(), crate::engine::SteeringSource::Broker) {
-                                Ok(_) => {
+                            if turn_id != "active"
+                                && chat.id.as_deref().is_some_and(|cid| cid != turn_id)
+                            {
+                                steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
+                                    status: 409,
+                                    accepted: false,
+                                    item_id: None,
+                                    queue_depth: Some(active.job.steering().counts().0 as u32),
+                                    fallback: None,
+                                    error: Some(format!("turn_id mismatch: {turn_id}")),
+                                });
+                                continue;
+                            }
+                            if let Some(m) = mode {
+                                active.job.set_steer_mode(crate::engine::DeliveryMode::from_contract(m));
+                            }
+                            let src = source
+                                .map(crate::engine::SteeringSource::from_contract)
+                                .unwrap_or(crate::engine::SteeringSource::Broker);
+                            let prio = priority
+                                .map(crate::engine::SteeringPriority::from_contract)
+                                .unwrap_or(crate::engine::SteeringPriority::UserSteer);
+                            match active.job.steering().push_with_priority(prompt.clone(), prio, src) {
+                                Ok(item) => {
                                     let pending = active.job.steering().counts().0;
+                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
+                                        status: 200,
+                                        accepted: true,
+                                        item_id: Some(item.id),
+                                        queue_depth: Some(pending as u32),
+                                        fallback: None,
+                                        error: None,
+                                    });
                                     let msg = format!("↪ 远端转向已加入（待生效 {pending}）：{}", headline(&prompt));
                                     line(&mut out, &msg)?;
                                     state.status = active.status_label(queue.len());
@@ -4251,36 +4291,39 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                     redraw = true;
                                 }
                                 Err(err) if err == crate::engine::steering::STEER_CLOSED_ERR => {
-                                    if queue.len() < 8 + crate::engine::steering::STEER_CAPACITY {
-                                        let prompt_copy = prompt.clone();
-                                        queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
-                                            Job::Turn { id, prompt }
-                                        })?;
-                                        broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
-                                        redraw = true;
-                                    } else {
-                                        let msg = "队列与转向溢出槽均已满，无法保存该远端转向指令。".to_owned();
-                                        failure(&mut out, &msg)?;
-                                        broker.publish(crate::broker::WireEvent::Error { text: msg });
-                                    }
+                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
+                                        status: 410,
+                                        accepted: false,
+                                        item_id: None,
+                                        queue_depth: None,
+                                        fallback: Some("queue_next_turn".to_owned()),
+                                        error: Some(err.to_owned()),
+                                    });
                                 }
                                 Err(err) => {
+                                    let pending = active.job.steering().counts().0;
+                                    steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
+                                        status: 409,
+                                        accepted: false,
+                                        item_id: None,
+                                        queue_depth: Some(pending as u32),
+                                        fallback: None,
+                                        error: Some(err.to_owned()),
+                                    });
                                     let msg = format!("转向队列已满或无效：{err}");
                                     failure(&mut out, &msg)?;
                                     broker.publish(crate::broker::WireEvent::Error { text: msg });
                                 }
                             }
-                        } else if queue.len() < 8 + crate::engine::steering::STEER_CAPACITY {
-                            let prompt_copy = prompt.clone();
-                            queue_job(&mut out, chat, &mut schedule, &mut queue, prompt, |id, prompt| {
-                                Job::Turn { id, prompt }
-                            })?;
-                            broker.publish(crate::broker::WireEvent::Prompt { text: prompt_copy });
-                            redraw = true;
                         } else {
-                            let msg = "队列已满，无法接收该远端转向指令。".to_owned();
-                            failure(&mut out, &msg)?;
-                            broker.publish(crate::broker::WireEvent::Error { text: msg });
+                            steer_reply.respond(lyon_contracts::steering::SteerHttpResponse {
+                                status: 410,
+                                accepted: false,
+                                item_id: None,
+                                queue_depth: None,
+                                fallback: Some("queue_next_turn".to_owned()),
+                                error: Some("no active turn".to_owned()),
+                            });
                         }
                     }
                     crate::broker::RemoteCommand::Approve { id, decision } => {
@@ -6309,6 +6352,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         } else if let SessionPeer::Attached { client, .. } = &mut peer {
                             match client.steer(prompt) {
                                 crate::broker::SteerPostResult::Accepted => Ok(()),
+                                crate::broker::SteerPostResult::Closed => {
+                                    Err("当前宿主回合已收尾，无法提升为转向。".to_owned())
+                                }
                                 crate::broker::SteerPostResult::Unsupported => {
                                     Err("宿主版本较旧，不支持运行中转向（HTTP 404）。".to_owned())
                                 }
@@ -24060,8 +24106,12 @@ mod display_torture {
             .update(
                 &mut out,
                 Update::Steered {
+                    turn_id: "sess-ui".into(),
+                    checkpoint: "cp2_tool_wave_skip".into(),
+                    delivered: Vec::new(),
+                    queue_depth_after: 0,
                     text: "switch to sqlite".into(),
-                    mode: "one".into(),
+                    mode: "one-at-a-time".into(),
                     skipped_tools: 2,
                 },
                 &mut status,
