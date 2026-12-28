@@ -1229,7 +1229,7 @@ fn owned_staging(path: &Path) -> bool {
     }
     let version = u32::from_be_bytes(header[60..64].try_into().unwrap());
     let app = u32::from_be_bytes(header[68..72].try_into().unwrap());
-    version == 1 && app == STAGING_APPLICATION_ID as u32
+    (version == 1 || version == 2) && app == STAGING_APPLICATION_ID as u32
 }
 
 fn initialize(path: &Path) -> Result<()> {
