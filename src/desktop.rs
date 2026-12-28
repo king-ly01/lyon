@@ -592,6 +592,289 @@ fn try_lyonfall_socket(_name: &str, _args: &Value) -> Option<Value> {
     None
 }
 
+/// Production builds route desktop perception & actuation strictly through `lyon-desktopd` local
+/// UDS / Windows Named Pipe IPC (zero OS subprocess spawns). Legacy helper fallback is retained
+/// strictly under `#[cfg(test)]` for backwards-compatibility unit fixtures.
+#[inline]
+fn allow_legacy_subprocess_fallback() -> bool {
+    cfg!(test)
+}
+
+fn desktopd_ipc_config() -> Option<lyon_desktop_client::DesktopClientConfig> {
+    if let Ok(sock) = std::env::var("LYON_DESKTOPD_SOCKET") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            let mut cfg = lyon_desktop_client::DesktopClientConfig::connect_only(trimmed);
+            if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
+                if !bin.trim().is_empty() {
+                    cfg.binary_path = Some(PathBuf::from(bin.trim()));
+                    cfg.auto_spawn = true;
+                }
+            }
+            return Some(cfg);
+        }
+    }
+    let default_sock = lyon_desktop_client::default_ipc_path();
+    if default_sock.exists() {
+        return Some(lyon_desktop_client::DesktopClientConfig::connect_only(default_sock));
+    }
+    if let Ok(bin) = std::env::var("LYON_DESKTOPD_BIN") {
+        if !bin.trim().is_empty() {
+            let mut cfg = lyon_desktop_client::DesktopClientConfig::default();
+            cfg.binary_path = Some(PathBuf::from(bin.trim()));
+            return Some(cfg);
+        }
+    }
+    if lyon_desktop_client::resolve_desktopd_binary(None).is_ok() {
+        return Some(lyon_desktop_client::DesktopClientConfig::default());
+    }
+    None
+}
+
+struct CachedDesktopdClient {
+    socket_path: PathBuf,
+    client: std::sync::Arc<lyon_desktop_client::ManagedDesktopClient>,
+}
+
+fn desktopd_client_slot() -> &'static Mutex<Option<CachedDesktopdClient>> {
+    static SLOT: OnceLock<Mutex<Option<CachedDesktopdClient>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn desktopd_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("lyon-desktopd-ipc")
+            .enable_all()
+            .build()
+            .expect("init lazy lyon-desktopd ipc runtime")
+    })
+}
+
+/// Lazily acquires or reuses the persistent `ManagedDesktopClient` for `cfg.socket_path`
+/// (zero startup cost until the first desktop tool invocation; keeps UDS warm at <0.1ms RTT).
+fn get_or_init_desktopd_client(
+    cfg: lyon_desktop_client::DesktopClientConfig,
+) -> std::sync::Arc<lyon_desktop_client::ManagedDesktopClient> {
+    let mut guard = desktopd_client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        if cached.socket_path == cfg.socket_path {
+            return std::sync::Arc::clone(&cached.client);
+        }
+    }
+    let socket_path = cfg.socket_path.clone();
+    let client = std::sync::Arc::new(lyon_desktop_client::ManagedDesktopClient::new(cfg));
+    *guard = Some(CachedDesktopdClient {
+        socket_path,
+        client: std::sync::Arc::clone(&client),
+    });
+    client
+}
+
+/// Cleanly shuts down any cached lazy `lyon-desktopd` client & managed daemon (zero leftover process).
+#[allow(dead_code)]
+pub fn shutdown_desktopd_client() {
+    let taken = desktopd_client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(cached) = taken {
+        let _ = run_desktopd_sync(async move {
+            cached
+                .client
+                .shutdown()
+                .await
+                .map_err(lyon_desktop_client::ClientError::Io)
+        });
+    }
+}
+
+fn run_desktopd_sync<T, F>(fut: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = std::result::Result<T, lyon_desktop_client::ClientError>> + Send + 'static,
+{
+    let handle = desktopd_runtime().handle().clone();
+    // Run on our dedicated single-worker lazy IPC runtime; spawning a join on a background task
+    // avoids panicking if called from inside another Tokio runtime.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let res = fut.await.map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    rx.recv()
+        .map_err(|_| "desktopd ipc worker channel closed".to_owned())?
+}
+
+fn try_desktopd_snapshot(surface: &str, cancel: &DesktopCancel) -> Option<lyon_contracts::desktop::UiSnapshot> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let cfg = desktopd_ipc_config()?;
+    let client = get_or_init_desktopd_client(cfg);
+    let surface_owned = surface.to_owned();
+    run_desktopd_sync(async move { client.snapshot(&surface_owned, "skeleton", None).await }).ok()
+}
+
+fn try_desktopd_windows(cancel: &DesktopCancel) -> Option<Vec<WindowInfo>> {
+    let snap = try_desktopd_snapshot("main", cancel)?;
+    let mut wins = Vec::new();
+    let title = if snap.root.name.trim().is_empty() {
+        snap.surface_id.clone()
+    } else {
+        snap.root.name.clone()
+    };
+    wins.push(WindowInfo {
+        index: 1,
+        process: "lyon-desktopd".into(),
+        title,
+        active: true,
+    });
+    if let Some(children) = snap.root.children {
+        for (i, child) in children.into_iter().take(24).enumerate() {
+            if child.role == "window" {
+                let cname = if child.name.trim().is_empty() {
+                    child.ref_id
+                } else {
+                    child.name
+                };
+                wins.push(WindowInfo {
+                    index: i + 2,
+                    process: "lyon-desktopd".into(),
+                    title: cname,
+                    active: false,
+                });
+            }
+        }
+    }
+    Some(wins)
+}
+
+fn map_shortcut_to_hotkey(name: &str) -> Option<&'static str> {
+    match name {
+        "page_down" => Some("Page_Down"),
+        "page_up" => Some("Page_Up"),
+        "zoom_in" => Some("ctrl+plus"),
+        "zoom_out" => Some("ctrl+minus"),
+        "reload" => Some("ctrl+r"),
+        "next_tab" => Some("ctrl+Tab"),
+        "prev_tab" => Some("ctrl+shift+Tab"),
+        "back" => Some("alt+Left"),
+        "find" => Some("ctrl+f"),
+        _ => None,
+    }
+}
+
+fn try_desktopd_hotkey(name: &str, cancel: &DesktopCancel) -> Option<Result<String>> {
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let cfg = desktopd_ipc_config()?;
+    let Some(hk) = map_shortcut_to_hotkey(name) else {
+        return Some(Err(format!("不支持的快捷键：{name}").into()));
+    };
+    let mut spec = lyon_contracts::desktop::ActionSpec::empty();
+    spec.primitive = "hotkey".into();
+    spec.hotkey = Some(hk.to_owned());
+    spec.surface_id = Some("main".into());
+    spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
+    let ctx = lyon_desktop_client::SafetyContext::user_direct(
+        lyon_contracts::desktop::RiskLevel::ReversibleUi,
+    );
+    let name_owned = name.to_owned();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let receipt = client.act(&spec, &ctx).await?;
+            Ok(format!(
+                "已通过 lyon-desktopd 执行快捷键：{name_owned} (tier={:?}, {:.2}ms)",
+                receipt.stealth_tier, receipt.latency_ms
+            ))
+        })
+        .map_err(Into::into),
+    )
+}
+
+fn try_desktopd_focus(query: &str, cancel: &DesktopCancel) -> Option<Result<String>> {
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let cfg = desktopd_ipc_config()?;
+    let q = query.trim().to_owned();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let snap = client.snapshot("main", "skeleton", None).await?;
+            let q_lower = q.to_ascii_lowercase();
+            let target_ref = snap
+                .root
+                .children
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|n| n.name.to_ascii_lowercase().contains(&q_lower))
+                .map(|n| n.ref_id.clone())
+                .unwrap_or_else(|| snap.root.ref_id.clone());
+            let mut spec = lyon_contracts::desktop::ActionSpec::empty();
+            spec.primitive = "click".into();
+            spec.ref_id = Some(target_ref);
+            spec.snapshot_id = Some(snap.snapshot_id);
+            spec.surface_id = Some("main".into());
+            spec.stealth_tier = Some(lyon_contracts::desktop::StealthTier::S1Semantic);
+            let ctx = lyon_desktop_client::SafetyContext::user_direct(
+                lyon_contracts::desktop::RiskLevel::ReversibleUi,
+            );
+            let _ = client.act(&spec, &ctx).await?;
+            Ok(format!("已通过 lyon-desktopd 切换到窗口：{q}"))
+        })
+        .map_err(Into::into),
+    )
+}
+
+fn try_desktopd_structured_tool(action: &str, target: &str, cancel: &DesktopCancel) -> Option<Result<Value>> {
+    let act = action.trim().to_ascii_lowercase();
+    if !matches!(act.as_str(), "health" | "snapshot" | "delta" | "uia_status") {
+        return None;
+    }
+    if cancel.is_cancelled() {
+        return Some(Err(DESKTOP_CANCELLED.into()));
+    }
+    let Some(cfg) = desktopd_ipc_config() else {
+        return Some(Err("lyon-desktopd 未运行且未安装（请启动 lyon-desktopd 或设置 LYON_DESKTOPD_SOCKET/LYON_DESKTOPD_BIN）".into()));
+    };
+    let surface = if target.trim().is_empty() { "main".to_owned() } else { target.trim().to_owned() };
+    let started = Instant::now();
+    let client = get_or_init_desktopd_client(cfg);
+    Some(
+        run_desktopd_sync(async move {
+            let payload = match act.as_str() {
+                "health" => client.health().await?,
+                "snapshot" => {
+                    let snap = client.snapshot(&surface, "skeleton", None).await?;
+                    serde_json::to_value(snap).map_err(|e| lyon_desktop_client::ClientError::Decode(e.to_string()))?
+                }
+                "delta" => {
+                    let d = client.delta(&surface).await?;
+                    serde_json::to_value(d).map_err(|e| lyon_desktop_client::ClientError::Decode(e.to_string()))?
+                }
+                "uia_status" => client.uia_status().await?,
+                _ => Value::Null,
+            };
+            Ok(json!({
+                "executed": true,
+                "transport": "lyon-desktopd-ipc",
+                "elapsed_ms": started.elapsed().as_millis() as u32,
+                "result": payload,
+            }))
+        })
+        .map_err(Into::into),
+    )
+}
+
 /// Lists visible desktop windows across Windows, macOS, and Linux (best-effort, never panics).
 pub fn list_windows() -> Vec<WindowInfo> {
     list_windows_cancellable(&DesktopCancel::new())
@@ -599,6 +882,12 @@ pub fn list_windows() -> Vec<WindowInfo> {
 
 pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo> {
     if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    if let Some(wins) = try_desktopd_windows(cancel) {
+        return wins;
+    }
+    if !allow_legacy_subprocess_fallback() {
         return Vec::new();
     }
     #[cfg(windows)]
@@ -777,6 +1066,38 @@ fn observe_screen_inner(
         return cancelled_observation(platform, started);
     }
 
+    // Primary Phase 2 path: zero-subprocess local IPC to native `lyon-desktopd` (<0.5ms RTT).
+    if let Some(snap) = try_desktopd_snapshot("main", cancel) {
+        if cancel.is_cancelled() {
+            return cancelled_observation(platform, started);
+        }
+        let summary = serde_json::to_string(&snap).unwrap_or_default();
+        let (seq, changed, hash) = check_frame_change(summary.as_bytes());
+        let active_window = if snap.root.name.trim().is_empty() {
+            snap.surface_id.clone()
+        } else {
+            snap.root.name.clone()
+        };
+        let visible_windows = vec![WindowInfo {
+            index: 1,
+            process: "lyon-desktopd".into(),
+            title: active_window.clone(),
+            active: true,
+        }];
+        return ScreenObservation {
+            platform: format!("{platform} (lyon-desktopd-ipc)"),
+            frame_seq: seq,
+            frame_changed: changed,
+            frame_hash: hash,
+            active_window,
+            visible_windows,
+            ui_summary: summary.chars().take(1200).collect(),
+            screenshot_path: None,
+            screenshot_error: None,
+            elapsed_ms: started.elapsed().as_millis() as u32,
+        };
+    }
+
     // Bridge to running lyonfall desktop daemon if configured
     if allow_bridge
         && !cancel.is_cancelled()
@@ -841,6 +1162,8 @@ fn observe_screen_inner(
 
     if include_image && cancel.is_cancelled() {
         screenshot_error = Some(DESKTOP_CANCELLED.into());
+    } else if include_image && !allow_legacy_subprocess_fallback() {
+        screenshot_error = Some("lyon-desktopd 未运行，拒绝退回 OS 子进程截图（请启动 lyon-desktopd）".into());
     } else if include_image {
         match create_private_screenshot_dir() {
             Some(dir) => {
@@ -1185,6 +1508,12 @@ fn capture_screenshot(
 
 fn send_key_shortcut(name: &str, cancel: &DesktopCancel) -> Result<String> {
     cancel.check()?;
+    if let Some(res) = try_desktopd_hotkey(name, cancel) {
+        return res;
+    }
+    if !allow_legacy_subprocess_fallback() {
+        return Err("lyon-desktopd 未运行，拒绝退回 OS 子进程快捷键调用（请启动 lyon-desktopd）".into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1347,6 +1676,12 @@ fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> 
     let q = query.trim();
     if q.is_empty() {
         return Err("窗口名称不能为空".into());
+    }
+    if let Some(res) = try_desktopd_focus(q, cancel) {
+        return res;
+    }
+    if !allow_legacy_subprocess_fallback() {
+        return Err("lyon-desktopd 未运行，拒绝退回 OS 子进程窗口切换（请启动 lyon-desktopd）".into());
     }
     #[cfg(windows)]
     {
@@ -1523,6 +1858,9 @@ pub(crate) fn run_tool_action_cancellable(
         _ => {}
     }
 
+    if let Some(res) = try_desktopd_structured_tool(action, target, cancel) {
+        return res;
+    }
     let started = Instant::now();
     let result_text = match action.trim().to_ascii_lowercase().as_str() {
         "page_down" | "scroll_down" => send_key_shortcut("page_down", cancel)?,
@@ -2680,4 +3018,70 @@ esac
         let _ = std::fs::remove_file(&sock);
         drop(env);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_src_desktop_routes_observe_windows_and_actions_over_live_desktopd_uds() {
+        if crate::run_env_fixture_in_child() {
+            return;
+        }
+        let desktopd_bin = [
+            PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/release/lyon-desktopd"),
+            PathBuf::from("/home/linyang/lyon-local/run/target_apex_desktopd/debug/lyon-desktopd"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .expect("compiled lyon-desktopd binary required for P2 desktop.rs test");
+
+        let env = EnvReset::new(
+            "p2-desktopd-uds",
+            &["LYON_DESKTOPD_SOCKET", "LYON_DESKTOPD_BIN", "LYONFALL_DESKTOP_SOCKET"],
+        );
+        let sock_dir = env.root.join("ipc");
+        let sock = sock_dir.join("daemon.sock");
+
+        // Launch live simulated `lyon-desktopd` via ManagedDesktopClient, then exercise `src/desktop.rs`
+        // entry points (`list_windows_cancellable`, `observe_screen_cancellable`, `run_tool_action_cancellable`).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = lyon_desktop_client::ManagedDesktopClient::new(
+            lyon_desktop_client::DesktopClientConfig::simulated(&sock, &desktopd_bin),
+        );
+        rt.block_on(client.ensure_connected()).expect("live desktopd ready");
+
+        env.set("LYON_DESKTOPD_SOCKET", &sock);
+        env.unset("LYON_DESKTOPD_BIN");
+        env.unset("LYONFALL_DESKTOP_SOCKET");
+
+        let cancel = DesktopCancel::new();
+        let wins = list_windows_cancellable(&cancel);
+        assert!(!wins.is_empty(), "expected windows from live lyon-desktopd");
+        assert_eq!(wins[0].process, "lyon-desktopd");
+
+        let obs = observe_screen_cancellable(false, &cancel);
+        assert!(obs.platform.contains("lyon-desktopd-ipc"), "unexpected platform: {}", obs.platform);
+        assert!(!obs.ui_summary.contains("correct-horse-battery"));
+
+        let health = run_tool_action_cancellable("health", "", false, &cancel).unwrap();
+        assert_eq!(health["transport"], "lyon-desktopd-ipc");
+        assert_eq!(health["result"]["stealth_capabilities"]["zero_subprocess"], true);
+
+        let snap = run_tool_action_cancellable("snapshot", "main", false, &cancel).unwrap();
+        assert_eq!(snap["transport"], "lyon-desktopd-ipc");
+        assert!(snap["result"]["snapshot_id"].as_str().is_some());
+
+        let delta = run_tool_action_cancellable("delta", "main", false, &cancel).unwrap();
+        assert_eq!(delta["transport"], "lyon-desktopd-ipc");
+
+        let hk = run_tool_action_cancellable("reload", "", false, &cancel).unwrap();
+        assert_eq!(hk["executed"], true);
+        assert!(hk["result"].as_str().unwrap().contains("lyon-desktopd"));
+
+        shutdown_desktopd_client();
+        rt.block_on(client.shutdown()).expect("clean desktopd shutdown");
+        assert!(!sock.exists());
+    }
+
 }

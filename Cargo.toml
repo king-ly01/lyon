@@ -30,6 +30,7 @@ lyon-sandbox = { path = "crates/lyon-sandbox" }
 lyon-core = { path = "crates/lyon-core" }
 lyon-tui = { path = "crates/lyon-tui" }
 lyon-server = { path = "crates/lyon-server" }
+lyon-desktop-client = { path = "crates/lyon-desktop-client" }
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
@@ -52,6 +53,7 @@ members = [
     "crates/lyon-core",
     "crates/lyon-tui",
     "crates/lyon-server",
+    "crates/lyon-desktop-client",
 ]
 resolver = "2"
 

@@ -908,6 +908,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyon-desktop-client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lyon-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lyon-protocol"
 version = "0.1.0"
 dependencies = [
@@ -930,6 +941,7 @@ dependencies = [
  "lyon-ai",
  "lyon-contracts",
  "lyon-core",
+ "lyon-desktop-client",
  "lyon-protocol",
  "lyon-sandbox",
  "lyon-server",
