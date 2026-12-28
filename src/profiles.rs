@@ -1439,6 +1439,9 @@ impl Pending {
         if model.is_empty() || model.chars().any(char::is_control) {
             return Err("model must be nonempty printable text".into());
         }
+        if model.starts_with('/') {
+            return Err("模型 ID 不能以 / 开头（如需执行命令请先按 Esc 退出向导）".into());
+        }
         let path = config_path()?;
         let _lock = platform::config_lock(&path)?;
         let mut config = read(&path)?;

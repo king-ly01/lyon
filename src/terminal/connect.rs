@@ -231,6 +231,13 @@ fn example(api: Api, provider: &Provider) -> &'static str {
     }
 }
 
+pub(super) fn is_discovery_auth_error(error: &str) -> bool {
+    error.contains("HTTP status 401")
+        || error.contains("HTTP status 403")
+        || error.contains("HTTP 401")
+        || error.contains("HTTP 403")
+}
+
 pub(super) struct Connect {
     runtime: tokio::runtime::Handle,
     pub(super) step: Step,
@@ -247,6 +254,7 @@ pub(super) struct Connect {
     pending: Option<profiles::Pending>,
     job: Option<Discovery>,
     failed: bool,
+    auth_failed: bool,
     /// The protocol has no listing: the model id is typed and nothing is asked.
     manual: bool,
     chosen: Option<String>,
@@ -268,6 +276,7 @@ impl Connect {
             pending: None,
             job: None,
             failed: false,
+            auth_failed: false,
             manual: false,
             chosen: None,
             notice: None,
@@ -512,6 +521,8 @@ impl Connect {
             Step::Model if rows.is_empty() => {
                 let state = if self.manual {
                     crate::t!("此协议不支持模型列表，请手动填写模型 ID")
+                } else if self.auth_failed {
+                    crate::t!("鉴权失败：API Key 无效或与接口地址不匹配，按 Esc 返回重填")
                 } else if self.failed {
                     crate::t!("未发现模型")
                 } else {
@@ -619,6 +630,13 @@ impl Connect {
                 };
                 if model.len() > MODEL_ID_LIMIT {
                     self.notice = Some(crate::t!("模型 ID 不能超过 {} 字节", MODEL_ID_LIMIT));
+                    return Outcome::Keep;
+                }
+                if model.trim().starts_with('/') {
+                    self.notice = Some(
+                        crate::t!("模型 ID 不能以 / 开头（如需执行命令请先按 Esc 退出向导）")
+                            .to_owned(),
+                    );
                     return Outcome::Keep;
                 }
                 if wire::check_model_id(self.api, model.trim()).is_err() {
@@ -816,6 +834,7 @@ impl Connect {
         self.step = Step::Model;
         self.manual = true;
         self.failed = false;
+        self.auth_failed = false;
         self.notice = None;
         self.picker = Picker::models(&[]);
     }
@@ -849,13 +868,16 @@ impl Connect {
         match result {
             Ok(found) => {
                 self.failed = false;
+                self.auth_failed = false;
                 self.picker = Picker::models(&found);
                 Some(Polled::Ready)
             }
             Err(error) => {
+                let message = error.to_string();
                 self.failed = true;
+                self.auth_failed = is_discovery_auth_error(&message);
                 self.picker = Picker::models(&[]);
-                Some(Polled::Failed(error.to_string()))
+                Some(Polled::Failed(message))
             }
         }
     }
@@ -1412,6 +1434,75 @@ mod tests {
             connect.pending.is_some(),
             "a manual ID still saves after a failure"
         );
+    }
+
+    #[test]
+    fn connect_rejects_leading_slash_model_id_and_keeps_middle_slash() {
+        let runtime = runtime();
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut connect = at_key_step(
+            &runtime,
+            "custom",
+            Some(&format!("http://127.0.0.1:{port}/v1")),
+        );
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        let Polled::Failed(_) = settle(&mut connect) else {
+            panic!("expected failed discovery");
+        };
+        insert(&mut connect, "/mo");
+        assert!(matches!(enter(&mut connect), Outcome::Keep));
+        assert!(connect.chosen.is_none(), "slash command must not be saved as model id");
+        let notice = connect.notice.as_deref().unwrap_or_default();
+        assert!(notice.contains("不能以 / 开头"), "expected slash notice, got {notice:?}");
+
+        ctrl(&mut connect, KeyCode::Char('u'));
+        insert(&mut connect, "deepseek-ai/DeepSeek-R1");
+        assert!(matches!(enter(&mut connect), Outcome::Save));
+        assert_eq!(connect.chosen.as_deref(), Some("deepseek-ai/DeepSeek-R1"));
+    }
+
+    #[test]
+    fn connect_discovery_auth_401_403_shows_clear_auth_hint() {
+        assert!(is_discovery_auth_error("model list HTTP status 401"));
+        assert!(is_discovery_auth_error("model list HTTP status 403"));
+        assert!(!is_discovery_auth_error("model list HTTP status 404"));
+        assert!(!is_discovery_auth_error("model list HTTP status 500"));
+
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let runtime = runtime();
+            let mut connect = at_key_step(
+                &runtime,
+                "custom",
+                Some(&format!("http://127.0.0.1:{}/v1", addr.port())),
+            );
+            assert!(matches!(enter(&mut connect), Outcome::Keep));
+            let Polled::Failed(error) = settle(&mut connect) else {
+                panic!("expected auth failure for {status}");
+            };
+            let _ = server.join();
+            assert!(is_discovery_auth_error(&error), "unexpected error: {error}");
+            assert!(connect.auth_failed, "auth_failed must be set for {status}");
+            let hint = connect.hint(&[], 1, 0);
+            assert!(
+                hint.contains("鉴权失败：API Key 无效或与接口地址不匹配，按 Esc 返回重填"),
+                "hint for {status}: {hint}"
+            );
+        }
     }
 
     #[test]

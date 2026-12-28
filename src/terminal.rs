@@ -4107,7 +4107,17 @@ fn harvest_connect(out: &mut Screen<impl Write>, state: &mut State) -> io::Resul
     if let Polled::Failed(error) = polled {
         close_menu(out, state)?;
         out.restore()?;
-        failure(out, &crate::t!("发现模型失败：{error}；可直接输入模型 ID 保存。", error = error))?;
+        if connect::is_discovery_auth_error(&error) {
+            failure(
+                out,
+                &crate::t!(
+                    "鉴权失败（{error}）：API Key 无效或与接口地址不匹配，按 Esc 返回重填。",
+                    error = error
+                ),
+            )?;
+        } else {
+            failure(out, &crate::t!("发现模型失败：{error}；可直接输入模型 ID 保存。", error = error))?;
+        }
     }
     Ok(true)
 }
