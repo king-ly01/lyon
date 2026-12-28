@@ -1959,7 +1959,7 @@ struct SessionCheckpoints {
 struct Inner {
     mcp: crate::mcp::RegistryCache,
     approval_slot: Mutex<()>,
-    prompt_next_shell: std::sync::atomic::AtomicBool,
+    prompt_next_shell: std::sync::Mutex<HashSet<String>>,
     grants: std::sync::Mutex<HashSet<(String, String)>>,
     /// Write approvals the dispatcher already collected for an exact `delegate`/`orchestrate`
     /// call; `delegate` consumes them so the same capability is never approved twice.
@@ -1986,6 +1986,53 @@ struct Inner {
     /// The one wakeup ticker this engine runs, bound to the session it was started
     /// for (AGY-GAP-07).
     wakeup_loop: std::sync::Mutex<Option<WakeupLoop>>,
+    turn_active: std::sync::Mutex<HashMap<String, crate::doctor::TurnDiagnostics>>,
+    turn_last: std::sync::Mutex<Vec<(String, crate::doctor::TurnDiagnostics)>>,
+}
+
+struct TurnDiagGuard {
+    inner: Arc<Inner>,
+    session: String,
+    started: Instant,
+    done: bool,
+}
+
+impl Drop for TurnDiagGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            finish_turn_diag(&self.inner, &self.session, "interrupted", "interrupted", self.started);
+        }
+    }
+}
+
+fn finish_turn_diag(inner: &Inner, session: &str, state: &str, stop_reason: &str, started: Instant) {
+    let Some(mut diag) = inner.turn_active.lock().unwrap().remove(session) else { return };
+    diag.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    diag.complete(state, stop_reason);
+    let mut last = inner.turn_last.lock().unwrap();
+    last.retain(|(key, _)| key != session);
+    last.push((session.to_owned(), diag));
+    if last.len() > 16 {
+        let excess = last.len() - 16;
+        last.drain(0..excess);
+    }
+}
+
+fn turn_diag_state(result: &Result<()>, stop_reason: Option<&str>) -> (&'static str, String) {
+    match result {
+        Err(error) if error.to_string().contains("取消") || error.to_string().contains("cancel") => {
+            ("cancelled", "cancelled".to_owned())
+        }
+        Err(_) => ("error", "error".to_owned()),
+        Ok(()) => match stop_reason {
+            Some(reason) if reason.contains("stall") || reason == "no_progress" => {
+                ("stalled", reason.to_owned())
+            }
+            Some(reason) if reason.contains("denied") => ("denied", reason.to_owned()),
+            Some(reason) => ("completed", reason.to_owned()),
+            None => ("completed", "completed".to_owned()),
+        },
+    }
 }
 
 /// A session's running wakeup ticker (AGY-GAP-07): dropping it halts the loop, so the
@@ -2083,16 +2130,79 @@ impl Engine {
                 checkpoints: std::sync::Mutex::default(),
                 system_prompts: std::sync::Mutex::default(),
                 wakeup_loop: std::sync::Mutex::default(),
+                turn_active: std::sync::Mutex::default(),
+                turn_last: std::sync::Mutex::default(),
             }),
         })
     }
 
-    pub(crate) fn prompt_next_shell(&self, enabled: bool) {
-        self.inner.prompt_next_shell.store(enabled, Ordering::Release);
+    pub(crate) fn prompt_next_shell(&self, session: &str, enabled: bool) {
+        let mut pending = self.inner.prompt_next_shell.lock().unwrap();
+        if enabled {
+            pending.insert(session.to_owned());
+        } else {
+            pending.remove(session);
+        }
+    }
+
+    pub(crate) fn diag_begin(&self, session: &str, sandbox: &str, network: &str) {
+        self.inner.turn_active.lock().unwrap().insert(
+            session.to_owned(),
+            crate::doctor::TurnDiagnostics::new(session, sandbox, network),
+        );
+    }
+
+    fn diag_update(&self, session: &str, update: impl FnOnce(&mut crate::doctor::TurnDiagnostics)) {
+        if let Some(diag) = self.inner.turn_active.lock().unwrap().get_mut(session) {
+            update(diag);
+        }
+    }
+
+    pub(crate) fn last_turn_diagnostics(&self, session: Option<&str>) -> Option<crate::doctor::TurnDiagnostics> {
+        let session = session?;
+        let last = self.inner.turn_last.lock().unwrap();
+        last.iter().rev().find(|(key, _)| key == session).map(|(_, diag)| diag.clone())
+    }
+
+    pub(crate) fn active_turn_diagnostics(&self, session: Option<&str>) -> Option<crate::doctor::TurnDiagnostics> {
+        let session = session?;
+        let mut active = self.inner.turn_active.lock().unwrap();
+        active.get_mut(session).map(|diag| {
+            diag.elapsed_ms = diag.elapsed_ms.max(1);
+            diag.clone()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_publish_turn_diag(
+        &self,
+        session: &str,
+        state: &str,
+        stop_reason: &str,
+        sandbox: &str,
+        network: &str,
+        tools: &[(&str, bool)],
+        approval_wait_ms: u64,
+    ) {
+        self.diag_begin(session, sandbox, network);
+        self.diag_update(session, |diag| {
+            diag.steps = 2;
+            diag.approval_wait_ms = approval_wait_ms;
+            for &(name, ok) in tools {
+                diag.record_tool(name, 4, ok);
+            }
+        });
+        if let Some(mut diag) = self.inner.turn_active.lock().unwrap().remove(session) {
+            diag.elapsed_ms = 25;
+            diag.complete(state, stop_reason);
+            let mut last = self.inner.turn_last.lock().unwrap();
+            last.retain(|(key, _)| key != session);
+            last.push((session.to_owned(), diag));
+        }
     }
 
     pub(crate) fn clear_grants(&self, session: &str) {
-        self.prompt_next_shell(false);
+        self.prompt_next_shell(session, false);
         self.inner.grants.lock().unwrap().retain(|(granted_session, _)| granted_session != session);
         self.inner.unsandboxed_sessions.lock().unwrap().remove(session);
     }
@@ -2171,7 +2281,7 @@ impl Engine {
                         crate::log::record(
                             "info",
                             "wakeup_fired",
-                            serde_json::json!({"session": label, "peer": peer, "reasons": reasons}),
+                            serde_json::json!({"session": label, "peer": peer, "reason_count": reasons.len()}),
                         );
                         if let Some(tx) = &status {
                             let line = format!("wakeup {peer} {}", reasons.join("; "));
@@ -2238,7 +2348,9 @@ impl Engine {
         if let Some(history) = previous.inner.checkpoints.lock().unwrap().remove(session) {
             self.inner.checkpoints.lock().unwrap().insert(session.to_owned(), history);
         }
-        self.prompt_next_shell(previous.inner.prompt_next_shell.load(Ordering::Acquire));
+        if previous.inner.prompt_next_shell.lock().unwrap().remove(session) {
+            self.prompt_next_shell(session, true);
+        }
         if previous.inner.unsandboxed_sessions.lock().unwrap().contains(session) {
             self.inner.unsandboxed_sessions.lock().unwrap().insert(session.to_owned());
         }
@@ -2573,7 +2685,9 @@ impl Engine {
                 return Err(hit.into());
             }
             if once_covered && slot.is_none() {
-                prompt_once = self.inner.prompt_next_shell.swap(false, Ordering::AcqRel);
+                prompt_once = session_id.is_some_and(|id| {
+                    self.inner.prompt_next_shell.lock().unwrap().remove(id)
+                });
             }
             if permissions.autosafe && !prompt_once {
                 // A blocked sandbox is not an invitation to silently escape it.
@@ -3108,6 +3222,14 @@ impl Engine {
 
     async fn run_turn(&self, id: &str, prompt: &str, tx: Events) -> Result<(String, &'static str, Option<&'static str>)> {
         let started = Instant::now();
+        let sandbox_policy = self.effective_permissions(Some(id)).effective_sandbox();
+        self.diag_begin(id, sandbox_policy.label(), sandbox_policy.effective_network());
+        let mut diag_guard = TurnDiagGuard {
+            inner: self.inner.clone(),
+            session: id.to_owned(),
+            started,
+            done: false,
+        };
         // Keep the session lock and transcript alive when supervision drops the work.
         let mut messages = Vec::new();
         let mut turn = None;
@@ -3193,6 +3315,9 @@ impl Engine {
             })
             .await;
         let Some((_guard, mut write, user, compacted)) = turn else {
+            let (state, reason) = turn_diag_state(&result, None);
+            finish_turn_diag(&self.inner, id, state, &reason, started);
+            diag_guard.done = true;
             return result.map(|_| (String::new(), "UNVERIFIED", None));
         };
         if let Err(error) = &result {
@@ -3268,6 +3393,9 @@ impl Engine {
                     })
                 } else {
                     self.discard_turn_checkpoint(id);
+                    let (state, reason) = turn_diag_state(&result, write.stop_reason);
+                    finish_turn_diag(&self.inner, id, state, &reason, started);
+                    diag_guard.done = true;
                     return result.map(|_| (String::new(), write.verdict, write.stop_reason));
                 };
                 if compacted {
@@ -3318,6 +3446,9 @@ impl Engine {
                 crate::context::save_notes(root, id, text);
             }
         }
+        let (state, reason) = turn_diag_state(&result, write.stop_reason);
+        finish_turn_diag(&self.inner, id, state, &reason, started);
+        diag_guard.done = true;
         result?;
         let answer = messages.last().unwrap()["content"]
             .as_str()
@@ -3450,6 +3581,41 @@ impl Engine {
                 definitions.push(definition("update_tasks", "Replace the task checklist.", json!({"tasks":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
                     "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
                     "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}}})));
+            }
+            {
+                let can_read = !plan || self.status.is_some() || self.tools.is_some();
+                let can_manage = shell && !plan;
+                let can_records = permits(levels.read, ask)
+                    && (self.agents > 0 || subagent_record::list(self.inner.store.directory(), session.unwrap_or_default()).is_ok_and(|entries| !entries.is_empty()));
+                let mut actions: Vec<&str> = Vec::new();
+                if can_read {
+                    actions.push("read");
+                    if !plan {
+                        actions.push("update");
+                    }
+                }
+                if can_manage {
+                    actions.extend(["list", "status", "wait", "kill"]);
+                } else if can_records {
+                    actions.push("subagents");
+                }
+                if can_read || can_manage || can_records {
+                    let mut tasks_schema = json!({"type":"array","maxItems":32,"items":{"type":"object","properties":{
+                        "text":{"type":"string"},"id":{"type":"string"},"priority":{"enum":["high","medium","low"]},
+                        "status":{"enum":["pending","in_progress","completed","cancelled"]}},"required":["text","status"],"additionalProperties":false}});
+                    if plan {
+                        tasks_schema = json!({"type":"array","maxItems":0,"items":{}});
+                    }
+                    definitions.push(json!({"type":"function","function":{
+                        "name":"tasks",
+                        "description":"Session checklist and managed background tasks. action=read returns the checklist; action=update replaces it with tasks; action=list/status/wait/kill manage background tasks (same as manage_task).",
+                        "parameters":{"type":"object","properties":{
+                            "action":{"type":"string","enum":actions},
+                            "tasks":tasks_schema,
+                            "task_id":{"type":"string"},
+                            "timeout_secs":{"type":"integer","minimum":0,"maximum":600}
+                        },"required":["action"],"additionalProperties":false}}}));
+                }
             }
             // Only a live display can ask: without one the model's call is refused like any
             // unadvertised tool. Planning may ask too: a question changes nothing.
@@ -3929,7 +4095,7 @@ impl Engine {
                     (review, note) => review.or(note),
                 };
                 let plain_chat = !self.structured_tasks && self.tools.is_none() && self.status.is_none()
-                    && definitions.iter().all(|d| matches!(d["function"]["name"].as_str(), Some("read_tasks" | "update_tasks")))
+                    && definitions.iter().all(|d| matches!(d["function"]["name"].as_str(), Some("read_tasks" | "update_tasks" | "tasks")))
                     && step == 0 && !request.contains("update_tasks") && request.lines().count() < 3
                     && latest_tasks(messages).is_none();
                 // The compacted window is the request; the whole transcript only
@@ -3946,6 +4112,9 @@ impl Engine {
                 // Once visible body streaming starts (body_chars > 0), never truncate mid-reply.
                 // A step that only reasons for longer than LYON_MAX_THINK_SECS is also cancelled.
                 const STEER_CANCEL: &str = "lyon_steer_soft_cancel";
+                self.diag_update(session.unwrap_or("local"), |diag| {
+                    diag.steps = diag.steps.saturating_add(1);
+                });
                 let started = Instant::now();
                 let mut deadline = (!think_limit.is_zero() && !think_retry)
                     .then(|| tokio::time::Instant::from_std(started + think_limit));
@@ -4015,6 +4184,12 @@ impl Engine {
                 };
                 drop(request);
                 drop(tee_tx);
+                {
+                    let wait_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.model_wait_ms = diag.model_wait_ms.saturating_add(wait_ms);
+                    });
+                }
                 let (captured_thinking, captured_thinking_ms) =
                     thinking_task.await.unwrap_or_default();
                 let (mut assistant, used) = match result {
@@ -4692,7 +4867,9 @@ impl Engine {
                 let shell_call = matches!(name.as_str(), "shell" | "background_run");
                 let isolation = levels.effective_sandbox();
                 let unavailable = shell_call && isolation.backend() == "unavailable";
-                let once = eligible && self.inner.prompt_next_shell.load(Ordering::Acquire);
+                let once = eligible && session.is_some_and(|id| {
+                    self.inner.prompt_next_shell.lock().unwrap().contains(id)
+                });
                 let session_unsandboxed = eligible && session.is_some_and(|id| self.inner.unsandboxed_sessions.lock().unwrap().contains(id));
                 let global_unsandboxed = eligible && unavailable && levels.mode != Mode::Plan && levels.shell != Level::Deny && crate::permissions::global_auto();
                 let interactive_unavailable = eligible && unavailable && self.approvals.is_some() && levels.mode != Mode::Plan && levels.shell != Level::Deny;
@@ -4783,6 +4960,7 @@ impl Engine {
                 } else {
                     SandboxChoice::None
                 };
+                let approval_started = Instant::now();
                 let mut approval = if blocked.is_some() {
                     Ok(Permit::Denied)
                 } else {
@@ -4818,6 +4996,12 @@ impl Engine {
                     approval = if write {
                         self.authorize_call(session.unwrap_or_default(), "screenshot", &args, None, SandboxChoice::None, None).await
                     } else { Ok(Permit::Denied) };
+                }
+                {
+                    let wait_ms = approval_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.approval_wait_ms = diag.approval_wait_ms.saturating_add(wait_ms);
+                    });
                 }
                 let unsandboxed = matches!(approval, Ok(Permit::UnsandboxedOnce | Permit::UnsandboxedSession(_)));
                 let allowed = unsandboxed || (!escalated && matches!(approval, Ok(Permit::Normal(_))));
@@ -5210,6 +5394,13 @@ impl Engine {
                     }
                 }
                 self.update_agent_tool(&id, None);
+                {
+                    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    let tool_name = name.clone();
+                    self.diag_update(session.unwrap_or("local"), |diag| {
+                        diag.record_tool(&tool_name, elapsed_ms, ok);
+                    });
+                }
                 progress
                     .send(Event::ToolEnd {
                         call_id: Some(id),
@@ -6118,6 +6309,10 @@ impl Engine {
         settled: &mut Vec<delegation::TaskOutcome>,
     ) -> Result<delegation::Batch> {
         let raw_args = args.to_owned();
+        let carried = self.take_carried_delegation_approval("delegate", &raw_args);
+        if self.child_budget.is_some() {
+            return Err("invalid orchestration size or nested delegation".into());
+        }
         let raw: Value = serde_json::from_str(args)?;
         // What makes a task itself: its prompt (added by `task_key`), the capability
         // it runs with and what it is verified against. Timing and batch layout do not.
@@ -6169,7 +6364,6 @@ impl Engine {
             explicit_shell,
         )?;
         let delegation_args = raw_args.clone();
-        let carried = self.take_carried_delegation_approval("delegate", &delegation_args);
         if writable && cap.write == Level::Ask {
             match if carried { Permit::Normal("dispatcher") } else { self.approve_delegation(track, "delegate", &delegation_args, "write", cap.write, true).await? } {
                 Permit::Normal(_) if cap.mode != Mode::Plan => cap.write = Level::Allow,
@@ -7276,6 +7470,74 @@ fn stall_print(name: &str, args: &str, result: &str) -> Option<u64> {
 /// Makes every tool call well-formed: unique non-empty IDs (rewritten in place so results
 /// still pair), `type: function`, a name and string arguments. A sloppy model then gets
 /// error results to correct instead of a turn that dies on a protocol detail.
+/// Normalizes the unified `tasks` and `shell(background: true)` surfaces onto the
+/// legacy tools before authorization, budgeting and dispatch, so both spellings
+/// share every permission gate and task limit.
+fn normalize_unified_call(call: &mut Value) -> std::result::Result<(), &'static str> {
+    let name = call["function"]["name"].as_str().unwrap_or_default().to_owned();
+    if name != "tasks" && name != "shell" {
+        return Ok(());
+    }
+    let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+    let mut args: Value = serde_json::from_str(raw).map_err(|_| "invalid arguments")?;
+    let object = args.as_object_mut().ok_or("arguments must be an object")?;
+    if name == "tasks" {
+        let action = object.get("action").and_then(Value::as_str).ok_or("missing action")?.to_owned();
+        let (target, normalized): (&str, Value) = match action.as_str() {
+            "read" | "read_tasks" => {
+                if object.keys().any(|key| key != "action") { return Err("read takes only action"); }
+                ("read_tasks", json!({}))
+            }
+            "update" | "update_tasks" => {
+                if object.keys().any(|key| key != "action" && key != "tasks") { return Err("invalid update arguments"); }
+                let tasks = object.get("tasks").cloned().ok_or("missing tasks")?;
+                if !tasks.is_array() { return Err("tasks must be an array"); }
+                ("update_tasks", json!({"tasks": tasks}))
+            }
+            "list" | "status" | "wait" | "kill" | "cancel" | "verify" | "subagents" | "send_message" | "read_messages" | "schedule_wakeup" | "cancel_wakeup" => {
+                let action = match action.as_str() { "cancel" => "kill", other => other };
+                let mut next = args.clone();
+                next["action"] = json!(action);
+                ("manage_task", next)
+            }
+            _ => return Err("unknown tasks action"),
+        };
+        call["function"]["name"] = json!(target);
+        call["function"]["arguments"] = json!(normalized.to_string());
+        return Ok(());
+    }
+    // shell background selection
+    let mut background = None;
+    for key in ["background", "run_in_background"] {
+        if let Some(value) = object.get(key) {
+            let flag = value.as_bool().ok_or("background must be a boolean")?;
+            if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
+            background = Some(flag);
+        }
+    }
+    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
+        let flag = match mode { "background" => true, "foreground" | "sync" => false, _ => return Err("invalid shell mode") };
+        if background.is_some_and(|old| old != flag) { return Err("conflicting background selectors"); }
+        background = Some(flag);
+    }
+    let Some(background) = background else { return Ok(()) };
+    let mut next = args.clone();
+    if let Some(map) = next.as_object_mut() {
+        for key in ["background", "run_in_background", "mode"] { map.remove(key); }
+    }
+    if background {
+        if next.as_object().is_some_and(|map| map.keys().any(|key| key != "command")) {
+            return Err("background shell takes only command");
+        }
+        if !next.get("command").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty()) {
+            return Err("missing command");
+        }
+        call["function"]["name"] = json!("background_run");
+    }
+    call["function"]["arguments"] = json!(next.to_string());
+    Ok(())
+}
+
 fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, step: usize) -> HashMap<usize, &'static str> {
     let mut invalid = HashMap::new();
     match assistant.get_mut("tool_calls") {
@@ -7313,6 +7575,9 @@ fn repair_tool_calls(assistant: &mut Value, seen: &HashSet<String>, step: usize)
                 if !arguments.is_string() {
                     let text = if arguments.is_null() { "{}".to_owned() } else { arguments.to_string() };
                     call["function"]["arguments"] = json!(text);
+                }
+                if normalize_unified_call(call).is_err() {
+                    call["function"]["name"] = json!("lyon_invalid_arguments");
                 }
             }
         }
@@ -7952,6 +8217,39 @@ struct StreamTally {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_tasks_and_shell_normalize_before_authorization() {
+        fn normalized(name: &str, args: serde_json::Value) -> std::result::Result<(String, serde_json::Value), &'static str> {
+            let mut call = json!({"id":"c","type":"function","function":{"name":name,"arguments":args.to_string()}});
+            normalize_unified_call(&mut call)?;
+            let name = call["function"]["name"].as_str().unwrap().to_owned();
+            let args = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            Ok((name, args))
+        }
+        assert_eq!(normalized("tasks", json!({"action":"read"})).unwrap(), ("read_tasks".into(), json!({})));
+        assert_eq!(
+            normalized("tasks", json!({"action":"update","tasks":[{"text":"x","status":"pending"}]})).unwrap(),
+            ("update_tasks".into(), json!({"tasks":[{"text":"x","status":"pending"}]}))
+        );
+        let (name, args) = normalized("tasks", json!({"action":"list"})).unwrap();
+        assert_eq!(name, "manage_task");
+        assert_eq!(args["action"], "list");
+        assert_eq!(normalized("tasks", json!({"action":"cancel","task_id":"7"})).unwrap().0, "manage_task");
+        assert!(normalized("tasks", json!({"action":"read","tasks":[]})).is_err());
+        assert!(normalized("tasks", json!({"action":"bogus"})).is_err());
+        let (name, args) = normalized("shell", json!({"command":"echo ok","background":true})).unwrap();
+        assert_eq!((name.as_str(), &args), ("background_run", &json!({"command":"echo ok"})));
+        let (name, args) = normalized("shell", json!({"command":"echo ok","mode":"foreground"})).unwrap();
+        assert_eq!((name.as_str(), &args), ("shell", &json!({"command":"echo ok"})));
+        let (name, args) = normalized("shell", json!({"command":"echo ok","run_in_background":true})).unwrap();
+        assert_eq!(name, "background_run");
+        assert_eq!(args, json!({"command":"echo ok"}));
+        assert!(normalized("shell", json!({"command":"x","background":true,"mode":"foreground"})).is_err());
+        assert!(normalized("shell", json!({"command":"x","background":true,"timeout_secs":5})).is_err());
+        assert!(normalized("shell", json!({"command":"","background":true})).is_err());
+        assert!(normalized("shell", json!({"command":"x","background":"yes"})).is_err());
+    }
+
     #[test]
     fn task_summary_distinguishes_wait_timeout_from_exit_and_interruption() {
         let summary = |data: Value| {
@@ -12467,7 +12765,7 @@ mod tests {
                 .unwrap()
         }
         assert!(call(&engine, "write_file", write).await == Permit::Normal("effective_policy"));
-        engine.prompt_next_shell(true);
+        engine.prompt_next_shell("s", true);
         // A read is not what the user set the flag for, and leaves it in place.
         assert!(call(&engine, "read_file", read).await == Permit::Normal("effective_policy"));
         // Nor does a child agent's call take it: it has nobody to ask.
@@ -12526,7 +12824,7 @@ mod tests {
         let engine = engine.with_approvals(tx);
         crate::permissions::set_global_auto(true).unwrap();
         let shell = || engine.authorize_call("s", "shell", args, None, SandboxChoice::Optional, None);
-        engine.prompt_next_shell(true);
+        engine.prompt_next_shell("s", true);
         let (single, ()) = tokio::join!(shell(), async {
             let approval = rx.recv().await.unwrap();
             assert_eq!(approval.sandbox_choice, SandboxChoice::Optional);
@@ -12721,7 +13019,7 @@ mod tests {
         let denying = engine.clone().with_permissions(Permissions { shell: Level::Deny, ..Permissions::default() });
         assert!(escalate(&planning, "a", required, None).await.unwrap() == Permit::PolicyDenied);
         assert!(escalate(&denying, "a", required, None).await.unwrap() == Permit::PolicyDenied);
-        engine.prompt_next_shell(true);
+        engine.prompt_next_shell("a", true);
         let (result, ()) = tokio::join!(escalate(&engine, "a", required, None), async {
             let approval = asked(&mut rx).await;
             assert_eq!(approval.sandbox_choice, single);
@@ -12812,7 +13110,7 @@ mod tests {
         assert!(rows.iter().all(|row| row["attempt"] != attempt), "the switch alone left no review row: {rows:?}");
         rules::change(root, Level::Ask, rule, None).unwrap();
         assert!(engine.authorize_call("a", "shell", plain, None, required, None).await.unwrap() == Permit::UnsandboxedSession("global_auto_unsandboxed"));
-        engine.prompt_next_shell(true);
+        engine.prompt_next_shell("a", true);
         let (result, ()) = tokio::join!(engine.authorize_call("a", "shell", plain, None, required, None), async {
             let approval = rx.recv().await.unwrap();
             assert_eq!(approval.sandbox_choice, single);

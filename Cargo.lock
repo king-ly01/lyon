@@ -895,6 +895,7 @@ dependencies = [
  "libc",
  "lyon-contracts",
  "regex",
+ "ring",
  "reqwest",
  "rusqlite",
  "rustix",

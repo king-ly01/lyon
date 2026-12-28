@@ -56,6 +56,17 @@ impl Audit {
     }
 }
 
+/// Strict independent verdict for orchestration review: `Some(true)` only for an
+/// explicit `OK:` verdict, `Some(false)` for `GAP:`, and `None` for anything malformed,
+/// unavailable or carrying tool calls.
+pub(super) fn independent_verdict(raw: &str) -> Option<bool> {
+    match Audit::parse(raw) {
+        Audit::Ok => Some(true),
+        Audit::Gap => Some(false),
+        Audit::Unavailable => None,
+    }
+}
+
 fn audit_note(reply: &Value, sanitize: impl FnOnce(&str) -> String) -> String {
     if !reply["function_call"].is_null()
         || (!reply["tool_calls"].is_null() && !reply["tool_calls"].as_array().is_some_and(Vec::is_empty))

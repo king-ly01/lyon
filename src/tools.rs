@@ -2,6 +2,7 @@ pub(crate) mod multimodal;
 mod office_write;
 mod patch;
 mod search;
+mod symbol_index;
 #[cfg(unix)]
 mod shell_pool;
 use crate::platform::{self, Dir};
@@ -640,14 +641,14 @@ impl Tools {
             ));
         }
         let shell_description = format!(
-            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300; the default is 30 for a short command and 120 for builds, test suites, renders, installs and containers (cargo, npm/pnpm, pytest, go test, docker, ffmpeg, blender, git clone, pip, make, ...). Bounded output.{}",
+            "Run a shell command with root as working directory. No inherited environment. Optional timeout_secs from 1 to 300; the default is 30 for a short command and 120 for builds, test suites, renders, installs and containers (cargo, npm/pnpm, pytest, go test, docker, ffmpeg, blender, git clone, pip, make, ...). Bounded output. Set background=true to start it as a managed background task.{}",
             platform::shell_note()
         );
         if self.shell {
             specs.push((
                 "shell",
                 &shell_description,
-                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30}}),
+                json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":300,"default":30},"background":{"type":"boolean","default":false,"description":"Start the command as a managed background task (same as background_run)."}}),
                 json!(["command"]),
             ));
             specs.push((
@@ -1341,6 +1342,11 @@ impl Tools {
         let (matcher, declaration) = if symbol {
             if query.len() > 256 || !query.chars().all(|c| c == '_' || c.is_alphanumeric()) {
                 return Err("grep_search: symbol requires one identifier (up to 256 bytes)".into());
+            }
+            if path.is_none() {
+                if let Some(output) = symbol_index::search(self, query, case_insensitive)? {
+                    return Ok(output);
+                }
             }
             let name = regex::escape(query);
             let pattern = format!(r"\b{name}\b");

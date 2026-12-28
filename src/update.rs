@@ -38,6 +38,20 @@ const SUMS_LIMIT: usize = 64 * 1024;
 const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
 const BINARY_LIMIT: usize = 256 * 1024 * 1024;
 const SUMS: &str = "SHA256SUMS";
+const MANIFEST: &str = "RELEASE_MANIFEST.json";
+const MANIFEST_SIG: &str = "RELEASE_MANIFEST.sig";
+const MANIFEST_LIMIT: usize = 16 * 1024;
+const SIG_LIMIT: usize = 1024;
+#[cfg(not(test))]
+const RELEASE_PUBKEY: [u8; 32] = [
+    0x60,0x5c,0xa8,0x02,0x44,0xa9,0x7e,0x01,0xea,0x34,0xbc,0x05,0x97,0xb8,0x3d,0x52,
+    0x4b,0xc8,0x8c,0x50,0x78,0xe4,0x65,0xa5,0x16,0x7c,0x7c,0x1c,0xf5,0x2a,0xbd,0x66,
+];
+#[cfg(test)]
+const RELEASE_PUBKEY: [u8; 32] = [
+    0xb1,0x8f,0xae,0x13,0x8e,0x16,0x55,0x93,0x40,0xa2,0xbc,0x0a,0xf9,0x5c,0x57,0x7c,
+    0x68,0x93,0x08,0x84,0x66,0xe3,0x27,0xdf,0x63,0xf0,0x7e,0x34,0xbd,0x69,0x3a,0xfd,
+];
 
 type Version = (u64, u64, u64);
 
@@ -291,24 +305,111 @@ async fn install_release(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let address_of = |name: &str| -> Result<Url> {
-        let (_, url) = release
-            .assets
-            .iter()
-            .find(|(found, _)| found == name)
+        let mut matches = release.assets.iter().filter(|(found, _)| found == name);
+        let (_, url) = matches
+            .next()
             .ok_or_else(|| crate::t!("发布中缺少 {}", name))?;
+        if matches.next().is_some() {
+            return Err(crate::t!("发布中存在重复的 {} 条目", name).into());
+        }
         let url = address(url)?;
         if url.scheme() != scheme {
             return Err(crate::t!("下载地址无效").into());
         }
         Ok(url)
     };
+    let manifest_bytes = fetch(client, &address_of(MANIFEST)?, MANIFEST_LIMIT).await?;
+    let signature = fetch(client, &address_of(MANIFEST_SIG)?, SIG_LIMIT).await?;
+    let expected = verify_manifest(&manifest_bytes, &signature, release, asset)?;
     let sums = download(client, dir, &address_of(SUMS)?, SUMS_LIMIT).await?;
     let archive = download(client, dir, &address_of(asset)?, ARCHIVE_LIMIT).await?;
     let archive = archive.read()?;
     verify(&sums.read()?, asset, &archive)?;
+    if !expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(&archive))) {
+        return Err(crate::t!("已签名清单与下载文件不匹配，已放弃更新").into());
+    }
     let binary = extract(&archive, asset)?;
+    validate_executable(&binary, asset)?;
     replace(exe, &binary)?;
     Ok(())
+}
+
+/// Verify the detached Ed25519 signature over `RELEASE_MANIFEST.json` and return
+/// the expected SHA-256 for `asset`. The manifest binds release tag, version,
+/// platform asset name and archive digest; a missing, duplicate, forged or
+/// wrong-target manifest is refused before any artifact is downloaded.
+pub(crate) fn verify_manifest(
+    manifest: &[u8],
+    signature: &[u8],
+    release: &Release,
+    asset: &str,
+) -> Result<String> {
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, RELEASE_PUBKEY);
+    key.verify(manifest, signature)
+        .map_err(|_| crate::t!("发布清单签名无效，已拒绝更新"))?;
+    let value: Value = serde_json::from_slice(manifest)
+        .map_err(|_| crate::t!("发布清单格式无效"))?;
+    if value["schema"].as_u64() != Some(1) {
+        return Err(crate::t!("发布清单格式无效").into());
+    }
+    let tag = value["tag"]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单缺少版本标签"))?;
+    let version = value["version"]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单缺少版本号"))?;
+    let release_version = release
+        .version
+        .map(|(a, b, c)| format!("{a}.{b}.{c}"))
+        .ok_or_else(|| crate::t!("发布版本号无效"))?;
+    if tag != release.tag || version != release_version {
+        return Err(crate::t!("发布清单与当前发布版本不匹配").into());
+    }
+    let digest = value["platforms"][asset]
+        .as_str()
+        .ok_or_else(|| crate::t!("发布清单不包含当前平台"))?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::t!("发布清单摘要无效").into());
+    }
+    Ok(digest.to_owned())
+}
+
+/// Check the executable header matches the release asset's platform and CPU
+/// architecture before replacing the running binary.
+pub(crate) fn validate_executable(bytes: &[u8], asset: &str) -> Result<()> {
+    let ok = if asset.contains("linux") {
+        let arch = if asset.contains("arm64") || asset.contains("aarch64") { 183u16 } else { 62u16 };
+        bytes.len() >= 20
+            && &bytes[0..4] == b"\x7fELF"
+            && bytes[5] == 1
+            && u16::from_le_bytes([bytes[18], bytes[19]]) == arch
+    } else if asset.contains("macos") {
+        let cpu = if asset.contains("arm64") || asset.contains("aarch64") {
+            0x0100_000c_u32
+        } else {
+            0x0100_0007_u32
+        };
+        bytes.len() >= 8
+            && &bytes[0..4] == b"\xcf\xfa\xed\xfe"
+            && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == cpu
+    } else if asset.contains("windows") {
+        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+            false
+        } else {
+            let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+            let end = offset.saturating_add(6);
+            bytes.len() >= end
+                && &bytes[offset..offset + 4] == b"PE\0\0"
+                && &bytes[offset + 4..end] == &0x8664u16.to_le_bytes()
+        }
+    } else {
+        false
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::t!("下载的程序格式或架构与当前平台不匹配").into())
+    }
 }
 
 /// The client the updater makes every request with: it names itself
@@ -511,19 +612,23 @@ pub(crate) fn asset_name_for(os: &str, arch: &str, env: &str) -> Result<&'static
 pub(crate) fn verify(sums: &[u8], asset: &str, archive: &[u8]) -> Result<()> {
     let digest = format!("{:x}", Sha256::digest(archive));
     let sums = std::str::from_utf8(sums).map_err(|_| crate::t!("SHA256SUMS 格式无效"))?;
+    let mut matched: Option<&str> = None;
     for line in sums.lines() {
         let Some((hash, name)) = line.split_once(char::is_whitespace) else {
             continue;
         };
         if name.trim_start_matches([' ', '*']) == asset {
-            return if hash.eq_ignore_ascii_case(&digest) {
-                Ok(())
-            } else {
-                Err(crate::t!("校验和不匹配，已放弃更新并删除下载文件（SHA256SUMS）").into())
-            };
+            if matched.is_some() {
+                return Err(crate::t!("SHA256SUMS 中存在重复的 {asset} 校验和", asset = asset).into());
+            }
+            matched = Some(hash);
         }
     }
-    Err(crate::t!("SHA256SUMS 中没有 {asset} 的校验和", asset = asset).into())
+    match matched {
+        Some(hash) if hash.eq_ignore_ascii_case(&digest) => Ok(()),
+        Some(_) => Err(crate::t!("校验和不匹配，已放弃更新并删除下载文件（SHA256SUMS）").into()),
+        None => Err(crate::t!("SHA256SUMS 中没有 {asset} 的校验和", asset = asset).into()),
+    }
 }
 
 /// The one executable in the release archive `asset`; an archive holding any other
@@ -649,7 +754,14 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
             )
         })?;
         if let Err(error) = rename_temp_with_retry(temporary, exe) {
-            let _ = rename_with_retry(&old, exe);
+            if let Err(rollback) = rename_with_retry(&old, exe) {
+                return Err(crate::i18n::render(
+                    "无法替换程序文件：{error}；回滚旧程序也失败：{rollback}",
+                    &[],
+                    &[("error", &error.to_string()), ("rollback", &rollback.to_string())],
+                )
+                .into());
+            }
             return Err(crate::t!(
                 "无法替换程序文件：{error}（可能是杀毒软件短暂占用新文件，请稍后重试）",
                 error = error
@@ -1426,15 +1538,63 @@ mod tests {
         }
     }
 
-    /// A release document naming the tag and the two assets this server serves.
+    const TEST_SEED: [u8; 32] = [
+        0x7b,0xe4,0xb2,0xdf,0x7e,0x51,0x0e,0x73,0x93,0x47,0x41,0x57,0xc2,0x6b,0x22,0xa6,
+        0x9f,0x31,0x73,0x50,0x4e,0x07,0xff,0x70,0xec,0xb2,0xa8,0x02,0x2a,0x86,0x8a,0x6d,
+    ];
+
+    fn fixture_binary() -> Vec<u8> {
+        let asset = asset_name().unwrap();
+        if asset.contains("linux") {
+            let mut bytes = vec![0u8; 64];
+            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            let machine: u16 = if asset.contains("arm64") { 183 } else { 62 };
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        } else if asset.contains("macos") {
+            let mut bytes = vec![0u8; 32];
+            bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
+            let cpu: u32 = if asset.contains("arm64") { 0x0100_000c } else { 0x0100_0007 };
+            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+            bytes
+        } else {
+            let mut bytes = vec![0u8; 0x100];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+            bytes
+        }
+    }
+
+    /// A release document naming the assets this server serves.
     fn release(base: &str, tag: &str) -> Vec<u8> {
         let asset = asset_name().unwrap();
         json!({"tag_name": tag, "assets": [
+            {"name": MANIFEST, "browser_download_url": format!("{base}/{MANIFEST}")},
+            {"name": MANIFEST_SIG, "browser_download_url": format!("{base}/{MANIFEST_SIG}")},
             {"name": "SHA256SUMS", "browser_download_url": format!("{base}/SHA256SUMS")},
             {"name": asset, "browser_download_url": format!("{base}/{asset}")},
         ]})
         .to_string()
         .into_bytes()
+    }
+
+    fn manifest_fixture(tag: &str, archive: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let asset = asset_name().unwrap();
+        let version = parse_version(tag).unwrap();
+        let version = format!("{}.{}.{}", version.0, version.1, version.2);
+        let body = json!({
+            "schema": 1,
+            "tag": tag,
+            "version": version,
+            "platforms": { asset: format!("{:x}", Sha256::digest(archive)) }
+        })
+        .to_string()
+        .into_bytes();
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).unwrap();
+        let sig = pair.sign(&body).as_ref().to_vec();
+        (body, sig)
     }
 
     fn sums(asset: &str, archive: &[u8]) -> Vec<u8> {
@@ -1766,13 +1926,17 @@ mod tests {
         let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
-        let archive = package(asset, "executable", b"new binary");
+        let binary = fixture_binary();
+        let archive = package(asset, "executable", &binary);
+        let (manifest, signature) = manifest_fixture("9.9.9", &archive);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (requests, handle) = serve(
             listener,
             vec![
                 ("200 OK", String::new(), release(&base, "9.9.9")),
+                ("200 OK", String::new(), manifest),
+                ("200 OK", String::new(), signature),
                 ("200 OK", String::new(), sums(asset, &archive)),
                 ("200 OK", String::new(), archive.clone()),
             ],
@@ -1782,7 +1946,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(message, "已更新至 Lyon v9.9.9，重启 lyon 后生效");
-        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        assert_eq!(fs::read(&exe).unwrap(), binary);
         let names = names(&dir.0);
         assert!(
             names.iter().all(|name| !name.starts_with(".lyon-update-")),
@@ -1791,8 +1955,8 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(names, ["lyon"]);
         let requests = requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 3);
-        for (request, path) in requests.iter().zip(["/releases/latest", "/SHA256SUMS", ""]) {
+        assert_eq!(requests.len(), 5);
+        for (request, path) in requests.iter().zip(["/releases/latest", "/RELEASE_MANIFEST.json", "/RELEASE_MANIFEST.sig", "/SHA256SUMS", ""]) {
             if !path.is_empty() {
                 assert!(
                     request.starts_with(&format!("GET {path} HTTP/1.1")),
@@ -1800,7 +1964,7 @@ mod tests {
                 );
             }
         }
-        assert!(requests[2].starts_with("GET ") && requests[2].contains(asset));
+        assert!(requests[4].starts_with("GET ") && requests[4].contains(asset));
         assert!(
             requests[0]
                 .to_ascii_lowercase()
@@ -1856,7 +2020,7 @@ mod tests {
         );
         assert_eq!(requests.lock().unwrap().len(), 1);
         handle.join().unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new binary");
+        assert_eq!(fs::read(&exe).unwrap(), binary);
     }
 
     #[tokio::test]
@@ -1933,13 +2097,16 @@ mod tests {
         let exe = dir.0.join("lyon");
         fs::write(&exe, b"old").unwrap();
         let asset = asset_name().unwrap();
-        let archive = package(asset, "executable", b"new binary");
+        let archive = package(asset, "executable", &fixture_binary());
+        let (manifest, signature) = manifest_fixture("v9.9.9", &archive);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (requests, handle) = serve(
             listener,
             vec![
                 ("200 OK", String::new(), release(&base, "v9.9.9")),
+                ("200 OK", String::new(), manifest),
+                ("200 OK", String::new(), signature),
                 (
                     "200 OK",
                     String::new(),
@@ -1959,7 +2126,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("校验和不匹配"), "{error}");
-        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(requests.lock().unwrap().len(), 5);
         handle.join().unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"old");
         assert_eq!(names(&dir.0), ["lyon"]);
@@ -2196,4 +2363,79 @@ mod tests {
         cleanup_pending(&exe);
         cleanup(&dir.0.join("missing"));
     }
+
+    #[tokio::test]
+    async fn forged_missing_wrong_target_and_duplicate_manifest_are_rejected() {
+        let asset = asset_name().unwrap();
+        let archive = package(asset, "executable", &fixture_binary());
+        let (manifest, signature) = manifest_fixture("v9.9.9", &archive);
+        let release = Release {
+            tag: "v9.9.9".into(),
+            version: parse_version("v9.9.9"),
+            assets: vec![],
+        };
+        assert!(verify_manifest(&manifest, &signature, &release, asset).is_ok());
+        let mut forged = manifest.clone();
+        forged.push(b' ');
+        assert!(verify_manifest(&forged, &signature, &release, asset).is_err());
+        assert!(verify_manifest(&manifest, b"bad", &release, asset).is_err());
+        assert!(verify_manifest(&manifest, &signature, &release, "wrong-target.tar.gz").is_err());
+        let wrong_release = Release {
+            tag: "v9.9.8".into(),
+            version: parse_version("v9.9.8"),
+            assets: vec![],
+        };
+        assert!(verify_manifest(&manifest, &signature, &wrong_release, asset).is_err());
+        let digest = format!("{:x}", Sha256::digest(&archive));
+        let duplicate = format!("{digest}  {asset}\n{digest}  {asset}\n");
+        assert!(verify(&duplicate.as_bytes(), asset, &archive).is_err());
+
+        let dir = scratch();
+        let exe = dir.0.join("lyon");
+        fs::write(&exe, b"old").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, handle) = serve(
+            listener,
+            vec![
+                ("200 OK", String::new(), release_doc(&base, "v9.9.9", &[])),
+                ("200 OK", String::new(), forged),
+                ("200 OK", String::new(), signature),
+            ],
+        );
+        let err = run(client(false).unwrap(), false, &format!("{base}/releases/latest"), &exe, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("签名"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        handle.join().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn executable_format_and_arch_are_validated() {
+        let binary = fixture_binary();
+        assert!(validate_executable(&binary, asset_name().unwrap()).is_ok());
+        assert!(validate_executable(b"not an executable", asset_name().unwrap()).is_err());
+        let wrong = if asset_name().unwrap().contains("arm64") {
+            "lyon-linux-x86_64.tar.gz"
+        } else {
+            "lyon-macos-arm64.tar.gz"
+        };
+        assert!(validate_executable(&binary, wrong).is_err());
+        assert!(validate_executable(&binary, "lyon-windows-x86_64.zip").is_err() || asset_name().unwrap().contains("windows"));
+    }
+
+    fn release_doc(base: &str, tag: &str, extra: &[(&str, String)]) -> Vec<u8> {
+        let mut assets = vec![
+            json!({"name": MANIFEST, "browser_download_url": format!("{base}/{MANIFEST}")}),
+            json!({"name": MANIFEST_SIG, "browser_download_url": format!("{base}/{MANIFEST_SIG}")}),
+        ];
+        for (name, url) in extra {
+            assets.push(json!({"name": name, "browser_download_url": url}));
+        }
+        json!({"tag_name": tag, "assets": assets}).to_string().into_bytes()
+    }
+
 }

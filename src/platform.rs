@@ -1012,8 +1012,9 @@ pub struct LockGuard {
 
 /// Opens `path` by walking down from the root of the file system through plain
 /// directories only; a missing directory is created when `create` is set.
-pub(crate) fn descend(mut dir: Dir, parts: &[&str], create: bool) -> Result<Dir> {
+pub(crate) fn descend<S: AsRef<str>>(mut dir: Dir, parts: &[S], create: bool) -> Result<Dir> {
     for part in parts {
+        let part = part.as_ref();
         dir = match dir.child(part) {
             Ok(dir) => dir,
             Err(error) if create && missing(error.as_ref()) => dir.child_or_create(part)?,
@@ -1025,7 +1026,7 @@ pub(crate) fn descend(mut dir: Dir, parts: &[&str], create: bool) -> Result<Dir>
 
 /// The components of an absolute path without `..`, each UTF-8.
 #[cfg(unix)]
-fn absolute(path: &Path) -> Result<Vec<&str>> {
+fn absolute(path: &Path) -> Result<Vec<String>> {
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::RootDir)) {
         return Err("path must be absolute".into());
@@ -1033,7 +1034,7 @@ fn absolute(path: &Path) -> Result<Vec<&str>> {
     let mut parts = Vec::new();
     for component in components {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned()),
             Component::CurDir => (),
             _ => return Err("path must be absolute and cannot traverse parents".into()),
         }
@@ -1044,7 +1045,7 @@ fn absolute(path: &Path) -> Result<Vec<&str>> {
 /// The drive or share root of an absolute path, and the components below it without `..`,
 /// each UTF-8. `path` is not resolved: a link stays a component to refuse.
 #[cfg(windows)]
-fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
+fn rooted(path: &Path) -> Result<(PathBuf, Vec<String>)> {
     let mut components = path.components();
     let prefix = match components.next() {
         Some(component @ Component::Prefix(_)) => component,
@@ -1059,7 +1060,7 @@ fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
     let mut parts = Vec::new();
     for component in components {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?),
+            Component::Normal(part) => parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned()),
             Component::CurDir => (),
             _ => return Err("path must be absolute and cannot traverse parents".into()),
         }
@@ -1068,16 +1069,90 @@ fn rooted(path: &Path) -> Result<(PathBuf, Vec<&str>)> {
 }
 
 /// The root of the file system holding the absolute `path`, and the components below it.
-pub(crate) fn root_and_parts(path: &Path) -> Result<(Dir, Vec<&str>)> {
+pub(crate) fn root_and_parts(path: &Path) -> Result<(Dir, Vec<String>)> {
     #[cfg(unix)]
     {
-        Ok((root_dir()?, absolute(path)?))
+        let parts = absolute(path)?;
+        if let Ok(anchor) = trusted_anchor(path) {
+            return Ok(anchor);
+        }
+        Ok((root_dir()?, parts))
     }
     #[cfg(windows)]
     {
         let (root, parts) = rooted(path)?;
         Ok((Dir::open_root(root)?, parts))
     }
+}
+
+
+/// A trusted existing user anchor (HOME or an XDG base directory) reached through
+/// system-managed prefix links, with every component below it kept no-follow.
+#[cfg(unix)]
+fn trusted_anchor(path: &Path) -> Result<(Dir, Vec<String>)> {
+    let mut candidates = Vec::new();
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"] {
+        if let Some(root) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(root);
+            if root.is_absolute() && path.starts_with(&root) {
+                candidates.push(root);
+            }
+        }
+    }
+    trusted_anchor_with_candidates(path, candidates)
+}
+
+#[cfg(unix)]
+fn trusted_anchor_with_candidates(path: &Path, mut candidates: Vec<PathBuf>) -> Result<(Dir, Vec<String>)> {
+    use std::os::unix::fs::MetadataExt;
+    candidates.retain(|root| root.is_absolute() && path.starts_with(root));
+    candidates.sort_by_key(|root| usize::MAX - root.components().count());
+    for root in candidates {
+        let Ok(stripped) = path.strip_prefix(&root) else { continue };
+        let Ok(relative) = absolute_relative(stripped) else { continue };
+        let canonical = match root.canonicalize() {
+            Ok(canonical) if canonical.is_absolute() => canonical,
+            _ => continue,
+        };
+        let canonical_parts = absolute(&canonical)?;
+        let mut dir = root_dir()?;
+        let allowed = |meta: &std::fs::Metadata| -> bool {
+            let uid = meta.uid();
+            (uid == 0 || uid == rustix::process::geteuid().as_raw())
+                && (meta.mode() & 0o022 == 0 || (uid == 0 && meta.mode() & 0o1000 != 0))
+        };
+        if !allowed(&dir.file.metadata()?) {
+            return Err("untrusted home anchor ancestor".into());
+        }
+        for part in &canonical_parts {
+            dir = dir.child(part)?;
+            let meta = dir.file.metadata()?;
+            if !meta.is_dir() || !allowed(&meta) {
+                return Err("untrusted home anchor".into());
+            }
+        }
+        let home_uid = dir.file.metadata()?.uid();
+        if home_uid != 0 && home_uid != rustix::process::geteuid().as_raw() {
+            return Err("home anchor is not owned by the current user".into());
+        }
+        return Ok((dir, relative));
+    }
+    Err("no trusted anchor".into())
+}
+
+#[cfg(unix)]
+fn absolute_relative(path: &Path) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or("path must be UTF-8")?.to_owned())
+            }
+            Component::CurDir => (),
+            _ => return Err("path cannot traverse parents".into()),
+        }
+    }
+    Ok(parts)
 }
 
 #[cfg(unix)]
@@ -1208,13 +1283,13 @@ pub(crate) fn audit_principal() -> Option<String> {
 /// only. `None` when the path or the file does not exist.
 pub(crate) fn open_config(path: &Path) -> Result<Option<File>> {
     let (root, mut parts) = root_and_parts(path)?;
-    let name = parts.pop().unwrap_or(".").to_owned();
+    let name = parts.pop().unwrap_or_else(|| ".".to_owned());
     let dir = match descend(root, &parts, false) {
         Ok(dir) => dir,
         Err(error) if missing(error.as_ref()) => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(dir.open_file(name)?.map(|(file, _)| file))
+    Ok(dir.open_file(&name)?.map(|(file, _)| file))
 }
 
 /// A single-link regular file at the absolute `path`, reached through plain directories
@@ -2141,7 +2216,7 @@ mod session_tmp {
             #[cfg(test)]
             let (mut dir, parts) = (
                 open_absolute_dir(config.parent().ok_or("no fixture")?)?,
-                vec!["config"],
+                vec!["config".to_owned()],
             );
             #[cfg(not(test))]
             let (mut dir, parts) = (root_dir()?, absolute(config)?);
@@ -2149,14 +2224,14 @@ mod session_tmp {
             let first_private = parts.len();
             for (index, part) in parts
                 .into_iter()
-                .chain(["session-tmp-v1", &key])
+                .chain(["session-tmp-v1".to_owned(), key])
                 .enumerate()
             {
-                dir = match dir.child(part) {
+                dir = match dir.child(&part) {
                     Ok(child) => child,
                     Err(e) if missing(e.as_ref()) => {
-                        mkdirat(&dir.file, part, Mode::RWXU)?;
-                        dir.child(part)?
+                        mkdirat(&dir.file, &part, Mode::RWXU)?;
+                        dir.child(&part)?
                     }
                     Err(e) => return Err(e),
                 };
@@ -3415,5 +3490,45 @@ mod display_tests {
             .as_deref(),
             Some("http://127.0.0.1:7890")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_anchor_allows_system_prefix_link_but_no_descendant_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("lyon-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data/home");
+        let linked = base.join("home-link");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        // Host umask may be 0002 (group-writable); pin fixture dirs to 0700.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(base.join("data"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&base.join("data/home"), &linked).unwrap();
+        let target = linked.join(".config/lyon-rust/settings.json");
+        let (anchor, parts) = trusted_anchor_with_candidates(&target, vec![linked.clone()]).unwrap();
+        assert_eq!(parts, vec![".config", "lyon-rust", "settings.json"]);
+        // Missing suffix is created below the pinned anchor.
+        let dir = descend(anchor, &parts[..2], true).unwrap();
+        assert!(dir.file.metadata().unwrap().is_dir());
+        // A descendant symlink is still refused.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = linked.join(".config/lyon-rust");
+        std::fs::remove_dir_all(&cfg).unwrap();
+        symlink(&outside, &cfg).unwrap();
+        let (anchor2, parts2) = trusted_anchor_with_candidates(&target, vec![linked.clone()]).unwrap();
+        assert!(descend(anchor2, &parts2[..2], false).is_err());
+        // Writable anchor target is rejected.
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_anchor_with_candidates(&target, vec![linked.clone()]).is_err());
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Symlink loop and missing anchor are not trusted.
+        let loop_root = base.join("loop");
+        symlink(&loop_root, &loop_root).unwrap();
+        assert!(trusted_anchor_with_candidates(&loop_root.join("x"), vec![loop_root.clone()]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

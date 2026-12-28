@@ -305,8 +305,40 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn git_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    if let Ok(home) = crate::platform::config_root() {
+        cmd.env("HOME", home);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_ASKPASS", "");
+    cmd.env("SSH_ASKPASS", "");
+    cmd.env("GIT_SSH_COMMAND", "false");
+    cmd
+}
+
+/// Explicit network-policy gate for remote Git sources. Read-only workspace or
+/// `LYON_SHELL_NETWORK=deny` refuses plugin clones/updates; invalid settings fail closed.
+pub fn check_plugin_network_policy(policy: &str) -> Result<()> {
+    match policy {
+        "allow" | "default" => Ok(()),
+        "deny" => Err("插件远程 Git 操作已被网络策略拒绝（LYON_SHELL_NETWORK=deny）".into()),
+        _ => Err("插件远程 Git 操作被拒绝：LYON_SHELL_NETWORK 配置无效".into()),
+    }
+}
+
+fn sanitize_git_failure(source: &str, status: Option<i32>) -> String {
+    let _ = source;
+    format!("git clone failed (exit {}); source/credentials omitted", status.unwrap_or(-1))
+}
+
 fn git_head_commit(dir: &Path) -> String {
-    Command::new("git")
+    git_command("git")
         .args(["-C"])
         .arg(dir)
         .args(["rev-parse", "HEAD"])
@@ -327,18 +359,15 @@ pub fn install_from_source(root: &Path, source: &str) -> Result<PluginLockEntry>
     let mut lf = load_lockfile_strict(root)?;
     let staging = root.join(format!(".staging-{}", now_ms()));
     let (src_dir, cleanup_staging, commit) = if is_git_source(source) {
+        check_plugin_network_policy(crate::sandbox::SandboxPolicy::network_policy())?;
         fs::create_dir(&staging)?;
-        let out = Command::new("git")
+        let out = git_command("git")
             .args(["clone", "--depth", "1", "--", source])
             .arg(&staging)
             .output()?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "git clone failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-            .into());
+            return Err(sanitize_git_failure(source, out.status.code()).into());
         }
         let commit = git_head_commit(&staging);
         (staging.clone(), true, commit)
@@ -671,5 +700,23 @@ fn root_fails_closed_without_absolute_profile() {
         }
         let result = child.output().unwrap();
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{case}: {result:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod network_policy_tests {
+    use super::*;
+
+    #[test]
+    fn remote_plugin_git_checks_network_policy_and_sanitizes_failure() {
+        assert!(check_plugin_network_policy("deny").is_err());
+        assert!(check_plugin_network_policy("invalid").is_err());
+        assert!(check_plugin_network_policy("allow").is_ok());
+        assert!(check_plugin_network_policy("default").is_ok());
+        let err = sanitize_git_failure("https://user:canary-secret@example.test/repo.git", Some(128));
+        assert!(err.contains("exit 128"));
+        assert!(!err.contains("canary-secret"));
+        assert!(!err.contains("example.test"));
     }
 }

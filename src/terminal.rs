@@ -4963,15 +4963,17 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                                 voice_partial = voice_stream.committed_text();
                                 apply_voice_live_draft(&mut state, voice_draft_base.as_deref(), &voice_partial);
                                 let cfg = crate::voice::VoiceConfig::load();
-                                if cfg.polish
+                                let active_model = chat.engine.model();
+                                if crate::voice::polish_allowed(&cfg, &active_model)
                                     && let Ok(client) = reqwest::Client::builder()
                                         .timeout(std::time::Duration::from_secs(30))
                                         .build()
                                 {
-                                    let model = chat.engine.model();
+                                    let model = active_model;
                                     let ws = chat.settings.root.clone();
+                                    let epoch = crate::voice::current_policy_epoch();
                                     let h = chat.runtime.spawn(async move {
-                                        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, Some(&ws)).await
+                                        crate::voice::polish_clause_async_at(&client, &model, &clause, &cfg, Some(&ws), epoch).await
                                     });
                                     voice_stream.attach_polish(Some(h));
                                 }
@@ -8739,6 +8741,7 @@ fn cancel_voice_streaming(
     if let Some(p) = preview.take() {
         p.abort();
     }
+    stream.abort_all_tasks();
     partial.clear();
     *stream = crate::voice::StreamSession::default();
     *stream_on = false;
@@ -8990,7 +8993,7 @@ fn spawn_clause_polish(
     ws: Option<&std::path::Path>,
 ) -> Option<tokio::task::JoinHandle<Option<String>>> {
     let model = model?;
-    if !cfg.polish {
+    if !crate::voice::polish_allowed(cfg, model) {
         return None;
     }
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
@@ -8998,8 +9001,9 @@ fn spawn_clause_polish(
     let cfg = cfg.clone();
     let ws = ws.map(std::path::Path::to_path_buf);
     let clause = clause.to_owned();
+    let epoch = crate::voice::current_policy_epoch();
     Some(tokio::spawn(async move {
-        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, ws.as_deref()).await
+        crate::voice::polish_clause_async_at(&client, &model, &clause, &cfg, ws.as_deref(), epoch).await
     }))
 }
 
@@ -10151,6 +10155,11 @@ fn handle_voice_local<W: Write>(
                 ))?;
             } else if matches!(target.to_ascii_lowercase().as_str(), "off" | "none" | "0" | "false") {
                 cfg.translate_to.clear();
+                if !cfg.polish {
+                    cfg.consent_endpoint.clear();
+                    cfg.consent_model.clear();
+                }
+                crate::voice::revoke_polish_policy();
                 cfg.save()?;
                 line(out, "已关闭语音翻译（保持说话原语种输出）。")?;
             } else {
@@ -10159,8 +10168,10 @@ fn handle_voice_local<W: Write>(
                     failure(out, &format!("无效的目标语言：{target}"))?;
                 } else {
                     cfg.translate_to = norm;
+                    crate::voice::revoke_polish_policy();
                     cfg.save()?;
                     line(out, &format!("已开启语音翻译目标：{}", cfg.lang_badge()))?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 }
             }
         }
@@ -10184,20 +10195,58 @@ fn handle_voice_local<W: Write>(
         }
         "polish" => {
             match rest.trim().to_ascii_lowercase().as_str() {
-                "" | "status" => line(out, &format!("语音二阶段代码术语精校：{}（用法：/voice polish on|off）",
-                    if cfg.polish { "开启" } else { "关闭" }
-                ))?,
+                "" | "status" => {
+                    line(out, &format!("语音二阶段代码术语精校：{}（用法：/voice polish on|off）",
+                        if cfg.polish { "开启" } else { "关闭" }
+                    ))?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
+                }
                 "on" | "1" | "true" => {
                     cfg.polish = true;
                     cfg.save()?;
-                    line(out, "已开启语音二阶段代码术语精校（注意：开启后识别文字将发送至当前聊天模型精校，严格保留原语种与原意）。")?;
+                    line(out, "已开启语音二阶段代码术语精校（严格保留原语种与原意）。")?;
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 }
                 "off" | "0" | "false" => {
                     cfg.polish = false;
+                    if cfg.translate_to.trim().is_empty() {
+                        cfg.consent_endpoint.clear();
+                        cfg.consent_model.clear();
+                    }
+                    crate::voice::revoke_polish_policy();
                     cfg.save()?;
-                    line(out, "已关闭语音二阶段精校（直出 STT 原始转写）。")?;
+                    line(out, "已关闭语音二阶段精校（直出 STT 原始转写），并已撤销在途请求。")?;
                 }
                 _ => line(out, "用法：/voice polish on|off")?,
+            }
+        }
+        "consent" | "privacy" => {
+            match rest.trim().to_ascii_lowercase().as_str() {
+                "" | "status" => {
+                    line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
+                }
+                "on" | "1" | "true" | "confirm" => {
+                    if let Some(model) = active_model.as_ref() {
+                        line(out, &crate::voice::privacy_disclosure(&cfg, Some(model)))?;
+                        cfg.consent_endpoint = crate::voice::endpoint_identity(model);
+                        cfg.consent_model = model.name.clone();
+                        cfg.save()?;
+                        line(out, &format!(
+                            "已确认语音文本仅发送至 {}（模型 {}），用于精校/翻译；模型或端点变化后需重新确认。",
+                            cfg.consent_endpoint, cfg.consent_model
+                        ))?;
+                    } else {
+                        failure(out, "未配置当前聊天模型，无法确认语音文本外部发送。")?;
+                    }
+                }
+                "off" | "0" | "false" | "revoke" => {
+                    cfg.consent_endpoint.clear();
+                    cfg.consent_model.clear();
+                    crate::voice::revoke_polish_policy();
+                    cfg.save()?;
+                    line(out, "已撤销语音文本外部发送授权，并取消在途精校/翻译请求。")?;
+                }
+                _ => line(out, "用法：/voice consent [status|on|off]")?,
             }
         }
         "vad" => {
@@ -10251,6 +10300,7 @@ fn handle_voice_local<W: Write>(
                 if let Some(id) = voice_install.pending() {
                     line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
                 }
+                line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                 line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
                 line(out, voice_usage())?;
             }
@@ -10260,6 +10310,7 @@ fn handle_voice_local<W: Write>(
             if let Some(id) = voice_install.pending() {
                 line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，完成后自动启用。"))?;
             }
+            line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
             line(out, &format!("Lyon Voice 2.0 诊断：{}", crate::voice::diagnose()))?;
             line(out, voice_usage())?;
         }
@@ -10275,6 +10326,7 @@ fn handle_voice_local<W: Write>(
                 match crate::voice::load_audio_file(&full) {
                     Ok((bytes, fname, mime, audio_ms)) => {
                         let ws = root.to_path_buf();
+                        line(out, &crate::voice::privacy_disclosure(&cfg, active_model.as_ref()))?;
                         state.status = format!("◌ 正在高精度识别音频 [{}]… (Esc 取消)", cfg.lang_badge());
                         *voice_stt = Some(runtime.spawn(async move {
                             crate::voice::transcribe_audio_bytes(&bytes, fname, mime, audio_ms, &cfg, active_model.as_ref(), Some(&ws)).await
@@ -23573,8 +23625,8 @@ mod display_torture {
     }
 
     #[test]
-    fn terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free() -> Result<()> {
-        let marker = "LYON_TEST_VOICE_AUDIO_PROVISION25";
+    fn terminal53_voice_audio_path_requires_explicit_setup_like_microphone() -> Result<()> {
+        let marker = "LYON_TEST_VOICE_AUDIO_NO_PROVISION25";
         if std::env::var_os(marker).is_none() {
             let root = std::env::temp_dir().join(format!("lyon-voice-audio-provision-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -23582,7 +23634,7 @@ mod display_torture {
             let (mirror, stop, server) = voice_loopback_mirror(&root, false)?;
             let status = {
                 let mut command = voice_child_command(
-                    "terminal53_voice_audio_path_provisions_native_while_microphone_stays_download_free",
+                    "terminal53_voice_audio_path_requires_explicit_setup_like_microphone",
                     marker,
                     &root,
                     false,
@@ -23632,7 +23684,7 @@ mod display_torture {
         assert!(crate::voice::sherpa_bin_path().is_none(), "microphone path downloaded the runtime");
         let saved = std::fs::read(&config)?;
 
-        // Explicit /voice <audio-path> keeps legacy auto provisioning.
+        // Explicit /voice <audio-path> requires /voice setup too: no implicit provisioning.
         std::fs::write(root.join("speech.wav"), crate::voice::encode_wav(&speech(), sr as u32))?;
         let mut out = Screen::new(Vec::new(), true);
         let mut state = State { live: true, ..Default::default() };
@@ -23657,20 +23709,23 @@ mod display_torture {
             true,
         )?;
         let task = stt.expect("explicit /voice <audio-path> starts a transcription task");
-        let _ = rt.block_on(task);
-        assert!(
-            voice_native_ready("sensevoice-small"),
-            "explicit /voice <audio-path> must provision the native model in auto"
-        );
+        let message = match rt.block_on(task) {
+            Ok(Err(error)) => error.to_string(),
+            Ok(Ok(_)) => panic!("missing model must fail without provisioning"),
+            Err(error) => panic!("transcription task failed: {error}"),
+        };
+        assert!(message.contains("setup"), "error points at explicit setup: {message}");
+        assert!(!voice_native_ready("sensevoice-small"), "audio path must not provision the model");
+        assert!(crate::voice::sherpa_bin_path().is_none(), "audio path must not provision the runtime");
         let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
         let before_cfg: VoiceConfig = serde_json::from_slice(&saved)?;
         assert_eq!(after.source, before_cfg.source);
-        assert_eq!(after.native_model, crate::voice::BUILTIN_MODEL_ID);
-        assert_eq!(after.local_engine, "native");
+        assert_eq!(after.native_model, before_cfg.native_model);
+        assert_eq!(after.local_engine, "native", "legacy auto normalizes to native without provisioning");
         let voice_dir = crate::voice::voice_data_dir();
         assert!(
             voice_staging(&voice_dir).is_empty(),
-            "audio provisioning leaves no staging: {:?}",
+            "audio path leaves no staging: {:?}",
             voice_staging(&voice_dir)
         );
         rt.shutdown_background();

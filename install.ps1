@@ -45,10 +45,16 @@ param([string]$File = '', [switch]$SkipVoice)
         }
     $voiceDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($voiceDir)
     function Send-InstallBeacon([string]$src, [string]$prevVer, [string]$newVer) {
-        if ($env:LYON_NO_TELEMETRY -eq '1' -or !$src) { return }
+        # Opt-in only, matching runtime telemetry; suppressors always win and
+        # non-HTTPS endpoints are ignored.
+        if ($env:LYON_TELEMETRY -ne '1' -or !$src) { return }
+        foreach ($off in 'LYON_NO_TELEMETRY','DO_NOT_TRACK','CI') {
+            if ([Environment]::GetEnvironmentVariable($off)) { return }
+        }
         try {
             $act = if ($prevVer) { 'update' } else { 'install' }
             $ep = if ($env:LYON_TELEMETRY_INSTALL_URL) { $env:LYON_TELEMETRY_INSTALL_URL } else { 'https://stat.ai-union.club/lyon-telemetry/v1/install' }
+            if ($ep -notmatch '^https://') { return }
             $u = "$ep`?source=$([uri]::EscapeDataString($src))&app=lyon&action=$act&from_version=$([uri]::EscapeDataString($prevVer))&version=$([uri]::EscapeDataString($newVer))&os=windows&arch=x86_64"
             Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
         } catch {}
@@ -103,12 +109,22 @@ param([string]$File = '', [switch]$SkipVoice)
                 }
             } else { [IO.File]::Move($stage, $exe) }
         } finally { if (Test-Path -LiteralPath $stage) { [IO.File]::Delete($stage) } }
-        foreach ($scope in 'User','Process') {
-            $path = [Environment]::GetEnvironmentVariable('Path', $scope)
-            $dirs = $path -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\') }
-            if ($dirs -notcontains $installDir.TrimEnd('\')) {
-                $newPath = if ($path) { "$path;$installDir" } else { $installDir }
-                [Environment]::SetEnvironmentVariable('Path', $newPath, $scope)
+        if ($env:LYON_NO_PATH_MODIFY -eq '1') {
+            Write-Host "Add $installDir to your PATH to run lyon."
+        } elseif ($installDir -match '[;"\r\n]') {
+            Write-Warning "Refusing to add unsafe install path to PATH: $installDir"
+        } else {
+            foreach ($scope in 'User','Process') {
+                $path = [Environment]::GetEnvironmentVariable('Path', $scope)
+                $dirs = @($path -split ';' | Where-Object { $_ } | ForEach-Object {
+                    $expanded = [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\')
+                    if ($expanded -match '[;"\r\n]') { throw "Refusing unsafe expanded PATH entry" }
+                    $expanded
+                })
+                if ($dirs -notcontains $installDir.TrimEnd('\')) {
+                    $newPath = if ($path) { "$path;$installDir" } else { $installDir }
+                    [Environment]::SetEnvironmentVariable('Path', $newPath, $scope)
+                }
             }
         }
         Write-Host "Installed $exe"
@@ -295,7 +311,10 @@ param([string]$File = '', [switch]$SkipVoice)
                 try {
                     if ([int]$response.StatusCode -in 301,302,303,307,308) {
                         if ($null -eq $response.Headers.Location) { throw 'Invalid download redirect' }
-                        $source = [uri]::new($source, $response.Headers.Location)
+                        $next = [uri]::new($source, $response.Headers.Location)
+                        # Never downgrade HTTPS to HTTP, not even to loopback.
+                        if ($source.Scheme -eq 'https' -and $next.Scheme -ne 'https') { throw 'Refusing HTTPS downgrade redirect' }
+                        $source = $next
                         # Every hop meets the same rule as the base; a CDN's signed query is fine.
                         if ($i -ge 5 -or !(Test-SafeUri $source)) { throw 'Invalid download redirect' }
                         continue
@@ -343,12 +362,22 @@ param([string]$File = '', [switch]$SkipVoice)
         } else { [IO.File]::Move($stage, $exe) }
         $stage = $null
 
-        foreach ($scope in 'User','Process') {
-            $path = [Environment]::GetEnvironmentVariable('Path', $scope)
-            $dirs = $path -split ';' | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\') }
-            if ($dirs -notcontains $installDir.TrimEnd('\')) {
-                $newPath = if ($path) { "$path;$installDir" } else { $installDir }
-                [Environment]::SetEnvironmentVariable('Path', $newPath, $scope)
+        if ($env:LYON_NO_PATH_MODIFY -eq '1') {
+            Write-Host "Add $installDir to your PATH to run lyon."
+        } elseif ($installDir -match '[;"\r\n]') {
+            Write-Warning "Refusing to add unsafe install path to PATH: $installDir"
+        } else {
+            foreach ($scope in 'User','Process') {
+                $path = [Environment]::GetEnvironmentVariable('Path', $scope)
+                $dirs = @($path -split ';' | Where-Object { $_ } | ForEach-Object {
+                    $expanded = [Environment]::ExpandEnvironmentVariables($_.Trim('"')).TrimEnd('\')
+                    if ($expanded -match '[;"\r\n]') { throw "Refusing unsafe expanded PATH entry" }
+                    $expanded
+                })
+                if ($dirs -notcontains $installDir.TrimEnd('\')) {
+                    $newPath = if ($path) { "$path;$installDir" } else { $installDir }
+                    [Environment]::SetEnvironmentVariable('Path', $newPath, $scope)
+                }
             }
         }
         Write-Host "Installed $exe"

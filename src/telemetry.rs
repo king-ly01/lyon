@@ -1,8 +1,9 @@
 //! Opt-in anonymous daily usage heartbeat, enabled only by `LYON_TELEMETRY=1`.
 //! `LYON_NO_TELEMETRY`, `DO_NOT_TRACK` and `CI` are checked first and always win: without an
 //! opt-in nothing is generated, written or sent. An opted-in run generates a random UUID v4 in
-//! `<config>/installation_id` and sends at most one non-blocking daily ping with
-//! `{install_id, app, version, os, arch}` to an `https://` endpoint, never following redirects.
+//! sends at most one non-blocking daily aggregate ping with
+//! `{app, version, os, arch}` to an `https://` endpoint, never following redirects.
+//! No persistent installation identifier is created or transmitted.
 //! Never sends prompts, paths, or keys.
 use serde_json::json;
 use std::fs;
@@ -213,22 +214,19 @@ pub fn spawn_daily_ping() {
     if !should_ping_today(&dir, &today) {
         return;
     }
-    let Some(install_id) = load_or_create_install_id(&dir) else {
-        return;
-    };
     std::thread::spawn(move || {
-        let _ = send_ping_blocking(&url, &install_id, &dir, &today);
+        let _ = send_ping_blocking(&url, &dir, &today);
     });
 }
 
-fn send_ping_blocking(url: &str, install_id: &str, dir: &Path, today: &str) -> bool {
+fn send_ping_blocking(url: &str, dir: &Path, today: &str) -> bool {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return false;
     };
-    let ok = rt.block_on(send_ping_async(url, install_id));
+    let ok = rt.block_on(send_ping_async(url));
     if ok {
         mark_pinged_today(dir, today);
     }
@@ -246,17 +244,20 @@ fn ping_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-async fn send_ping_async(url: &str, install_id: &str) -> bool {
-    let Some(client) = ping_client() else {
-        return false;
-    };
-    let body = json!({
-        "install_id": install_id,
+fn ping_payload() -> serde_json::Value {
+    json!({
         "app": "lyon",
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-    });
+    })
+}
+
+async fn send_ping_async(url: &str) -> bool {
+    let Some(client) = ping_client() else {
+        return false;
+    };
+    let body = ping_payload();
     client
         .post(url)
         .header("User-Agent", format!("Lyon/{}", env!("CARGO_PKG_VERSION")))
@@ -453,6 +454,15 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_payload_has_exact_keys_without_install_id() {
+        let payload = ping_payload();
+        let keys: Vec<&str> = payload.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 4);
+        assert!(!keys.contains(&"install_id"));
+        assert!(keys.contains(&"app") && keys.contains(&"version") && keys.contains(&"os") && keys.contains(&"arch"));
+    }
+
+    #[test]
     fn ping_client_never_follows_redirects() {
         let (target, target_hits) = tiny_http_server(|| {
             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
@@ -467,10 +477,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let sent = rt.block_on(send_ping_async(
-            &format!("{source}/ping"),
-            "00000000-0000-4000-8000-000000000000",
-        ));
+        let sent = rt.block_on(send_ping_async(&format!("{source}/ping")));
         assert!(!sent, "a redirect answer is not a successful ping");
         assert_eq!(source_hits.load(Ordering::SeqCst), 1);
         std::thread::sleep(Duration::from_millis(300));

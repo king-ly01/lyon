@@ -18,6 +18,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 httpdate = "1"
 sha2 = "0.10"
+ring = "0.17"
 flate2 = "1"
 tar = "0.4"
 # zip 2 的 deflate 特性还会编译 zopfli，更新器用不到。

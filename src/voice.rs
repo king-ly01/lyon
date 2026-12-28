@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -423,8 +423,9 @@ pub const VOICE_LANGUAGES: &[(&str, &str)] = &[
 
 /// Current `voice.json` schema version. Configs loaded with a lower version
 /// (including legacy files with no `schema_version` field, which deserialize as `0`)
-/// receive one-time v3 defaults (`streaming_subtitles = true`, `polish = true`) while
-/// preserving explicit toggles made after upgrading to v3.
+/// receive one-time v3 defaults (`streaming_subtitles = true`, `polish = false`):
+/// the legacy default-on polish is never treated as informed consent, while
+/// explicit toggles made after upgrading to v3 are preserved.
 pub const VOICE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -460,6 +461,12 @@ pub struct VoiceConfig {
     pub max_duration_secs: u32,
     /// Optional stage-4 fast LLM semantic & code-term polish (with strict anti-fabrication guard).
     pub polish: bool,
+    /// Endpoint identity the user explicitly confirmed for transcript polish/translation.
+    #[serde(default)]
+    pub consent_endpoint: String,
+    /// Model name bound to the confirmed endpoint.
+    #[serde(default)]
+    pub consent_model: String,
     /// False (default) = insert into prompt box for review; True = send immediately after recognition.
     pub autosend: bool,
     /// Local engine selector: "auto" | "native" | "sherpa-onnx". Legacy values
@@ -497,7 +504,9 @@ impl Default for VoiceConfig {
             vad_auto_stop: true,
             vad_silence_ms: 3200,
             max_duration_secs: 60,
-            polish: true,
+            polish: false,
+            consent_endpoint: String::new(),
+            consent_model: String::new(),
             autosend: false,
             local_engine: "native".into(),
             local_model_path: String::new(),
@@ -606,7 +615,9 @@ impl VoiceConfig {
         if self.schema_version < VOICE_SCHEMA_VERSION {
             self.schema_version = VOICE_SCHEMA_VERSION;
             self.streaming_subtitles = true;
-            self.polish = true;
+            self.polish = false;
+            self.consent_endpoint.clear();
+            self.consent_model.clear();
             changed = true;
         }
         changed
@@ -4316,19 +4327,13 @@ async fn try_sherpa_native_stt(
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
     language: Option<&str>,
-    allow_install: bool,
 ) -> Result<(String, String, String)> {
     let model_id = preferred_native_model_id(cfg);
-    let spec = find_native_spec(model_id).unwrap();
-    let (bin, lib, model_dir) = if allow_install {
-        ensure_native_model_installed(model_id).await?
-    } else {
-        let (bin, lib) = sherpa_bin_path()
-            .ok_or("本地原生语音模型未安装：缺少 sherpa-onnx 运行时（录音不会自动下载）")?;
-        let model_dir = native_model_dir(model_id)
-            .ok_or_else(|| format!("本地原生语音模型 {model_id} 未安装（录音不会自动下载）"))?;
-        (bin, lib, model_dir)
-    };
+    let spec = find_native_spec(model_id).ok_or("未知原生语音模型")?;
+    let (bin, lib) = sherpa_bin_path()
+        .ok_or("本地原生语音模型未安装：缺少 sherpa-onnx 运行时（请显式运行 /voice setup）")?;
+    let model_dir = native_model_dir(model_id)
+        .ok_or_else(|| format!("本地原生语音模型 {model_id} 未安装（请显式运行 /voice setup）"))?;
 
     // The recording is private microphone audio: it goes to a fresh file created
     // exclusively (a planted symlink or an old recording is never written through)
@@ -4434,7 +4439,6 @@ async fn try_local_stt(
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
     language: Option<&str>,
-    allow_install: bool,
 ) -> Result<(String, String, String)> {
     let local_engine = cfg.local_engine.trim().to_ascii_lowercase();
     let model_id = preferred_native_model_id(cfg);
@@ -4455,32 +4459,21 @@ async fn try_local_stt(
                     if warm && let Ok(res) = crate::voice_daemon::transcribe_pcm_warm(part, rate, cfg).await {
                         return Ok(res);
                     }
-                    try_sherpa_native_stt(cfg, &encode_wav(part, rate), language, false).await
+                    try_sherpa_native_stt(cfg, &encode_wav(part, rate), language).await
                 }).await;
             }
             if warm && let Ok(res) = crate::voice_daemon::transcribe_pcm_warm(&pcm, rate, cfg).await {
                 return Ok(res);
             }
         }
-        match try_sherpa_native_stt(cfg, audio_bytes, language, false).await {
+        match try_sherpa_native_stt(cfg, audio_bytes, language).await {
             Ok(res) => return Ok(res),
             Err(e) if native_explicit => return Err(e),
             Err(_) => {}
         }
     }
 
-    // 2. Explicit audio files (never microphone capture) may provision a missing native model.
-    //    The legacy local HTTP STT route and `whisper-cli` subprocess were removed:
-    //    microphone audio only ever reaches the bundled native sherpa-onnx runtime.
-    if allow_install && native_mode && !native_ready {
-        match try_sherpa_native_stt(cfg, audio_bytes, language, true).await {
-            Ok(res) => return Ok(res),
-            Err(e) if native_explicit => return Err(e),
-            Err(_) => {}
-        }
-    }
-
-    Err("内置离线语音模型 sensevoice-small（int8）尚未就绪：请运行 `lyon install` 安装内置模型，或在 Lyon 中运行 `/voice` 查看语音状态。".into())
+    Err("内置离线语音模型 sensevoice-small（int8）尚未就绪：请显式运行 `/voice setup` 安装内置模型（不会自动下载）。".into())
 }
 
 /// Stage 4 optional semantic & code-term polish with strict anti-fabrication Diff Guard.
@@ -4800,6 +4793,100 @@ pub fn normalize_cjk_latin(raw: &str) -> String {
 /// active chat model under the strict anti-fabrication guard, with a short
 /// timeout. Returns `None` (so the caller keeps the Layer 1 text) when offline,
 /// unconfigured, slow, or when the model would alter paths/numbers/identifiers.
+pub fn polish_enabled(cfg: &VoiceConfig) -> bool {
+    cfg.polish || !cfg.translate_to.trim().is_empty()
+}
+
+type PolicyWatch = tokio::sync::watch::Sender<u64>;
+
+static POLICY_TX: LazyLock<PolicyWatch> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+fn bump_policy_epoch(tx: &PolicyWatch) -> u64 {
+    tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    *tx.borrow()
+}
+
+fn epoch_of(tx: &PolicyWatch) -> u64 {
+    *tx.borrow()
+}
+
+async fn revoked_at(tx: &PolicyWatch, epoch: u64) {
+    let mut rx = tx.subscribe();
+    loop {
+        if *rx.borrow_and_update() != epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Invalidates every in-flight polish/translation request immediately.
+pub fn revoke_polish_policy() {
+    bump_policy_epoch(&POLICY_TX);
+}
+
+fn policy_epoch() -> u64 {
+    epoch_of(&POLICY_TX)
+}
+
+async fn policy_revoked(epoch: u64) {
+    revoked_at(&POLICY_TX, epoch).await
+}
+
+/// Sanitized endpoint identity: scheme://host[:port], never credentials or path.
+pub fn endpoint_identity(model: &Model) -> String {
+    model
+        .base
+        .host_str()
+        .map(|host| match model.base.port() {
+            Some(port) => format!("{}://{host}:{port}", model.base.scheme()),
+            None => format!("{}://{host}", model.base.scheme()),
+        })
+        .unwrap_or_else(|| "无法解析的地址".to_owned())
+}
+
+/// True only when the user confirmed this exact endpoint and model.
+pub fn consent_matches(cfg: &VoiceConfig, model: &Model) -> bool {
+    !cfg.consent_endpoint.is_empty()
+        && cfg.consent_endpoint == endpoint_identity(model)
+        && cfg.consent_model == model.name
+}
+
+/// Transcript polish/translation may contact a model only with explicit consent
+/// bound to the endpoint and model, and only while polish/translation is enabled.
+pub fn polish_allowed(cfg: &VoiceConfig, model: &Model) -> bool {
+    polish_enabled(cfg) && consent_matches(cfg, model)
+}
+
+/// Sanitized disclosure shown before voice transcription/polish: destination,
+/// model, and exactly what text (never raw audio) leaves the process.
+pub fn privacy_disclosure(cfg: &VoiceConfig, active_model: Option<&Model>) -> String {
+    let wants_remote = polish_enabled(cfg);
+    let transcript = if wants_remote {
+        match active_model {
+            Some(model) => {
+                let state = if consent_matches(cfg, model) {
+                    "已确认"
+                } else {
+                    "未确认：不会发送，运行 /voice consent on 确认"
+                };
+                format!(
+                    "转写文本+工作区词表 -> {} ({}) [{state}]",
+                    endpoint_identity(model),
+                    model.name
+                )
+            }
+            None => "仅本地处理（未配置打磨模型）".to_owned(),
+        }
+    } else {
+        "仅本地处理（未开启精校/翻译，不发送转写文本）".to_owned()
+    };
+    format!("隐私披露：音频仅在本机识别，不上传原始音频；文本用途：{transcript}")
+}
+
 pub async fn polish_clause_async(
     client: &reqwest::Client,
     active_model: &Model,
@@ -4807,14 +4894,38 @@ pub async fn polish_clause_async(
     cfg: &VoiceConfig,
     workspace: Option<&Path>,
 ) -> Option<String> {
-    if !cfg.polish || clause.trim().chars().count() < 2 {
+    polish_clause_async_at(client, active_model, clause, cfg, workspace, policy_epoch()).await
+}
+
+/// Epoch captured when a polish task is queued: if the policy is revoked before
+/// the task starts, it sends nothing even though it has not started yet.
+pub fn current_policy_epoch() -> u64 {
+    policy_epoch()
+}
+
+pub async fn polish_clause_async_at(
+    client: &reqwest::Client,
+    active_model: &Model,
+    clause: &str,
+    cfg: &VoiceConfig,
+    workspace: Option<&Path>,
+    epoch: u64,
+) -> Option<String> {
+    if !polish_allowed(cfg, active_model) || clause.trim().chars().count() < 2 {
         return None;
     }
     let vocab = build_stt_prompt(workspace, cfg);
     let timeout = Duration::from_millis(2_500);
-    match tokio::time::timeout(timeout, polish_transcript(client, active_model, clause, cfg, &vocab)).await {
-        Ok(Some(polished)) => Some(polished),
-        _ => None,
+    tokio::select! {
+        biased;
+        _ = policy_revoked(epoch) => None,
+        result = tokio::time::timeout(
+            timeout,
+            polish_transcript(client, active_model, clause, cfg, &vocab),
+        ) => match result {
+            Ok(Some(polished)) => Some(polished),
+            _ => None,
+        },
     }
 }
 
@@ -5063,6 +5174,31 @@ impl StreamSession {
         if let Some(slot) = self.polish.get_mut(index) {
             *slot = handle;
         }
+    }
+
+    /// Immediately revokes queued/in-flight optional Layer 2 polish requests
+    /// (essential fallback decodes for previously committed audio are kept).
+    #[allow(dead_code)]
+    pub fn cancel_polish(&mut self) {
+        for (index, slot) in self.polish.iter_mut().enumerate() {
+            if !self.fallback_indexes.contains(&index)
+                && let Some(handle) = slot.take()
+            {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Aborts every pending task, including essential streaming fallbacks, when
+    /// the recording or voice privacy policy is cancelled.
+    pub fn abort_all_tasks(&mut self) {
+        for slot in &mut self.polish {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+        self.fallback_indexes.clear();
+        self.fallback_pcm.clear();
     }
 
     /// Layer 2 tasks for the last `handles.len()` clauses, oldest first.
@@ -5328,14 +5464,13 @@ pub async fn transcribe_pcm(
         cfg,
         active_model,
         workspace,
-        false,
     )
     .await
 }
 
 /// Full transcription pipeline from arbitrary audio bytes (`.wav/.mp3/.m4a/.ogg/.flac/.webm`).
-/// Explicit audio files may provision a missing native model; microphone capture goes
-/// through [`transcribe_pcm`], which never downloads during recording.
+/// Transcription never provisions a missing native model implicitly: both explicit
+/// audio files and microphone capture require an explicit `/voice setup` install.
 pub async fn transcribe_audio_bytes(
     audio_bytes: &[u8],
     filename: &str,
@@ -5353,7 +5488,6 @@ pub async fn transcribe_audio_bytes(
         cfg,
         active_model,
         workspace,
-        true,
     )
     .await
 }
@@ -5366,9 +5500,9 @@ async fn transcribe_audio_bytes_inner(
     cfg: &VoiceConfig,
     active_model: Option<&Model>,
     workspace: Option<&Path>,
-    allow_install: bool,
 ) -> Result<TranscriptionResult> {
     let started = Instant::now();
+    let epoch = policy_epoch();
     let _ = (filename, mime, audio_ms);
     let lang_param = iso639_param(&cfg.language);
     let client = reqwest::Client::builder()
@@ -5382,11 +5516,10 @@ async fn transcribe_audio_bytes_inner(
         cfg,
         audio_bytes,
         lang_param.as_deref(),
-        allow_install,
     )
     .await
     .map_err(|e| {
-        format!("语音识别失败（{e}）。请运行 /voice 检查内置 SenseVoice-Small 状态。")
+        format!("语音识别失败（{e}）。请运行 /voice setup 显式安装内置模型，或用 /voice 查看状态。")
     })?;
 
     // Stage 5: hallucination & silence-artifact guard, then Layer 1 (instant, offline).
@@ -5404,7 +5537,7 @@ async fn transcribe_audio_bytes_inner(
         && !cfg.translate_to.trim().eq_ignore_ascii_case("en");
     let (final_text, polished) = if (cfg.polish || translate)
         && let Some(m) = active_model
-        && let Some(improved) = polish_clause_async(&client, m, &clean, cfg, workspace).await
+        && let Some(improved) = polish_clause_async_at(&client, m, &clean, cfg, workspace, epoch).await
     {
         let changed = improved != clean;
         (improved, changed)
@@ -5451,7 +5584,7 @@ pub fn diagnose() -> String {
     let native_state = if sherpa_bin_path().is_some() && native_model_dir(native_id).is_some() {
         format!("已就绪 ({native_id} · 离线可用)")
     } else {
-        format!("未安装（运行 /voice 自动下载内置 {native_id}）")
+        format!("未安装（运行 /voice setup 显式安装内置 {native_id}）")
     };
     let source_state = format!("内置 SenseVoice-Small ({native_id})");
     format!(
@@ -10332,7 +10465,7 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
         assert_eq!(cfg.model, BUILTIN_MODEL_ID);
         assert_eq!(cfg.local_engine, "native");
         assert!(cfg.local_http_url.is_empty());
-        assert!(cfg.polish, "v0 -> v3 one-time migration enables Layer-2 polish");
+        assert!(!cfg.polish, "legacy default-on polish is not informed consent");
         assert!(cfg.streaming_subtitles, "v0 -> v3 one-time migration enables live subtitles");
         assert!(!cfg.normalize_legacy(), "migrated v3 config is stable");
 
@@ -10413,4 +10546,164 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
             assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-delete");
         }
     }
+
+    fn fake_chat_server(
+        delay: std::time::Duration,
+        body_text: Option<&'static str>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(delay);
+                if let Some(text) = body_text {
+                    let body = json!({"choices":[{"message":{"content":text}}]}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn voice_remote_polish_requires_endpoint_bound_consent_and_cancels_on_revoke() {
+        let clause = "帮我修一下 terminal.rs 的 bug";
+        let (base, hits) = fake_chat_server(Duration::ZERO, Some(clause));
+        let model = Model::new(&base, None, "m").unwrap();
+        let client = reqwest::Client::new();
+
+        // Default off / legacy migration is not consent.
+        let default = VoiceConfig::default();
+        assert!(!default.polish);
+        assert!(!polish_allowed(&default, &model));
+        assert_eq!(polish_clause_async(&client, &model, clause, &default, None).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "default config must not contact model");
+
+        let polish_only = VoiceConfig { polish: true, ..Default::default() };
+        assert_eq!(polish_clause_async(&client, &model, clause, &polish_only, None).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "polish without confirmed endpoint must not send");
+
+        let mut consented = VoiceConfig { polish: true, ..Default::default() };
+        consented.consent_endpoint = endpoint_identity(&model);
+        consented.consent_model = model.name.clone();
+        assert!(polish_allowed(&consented, &model));
+        assert!(privacy_disclosure(&consented, Some(&model)).contains("已确认"));
+        assert!(!privacy_disclosure(&polished_unconsented(&consented), Some(&model)).contains("已确认"));
+        let out = polish_clause_async(&client, &model, clause, &consented, None).await;
+        assert_eq!(out.as_deref(), Some(clause));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Endpoint change invalidates the binding.
+        let (other_base, other_hits) = fake_chat_server(Duration::ZERO, Some(clause));
+        let other = Model::new(&other_base, None, "m").unwrap();
+        assert!(!consent_matches(&consented, &other));
+        assert_eq!(polish_clause_async(&client, &other, clause, &consented, None).await, None);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        // Revoke during an in-flight request cancels it immediately.
+        let (slow_base, slow_hits) = fake_chat_server(Duration::from_secs(2), Some(clause));
+        let slow = Model::new(&slow_base, None, "m").unwrap();
+        let mut slow_cfg = VoiceConfig { polish: true, ..Default::default() };
+        slow_cfg.consent_endpoint = endpoint_identity(&slow);
+        slow_cfg.consent_model = slow.name.clone();
+        let task = tokio::spawn({
+            let client = client.clone();
+            let cfg = slow_cfg.clone();
+            async move { polish_clause_async(&client, &slow, clause, &cfg, None).await }
+        });
+        for _ in 0..50 {
+            if slow_hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(slow_hits.load(Ordering::SeqCst) > 0, "request reached endpoint");
+        let start = Instant::now();
+        revoke_polish_policy();
+        assert_eq!(task.await.unwrap(), None);
+        assert!(start.elapsed() < Duration::from_millis(500), "revoke canceled in-flight request");
+
+        // Revoking without any subscriber must still be retained: the next authorized
+        // request captures the new epoch and must succeed instead of being cancelled.
+        revoke_polish_policy();
+        let reauthorized = polish_clause_async(&client, &model, clause, &consented, None).await;
+        assert_eq!(reauthorized.as_deref(), Some(clause), "reauthorized request must not be cancelled");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_retains_revocation_before_subscription() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let epoch = epoch_of(&tx);
+        drop(rx);
+        let next = bump_policy_epoch(&tx);
+        assert_ne!(next, epoch);
+        assert_eq!(epoch_of(&tx), next, "watch value must stay authoritative without receivers");
+        tokio::time::timeout(Duration::from_millis(100), revoked_at(&tx, epoch))
+            .await
+            .expect("revocation before subscription is retained");
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_reauthorization_survives_until_next_revoke() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        bump_policy_epoch(&tx);
+        drop(rx);
+        let current = epoch_of(&tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), revoked_at(&tx, current))
+                .await
+                .is_err(),
+            "a request started after revocation must not be cancelled"
+        );
+        bump_policy_epoch(&tx);
+        tokio::time::timeout(Duration::from_millis(100), revoked_at(&tx, current))
+            .await
+            .expect("only a later revocation cancels the reauthorized request");
+    }
+
+    #[tokio::test]
+    async fn policy_epoch_revoke_cancels_in_flight_wait() {
+        let tx = Arc::new(tokio::sync::watch::channel(0u64).0);
+        let epoch = epoch_of(&tx);
+        let waiter_tx = tx.clone();
+        let mut waiter = tokio::spawn(async move { revoked_at(&waiter_tx, epoch).await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "waiter is in flight before revocation");
+        bump_policy_epoch(&tx);
+        tokio::time::timeout(Duration::from_millis(200), &mut waiter)
+            .await
+            .expect("revocation wakes the in-flight waiter")
+            .unwrap();
+    }
+
+    fn polished_unconsented(cfg: &VoiceConfig) -> VoiceConfig {
+        let mut c = cfg.clone();
+        c.consent_endpoint.clear();
+        c
+    }
+
+    #[tokio::test]
+    async fn streaming_abort_all_tasks_cancels_queued_polish_and_fallback() {
+        let mut session = StreamSession::default();
+        session.committed.push("a".into());
+        let h = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(30)).await; Some("x".to_string()) });
+        session.attach_polish(Some(h));
+        session.abort_all_tasks();
+        assert!(session.polish.iter().all(Option::is_none));
+        assert!(session.fallback_indexes.is_empty());
+    }
+
 }

@@ -1154,6 +1154,21 @@ fn privileges_line(report: &Value) -> String {
 /// What the session really runs with: each approval default and where it comes from, the
 /// sandbox, and the privileges a command will have, each read from what the process can
 /// observe rather than from what a sandbox setting is expected to do.
+fn doctor_turn(chat: &Chat, want_json: bool, busy: bool) -> Result<String> {
+    let session = chat.id.as_deref();
+    let diag = if busy {
+        chat.engine.active_turn_diagnostics(session).or_else(|| chat.engine.last_turn_diagnostics(session))
+    } else {
+        chat.engine.last_turn_diagnostics(session).or_else(|| chat.engine.active_turn_diagnostics(session))
+    }
+    .ok_or_else(|| "尚无回合诊断：请先完成或取消一个回合，再运行 /doctor turn".to_owned())?;
+    if want_json {
+        Ok(serde_json::to_string_pretty(&diag)?)
+    } else {
+        Ok(diag.text())
+    }
+}
+
 fn doctor(chat: &Chat) -> Result<String> {
     let s = &chat.settings;
     let policy = crate::displayed_policy(s.permissions, s.execution);
@@ -1355,7 +1370,8 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
         "/mcps" => mcps(chat, &crate::mcp::path()?, arg),
         "/plugin" | "/plugins" => native_plugins(chat, arg, busy),
         "/workflow" => workflow_command(chat, arg),
-        "/doctor" if !arg.is_empty() => Err("用法：/doctor".into()),
+        "/doctor" if arg == "turn" || arg == "turn --json" => doctor_turn(chat, arg.ends_with("--json"), busy),
+        "/doctor" if !arg.is_empty() => Err("用法：/doctor [turn [--json]]".into()),
         "/doctor" => doctor(chat),
         "/debug" if !arg.is_empty() => Err(crate::t!("用法：/debug").into()),
         "/debug" => Ok(crate::t!(
@@ -1717,11 +1733,11 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
                     if let Some(reason) = crate::sandbox::SandboxPolicy::Off.preflight() {
                         return Err(reason.into());
                     }
-                    chat.engine.prompt_next_shell(true);
+                    chat.engine.prompt_next_shell(chat.id.as_deref().unwrap_or("local"), true);
                     return Ok("下一条 Shell、后台命令或其他非只读工具调用将单独询问。5 仅本次无沙箱运行，Esc 拒绝。".into());
                 }
                 ["once", "cancel"] => {
-                    chat.engine.prompt_next_shell(false);
+                    chat.engine.prompt_next_shell(chat.id.as_deref().unwrap_or("local"), false);
                     return Ok("已取消下一条命令的额外询问".into());
                 }
                 ["global", value @ ("on" | "off")] => {
@@ -2083,6 +2099,79 @@ pub(crate) fn fixture_chat(root: &Path, store: &Path, url: &str) -> Result<(toki
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doctor_turn_reports_states_json_text_and_session_isolation() -> Result<()> {
+        let root = scratch("doctor-turn57")?;
+        let (rt, mut chat) = chat(&root)?;
+        let first = rt.block_on(chat.store.create("first"))?;
+        let second = rt.block_on(chat.store.create("second"))?;
+        chat.id = Some(first.clone());
+        let empty = execute(&mut chat, "/doctor", "turn", false).unwrap_err().to_string();
+        assert!(empty.contains("尚无回合诊断"), "{empty}");
+        assert!(execute(&mut chat, "/doctor", "turn --json", false).is_err());
+        assert!(execute(&mut chat, "/doctor", "other", false).is_err());
+        let entries = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+            let mut found = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() { stack.push(path.clone()); }
+                    found.push(path);
+                }
+            }
+            found.sort();
+            found
+        };
+        let before = entries(&root);
+        let secret_marker = "PRIVATE_BODY_MARKER_doctor_turn_c1";
+        chat.engine.test_publish_turn_diag(
+            &first, "completed", "", "workspace-write", "deny",
+            &[("read_file", true), (secret_marker, false)], 7,
+        );
+        let text = execute(&mut chat, "/doctor", "turn", false)?;
+        assert!(text.contains("state: completed"));
+        assert!(text.contains("tools: 2 (failed 1)"));
+        assert!(text.contains("wait_ms: model 0 · tool 8 · approval 7"));
+        assert!(text.contains("child_processes: unavailable · remediation:"));
+        assert!(!text.contains(secret_marker), "arbitrary tool text must be sanitized");
+        let raw_json = execute(&mut chat, "/doctor", "turn --json", false)?;
+        assert!(!raw_json.contains(secret_marker));
+        let json: Value = serde_json::from_str(&raw_json)?;
+        assert_eq!(json["state"], "completed");
+        assert_eq!(json["tool_calls"], 2);
+        assert_eq!(json["tool_failures"], 1);
+        assert_eq!(json["approval_wait_ms"], 7);
+        assert_eq!(json["sandbox"], "workspace-write");
+        assert_eq!(json["tool_distribution"]["other"], 1);
+        assert!(json.get("session").is_none());
+        assert_eq!(entries(&root), before, "/doctor turn must not create directories or files");
+        chat.id = Some(second.clone());
+        let isolated = execute(&mut chat, "/doctor", "turn", false).unwrap_err().to_string();
+        assert!(isolated.contains("尚无回合诊断"), "session isolation: {isolated}");
+        for (state, reason, want) in [
+            ("stalled", "no_progress", "stalled"),
+            ("cancelled", "cancelled", "cancelled"),
+            ("denied", "denied", "denied"),
+        ] {
+            chat.engine.test_publish_turn_diag(
+                &second, state, reason, "read-only", "deny", &[("shell", false)], 0,
+            );
+            let text = execute(&mut chat, "/doctor", "turn", false)?;
+            assert!(text.contains(&format!("state: {want} · stop_reason: {reason}")), "{text}");
+            let json: Value = serde_json::from_str(&execute(&mut chat, "/doctor", "turn --json", false)?)?;
+            assert_eq!(json["state"], want);
+            assert_eq!(json["stop_reason"], reason);
+            assert_eq!(json["tool_distribution"]["shell"], 1);
+        }
+        // Clearing the first session's diagnostics restores the previous view, never B's.
+        chat.id = Some(first.clone());
+        let first_json: Value = serde_json::from_str(&execute(&mut chat, "/doctor", "turn --json", false)?)?;
+        assert_eq!(first_json["state"], "completed");
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

@@ -413,15 +413,16 @@ struct HostSnapshot {
     status: String,
     queued: usize,
     busy: bool,
-    pending_approval: Option<WireEvent>,
-    /// `(id, question, options, multi)` of a question still waiting for an answer.
-    pending_question: Option<(u64, String, Vec<String>, bool)>,
+    high_water: u64,
+    pending_approval: Option<(u64, WireEvent)>,
+    /// `(id, question, options, multi, seq)` of a question still waiting for an answer.
+    pending_question: Option<(u64, String, Vec<String>, bool, u64)>,
     /// Latest subagent roster of the running turn; replaced in place rather than appended
     /// to the ring so an attaching client replays only the current state.
-    latest_subagents: Option<WireEvent>,
+    latest_subagents: Option<(u64, WireEvent)>,
     /// Latest live task checklist snapshot of the running turn; replayed on attach
     /// even if >256 progress events evicted the ring (PLAN-DOCK-01).
-    latest_tasks: Option<WireEvent>,
+    latest_tasks: Option<(u64, WireEvent)>,
     turn_events: VecDeque<(u64, WireEvent)>,
     /// Redacted journal of every event of the current and recent completed turns,
     /// keyed by task id. Survives `TurnDone` so a late attacher can still replay a
@@ -567,7 +568,6 @@ struct BrokerState {
     tx: broadcast::Sender<(u64, WireEvent)>,
     cmd_tx: mpsc::UnboundedSender<RemoteCommand>,
     snapshot: Mutex<HostSnapshot>,
-    next_seq: AtomicU64,
 }
 
 impl BrokerState {
@@ -645,7 +645,6 @@ impl SessionHost {
             tx,
             cmd_tx,
             snapshot: Mutex::new(HostSnapshot::default()),
-            next_seq: AtomicU64::new(1),
         });
         let router = Router::new()
             .route("/health", get(health_handler))
@@ -712,7 +711,7 @@ impl SessionHost {
         snapshots: &[crate::engine::Snapshot],
         queued: usize,
     ) -> bool {
-        let unchanged = match self.state.snapshot.lock().ok().as_ref().and_then(|s| s.latest_subagents.as_ref()) {
+        let unchanged = match self.state.snapshot.lock().ok().as_ref().and_then(|s| s.latest_subagents.as_ref()).map(|(_, ev)| ev) {
             Some(WireEvent::Subagents { snapshots: prev, queued: q }) => {
                 *q == queued && prev.len() == snapshots.len()
                     && prev.iter().zip(snapshots).all(|(a, b)| {
@@ -749,12 +748,13 @@ impl SessionHost {
     }
 
     fn publish_inner(&self, event: WireEvent, stamp: Option<(String, u64)>) {
-        // Allocation, journal insertion and the snapshot update share one critical
-        // section so a subscriber observes the same order the journal records.
-        let seq = match self.state.snapshot.lock() {
-            Ok(mut snap) => Self::record(&mut snap, &self.state.next_seq, &event, stamp.as_ref()),
-            Err(_) => self.state.next_seq.fetch_add(1, Ordering::Relaxed),
+        // Allocation, journal insertion, snapshot update and broadcast share one critical
+        // section so broadcast order matches sequence order and a subscriber replaying the
+        // snapshot can discard everything <= high_water.
+        let Ok(mut snap) = self.state.snapshot.lock() else {
+            return;
         };
+        let seq = Self::record(&mut snap, &event, stamp.as_ref());
         let _ = self.state.tx.send((seq, event));
     }
 
@@ -777,124 +777,124 @@ impl SessionHost {
         }
     }
 
-    /// Updates the snapshot for `seq`/`event` under the caller's lock. Returns the
+    /// Updates the snapshot for `event` under the caller's lock. Returns the
     /// global sequence the journal saw for this event.
-    fn record(snap: &mut HostSnapshot, next_seq: &AtomicU64, event: &WireEvent, stamp: Option<&(String, u64)>) -> u64 {
-        let seq = next_seq.fetch_add(1, Ordering::Relaxed);
-        {
-            match event {
-                WireEvent::State {
-                    status,
-                    queued,
-                    busy,
-                } => {
-                    snap.status = status.clone();
-                    snap.queued = *queued;
-                    snap.busy = *busy;
-                    // `busy: false` is the idle boundary the host publishes when no turn
-                    // follows; a finished checklist must not replay after it.
-                    if !*busy {
-                        snap.latest_tasks = None;
-                    }
+    fn record(snap: &mut HostSnapshot, event: &WireEvent, stamp: Option<&(String, u64)>) -> u64 {
+        let seq = snap.high_water.saturating_add(1);
+        snap.high_water = seq;
+        match event {
+            WireEvent::State {
+                status,
+                queued,
+                busy,
+            } => {
+                snap.status = status.clone();
+                snap.queued = *queued;
+                snap.busy = *busy;
+                // `busy: false` is the idle boundary the host publishes when no turn
+                // follows; a finished checklist must not replay after it.
+                if !*busy {
+                    snap.latest_tasks = None;
                 }
-                WireEvent::Prompt { text } => {
-                    // A prompt is published when it is enqueued, not when it starts
-                    // (PLAN-DOCK-01). While a turn is running it is a queued follow-up:
-                    // the running turn's checklist and ring stay replayable for a peer
-                    // attaching now, and the prompt is journaled as the head of its own
-                    // task while `current_task` stays on the running turn. An idle host
-                    // is at a real turn boundary, so the new prompt opens a fresh turn.
-                    if !snap.busy {
-                        snap.latest_tasks = None;
-                        snap.turn_events.clear();
-                    }
-                    if snap.turn_events.len() >= RING_LIMIT {
-                        snap.turn_events.pop_front();
-                    }
-                    snap.turn_events.push_back((seq, event.clone()));
-                    // The task id is the publisher's when it stamps the prompt (headless,
-                    // PTY and shared terminals then replay one identical key), else the
-                    // prompt text's own `task_id:` field or its stable hash, which is
-                    // also what `Envelope::begin_for` allocates for the job.
-                    let task_id = stamp.map_or_else(|| task_id_of(text), |(id, _)| id.clone());
-                    if !snap.busy {
-                        snap.current_task = Some(task_id.clone());
-                    }
-                    // The prompt is the task's first event: task_seq 1 unless the
-                    // publishing side already allocated a different sequence.
+            }
+            WireEvent::Prompt { text } => {
+                // A prompt is published when it is enqueued, not when it starts
+                // (PLAN-DOCK-01). While a turn is running it is a queued follow-up:
+                // the running turn's checklist and ring stay replayable for a peer
+                // attaching now, and the prompt is journaled as the head of its own
+                // task while `current_task` stays on the running turn. An idle host
+                // is at a real turn boundary, so the new prompt opens a fresh turn.
+                if !snap.busy {
+                    snap.latest_tasks = None;
+                    snap.turn_events.clear();
+                }
+                if snap.turn_events.len() >= RING_LIMIT {
+                    snap.turn_events.pop_front();
+                }
+                snap.turn_events.push_back((seq, event.clone()));
+                // The task id is the publisher's when it stamps the prompt (headless,
+                // PTY and shared terminals then replay one identical key), else the
+                // prompt text's own `task_id:` field or its stable hash, which is
+                // also what `Envelope::begin_for` allocates for the job.
+                let task_id = stamp.map_or_else(|| task_id_of(text), |(id, _)| id.clone());
+                if !snap.busy {
+                    snap.current_task = Some(task_id.clone());
+                }
+                // The prompt is the task's first event: task_seq 1 unless the
+                // publishing side already allocated a different sequence.
+                let task_seq = snap.next_task_seq(&task_id, stamp.map(|(_, seq)| *seq));
+                snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
+            }
+            WireEvent::Subagents { .. } => {
+                // Track the latest subagent roster separately from the bounded 256-event
+                // turn_events ring so heavy progress traffic cannot evict it before attach.
+                snap.latest_subagents = Some((seq, event.clone()));
+                let task_id = snap.current_task.clone().unwrap_or_default();
+                let task_seq = snap.next_task_seq(&task_id, None);
+                snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
+            }
+            WireEvent::Progress(Event::TasksUpdated { .. }) => {
+                snap.latest_tasks = Some((seq, event.clone()));
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::TurnDone => {
+                snap.busy = false;
+                snap.status.clear();
+                snap.queued = 0;
+                snap.pending_approval = None;
+                snap.pending_question = None;
+                snap.latest_subagents = None;
+                snap.latest_tasks = None;
+                snap.turn_events.clear();
+                if let Some(task_id) = snap.current_task.take() {
                     let task_seq = snap.next_task_seq(&task_id, stamp.map(|(_, seq)| *seq));
                     snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
                 }
-                WireEvent::Subagents { .. } => {
-                    // Track the latest subagent roster separately from the bounded 256-event
-                    // turn_events ring so heavy progress traffic cannot evict it before attach.
-                    snap.latest_subagents = Some(event.clone());
-                    let task_id = snap.current_task.clone().unwrap_or_default();
-                    let task_seq = snap.next_task_seq(&task_id, None);
-                    snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
-                }
-                WireEvent::Progress(Event::TasksUpdated { .. }) => {
-                    snap.latest_tasks = Some(event.clone());
-                }
-                WireEvent::TurnDone => {
-                    snap.busy = false;
-                    snap.status.clear();
-                    snap.queued = 0;
+            }
+            WireEvent::ApprovalRequested { .. } => {
+                snap.pending_approval = Some((seq, event.clone()));
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::ApprovalResolved { id, .. } => {
+                if snap
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|(_, ev)| matches!(ev, WireEvent::ApprovalRequested { id: cur, .. } if cur == id))
+                {
                     snap.pending_approval = None;
-                    snap.pending_question = None;
-                    snap.latest_subagents = None;
-                    snap.latest_tasks = None;
-                    snap.turn_events.clear();
-                    if let Some(task_id) = snap.current_task.take() {
-                        let task_seq = snap.next_task_seq(&task_id, None);
-                        snap.journal_push(JournalEntry::new(task_id, task_seq, seq, event));
-                    }
                 }
-                WireEvent::ApprovalRequested { .. } => {
-                    snap.pending_approval = Some(event.clone());
-                    snap.journal_current(seq, event, stamp);
-                }
-                WireEvent::ApprovalResolved { id, .. } => {
-                    if snap
-                        .pending_approval
-                        .as_ref()
-                        .is_some_and(|ev| matches!(ev, WireEvent::ApprovalRequested { id: cur, .. } if cur == id))
-                    {
-                        snap.pending_approval = None;
-                    }
-                    snap.journal_current(seq, event, stamp);
-                }
-                WireEvent::QuestionRequested {
-                    id,
-                    question,
-                    options,
-                    multi,
-                } => {
-                    snap.pending_question = Some((*id, question.clone(), options.clone(), *multi));
-                    snap.journal_current(seq, event, stamp);
-                }
-                WireEvent::QuestionResolved { id } => {
-                    if snap
-                        .pending_question
-                        .as_ref()
-                        .is_some_and(|(cur, _, _, _)| cur == id)
-                    {
-                        snap.pending_question = None;
-                    }
-                    snap.journal_current(seq, event, stamp);
-                }
-                WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
-                    if snap.turn_events.len() >= RING_LIMIT {
-                        snap.turn_events.pop_front();
-                    }
-                    snap.turn_events.push_back((seq, event.clone()));
-                    snap.journal_current(seq, event, stamp);
-                }
-                WireEvent::HostClosing => {
-                    snap.busy = false;
-                    snap.pending_approval = None;
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::QuestionRequested {
+                id,
+                question,
+                options,
+                multi,
+            } => {
+                snap.pending_question = Some((*id, question.clone(), options.clone(), *multi, seq));
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::QuestionResolved { id } => {
+                if snap
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|(cur, _, _, _, _)| cur == id)
+                {
                     snap.pending_question = None;
                 }
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::Progress(_) | WireEvent::Line { .. } | WireEvent::Error { .. } => {
+                if snap.turn_events.len() >= RING_LIMIT {
+                    snap.turn_events.pop_front();
+                }
+                snap.turn_events.push_back((seq, event.clone()));
+                snap.journal_current(seq, event, stamp);
+            }
+            WireEvent::HostClosing => {
+                snap.busy = false;
+                snap.pending_approval = None;
+                snap.pending_question = None;
             }
         }
         seq
@@ -907,8 +907,7 @@ impl SessionHost {
 
 impl Drop for SessionHost {
     fn drop(&mut self) {
-        let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.state.tx.send((seq, WireEvent::HostClosing));
+        self.publish(WireEvent::HostClosing);
         self.server.abort();
         // Only remove the descriptor if it still belongs to us.
         if let Some((_, existing_token)) = read_descriptor(&self.descriptor, &self.session_id)
@@ -1227,8 +1226,8 @@ async fn events_handler(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let rx = state.tx.subscribe();
-    let replay: Vec<(u64, WireEvent)> = if let Ok(snap) = state.snapshot.lock() {
-        let mut list = Vec::with_capacity(snap.turn_events.len() + 4);
+    let (replay, high_water) = if let Ok(snap) = state.snapshot.lock() {
+        let mut list = Vec::with_capacity(snap.turn_events.len() + 5);
         list.push((
             0,
             WireEvent::State {
@@ -1238,16 +1237,19 @@ async fn events_handler(
             },
         ));
         list.extend(snap.turn_events.iter().cloned());
-        if let Some(event) = &snap.latest_subagents {
+        // Snapshot semantics are replayed with sequence 0: the server already filters live
+        // broadcasts against `high_water`, so the client's monotonic dedupe must not drop a
+        // retained snapshot that was published earlier than the ring's newest frame.
+        if let Some((_, event)) = &snap.latest_subagents {
             list.push((0, event.clone()));
         }
-        if let Some(event) = &snap.latest_tasks {
+        if let Some((_, event)) = &snap.latest_tasks {
             list.push((0, event.clone()));
         }
-        if let Some(event) = &snap.pending_approval {
+        if let Some((_, event)) = &snap.pending_approval {
             list.push((0, event.clone()));
         }
-        if let Some((id, question, options, multi)) = &snap.pending_question {
+        if let Some((id, question, options, multi, _)) = &snap.pending_question {
             list.push((
                 0,
                 WireEvent::QuestionRequested {
@@ -1258,12 +1260,12 @@ async fn events_handler(
                 },
             ));
         }
-        list
+        (list, snap.high_water)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
 
-    let stream = async_stream_events(replay, rx);
+    let stream = async_stream_events(replay, high_water, rx);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -1297,13 +1299,13 @@ async fn replay_handler(
 
 fn async_stream_events(
     replay: Vec<(u64, WireEvent)>,
+    high_water: u64,
     mut rx: broadcast::Receiver<(u64, WireEvent)>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + use<> {
     let (tx, out_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(BROADCAST_CAP);
     tokio::spawn(async move {
-        let mut last_replayed = 0u64;
+        let last_replayed = high_water;
         for (seq, ev) in replay {
-            last_replayed = last_replayed.max(seq);
             let frame = json!({ "seq": seq, "event": ev.to_json() });
             let item = SseEvent::default().data(frame.to_string());
             if tx.try_send(Ok(item)).is_err() {
@@ -1415,7 +1417,25 @@ async fn approve_handler(State(state): State<Arc<BrokerState>>, request: Request
         Some("deny") => Decision::Deny,
         _ => return StatusCode::BAD_REQUEST,
     };
-    let _ = state.cmd_tx.send(RemoteCommand::Approve { id, decision });
+    let claimed = match state.snapshot.lock() {
+        Ok(mut snap) => {
+            let matches = snap
+                .pending_approval
+                .as_ref()
+                .is_some_and(|(_, ev)| matches!(ev, WireEvent::ApprovalRequested { id: cur, .. } if *cur == id));
+            if matches {
+                snap.pending_approval = None;
+            }
+            matches
+        }
+        Err(_) => false,
+    };
+    if !claimed {
+        return StatusCode::CONFLICT;
+    }
+    if state.cmd_tx.send(RemoteCommand::Approve { id, decision }).is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     StatusCode::ACCEPTED
 }
 
@@ -1702,7 +1722,7 @@ mod tests {
         let (tx, rx) = broadcast::channel(2);
         tx.send((1, WireEvent::TurnDone)).unwrap();
         for seq in 2..10 { tx.send((seq, WireEvent::Progress(Event::Delta("x".into())))).unwrap(); }
-        let stream = async_stream_events(Vec::new(), rx);
+        let stream = async_stream_events(Vec::new(), 0, rx);
         tokio::pin!(stream);
         assert!(tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().is_none());
     }
@@ -2943,4 +2963,103 @@ fn steer_wire_event_and_post_route_and_legacy_404_degradation() {
     drop(legacy_client);
     legacy_srv.abort();
     let _ = std::fs::remove_dir_all(&legacy_dir);
+}
+
+#[test]
+fn approval_duplicate_stale_rejected_and_replay_hides_resolved_request() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "lyon-safe02-broker-{}-{}",
+        std::process::id(),
+        now_secs()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let desc = dir.join("sess1.json");
+    let mut host = SessionHost::start_at("sess1", desc.clone(), rt.handle()).unwrap();
+    let mut client_a = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+    host.publish(WireEvent::State { status: "working".into(), queued: 0, busy: true });
+    let aid = host.next_approval_id();
+    host.publish(WireEvent::ApprovalRequested {
+        id: aid,
+        name: "shell".into(),
+        summary: "probe".into(),
+        rule: None,
+        once_only: true,
+        sandbox_choice: SandboxChoice::None,
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_live = false;
+    while std::time::Instant::now() < deadline && !saw_live {
+        while let Some(ev) = client_a.try_recv() {
+            saw_live |= matches!(ev, WireEvent::ApprovalRequested { id, .. } if id == aid);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_live, "client A missed the live approval");
+
+    let mut client_b = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_replay = false;
+    while std::time::Instant::now() < deadline && !saw_replay {
+        while let Some(ev) = client_b.try_recv() {
+            saw_replay |= matches!(ev, WireEvent::ApprovalRequested { id, .. } if id == aid);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_replay, "client B did not replay the pending approval");
+
+    let post = |client: &SessionClient, decision: &str| {
+        rt.block_on(
+            client
+                .client
+                .post(format!("{}/approve", client.base_url))
+                .bearer_auth(&client.token)
+                .json(&json!({"id": aid, "decision": decision}))
+                .send(),
+        )
+        .unwrap()
+        .status()
+    };
+    assert_eq!(post(&client_a, "once"), StatusCode::ACCEPTED);
+    assert_eq!(post(&client_b, "once"), StatusCode::CONFLICT, "duplicate answer");
+    host.publish(WireEvent::ApprovalResolved { id: aid, decision: "once".into() });
+    let mut approvals = 0;
+    while let Some(cmd) = host.try_recv() {
+        if matches!(cmd, RemoteCommand::Approve { id, .. } if id == aid) {
+            approvals += 1;
+        }
+    }
+    assert_eq!(approvals, 1, "duplicate decision reached the host");
+    host.publish(WireEvent::Prompt { text: "after resolution".into() });
+    assert_eq!(post(&client_b, "once"), StatusCode::CONFLICT, "stale id");
+
+    let mut client_c = SessionClient::try_attach_at("sess1", &desc, rt.handle()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut c_events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        while let Some(ev) = client_c.try_recv() {
+            let done = matches!(&ev, WireEvent::Prompt { text } if text == "after resolution");
+            c_events.push(ev);
+            if done {
+                break;
+            }
+        }
+        if c_events.iter().any(|ev| matches!(ev, WireEvent::Prompt { text } if text == "after resolution")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!c_events.iter().any(|ev| matches!(ev, WireEvent::ApprovalRequested { .. })), "{c_events:?}");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
 }
