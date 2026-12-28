@@ -16,5 +16,5 @@ pub use repomap::{
 };
 pub use uri::{
     file_uri_to_path, format_file_uri_str, parse_file_uri_str, path_to_file_uri,
-    resolve_confined_path,
+    read_confined_file_bytes, resolve_confined_path, ConfinedDir,
 };

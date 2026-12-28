@@ -241,7 +241,8 @@ while True:
                     "source": "mock-rustc",
                     "message": "informational note"
                 })
-        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+        ver = td.get("version")
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
     elif method == "textDocument/definition":
         uri = (params.get("textDocument") or {}).get("uri", "")
         send({"jsonrpc": "2.0", "id": req_id, "result": {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 12}}}})
@@ -751,5 +752,148 @@ fn p3_ast_edit_all_ops_utf16_comment_safe_rename_and_confinement() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p3_r2_init_timeout_recovery_exact_version_and_ancestor_symlink_confinement() {
+    let ws = test_root("r2_hardening");
+    let py = std::fs::canonicalize("/usr/bin/python3").unwrap();
+    let marker = ws.join("first_init_done");
+    let script = ws.join("flaky_init_lsp.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, os, sys, time
+MARKER = {marker:?}
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(f"Content-Length: {{len(b)}}\r\n\r\n".encode() + b)
+    sys.stdout.buffer.flush()
+def recv():
+    n = None
+    while True:
+        l = sys.stdin.buffer.readline()
+        if not l: return None
+        s = l.decode().strip()
+        if s == "":
+            if n is not None: break
+            continue
+        if s.lower().startswith("content-length:"):
+            n = int(s.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode())
+while True:
+    m = recv()
+    if m is None: break
+    meth, rid, p = m.get("method"), m.get("id"), m.get("params") or {{}}
+    if meth == "initialize":
+        if not os.path.exists(MARKER):
+            open(MARKER, "w").write("1")
+            time.sleep(2.0)
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"capabilities":{{}}}}}})
+    elif meth in ("textDocument/didOpen", "textDocument/didChange"):
+        td = p.get("textDocument") or {{}}
+        uri = td.get("uri", "")
+        ver = td.get("version")
+        txt = td.get("text", "") if meth == "textDocument/didOpen" else (p.get("contentChanges") or [{{}}])[-1].get("text", "")
+        if "UNVERSIONED_ONLY" in txt:
+            # Publish WITHOUT version field -> must be rejected by strict version correlation!
+            send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":uri,"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":4}}}},"severity":1,"code":"E1","message":"unversioned"}}]}}}})
+        elif "WRONG_VERSION" in txt:
+            # Publish with version+1 mismatch -> must be rejected!
+            send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":uri,"version":ver+1,"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":4}}}},"severity":1,"code":"E2","message":"future version"}}]}}}})
+        else:
+            send({{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":uri,"version":ver,"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":4}}}},"severity":1,"code":"E3","message":"exact version"}}]}}}})
+    elif meth == "shutdown":
+        send({{"jsonrpc":"2.0","id":rid,"result":None}})
+    elif meth == "exit":
+        break
+"#,
+            marker = marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let src = ws.join("app.rs");
+    std::fs::write(&src, "fn ok() {}\n").unwrap();
+
+    let cfg = LspPoolConfig {
+        idle_timeout: Duration::from_secs(60),
+        request_timeout: Duration::from_millis(500),
+        initialize_timeout: Duration::from_millis(200),
+        default_diagnostics_budget_ms: 200,
+        overrides: Default::default(),
+    }
+    .with_override("rust", LspServerSpec::new(py, vec![script.to_string_lossy().into_owned()]));
+    let pool = LspPool::new(cfg);
+
+    // 1. P1 #3: First call times out DURING initialize -> cleanly reaps hung server & returns ok=false
+    let first = pool
+        .post_edit_diagnostics(&ws, &src, "fn ok() {}\n", 150)
+        .await
+        .unwrap();
+    assert!(!first.ok, "hung init must fail within budget");
+    assert_eq!(pool.active_server_count().await, 0);
+
+    // 2. P1 #3: Next query auto-recovers cleanly (not permanently poisoned by failed init!)
+    let second = pool
+        .post_edit_diagnostics(&ws, &src, "fn ok() {}\n", 250)
+        .await
+        .unwrap();
+    assert!(second.ok, "pool must recover cleanly after init timeout: {:?}", second.error);
+    assert_eq!(second.diagnostics.as_ref().unwrap().len(), 1);
+    assert_eq!(second.diagnostics.as_ref().unwrap()[0].message, "exact version");
+
+    // 3. P1 #4: Unversioned and mismatched-version publications MUST be rejected!
+    let unv = pool
+        .post_edit_diagnostics(&ws, &src, "let UNVERSIONED_ONLY = 1;\n", 100)
+        .await
+        .unwrap();
+    assert!(unv.ok);
+    assert!(
+        unv.diagnostics.as_ref().unwrap().is_empty(),
+        "unversioned publishDiagnostics must be rejected"
+    );
+
+    let wrong_v = pool
+        .post_edit_diagnostics(&ws, &src, "let WRONG_VERSION = 1;\n", 100)
+        .await
+        .unwrap();
+    assert!(wrong_v.ok);
+    assert!(
+        wrong_v.diagnostics.as_ref().unwrap().is_empty(),
+        "mismatched-version publishDiagnostics must be rejected"
+    );
+
+    // 4. P1 #1: Ancestor symlink directory MUST be refused by ConfinedDir openat(O_NOFOLLOW|O_DIRECTORY)
+    let outside = test_root("r2_outside_dir");
+    std::fs::write(outside.join("victim.rs"), "fn victim() {}\n").unwrap();
+    let link_dir = ws.join("sub_link");
+    std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+    let sym_edit = AstEditSpec {
+        uri: path_to_file_uri(&link_dir.join("victim.rs")).unwrap(),
+        op: "replace".into(),
+        range: LspRange {
+            start: LspPosition { line: 0, character: 0 },
+            end: LspPosition { line: 0, character: 2 },
+        },
+        new_text: Some("pub fn".into()),
+        new_name: None,
+        node_kind: None,
+        expected_text: None,
+    };
+    assert!(
+        apply_ast_edit(&ws, &sym_edit).is_err(),
+        "ancestor symlink directory must be rejected fail-closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("victim.rs")).unwrap(),
+        "fn victim() {}\n"
+    );
+
+    pool.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&ws);
 }

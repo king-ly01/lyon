@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use lyon_codeintel::{
-    apply_ast_edit, path_to_file_uri, resolve_confined_path, LspPool, LspPoolConfig, LspServerSpec,
+    apply_ast_edit, path_to_file_uri, read_confined_file_bytes, resolve_confined_path, LspPool,
+    LspPoolConfig, LspServerSpec,
     RepoMapEngine, SourceLang, DEFAULT_REPOMAP_TOKEN_BUDGET, MAX_DIAGNOSTICS_BUDGET_MS,
 };
 use lyon_contracts::codeintel::{
@@ -116,8 +117,16 @@ pub async fn post_edit_diagnostics_note(
         None => return None,
     };
 
+    let deadline =
+        std::time::Instant::now() + Duration::from_millis(u64::from(MAX_DIAGNOSTICS_BUDGET_MS));
     let mut lines = Vec::new();
     for ch in changes {
+        let rem_ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            break;
+        }
         let Some(after_bytes) = ch.after.as_deref() else {
             continue;
         };
@@ -129,7 +138,12 @@ pub async fn post_edit_diagnostics_note(
             continue;
         };
         if let Ok(resp) = pool
-            .post_edit_diagnostics(workspace_root, &abs, content, MAX_DIAGNOSTICS_BUDGET_MS)
+            .post_edit_diagnostics(
+                workspace_root,
+                &abs,
+                content,
+                rem_ms.min(MAX_DIAGNOSTICS_BUDGET_MS),
+            )
             .await
         {
             if let Some(diags) = resp.diagnostics {
@@ -202,8 +216,8 @@ pub async fn run_codeintel_tool(
         "ast_edit" => {
             let raw_path = args["path"].as_str().ok_or("ast_edit: missing path")?;
             let op = args["op"].as_str().ok_or("ast_edit: missing op")?;
-            let (abs, uri) = path_to_confined_uri(workspace_root, raw_path)?;
-            let before = std::fs::read(&abs)?;
+            let (before, abs) = read_confined_file_bytes(workspace_root, raw_path, 1024 * 1024)?;
+            let uri = path_to_file_uri(&abs)?;
             let start_line = args["start_line"].as_u64().unwrap_or(0) as u32;
             let start_char = args["start_character"].as_u64().unwrap_or(0) as u32;
             let end_line = args["end_line"].as_u64().unwrap_or(u64::from(start_line)) as u32;
@@ -340,7 +354,8 @@ while True:
         for idx, line in enumerate(txt.splitlines()):
             if "BAD_TYPE" in line:
                 ds.append({"range":{"start":{"line":idx,"character":0},"end":{"line":idx,"character":8}},"severity":1,"code":"E0308","source":"mock","message":"BAD_TYPE detected"})
-        send({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":ds}})
+        ver = td.get("version")
+        send({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"version":ver,"diagnostics":ds}})
     elif meth == "textDocument/definition":
         uri = (p.get("textDocument") or {}).get("uri","")
         send({"jsonrpc":"2.0","id":rid,"result":{"uri":uri,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":6}}}})

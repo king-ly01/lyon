@@ -18,11 +18,12 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::time::timeout;
 
 use crate::repomap::SourceLang;
-use crate::uri::{path_to_file_uri, resolve_confined_path};
+use crate::uri::{path_to_file_uri, read_confined_file_bytes, resolve_confined_path};
 
 pub const MAX_DIAGNOSTICS_BUDGET_MS: u32 = 300;
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_TOTAL_HEADER_BYTES: usize = 16 * 1024;
 
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -690,9 +691,11 @@ async fn write_lsp_frame(stdin: &mut ChildStdin, payload: &Value) -> io::Result<
 async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
+    let mut total_header_bytes: usize = 0;
     loop {
         let mut line = Vec::new();
-        let n = reader.read_until(b'\n', &mut line).await?;
+        let mut limited = reader.take((MAX_HEADER_LINE_BYTES + 1) as u64);
+        let n = limited.read_until(b'\n', &mut line).await?;
         if n == 0 {
             if !saw_any_header {
                 return Ok(None);
@@ -705,7 +708,14 @@ async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> i
         if line.len() > MAX_HEADER_LINE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "LSP header line exceeds limit",
+                "LSP header line exceeds 8 KiB limit",
+            ));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(n);
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP aggregate headers exceed 16 KiB limit",
             ));
         }
         let s = std::str::from_utf8(&line)
@@ -1018,11 +1028,7 @@ impl LspClient {
             {
                 let map = self.diagnostics.lock().await;
                 if let Some(entry) = map.get(uri) {
-                    let version_ok = entry
-                        .version
-                        .map(|v| v >= expected_version)
-                        .unwrap_or(true);
-                    if entry.generation > prev_gen && version_ok {
+                    if entry.generation > prev_gen && entry.version == Some(expected_version) {
                         return entry.diagnostics.clone();
                     }
                 }
@@ -1036,13 +1042,8 @@ impl LspClient {
                 break;
             }
         }
-        self.diagnostics
-            .lock()
-            .await
-            .get(uri)
-            .filter(|e| e.version.map(|v| v >= expected_version).unwrap_or(true))
-            .map(|e| e.diagnostics.clone())
-            .unwrap_or_default()
+        // Reject unversioned, older, newer, or stale cached publications when exact revision did not arrive.
+        Vec::new()
     }
 
     async fn graceful_exit(&self) {
@@ -1071,6 +1072,7 @@ struct SlotKey {
 
 struct ServerSlot {
     client: Option<Arc<LspClient>>,
+    initialized: bool,
     child: Option<Child>,
     #[cfg(unix)]
     pgid: AtomicU32,
@@ -1084,6 +1086,7 @@ impl Default for ServerSlot {
     fn default() -> Self {
         Self {
             client: None,
+            initialized: false,
             child: None,
             #[cfg(unix)]
             pgid: AtomicU32::new(0),
@@ -1120,6 +1123,7 @@ impl ServerSlot {
     }
 
     async fn cleanup(&mut self) -> io::Result<()> {
+        self.initialized = false;
         if let Some(client) = self.client.take() {
             client.graceful_exit().await;
         }
@@ -1216,7 +1220,7 @@ impl LspPool {
         let mut active = 0usize;
         for slot in slots {
             let guard = slot.lock().await;
-            if guard.client.as_ref().is_some_and(|c| !c.is_closed()) {
+            if guard.initialized && guard.client.as_ref().is_some_and(|c| !c.is_closed()) {
                 active += 1;
             }
         }
@@ -1274,6 +1278,7 @@ impl LspPool {
         &self,
         workspace_root: &Path,
         lang: SourceLang,
+        init_budget_override: Option<Duration>,
     ) -> io::Result<Arc<LspClient>> {
         let canon_root = std::fs::canonicalize(workspace_root)?;
         let key = SlotKey {
@@ -1288,18 +1293,23 @@ impl LspPool {
         };
 
         let mut slot = slot_arc.lock().await;
-        if let Some(client) = slot.client.as_ref().cloned() {
-            if !client.is_closed() {
-                slot.last_used = Instant::now();
-                return Ok(client);
+        if slot.initialized {
+            if let Some(client) = slot.client.as_ref().cloned() {
+                if !client.is_closed() {
+                    slot.last_used = Instant::now();
+                    return Ok(client);
+                }
             }
-            // Server died/crashed -> clean up before allowing fresh restart!
+        }
+        // Automatically complete cleanup for any crashed, cancelled-init, or pending-cleanup slot
+        // before permitting a fresh spawn (still failing closed if cleanup itself cannot reap).
+        if slot.client.is_some() || slot.has_unreaped_process() {
             slot.cleanup().await?;
         }
         if slot.has_unreaped_process() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "LSP server slot has unreaped process; retry shutdown() before respawning",
+                "LSP server slot still has unreaped process after cleanup",
             ));
         }
 
@@ -1398,6 +1408,15 @@ impl LspPool {
         self.spawn_count.fetch_add(1, Ordering::AcqRel);
 
         let client = LspClient::start(stdin, stdout);
+        // Register client with `initialized = false` BEFORE awaiting so even an external future
+        // cancellation leaves cleanup fully equipped to abort reader + reap child on next entry.
+        slot.client = Some(Arc::clone(&client));
+        slot.initialized = false;
+
+        let init_budget = init_budget_override
+            .map(|b| b.min(self.config.initialize_timeout))
+            .unwrap_or(self.config.initialize_timeout);
+        let init_deadline = Instant::now() + init_budget;
         let root_uri = path_to_file_uri(&canon_root)?;
         let init_params = json!({
             "processId": std::process::id(),
@@ -1417,29 +1436,35 @@ impl LspPool {
         });
 
         match client
-            .request("initialize", init_params, self.config.initialize_timeout)
+            .request(
+                "initialize",
+                init_params,
+                init_deadline.saturating_duration_since(Instant::now()),
+            )
             .await
         {
             Ok(_) => {
-                if let Err(e) = client
-                    .notify_timeout("initialized", json!({}), self.config.initialize_timeout)
-                    .await
-                {
-                    slot.client = Some(client);
+                let rem = init_deadline.saturating_duration_since(Instant::now());
+                if let Err(e) = client.notify_timeout("initialized", json!({}), rem).await {
                     if let Err(ce) = slot.cleanup().await {
-                        return Err(io::Error::new(e.kind(), format!("{e}; LSP cleanup failed: {ce}")));
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; LSP cleanup failed: {ce}"),
+                        ));
                     }
                     return Err(e);
                 }
-                slot.client = Some(Arc::clone(&client));
+                slot.initialized = true;
                 slot.last_used = Instant::now();
                 Ok(client)
             }
             Err(e) => {
-                slot.client = Some(client);
                 let cleanup_res = slot.cleanup().await;
                 if let Err(ce) = cleanup_res {
-                    Err(io::Error::new(e.kind(), format!("{e}; LSP cleanup failed: {ce}")))
+                    Err(io::Error::new(
+                        e.kind(),
+                        format!("{e}; LSP cleanup failed: {ce}"),
+                    ))
                 } else {
                     Err(e)
                 }
@@ -1480,15 +1505,27 @@ impl LspPool {
         };
         let canonical_uri = path_to_file_uri(&file_path)?;
 
-        let client = match self.get_or_spawn_client(workspace_root, lang).await {
+        let init_override = if req.action == CodeIntelAction::Diagnostics {
+            Some(Duration::from_millis(u64::from(budget_ms)))
+        } else {
+            None
+        };
+        let client = match self
+            .get_or_spawn_client(workspace_root, lang, init_override)
+            .await
+        {
             Ok(c) => c,
             Err(e) => {
                 return validated_error_response(req.action, started, budget_ms, e.to_string());
             }
         };
 
-        // Ensure current disk content is synchronized with the LSP server.
-        let content = match std::fs::read_to_string(&file_path) {
+        // Ensure current disk content is read via directory-handle confinement (`O_NOFOLLOW`) and synced.
+        let content = match read_confined_file_bytes(workspace_root, &req.location.uri, 2 * 1024 * 1024)
+            .and_then(|(b, _)| {
+                String::from_utf8(b)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8"))
+            }) {
             Ok(s) => s,
             Err(e) => {
                 return validated_error_response(req.action, started, budget_ms, e.to_string());
@@ -1664,22 +1701,17 @@ impl LspPool {
         let total_budget = Duration::from_millis(u64::from(clamped_budget));
         let deadline = started + total_budget;
         let spawn_rem = deadline.saturating_duration_since(Instant::now());
-        let client = match timeout(spawn_rem, self.get_or_spawn_client(workspace_root, lang)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
+        let client = match self
+            .get_or_spawn_client(workspace_root, lang, Some(spawn_rem))
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
                 return validated_error_response(
                     CodeIntelAction::Diagnostics,
                     started,
                     clamped_budget,
                     e.to_string(),
-                );
-            }
-            Err(_) => {
-                return validated_error_response(
-                    CodeIntelAction::Diagnostics,
-                    started,
-                    clamped_budget,
-                    format!("post-edit diagnostics exceeded {clamped_budget}ms budget during LSP startup"),
                 );
             }
         };
@@ -1944,4 +1976,32 @@ fn parse_hover_markdown(v: &Value) -> Option<String> {
         }
     }
     None
+}
+
+
+#[cfg(test)]
+mod r2_hardening_tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn bounded_lsp_header_rejects_oversized_line_and_aggregate_headers() {
+        // 1. Oversized single header line (> 8 KiB) rejected immediately.
+        let huge_line = format!("X-Long: {}\r\nContent-Length: 2\r\n\r\n{{}}", "a".repeat(MAX_HEADER_LINE_BYTES + 256));
+        let mut r1 = BufReader::new(huge_line.as_bytes());
+        let e1 = read_lsp_frame(&mut r1).await.expect_err("oversized header line must fail");
+        assert_eq!(e1.kind(), io::ErrorKind::InvalidData);
+        assert!(e1.to_string().contains("8 KiB"), "{e1}");
+
+        // 2. Oversized aggregate headers (> 16 KiB across many valid lines) rejected immediately.
+        let mut many = String::new();
+        for i in 0..40 {
+            many.push_str(&format!("X-H{i}: {}\r\n", "b".repeat(500)));
+        }
+        many.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut r2 = BufReader::new(many.as_bytes());
+        let e2 = read_lsp_frame(&mut r2).await.expect_err("oversized aggregate headers must fail");
+        assert_eq!(e2.kind(), io::ErrorKind::InvalidData);
+        assert!(e2.to_string().contains("16 KiB"), "{e2}");
+    }
 }

@@ -269,6 +269,445 @@ pub fn resolve_confined_path(workspace_root: &Path, uri_or_path: &str) -> io::Re
     Ok(resolved)
 }
 
+
+
+/// Directory-handle-anchored confinement inside a trusted workspace root.
+/// On Unix, walks every component from the workspace root fd via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// so reads, exclusive temp creation, `fchmod`, and `renameat` are immune to ancestor symlink swaps.
+pub struct ConfinedDir {
+    #[cfg(unix)]
+    fd: std::os::unix::io::OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+    display_dir: PathBuf,
+}
+
+impl ConfinedDir {
+    /// Opens the parent directory of `uri_or_path` strictly inside `workspace_root` using
+    /// per-component `O_NOFOLLOW | O_DIRECTORY` handle traversal on Unix (or reparse-checked
+    /// per-component traversal on Windows). Returns `(parent_dir, file_name, display_path)`.
+    pub fn open_parent_for(
+        workspace_root: &Path,
+        uri_or_path: &str,
+    ) -> io::Result<(Self, String, PathBuf)> {
+        let canon_root = std::fs::canonicalize(workspace_root)?;
+        let raw_path = if uri_or_path.contains("://") {
+            file_uri_to_path(uri_or_path)?
+        } else {
+            let p = PathBuf::from(uri_or_path);
+            if p.is_absolute() {
+                p
+            } else {
+                canon_root.join(p)
+            }
+        };
+
+        for comp in raw_path.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("path traversal '..' rejected: {uri_or_path}"),
+                ));
+            }
+        }
+
+        let rel = raw_path.strip_prefix(&canon_root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "path escapes workspace root {}: {}",
+                    canon_root.display(),
+                    raw_path.display()
+                ),
+            )
+        })?;
+
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(os) => {
+                    let s = os.to_str().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 path component")
+                    })?;
+                    if s.contains('\0') {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "NUL byte forbidden in path component",
+                        ));
+                    }
+                    parts.push(s.to_owned());
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("unsupported path component in confined path: {uri_or_path}"),
+                    ));
+                }
+            }
+        }
+        let file_name = parts.pop().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "confined file path cannot point to workspace root directory itself",
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+            let root_c = CString::new(canon_root.to_string_lossy().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in workspace root")
+            })?;
+            // SAFETY: `root_c` is a valid NUL-terminated path string.
+            let root_raw = unsafe {
+                libc::open(
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if root_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+            let mut cur_display = canon_root.clone();
+
+            for seg in &parts {
+                let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in directory name")
+                })?;
+                // SAFETY: `cur_fd` is an open directory fd; `O_NOFOLLOW | O_DIRECTORY` blocks symlink traversal.
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("symlink directory refused during confined walk: {seg}"),
+                        ));
+                    }
+                    return Err(err);
+                }
+                cur_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                cur_display.push(seg);
+            }
+            let display_path = cur_display.join(&file_name);
+            Ok((
+                Self {
+                    fd: cur_fd,
+                    display_dir: cur_display,
+                },
+                file_name,
+                display_path,
+            ))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut cur = canon_root.clone();
+            for seg in &parts {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("reparse/non-dir component refused: {}", cur.display()),
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("Windows reparse point directory refused: {}", cur.display()),
+                        ));
+                    }
+                }
+            }
+            let display_path = cur.join(&file_name);
+            Ok((
+                Self {
+                    path: cur.clone(),
+                    display_dir: cur,
+                },
+                file_name,
+                display_path,
+            ))
+        }
+    }
+
+    pub fn display_dir(&self) -> &Path {
+        &self.display_dir
+    }
+
+    /// Reads a regular non-symlink file directly relative to this open directory handle.
+    /// Returns `(bytes, unix_mode_bits)`.
+    pub fn read_file_bytes(&self, name: &str, max_bytes: usize) -> io::Result<(Vec<u8>, u32)> {
+        use std::io::Read;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = CString::new(name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in file name")
+            })?;
+            // SAFETY: `self.fd` is an open directory fd; `O_NOFOLLOW` refuses final-component symlinks.
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing symlink file: {name}"),
+                    ));
+                }
+                return Err(err);
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing non-regular file: {name}"),
+                ));
+            }
+            if st.st_size < 0 || (st.st_size as u64) > (max_bytes as u64) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file exceeds {max_bytes}-byte limit: {name}"),
+                ));
+            }
+            let mut buf = Vec::with_capacity(st.st_size as usize);
+            file.by_ref().take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file exceeds {max_bytes}-byte limit: {name}"),
+                ));
+            }
+            Ok((buf, (st.st_mode as u32) & 0o777))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let target = self.path.join(name);
+            let meta = std::fs::symlink_metadata(&target)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-regular file: {}", target.display()),
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing Windows reparse point file: {}", target.display()),
+                    ));
+                }
+            }
+            if meta.len() > max_bytes as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file exceeds {max_bytes}-byte limit: {name}"),
+                ));
+            }
+            let mut f = std::fs::File::open(&target)?;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            f.by_ref().take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+            if buf.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file exceeds {max_bytes}-byte limit: {name}"),
+                ));
+            }
+            Ok((buf, 0o644))
+        }
+    }
+
+    /// Atomically replaces regular file `name` relative to this open directory handle using
+    /// `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `fchmod` + `fsync` + `renameat` on Unix.
+    pub fn atomic_write_file(&self, name: &str, bytes: &[u8], mode: u32, tmp_name: &str) -> io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_name = CString::new(name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in file name")
+            })?;
+            let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in temp name")
+            })?;
+
+            // Verify existing target via `fstatat(..., AT_SYMLINK_NOFOLLOW)` on our open dir fd.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing atomic replace on symlink/non-regular target: {name}"),
+                ));
+            }
+
+            // Create exclusive temp file anchored to `self.fd` with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+            let tmp_raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if tmp_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut tmp_file = unsafe { std::fs::File::from_raw_fd(tmp_raw) };
+
+            let write_res = (|| -> io::Result<()> {
+                tmp_file.write_all(bytes)?;
+                if unsafe { libc::fchmod(tmp_file.as_raw_fd(), (mode & 0o777) as libc::mode_t) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                tmp_file.sync_all()?;
+                Ok(())
+            })();
+            drop(tmp_file);
+            if let Err(e) = write_res {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(e);
+            }
+
+            // Re-verify target non-symlink on open dir fd immediately before `renameat`.
+            let mut post_st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut post_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+                || (post_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("target became symlink/non-regular before renameat: {name}"),
+                ));
+            }
+
+            if unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+            let target = self.path.join(name);
+            let tmp = self.path.join(tmp_name);
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            drop(f);
+            let post_meta = std::fs::symlink_metadata(&target)?;
+            if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "target became symlink/non-regular before replace",
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (post_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "target became Windows reparse point before replace",
+                    ));
+                }
+            }
+            if let Err(e) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Convenience helper reading a workspace-confined file via directory-handle traversal (`O_NOFOLLOW`).
+pub fn read_confined_file_bytes(
+    workspace_root: &Path,
+    uri_or_path: &str,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, PathBuf)> {
+    let (dir, name, display) = ConfinedDir::open_parent_for(workspace_root, uri_or_path)?;
+    let (bytes, _mode) = dir.read_file_bytes(&name, max_bytes)?;
+    Ok((bytes, display))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

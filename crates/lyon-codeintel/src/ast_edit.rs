@@ -1,5 +1,5 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lyon_contracts::codeintel::{AstEditSpec, LspDiagnostic, LspPosition, LspRange};
@@ -7,7 +7,7 @@ use lyon_contracts::validate::codeintel_rules as validate_ci;
 use serde::{Deserialize, Serialize};
 
 use crate::repomap::{strip_comments_and_strings, SourceLang};
-use crate::uri::resolve_confined_path;
+use crate::uri::ConfinedDir;
 
 const MAX_EDIT_FILE_BYTES: usize = 1024 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -117,35 +117,12 @@ pub fn apply_ast_edit(workspace_root: &Path, spec: &AstEditSpec) -> io::Result<(
     validate_ci::ast_edit(spec)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid AstEditSpec: {e}")))?;
 
-    let target_path = resolve_confined_path(workspace_root, &spec.uri)?;
-    let lmeta = std::fs::symlink_metadata(&target_path)?;
-    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing ast_edit on symlink or non-regular file: {}", target_path.display()),
-        ));
-    }
-    if lmeta.len() as usize > MAX_EDIT_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file exceeds 1 MiB ast_edit limit",
-        ));
-    }
-
-    let original = {
-        use std::io::Read;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&target_path)?;
-        let mut buf = String::new();
-        f.read_to_string(&mut buf)?;
-        buf
-    };
+    let (parent_dir, file_name, target_path) =
+        ConfinedDir::open_parent_for(workspace_root, &spec.uri)?;
+    let (raw_bytes, file_mode) = parent_dir.read_file_bytes(&file_name, MAX_EDIT_FILE_BYTES)?;
+    let original = String::from_utf8(raw_bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "ast_edit target is not valid UTF-8")
+    })?;
     let (start, end) = lsp_range_to_byte_span(&original, &spec.range)?;
     let selected = &original[start..end];
 
@@ -230,7 +207,9 @@ pub fn apply_ast_edit(workspace_root: &Path, spec: &AstEditSpec) -> io::Result<(
     }
 
     let syntax_warnings = check_delimiter_balance(&updated, lang);
-    atomic_write_preserving_mode(&target_path, updated.as_bytes())?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".lyon_ast_edit_{}_{}.tmp", std::process::id(), seq);
+    parent_dir.atomic_write_file(&file_name, updated.as_bytes(), file_mode, &tmp_name)?;
 
     let result = AstEditResult {
         uri: spec.uri.clone(),
@@ -317,55 +296,3 @@ fn check_delimiter_balance(src: &str, lang: SourceLang) -> Vec<String> {
     warnings
 }
 
-fn atomic_write_preserving_mode(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    let parent = target.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "target file has no parent directory")
-    })?;
-    let meta = std::fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing atomic replace on symlink target",
-        ));
-    }
-
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".lyon_ast_edit_{}_{}.tmp",
-        std::process::id(),
-        seq
-    );
-    let tmp_path: PathBuf = parent.join(tmp_name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        opts.mode(meta.permissions().mode() & 0o777);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    drop(file);
-
-    // Re-check symlink before rename and persist atomically.
-    let post_meta = std::fs::symlink_metadata(target)?;
-    if post_meta.file_type().is_symlink() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "target became symlink before atomic rename",
-        ));
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
-}
