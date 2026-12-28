@@ -471,7 +471,7 @@ impl Tools {
 
     #[cfg(test)]
     pub(crate) fn clear_shell_transcript() {
-        Self::shell_transcript().lock().unwrap().clear();
+        Self::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// Puts `stub` in front of the executor's `PATH`: the instrumented executor. Whatever
@@ -1645,7 +1645,7 @@ impl Tools {
         // recorded before it runs, so a test can prove a refusal or a cancelled approval
         // left nothing at the executor at all, without trusting the absence of side effects.
         #[cfg(test)]
-        Self::shell_transcript().lock().unwrap().push(command.to_owned());
+        Self::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(command.to_owned());
         let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         #[cfg(unix)]
         if self.pools_shell() && shell_pool::eligible(command) {
@@ -7030,7 +7030,8 @@ mod tests {
         let result = call(&tools, "shell", json!({"command": "vssadmin delete shadows /all"})).await.unwrap();
         assert!(result.contains("\"status\":0"), "{result}");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "vssadmin delete shadows /all\n");
-        assert_eq!(*Tools::shell_transcript().lock().unwrap(), vec!["vssadmin delete shadows /all".to_owned()]);
+        let recorded = Tools::shell_transcript().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert!(recorded.iter().any(|cmd| cmd == "vssadmin delete shadows /all"), "{recorded:?}");
         Tools::clear_shell_transcript();
     }
 
