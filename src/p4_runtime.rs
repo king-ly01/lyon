@@ -105,9 +105,12 @@ pub async fn shutdown_p4_runtime_async() {
 /// Shuts down a `LocalActorPool` safely from synchronous exit paths (`Drop` / `fn main`).
 /// For async / current-thread Tokio callers, call `shutdown_p4_runtime_async().await` directly.
 fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
+    const SYNC_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(pool.shutdown()));
+            tokio::task::block_in_place(|| {
+                let _ = h.block_on(tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()));
+            });
         }
         Ok(h) => {
             // Inside a current-thread Tokio runtime: schedule shutdown directly on the owning
@@ -121,7 +124,7 @@ fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
                 .enable_all()
                 .build()
             {
-                rt.block_on(pool.shutdown());
+                let _ = rt.block_on(tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()));
             }
         }
     }

@@ -1315,3 +1315,56 @@ async fn p4_r4_actor_pool_concurrent_shutdown_barrier_waits_for_full_drain() {
         }
     );
 }
+
+
+#[test]
+fn p4_r5_cross_ws_check_before_empty_messages_and_pure_prefix_truncation_sync() {
+    let base = test_dir("r5_tiny_fixes");
+    let ws = base.join("ws");
+    let state = base.join("state");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("x.txt"), "hello\n").unwrap();
+
+    let cas = CasStore::open_for_workspace(state.join("cas"), &ws).unwrap();
+    let ws_id = lyon_memory::workspace_id_for_root(&ws).unwrap();
+    let snap = cas.capture_snapshot(&ws, None).unwrap();
+
+    // Standalone DAG DB with NO legacy `messages` table (`has_messages == 0`)
+    let dag = DagSessionStore::open(&state.join("no_legacy_msgs.db")).unwrap();
+    let _ = dag.ensure_session_for_workspace("s_r5", &ws_id, &snap.snapshot_ref).unwrap();
+
+    // #1: Calling migrate with wrong workspace_id MUST fail closed BEFORE `has_messages == 0` early return!
+    assert_eq!(
+        dag.migrate_legacy_linear_session_for_workspace(
+            "s_r5",
+            Some("0000111122223333"),
+            &snap.snapshot_ref,
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    // #2+#9: Pure-prefix truncation in `sync_external_messages` updates head_node & current_node!
+    let m1 = json!({"role": "user", "content": "msg1"});
+    let m2 = json!({"role": "assistant", "content": "msg2"});
+    let m3 = json!({"role": "user", "content": "msg3"});
+    assert_eq!(
+        dag.sync_external_messages("s_r5", &ws_id, &snap.snapshot_ref, &[m1.clone(), m2.clone(), m3], None)
+            .unwrap(),
+        3
+    );
+    assert_eq!(dag.active_lineage_raw_messages("s_r5").unwrap().len(), 3);
+    let node_at_2 = dag.active_lineage("s_r5").unwrap()[2].node_id.clone();
+
+    // Truncate external linear store to pure prefix [m1, m2]
+    assert_eq!(
+        dag.sync_external_messages("s_r5", &ws_id, &snap.snapshot_ref, &[m1, m2], None)
+            .unwrap(),
+        0
+    );
+    assert_eq!(dag.branch_head("s_r5", "b_main").unwrap(), node_at_2);
+    assert_eq!(dag.active_lineage_raw_messages("s_r5").unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -220,21 +220,24 @@ impl DagSessionStore {
                 |r| r.get(0),
             )
             .map_err(sql_err)?;
-        if has_messages == 0 {
-            tx.commit().map_err(sql_err)?;
-            return Ok(0);
-        }
+        let has_sessions: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
 
-        // Derive & validate expected workspace_id FIRST, BEFORE any early return!
-        let derived_ws: String = if let Some(w) = explicit_workspace_id {
+        // Derive & validate expected workspace_id AND check existing session ownership BEFORE ANY early return (even has_messages == 0)!
+        let derived_ws: Option<String> = if let Some(w) = explicit_workspace_id {
             if w.trim().is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "explicit workspace_id must be non-empty",
                 ));
             }
-            w.to_owned()
-        } else {
+            Some(w.to_owned())
+        } else if has_sessions > 0 {
             let cwd_opt: Option<String> = tx
                 .query_row(
                     "SELECT cwd FROM sessions WHERE id = ?1",
@@ -245,15 +248,12 @@ impl DagSessionStore {
                 .map_err(sql_err)?;
             match cwd_opt {
                 Some(cwd_s) if !cwd_s.trim().is_empty() => {
-                    workspace_id_for_root(Path::new(&cwd_s))?
+                    Some(workspace_id_for_root(Path::new(&cwd_s))?)
                 }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "cannot migrate legacy session without verifiable workspace_id or sessions.cwd",
-                    ));
-                }
+                _ => None,
             }
+        } else {
+            None
         };
 
         let existing_state: Option<(String, i64)> = tx
@@ -265,12 +265,20 @@ impl DagSessionStore {
             .optional()
             .map_err(sql_err)?;
         if let Some((bound_ws, already)) = existing_state {
-            if bound_ws.trim().is_empty() || bound_ws != derived_ws {
+            let expected_ws = derived_ws.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cannot verify workspace ownership for existing session {session_id}"
+                    ),
+                )
+            })?;
+            if bound_ws.trim().is_empty() || bound_ws != expected_ws {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
                         "cross-workspace migration refused: session {session_id} bound to {:?}, requested {:?}",
-                        bound_ws, derived_ws
+                        bound_ws, expected_ws
                     ),
                 ));
             }
@@ -286,6 +294,18 @@ impl DagSessionStore {
                 return Ok(existing_count as usize);
             }
         }
+
+        if has_messages == 0 {
+            tx.commit().map_err(sql_err)?;
+            return Ok(0);
+        }
+
+        let derived_ws = derived_ws.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot migrate legacy session without verifiable workspace_id or sessions.cwd",
+            )
+        })?;
 
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx
@@ -437,6 +457,45 @@ impl DagSessionStore {
                 .get(common_prefix)
                 .map(|n| n.node_id.clone());
             if let Some(anchor) = anchor_node {
+                // Pure-prefix truncation (messages[common_prefix..] is empty): move active branch head
+                // & current_node directly back to `anchor` and sync active_tasks_json atomically!
+                if messages.len() == common_prefix {
+                    let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(sql_err)?;
+                    let active_branch: String = tx
+                        .query_row(
+                            "SELECT active_branch FROM dag_session_state WHERE session_id = ?1",
+                            [session_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(sql_err)?;
+                    let anchor_tasks: String = if let Some(tj) = tasks_json {
+                        tj.to_owned()
+                    } else {
+                        tx.query_row(
+                            "SELECT tasks_json FROM dag_nodes WHERE session_id = ?1 AND node_id = ?2",
+                            params![session_id, &anchor],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(sql_err)?
+                        .unwrap_or_else(|| "[]".into())
+                    };
+                    tx.execute(
+                        "UPDATE dag_branches SET head_node = ?3 WHERE session_id = ?1 AND branch_id = ?2",
+                        params![session_id, active_branch, &anchor],
+                    )
+                    .map_err(sql_err)?;
+                    tx.execute(
+                        "UPDATE dag_session_state SET current_node = ?2, active_tasks_json = ?3 WHERE session_id = ?1",
+                        params![session_id, &anchor, anchor_tasks],
+                    )
+                    .map_err(sql_err)?;
+                    tx.commit().map_err(sql_err)?;
+                    return Ok(0);
+                }
                 let mut appended = 0usize;
                 let mut parent = Some(anchor);
                 let mut running_tasks = tasks_json.map(str::to_owned).unwrap_or_else(|| "[]".into());

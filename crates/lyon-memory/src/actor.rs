@@ -481,12 +481,19 @@ impl LocalActorPool {
             }
         };
         if is_leader {
+            // Pass 1: signal CP1 cancel + abort on EVERY live actor immediately so none wait
+            // behind another handle's await.
+            let mut handles = Vec::with_capacity(drained.len());
             for actor in drained {
                 actor.steering.request_cancel();
                 if let Some(h) = actor.handle {
                     h.abort();
-                    let _ = h.await;
+                    handles.push(h);
                 }
+            }
+            // Pass 2: await every aborted handle to completion, then release barrier.
+            for h in handles {
+                let _ = h.await;
             }
             let _ = self.shutdown_tx.send(true);
         } else {
