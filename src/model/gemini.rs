@@ -582,7 +582,7 @@ impl<'a> State<'a> {
         self.usage.merge(usage, ["promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "cachedContentTokenCount", "totalTokenCount"]);
     }
 
-    fn usage(&self) -> super::Usage {
+    pub(super) fn usage(&self) -> super::Usage {
         let [prompt, output, reasoning, cached, total] = self.usage.values();
         super::Usage { prompt, completion: output.saturating_add(reasoning), total, cached, reasoning }
     }

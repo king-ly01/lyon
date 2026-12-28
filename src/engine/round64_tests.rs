@@ -1,3 +1,4 @@
+use crate::scheduler::Gate;
 fn r64_tools(request: &Request) -> Vec<String> {
     request.body["tools"]
         .as_array()
@@ -45,6 +46,59 @@ fn r64_interactive_engine(fixture: &Fixture, root: &std::path::Path, tx: mpsc::S
 /// `global_auto` reads `~/.config/lyon-rust/auto-approve` at every authorization; a developer
 /// machine with it `on` would turn each `Ask` into a silent grant. Rerun the test in a
 /// child process whose config root is the fixture, as the `global_auto` tests do.
+
+fn r64_spawn_crash_worker(
+    fixture: &Fixture,
+    root: &std::path::Path,
+    session: &str,
+    mode: &str,
+    prompt: &str,
+) -> Result<std::process::Child> {
+    let db = fixture.root.join("sessions.sqlite");
+    Ok(std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "engine::tests::m01_child_crash_worker"])
+        .env("LYON_M01_BASE", &fixture.base)
+        .env("LYON_M01_DB", &db)
+        .env("LYON_M01_ROOT", root)
+        .env("LYON_M01_SESSION", session)
+        .env("LYON_M01_MODE", mode)
+        .env("LYON_M01_PROMPT", prompt)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?)
+}
+
+#[tokio::test]
+async fn m01_child_crash_worker() {
+    let Ok(base) = std::env::var("LYON_M01_BASE") else { return };
+    let db = std::path::PathBuf::from(std::env::var("LYON_M01_DB").unwrap());
+    let root = std::path::PathBuf::from(std::env::var("LYON_M01_ROOT").unwrap());
+    let session = std::env::var("LYON_M01_SESSION").unwrap();
+    let mode = std::env::var("LYON_M01_MODE").unwrap();
+    let prompt = std::env::var("LYON_M01_PROMPT").unwrap();
+    let model = crate::model::Model::new(&base, None, "test").unwrap();
+    let store = Store::open(&db).unwrap();
+    let (write, shell) = match mode.as_str() {
+        "edit" => (true, false),
+        "wal" => (false, true),
+        _ => (false, false),
+    };
+    let engine = Engine::new(model, store, Some(Tools::new(&root, write, shell).unwrap()), 2)
+        .unwrap()
+        .configured(0, 2)
+        .scheduled(crate::scheduler::Policy { requests: 2, tasks: 2, ..crate::scheduler::Policy::default() })
+        .cancellable_job()
+        .with_permissions(Permissions {
+            read: Level::Allow,
+            write: if write { Level::Allow } else { Level::Deny },
+            shell: if shell { Level::Allow } else { Level::Deny },
+            sandbox: crate::sandbox::SandboxPolicy::Off,
+            ..Permissions::default()
+        });
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let _ = engine.answer(&session, &prompt, tx).await;
+}
+
 async fn r64_isolated(test: &str) -> Option<Fixture> {
     let fixture = Fixture::new();
     if std::env::var_os("LYON_TEST_GLOBAL_AUTO").is_none() {
@@ -1252,6 +1306,420 @@ async fn run_06_hard_budget_enforced() -> Result<()> {
     Ok(())
 }
 
+/// M01: real edit_file + view_image + reopen twice preserve exact bytes and no image payload.
+#[tokio::test]
+async fn m01_edit_vision_budget_recovery() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::m01_edit_vision_budget_recovery").await else { return Ok(()) };
+    let root = fixture.root.to_path_buf();
+    let target = root.join("note.txt");
+    std::fs::write(&target, "alpha\n")?;
+    // Complete 1x1 PNG (signature, IHDR, IDAT, IEND).
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let png_bytes = crate::browser::base64_decode(png).unwrap();
+    std::fs::write(root.join("pixel.png"), &png_bytes)?;
+    let engine = r64_parent_engine(&fixture, &root, true, false)?;
+    let id = fixture.store.create("m01").await?;
+    let task = start(&engine, &id, "edit once then inspect image");
+    fixture.request().await.answer(call_as(
+        "e1", "edit_file", json!({"path":"note.txt","target":"alpha","replacement":"beta"}),
+    ));
+    let seen = fixture.request().await;
+    assert_eq!(std::fs::read_to_string(&target)?, "beta\n", "exactly one physical edit");
+    assert!(seen.body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool"), "edit result is in the transcript");
+    seen.answer(call_as("v1", "view_image", json!({"path":"pixel.png"})));
+    let after_vision = fixture.request().await;
+    assert!(after_vision.body.to_string().contains(png), "view_image sends the base64 image to the model");
+    after_vision.answer(answer("done"));
+    task.await.unwrap()?;
+    assert_eq!(std::fs::read_to_string(&target)?, "beta\n", "vision and recovery never re-edit");
+    let db = root.join("sessions.sqlite");
+    let first = Store::open(&db)?.load(&id).await?;
+    let second = Store::open(&db)?.load(&id).await?;
+    assert_eq!(first, second, "reopen twice yields stable recovery records");
+    let users: Vec<_> = first.iter().filter(|m| m["role"] == "user").collect();
+    assert_eq!(users.len(), 1, "one logical user turn");
+    let serialized = serde_json::to_vec(&first)?;
+    assert!(!serialized.windows(png.len()).any(|w| w == png.as_bytes()), "persisted transcript omits the data URL/base64 payload");
+    assert!(!serialized.windows(10).any(|w| w == b"data:image"), "persisted transcript contains no image data URL");
+    assert!(!String::from_utf8_lossy(&serialized).contains("base64,"), "persisted transcript contains no base64 payload");
+    let mut ids = std::collections::HashSet::new();
+    for message in &first {
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            assert!(ids.insert(call["id"].as_str().unwrap().to_owned()), "unique tool call ids");
+        }
+        if let Some(id) = message["tool_call_id"].as_str() { ids.remove(id); }
+    }
+    assert!(ids.is_empty(), "every tool call has a unique paired result");
+    r64_assert_settled(&engine);
+
+    // Concurrent reads in one assistant step stay paired and never persist image payloads.
+    let reads = fixture.store.create("m01-reads").await?;
+    let reads_engine = engine.clone().cancellable_job();
+    let pending = start(&reads_engine, &reads, "inspect the image twice concurrently");
+    let call = |id: &str| json!({"id":id,"type":"function","function":{"name":"view_image","arguments":json!({"path":"pixel.png"}).to_string()}});
+    fixture.request().await.answer(json!({
+        "role":"assistant","content":null,"tool_calls":[call("v1"),call("v2")]
+    }));
+    let after_reads = fixture.request().await;
+    let results: Vec<_> = after_reads.body["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "tool" && ["v1", "v2"].contains(&m["tool_call_id"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(results.len(), 2, "both concurrent view_image calls returned");
+    after_reads.answer(answer("done"));
+    pending.await.unwrap()?;
+    let stored = Store::open(&db)?.load(&reads).await?;
+    let stored_text = serde_json::to_string(&stored)?;
+    assert!(!stored_text.as_bytes().windows(png.len()).any(|w| w == png.as_bytes()));
+    assert!(!stored_text.contains("data:image"));
+    assert!(!stored_text.contains("base64,"));
+    assert_eq!(std::fs::read_to_string(&target)?, "beta\n");
+    r64_assert_settled(&engine);
+
+    // Restrictive token budget refuses before any request is dispatched or file touched.
+    let light = r64_parent_engine(&fixture, &root, true, false)?
+        .scheduled(crate::scheduler::Policy { tokens: 1, ..crate::scheduler::Policy::default() });
+    let limited = fixture.store.create("m01-light").await?;
+    let task = start(&light, &limited, "edit with one token");
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("token_limit reached"), "token refusal: {err}");
+    let budget = fixture.store.load_turn_budget(&limited)?.expect("budget row persisted");
+    assert_eq!((budget.state.as_str(), budget.requests, budget.tokens), ("refunded", 0, 0));
+    assert_eq!(std::fs::read_to_string(&target)?, "beta\n", "refused turn made no edit");
+
+    // Cancellation before the model answers persists a refunded terminal budget.
+    let cancel_engine = r64_parent_engine(&fixture, &root, true, false)?;
+    let cancelled = fixture.store.create("m01-cancel").await?;
+    let pending = start(&cancel_engine, &cancelled, "cancel while waiting");
+    let held = fixture.request().await;
+    assert!(cancel_engine.try_cancel());
+    drop(held);
+    assert!(pending.await.unwrap().is_err(), "cancelled turn reports an error");
+    let budget = fixture.store.load_turn_budget(&cancelled)?.expect("cancelled budget row");
+    assert_eq!((budget.state.as_str(), budget.in_flight), ("refunded", 0));
+    assert_eq!(std::fs::read_to_string(&target)?, "beta\n");
+
+    // Real child-process crash after a tool-result checkpoint: the SQLite turn budget
+    // stays active and resume refuses without re-running the committed edit.
+    let resumed_engine = r64_parent_engine(&fixture, &root, true, false)?
+        .scheduled(crate::scheduler::Policy { requests: 2, ..crate::scheduler::Policy::default() });
+    let resumed = fixture.store.create("m01-resume").await?;
+    std::fs::write(&target, "crash-source\n")?;
+    let mut child = r64_spawn_crash_worker(&fixture, &root, &resumed, "edit", "write once then crash")?;
+    fixture.request().await.answer(call_as("w1", "write_file", json!({"path":"note.txt","content":"crash-write\n"})));
+    let checkpointed = fixture.request().await;
+    assert_eq!(std::fs::read_to_string(&target)?, "crash-write\n");
+    child.kill()?;
+    let _ = child.wait()?;
+    drop(checkpointed);
+    let crashed = Store::open(&db)?.load_turn_budget(&resumed)?.expect("crashed turn budget row");
+    assert_eq!((crashed.state.as_str(), crashed.requests, crashed.request_limit), ("dispatched", 2, 2));
+    assert!(crashed.in_flight > 0, "in-flight dispatch survived the crash");
+    let task = start(&resumed_engine, &resumed, "resume after real crash");
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("request_limit reached"), "restored count enforces the limit: {err}");
+    assert_eq!(std::fs::read_to_string(&target)?, "crash-write\n", "committed edit is not re-applied");
+    let budget = fixture.store.load_turn_budget(&resumed)?.expect("resumed budget row");
+    assert_eq!((budget.state.as_str(), budget.requests, budget.in_flight, budget.request_limit), ("refunded", 2, 0, 2));
+
+    // Unknown budget versions are refused rather than misread.
+    let future = fixture.store.create("m01-version").await?;
+    assert!(fixture.store.save_turn_budget(&future, 2, "reserved", 0, 0, 0, 2, 0).is_err());
+    fixture.store.save_turn_budget(&future, 1, "reserved", 0, 0, 0, 2, 0)?;
+    rusqlite::Connection::open(&db)?.execute("UPDATE turn_budget SET version=2 WHERE session_id=?1", [&future])?;
+    let future_engine = r64_parent_engine(&fixture, &root, true, false)?;
+    let err = start(&future_engine, &future, "future version").await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("unsupported turn budget version"), "{err}");
+    assert_eq!(fixture.store.load_turn_budget(&future)?.unwrap().version, 2);
+
+    // A child killed while a real shell tool is running leaves a pending WAL row;
+    // reopening reconciles it into one stable note and clears it.
+    let wal_id = fixture.store.create("m01-wal").await?;
+    let mut child = r64_spawn_crash_worker(&fixture, &root, &wal_id, "wal", "run a long shell command")?;
+    fixture.request().await.answer(call_as("s1", "shell", json!({"command":"sleep 30"})));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !fixture.store.has_pending_tools(&wal_id).await? {
+        assert!(std::time::Instant::now() < deadline, "tool WAL row never appeared");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.kill()?;
+    let _ = child.wait()?;
+    let recovered = Store::open(&db)?.load(&wal_id).await?;
+    assert!(!fixture.store.has_pending_tools(&wal_id).await?, "reconciled WAL is cleared");
+    let text = serde_json::to_string(&recovered)?;
+    assert!(text.contains("running"), "uncertain tool is reported: {text}");
+    let again = Store::open(&db)?.load(&wal_id).await?;
+    assert_eq!(recovered, again, "WAL reconciliation is idempotent across restarts");
+    Ok(())
+}
+
+/// M02: planner -> concurrent executors -> independent reviewer with shared budgets.
+#[tokio::test]
+async fn m02_role_failover_shared_budget_recovery() -> Result<()> {
+    let Some(mut fixture) = r64_isolated("engine::tests::m02_role_failover_shared_budget_recovery").await else { return Ok(()) };
+    let root = fixture.root.to_path_buf();
+    let config_dir = crate::profiles::config_path()?.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&config_dir)?;
+    let profiles = json!({
+        "default":"main",
+        "profiles":{
+            "main":{
+                "api":"chat","base_url":fixture.base,"model":"main-model",
+                "key_env":"M02_MAIN_KEY","no_proxy":true,
+                "role_fallbacks":{"explore":["alt-model"],"core":["alt-model"],"audit":["alt-model"]}
+            },
+            "alt":{
+                "api":"chat","base_url":fixture.base,"model":"alt-model",
+                "key_env":"M02_ALT_KEY","no_proxy":true
+            },
+            "review":{
+                "api":"chat","base_url":fixture.base,"model":"review-model",
+                "key_env":"M02_REVIEW_KEY","no_proxy":true
+            }
+        }
+    });
+    std::fs::write(config_dir.join("profiles.json"), profiles.to_string())?;
+    std::fs::write(config_dir.join("agent-routing.json"), r#"{"audit":"review"}"#)?;
+    // This child process is isolated to this one test.
+    unsafe {
+        std::env::set_var("M02_MAIN_KEY", "m02-main-secret");
+        std::env::set_var("M02_ALT_KEY", "m02-alt-secret");
+        std::env::set_var("M02_REVIEW_KEY", "m02-review-secret");
+        for role in ["EXPLORE", "CORE", "AUDIT"] {
+            std::env::set_var(format!("LYON_{role}_FALLBACK_MODELS"), "alt");
+        }
+    }
+    fixture.model = crate::profiles::resolve("main")?;
+    let engine = fixture.engine(2, true).configured(0, 2)
+        .with_max_tool_calls(MAX_STEPS);
+    let id = fixture.store.create("m02").await?;
+    let task = start(&engine, &id, "plan executor and reviewer");
+    let parent = fixture.request().await;
+    assert_eq!(parent.auth.as_deref(), Some("Bearer m02-main-secret"));
+    parent.answer(call_as("o1", "orchestrate", json!({
+        "mode":"parallel",
+        "tasks":[{"role":"explore","prompt":"executor A"},{"role":"core","prompt":"executor B"}]
+    })));
+    let a = fixture.request().await;
+    let b = fixture.request().await;
+    assert_eq!(a.auth.as_deref(), Some("Bearer m02-main-secret"));
+    assert_eq!(b.auth.as_deref(), Some("Bearer m02-main-secret"));
+    let (mut row_a, mut row_b) = (vec![r64_last_content(&a.body)], vec![r64_last_content(&b.body)]);
+    if row_a[0].contains("executor B") { std::mem::swap(&mut row_a, &mut row_b); }
+    assert!(row_a[0].contains("executor A") && row_b[0].contains("executor B"));
+    a.answer(answer("executor A finished"));
+    b.answer(answer("executor B finished"));
+    let review = fixture.request().await;
+    let combined = r64_last_content(&review.body);
+    assert!(combined.contains("executor A finished") && combined.contains("executor B finished"), "ordered child results: {combined}");
+    review.answer(answer("done"));
+    task.await.unwrap()?;
+    let db = root.join("sessions.sqlite");
+    let first = Store::open(&db)?.snapshot(&id).await?.1;
+    let second = Store::open(&db)?.snapshot(&id).await?.1;
+    assert_eq!(first, second, "persisted shared-budget turn recovers stably");
+    assert_eq!(first.iter().filter(|m| m["role"] == "user").count(), 1);
+    assert_eq!(fixture.store.load_turn_budget(&id)?.unwrap().state, "settled");
+    r64_assert_settled(&engine);
+
+    // Ordinary delegation and independent review route through role fallbacks,
+    // failing over between two accounts on injected authentication faults.
+    let routed = fixture.store.create("m02-route").await?;
+    let routed_engine = engine.clone().cancellable_job();
+    let task = start(&routed_engine, &routed, "execute through role fallback");
+    let parent = fixture.request().await;
+    parent.answer(call_as("o2", "orchestrate", json!({
+        "mode":"pipeline",
+        "tasks":[{"role":"core","prompt":"executor uses role fallback"}]
+    })));
+    let primary = fixture.request().await;
+    assert!(r64_last_content(&primary.body).contains("executor uses role fallback"));
+    let primary_auth = primary.auth.clone();
+    primary.fail(429, json!({"error":{"message":"account quota exhausted","type":"insufficient_quota"}}));
+    let alt = fixture.request().await;
+    assert_ne!(primary_auth, alt.auth, "faulted account switches credentials");
+    assert!(r64_last_content(&alt.body).contains("executor uses role fallback"));
+    alt.answer(answer("executed via alt"));
+    let parent = fixture.request().await;
+    assert!(r64_last_content(&parent.body).contains("executed via alt"), "executor result reaches parent");
+    parent.answer(answer("done"));
+    task.await.unwrap()?;
+    assert_eq!(fixture.store.load_turn_budget(&routed)?.unwrap().state, "settled");
+    r64_assert_settled(&engine);
+
+    // Independent verification (verification::review_check -> audit role fallback),
+    // not a pipeline reviewer, fails over between accounts on auth faults.
+    let audit_id = fixture.store.create("m02-audit").await?;
+    let audit_engine = engine.clone().cancellable_job();
+    let task = start(&audit_engine, &audit_id, "please provide an independent review of this change");
+    let parent = fixture.request().await;
+    parent.answer(answer("initial review draft"));
+    let primary = fixture.request().await;
+    assert!(primary.auth.is_some(), "audit starts with configured credential");
+    assert_eq!(primary.body["model"], "review-model", "independent audit uses the bound reviewer");
+    let primary_auth = primary.auth.clone();
+    primary.fail(429, json!({"error":{"message":"account quota exhausted","type":"insufficient_quota"}}));
+    let alt = fixture.request().await;
+    assert_ne!(primary_auth, alt.auth, "audit role fallback switches credentials");
+    assert!(r64_last_content(&alt.body).contains("independent review of this change"), "audit consult prompt: {}", r64_last_content(&alt.body));
+    alt.answer(answer("OK: independent audit passed"));
+    let parent = fixture.request().await;
+    assert!(parent.body.to_string().contains("independent audit passed"), "audit verdict returns to the turn");
+    parent.answer(answer("final review"));
+    task.await.unwrap()?;
+    assert_eq!(fixture.store.load_turn_budget(&audit_id)?.unwrap().state, "settled");
+    r64_assert_settled(&engine);
+
+    // Compaction mid-session preserves budgets and remains recoverable.
+    let compact_engine = fixture.engine(2, true).configured(64, 2).with_max_tool_calls(MAX_STEPS);
+    let comp = fixture.store.create("m02-compact").await?;
+    let task = start(&compact_engine, &comp, "large first turn");
+    fixture.request().await.answer(answer(&"x".repeat(4096)));
+    task.await.unwrap()?;
+    let task = start(&compact_engine, &comp, "after compaction");
+    let summary = fixture.request().await;
+    assert!(r64_last_content(&summary.body).contains("Summarize this conversation"));
+    summary.answer(answer("compact summary preserved"));
+    let next = fixture.request().await;
+    assert!(next.body.to_string().contains("compact summary preserved"), "compacted context reaches the model");
+    next.answer(answer("done"));
+    task.await.unwrap()?;
+    assert_eq!(fixture.store.load_turn_budget(&comp)?.unwrap().state, "settled");
+    r64_assert_settled(&compact_engine);
+
+    // Exhaustion across parent and child refuses at the scheduler, leaving no leaked slot.
+    let limited = fixture.engine(2, true).scheduled(crate::scheduler::Policy { requests: 1, ..crate::scheduler::Policy::default() });
+    let exhausted = fixture.store.create("m02-exhaust").await?;
+    let task = start(&limited, &exhausted, "exhaust the shared request budget");
+    fixture.request().await.answer(call_as("o3", "orchestrate", json!({
+        "mode":"pipeline","tasks":[{"role":"core","prompt":"no budget for child"}]
+    })));
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("request_limit reached"), "exhaustion refusal: {err}");
+    let budget = fixture.store.load_turn_budget(&exhausted)?.expect("exhausted budget row");
+    assert_eq!((budget.state.as_str(), budget.requests, budget.in_flight, budget.request_limit), ("refunded", 1, 0, 1));
+
+    // A real child-process crash while an orchestrated child request is in flight
+    // leaves the shared budget active; resume applies the persisted limit and refunds it.
+    let restored_engine = fixture.engine(2, true).scheduled(crate::scheduler::Policy { requests: 8, ..crate::scheduler::Policy::default() });
+    let interrupted = fixture.store.create("m02-resume").await?;
+    let mut child = r64_spawn_crash_worker(&fixture, &root, &interrupted, "m02", "delegate once then crash")?;
+    fixture.request().await.answer(call_as("o4", "orchestrate", json!({
+        "mode":"pipeline","tasks":[{"role":"core","prompt":"child after real crash"}]
+    })));
+    let child_request = fixture.request().await;
+    assert!(r64_last_content(&child_request.body).contains("child after real crash"));
+    child.kill()?;
+    let _ = child.wait()?;
+    drop(child_request);
+    let crashed = Store::open(&root.join("sessions.sqlite"))?.load_turn_budget(&interrupted)?.expect("crashed shared budget");
+    assert!(matches!(crashed.state.as_str(), "reserved" | "dispatched" | "recovered"), "{}", crashed.state);
+    assert_eq!((crashed.requests, crashed.request_limit), (2, 2));
+    assert!(crashed.in_flight > 0, "child dispatch stayed in flight across the crash");
+    let task = start(&restored_engine, &interrupted, "resume shared budget");
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("request_limit reached"), "restored exhaustion: {err}");
+    let budget = fixture.store.load_turn_budget(&interrupted)?.expect("restored budget row");
+    assert_eq!((budget.state.as_str(), budget.requests, budget.in_flight, budget.request_limit), ("refunded", 2, 0, 2));
+    Ok(())
+}
+
+
+/// MODEL-03: provider admission gates isolate resolved credential fingerprints.
+#[tokio::test]
+async fn model03_provider_gates_isolate_accounts_and_recover_after_cooldown() -> Result<()> {
+    let fixture = Fixture::new();
+    let engine = fixture.engine(2, false).scheduled(crate::scheduler::Policy::default());
+    let mut a = fixture.model.clone();
+    a.key = Some("alpha-secret".into());
+    let mut b = fixture.model.clone();
+    b.key = Some("beta-secret".into());
+    engine.bind_limits(&mut a);
+    engine.bind_limits(&mut b);
+    let (ga, gb) = (a.provider.clone().unwrap(), b.provider.clone().unwrap());
+    assert!(!Arc::ptr_eq(&ga, &gb), "distinct credentials never share a provider gate");
+    assert_ne!(a.account_scope(), b.account_scope());
+    {
+        let map = engine.providers.lock().unwrap();
+        assert_eq!(map.len(), 2);
+        for key in map.keys() {
+            assert!(!key.contains("alpha-secret") && !key.contains("beta-secret"));
+        }
+    }
+    let sa = ga.acquire_paced().await;
+    let sb = gb.acquire_paced().await;
+    assert_eq!((ga.limit(), gb.limit()), (1, 1));
+    drop(sa);
+    drop(sb);
+    assert_eq!(a.account_scope().len(), 64);
+    assert!(a.account_scope().chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a.account_scope(), "anonymous");
+    let status = engine.schedule_status();
+    assert!(!status.contains("alpha-secret") && !status.contains("beta-secret"), "credential-free diagnostics: {status}");
+    // Multi-account burst: account A is saturated while B proceeds concurrently.
+    let held = ga.acquire_paced().await;
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let gate = Arc::clone(&ga);
+        burst.spawn(async move { gate.acquire_paced().await });
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(30), async {
+        while burst.join_next().await.is_some() {}
+    }).await.is_err(), "saturated account queues the burst");
+    assert!(tokio::time::timeout(Duration::from_millis(50), gb.acquire_paced()).await.is_ok(), "other account serves while A queues");
+    drop(held);
+    assert!(tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(joined) = burst.join_next().await { joined.unwrap(); }
+    }).await.is_ok(), "burst drains once the account releases");
+    // Cancellation of a queued request must prove it was queued and must not leak admission.
+    let queued_gate = Gate::new(crate::scheduler::Policy { mode: "auto", ceiling: 1, ..crate::scheduler::Policy::default() });
+    let held_slot = queued_gate.acquire_paced().await;
+    let gate = Arc::clone(&queued_gate);
+    let queued = tokio::spawn(async move { gate.acquire_paced().await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while queued_gate.waiters() == 0 {
+        assert!(std::time::Instant::now() < deadline, "queued waiter registered");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!((queued_gate.active(), queued_gate.waiters()), (1, 1));
+    queued.abort();
+    assert!(queued.await.is_err_and(|error| error.is_cancelled()), "queued request was cancelled");
+    assert_eq!((queued_gate.active(), queued_gate.waiters()), (1, 0), "cancelled waiter holds no slot");
+    drop(held_slot);
+    let reused = queued_gate.acquire_paced().await;
+    assert_eq!(queued_gate.active(), 1);
+    drop(reused);
+    assert_eq!(queued_gate.active(), 0);
+    ga.throttled_for(Duration::from_millis(20));
+    ga.throttled_for(Duration::from_millis(60));
+    assert!(tokio::time::timeout(Duration::from_millis(30), ga.acquire_paced()).await.is_err(), "cooldown extension holds");
+    assert!(tokio::time::timeout(Duration::from_millis(80), gb.acquire_paced()).await.is_ok(), "another account is not throttled");
+    assert!(tokio::time::timeout(Duration::from_millis(100), ga.acquire_paced()).await.is_ok(), "account recovers after cooldown");
+    Ok(())
+}
+
+/// Budget race: same-session answers serialize on the session lock before ledger init.
+#[tokio::test]
+async fn budget_same_session_answers_do_not_race_turn_accounting() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let engine = fixture.engine(2, false);
+    let id = fixture.store.create("budget-lock").await?;
+    let first = start(&engine, &id, "hold the session lock");
+    let req1 = fixture.request().await;
+    let second = start(&engine, &id, "wait for the session lock");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), fixture.request()).await.is_err(),
+        "second answer must not reach the model before the first turn commits"
+    );
+    req1.answer(answer("first settled"));
+    first.await.unwrap()?;
+    let req2 = fixture.request().await;
+    req2.answer(answer("second settled"));
+    second.await.unwrap()?;
+    let budget = fixture.store.load_turn_budget(&id)?.expect("second budget");
+    assert_eq!((budget.requests, budget.state.as_str()), (1, "settled"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn run_06_deadline_stops_a_slow_model_request() -> Result<()> {
     let mut fixture = Fixture::new();
@@ -1273,5 +1741,49 @@ async fn run_06_deadline_stops_a_slow_model_request() -> Result<()> {
     drop(held);
     assert!(fixture.requests.try_recv().is_err());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_session_answer_cancels_before_prior_turn_releases_lock() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let id = fixture.store.create("queued-cancel").await?;
+    let engine = fixture.engine(1, false);
+    let first = start(&engine.cancellable_job(), &id, "hold the session");
+    let req1 = fixture.request().await;
+    let waiting = engine.cancellable_job();
+    let second = start(&waiting, &id, "queued behind the session");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(waiting.try_cancel());
+    let cancelled = tokio::time::timeout(Duration::from_millis(150), second).await;
+    req1.answer(answer("first settled"));
+    first.await.unwrap()?;
+    let outcome = cancelled.expect("queued answer observes cancellation while lock is held");
+    assert!(outcome.unwrap().is_err());
+    Ok(())
+}
+
+/// Waiting for the session lock is supervised so cancellation stays responsive, but the
+/// wait is not the turn finishing: a queued answer reports exactly one completion notice,
+/// for its own turn execution.
+#[tokio::test]
+async fn queued_session_answer_reports_one_completion_notice_for_its_turn() -> Result<()> {
+    let mut fixture = Fixture::new();
+    let id = fixture.store.create("queued-notice").await?;
+    let engine = fixture.engine(1, false);
+    let first = start(&engine.cancellable_job(), &id, "hold the session");
+    let req1 = fixture.request().await;
+    let (status_tx, mut status_rx) = mpsc::channel(64);
+    let waiting = engine.cancellable_job().with_status(status_tx);
+    let second = start(&waiting, &id, "queued behind the session");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    req1.answer(answer("first settled"));
+    first.await.unwrap()?;
+    fixture.request().await.answer(answer("second settled"));
+    second.await.unwrap()?;
+    let finished = std::iter::from_fn(|| status_rx.try_recv().ok())
+        .filter(|notice| notice.starts_with("Finished after"))
+        .count();
+    assert_eq!(finished, 1, "the lock wait must not announce completion");
     Ok(())
 }

@@ -158,6 +158,11 @@ impl Decoder<'_> {
     }
 
     pub(super) async fn response_event(&mut self, name: &str, event: &Value, tx: &Sender<Event>) -> Result<()> {
+        if let Some(usage) = Usage::from_value(&event["response"]["usage"])
+            .or_else(|| Usage::from_value(&event["usage"]))
+        {
+            self.usage = Some(usage);
+        }
         if !event.is_object() || !event["error"].is_null() {
             return Err("model returned an error".into());
         }
@@ -292,6 +297,7 @@ impl Decoder<'_> {
     }
 
     pub(super) async fn completed(&mut self, response: &Value, tx: &Sender<Event>) -> Result<()> {
+        self.usage = Usage::from_value(&response["usage"]);
         check_status(response).or_else(|error| if self.cut { Ok(()) } else { Err(error) })?;
         // Cut at the output limit: the final snapshot may hold an item still marked
         // `incomplete`, a part that never finished, or a text shorter than what already
@@ -315,7 +321,6 @@ impl Decoder<'_> {
             if self.content.trim().is_empty() && self.pending_text.trim().is_empty() {
                 return Err("empty model response".into());
             }
-            self.usage = Usage::from_value(&response["usage"]);
             self.progress(&Value::Null, true, tx).await?;
             send_text(tx, &self.pending_text).await?;
             self.finished = true;
@@ -345,7 +350,6 @@ impl Decoder<'_> {
         if self.calls.is_empty() && self.content.trim().is_empty() {
             return Err("empty model response".into());
         }
-        self.usage = Usage::from_value(&response["usage"]);
         self.progress(&Value::Null, true, tx).await?;
         send_text(tx, &self.pending_text).await?;
         self.finished = true;

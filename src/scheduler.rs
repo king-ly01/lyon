@@ -1,7 +1,7 @@
 use crate::{Result, platform};
 use std::{
     io::Read,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering as AtomicOrdering}},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -65,7 +65,23 @@ impl Default for Policy {
     }
 }
 
+/// Bounded cooldown spread; never shortens the provider's requested wait.
+fn jittered_cooldown(duration: Duration) -> Duration {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0x517cc1b727220a95);
+    let bound = (duration / 8).min(Duration::from_millis(100)).as_millis() as u64;
+    if bound == 0 { return duration; }
+    let sample = SEED.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+    duration + Duration::from_millis((sample.wrapping_mul(6364136223846793005) >> 32) % (bound + 1))
+}
+
 impl Policy {
+    /// Provider admission starts at one in adaptive mode: each provider account is an
+    /// independent rate-limit domain, unlike the wider local agent pool.
+    pub fn provider_start(self) -> usize {
+        if self.mode == "auto" { 1 } else { self.ceiling }
+    }
+
     pub fn fixed(jobs: usize) -> Self {
         Self {
             mode: "manual",
@@ -169,11 +185,45 @@ pub struct Gate {
     policy: Policy,
     state: Mutex<State>,
     changed: Notify,
+    waiters: AtomicUsize,
+}
+
+struct Waiting(Arc<Gate>);
+
+impl Waiting {
+    fn new(gate: Arc<Gate>) -> Self {
+        gate.waiters.fetch_add(1, AtomicOrdering::SeqCst);
+        Self(gate)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
 }
 
 pub struct Slot(Arc<Gate>);
 
 impl Gate {
+    pub fn new_provider(policy: Policy) -> Arc<Self> {
+        let start = policy.provider_start();
+        Arc::new(Self {
+            state: Mutex::new(State {
+                active: 0,
+                limit: start,
+                successes: 0,
+                cooldown: None,
+                next_start: None,
+                contended: false,
+                blocked_until: None,
+            }),
+            changed: Notify::new(),
+            waiters: AtomicUsize::new(0),
+            policy,
+        })
+    }
+
     pub fn new(policy: Policy) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
@@ -186,12 +236,23 @@ impl Gate {
                 blocked_until: None,
             }),
             changed: Notify::new(),
+            waiters: AtomicUsize::new(0),
             policy,
         })
     }
 
     pub fn limit(&self) -> usize {
         self.state.lock().unwrap().limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> usize {
+        self.waiters.load(AtomicOrdering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.state.lock().unwrap().active
     }
 
     pub fn check_pressure(&self) {
@@ -210,6 +271,7 @@ impl Gate {
     /// poll: a slot released while this task is between the check and the wait is not lost.
     /// Every path that frees or adds capacity ends in `notify_waiters()`.
     pub async fn acquire(self: &Arc<Self>) -> Slot {
+        let _waiting = Waiting::new(self.clone());
         loop {
             let wake = self.changed.notified();
             {
@@ -233,6 +295,7 @@ impl Gate {
         if self.policy.mode != "auto" {
             return self.acquire().await;
         }
+        let _waiting = Waiting::new(self.clone());
         loop {
             let wake = self.changed.notified();
             let look_again = {
@@ -280,7 +343,7 @@ impl Gate {
             return;
         }
         let now = Instant::now();
-        let until = now + duration;
+        let until = now + jittered_cooldown(duration);
         let mut state = self.state.lock().unwrap();
         state.limit = (state.limit / 2).max(1);
         state.blocked_until = Some(state.blocked_until.map_or(until, |current| current.max(until)));
@@ -335,6 +398,33 @@ pub struct Spend {
     pub in_flight: u64,
     pub cost: u64,
     pub denied: Option<&'static str>,
+    pub(crate) persist: Option<Arc<dyn Fn(usize, u64, u64, &'static str) -> crate::Result<()> + Send + Sync>>,
+    pub(crate) error: Option<String>,
+}
+
+impl Spend {
+    pub(crate) fn ledger_error(&self) -> Option<String> {
+        self.error.clone()
+    }
+
+    fn check(&self) -> Result<()> {
+        match &self.error {
+            Some(error) => Err(format!("turn budget ledger error: {error}").into()),
+            None => Ok(()),
+        }
+    }
+
+    fn save(&mut self, state: &'static str) -> Result<()> {
+        self.check()?;
+        if let Some(persist) = &self.persist {
+            if let Err(error) = persist(self.requests, self.tokens, self.in_flight, state) {
+                let text = format!("turn budget ledger error: {error}");
+                self.error = Some(error.to_string());
+                return Err(text.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub const MAX_PRICE_PER_KTOK: u64 = 1_000_000;
@@ -387,6 +477,7 @@ impl Budget {
         gate: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Reservation> {
         let mut spend = self.1.lock().unwrap();
+        spend.check()?;
         if let Some(deadline) = self.3 {
             if spend.denied.is_none() && Instant::now() >= deadline {
                 spend.denied = Some("deadline");
@@ -422,6 +513,11 @@ impl Budget {
         }
         spend.requests += 1;
         spend.in_flight += estimate;
+        if let Err(error) = spend.save("dispatched") {
+            spend.requests -= 1;
+            spend.in_flight = spend.in_flight.saturating_sub(estimate);
+            return Err(error);
+        }
         Ok(Reservation {
             budget: self.clone(),
             estimate,
@@ -464,11 +560,11 @@ impl Reservation {
     }
 
     /// Records `usage` tokens as spent and releases the estimate.
-    pub fn settle(self, usage: u64) {
-        self.settle_usage(0, 0, usage);
+    pub fn settle(self, usage: u64) -> Result<()> {
+        self.settle_usage(0, 0, usage)
     }
 
-    pub fn settle_usage(mut self, prompt: u64, completion: u64, usage: u64) {
+    pub fn settle_usage(mut self, prompt: u64, completion: u64, usage: u64) -> Result<()> {
         let mut spend = self.budget.1.lock().unwrap();
         if self.held {
             self.held = false;
@@ -482,24 +578,44 @@ impl Reservation {
             let charge = numerator.saturating_add(999) / 1000;
             spend.cost = spend.cost.saturating_add(charge);
         }
+        spend.save("settled")
     }
 
-    fn release(&mut self) {
+    /// Refunds both token and request reservations for a request proven never dispatched.
+    pub fn unsent(mut self) -> Result<()> {
         if self.held {
             self.held = false;
-            let mut spend = self
-                .budget
-                .1
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut spend = self.budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+            spend.requests = spend.requests.saturating_sub(1);
+            spend.save("refunded")?;
         }
+        Ok(())
+    }
+
+    /// Releases the token estimate of an attempted request, keeping the request count.
+    pub fn release(mut self) -> Result<()> {
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> Result<()> {
+        if !self.held {
+            return Ok(());
+        }
+        self.held = false;
+        let mut spend = self
+            .budget
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spend.in_flight = spend.in_flight.saturating_sub(self.estimate);
+        spend.save("refunded")
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.release();
+        let _ = self.release_inner();
     }
 }
 
@@ -561,8 +677,8 @@ mod tests {
         drop(held.pop());
         assert_eq!(budget.1.lock().unwrap().in_flight, 400);
         let last = budget.request(400).ok().unwrap();
-        last.settle(400);
-        held.remove(0).settle(400);
+        last.settle(400).unwrap();
+        held.remove(0).settle(400).unwrap();
         {
             let spend = budget.1.lock().unwrap();
             assert_eq!(spend.in_flight, 0);
@@ -1104,5 +1220,65 @@ mod tests {
         exact.admit(6_000).await.unwrap().settle_usage(6_000, 0, 6_000);
         exact.admit(4_000).await.unwrap().settle_usage(4_000, 0, 4_000);
         assert_eq!(exact.cost_spent(), 10);
+    }
+}
+
+#[cfg(test)]
+mod w4_02_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn model03_provider_policy_starts_at_one_and_recovers_additively() {
+        assert_eq!(Policy::default().start(), 4, "local agent pool keeps its wider start");
+        assert_eq!(Policy::default().provider_start(), 1, "provider admission starts at one");
+        assert_eq!(Policy::fixed(7).provider_start(), 7, "manual limits are preserved");
+        let gate = Gate::new_provider(Policy::default());
+        assert_eq!(gate.limit(), 1);
+        let slot = gate.acquire().await;
+        assert_eq!(gate.limit(), 1);
+        gate.success();
+        assert_eq!(gate.limit(), 2, "a successful full-limit request grows additively");
+        drop(slot);
+        assert_eq!(gate.limit(), 2, "a complete uncontended request grows additively");
+    }
+
+    #[tokio::test]
+    async fn model06_unsent_refunds_token_and_request_while_dispatched_keeps_request() {
+        let budget = Budget(Policy { tokens: 100, requests: 10, ..Policy::default() }, Arc::default());
+        let unsent = budget.request(40).unwrap();
+        assert_eq!(budget.1.lock().unwrap().requests, 1);
+        assert_eq!(budget.1.lock().unwrap().in_flight, 40);
+        unsent.unsent().unwrap();
+        assert_eq!(budget.1.lock().unwrap().requests, 0);
+        assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+
+        let dispatched = budget.request(40).unwrap();
+        drop(dispatched);
+        assert_eq!(budget.1.lock().unwrap().requests, 1, "uncertain dispatch retains request charge");
+        assert_eq!(budget.1.lock().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn ledger_persistence_errors_propagate_from_settle_and_release() {
+        let budget = Budget(
+            Policy { tokens: 100, requests: 10, ..Policy::default() },
+            Arc::new(Mutex::new(Spend {
+                persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
+                ..Spend::default()
+            })),
+        );
+        let error = budget.request(10).unwrap().settle(5).unwrap_err().to_string();
+        assert!(error.contains("turn budget ledger error: disk full"), "{error}");
+        assert!(budget.request(10).is_err(), "ledger failure blocks further budget admission");
+
+        let budget = Budget(
+            Policy { tokens: 100, requests: 10, ..Policy::default() },
+            Arc::new(Mutex::new(Spend {
+                persist: Some(Arc::new(|_, _, _, state| if state == "dispatched" { Ok(()) } else { Err("disk full".into()) })),
+                ..Spend::default()
+            })),
+        );
+        let error = budget.request(10).unwrap().release().unwrap_err().to_string();
+        assert!(error.contains("turn budget ledger error: disk full"), "{error}");
     }
 }

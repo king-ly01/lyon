@@ -1621,7 +1621,8 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             let spec = crate::model::detect_effort_spec(
                 s.model.effective_api(),
                 &s.model.name,
-                Some(&s.model.origin()),
+                Some(&s.model.endpoint_scope()),
+                &s.model.account_scope(),
             );
             if !arg.is_empty() {
                 match name {

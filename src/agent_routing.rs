@@ -6,7 +6,7 @@ const FILE: &str = "agent-routing.json";
 const USAGE: &str = "用法：/agents model explore|core|audit PROFILE|off";
 type Bindings = BTreeMap<String, String>;
 
-fn classify(task: &str, writable: bool) -> &'static str {
+pub(crate) fn classify(task: &str, writable: bool) -> &'static str {
     let text = task.to_ascii_lowercase();
     let matches = |en: &[&str], zh: &[&str]| {
         text.split(|c: char| !c.is_ascii_alphabetic())

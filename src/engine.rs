@@ -11,7 +11,7 @@ mod verification;
 mod turn_feedback;
 use turn_feedback::{FALLBACK_HEADERS, command_handoff, fallback_sections, read_output_definition, summarize_result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -1906,6 +1906,7 @@ pub struct Engine {
     agent_slots: Arc<crate::scheduler::Gate>,
     budget: Option<crate::scheduler::Budget>,
     routed: Option<Arc<Model>>,
+    role: Option<String>,
     background: Arc<background::Tasks>,
     verification: verification::Config,
     vision: Option<Arc<Model>>,
@@ -1920,7 +1921,8 @@ pub struct Engine {
     /// Whether `self.inner.session_policy` should scope session-level permissions to one session.
     use_session_policy: bool,
     effort: crate::Effort,
-    explicit_off: bool,
+        continue_budget: Arc<AtomicBool>,
+explicit_off: bool,
     thinking: bool,
     isolated_workspace: bool,
     /// A writable subagent's temporary worktree does not carry the parent's local rules.
@@ -2109,6 +2111,7 @@ impl Engine {
             agent_slots: crate::scheduler::Gate::new(policy),
             budget: None,
             routed: None,
+            role: None,
             structured_tasks: false,
             verification: verification::Config::default(),
             vision: None,
@@ -2120,7 +2123,8 @@ impl Engine {
             accept_edits: false,
             permissions: Permissions::default(),
             use_session_policy: false,
-            effort: crate::Effort::None,
+            effort: model.effort,
+            continue_budget: Arc::new(AtomicBool::new(false)),
             explicit_off: model.explicit_off,
             thinking: true,
             isolated_workspace: false,
@@ -2985,11 +2989,23 @@ impl Engine {
         model
     }
 
+    pub(crate) fn active_model(mut self, model: Model) -> Self {
+        self.effort = model.effort;
+        self.explicit_off = model.explicit_off;
+        self.routed = Some(Arc::new(model));
+        self
+    }
+
+    pub(crate) fn continuing_budget(mut self) -> Self {
+        self.continue_budget = Arc::new(AtomicBool::new(true));
+        self
+    }
+
     fn bind_limits(&self, model: &mut Model) {
         model.admission = Some(self.requests.clone());
         model.budget = self.budget.clone();
-        model.provider = Some(self.providers.lock().unwrap().entry(model.origin())
-            .or_insert_with(|| crate::scheduler::Gate::new(self.policy)).clone());
+        model.provider = Some(self.providers.lock().unwrap().entry(model.account_scope())
+            .or_insert_with(|| crate::scheduler::Gate::new_provider(self.policy)).clone());
     }
 
     pub(crate) fn scheduled(mut self, policy: crate::scheduler::Policy) -> Self {
@@ -3002,7 +3018,7 @@ impl Engine {
     }
 
     pub(crate) fn schedule_status(&self) -> String {
-        let provider = self.providers.lock().unwrap().get(&self.inner.model.origin()).map_or(self.policy.start(), |gate| gate.limit());
+        let provider = self.providers.lock().unwrap().get(&self.inner.model.account_scope()).map_or(self.policy.provider_start(), |gate| gate.limit());
         format!("Schedule {} · agents {}/{} · HTTP {}/{} · tasks {} · requests {} · tokens {}", self.policy.mode, self.agent_slots.limit(), self.policy.ceiling, self.requests.limit().min(provider), self.policy.ceiling, self.agents, self.policy.requests, self.policy.tokens)
     }
 
@@ -3391,11 +3407,86 @@ impl Engine {
         policy.price_in = self.cost_in_per_ktok;
         policy.price_out = self.cost_out_per_ktok;
         let deadline = self.turn_timeout.map(|timeout| Instant::now() + timeout);
-        run.budget = Some(crate::scheduler::Budget::new(policy).with_deadline(deadline));
-        run.run_turn(id, prompt, tx).await
+        let store = self.inner.store.clone();
+        let session = id.to_owned();
+        // Queueing for the session lock is supervised so a waiting answer can be
+        // cancelled while an earlier turn still holds the lock; the wait itself is not
+        // the turn finishing, so it reports no completion notice.
+        let session_lock = Arc::clone(&self.session(id).await);
+        let session_guard = Arc::new(
+            self.supervise_wait(async move { Ok(session_lock.lock_owned().await) })
+                .await?,
+        );
+        let continuing = self.continue_budget.swap(false, Ordering::AcqRel);
+        let loaded = store
+            .load_turn_budget(&session)
+            .map_err(|error| format!("turn budget ledger load failed: {error}"))?;
+        if let Some(saved) = &loaded {
+            if saved.version != 1 {
+                return Err(format!("unsupported turn budget version {}", saved.version).into());
+            }
+            if !matches!(saved.state.as_str(), "reserved" | "dispatched" | "settled" | "refunded" | "recovered") {
+                return Err(format!("unsupported turn budget state {}", saved.state).into());
+            }
+        }
+        let restored = loaded.filter(|saved| {
+            matches!(saved.state.as_str(), "reserved" | "dispatched" | "recovered")
+                || (continuing && saved.state == "refunded")
+        });
+        let recovered = restored.is_some();
+        let mut spend = crate::scheduler::Spend::default();
+        if let Some(saved) = restored {
+            if saved.request_limit > 0 {
+                policy.requests = saved.request_limit;
+            }
+            policy.tokens = saved.token_limit;
+            spend.requests = saved.requests;
+            spend.tokens = saved.tokens;
+            // An in-flight estimate from a crashed process never settled: refund it.
+            spend.in_flight = 0;
+        }
+        let request_limit = policy.requests;
+        let token_limit = policy.tokens;
+        let sink_store = store.clone();
+        let sink_session = session.clone();
+        spend.persist = Some(Arc::new(move |requests, tokens, in_flight, state| {
+            // A single request settling does not settle the turn; keep the row active
+            // until answer_with_verdict writes the terminal state.
+            let state = match state {
+                "dispatched" => "dispatched",
+                _ => "reserved",
+            };
+            sink_store.save_turn_budget(
+                &sink_session, 1, state, requests, tokens, in_flight, request_limit, token_limit,
+            )
+        }));
+        store.save_turn_budget(&session, 1, if recovered { "recovered" } else { "reserved" }, spend.requests, spend.tokens, spend.in_flight, request_limit, token_limit)
+            .map_err(|error| format!("turn budget ledger initialization failed: {error}"))?;
+        let budget = crate::scheduler::Budget(policy, Arc::new(std::sync::Mutex::new(spend)), Arc::default(), deadline);
+        run.budget = Some(budget.clone());
+        let mut result = run.run_turn(id, prompt, tx, Arc::clone(&session_guard)).await;
+        let (requests, tokens, ledger_error) = {
+            let spend = budget.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (spend.requests, spend.tokens, spend.ledger_error())
+        };
+        if let Some(error) = ledger_error {
+            if result.is_ok() {
+                result = Err(format!("turn budget ledger failed: {error}").into());
+            }
+        }
+        let terminal = if result.is_ok() { "settled" } else { "refunded" };
+        store.save_turn_budget(&session, 1, terminal, requests, tokens, 0, request_limit, token_limit)
+            .map_err(|error| format!("turn budget ledger terminal save failed: {error}"))?;
+        result
     }
 
-    async fn run_turn(&self, id: &str, prompt: &str, tx: Events) -> Result<(String, &'static str, Option<&'static str>)> {
+    async fn run_turn(
+        &self,
+        id: &str,
+        prompt: &str,
+        tx: Events,
+        session_guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(String, &'static str, Option<&'static str>)> {
         let started = Instant::now();
         let sandbox_policy = self.effective_permissions(Some(id)).effective_sandbox();
         self.diag_begin(id, sandbox_policy.label(), sandbox_policy.effective_network());
@@ -3410,7 +3501,7 @@ impl Engine {
         let mut turn = None;
         let mut result = self
             .supervise(async {
-                let guard = self.session(id).await.lock_owned().await;
+                let _session_guard = session_guard;
                 let (expected, history) = self.inner.store.snapshot(id).await?;
                 let snapshot = self.request_snapshot();
                 let model = snapshot.model();
@@ -3486,7 +3577,7 @@ impl Engine {
                     images,
                     checkpoint_report: std::sync::Mutex::new(CheckpointReport::default()),
                 };
-                let (_, write, ..) = turn.insert((guard, write, user, compacted));
+                let (write, ..) = turn.insert((write, user, compacted));
                 self.begin_turn_checkpoint(id);
                 self.run_messages(&mut messages, &tx, Some((id, write)), None, Some(id), snapshot)
                     .await
@@ -3640,6 +3731,20 @@ impl Engine {
     }
 
     async fn supervise<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.supervise_until(work, true).await
+    }
+
+    /// Waiting for the session lock is supervised so cancellation stays responsive, but a
+    /// wait is not the turn finishing, so it emits no `Finished` notice.
+    async fn supervise_wait<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        self.supervise_until(work, false).await
+    }
+
+    async fn supervise_until<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+        finished: bool,
+    ) -> Result<T> {
         let cancelled = self.cancel.notified();
         tokio::pin!(cancelled);
         if self
@@ -3657,7 +3762,9 @@ impl Engine {
                 biased;
                 _ = &mut cancelled, if self.commit.is_some() => return Err("已取消".into()),
                 result = &mut work => {
-                    self.notice(&format!("Finished after {}s", started.elapsed().as_secs()));
+                    if finished {
+                        self.notice(&format!("Finished after {}s", started.elapsed().as_secs()));
+                    }
                     return result;
                 }
                 _ = tick.tick() => self.notice(&format!("Working · {}s elapsed", started.elapsed().as_secs())),
@@ -4451,18 +4558,18 @@ impl Engine {
                     }
                     Err(error) => {
                         let text = error.to_string();
-                        let Some(switch) = crate::model::switchable(&text) else { return Err(error) };
+                        let Some(switch) = crate::model::switchable_error(&*error) else { return Err(error) };
                         if self.outer_fallback { return Err(error); }
-                        let queue = fallback_queue.get_or_insert_with(|| fallback_chain(&primary_model));
+                        let role = self.swarm_role.as_ref().map(|(name, _)| name.as_str())
+                            .or(self.role.as_deref());
+                        let queue = fallback_queue.get_or_insert_with(|| fallback_chain(&primary_model, role));
                         if let Some(index) = queue.iter().position(|m| m.name != model.name || m.profile != model.profile) {
                             let mut next = queue.remove(index);
                             self.bind_limits(&mut next);
                             next.project.clone_from(&model.project);
-                            next.cache_key.clone_from(&model.cache_key);
                             next.progress = model.progress;
                             next.plan = model.plan;
-                            next.effort = model.effort;
-                            next.explicit_off = model.explicit_off;
+                            // Destination credentials, effort and prompt-cache identity stay bound to its own profile.
                             let why = if switch == crate::model::Switch::Quota { "配额不可用" } else { "暂不可用" };
                             let line = format!("模型 {} {why}，本回合内自动切换到 {} 继续", model.name, next.name);
                             self.notice(&line);
@@ -6375,7 +6482,7 @@ impl Engine {
     }
 
     pub fn model_name(&self) -> String {
-        self.inner.model.name.clone()
+        self.model().name
     }
 
     pub async fn compact(&self, id: &str, tx: Events) -> Result<()> {
@@ -6716,6 +6823,9 @@ impl Engine {
                     delegated.explicit_off = model.explicit_off;
                 }
                 delegated.routed = Some(Arc::new(model));
+                delegated.role = Some(
+                    options.role.clone().unwrap_or_else(|| crate::agent_routing::classify(task, writable).to_string()),
+                );
                 let active_model = Arc::new(std::sync::Mutex::new(None));
                 delegated.active_model = Some(active_model.clone());
                 let child_key = delegated.routed.as_ref().and_then(|m| m.key.as_deref());
@@ -7662,23 +7772,42 @@ fn bounded_quota_probe_schedule() {
 
 /// The models a failing step moves on to, in order: `LYON_FALLBACK_MODELS` (comma separated,
 /// read as `--fallback-model`), else the `fallback` list of the primary model's profile.
-fn fallback_chain(primary: &crate::model::Model) -> Vec<crate::model::Model> {
+fn fallback_chain(primary: &crate::model::Model, role: Option<&str>) -> Vec<crate::model::Model> {
+    let role = role.map(|role| match role {
+        "audit" | "reviewer" | "tester" => "audit",
+        "core" | "coder" | "writer" => "core",
+        _ => "explore",
+    });
     let mut chain = Vec::new();
-    if let Ok(list) = std::env::var("LYON_FALLBACK_MODELS") {
-        for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
-            match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
-                Ok(mut next) => {
-                    next.effort = primary.effort;
-                    chain.push(next);
+    // Role environment (explore/core/audit) precedes generic environment.
+    if let Some(role) = role {
+        let name = format!("LYON_{}_FALLBACK_MODELS", role.to_ascii_uppercase());
+        if let Ok(list) = std::env::var(name) {
+            for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
+                match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
+                    Ok(next) => chain.push(next),
+                    Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
                 }
-                Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
             }
         }
+        if chain.is_empty() && let Some(profile) = primary.profile.as_deref() {
+            chain = crate::profiles::role_fallbacks(profile, role).unwrap_or_default();
+        }
     }
-    if chain.is_empty()
-        && let Some(profile) = primary.profile.as_deref()
-    {
-        chain = crate::profiles::fallbacks(profile).unwrap_or_default();
+    // Review/audit must never silently inherit execution-wide fallbacks.
+    let allow_generic = role.is_none_or(|role| role == "core");
+    if allow_generic && chain.is_empty() {
+        if let Ok(list) = std::env::var("LYON_FALLBACK_MODELS") {
+            for spec in list.split(',').map(str::trim).filter(|spec| !spec.is_empty()) {
+                match crate::profiles::resolve_fallback(primary, spec, || Err(format!("unknown fallback model {spec}").into())) {
+                    Ok(next) => chain.push(next),
+                    Err(error) => crate::log::info("model_fallback_skipped", json!({"spec": spec, "error": error.to_string()})),
+                }
+            }
+        }
+        if chain.is_empty() && let Some(profile) = primary.profile.as_deref() {
+            chain = crate::profiles::fallbacks(profile).unwrap_or_default();
+        }
     }
     chain.retain(|m| m.name != primary.name || m.profile != primary.profile);
     chain
@@ -9495,10 +9624,15 @@ mod tests {
 
     struct Request {
         body: Value,
+        auth: Option<String>,
         reply: std::sync::mpsc::Sender<(u16, Value)>,
     }
 
     impl Request {
+        fn fail(self, status: u16, body: Value) {
+            let _ = self.reply.send((status, body));
+        }
+
         fn answer(self, message: Value) {
             let _ = self.reply.send((
                 200,
@@ -9958,7 +10092,11 @@ mod tests {
                 break pos + 4;
             }
         };
-        let header = String::from_utf8_lossy(&bytes[..header_end]);
+        let header = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let auth = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization").then(|| value.trim().to_owned())
+        });
         let length: usize = header
             .lines()
             .find_map(|line| {
@@ -9977,7 +10115,7 @@ mod tests {
         }
         let body = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
         let (reply, receive) = std::sync::mpsc::channel();
-        if send.send(Request { body, reply }).is_err() {
+        if send.send(Request { body, auth, reply }).is_err() {
             return;
         }
         let Ok((status, body)) = receive.recv_timeout(Duration::from_secs(5)) else {
@@ -9998,7 +10136,8 @@ mod tests {
             let mut fixture = Fixture::new();
             let engine = fixture.engine(4, false).scheduled(policy);
             let gate = engine.model().provider.unwrap();
-            assert_eq!(gate.limit(), policy.start());
+            let initial = policy.provider_start();
+            assert_eq!(gate.limit(), initial);
             let started = std::time::Instant::now();
             let mut tasks = Vec::new();
             for _ in 0..3 {
@@ -10013,9 +10152,11 @@ mod tests {
             }
             let mut pending = std::collections::VecDeque::new();
             for index in 0..3 {
-                if pending.len() == policy.start() {
+                if pending.len() >= initial {
                     // Hold every configured slot until the fixture releases a reply.
-                    assert!(tokio::time::timeout(Duration::from_millis(125), fixture.requests.recv()).await.is_err());
+                    if policy.mode != "auto" {
+                        assert!(tokio::time::timeout(Duration::from_millis(125), fixture.requests.recv()).await.is_err());
+                    }
                     let request: Request = pending.pop_front().unwrap();
                     request.answer(json!({"role":"assistant", "content":"pong"}));
                 }
@@ -10028,7 +10169,11 @@ mod tests {
                 request.answer(json!({"role":"assistant", "content":"pong"}));
             }
             for task in tasks { task.await.unwrap(); }
-            assert_eq!(gate.limit(), policy.start());
+            if policy.mode == "auto" {
+                assert!(gate.limit() >= initial, "adaptive provider capacity grows only forward");
+            } else {
+                assert_eq!(gate.limit(), policy.start());
+            }
             assert!(fixture.requests.try_recv().is_err());
         }
     }

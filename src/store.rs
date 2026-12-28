@@ -38,6 +38,7 @@ struct Completion {
     done: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
 }
 
+const BUDGET: &str = "CREATE TABLE IF NOT EXISTS turn_budget (session_id TEXT PRIMARY KEY REFERENCES sessions(id), version INTEGER NOT NULL, state TEXT NOT NULL, requests INTEGER NOT NULL, tokens INTEGER NOT NULL, in_flight INTEGER NOT NULL, request_limit INTEGER NOT NULL, token_limit INTEGER NOT NULL, updated INTEGER NOT NULL)";
 const WAL: &str = "CREATE TABLE IF NOT EXISTS tool_wal (session_id TEXT NOT NULL REFERENCES sessions(id), call_id TEXT NOT NULL, tool_name TEXT NOT NULL, args_summary TEXT NOT NULL, status TEXT NOT NULL, result_summary TEXT NOT NULL, PRIMARY KEY(session_id, call_id))";
 
 fn lock_name(id: &str) -> String {
@@ -127,8 +128,15 @@ fn checked(db: &Connection) -> Result<()> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut expected = schema();
-    if objects.len() == 2 {
-        expected.pop();
+    let names: Vec<&str> = objects.iter().map(|(name, _)| name.as_str()).collect();
+    match names.as_slice() {
+        // Pre-WAL and pre-budget stores are migrated on the write open below.
+        ["messages", "sessions"] if version == 1 => expected.truncate(2),
+        ["messages", "sessions", "tool_wal"] if version == 1 => expected.truncate(3),
+        // A store missing only its WAL table re-creates it on the write open.
+        ["messages", "sessions", "turn_budget"] => expected.retain(|(name, _)| name.as_str() != "tool_wal"),
+        ["messages", "sessions", "tool_wal", "turn_budget"] if version == 2 => {}
+        _ => {}
     }
     let normalize = |sql: &str| {
         sql.chars()
@@ -136,7 +144,7 @@ fn checked(db: &Connection) -> Result<()> {
             .collect::<String>()
     };
     if app != APPLICATION_ID
-        || version != 1
+        || !matches!(version, 1 | 2)
         || objects.len() != expected.len()
         || objects
             .iter()
@@ -212,7 +220,100 @@ fn unlinked_side_files(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredBudget {
+    pub version: i64,
+    pub state: String,
+    pub requests: usize,
+    pub tokens: u64,
+    pub in_flight: u64,
+    pub request_limit: usize,
+    pub token_limit: u64,
+}
+
 impl Store {
+    /// Loads the persisted accounting of a turn that has not settled yet.
+    pub(crate) fn load_turn_budget(&self, session: &str) -> Result<Option<StoredBudget>> {
+        use rusqlite::OptionalExtension;
+        let db = self.db.lock().map_err(|_| "store lock poisoned")?;
+        let row = db
+            .query_row(
+                "SELECT version,state,requests,tokens,in_flight,request_limit,token_limit FROM turn_budget WHERE session_id=?1",
+                [session],
+                |r| Ok(StoredBudget {
+                    version: r.get(0)?,
+                    state: r.get(1)?,
+                    requests: r.get::<_, i64>(2)?.max(0) as usize,
+                    tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    in_flight: r.get::<_, i64>(4)?.max(0) as u64,
+                    request_limit: r.get::<_, i64>(5)?.max(0) as usize,
+                    token_limit: r.get::<_, i64>(6)?.max(0) as u64,
+                }),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// A fallback may continue only at a committed turn boundary: no unresolved tool
+    /// calls and no active turn-budget row that another turn still owns.
+    pub(crate) async fn continuation_eligible(&self, session: &str) -> Result<bool> {
+        if self.has_pending_tools(session).await? {
+            return Ok(false);
+        }
+        if let Some(budget) = self.load_turn_budget(session)?
+            && !matches!(budget.state.as_str(), "settled" | "refunded")
+        {
+            return Ok(false);
+        }
+        let mut unresolved = BTreeSet::new();
+        for message in self.load(session).await? {
+            match message["role"].as_str() {
+                Some("assistant") => {
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        for call in calls {
+                            let Some(id) = call["id"].as_str() else { return Ok(false) };
+                            unresolved.insert(id.to_owned());
+                        }
+                    }
+                }
+                Some("tool") => {
+                    if let Some(id) = message["tool_call_id"].as_str() {
+                        unresolved.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(unresolved.is_empty())
+    }
+
+    /// Writes one reserved/dispatched/settled/refunded snapshot. Only version 1 row
+    /// layouts are accepted; an unknown version is refused rather than misread.
+    pub(crate) fn save_turn_budget(
+        &self,
+        session: &str,
+        version: i64,
+        state: &str,
+        requests: usize,
+        tokens: u64,
+        in_flight: u64,
+        request_limit: usize,
+        token_limit: u64,
+    ) -> Result<()> {
+        if version != 1 {
+            return Err("unsupported turn budget version".into());
+        }
+        if !matches!(state, "reserved" | "dispatched" | "settled" | "refunded" | "recovered") {
+            return Err("invalid turn budget state".into());
+        }
+        let db = self.db.lock().map_err(|_| "store lock poisoned")?;
+        db.execute(
+            "INSERT INTO turn_budget (session_id,version,state,requests,tokens,in_flight,request_limit,token_limit,updated) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1) ON CONFLICT(session_id) DO UPDATE SET version=excluded.version,state=excluded.state,requests=excluded.requests,tokens=excluded.tokens,in_flight=excluded.in_flight,request_limit=excluded.request_limit,token_limit=excluded.token_limit,updated=updated+1",
+            rusqlite::params![session, version, state, requests as i64, tokens as i64, in_flight as i64, request_limit as i64, token_limit as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let cwd = std::env::current_dir()?.canonicalize()?;
         Self::open_in(path, cwd.to_str().ok_or("working directory is not UTF-8")?)
@@ -263,6 +364,11 @@ impl Store {
         configure(&db)?;
         let _ = write_ahead_log(&db);
         db.execute_batch(WAL)?;
+        db.execute_batch(BUDGET)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 1 {
+            db.pragma_update(None, "user_version", 2)?;
+        }
         db.execute_batch("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE redo (id TEXT, revision INTEGER, seq INTEGER, data TEXT, PRIMARY KEY(id,seq))")?;
         let mut memory_name = path.file_name().ok_or("missing store name")?.to_owned();
         memory_name.push(".lyon-memory.json");
@@ -669,6 +775,13 @@ impl Store {
 
     pub async fn load(&self, id: &str) -> Result<Vec<Value>> {
         Ok(self.read(id, false).await?.1)
+    }
+
+    /// True while a tool call has a WAL row that has not been committed into the
+    /// transcript. Auto-continuation on another model is refused until reconciled.
+    pub(crate) async fn has_pending_tools(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        self.blocking(move |db, _| pending(db, &id).map_err(Into::into)).await
     }
 
     pub async fn context(&self, id: &str) -> Result<(usize, Vec<Value>)> {
@@ -1078,6 +1191,7 @@ fn schema() -> Vec<(String, String)> {
         ("messages".into(), "CREATE TABLE messages (session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, seq))".into()),
         ("sessions".into(), "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, updated INTEGER NOT NULL)".into()),
         ("tool_wal".into(), WAL.replace("IF NOT EXISTS ", "")),
+        ("turn_budget".into(), BUDGET.replace("IF NOT EXISTS ", "")),
     ]
 }
 
@@ -1114,7 +1228,7 @@ fn initialize(path: &Path) -> Result<()> {
             tx.execute_batch(&sql)?;
         }
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", 1)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
         drop(db);
         // Published under the final name only when nothing is there yet, so a store

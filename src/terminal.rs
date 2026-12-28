@@ -3805,7 +3805,7 @@ fn theme_command(out: &mut Screen<impl Write>, state: &mut State, argument: &str
 
 fn open_effort_picker(state: &mut State, chat: &crate::Chat) -> bool {
     let model = &chat.settings.model;
-    let spec = crate::model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.origin()));
+    let spec = crate::model::detect_effort_spec(model.effective_api(), &model.name, Some(&model.endpoint_scope()), &model.account_scope());
     if !spec.is_configurable() {
         return false;
     }
@@ -4355,7 +4355,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let spec = crate::model::detect_effort_spec(
                             chat.settings.model.effective_api(),
                             &chat.settings.model.name,
-                            Some(&chat.settings.model.origin()),
+                            Some(&chat.settings.model.endpoint_scope()),
+                            &chat.settings.model.account_scope(),
                         );
                         if spec.is_configurable() {
                             chat.settings.effort = spec.clamp(effort);

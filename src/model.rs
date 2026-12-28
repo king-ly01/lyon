@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fmt,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc::Sender;
 
@@ -405,6 +405,7 @@ impl std::error::Error for Status {}
 pub(crate) struct FirstDelta {
     pub(crate) text: String,
     pub(crate) timeout: bool,
+    pub(crate) usage: Usage,
 }
 
 impl fmt::Display for FirstDelta {
@@ -413,10 +414,63 @@ impl fmt::Display for FirstDelta {
 
 impl std::error::Error for FirstDelta {}
 
+/// A final upstream request failure retaining its typed retryability so fallback and
+/// A stream failure after a successful HTTP response. `remote` failures feed provider
+/// feedback, and any usage the provider already reported still counts toward budget.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamFailure {
+    pub(crate) text: String,
+    pub(crate) usage: Usage,
+    pub(crate) remote: bool,
+}
+
+impl fmt::Display for StreamFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for StreamFailure {}
+
+pub(crate) const API_FALLBACK_TTL: Duration = Duration::from_secs(300);
+
+/// downgrade layers cannot reinterpret a non-retryable answer from its text.
+#[derive(Clone, Debug)]
+pub(crate) struct FinalFailure {
+    pub(crate) text: String,
+    pub(crate) retryable: bool,
+}
+
+impl fmt::Display for FinalFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.text) }
+}
+impl std::error::Error for FinalFailure {}
+
+pub(crate) fn switchable_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<Switch> {
+    if let Some(failure) = error.downcast_ref::<FinalFailure>() {
+        if !failure.retryable { return None; }
+    }
+    switchable(&error.to_string())
+}
+
+static JITTER_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9e3779b97f4a7c15);
+/// Spreads retries/cooldowns without changing their lower bound (`Retry-After` stays
+/// respected). The sample is injectable for deterministic tests.
+pub(crate) fn jittered(base: Duration, sample: u64, cap: Duration) -> Duration {
+    let bound = (base / 4).min(cap).as_millis() as u64;
+    if bound == 0 { return base; }
+    let mixed = sample.wrapping_mul(6364136223846793005).rotate_left(17) ^ 0x2545f4914f6cdd1d;
+    base + Duration::from_millis(mixed % (bound + 1))
+}
+fn retry_jitter(base: Duration) -> Duration {
+    let sample = JITTER_SEED.fetch_add(0x9e3779b97f4a7c15, std::sync::atomic::Ordering::Relaxed);
+    jittered(base, sample, Duration::from_millis(100))
+}
+
 /// A body that ended with nothing decoded: worth another attempt, and reported as a
 /// truncated stream if they all end this way.
-fn truncated_before_output() -> FirstDelta {
-    FirstDelta { text: "truncated model stream".to_owned(), timeout: false }
+fn truncated_before_output(usage: Usage) -> FirstDelta {
+    FirstDelta { text: "truncated model stream".to_owned(), timeout: false, usage }
 }
 
 #[derive(Clone)]
@@ -426,7 +480,7 @@ pub struct Model {
     pub(crate) budget: Option<crate::scheduler::Budget>,
     pub(crate) api: Api,
     /// Set once a `/responses` endpoint answers 404/405 so subsequent steps skip the doomed RTT.
-    api_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    api_fallback: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     pub profile: Option<String>,
     pub(crate) project: String,
     pub(crate) cache_key: Option<String>,
@@ -479,10 +533,23 @@ impl Model {
     /// The protocol the next request speaks: Chat once a `/responses` endpoint
     /// answered 404/405. Only Responses has that fallback; a native protocol or an
     /// Azure route never changes codec behind the user's back.
+    fn remember_api_fallback(&self) {
+        if let Ok(mut at) = self.api_fallback.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
     pub(crate) fn effective_api(&self) -> Api {
-        if self.api == Api::Responses && self.api_fallback.load(std::sync::atomic::Ordering::Relaxed) {
-            Api::Chat
-        } else { self.api }
+        if self.api == Api::Responses
+            && let Ok(mut at) = self.api_fallback.lock()
+        {
+            match *at {
+                Some(when) if when.elapsed() < API_FALLBACK_TTL => return Api::Chat,
+                Some(_) => *at = None,
+                None => {}
+            }
+        }
+        self.api
     }
 
     /// Whether switching reasoning effort on this model preserves the provider's
@@ -500,11 +567,16 @@ impl Model {
 
     pub(crate) fn context_window(&self) -> u64 { self.capabilities().context_window }
 
-    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
-        self.url == other.url && self.api == other.api && self.effective_api() == other.effective_api()
-    }
-
     pub(crate) fn origin(&self) -> String { self.url.origin().ascii_serialization() }
+
+    /// Cache/capability identity: normalized scheme/host/port with case-sensitive tenant path.
+    pub(crate) fn endpoint_scope(&self) -> String { wire::normalized_root(&self.base) }
+
+    /// Provider admission scope: normalized root plus resolved account identity and auth
+    /// route, hashed. Model id is excluded so one account shares limits across models.
+    pub(crate) fn account_scope(&self) -> String {
+        wire::list_scope(self.api, &self.base, &self.options, self.key.as_deref())
+    }
 
     /// The version the route asks for (Azure), as configured or defaulted.
     pub(crate) fn api_version(&self) -> Option<String> { self.options.api_version.clone() }
@@ -544,7 +616,8 @@ impl Model {
     }
 
     pub(crate) fn vision_id(&self) -> String {
-        probe_id(self.profile.as_deref().unwrap_or(""), &self.name, self.url.as_str(), self.api)
+        let account = self.account_scope();
+        probe_id(self.profile.as_deref().unwrap_or(""), &self.name, self.url.as_str(), self.api, &account)
     }
 
     /// Moves the model to another protocol over the same root and credential. Fields
@@ -616,7 +689,7 @@ impl Model {
             admission: None,
             provider: None,
             budget: None,
-            api_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            api_fallback: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile: None,
             project: String::new(),
             cache_key: None,
@@ -943,9 +1016,9 @@ impl Model {
         {
             url.set_path(&format!("/v1{}", url.path()));
         }
-        let origin = url.origin().ascii_serialization();
+        let origin = self.endpoint_scope();
         let build_body = |api: Api, mut body: Value, effort: crate::Effort| -> Result<Value> {
-            let spec = capabilities::detect_effort_spec(api, &self.name, Some(&origin));
+            let spec = capabilities::detect_effort_spec(api, &self.name, Some(&origin), &self.account_scope());
             let wire_effort = spec.openai_wire(effort);
             match api {
                 Api::Chat | Api::Azure => {
@@ -986,6 +1059,7 @@ impl Model {
         let mut attempt = 0;
         let mut fell_back = false;
         let mut effort_adapted = false;
+        let mut learned_effort: Option<capabilities::EffortSpec> = None;
         let mut request_usage = true;
         loop {
             if matches!(api, Api::Chat | Api::Azure) && request_usage {
@@ -1028,14 +1102,22 @@ impl Model {
             let response = match sent {
                 Ok(response) => response,
                 Err(error) => {
-                    let retryable = error.is_timeout() || error.is_connect() || error.is_request();
+                    let connect = error.is_connect();
+                    let retryable = error.is_timeout() || connect || error.is_request();
                     let text = send_error(error, self.idle_read_timeout);
+                    if let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) {
+                        let wait = RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)];
+                        gate.throttled_for(if retryable { wait } else { Duration::from_secs(5) });
+                    }
+                    if let Some(reservation) = reservation {
+                        if connect { reservation.unsent()?; } else { reservation.release()?; }
+                    }
                     if retryable && attempt < retry_limit {
                         slots.clear();
                         tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text })
                             .await
                             .map_err(|_| "model output receiver closed")?;
-                        tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                        tokio::time::sleep(retry_jitter(RETRY_BACKOFF[attempt])).await;
                         attempt += 1;
                         continue;
                     }
@@ -1044,7 +1126,6 @@ impl Model {
             };
             let status = response.status();
             if status.is_success() {
-                if fell_back { self.api_fallback.store(true, std::sync::atomic::Ordering::Relaxed); }
                 // The body is read here, inside the retry loop: a 200 whose stream fails or
                 // ends before the model produced anything is worth another attempt, exactly
                 // like a request that never got its headers.
@@ -1064,10 +1145,30 @@ impl Model {
                     let read = async {
                         let reply =
                             wire::read_native(response, &route, &secrets, ids.clone(), self.progress, requested, tx).await?;
-                        if api == Api::Gemini { gemini::validate_calls(&body, &reply.parts)?; }
+                        if api == Api::Gemini
+                            && let Err(error) = gemini::validate_calls(&body, &reply.parts)
+                        {
+                            return Err(StreamFailure {
+                                text: error.to_string(),
+                                usage: reply.usage,
+                                remote: true,
+                            }
+                            .into());
+                        }
                         let mut message = reply.message;
                         if !reply.parts.is_empty() {
-                            message["lyon_native"] = wire::envelope(api, &source, &reply.parts)?;
+                            let envelope = match wire::envelope(api, &source, &reply.parts) {
+                                Ok(envelope) => envelope,
+                                Err(error) => {
+                                    return Err(StreamFailure {
+                                        text: error.to_string(),
+                                        usage: reply.usage,
+                                        remote: true,
+                                    }
+                                    .into());
+                                }
+                            };
+                            message["lyon_native"] = envelope;
                         }
                         Ok((message, reply.usage))
                     };
@@ -1084,8 +1185,40 @@ impl Model {
                 };
                 let first = result.as_ref().err().and_then(|error| error.downcast_ref::<FirstDelta>()).cloned();
                 let Some(first) = first else {
-                    let (message, usage) = result?;
-                    if let Some(reservation) = reservation { reservation.settle_usage(usage.prompt, usage.completion, usage.total()); }
+                    let (message, usage) = match result {
+                        Ok((message, usage)) => (message, usage),
+                        Err(error) => {
+                            let (usage, remote) = match error.downcast_ref::<StreamFailure>() {
+                                Some(failure) => (Some(failure.usage), failure.remote),
+                                None if error.downcast_ref::<FinalFailure>().is_some()
+                                    || error.to_string() == "model output receiver closed" => (None, false),
+                                None => (None, true),
+                            };
+                            if remote {
+                                if let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) {
+                                    gate.throttled_for(Duration::from_secs(2));
+                                }
+                                slots.clear();
+                            }
+                            if let Some(reservation) = reservation {
+                                if let Some(usage) = usage {
+                                    reservation.settle(usage.total())?;
+                                } else {
+                                    reservation.release()?;
+                                }
+                            }
+                            return Err(if remote && error.downcast_ref::<StreamFailure>().is_none() {
+                                StreamFailure { text: error.to_string(), usage: usage.unwrap_or_default(), remote: true }.into()
+                            } else {
+                                error
+                            });
+                        }
+                    };
+                    if let Some(reservation) = reservation { reservation.settle_usage(usage.prompt, usage.completion, usage.total())?; }
+                    if fell_back { self.remember_api_fallback(); }
+                    if let Some(spec) = learned_effort.take() {
+                        capabilities::record_learned_effort(api, &origin, &self.name, &self.account_scope(), spec);
+                    }
                     return Ok((message, usage));
                 };
                 let text = if first.timeout {
@@ -1093,21 +1226,47 @@ impl Model {
                 } else {
                     first.text.to_owned()
                 };
+                if let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) {
+                    gate.throttled_for(if first.timeout { Duration::from_secs(5) } else { RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)] });
+                }
                 slots.clear();
+                if let Some(reservation) = reservation {
+                    if first.usage.is_zero() {
+                        reservation.release()?;
+                    } else {
+                        reservation.settle(first.usage.total())?;
+                    }
+                }
                 if attempt < retry_limit {
                     tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text })
                         .await
                         .map_err(|_| "model output receiver closed")?;
-                    tokio::time::sleep(RETRY_BACKOFF[attempt]).await;
+                    tokio::time::sleep(retry_jitter(RETRY_BACKOFF[attempt])).await;
                     attempt += 1;
                     continue;
                 }
                 return Err(text.into());
             }
-            // Only the OpenAI Responses route has a Chat fallback: never Azure, never a
-            // native endpoint, never on 401 or a stream error.
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+            let error_type =
+                response.headers().get("x-amzn-errortype").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            let raw_err = tokio::time::timeout(self.idle_read_timeout, error_body(response)).await.unwrap_or_default();
+            let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &raw_err);
+            // Every remote failure class feeds the account gate, retryable or refused.
+            if let Some(gate) = self.provider.as_ref().or(self.admission.as_ref()) {
+                let retry_after = retry_after.as_ref().and_then(|value| value.to_str().ok());
+                let default = if error.transient() { RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)] } else { Duration::from_secs(2) };
+                let wait = retry_delay(retry_after, SystemTime::now(), default);
+                gate.throttled_for(if error.quota_restricted() || matches!(status.as_u16(), 401 | 403) {
+                    wait.max(Duration::from_secs(30))
+                } else {
+                    wait
+                });
+            }
+            if let Some(reservation) = reservation { reservation.release()?; }
             if api == Api::Responses
                 && matches!(status.as_u16(), 404 | 405)
+                && error.retryable != Some(false)
                 && let Some(prefix) = url.path().strip_suffix("/responses")
             {
                 slots.clear();
@@ -1120,14 +1279,11 @@ impl Model {
                 body = build_body(Api::Chat, make_base(), active_effort)?;
                 continue;
             }
-            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            let error_type =
-                response.headers().get("x-amzn-errortype").and_then(|value| value.to_str().ok()).map(str::to_owned);
-            let raw_err = tokio::time::timeout(self.idle_read_timeout, error_body(response)).await.unwrap_or_default();
-            let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &raw_err);
             // Some compatible gateways reject this optional Chat field. Retry only
             // an explicit field rejection, once, before any output was delivered.
-            if matches!(api, Api::Chat | Api::Azure) && request_usage && status.as_u16() == 400 {
+            if matches!(api, Api::Chat | Api::Azure) && request_usage && status.as_u16() == 400
+                && error.retryable != Some(false)
+            {
                 let reason = error.message.as_deref().unwrap_or_default().to_ascii_lowercase();
                 if (reason.contains("stream_options") || reason.contains("include_usage"))
                     && ["unsupported", "not supported", "unknown parameter", "unrecognized"].iter().any(|s| reason.contains(s))
@@ -1148,7 +1304,7 @@ impl Model {
                     if plain.trim_start().starts_with(['{', '[']) { "" } else { &plain }
                 });
                 let learned = capabilities::learn_effort_from_400(api, &origin, &self.name, message);
-                let next_effort = if let Some(spec) = learned {
+                let next_effort = if let Some(spec) = &learned {
                     Some(spec.clamp(active_effort))
                 } else {
                     let lower = message.to_ascii_lowercase();
@@ -1162,7 +1318,9 @@ impl Model {
                         None
                     }
                 };
-                if let Some(downgraded) = next_effort.filter(|&e| e != active_effort) {
+                if error.retryable == Some(false) { /* typed refusal: no adaptation bypass */ }
+                else if let Some(downgraded) = next_effort.filter(|&e| e != active_effort) {
+                    learned_effort = learned;
                     slots.clear();
                     effort_adapted = true;
                     active_effort = downgraded;
@@ -1174,18 +1332,10 @@ impl Model {
                     continue;
                 }
             }
-            if matches!(status.as_u16(), 429 | 503) && !error.quota_restricted()
-                && let Some(gate) = self.provider.as_ref().or(self.admission.as_ref())
-            {
-                if let Some(value) = retry_after.as_ref().and_then(|v| v.to_str().ok()) {
-                    gate.throttled_for(retry_delay(Some(value), SystemTime::now(), Duration::from_millis(100)));
-                } else {
-                    gate.throttled();
-                }
-            }
             // Publish backpressure before a released slot can wake another sender.
             slots.clear();
             let text = error.text(key, &secrets);
+            let fallback_ok = error.retryable != Some(false);
             if error.transient() && attempt < retry_limit {
                 tx.send(Event::Retry { attempt: attempt + 1, max: retry_limit, reason: text.clone() })
                     .await
@@ -1195,11 +1345,11 @@ impl Model {
                     SystemTime::now(),
                     RETRY_BACKOFF[attempt],
                 );
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(retry_jitter(wait)).await;
                 attempt += 1;
                 continue;
             }
-            return Err(text.into());
+            return Err(FinalFailure { text, retryable: fallback_ok }.into());
         }
     }
 
@@ -1214,6 +1364,38 @@ impl Model {
         requested: std::time::Instant,
         tx: &Sender<Event>,
         tools_advertised: bool,
+    ) -> Result<(Value, Usage)> {
+        let mut observed = Usage::default();
+        let mut result = self
+            .read_response_inner(response, api, key, requested, tx, tools_advertised, &mut observed)
+            .await;
+        if let Err(error) = &mut result
+            && let Some(first) = error.downcast_mut::<FirstDelta>()
+        {
+            first.usage = observed;
+        }
+        match result {
+            Err(error)
+                if error.downcast_ref::<FirstDelta>().is_none()
+                    && error.downcast_ref::<FinalFailure>().is_none()
+                    && error.downcast_ref::<StreamFailure>().is_none()
+                    && error.to_string() != "model output receiver closed" =>
+            {
+                Err(StreamFailure { text: error.to_string(), usage: observed, remote: true }.into())
+            }
+            result => result,
+        }
+    }
+
+    async fn read_response_inner(
+        &self,
+        response: Response,
+        api: Api,
+        key: Option<&str>,
+        requested: std::time::Instant,
+        tx: &Sender<Event>,
+        tools_advertised: bool,
+        observed: &mut Usage,
     ) -> Result<(Value, Usage)> {
         let is_json = response
             .headers()
@@ -1241,12 +1423,14 @@ impl Model {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => {
+                    *observed = decoder.usage.unwrap_or_default();
                     if decoder.attempt_committed() { return Err("model response interrupted".into()); }
                     // Never formatted: the transport error can include the request URL.
                     let timeout = error.is_timeout();
                     return Err(FirstDelta {
                         text: if timeout { STREAM_TIMEOUT.to_owned() } else { "model response interrupted".to_owned() },
                         timeout,
+                        usage: decoder.usage.unwrap_or_default(),
                     }
                     .into());
                 }
@@ -1268,10 +1452,14 @@ impl Model {
                         let sep = rest[pos];
                         let piece = &rest[..pos];
                         if buffer.is_empty() {
-                            decoder.line(piece, tx).await?;
+                            let parsed = decoder.line(piece, tx).await;
+                            *observed = decoder.usage.unwrap_or_default();
+                            parsed?;
                         } else {
                             buffer.extend_from_slice(piece);
-                            decoder.line(&buffer, tx).await?;
+                            let parsed = decoder.line(&buffer, tx).await;
+                            *observed = decoder.usage.unwrap_or_default();
+                            parsed?;
                             buffer.clear();
                         }
                         rest = &rest[pos + 1..];
@@ -1289,7 +1477,7 @@ impl Model {
             }
             if decoder.done {
                 if decoder.truncated() && !decoder.attempt_committed() {
-                    return Err(truncated_before_output().into());
+                    return Err(truncated_before_output(decoder.usage.unwrap_or_default()).into());
                 }
                 let usage = decoder.usage.unwrap_or_default();
                 return decoder.finish().map(|message| (message, usage));
@@ -1298,13 +1486,15 @@ impl Model {
         if is_json {
             if buffer.is_empty() {
                 // A 200 that closed without a body: nothing arrived to accept or reject.
-                return Err(truncated_before_output().into());
+                return Err(truncated_before_output(Usage::default()).into());
             }
             let value: Value = serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
             if api == Api::Responses {
                 decoder.cut = value["status"] == "incomplete"
                     && value["incomplete_details"]["reason"] == "max_output_tokens";
-                decoder.completed(&value, tx).await?;
+                let completed = decoder.completed(&value, tx).await;
+                *observed = decoder.usage.unwrap_or_default();
+                completed?;
                 let usage = decoder.usage.unwrap_or_default();
                 let cut = decoder.cut;
                 return decoder.finish().map(|mut message| {
@@ -1312,10 +1502,11 @@ impl Model {
                     (message, usage)
                 });
             }
+            let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
+            *observed = usage;
             if value.get("error").is_some_and(|v| !v.is_null()) {
                 return Err("model returned an error".into());
             }
-            let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
             let choice =
                 value.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or("missing model choice")?;
             let reason = choice.get("finish_reason").filter(|v| !v.is_null());
@@ -1329,7 +1520,9 @@ impl Model {
             } else {
                 validate_message(&message, key)?;
             }
-            decoder.progress(&message, true, tx).await?;
+            let progress = decoder.progress(&message, true, tx).await;
+            *observed = decoder.usage.unwrap_or_default();
+            progress?;
             decoder.cut = cut;
             if let Some(obj) = message.as_object_mut() {
                 obj.remove("reasoning_content");
@@ -1345,9 +1538,17 @@ impl Model {
             if let Some(text) = message["content"].as_str() { send_text(tx, &crate::render::Escape::default().filter(text)).await?; }
             Ok((message, usage))
         } else {
-            if !buffer.is_empty() { decoder.line(&buffer, tx).await?; }
-            decoder.event(tx).await?;
-            if decoder.truncated() && !decoder.attempt_committed() { return Err(truncated_before_output().into()); }
+            if !buffer.is_empty() {
+                let parsed = decoder.line(&buffer, tx).await;
+                *observed = decoder.usage.unwrap_or_default();
+                parsed?;
+            }
+            let event = decoder.event(tx).await;
+            *observed = decoder.usage.unwrap_or_default();
+            event?;
+            if decoder.truncated() && !decoder.attempt_committed() {
+                return Err(truncated_before_output(decoder.usage.unwrap_or_default()).into());
+            }
             let usage = decoder.usage.unwrap_or_default();
             decoder.finish().map(|message| (message, usage))
         }
@@ -1458,10 +1659,10 @@ fn build_client(url: &Url, authenticated: bool, no_proxy: bool, timeout: Duratio
 }
 
 /// Bind probe evidence to the request target without writing URLs or keys to disk.
-pub(crate) fn probe_id(profile: &str, model: &str, endpoint: &str, api: Api) -> String {
+pub(crate) fn probe_id(profile: &str, model: &str, endpoint: &str, api: Api, account: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for part in [profile, model, endpoint, api.label()] {
+    for part in [profile, model, endpoint, api.label(), account] {
         hash.update(part.as_bytes());
         hash.update([0]);
     }
@@ -1711,7 +1912,14 @@ impl Decoder<'_> {
         let name = std::mem::take(&mut self.event_name);
         if matches!(name.as_str(), "error" | "response.failed" | "response.incomplete") {
             let raw = std::mem::take(&mut self.data);
-            let detail = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+            let parsed = serde_json::from_str::<Value>(&raw).ok();
+            if let Some(value) = &parsed
+                && let Some(usage) = Usage::from_value(&value["response"]["usage"])
+                    .or_else(|| Usage::from_value(&value["usage"]))
+            {
+                self.usage = Some(usage);
+            }
+            let detail = parsed.as_ref().and_then(|v| {
                 v.pointer("/error/message")
                     .or_else(|| v.pointer("/response/error/message"))
                     .or_else(|| v.pointer("/response/incomplete_details/reason"))
@@ -1739,7 +1947,11 @@ impl Decoder<'_> {
         }
         let value: Value = serde_json::from_str(&data).map_err(|_| "invalid model stream JSON")?;
         if self.api == Api::Responses { return self.response_event(&name, &value, tx).await; }
-        let parsed_usage = Usage::from_value(&value["usage"]);
+        let parsed_usage = Usage::from_value(&value["usage"]).or_else(|| {
+            value["choices"].as_array().and_then(|choices| {
+                choices.iter().find_map(|choice| Usage::from_value(&choice["usage"]))
+            })
+        });
         if let Some(usage) = parsed_usage {
             self.usage = Some(usage); // the final numbers arrive in the last chunk
         }
@@ -2044,7 +2256,7 @@ mod tests {
         assert_eq!(switchable("model response interrupted"), None);
     }
 
-    fn server(
+    pub(super) fn server(
         status: &str,
         content_type: &str,
         body: &[u8],
@@ -2060,6 +2272,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
+            socket.set_nodelay(true).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -2099,7 +2312,7 @@ mod tests {
         (base, rx, handle)
     }
 
-    fn event(delta: Value, finish: Value) -> String {
+    pub(super) fn event(delta: Value, finish: Value) -> String {
         format!(
             "data: {}\r\n\r\n",
             json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
@@ -3079,7 +3292,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Serves one connection per reply, in order, and counts the requests it received.
-    fn server_sequence(
+    pub(super) fn server_sequence(
         replies: Vec<(&'static str, Vec<u8>)>,
     ) -> (
         String,
@@ -3893,8 +4106,9 @@ mod tests {
             assert!(head.starts_with(&format!("POST /v1/{path} ")), "{head}");
             assert_eq!(body.pointer(pointer), Some(&json!(level)));
         }
-        assert_eq!(detect_effort_spec(Api::Responses, "test-model", Some(&base)).source, "fallback");
-        assert_eq!(detect_effort_spec(Api::Chat, "test-model", Some(&base)).source, "learned");
+        let endpoint = format!("{base}/v1");
+        assert_eq!(detect_effort_spec(Api::Responses, "test-model", Some(&endpoint), &model.account_scope()).source, "fallback");
+        assert_eq!(detect_effort_spec(Api::Chat, "test-model", Some(&endpoint), &model.account_scope()).source, "learned");
         handle.join().unwrap();
     }
 
@@ -4380,11 +4594,13 @@ mod tests {
         .expect("a rejected effort parameter must be learned");
         assert_eq!(learned.mode, EffortMode::Unsupported);
         assert_eq!(learned.source, "learned");
-        let chat = detect_effort_spec(Api::Chat, model, Some(origin));
+        assert_eq!(detect_effort_spec(Api::Chat, model, Some(origin), "").source, "fallback");
+        capabilities::record_learned_effort(Api::Chat, origin, model, "", learned);
+        let chat = detect_effort_spec(Api::Chat, model, Some(origin), "");
         assert_eq!(chat.mode, EffortMode::Unsupported);
         assert_eq!(chat.source, "learned");
         assert_ne!(
-            detect_effort_spec(Api::Responses, model, Some(origin)).source,
+            detect_effort_spec(Api::Responses, model, Some(origin), "").source,
             "learned",
             "learning stays scoped to the protocol that rejected it"
         );
@@ -4461,7 +4677,7 @@ mod tests {
                 capabilities::learn_effort_from_400(Api::Chat, origin, model, text).is_none(),
                 "{text}"
             );
-            let spec = detect_effort_spec(Api::Chat, model, Some(origin));
+            let spec = detect_effort_spec(Api::Chat, model, Some(origin), "");
             assert_ne!(spec.source, "learned", "{text}");
             assert_ne!(spec.mode, EffortMode::Unsupported, "{text}");
             assert_eq!(spec.openai_wire(crate::Effort::High), Some("high"), "{text}");
@@ -4514,7 +4730,7 @@ mod tests {
         );
         let origin = base.strip_suffix("/v1").unwrap();
         assert_ne!(
-            detect_effort_spec(Api::Chat, model_name, Some(origin)).source,
+            detect_effort_spec(Api::Chat, model_name, Some(origin), &model.account_scope()).source,
             "learned"
         );
         assert_eq!(first.unwrap().0["content"], "effort recovered");
@@ -4581,7 +4797,7 @@ mod tests {
             capabilities::learn_effort_from_400(Api::Chat, origin, model, text).is_none(),
             "an exact value rejection must not be learned as a rejected parameter"
         );
-        let spec = detect_effort_spec(Api::Chat, model, Some(origin));
+        let spec = detect_effort_spec(Api::Chat, model, Some(origin), "");
         assert_ne!(spec.source, "learned", "{text}");
         assert_ne!(spec.mode, EffortMode::Unsupported, "{text}");
         assert_eq!(spec.openai_wire(crate::Effort::High), Some("high"), "{text}");
@@ -4632,7 +4848,7 @@ mod tests {
             "an exact value rejection must not disable effort on later turns"
         );
         let origin = base.strip_suffix("/v1").unwrap();
-        let spec = detect_effort_spec(Api::Chat, model_name, Some(origin));
+        let spec = detect_effort_spec(Api::Chat, model_name, Some(origin), &model.account_scope());
         assert_ne!(spec.source, "learned");
         assert_ne!(spec.mode, EffortMode::Unsupported);
         assert_eq!(first.unwrap().0["content"], "effort recovered");
@@ -4749,5 +4965,386 @@ fn chat_refusal54() {
     }
     for args in ["{secret54", r#"{"k":"secret\u0035\u0034"}"#] {
         assert!(validate_chat_reply(&mut example("", args), Some("secret54")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod w4_02_failure_tests {
+    use super::*;
+    use super::tests::{event, server, server_sequence};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    #[test]
+    fn model03_retry_jitter_is_injectable_bounded_and_never_shortens_wait() {
+        let base = Duration::from_millis(800);
+        let cap = Duration::from_millis(100);
+        let mut saw_spread = false;
+        for sample in 0..64u64 {
+            let wait = jittered(base, sample, cap);
+            assert!(wait >= base && wait <= base + cap, "{wait:?}");
+            saw_spread |= wait > base;
+        }
+        assert!(saw_spread && jittered(Duration::ZERO, 9, cap) == Duration::ZERO);
+    }
+
+    #[test]
+    fn model10_account_scope_probe_and_vision_ids_isolate_credentials() {
+        let base = "http://127.0.0.1:12345/v1";
+        let a = Model::without_proxy(base, Some("secret-alpha".into()), "same-model").unwrap();
+        let b = Model::without_proxy(base, Some("secret-beta".into()), "same-model").unwrap();
+        let anon = Model::without_proxy(base, None, "same-model").unwrap();
+        assert_ne!(a.account_scope(), b.account_scope());
+        assert_ne!(a.account_scope(), anon.account_scope());
+        let probe_a = probe_id("", &a.name, a.url.as_str(), a.api, &a.account_scope());
+        let probe_b = probe_id("", &b.name, b.url.as_str(), b.api, &b.account_scope());
+        for id in [a.account_scope(), a.vision_id(), probe_a.clone(), a.diagnostic_name(), a.diagnostic_profile()] {
+            assert!(!id.contains("secret-alpha") && !id.contains("secret-beta"), "credential leaked in diagnostic: {id}");
+        }
+        assert_ne!(a.vision_id(), b.vision_id());
+        assert_ne!(probe_a, probe_b);
+        let switched = a.reconfigure(Api::Responses, a.options.clone()).unwrap();
+        assert_ne!(switched.vision_id(), a.vision_id(), "protocol switch must not inherit another capability bucket");
+        let restored = switched.reconfigure(a.api, a.options.clone()).unwrap();
+        assert_eq!(restored.vision_id(), a.vision_id(), "restoring the same configuration restores its isolated bucket");
+    }
+
+    #[test]
+    fn model06_non_retryable_failure_cannot_switch_from_text_alone() {
+        let failure: Box<dyn std::error::Error + Send + Sync> =
+            FinalFailure { text: "model HTTP 503: try another".into(), retryable: false }.into();
+        assert!(switchable_error(&*failure).is_none(), "typed refusal suppresses fallback");
+        let quota: Box<dyn std::error::Error + Send + Sync> =
+            FinalFailure { text: "model HTTP 429: quota exhausted".into(), retryable: true }.into();
+        assert!(switchable_error(&*quota).is_some());
+        for text in ["model HTTP 400: unsupported reasoning_effort", "model HTTP 422: unknown stream_options"] {
+            let refusal: Box<dyn std::error::Error + Send + Sync> =
+                FinalFailure { text: text.into(), retryable: false }.into();
+            assert!(switchable_error(&*refusal).is_none(), "{text} must not fall back");
+        }
+    }
+
+    #[tokio::test]
+    async fn model06_typed_refusal_blocks_protocol_downgrade_and_usage_adaptation() {
+        let refused = br#"{"error":{"message":"refused","retryable":false}}"#.to_vec();
+        let (base, requests, count, handle) = server_sequence(vec![("404 Not Found", refused)]);
+        let responses = Model::configure(&base, None, "protocol", true, Api::Responses).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let error = responses.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        handle.join().unwrap();
+        assert!(error.contains("refused"), "original refusal survives: {error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "404 refusal must not downgrade protocol");
+        assert!(requests.try_recv().unwrap().starts_with("POST /v1/responses"));
+
+        let (base, requests, count, handle) = server_sequence(vec![
+            ("400 Bad Request", br#"{"error":{"message":"unknown parameter stream_options","retryable":false}}"#.to_vec()),
+        ]);
+        let chat = Model::new(&base, None, "usage").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let error = chat.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        handle.join().unwrap();
+        assert!(error.contains("unknown parameter"), "original refusal survives: {error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "usage-option adaptation must not bypass retryable:false");
+        assert!(requests.try_recv().unwrap().starts_with("POST /v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn model06_typed_refusal_is_non_retryable_and_feeds_account_gate() {
+        for (status, body) in [
+            ("404 Not Found", r#"{"error":{"message":"missing","retryable":false}}"#),
+            ("400 Bad Request", r#"{"error":{"message":"unsupported stream_options","retryable":false}}"#),
+            ("401 Unauthorized", r#"{"error":{"message":"bad key","retryable":false}}"#),
+            ("429 Too Many Requests", r#"{"error":{"message":"quota","type":"insufficient_quota","retryable":false}}"#),
+            ("503 Service Unavailable", r#"{"error":{"message":"down","retryable":false}}"#),
+        ] {
+            let (base, _requests, _count, handle) = server_sequence(vec![(status, body.as_bytes().to_vec())]);
+            let mut model = Model::new(&base, None, "refused").unwrap();
+            let gate = crate::scheduler::Gate::new(crate::scheduler::Policy::default());
+            model.provider = Some(gate.clone());
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let error = model.complete(&[], &[], &tx).await.unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(switchable_error(&*error), None, "{status} refusal must not fall back");
+            let failure = error.downcast_ref::<FinalFailure>().expect("typed final failure");
+            assert!(!failure.retryable, "{status} refusal stays non-retryable");
+            assert!(tokio::time::timeout(Duration::from_millis(20), gate.acquire_paced()).await.is_err(), "{status} must throttle its account gate");
+        }
+    }
+
+    #[tokio::test]
+    async fn model06_failed_remote_stream_feeds_gate_and_settles_reported_usage() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+            "event: error\ndata: {\"error\":{\"message\":\"upstream broke\"}}\n\n"
+        );
+        let (base, _requests, _count, handle) = server_sequence(vec![("200 OK", body.as_bytes().to_vec())]);
+        let mut model = Model::new(&base, None, "stream-failure").unwrap();
+        let gate = crate::scheduler::Gate::new(crate::scheduler::Policy::default());
+        model.provider = Some(gate.clone());
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = states.clone();
+        let budget = crate::scheduler::Budget(
+            crate::scheduler::Policy::default(),
+            Arc::new(std::sync::Mutex::new(crate::scheduler::Spend {
+                persist: Some(Arc::new(move |requests, tokens, in_flight, state| {
+                    recorded.lock().unwrap().push((requests, tokens, in_flight, state));
+                    Ok(())
+                })),
+                ..crate::scheduler::Spend::default()
+            })),
+        );
+        model.budget = Some(budget.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+        handle.join().unwrap();
+        assert!(error.contains("upstream broke"), "{error}");
+        {
+            let spend = budget.1.lock().unwrap();
+            assert_eq!((spend.requests, spend.tokens, spend.in_flight), (1, 5, 0));
+        }
+        assert_eq!(states.lock().unwrap().last().unwrap(), &(1, 5, 0, "settled"));
+        assert!(tokio::time::timeout(Duration::from_millis(20), gate.acquire_paced()).await.is_err(), "failed stream throttles the gate");
+    }
+
+    #[tokio::test]
+    async fn model06_error_replies_settle_reported_usage() {
+        let cases: [(&'static [u8], Api, &'static str, u64); 2] = [
+            (
+                br#"{"error":{"message":"denied"},"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}"#,
+                Api::Chat,
+                "model returned an error",
+                5,
+            ),
+            (
+                br#"{"status":"failed","error":{"message":"denied"},"usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}}"#,
+                Api::Responses,
+                "incomplete or rejected",
+                5,
+            ),
+        ];
+        for (body, api, expected, tokens) in cases {
+            let (base, _requests, handle) = server("200 OK", "application/json", body, false);
+            let mut model = Model::configure(&base, None, "error-usage", false, api).unwrap();
+            let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = states.clone();
+            let budget = crate::scheduler::Budget(
+                crate::scheduler::Policy::default(),
+                Arc::new(std::sync::Mutex::new(crate::scheduler::Spend {
+                    persist: Some(Arc::new(move |requests, tokens, in_flight, state| {
+                        recorded.lock().unwrap().push((requests, tokens, in_flight, state));
+                        Ok(())
+                    })),
+                    ..crate::scheduler::Spend::default()
+                })),
+            );
+            model.budget = Some(budget.clone());
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let error = model.complete(&[], &[], &tx).await.unwrap_err().to_string();
+            handle.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+            let spend = budget.1.lock().unwrap();
+            assert_eq!((spend.requests, spend.tokens, spend.in_flight), (1, tokens, 0));
+            assert_eq!(states.lock().unwrap().last().unwrap().3, "settled");
+        }
+    }
+
+    #[tokio::test]
+    async fn model06_first_delta_failure_settles_reported_usage() {
+        let truncated = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}]}\n\n".to_vec();
+        let ok = format!("{}data: [DONE]\r\n\r\n", event(json!({"content":"ok"}), json!("stop"))).into_bytes();
+        let (base, _requests, _count, handle) = server_sequence(vec![("200 OK", truncated), ("200 OK", ok)]);
+        let mut model = Model::configure(&base, None, "first-delta-usage", false, Api::Chat).unwrap();
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = states.clone();
+        let budget = crate::scheduler::Budget(
+            crate::scheduler::Policy::default(),
+            Arc::new(std::sync::Mutex::new(crate::scheduler::Spend {
+                persist: Some(Arc::new(move |requests, tokens, in_flight, state| {
+                    recorded.lock().unwrap().push((requests, tokens, in_flight, state));
+                    Ok(())
+                })),
+                ..crate::scheduler::Spend::default()
+            })),
+        );
+        model.budget = Some(budget.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let reply = model.complete(&[], &[], &tx).await.unwrap();
+        handle.join().unwrap();
+        assert_eq!(reply, json!({"role":"assistant","content":"ok"}));
+        let spend = budget.1.lock().unwrap();
+        assert_eq!((spend.requests, spend.tokens, spend.in_flight), (2, 4, 0));
+        assert_eq!(states.lock().unwrap().last().unwrap().3, "settled");
+    }
+
+    /// A native stream that fails after it already reported usage settles those tokens: an
+    /// interruption and a terminal stream error are final, so refunding them would
+    /// undercount the provider's billing.
+    #[tokio::test]
+    async fn model06_native_stream_faults_after_output_settle_observed_usage() {
+        let prefix = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        );
+        let error_event = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"upstream broke\"}}\n\n";
+        let cases: [(&'static str, String, &'static str); 2] = [
+            ("cut", prefix.to_owned(), "model response interrupted"),
+            ("200 OK", format!("{prefix}{error_event}"), "upstream broke"),
+        ];
+        for (status, body, expected) in cases {
+            let (base, _requests, _count, handle) =
+                server_sequence(vec![(status, body.into_bytes())]);
+            let mut model = Model::configure_with(
+                &base,
+                Some("sk-ant-fixture".to_owned()),
+                "claude-sonnet-4-5",
+                true,
+                Api::Anthropic,
+                Options::default(),
+            )
+            .unwrap();
+            let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = states.clone();
+            let budget = crate::scheduler::Budget(
+                crate::scheduler::Policy::default(),
+                Arc::new(std::sync::Mutex::new(crate::scheduler::Spend {
+                    persist: Some(Arc::new(move |requests, tokens, in_flight, state| {
+                        recorded.lock().unwrap().push((requests, tokens, in_flight, state));
+                        Ok(())
+                    })),
+                    ..crate::scheduler::Spend::default()
+                })),
+            );
+            model.budget = Some(budget.clone());
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let history = [json!({"role":"user","content":"hi"})];
+            let error = model.complete(&history, &[], &tx).await.unwrap_err();
+            handle.join().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                error
+                    .downcast_ref::<StreamFailure>()
+                    .is_some_and(|failure| failure.remote && failure.usage.total() == 11),
+                "{status}: {error}"
+            );
+            let spend = budget.1.lock().unwrap();
+            assert_eq!((spend.requests, spend.tokens, spend.in_flight), (1, 11, 0), "{status}");
+            assert_eq!(states.lock().unwrap().last().unwrap().3, "settled");
+        }
+    }
+
+    /// A native stream whose `message_start` reported usage and that then failed before
+    /// any output delta settles those tokens too: the error is final, so refunding them
+    /// would undercount the provider's billing.
+    #[tokio::test]
+    async fn model06_native_stream_faults_before_output_settle_observed_usage() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n",
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"upstream broke\"}}\n\n",
+        );
+        let (base, _requests, count, handle) = server_sequence(vec![("200 OK", body.as_bytes().to_vec())]);
+        let mut model = Model::configure_with(
+            &base,
+            Some("sk-ant-fixture".to_owned()),
+            "claude-sonnet-4-5",
+            true,
+            Api::Anthropic,
+            Options::default(),
+        )
+        .unwrap();
+        let states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = states.clone();
+        let budget = crate::scheduler::Budget(
+            crate::scheduler::Policy::default(),
+            Arc::new(std::sync::Mutex::new(crate::scheduler::Spend {
+                persist: Some(Arc::new(move |requests, tokens, in_flight, state| {
+                    recorded.lock().unwrap().push((requests, tokens, in_flight, state));
+                    Ok(())
+                })),
+                ..crate::scheduler::Spend::default()
+            })),
+        );
+        model.budget = Some(budget.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let history = [json!({"role":"user","content":"hi"})];
+        let error = model.complete(&history, &[], &tx).await.unwrap_err();
+        handle.join().unwrap();
+        assert!(error.to_string().contains("upstream broke"), "{error}");
+        assert!(
+            error
+                .downcast_ref::<StreamFailure>()
+                .is_some_and(|failure| failure.remote && failure.usage.total() == 15),
+            "{error}"
+        );
+        let spend = budget.1.lock().unwrap();
+        assert_eq!((spend.requests, spend.tokens, spend.in_flight), (1, 15, 0));
+        assert_eq!(states.lock().unwrap().last().unwrap(), &(1, 15, 0, "settled"));
+        assert_eq!(count.load(Ordering::SeqCst), 1, "an error event never retries");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model06_remote_failure_publishes_cooldown_before_releasing_provider_slot() {
+        let mut body = Vec::new();
+        for _ in 0..20 {
+            body.extend_from_slice(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n");
+        }
+        body.extend_from_slice(b"event: error\ndata: {\"error\":{\"message\":\"upstream broke\"}}\n\n");
+        let (base, _requests, handle) = server("200 OK", "text/event-stream", &body, true);
+        let mut first = Model::configure(&base, None, "cooldown-race", true, Api::Chat).unwrap();
+        let gate = crate::scheduler::Gate::new_provider(crate::scheduler::Policy::default());
+        first.provider = Some(gate.clone());
+        let second = first.clone();
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let first_task = tokio::spawn(async move { first.complete(&[], &[], &tx).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let competing = tokio::spawn(async move {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            second.complete(&[], &[], &tx).await
+        });
+        assert!(first_task.await.unwrap().is_err());
+        let early = tokio::time::timeout(Duration::from_millis(150), competing).await;
+        if let Ok(joined) = early {
+            handle.join().unwrap();
+            panic!("competing request started before cooldown was published: {joined:?}");
+        }
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn model10_protocol_fallback_expires_and_failed_fallback_is_not_cached() {
+        let (base, requests, _count, handle) = server_sequence(vec![
+            ("404 Not Found", br#"{\"error\":{\"message\":\"missing\"}}"#.to_vec()),
+            ("400 Bad Request", br#"{\"error\":{\"message\":\"bad fallback\",\"retryable\":false}}"#.to_vec()),
+            ("404 Not Found", br#"{\"error\":{\"message\":\"still missing\"}}"#.to_vec()),
+        ]);
+        let model = Model::configure(&base, None, "fallback", true, Api::Responses).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let _ = model.complete(&[], &[], &tx).await.unwrap_err();
+        assert_eq!(model.effective_api(), Api::Responses, "rejected fallback must not be cached");
+        let _ = model.complete(&[], &[], &tx).await.unwrap_err();
+        handle.join().unwrap();
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        let third = requests.recv().unwrap();
+        assert!(first.starts_with("POST /v1/responses"), "{first}");
+        assert!(second.starts_with("POST /v1/chat/completions"), "{second}");
+        assert!(third.starts_with("POST /v1/responses"), "unvalidated Chat fallback must reprobe: {third}");
+
+        let (base, requests, _count, handle) = server_sequence(vec![
+            ("404 Not Found", br#"{\"error\":{\"message\":\"missing\"}}"#.to_vec()),
+            ("200 OK", format!("{}data: [DONE]\r\n\r\n", event(json!({"content":"ok"}), json!("stop"))).into_bytes()),
+            ("404 Not Found", br#"{\"error\":{\"message\":\"reprobe\"}}"#.to_vec()),
+        ]);
+        let model = Model::configure(&base, None, "fallback-ok", true, Api::Responses).unwrap();
+        let reply = model.complete(&[], &[], &tx).await.unwrap();
+        assert_eq!(reply, json!({"role":"assistant","content":"ok"}));
+        assert_eq!(model.effective_api(), Api::Chat, "validated fallback is cached");
+        *model.api_fallback.lock().unwrap() = Some(Instant::now() - API_FALLBACK_TTL - Duration::from_secs(1));
+        assert_eq!(model.effective_api(), Api::Responses, "expired cache reprobes Responses");
+        let _ = model.complete(&[], &[], &tx).await.unwrap_err();
+        handle.join().unwrap();
+        assert!(requests.recv().unwrap().starts_with("POST /v1/responses"));
+        assert!(requests.recv().unwrap().starts_with("POST /v1/chat/completions"));
+        assert!(requests.recv().unwrap().starts_with("POST /v1/responses"));
     }
 }
