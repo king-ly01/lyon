@@ -109,7 +109,9 @@ fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| {
-                let _ = h.block_on(tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()));
+                h.block_on(async {
+                    let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()).await;
+                });
             });
         }
         Ok(h) => {
@@ -124,7 +126,9 @@ fn shutdown_pool_blocking(pool: Arc<LocalActorPool>) {
                 .enable_all()
                 .build()
             {
-                let _ = rt.block_on(tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()));
+                rt.block_on(async {
+                    let _ = tokio::time::timeout(SYNC_SHUTDOWN_TIMEOUT, pool.shutdown()).await;
+                });
             }
         }
     }
@@ -677,6 +681,14 @@ mod tests {
             .await
             .expect("shutdown_p4_runtime_async must not deadlock on current-thread runtime with live actor");
         });
+
+        // 6. Sync shutdown_p4_runtime() from a plain non-Tokio OS thread must NEVER panic ("no reactor running")!
+        let _pool_sync = get_or_init_actor_pool(&ws).unwrap();
+        std::thread::spawn(|| {
+            shutdown_p4_runtime();
+        })
+        .join()
+        .expect("shutdown_p4_runtime from plain non-Tokio OS thread must not panic");
 
         let _ = std::fs::remove_dir_all(&base);
     }
