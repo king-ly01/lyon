@@ -6,6 +6,7 @@ pub(super) struct Board {
     selected: usize,
     detail: bool,
     pub cancel: Option<u64>,
+    queued: usize,
 }
 impl Board {
     pub fn active(&self) -> bool {
@@ -18,6 +19,9 @@ impl Board {
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         self.rows = rows;
         true
+    }
+    pub(super) fn set_queued(&mut self, queued: usize) -> bool {
+        std::mem::replace(&mut self.queued, queued) != queued
     }
     pub fn key(&mut self, k: KeyEvent) -> bool {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('a') {
@@ -54,7 +58,14 @@ impl Board {
         if !self.active() || budget == 0 {
             return vec![];
         }
-        let count = |status: &str| self.rows.iter().filter(|s| s.status == status).count();
+        let count = |statuses: &[&str]| {
+            self.rows
+                .iter()
+                .filter(|s| statuses.contains(&s.status.as_str()))
+                .count()
+        };
+        let failed = count(&["failed", "cancelled", "error", "partial"]);
+        let tools_done: usize = self.rows.iter().map(|s| s.tools_done).sum();
         let hint = if self.open {
             "↑↓ Enter · x 取消 · Esc"
         } else {
@@ -62,11 +73,21 @@ impl Board {
         };
         let mut lines = Vec::new();
         if !(self.open && budget == 1) {
-            lines.push(format!(
-                "Agents · {} running · {} done  [{hint}]",
-                count("running"),
-                count("done")
-            ));
+            let mut head = format!(
+                "Agents · {} running",
+                count(&["running"])
+            );
+            if self.queued > 0 {
+                head.push_str(&format!(" · {} queued", self.queued));
+            }
+            head.push_str(&format!(" · {} done", count(&["done"])));
+            if failed > 0 {
+                head.push_str(&format!(" · {failed} failed"));
+            }
+            if tools_done > 0 {
+                head.push_str(&format!(" · {tools_done} tools"));
+            }
+            lines.push(format!("{head}  [{hint}]"));
         }
         let detail = self.open && self.detail;
         let n = budget
@@ -95,9 +116,9 @@ impl Board {
             let status = if a.status == "running" {
                 spin
             } else {
-                a.status
+                a.status.as_str()
             };
-            let phase = a.current_tool.as_deref().unwrap_or(a.phase);
+            let phase = a.current_tool.as_deref().unwrap_or(a.phase.as_str());
             lines.push(format!(
                 "{branch} {status} {}   {}   {phase}   {} tools · {:.1}s",
                 a.role, a.model, a.tools_done, a.elapsed_secs
@@ -134,8 +155,8 @@ mod tests {
         let mut state = State::default();
         state.insert("next prompt");
         state.board.update(vec![crate::engine::Snapshot {
-            id: 7, role: "review".into(), model: "local".into(), phase: "tool",
-            current_tool: None, tools_done: 0, elapsed_secs: 1., status: "running", tail: String::new(),
+            id: 7, role: "review".into(), model: "local".into(), phase: "tool".into(),
+            current_tool: None, tools_done: 0, elapsed_secs: 1., status: "running".into(), tail: String::new(),
         }]);
         let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
         state.key(ctrl_a);
@@ -154,10 +175,10 @@ mod tests {
     fn successful_turn_keeps_finished_history_for_the_board() {
         let mut state = State::default();
         let done = crate::engine::Snapshot {
-            id: 1, role: "review".into(), model: "local".into(), phase: "finished",
-            current_tool: None, tools_done: 1, elapsed_secs: 1., status: "done", tail: String::new(),
+            id: 1, role: "review".into(), model: "local".into(), phase: "finished".into(),
+            current_tool: None, tools_done: 1, elapsed_secs: 1., status: "done".into(), tail: String::new(),
         };
-        let stale = crate::engine::Snapshot { id: 2, status: "running", ..done.clone() };
+        let stale = crate::engine::Snapshot { id: 2, status: "running".into(), ..done.clone() };
         SessionPeer::None.finish_turn(&mut state, vec![stale, done.clone()]);
         assert!(!state.board.active());
         state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
@@ -171,11 +192,11 @@ mod tests {
                 id,
                 role: format!("review{id}"),
                 model: "local".into(),
-                phase: "tool",
+                phase: "tool".into(),
                 current_tool: None,
                 tools_done: 1,
                 elapsed_secs: 1.,
-                status: "running",
+                status: "running".into(),
                 tail: String::new(),
             })
             .collect()
@@ -207,11 +228,11 @@ mod tests {
                     id,
                     role: format!("review{id}"),
                     model: "local".into(),
-                    phase: "tool",
+                    phase: "tool".into(),
                     current_tool: Some("read_file".into()),
                     tools_done: 1,
                     elapsed_secs: 12.3,
-                    status: "running",
+                    status: "running".into(),
                     tail: "unsafe\x1b[2J tail".into(),
                 })
                 .collect(),
@@ -273,5 +294,57 @@ mod tests {
         assert_eq!(state.last_ctrl_c_at, None, "closing the board never arms the exit timer");
         assert!(matches!(state.key(ctrl_c), Action::None));
         assert!(state.last_ctrl_c_at.is_some(), "idle Ctrl+C arms the exit timer");
+    }
+
+    #[test]
+    fn board_header_lists_failed_queued_and_tools() {
+        let mut state = State::default();
+        let row = |id: u64, status: &str, tools: usize| crate::engine::Snapshot {
+            id,
+            role: "review".into(),
+            model: "local".into(),
+            phase: "tool".into(),
+            current_tool: None,
+            tools_done: tools,
+            elapsed_secs: 1.0,
+            status: status.to_owned(),
+            tail: String::new(),
+        };
+        state.board.update(vec![
+            row(1, "running", 2),
+            row(2, "done", 3),
+            row(3, "failed", 1),
+            row(4, "cancelled", 0),
+            row(5, "error", 1),
+        ]);
+        assert!(state.board.set_queued(2));
+        assert!(!state.board.set_queued(2));
+        let lines = state.board.lines(100, 24);
+        let head = strip_ansi_line(&lines[0]);
+        assert!(head.contains("1 running"), "{head}");
+        assert!(head.contains("2 queued") && head.contains("1 done"), "{head}");
+        assert!(head.contains("3 failed"), "{head}");
+        assert!(head.contains("7 tools"), "{head}");
+        assert!(head.contains("Ctrl+A"), "{head}");
+    }
+
+    #[test]
+    fn board_header_counts_partial_as_failed() {
+        let mut b = Board::default();
+        b.open = true;
+        b.update(vec![crate::engine::Snapshot {
+            id: 1,
+            role: "qa".into(),
+            model: "glm-5.4".into(),
+            phase: "partial".into(),
+            current_tool: None,
+            tools_done: 2,
+            elapsed_secs: 1.5,
+            status: "partial".into(),
+            tail: String::new(),
+        }]);
+        let lines = b.lines(100, 12);
+        assert!(!lines.is_empty());
+        assert!(lines[0].contains("1 failed"), "board header should count partial as failed: {}", lines[0]);
     }
 }

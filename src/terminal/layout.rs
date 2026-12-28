@@ -143,7 +143,6 @@ pub(super) fn plain_line(s: &str) -> Cow<'_, str> {
     Cow::Owned(out + rest)
 }
 
-#[cfg(test)]
 pub(super) fn strip_ansi_line(s: &str) -> String {
     plain_line(s).into_owned()
 }

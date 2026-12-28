@@ -77,6 +77,10 @@ pub enum WireEvent {
     QuestionResolved {
         id: u64,
     },
+    Subagents {
+        snapshots: Vec<crate::engine::Snapshot>,
+        queued: usize,
+    },
     TurnDone,
     HostClosing,
 }
@@ -138,6 +142,11 @@ impl WireEvent {
                 }),
                 Event::Usage { usage, prefix_hash } => json!({"type": "usage", "usage": usage.to_json(), "prefix_hash": prefix_hash}),
             },
+            Self::Subagents { snapshots, queued } => json!({
+                "type": "subagents",
+                "snapshots": snapshots,
+                "queued": queued,
+            }),
             Self::Line { text } => json!({"type": "line", "text": text}),
             Self::Error { text } => json!({"type": "error", "text": text}),
             Self::State {
@@ -246,6 +255,10 @@ impl WireEvent {
             "error" => Some(Self::Error {
                 text: value.get("text")?.as_str()?.to_owned(),
             }),
+            "subagents" => Some(Self::Subagents {
+                snapshots: serde_json::from_value(value["snapshots"].clone()).ok()?,
+                queued: value.get("queued")?.as_u64()? as usize,
+            }),
             "state" => Some(Self::State {
                 status: value.get("status")?.as_str()?.to_owned(),
                 queued: value.get("queued")?.as_u64()? as usize,
@@ -296,6 +309,9 @@ struct HostSnapshot {
     pending_approval: Option<WireEvent>,
     /// `(id, question, options, multi)` of a question still waiting for an answer.
     pending_question: Option<(u64, String, Vec<String>, bool)>,
+    /// Latest subagent roster of the running turn; replaced in place rather than appended
+    /// to the ring so an attaching client replays only the current state.
+    latest_subagents: Option<WireEvent>,
     turn_events: VecDeque<(u64, WireEvent)>,
 }
 
@@ -417,6 +433,40 @@ impl SessionHost {
         self.next_approval.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Publishes the subagent roster only when it meaningfully changed (status, tools,
+    /// queue depth); per-tick elapsed jitter alone does not trigger a broadcast.
+    /// Returns `true` when an event was published.
+    pub fn publish_subagents(
+        &self,
+        snapshots: &[crate::engine::Snapshot],
+        queued: usize,
+    ) -> bool {
+        let unchanged = match self.state.snapshot.lock().ok().as_ref().and_then(|s| s.latest_subagents.as_ref()) {
+            Some(WireEvent::Subagents { snapshots: prev, queued: q }) => {
+                *q == queued && prev.len() == snapshots.len()
+                    && prev.iter().zip(snapshots).all(|(a, b)| {
+                        a.id == b.id
+                            && a.role == b.role
+                            && a.model == b.model
+                            && a.phase == b.phase
+                            && a.current_tool == b.current_tool
+                            && a.tools_done == b.tools_done
+                            && a.status == b.status
+                            && a.tail == b.tail
+                    })
+            }
+            _ => snapshots.is_empty() && queued == 0,
+        };
+        if unchanged {
+            return false;
+        }
+        self.publish(WireEvent::Subagents {
+            snapshots: snapshots.to_vec(),
+            queued,
+        });
+        true
+    }
+
     pub fn publish(&self, event: WireEvent) {
         let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut snap) = self.state.snapshot.lock() {
@@ -434,12 +484,18 @@ impl SessionHost {
                     snap.turn_events.clear();
                     snap.turn_events.push_back((seq, event.clone()));
                 }
+                WireEvent::Subagents { .. } => {
+                    // Track the latest subagent roster separately from the bounded 256-event
+                    // turn_events ring so heavy progress traffic cannot evict it before attach.
+                    snap.latest_subagents = Some(event.clone());
+                }
                 WireEvent::TurnDone => {
                     snap.busy = false;
                     snap.status.clear();
                     snap.queued = 0;
                     snap.pending_approval = None;
                     snap.pending_question = None;
+                    snap.latest_subagents = None;
                     snap.turn_events.clear();
                 }
                 WireEvent::ApprovalRequested { .. } => {
@@ -767,7 +823,7 @@ async fn events_handler(
     }
     let rx = state.tx.subscribe();
     let replay: Vec<(u64, WireEvent)> = if let Ok(snap) = state.snapshot.lock() {
-        let mut list = Vec::with_capacity(snap.turn_events.len() + 2);
+        let mut list = Vec::with_capacity(snap.turn_events.len() + 4);
         list.push((
             0,
             WireEvent::State {
@@ -777,6 +833,9 @@ async fn events_handler(
             },
         ));
         list.extend(snap.turn_events.iter().cloned());
+        if let Some(event) = &snap.latest_subagents {
+            list.push((0, event.clone()));
+        }
         if let Some(event) = &snap.pending_approval {
             list.push((0, event.clone()));
         }
@@ -1627,6 +1686,53 @@ mod tests {
         drop(host);
         let _ = std::fs::remove_dir_all(desc.parent().unwrap());
     }
+
+    #[test]
+    fn latest_subagents_replayed_after_ring_eviction() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let sid = format!("test-subagents-replay-{}", std::process::id());
+        let host = SessionHost::start(&sid, rt.handle()).unwrap();
+        let snap = crate::engine::Snapshot {
+            id: 7,
+            role: "explore".into(),
+            model: "glm-5.4".into(),
+            phase: "tool".into(),
+            current_tool: Some("read_file".into()),
+            tools_done: 2,
+            elapsed_secs: 1.0,
+            status: "running".into(),
+            tail: String::new(),
+        };
+        assert!(host.publish_subagents(&[snap], 1));
+        for i in 0..300 {
+            host.publish(WireEvent::Line { text: format!("line {i}") });
+        }
+        // Attach a brand-new peer AFTER >256 events evicted the ring; replay must still deliver Subagents.
+        let desc_path = descriptor_path(&sid).unwrap();
+        let mut client = SessionClient::try_attach(&sid, rt.handle()).unwrap();
+        let mut saw_subagents = false;
+        for _ in 0..60 {
+            while let Some(ev) = client.try_recv() {
+                if let WireEvent::Subagents { snapshots, queued } = ev {
+                    if queued == 1 && snapshots.len() == 1 && snapshots[0].id == 7 {
+                        saw_subagents = true;
+                    }
+                }
+            }
+            if saw_subagents {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_subagents, "newly attached peer did not receive replayed latest_subagents after >256 events");
+        drop(client);
+        drop(host);
+        let _ = std::fs::remove_file(&desc_path);
+    }
 }
 
 #[test]
@@ -1639,4 +1745,5 @@ fn poll_warning_uses_local_text_and_requires_system_source() {
     assert_ne!(parsed.to_json()["text"], v["text"]);
     v["source"] = json!("assistant");
     assert!(WireEvent::from_json(&v).is_none());
+
 }

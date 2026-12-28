@@ -1,15 +1,15 @@
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
     pub id: u64,
     pub role: String,
     pub model: String,
-    pub phase: &'static str,
+    pub phase: String,
     pub current_tool: Option<String>,
     pub tools_done: usize,
     pub elapsed_secs: f64,
-    pub status: &'static str,
+    pub status: String,
     pub tail: String,
 }
 
@@ -28,11 +28,12 @@ impl AgentActivity {
                 "thinking"
             } else {
                 "streaming"
-            },
+            }
+            .to_owned(),
             current_tool: tool,
             tools_done: self.tools_done,
             elapsed_secs: (self.started.elapsed().as_millis() / 100) as f64 / 10.,
-            status: self.status,
+            status: self.status.to_owned(),
             tail: self.tail.clone(),
         }
     }

@@ -17,10 +17,12 @@ pub(super) enum ActivityKind {
     Background,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ActivityItem {
     pub(super) key: String,
     pub(super) kind: ActivityKind,
+    /// Raw tool name for `Tool` rows (empty otherwise); lets `lines` hide wrapper tools.
+    pub(super) tool_name: String,
     pub(super) started_clock: String,
     pub(super) started: Instant,
     pub(super) finished: Option<Instant>,
@@ -142,7 +144,9 @@ pub(super) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str
         "web_fetch" | "web_search" => ("Web", &["Web ", "Fetch ", "Search "]),
         "update_tasks" | "tasks" => ("Tasks", &["Update ", "Tasks "]),
         "ask_question" => ("Ask", &["Ask "]),
-        "delegate" | "agent" | "spawn_agent" => ("Agent", &["Agent ", "Delegate "]),
+        "delegate" | "orchestrate" | "agent" | "spawn_agent" => {
+            ("Agent", &["Agent ", "Delegate ", "Orchestrate "])
+        }
         _ if lower_name.starts_with("mcp__") || lower_name.contains("mcp") => ("MCP", &["MCP "]),
         _ => {
             if let Some(first) = raw_title.split_whitespace().next()
@@ -207,8 +211,13 @@ pub(super) fn format_tool_marquee(name: &str, title: Option<&str>, summary: &str
 pub(super) struct ActivityMarquee {
     items: Vec<ActivityItem>,
     tick: usize,
+    // Turn-persistent subagent bookkeeping: survives `prune()` and is only reset by
+    // `clear_tools()` / `clear_all()` so counts stay visible while the parent synthesizes.
     subagent_done_keys: std::collections::HashSet<String>,
+    subagent_failed_keys: std::collections::HashSet<String>,
+    subagent_seen_keys: std::collections::HashSet<String>,
     subagent_tools_by_key: std::collections::HashMap<String, usize>,
+    subagent_queued: usize,
 }
 
 impl ActivityMarquee {
@@ -232,24 +241,92 @@ impl ActivityMarquee {
             }
             keep
         });
-        for key in &removed {
-            self.subagent_done_keys.remove(key);
-            self.subagent_tools_by_key.remove(key);
-        }
         self.items.len() != before
+    }
+
+    fn clear_subagents(&mut self) {
+        self.subagent_done_keys.clear();
+        self.subagent_failed_keys.clear();
+        self.subagent_seen_keys.clear();
+        self.subagent_tools_by_key.clear();
+        self.subagent_queued = 0;
     }
 
     pub(super) fn clear_tools(&mut self) {
         // Tools and subagents belong to the finished turn; background jobs span turns.
         self.items.retain(|it| it.kind == ActivityKind::Background);
-        self.subagent_done_keys.clear();
-        self.subagent_tools_by_key.clear();
+        self.clear_subagents();
     }
 
     pub(super) fn clear_all(&mut self) {
         self.items.clear();
-        self.subagent_done_keys.clear();
-        self.subagent_tools_by_key.clear();
+        self.clear_subagents();
+    }
+
+    /// True while the turn still has anything subagent-related to show: a live row, queued
+    /// work, or finished agents whose counts must persist until the turn ends.
+    pub(super) fn has_subagents(&self) -> bool {
+        self.subagent_queued > 0
+            || !self.subagent_done_keys.is_empty()
+            || !self.subagent_failed_keys.is_empty()
+            || self
+                .items
+                .iter()
+                .any(|it| it.kind == ActivityKind::Subagent && it.status == "running")
+    }
+
+    /// `(running, queued, done, failed)` for this turn's subagents.
+    pub(super) fn subagent_counts(&self) -> (usize, usize, usize, usize) {
+        let running = self
+            .items
+            .iter()
+            .filter(|it| it.kind == ActivityKind::Subagent && it.status == "running")
+            .count();
+        (
+            running,
+            self.subagent_queued,
+            self.subagent_done_keys.len(),
+            self.subagent_failed_keys.len(),
+        )
+    }
+
+    /// Compact persistent badge for the bottom status bar (e.g. `子代理 2运行·3完成` /
+    /// `agents 2 run·3 done`). Zero-valued queued/failed parts are omitted.
+    pub(super) fn subagent_summary_badge(&self) -> Option<String> {
+        if !self.has_subagents() {
+            return None;
+        }
+        let (running, queued, done, failed) = self.subagent_counts();
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if crate::i18n::current() == crate::i18n::Lang::En {
+            if running > 0 {
+                parts.push(format!("{running} run"));
+            }
+            if queued > 0 {
+                parts.push(format!("{queued} queued"));
+            }
+            if done > 0 {
+                parts.push(format!("{done} done"));
+            }
+            if failed > 0 {
+                parts.push(format!("{failed} failed"));
+            }
+            (!parts.is_empty()).then(|| format!("agents {}", parts.join("·")))
+        } else {
+            if running > 0 {
+                parts.push(format!("{running}运行"));
+            }
+            if queued > 0 {
+                parts.push(format!("{queued}排队"));
+            }
+            if done > 0 {
+                parts.push(format!("{done}完成"));
+            }
+            if failed > 0 {
+                parts.push(format!("{failed}失败"));
+            }
+            (!parts.is_empty()).then(|| format!("子代理 {}", parts.join("·")))
+        }
     }
 
     pub(super) fn on_tool_start(&mut self, call_id: Option<&str>, name: &str, title: &str) {
@@ -265,6 +342,7 @@ impl ActivityMarquee {
         self.items.push(ActivityItem {
             key,
             kind: ActivityKind::Tool,
+            tool_name: name.trim().to_ascii_lowercase(),
             started_clock: clock_hms_now(),
             started: Instant::now(),
             finished: None,
@@ -310,26 +388,53 @@ impl ActivityMarquee {
             item.elapsed_override = Some(elapsed.as_secs_f64());
         }
     }
-
-    pub(super) fn sync_agents(&mut self, snapshots: &[crate::engine::Snapshot]) {
+    /// Reconciles this turn's subagent snapshots into live rows plus turn-persistent
+    /// counts. Returns `true` when anything on screen may have changed.
+    pub(super) fn sync_agents(
+        &mut self,
+        snapshots: &[crate::engine::Snapshot],
+        queued: usize,
+    ) -> bool {
         let now = Instant::now();
+        let before = self.items.clone();
+        let done_before = self.subagent_done_keys.clone();
+        let failed_before = self.subagent_failed_keys.clone();
         let mut active_keys = std::collections::HashSet::new();
-        let mut done_keys = std::collections::HashSet::new();
-        let mut tools_by_key = std::collections::HashMap::new();
+        self.subagent_queued = queued;
         for snap in snapshots {
             let key = format!("agent:{}", snap.id);
             active_keys.insert(key.clone());
-            let st: &'static str = match snap.status {
+            let st: &'static str = match snap.status.as_str() {
                 "running" => "running",
                 "done" => "done",
+                "partial" => "partial",
                 "cancelled" | "failed" | "error" => "failed",
-                _ => "done",
+                _ => "failed",
             };
+            match snap.status.as_str() {
+                "running" => {
+                    self.subagent_done_keys.remove(&key);
+                    self.subagent_failed_keys.remove(&key);
+                }
+                "done" => {
+                    self.subagent_failed_keys.remove(&key);
+                    self.subagent_done_keys.insert(key.clone());
+                }
+                "partial" | "cancelled" | "failed" | "error" => {
+                    self.subagent_done_keys.remove(&key);
+                    self.subagent_failed_keys.insert(key.clone());
+                }
+                _ => {
+                    self.subagent_done_keys.remove(&key);
+                    self.subagent_failed_keys.insert(key.clone());
+                }
+            }
+            self.subagent_tools_by_key.insert(key.clone(), snap.tools_done);
             let phase = snap
                 .current_tool
                 .as_deref()
                 .map(|t| format_tool_marquee(t, Some(t), "", 40))
-                .unwrap_or_else(|| snap.phase.to_owned());
+                .unwrap_or_else(|| snap.phase.clone());
             let tail_snip = snap
                 .tail
                 .lines()
@@ -344,10 +449,7 @@ impl ActivityMarquee {
                 format!("{phase} · {}", clip(&tail_snip, 36))
             };
             let label = format!("#{} [{}] ({})", snap.id, safe(&snap.role), safe(&snap.model));
-            tools_by_key.insert(key.clone(), snap.tools_done);
-            if st != "running" {
-                done_keys.insert(key.clone());
-            }
+            let first_seen = self.subagent_seen_keys.insert(key.clone());
             if let Some(item) = self.items.iter_mut().find(|it| it.key == key) {
                 let was_running = item.status == "running";
                 item.label = label;
@@ -362,9 +464,26 @@ impl ActivityMarquee {
                 self.items.push(ActivityItem {
                     key,
                     kind: ActivityKind::Subagent,
+                    tool_name: String::new(),
                     started_clock: clock_hms_now(),
                     started: now,
                     finished: None,
+                    label,
+                    detail,
+                    tools_done: snap.tools_done,
+                    status: st,
+                    elapsed_override: Some(snap.elapsed_secs),
+                });
+            } else if first_seen {
+                // Fast-finishing subagent first observed in a terminal state: still give it
+                // a lingering row so it is never silently dropped from the live view.
+                self.items.push(ActivityItem {
+                    key,
+                    kind: ActivityKind::Subagent,
+                    tool_name: String::new(),
+                    started_clock: clock_hms_now(),
+                    started: now,
+                    finished: Some(now),
                     label,
                     detail,
                     tools_done: snap.tools_done,
@@ -384,19 +503,12 @@ impl ActivityMarquee {
                 self.subagent_done_keys.insert(item.key.clone());
             }
         }
-        // Keep only this turn's snapshots plus the rows still lingering on screen.
-        for item in self
-            .items
-            .iter()
-            .filter(|it| it.kind == ActivityKind::Subagent)
-        {
-            tools_by_key.entry(item.key.clone()).or_insert(item.tools_done);
-            if item.status != "running" {
-                done_keys.insert(item.key.clone());
-            }
-        }
-        self.subagent_done_keys = done_keys;
-        self.subagent_tools_by_key = tools_by_key;
+        before.iter().zip(&self.items).any(|(a, b)| {
+            a != b && (a.label != b.label || a.detail != b.detail || a.status != b.status || a.tools_done != b.tools_done)
+        })
+            || before.len() != self.items.len()
+            || done_before != self.subagent_done_keys
+            || failed_before != self.subagent_failed_keys
     }
 
     pub(super) fn sync_background<'a>(&mut self, bg: impl Iterator<Item = (&'a str, &'a str, Duration)>) {
@@ -416,6 +528,7 @@ impl ActivityMarquee {
                 self.items.push(ActivityItem {
                     key,
                     kind: ActivityKind::Background,
+                    tool_name: String::new(),
                     started_clock: clock_hms_now(),
                     started: now,
                     finished: None,
@@ -448,19 +561,35 @@ impl ActivityMarquee {
     }
 
     pub(super) fn lines(&self, width: usize, max_rows: usize, color: bool) -> Vec<String> {
-        if self.items.is_empty() || width < 18 || max_rows == 0 {
+        if width < 18 || max_rows == 0 {
+            return Vec::new();
+        }
+        let (sub_running, sub_queued, sub_done, sub_failed) = self.subagent_counts();
+        let has_sub_header = self.has_subagents() && max_rows >= 1;
+        if self.items.is_empty() && !has_sub_header {
             return Vec::new();
         }
         let now = Instant::now();
+        // While subagents are in play, hide the parent's wrapper tool rows (`delegate`,
+        // `orchestrate`, ...) so the real per-agent rows get the full slot budget.
+        let wrapper_tool = |it: &ActivityItem| {
+            it.kind == ActivityKind::Tool
+                && has_sub_header
+                && matches!(
+                    it.tool_name.as_str(),
+                    "delegate" | "orchestrate" | "spawn_agent" | "subagent"
+                )
+        };
         let mut visible: Vec<&ActivityItem> = self
             .items
             .iter()
             .filter(|it| {
-                it.status == "running"
-                    || it.finished.is_some_and(|t| now.saturating_duration_since(t) < DONE_LINGER)
+                !wrapper_tool(it)
+                    && (it.status == "running"
+                        || it.finished.is_some_and(|t| now.saturating_duration_since(t) < DONE_LINGER))
             })
             .collect();
-        if visible.is_empty() {
+        if visible.is_empty() && !has_sub_header {
             return Vec::new();
         }
         // Running subagents & background jobs first, then running tools, then recently completed.
@@ -476,17 +605,6 @@ impl ActivityMarquee {
         });
 
         let total = visible.len();
-        let sub_running = self
-            .items
-            .iter()
-            .filter(|it| it.kind == ActivityKind::Subagent && it.status == "running")
-            .count();
-        let sub_done_in_items = self
-            .items
-            .iter()
-            .filter(|it| it.kind == ActivityKind::Subagent && it.status != "running")
-            .count();
-        let sub_done = self.subagent_done_keys.len().max(sub_done_in_items);
         let sub_tools: usize = if !self.subagent_tools_by_key.is_empty() {
             self.subagent_tools_by_key.values().sum()
         } else {
@@ -496,7 +614,6 @@ impl ActivityMarquee {
                 .map(|it| it.tools_done)
                 .sum()
         };
-        let has_sub_header = (sub_running + sub_done) > 0 && max_rows >= 2;
         let rows_for_items = if has_sub_header { max_rows - 1 } else { max_rows };
         let show_more = total > rows_for_items && rows_for_items >= 2;
         let slot_count = if show_more {
@@ -510,17 +627,39 @@ impl ActivityMarquee {
         );
         if has_sub_header {
             let is_en = crate::i18n::current() == crate::i18n::Lang::En;
-            let hdr_plain = if is_en {
-                if sub_tools > 0 {
-                    format!("  ▸ Subagents · {sub_running} running · {sub_done} done · {sub_tools} tools (Ctrl+A)")
-                } else {
-                    format!("  ▸ Subagents · {sub_running} running · {sub_done} done (Ctrl+A)")
+            let mut parts: Vec<String> = Vec::with_capacity(6);
+            if is_en {
+                parts.push(format!("{sub_running} running"));
+                if sub_queued > 0 {
+                    parts.push(format!("{sub_queued} queued"));
                 }
-            } else if sub_tools > 0 {
-                format!("  ▸ 子代理 · {sub_running} 运行中 · {sub_done} 已完成 · {sub_tools} 工具调用 (Ctrl+A 看板)")
+                parts.push(format!("{sub_done} done"));
+                if sub_failed > 0 {
+                    parts.push(format!("{sub_failed} failed"));
+                }
+                if sub_tools > 0 {
+                    parts.push(format!("{sub_tools} tools"));
+                }
+                parts.push("Ctrl+A".to_owned());
             } else {
-                format!("  ▸ 子代理 · {sub_running} 运行中 · {sub_done} 已完成 (Ctrl+A 看板)")
-            };
+                parts.push(format!("{sub_running} 运行中"));
+                if sub_queued > 0 {
+                    parts.push(format!("{sub_queued} 排队"));
+                }
+                parts.push(format!("{sub_done} 已完成"));
+                if sub_failed > 0 {
+                    parts.push(format!("{sub_failed} 失败"));
+                }
+                if sub_tools > 0 {
+                    parts.push(format!("{sub_tools} 工具调用"));
+                }
+                parts.push("Ctrl+A 看板".to_owned());
+            }
+            let hdr_plain = format!(
+                "  ▸ {} · {}",
+                if is_en { "Subagents" } else { "子代理" },
+                parts.join(" · ")
+            );
             out.push(styled(inline_clip(&hdr_plain, width), "1;36", color));
         }
 
@@ -638,13 +777,13 @@ mod tests {
             id: 1,
             role: "QA-Reviewer".into(),
             model: "6.3-astra".into(),
-            phase: "tool",
+            phase: "tool".into(),
             current_tool: Some("read_file".into()),
             tools_done: 3,
             elapsed_secs: 14.2,
-            status: "running",
+            status: "running".into(),
             tail: "inspecting src/voice.rs".into(),
-        }]);
+        }], 0);
         m.sync_background(std::iter::once((
             "abcdef123456",
             "gh run watch",
@@ -752,11 +891,11 @@ mod tests {
             id,
             role: "QA-Reviewer".into(),
             model: "6.3-astra".into(),
-            phase: if status == "running" { "tool" } else { "finished" },
+            phase: if status == "running" { "tool" } else { "finished" }.to_owned(),
             current_tool: None,
             tools_done,
             elapsed_secs: 1.0,
-            status,
+            status: status.to_owned(),
             tail: String::new(),
         }
     }
@@ -769,24 +908,24 @@ mod tests {
     fn round46_four_agents_finish_once() {
         let mut m = ActivityMarquee::default();
         let mut rows = (1..=4).map(|id| snapshot(id, "running", 1)).collect::<Vec<_>>();
-        m.sync_agents(&rows);
+        m.sync_agents(&rows, 0);
         for i in [3, 0, 2, 1] {
             rows[i] = snapshot(i as u64 + 1, "done", 2);
-            m.sync_agents(&rows);
+            m.sync_agents(&rows, 0);
         }
-        m.sync_agents(&rows);
+        m.sync_agents(&rows, 0);
         let lines = plain_lines(&m.lines(120, 3, false));
         assert!(lines[0].contains("4 已完成") || lines[0].contains("4 done"), "{lines:?}");
         assert!(lines[0].contains("8 工具调用") || lines[0].contains("8 tools"), "{lines:?}");
         m.clear_tools();
-        m.sync_agents(&[]);
+        m.sync_agents(&[], 0);
         assert!(m.items.is_empty());
     }
 
     #[test]
     fn subagent_counts_and_tools_reset_when_the_turn_ends() {
         let mut m = ActivityMarquee::default();
-        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)]);
+        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)], 0);
         let live = plain_lines(&m.lines(120, 4, false));
         assert!(
             live[0].contains("2 运行中") || live[0].contains("2 running"),
@@ -797,7 +936,7 @@ mod tests {
             "{live:?}"
         );
 
-        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)]);
+        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)], 0);
         let done = plain_lines(&m.lines(120, 4, false));
         assert!(
             (done[0].contains("2 已完成") && done[0].contains("8 工具调用"))
@@ -807,7 +946,7 @@ mod tests {
 
         m.clear_tools();
         assert!(m.items.iter().all(|it| it.kind != ActivityKind::Subagent));
-        m.sync_agents(&[]);
+        m.sync_agents(&[], 0);
 
         m.on_tool_start(Some("next-1"), "shell", "Shell cargo test");
         let tool_only = plain_lines(&m.lines(120, 3, false));
@@ -818,7 +957,7 @@ mod tests {
             "stale subagent summary leaked into a later turn: {tool_only:?}"
         );
 
-        m.sync_agents(&[snapshot(1, "running", 1)]);
+        m.sync_agents(&[snapshot(1, "running", 1)], 0);
         let next = plain_lines(&m.lines(120, 4, false));
         assert!(
             (next[0].contains("1 运行中")
@@ -834,7 +973,7 @@ mod tests {
     #[test]
     fn subagent_header_names_the_existing_board_shortcut() {
         let mut m = ActivityMarquee::default();
-        m.sync_agents(&[snapshot(1, "running", 0)]);
+        m.sync_agents(&[snapshot(1, "running", 0)], 0);
         {
             let _guard = crate::i18n::scoped(crate::i18n::Lang::ZhCn);
             let lines = plain_lines(&m.lines(120, 3, false));
@@ -878,12 +1017,12 @@ mod tests {
     #[test]
     fn new_turn_before_lingering_rows_expire_excludes_stale_subagent_totals_and_tools() {
         let mut m = ActivityMarquee::default();
-        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)]);
-        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)]);
+        m.sync_agents(&[snapshot(1, "running", 3), snapshot(2, "running", 5)], 0);
+        m.sync_agents(&[snapshot(1, "done", 3), snapshot(2, "done", 5)], 0);
         m.clear_tools();
 
         // The next turn's #1 starts before the previous turn's #1 and #2 rows expire.
-        m.sync_agents(&[snapshot(1, "running", 1)]);
+        m.sync_agents(&[snapshot(1, "running", 1)], 0);
         let lines = plain_lines(&m.lines(120, 4, false));
         assert!(
             (lines[0].contains("1 运行中")
@@ -894,5 +1033,159 @@ mod tests {
                     && lines[0].contains("1 tools")),
             "new turn counted lingering prior subagents: {lines:?}"
         );
+    }
+
+    fn running(id: u64, tool: Option<&str>, tools: usize) -> crate::engine::Snapshot {
+        crate::engine::Snapshot {
+            id,
+            role: "Builder".into(),
+            model: "local".into(),
+            phase: "tool".into(),
+            current_tool: tool.map(str::to_owned),
+            tools_done: tools,
+            elapsed_secs: 3.5,
+            status: "running".into(),
+            tail: "step 2/3\n".into(),
+        }
+    }
+
+    #[test]
+    fn fast_finished_subagent_is_not_dropped_on_first_sync() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "done", 4)], 0);
+        let lines = plain_lines(&m.lines(100, 3, false));
+        assert!(lines.iter().any(|l| l.contains("#1 [QA-Reviewer]")), "{lines:?}");
+        assert_eq!(m.subagent_counts(), (0, 0, 1, 0));
+
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(2, "failed", 1)], 0);
+        let lines = plain_lines(&m.lines(100, 3, false));
+        assert!(lines.iter().any(|l| l.contains("#2 [QA-Reviewer]")), "{lines:?}");
+        assert_eq!(m.subagent_counts(), (0, 0, 0, 1));
+    }
+
+    #[test]
+    fn failed_and_cancelled_are_counted_separately_from_done() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(
+            &[
+                snapshot(1, "done", 1),
+                snapshot(2, "failed", 1),
+                snapshot(3, "cancelled", 1),
+                snapshot(4, "error", 1),
+            ],
+            0,
+        );
+        assert_eq!(m.subagent_counts(), (0, 0, 1, 3));
+        let mut rows = vec![
+            snapshot(1, "done", 1),
+            snapshot(2, "running", 1),
+            snapshot(3, "cancelled", 1),
+            snapshot(4, "error", 1),
+        ];
+        rows[1] = snapshot(2, "done", 2);
+        m.sync_agents(&rows, 0);
+        assert_eq!(m.subagent_counts(), (0, 0, 2, 2));
+        let lines = plain_lines(&m.lines(100, 6, false));
+        assert!(lines[0].contains("2 失败") || lines[0].contains("2 failed"), "{lines:?}");
+    }
+
+    #[test]
+    fn queued_count_shows_in_header_and_badge() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "running", 2)], 3);
+        let lines = plain_lines(&m.lines(100, 4, false));
+        assert!(
+            (lines[0].contains("3 排队") && lines[0].contains("1 运行中"))
+                || (lines[0].contains("3 queued") && lines[0].contains("1 running")),
+            "{lines:?}"
+        );
+        let badge = m.subagent_summary_badge().unwrap();
+        assert!(
+            badge == "子代理 1运行·3排队" || badge == "agents 1 run·3 queued",
+            "{badge}"
+        );
+        m.clear_tools();
+        assert!(m.subagent_summary_badge().is_none());
+    }
+
+    #[test]
+    fn counts_persist_after_done_linger_until_turn_ends() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[snapshot(1, "running", 1), snapshot(2, "running", 1)], 0);
+        m.sync_agents(&[snapshot(1, "done", 2), snapshot(2, "failed", 1)], 0);
+        for it in &mut m.items {
+            it.finished = Some(Instant::now() - DONE_LINGER - Duration::from_millis(50));
+        }
+        assert!(m.prune());
+        assert!(m.items.is_empty());
+        assert!(m.has_subagents());
+        assert_eq!(m.subagent_counts(), (0, 0, 1, 1));
+        let lines = plain_lines(&m.lines(100, 4, false));
+        assert_eq!(lines.len(), 1, "header alone after rows expire: {lines:?}");
+        assert!(lines[0].contains("Ctrl+A"), "{lines:?}");
+        m.clear_tools();
+        assert!(!m.has_subagents());
+        assert!(m.lines(100, 4, false).is_empty());
+    }
+
+    #[test]
+    fn single_row_budget_still_renders_subagent_header() {
+        let mut m = ActivityMarquee::default();
+        m.sync_agents(&[running(1, Some("read_file"), 3)], 0);
+        let lines = plain_lines(&m.lines(80, 1, false));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("子代理") || lines[0].contains("Subagents"), "{lines:?}");
+        assert!(lines[0].contains("3 tools") || lines[0].contains("3 工具调用"), "{lines:?}");
+    }
+
+    #[test]
+    fn wrapper_tools_do_not_duplicate_subagent_rows() {
+        for wrapper in ["subagent", "delegate", "orchestrate", "spawn_agent"] {
+            let mut m = ActivityMarquee::default();
+            m.on_tool_start(Some("w"), wrapper, "Agent run review");
+            m.sync_agents(&[running(1, Some("read_file"), 2)], 0);
+            let lines = plain_lines(&m.lines(100, 6, false));
+            assert_eq!(lines.len(), 2, "{wrapper}: {lines:?}");
+            assert!(lines[1].contains("#1 [Builder]") && lines[1].contains("Read(read_file)"), "{lines:?}");
+            assert!(lines[1].contains("2 tools") || lines[1].contains("2 工具"), "{lines:?}");
+            assert!(lines[1].contains("step 2/3"), "{lines:?}");
+            assert!(
+                !lines.iter().any(|l| l.contains("run review")),
+                "{wrapper} wrapper row leaked: {lines:?}"
+            );
+            // Other parent tools still render alongside.
+            let mut m = ActivityMarquee::default();
+            m.on_tool_start(Some("w"), "shell", "Shell cargo test");
+            m.sync_agents(&[running(1, None, 0)], 0);
+            assert_eq!(m.lines(100, 6, false).len(), 3);
+        }
+        assert_eq!(
+            format_tool_marquee("orchestrate", Some("Orchestrate pipeline"), "", 60),
+            "Agent(pipeline)"
+        );
+        assert_eq!(format_tool_marquee("orchestrate", None, "run tests", 60), "Agent(run tests)");
+    }
+
+    #[test]
+    fn partial_subagent_counts_as_failed_not_done() {
+        let mut m = ActivityMarquee::default();
+        let snap = crate::engine::Snapshot {
+            id: 99,
+            role: "verify".into(),
+            model: "glm-5.4".into(),
+            phase: "partial".into(),
+            current_tool: None,
+            tools_done: 3,
+            elapsed_secs: 2.1,
+            status: "partial".into(),
+            tail: "verification failed".into(),
+        };
+        m.sync_agents(&[snap], 0);
+        assert_eq!(m.subagent_counts(), (0, 0, 0, 1));
+        let lines = m.lines(100, 4, false);
+        let joined = lines.join("\n");
+        assert!(joined.contains("1 失败") || joined.contains("1 failed"), "header missing failed count for partial: {joined}");
+        assert!(joined.contains("partial"), "row should render partial state, not done: {joined}");
     }
 }

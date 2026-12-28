@@ -44,23 +44,43 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
         Vec::new()
     };
     let max_panel = usize::from(rows.saturating_sub(FOOTER + 3)).min(8);
+    let has_subagents = state.turn_active && state.activity.has_subagents();
+    let has_act = state.activity.has_live() || has_subagents;
     let mut dock_panel: Vec<String> = Vec::new();
+    let mut rendered_subagents_in_dock = false;
     if !list && entries.is_empty() && board.is_empty() && max_panel >= 1 {
         let has_tasks = state.turn_active && !state.task_steps.is_empty();
-        let has_act = state.activity.has_live();
         if has_tasks && has_act {
-            let task_budget = if max_panel >= 5 { 3 } else { 2 }.min(max_panel);
-            let act_budget = max_panel.saturating_sub(task_budget);
-            dock_panel.extend(state.task_panel_lines(width, task_budget, color));
-            if act_budget > 0 {
-                dock_panel.extend(state.activity.lines(width, act_budget, color));
+            if max_panel == 1 {
+                // task_panel_lines requires >= 2 rows, so give the single row to
+                // the live activity/subagent header instead of rendering neither.
+                let act_lines = state.activity.lines(width, 1, color);
+                rendered_subagents_in_dock = !act_lines.is_empty();
+                dock_panel.extend(act_lines);
+            } else {
+                // Subagent header + live progress are never starved by the task checklist:
+                // reserve at least 2 rows when the panel can afford it, else the single header.
+                let min_act = if max_panel >= 4 { 2 } else { 1 };
+                let task_budget = if max_panel >= 5 { 3 } else { 2 }.min(max_panel);
+                let task_budget = task_budget.min(max_panel.saturating_sub(min_act));
+                let act_budget = max_panel.saturating_sub(task_budget);
+                dock_panel.extend(state.task_panel_lines(width, task_budget, color));
+                if act_budget > 0 {
+                    let act_lines = state.activity.lines(width, act_budget, color);
+                    rendered_subagents_in_dock = !act_lines.is_empty();
+                    dock_panel.extend(act_lines);
+                }
             }
         } else if has_tasks && max_panel >= 2 {
             dock_panel.extend(state.task_panel_lines(width, max_panel.min(6), color));
         } else if has_act {
-            dock_panel.extend(state.activity.lines(width, max_panel.min(6), color));
+            let act_lines = state.activity.lines(width, max_panel.min(6), color);
+            rendered_subagents_in_dock = !act_lines.is_empty();
+            dock_panel.extend(act_lines);
         } else if state.board.active() {
-            dock_panel.extend(state.board.lines(width, rows));
+            let b_lines = state.board.lines(width, rows);
+            rendered_subagents_in_dock = !b_lines.is_empty();
+            dock_panel.extend(b_lines);
         }
         if dock_panel.len() > max_panel {
             dock_panel.truncate(max_panel);
@@ -193,7 +213,9 @@ pub(super) fn draw_input_at(out: &mut Screen<impl Write>, state: &mut State, col
                 cursor::MoveTo(0, rows - FOOTER - extra_prompt),
                 Clear(ClearType::CurrentLine)
             )?;
-            let divider = if !dock_panel.is_empty() {
+            // Keep the agent indicator (counts / running titles) whenever subagents exist
+            // and the dock did not actually render a subagent/activity block (e.g. task-only dock).
+            let divider = if !dock_panel.is_empty() && !(has_subagents && !rendered_subagents_in_dock) {
                 styled(&"─".repeat(width), "2", color)
             } else {
                 state.input_divider(width, color)
@@ -627,14 +649,25 @@ pub(super) fn draw_input_row_inline(
             }
         }
     }
-    let board = if height == 0 {
-        state.board.lines(width, rows)
+    let board: Vec<String> = if height == 0 {
+        if state.board.open {
+            state.board.lines(width, rows)
+        } else if state.activity.has_subagents() {
+            let budget = usize::from(rows.saturating_sub(FOOTER + 3)).min(4);
+            let mut lines = state.activity.lines(width, budget, color);
+            if lines.is_empty() {
+                lines = state.board.lines(width, rows);
+            }
+            lines
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
     for row in &board {
         queue!(out, Clear(ClearType::CurrentLine))?;
-        out.inline_row_widths.push(row.width());
+        out.inline_row_widths.push(layout::strip_ansi_line(row).width());
         inline_line(out, row, true)?;
     }
     let (hint, right) = footer_hint(state, &entries, start, end, height, width, menu);
