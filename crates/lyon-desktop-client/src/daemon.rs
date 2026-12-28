@@ -180,12 +180,12 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACL_SIZE_INFORMATION: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-    const WIN_WORLD_SID: u32 = 1;
-    const WIN_AUTHENTICATED_USER_SID: u32 = 17;
     const WIN_LOCAL_SYSTEM_SID: u32 = 22;
     const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
     const WRITE_DANGEROUS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
         | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
         | 0x0004_0000 // WRITE_DAC
         | 0x0008_0000 // WRITE_OWNER
         | 0x1000_0000 // GENERIC_ALL
@@ -202,14 +202,19 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
         }
         let mut needed: u32 = 0;
         let _ = GetTokenInformation(token, TOKEN_USER, core::ptr::null_mut(), 0, &mut needed);
-        let mut buf = vec![0u8; (needed as usize).max(64)];
+        let word_size = core::mem::size_of::<usize>();
+        let byte_len = (needed as usize).max(64);
+        let word_len = byte_len.div_ceil(word_size);
+        let mut buf: Vec<usize> = vec![0usize; word_len];
+        let buf_bytes = u32::try_from(buf.len() * word_size).unwrap_or(u32::MAX);
         if GetTokenInformation(
             token,
             TOKEN_USER,
             buf.as_mut_ptr().cast(),
-            buf.len() as u32,
+            buf_bytes,
             &mut needed,
         ) == 0
+            || (needed as usize) < core::mem::size_of::<*mut core::ffi::c_void>()
         {
             let _ = CloseHandle(token);
             return Err(io::Error::new(
@@ -217,7 +222,16 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
                 "GetTokenInformation(TokenUser) failed",
             ));
         }
-        let current_user_sid: *mut core::ffi::c_void = *(buf.as_ptr() as *const *mut core::ffi::c_void);
+        // `buf` is `Vec<usize>`, guaranteeing pointer alignment for the leading `TOKEN_USER.User.Sid`.
+        let current_user_sid: *mut core::ffi::c_void =
+            *(buf.as_ptr() as *const *mut core::ffi::c_void);
+        if current_user_sid.is_null() {
+            let _ = CloseHandle(token);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "GetTokenInformation(TokenUser) returned null SID",
+            ));
+        }
 
         let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
         let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -240,10 +254,14 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
             ));
         }
 
-        let owner_trusted = !owner_sid.is_null()
-            && (EqualSid(owner_sid, current_user_sid) != 0
-                || IsWellKnownSid(owner_sid, WIN_LOCAL_SYSTEM_SID) != 0
-                || IsWellKnownSid(owner_sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0);
+        let is_trusted_sid = |sid: *mut core::ffi::c_void| -> bool {
+            !sid.is_null()
+                && (EqualSid(sid, current_user_sid) != 0
+                    || IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
+                    || IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) != 0)
+        };
+
+        let owner_trusted = is_trusted_sid(owner_sid);
 
         let mut dacl_safe = !dacl.is_null();
         if dacl_safe {
@@ -271,9 +289,9 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
                     if hdr.ace_type == ACCESS_ALLOWED_ACE_TYPE {
                         let ace = &*(ace_ptr as *const AccessAllowedAce);
                         let sid_ptr = (&ace.sid_start as *const u32) as *mut core::ffi::c_void;
-                        let is_broad = IsWellKnownSid(sid_ptr, WIN_WORLD_SID) != 0
-                            || IsWellKnownSid(sid_ptr, WIN_AUTHENTICATED_USER_SID) != 0;
-                        if is_broad && (ace.mask & WRITE_DANGEROUS_MASK) != 0 {
+                        // Reject write/delete/ACL-mutation allow-ACEs for ANY non-trusted principal
+                        // (including Everyone, Authenticated Users, BUILTIN\Users, or other users).
+                        if !is_trusted_sid(sid_ptr) && (ace.mask & WRITE_DANGEROUS_MASK) != 0 {
                             dacl_safe = false;
                             break;
                         }
@@ -477,11 +495,75 @@ fn capture_socket_identity(path: &Path) -> Option<OwnedSocketIdentity> {
     if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
         return None;
     }
+    // SAFETY: `geteuid` is thread-safe and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return None;
+    }
     Some(OwnedSocketIdentity {
         path: path.to_path_buf(),
         dev: meta.dev(),
         ino: meta.ino(),
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<(u32, u32)> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = core::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` holds a valid connected Unix domain socket fd and `cred`/`len` match `SO_PEERCRED`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && len as usize == core::mem::size_of::<libc::ucred>() && cred.pid > 0 {
+        Some((cred.pid as u32, cred.uid))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn unix_stream_peer_pid(_stream: &std::os::unix::net::UnixStream) -> Option<(u32, u32)> {
+    None
+}
+
+/// Positively proves that `socket_path` is actively served by our spawned daemon (`expected_pid`)
+/// with our effective UID via kernel peer credentials (`SO_PEERCRED`) and unchanged `(dev, ino)`
+/// across the probe before arming `owned_socket` for cleanup unlink.
+#[cfg(unix)]
+fn verify_and_capture_owned_socket(
+    socket_path: &Path,
+    expected_pid: u32,
+) -> Option<OwnedSocketIdentity> {
+    if expected_pid == 0 {
+        return None;
+    }
+    let before = capture_socket_identity(socket_path)?;
+    let stream = std::os::unix::net::UnixStream::connect(socket_path).ok()?;
+    let (peer_pid, peer_uid) = unix_stream_peer_pid(&stream)?;
+    drop(stream);
+    // SAFETY: `geteuid` is thread-safe and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if peer_pid != expected_pid || peer_uid != euid {
+        return None;
+    }
+    let after = capture_socket_identity(socket_path)?;
+    if after.dev == before.dev && after.ino == before.ino {
+        Some(after)
+    } else {
+        None
+    }
 }
 
 /// Unlinks a Unix socket ONLY if the current inode on disk matches the exact `(dev, ino)` created
@@ -745,6 +827,7 @@ struct DaemonLifecycle {
     #[cfg(windows)]
     job: Option<WinJobGuard>,
     shutting_down: bool,
+    cleanup_pending: bool,
 }
 
 /// Lazy-connecting, lazy-spawning client to `lyon-desktopd` with a unified serialized lifecycle lock.
@@ -833,15 +916,19 @@ impl ManagedDesktopClient {
         }
 
         #[cfg(unix)]
-        if self.armed_pgid().is_none() {
-            let owned = self
+        if self.armed_pgid().is_none() && state.child.is_none() {
+            let mut owned_guard = self
                 .owned_socket
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(ident) = owned {
-                if let Err(e) = unlink_verified_owned_socket(&ident) {
-                    errors.push(e.to_string());
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ident) = owned_guard.as_ref() {
+                match unlink_verified_owned_socket(ident) {
+                    Ok(()) => {
+                        *owned_guard = None;
+                    }
+                    Err(e) => {
+                        errors.push(e.to_string());
+                    }
                 }
             }
         }
@@ -855,14 +942,24 @@ impl ManagedDesktopClient {
 
     async fn ensure_connected_arc(&self) -> io::Result<Arc<DesktopIpcClient>> {
         let mut state = self.lifecycle.lock().await;
-        if state.shutting_down {
+        #[cfg(unix)]
+        let has_armed_pgid = self.armed_pgid().is_some();
+        #[cfg(not(unix))]
+        let has_armed_pgid = false;
+        if state.shutting_down || state.cleanup_pending {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "lyon-desktopd client is shutting down",
+                "lyon-desktopd client is shutting down or has pending daemon cleanup",
             ));
         }
         if let Some(client) = &state.ipc {
             return Ok(Arc::clone(client));
+        }
+        if state.child.is_some() || has_armed_pgid {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "lyon-desktopd has an unreaped managed daemon; retry shutdown() before reconnecting",
+            ));
         }
 
         // Only auto-spawn on recoverable connect errors (`NotFound`/`ConnectionRefused`).
@@ -978,7 +1075,10 @@ impl ManagedDesktopClient {
                                     .owned_socket
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner()) =
-                                    capture_socket_identity(&self.config.socket_path);
+                                    verify_and_capture_owned_socket(
+                                        &self.config.socket_path,
+                                        spawned_pid,
+                                    );
                             }
                             let arc = Arc::new(client);
                             state.ipc = Some(Arc::clone(&arc));
@@ -999,21 +1099,26 @@ impl ManagedDesktopClient {
         }
 
         // Cleanup while STILL holding the unified lifecycle lock so no concurrent spawn/shutdown can interleave!
+        // Only arm `owned_socket` if positive peer-credential proof confirms our spawned PID owns the socket.
         #[cfg(unix)]
         {
-            *self
+            let mut guard = self
                 .owned_socket
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                capture_socket_identity(&self.config.socket_path);
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = verify_and_capture_owned_socket(&self.config.socket_path, spawned_pid);
+            }
         }
         let cleanup_res = self.cleanup_locked(&mut state).await;
         if let Err(ce) = cleanup_res {
+            state.cleanup_pending = true;
             Err(io::Error::new(
                 last_err.kind(),
                 format!("{last_err}; daemon cleanup failed: {ce}"),
             ))
         } else {
+            state.cleanup_pending = false;
             Err(last_err)
         }
     }
@@ -1043,6 +1148,9 @@ impl ManagedDesktopClient {
         let res = self.cleanup_locked(&mut state).await;
         if res.is_ok() {
             state.shutting_down = false;
+            state.cleanup_pending = false;
+        } else {
+            state.cleanup_pending = true;
         }
         res
     }
@@ -1073,5 +1181,124 @@ impl Drop for ManagedDesktopClient {
                 let _ = unlink_verified_owned_socket(&ident);
             }
         }
+    }
+}
+
+
+#[cfg(all(test, unix))]
+mod r3_hardening_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn peercred_positive_ownership_only_arms_for_matching_pid() {
+        let dir = PathBuf::from(format!(
+            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r3_peercred_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("test.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+
+        let my_pid = std::process::id();
+        // Wrong PID must NEVER arm socket ownership!
+        assert!(
+            verify_and_capture_owned_socket(&sock, my_pid.saturating_add(999_999)).is_none(),
+            "socket owned by another PID must never be armed for unlink"
+        );
+        // Exact matching PID positively proves ownership!
+        let ident = verify_and_capture_owned_socket(&sock, my_pid)
+            .expect("matching peer PID must prove socket ownership");
+        assert_eq!(ident.path, sock);
+
+        drop(_listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_unlink_retains_owned_socket_and_blocks_reconnect_until_retry_succeeds() {
+        let dir = PathBuf::from(format!(
+            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r3_retry_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("owned.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ident = verify_and_capture_owned_socket(&sock, std::process::id())
+            .expect("positive socket ownership");
+        drop(listener);
+
+        let mut cfg = DesktopClientConfig::default();
+        cfg.socket_path = sock.clone();
+        cfg.auto_spawn = false;
+        let client = ManagedDesktopClient::new(cfg);
+        *client
+            .owned_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ident);
+
+        // Make parent dir read-only (`0o500`) so unlink fails with EACCES.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = client
+            .shutdown()
+            .await
+            .expect_err("unlink in read-only dir must return error");
+        assert!(
+            err.to_string().contains("Permission denied") || err.kind() == io::ErrorKind::Other,
+            "unexpected err: {err}"
+        );
+        // Owned socket MUST still be retained for retry!
+        assert!(
+            client
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "owned_socket must be retained when unlink fails"
+        );
+        // Pending cleanup MUST block reconnect/respawn!
+        let blocked = client
+            .ensure_connected()
+            .await
+            .expect_err("pending cleanup must block reconnect/respawn");
+        assert_eq!(blocked.kind(), io::ErrorKind::BrokenPipe);
+
+        // Restore write permission on dir and retry shutdown: unlink now succeeds & clears owned_socket!
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        client
+            .shutdown()
+            .await
+            .expect("retry shutdown must succeed once dir is writable");
+        assert!(
+            client
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "owned_socket must clear after confirmed unlink"
+        );
+        assert!(!sock.exists(), "owned socket must be unlinked on retry");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn armed_pgid_blocks_reconnect_and_respawn() {
+        let mut cfg = DesktopClientConfig::default();
+        cfg.socket_path = PathBuf::from("/home/linyang/lyon-local/run/.test_xdg_apex_rs/nonexistent_r3.sock");
+        cfg.auto_spawn = false;
+        let client = ManagedDesktopClient::new(cfg);
+        client.pgid.store(999_999, Ordering::Release);
+        let err = client
+            .ensure_connected()
+            .await
+            .expect_err("armed unreaped pgid must block reconnect/respawn");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        client.pgid.store(0, Ordering::Release);
     }
 }
