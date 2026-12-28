@@ -2760,6 +2760,12 @@ const TOTAL: Duration = Duration::from_secs(600);
 const UNPACK: Duration = Duration::from_secs(300);
 /// Above every published archive: a source that sends more is not sending the archive.
 const ARCHIVE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+/// Above every published archive once expanded: a stream that keeps expanding
+/// past this is a decompression bomb, not a payload.
+const UNPACKED_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+/// A real release has a few hundred entries below a modest path depth.
+const MAX_MEMBER_COUNT: usize = 20_000;
+const MAX_MEMBER_PATH_LEN: usize = 4096;
 /// The time zones of mainland China.
 const MAINLAND_ZONES: &[&str] = &[
     "Asia/Shanghai",
@@ -2776,6 +2782,8 @@ struct Limits {
     stall: Duration,
     total: Duration,
     unpack: Duration,
+    unpacked_limit: u64,
+    member_limit: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -2783,6 +2791,8 @@ const LIMITS: Limits = Limits {
     stall: STALL,
     total: TOTAL,
     unpack: UNPACK,
+    unpacked_limit: UNPACKED_LIMIT,
+    member_limit: MAX_MEMBER_COUNT,
 };
 
 /// Where the user seems to be, which decides whether Gitee or GitHub is tried first.
@@ -3323,6 +3333,28 @@ impl Drop for Staging {
     }
 }
 
+/// Signals a blocking extraction worker to stop when the future awaiting it is
+/// dropped, so cancellation is cooperative and the worker cannot publish later.
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Lower-case hex of `bytes`.
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -3558,67 +3590,392 @@ fn check_sum(sums: &Path, archive: &str, digest: impl std::fmt::LowerHex) -> Att
     }
 }
 
-/// Runs `tar` with `args`, writing its error output to `stderr`, and returns its
-/// stdout; a run that neither fails nor finishes within `limits.unpack` is cut off.
-async fn tar_output(args: &[&std::ffi::OsStr], stderr: &Path, limits: Limits) -> Attempt<Vec<u8>> {
-    let mut command = tokio::process::Command::new("tar");
-    command.args(args).stdout(std::process::Stdio::piped());
-    crate::platform::own_group(&mut command);
-    let output = tokio::time::timeout(limits.unpack, command.output())
-        .await
-        .map_err(|_| "超时".to_owned())?
-        .map_err(|e| format!("需要系统 tar（{e}）"))?;
-    let _ = std::fs::write(stderr, &output.stderr);
-    if !output.status.success() {
-        return Err(format!(
-            "解压原生语音包失败：{}",
-            last_stderr(stderr).unwrap_or_else(|| "没有输出".to_owned())
-        ));
-    }
-    Ok(output.stdout)
+/// How a failed decompression or extraction step is reported to the user.
+fn unpack_error(error: impl std::fmt::Display) -> String {
+    format!("解压原生语音包失败：{error}")
 }
 
-/// The members of the archive, each refused when it is a link or when its name
-/// leaves the directory it is unpacked into. Only fields shared by every tar
-/// layout are used: the type flag is the first character of each verbose (`-tv`)
-/// line — GNU and BSD tar differ in the owner/group and date columns — while the
-/// names come from the plain (`-t`) listing, which prints nothing but one raw
-/// member name per line.
-fn checked_members(names: &[u8], verbose: &[u8]) -> Attempt<Vec<PathBuf>> {
-    let mut typed = 0usize;
-    for line in String::from_utf8_lossy(verbose).lines() {
-        if line.trim().is_empty() {
+/// Fails once the extraction deadline has passed; checked between members and
+/// between chunks so a decompression bomb cannot run without bound.
+fn check_unpack_deadline(deadline: Instant) -> Attempt<()> {
+    if Instant::now() >= deadline {
+        Err("解压超时".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn check_unpack_cancel(cancel: &AtomicBool) -> Attempt<()> {
+    if cancel.load(Ordering::SeqCst) {
+        Err("安装已取消".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// The bzip2 stream itself is guarded: every read enforces cancellation, the
+/// unpack deadline (including while tar skips over member data), and the
+/// expanded-byte bound. A tar terminator alone never ends the check: both
+/// passes drain the decoder through its verified EOF so the bzip2 footer and
+/// final checksum are validated.
+struct CheckedReader {
+    inner: bzip2::read::BzDecoder<BufReader<std::fs::File>>,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    total: u64,
+    limit: u64,
+}
+
+impl CheckedReader {
+    fn new(file: std::fs::File, limits: Limits, deadline: Instant, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: bzip2::read::BzDecoder::new(BufReader::new(file)),
+            deadline,
+            cancel,
+            total: 0,
+            limit: limits.unpacked_limit,
+        }
+    }
+
+    fn check_bounds(&self) -> std::io::Result<()> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "安装已取消",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "解压超时",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for CheckedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check_bounds()?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.total);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "解压后体积超出上限",
+                )),
+            };
+        }
+        let cap = remaining.min(buf.len() as u64) as usize;
+        let read = self.inner.read(&mut buf[..cap])?;
+        self.total += read as u64;
+        Ok(read)
+    }
+}
+
+/// One in-process bzip2/tar stream over `archive`.
+type TarStream = tar::Archive<CheckedReader>;
+type TarMember<'a> = tar::Entry<'a, CheckedReader>;
+
+fn open_tar(
+    archive: &Path,
+    limits: Limits,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+) -> Attempt<TarStream> {
+    let file = std::fs::File::open(archive).map_err(|e| format!("无法读取下载的文件：{e}"))?;
+    Ok(tar::Archive::new(CheckedReader::new(
+        file, limits, deadline, cancel,
+    )))
+}
+
+/// Consumes the rest of the decompressed stream through EOF so bzip2 validates
+/// its footer and checksum instead of stopping at tar's archive terminator.
+fn drain_tar(stream: TarStream) -> Attempt<()> {
+    let mut reader = stream.into_inner();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        if reader.read(&mut buffer).map_err(unpack_error)? == 0 {
+            return Ok(());
+        }
+    }
+}
+
+const MAX_MEMBER_META_LEN: usize = MAX_MEMBER_PATH_LEN + 1024;
+
+#[derive(Default)]
+struct PendingMeta {
+    long_name: Option<String>,
+    long_link: bool,
+    pax_path: Option<String>,
+    pax_size: Option<u64>,
+    pax_seen: bool,
+}
+
+impl PendingMeta {
+    fn has_any(&self) -> bool {
+        self.long_name.is_some()
+            || self.long_link
+            || self.pax_path.is_some()
+            || self.pax_size.is_some()
+            || self.pax_seen
+    }
+}
+
+fn read_extension_data(mut entry: TarMember<'_>) -> Attempt<Vec<u8>> {
+    let size = entry.header().size().unwrap_or(0);
+    if size > MAX_MEMBER_META_LEN as u64 {
+        return Err("压缩包元数据过大：已拒绝解压".to_owned());
+    }
+    let mut data = vec![0u8; size as usize];
+    if !data.is_empty() {
+        entry.read_exact(&mut data).map_err(unpack_error)?;
+    }
+    Ok(data)
+}
+
+fn parse_pending_pax(data: &[u8], pending: &mut PendingMeta) -> Attempt<()> {
+    let mut saw_path = false;
+    for field in tar::PaxExtensions::new(data) {
+        let field = field.map_err(unpack_error)?;
+        match field.key_bytes() {
+            b"path" => {
+                if saw_path {
+                    return Err("压缩包路径元数据重复：已拒绝解压".to_owned());
+                }
+                saw_path = true;
+                let value = std::str::from_utf8(field.value_bytes())
+                    .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+                pending.pax_path = Some(value.to_owned());
+            }
+            b"size" => {
+                let value = std::str::from_utf8(field.value_bytes())
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| "压缩包大小元数据无效：已拒绝解压".to_owned())?;
+                if pending.pax_size.is_some() {
+                    return Err("压缩包大小元数据重复：已拒绝解压".to_owned());
+                }
+                pending.pax_size = Some(value);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Yields the next real member, consuming GNU/PAX metadata headers with a
+/// bounded allocation so tar cannot reserve an attacker-declared extension size.
+fn next_member<'a>(
+    entries: &mut tar::Entries<'a, CheckedReader>,
+    pending: &mut PendingMeta,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    raw_count: &mut usize,
+) -> Attempt<Option<(TarMember<'a>, PathBuf, bool)>> {
+    loop {
+        let Some(entry) = entries.next() else {
+            if pending.has_any() {
+                return Err("压缩包元数据后没有成员：已拒绝解压".to_owned());
+            }
+            return Ok(None);
+        };
+        check_unpack_cancel(cancel)?;
+        check_unpack_deadline(deadline)?;
+        *raw_count += 1;
+        if *raw_count > limits.member_limit {
+            return Err("压缩包条目过多：已拒绝解压".to_owned());
+        }
+        let entry = entry.map_err(unpack_error)?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::GNULongName {
+            if pending.long_name.is_some() {
+                return Err("压缩包路径元数据重复：已拒绝解压".to_owned());
+            }
+            let data = read_extension_data(entry)?;
+            let data = data.strip_suffix(b"\0").unwrap_or(&data);
+            let name = std::str::from_utf8(data)
+                .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+            pending.long_name = Some(name.to_owned());
             continue;
         }
-        match line.chars().next() {
-            Some('-' | 'd') => {}
-            Some('l') => return Err("压缩包里有符号链接：已拒绝解压".to_owned()),
-            Some('h') => return Err("压缩包里有硬链接：已拒绝解压".to_owned()),
-            _ => return Err("压缩包条目类型不受支持：已拒绝解压".to_owned()),
+        if kind == tar::EntryType::GNULongLink {
+            if pending.long_link {
+                return Err("压缩包链接元数据重复：已拒绝解压".to_owned());
+            }
+            read_extension_data(entry)?;
+            pending.long_link = true;
+            continue;
         }
-        typed += 1;
+        if kind == tar::EntryType::XHeader {
+            if pending.pax_seen {
+                return Err("压缩包元数据重复：已拒绝解压".to_owned());
+            }
+            let data = read_extension_data(entry)?;
+            parse_pending_pax(&data, pending)?;
+            pending.pax_seen = true;
+            continue;
+        }
+        if let Some(pax_size) = pending.pax_size.take() {
+            if pax_size != entry.header().size().unwrap_or(0) {
+                return Err("压缩包大小元数据不一致：已拒绝解压".to_owned());
+            }
+        }
+        let name_override = pending.long_name.take().or_else(|| pending.pax_path.take());
+        pending.long_link = false;
+        pending.pax_seen = false;
+        let (path, is_dir) = member_of(&entry, name_override.as_deref())?;
+        return Ok(Some((entry, path, is_dir)));
     }
+}
+
+/// The member's path and whether it is a directory, refused when it is a link,
+/// a special entry, or a name that could leave the unpack directory. Only
+/// regular files and directories are ever accepted.
+fn member_of(entry: &TarMember<'_>, override_name: Option<&str>) -> Attempt<(PathBuf, bool)> {
+    let is_dir = match entry.header().entry_type() {
+        tar::EntryType::Regular => false,
+        tar::EntryType::Directory => true,
+        tar::EntryType::Symlink => return Err("压缩包里有符号链接：已拒绝解压".to_owned()),
+        tar::EntryType::Link => return Err("压缩包里有硬链接：已拒绝解压".to_owned()),
+        _ => return Err("压缩包条目类型不受支持：已拒绝解压".to_owned()),
+    };
+    let raw = entry.path_bytes();
+    if raw.len() > MAX_MEMBER_PATH_LEN {
+        return Err("压缩包里的路径过长：已拒绝解压".to_owned());
+    }
+    let fallback = std::str::from_utf8(&raw)
+        .map_err(|_| "压缩包里的路径不受信任（非 UTF-8）：已拒绝解压".to_owned())?;
+    let name = override_name.unwrap_or(fallback);
+    if name.len() > MAX_MEMBER_PATH_LEN {
+        return Err("压缩包里的路径过长：已拒绝解压".to_owned());
+    }
+    let name = if is_dir { name.strip_suffix('/').unwrap_or(name) } else { name };
+    check_member_name(name)?;
+    Ok((PathBuf::from(name), is_dir))
+}
+
+/// The listing pass: decodes the whole stream without writing a byte, refusing
+/// an archive with any link, special entry or untrusted member name.
+fn list_members(mut stream: TarStream, limits: Limits, deadline: Instant, cancel: &AtomicBool) -> Attempt<Vec<PathBuf>> {
     let mut members = Vec::new();
-    for line in String::from_utf8_lossy(names).lines() {
-        let name = line.trim_end_matches('\r');
-        if name.is_empty() {
+    {
+        let mut entries = stream.entries().map_err(unpack_error)?.raw(true);
+        let mut pending = PendingMeta::default();
+        let mut raw_count = 0usize;
+        while let Some((_, path, _)) = next_member(
+            &mut entries,
+            &mut pending,
+            limits,
+            deadline,
+            cancel,
+            &mut raw_count,
+        )? {
+            if members.len() >= limits.member_limit {
+                return Err("压缩包条目过多：已拒绝解压".to_owned());
+            }
+            members.push(path);
+        }
+    }
+    drain_tar(stream)?;
+    Ok(members)
+}
+
+/// The extraction pass: writes regular files and directories only, never
+/// creating or following a link, keeping execute bits where the archive had
+/// them and failing on a truncated entry or a name that already exists.
+#[cfg(test)]
+static TEST_CANCEL_MEMBER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_CANCEL_MEMBER_HIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn extract_members(
+    mut stream: TarStream,
+    into: &Path,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Attempt<()> {
+    let mut total = 0u64;
+    {
+        let mut entries = stream.entries().map_err(unpack_error)?.raw(true);
+        let mut pending = PendingMeta::default();
+        let mut raw_count = 0usize;
+        while let Some((mut entry, path, is_dir)) = next_member(
+            &mut entries,
+            &mut pending,
+            limits,
+            deadline,
+            cancel,
+            &mut raw_count,
+        )? {
+        let dest = into.join(&path);
+        if is_dir {
+            if path != Path::new(".") {
+                std::fs::create_dir_all(&dest).map_err(unpack_error)?;
+            }
             continue;
         }
-        if typed == 0 {
-            return Err("压缩包条目格式无效".to_owned());
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(unpack_error)?;
         }
-        typed -= 1;
-        // Only plain files and directories are ever unpacked; a link of either
-        // kind would place something outside the archive's own tree or let a later
-        // entry write through it.
-        let name = name.trim_end_matches('/');
-        check_member_name(name)?;
-        members.push(PathBuf::from(name));
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let size = entry.header().size().unwrap_or(0);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(unpack_error)?;
+        let mut written = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            check_unpack_cancel(cancel)?;
+            check_unpack_deadline(deadline)?;
+            let read = entry.read(&mut buffer).map_err(unpack_error)?;
+            if read == 0 {
+                break;
+            }
+            written += read as u64;
+            total += read as u64;
+            if total > limits.unpacked_limit {
+                return Err("解压原生语音包失败：解压后体积超出上限".to_owned());
+            }
+            file.write_all(&buffer[..read]).map_err(unpack_error)?;
+        }
+        if written != size {
+            return Err("解压原生语音包失败：压缩包数据不完整".to_owned());
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(perm)).map_err(unpack_error)?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        #[cfg(test)]
+        {
+            let configured = TEST_CANCEL_MEMBER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if configured.is_some_and(|marker| path == Path::new(&marker)) {
+                TEST_CANCEL_MEMBER_HIT.store(true, Ordering::SeqCst);
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        }
     }
-    if typed != 0 {
-        return Err("压缩包条目格式无效".to_owned());
-    }
-    Ok(members)
+    drain_tar(stream)?;
+    Ok(())
 }
 
 /// A member name that stays inside the unpack directory: relative, without a
@@ -3638,13 +3995,21 @@ fn check_member_name(name: &str) -> Attempt<()> {
     Ok(())
 }
 
-/// Unpacks the tar.bz2 at `archive` into the empty `into` with the system tar,
-/// cut off after `limits.unpack`. Bytes that are not a bzip2 stream are refused
-/// first. The archive is listed before it is extracted and every member name is
-/// checked; links of either kind are refused. After extraction the directory is
-/// walked without following links, and anything that is not a plain file or a
-/// directory — or a listed member that is missing — fails the attempt.
-async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
+/// Unpacks the tar.bz2 at `archive` into the empty `into` entirely in process:
+/// a streaming `bzip2::read::BzDecoder` feeds `tar::Archive`, so the system
+/// `tar` — absent from Windows, or Git Bash's ahead of it on PATH — cannot
+/// change what is extracted. Bytes that are not a bzip2 stream are refused
+/// first. The stream is read twice: a listing pass that validates every member
+/// name and type before anything is written, then an extraction pass. Links of
+/// either kind and special entries are refused. Both passes run on a blocking
+/// worker that owns the staging directory and polls a cancellation signal;
+/// the caller checks the same signal before publishing and drops the future's
+/// guard to stop a detached worker, whose staging directory is removed when it
+/// exits. After extraction the directory is walked without following links,
+/// and anything that is not a plain file or a directory — or a listed member
+/// that is missing — fails the attempt.
+fn unpack(archive: &Path, into: &Path, limits: Limits, cancel: &Arc<AtomicBool>) -> Attempt<()> {
+    check_unpack_cancel(cancel)?;
     let mut head = [0u8; 3];
     let mut file = std::fs::File::open(archive).map_err(|e| format!("无法读取下载的文件：{e}"))?;
     file.read_exact(&mut head)
@@ -3652,15 +4017,27 @@ async fn unpack(archive: &Path, into: &Path, limits: Limits) -> Attempt<()> {
     if &head != b"BZh" {
         return Err("收到的不是 tar.bz2 文件（可能是错误页）".to_owned());
     }
-    let stderr = archive.with_extension("tar.stderr");
-    let archive_name = archive.as_os_str();
-    let names = tar_output(&["-tf".as_ref(), archive_name], &stderr, limits).await?;
-    let verbose = tar_output(&["-tvf".as_ref(), archive_name], &stderr, limits).await?;
-    let members = checked_members(&names, &verbose)?;
-    let extracted = tar_output(&["-xjf".as_ref(), archive_name, "-C".as_ref(), into.as_os_str(), "--no-same-owner".as_ref(), "--no-same-permissions".as_ref()], &stderr, limits).await?;
-    let _ = extracted;
+    let deadline = Instant::now() + limits.unpack;
+    let listing = open_tar(archive, limits, deadline, cancel.clone())?;
+    let members = list_members(listing, limits, deadline, cancel)?;
+    check_unpack_cancel(cancel)?;
+    let extraction = open_tar(archive, limits, deadline, cancel.clone())?;
+    extract_members(extraction, into, limits, deadline, cancel)?;
+    check_unpack_cancel(cancel)?;
     verify_unpacked(into, &members)?;
     Ok(())
+}
+
+/// Unpacks an offline voice tar.bz2 with the same native decoder the Rust
+/// installer uses, for `install.ps1` to call through a hidden CLI flag instead
+/// of an external `tar`. `into` must be an empty directory.
+pub fn unpack_voice_archive(archive: &Path, into: &Path) -> Result<()> {
+    std::fs::create_dir_all(into)?;
+    if std::fs::read_dir(into)?.next().is_some() {
+        return Err("解压目标目录必须是空目录".into());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    unpack(archive, into, LIMITS, &cancel).map_err(|error| error.into())
 }
 
 /// Walks `root` without following links: every entry is a plain file or a
@@ -3876,18 +4253,35 @@ async fn try_source(
         }
     }
     let unpacked = staging.path().join("unpacked");
-    std::fs::create_dir(&unpacked).map_err(|e| format!("无法创建临时目录：{e}"))?;
-    unpack(&archive, &unpacked, limits).await?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelOnDrop::new(cancel.clone());
+    let worker_staging = staging;
+    let worker_archive = archive;
+    let worker_unpacked = unpacked.clone();
+    let worker_cancel = cancel.clone();
+    let (_staging, unpacked, result) = tokio::task::spawn_blocking(move || {
+        let result = std::fs::create_dir(&worker_unpacked)
+            .map_err(|e| format!("无法创建临时目录：{e}"))
+            .and_then(|_| unpack(&worker_archive, &worker_unpacked, limits, &worker_cancel));
+        (worker_staging, worker_unpacked, result)
+    })
+    .await
+    .map_err(|e| format!("解压任务异常：{e}"))?;
+    result?;
+    check_unpack_cancel(&cancel)?;
     let found = plan
         .payload
         .recognize(&unpacked)
         .ok_or_else(|| format!("包里没有完整的 {}（文件缺失或为空）", plan.payload.noun()))?;
+    check_unpack_cancel(&cancel)?;
     let name = plan
         .payload
         .install_as(&found)
         .filter(|name| !name.is_empty())
         .ok_or("包里的目录没有名字")?;
     let target = plan.root.join(&name);
+    check_unpack_cancel(&cancel)?;
+    guard.disarm();
     replace_directory(&found, &target)
         .await
         .map_err(|e| format!("无法安装到 {}：{e}", target.display()))?;
@@ -5693,6 +6087,58 @@ mod tests {
     }
 
     #[test]
+    fn vad_speech_threshold_and_silence_stop_boundaries_at_16khz() {
+        // 160 samples at 16 kHz = 10 ms chunks.
+        let speech = [1000i16; 160];
+        let silence = [0i16; 160];
+        // 210 ms of speech is below the 220 ms threshold: not yet speech, and
+        // trailing silence never starts counting without speech.
+        let mut vad = VadTracker::new(true, 600);
+        for _ in 0..21 {
+            assert!(!vad.push(&speech).1);
+        }
+        assert!(!vad.heard_speech);
+        for _ in 0..1000 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // The 22nd 10 ms chunk reaches exactly 220 ms and counts as speech.
+        let mut vad = VadTracker::new(true, 600);
+        for _ in 0..21 {
+            assert!(!vad.push(&speech).1);
+        }
+        assert!(!vad.push(&speech).1);
+        assert!(vad.heard_speech);
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // Silence below the 600 ms stop threshold keeps running; the 60th chunk
+        // (exactly 600 ms) stops once, and only when speech was heard.
+        for _ in 0..59 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 590);
+        assert!(vad.push(&silence).1);
+        assert_eq!(vad.trailing_silence_ms, 600);
+        // A speech chunk resets trailing silence before the next pause.
+        let mut vad = VadTracker::new(true, 600);
+        vad.heard_speech = true;
+        for _ in 0..50 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert!(!vad.push(&speech).1);
+        assert_eq!(vad.trailing_silence_ms, 0);
+        // Manual finish (auto_stop=false) never stops on silence; cancellation is
+        // the caller dropping the recording instead of waiting for auto-stop.
+        let mut vad = VadTracker::new(false, 600);
+        for _ in 0..22 {
+            vad.push(&speech);
+        }
+        for _ in 0..10_000 {
+            assert!(!vad.push(&silence).1);
+        }
+        assert_eq!(vad.trailing_silence_ms, 100_000);
+    }
+
+    #[test]
     fn vad_honors_long_pauses() {
         for ms in [600, 850, 6001, 15000] {
             let mut vad = VadTracker::new(true, ms);
@@ -6128,6 +6574,8 @@ mod tests {
             stall: Duration::from_secs(1),
             total: Duration::from_secs(3),
             unpack: Duration::from_secs(60),
+            unpacked_limit: UNPACKED_LIMIT,
+            member_limit: MAX_MEMBER_COUNT,
         }
     }
 
@@ -6205,22 +6653,6 @@ mod tests {
         false
     }
 
-    /// Whether the system `tar` can unpack bzip2 archives, as the installer needs.
-    fn tar_handles_bzip2() -> bool {
-        let probe = scratch("tar-probe");
-        let src = probe.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("f"), b"x").unwrap();
-        std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(probe.0.join("p.tar.bz2"))
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .is_ok_and(|out| out.status.success())
-    }
-
     fn git_works() -> bool {
         std::process::Command::new("git")
             .arg("--version")
@@ -6228,31 +6660,66 @@ mod tests {
             .is_ok_and(|out| out.status.success())
     }
 
+    /// One member of a synthetic tar.bz2, written exactly as given so tests can
+    /// send hostile names and types that system tar would refuse to create.
+    struct RawMember<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        kind: tar::EntryType,
+        link: Option<&'a str>,
+        mode: u32,
+    }
+
+    impl<'a> RawMember<'a> {
+        fn file(name: &'a str, data: &'a [u8]) -> Self {
+            Self { name, data, kind: tar::EntryType::Regular, link: None, mode: 0o644 }
+        }
+        fn symlink(name: &'a str, target: &'a str) -> Self {
+            Self { name, data: &[], kind: tar::EntryType::Symlink, link: Some(target), mode: 0o777 }
+        }
+        fn hardlink(name: &'a str, of: &'a str) -> Self {
+            Self { name, data: &[], kind: tar::EntryType::Link, link: Some(of), mode: 0o644 }
+        }
+        fn special(name: &'a str, kind: tar::EntryType) -> Self {
+            Self { name, data: &[], kind, link: None, mode: 0o644 }
+        }
+    }
+
+    /// Builds a tar.bz2 in process — no system tar, no Python: GNU headers keep
+    /// member names literal, so `..`, absolute and drive paths survive intact.
+    fn packed_members(members: &[RawMember<'_>]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for member in members {
+                let mut header = tar::Header::new_gnu();
+                let name = member.name.as_bytes();
+                assert!(name.len() < 100, "fixture name too long: {}", member.name);
+                header.as_old_mut().name.fill(0);
+                header.as_old_mut().name[..name.len()].copy_from_slice(name);
+                header.set_mode(member.mode);
+                header.set_size(member.data.len() as u64);
+                header.set_entry_type(member.kind);
+                if let Some(link) = member.link {
+                    header.set_link_name_literal(link).unwrap();
+                }
+                header.set_cksum();
+                builder.append(&header, member.data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(&tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
     /// A tar.bz2 fixture holding `files` at those relative paths, as the releases ship them.
     fn packed(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let work = scratch("pack");
-        let src = work.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        for (name, bytes) in files {
-            let path = src.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, bytes).unwrap();
-        }
-        let archive = work.0.join("fixture.tar.bz2");
-        let made = std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .unwrap();
-        assert!(
-            made.status.success(),
-            "tar -cjf: {}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-        std::fs::read(&archive).unwrap()
+        let members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        packed_members(&members)
     }
 
     /// The sense-voice model archive: `model.int8.onnx` and `tokens.txt`, both with bytes.
@@ -6621,10 +7088,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_falls_over_at_once_and_stops_at_the_first_success() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("failover");
         let scripted = Scripted::new([
             Reply::Status(404),
@@ -6701,10 +7164,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_installs_both_regions_in_their_order_for_runtime_and_model() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         for (region, want) in [
             (Region::Mainland, vec!["Gitee", "GitHub 项目发布"]),
             (Region::Overseas, vec!["GitHub 项目发布", "Gitee"]),
@@ -6738,10 +7197,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_leaves_bad_payloads_for_the_next_source() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let page = b"<!DOCTYPE html><html><body>404 Not Found</body></html>".to_vec();
         let model = sense_voice_archive();
         let short = model[..model.len() / 2].to_vec();
@@ -6782,10 +7237,6 @@ mod tests {
 
     #[tokio::test]
     async fn native_download_replaces_an_unusable_directory_and_leaves_others_alone() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("replace");
         let broken = root.0.join(NATIVE_MODELS[0].id);
         std::fs::create_dir_all(&broken).unwrap();
@@ -6833,85 +7284,33 @@ mod tests {
     /// A tar.bz2 holding `files` plus a symbolic link `link -> target`, as a
     /// hostile or corrupted mirror could serve.
     fn packed_with_symlink(files: &[(&str, &[u8])], link: (&str, &str)) -> Vec<u8> {
-        let work = scratch("pack-link");
-        let src = work.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        for (name, bytes) in files {
-            let path = src.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, bytes).unwrap();
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(link.1, src.join(link.0)).unwrap();
-        let archive = work.0.join("fixture.tar.bz2");
-        let made = std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "tar -cjf: {}", String::from_utf8_lossy(&made.stderr));
-        std::fs::read(&archive).unwrap()
+        let mut members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        members.push(RawMember::symlink(link.0, link.1));
+        packed_members(&members)
     }
 
     /// A tar.bz2 holding `files` plus a hard link `alias` of `of`.
     fn packed_with_hardlink(files: &[(&str, &[u8])], alias: &str, of: &str) -> Vec<u8> {
-        let work = scratch("pack-hard");
-        let src = work.0.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        for (name, bytes) in files {
-            let path = src.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, bytes).unwrap();
-        }
-        std::fs::hard_link(src.join(of), src.join(alias)).unwrap();
-        let archive = work.0.join("fixture.tar.bz2");
-        let made = std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "tar -cjf: {}", String::from_utf8_lossy(&made.stderr));
-        std::fs::read(&archive).unwrap()
+        let mut members: Vec<RawMember<'_>> = files
+            .iter()
+            .map(|(name, data)| RawMember::file(name, data))
+            .collect();
+        members.push(RawMember::hardlink(alias, of));
+        packed_members(&members)
     }
 
     /// A tar.bz2 holding exactly the named entries, including a `..` component
-    /// or an absolute name, which `tar -cjf` would refuse: the archive is
-    /// assembled with Python's `tarfile` so the member names are what a hostile
-    /// mirror could send. Members are read from a JSON file beside the archive.
+    /// or an absolute name, which `tar -cjf` would refuse: the GNU headers carry
+    /// literal member names, as a hostile mirror could send.
     fn packed_raw(members: &[(&str, &[u8])]) -> Vec<u8> {
-        let work = scratch("pack-raw");
-        let listing: Vec<serde_json::Value> = members
+        let entries: Vec<RawMember<'_>> = members
             .iter()
-            .map(|(name, data)| serde_json::json!([name, data]))
+            .map(|(name, data)| RawMember::file(name, data))
             .collect();
-        std::fs::write(work.0.join("members.json"), serde_json::to_vec(&listing).unwrap()).unwrap();
-        std::fs::write(
-            work.0.join("make.py"),
-            r#"
-import io, json, sys, tarfile
-members = json.load(open(sys.argv[1]))
-with tarfile.open(sys.argv[2], "w:bz2") as t:
-    for name, data in members:
-        info = tarfile.TarInfo(name)
-        info.size = len(data)
-        t.addfile(info, io.BytesIO(bytes(data)))
-"#,
-        )
-        .unwrap();
-        let made = std::process::Command::new("python3")
-            .arg(work.0.join("make.py"))
-            .arg(work.0.join("members.json"))
-            .arg(work.0.join("fixture.tar.bz2"))
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "python3: {}", String::from_utf8_lossy(&made.stderr));
-        std::fs::read(work.0.join("fixture.tar.bz2")).unwrap()
+        packed_members(&entries)
     }
 
     /// R-TL-P0-6: an archive carrying a symbolic link is refused before anything
@@ -6919,10 +7318,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
     #[cfg(unix)]
     #[tokio::test]
     async fn r_tl_p0_6_archive_with_symlink_is_refused_and_nothing_is_installed() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("refuse-link");
         let dir = NATIVE_MODELS[0].extracted_dir;
         let bytes = packed_with_symlink(
@@ -6943,10 +7338,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
     #[cfg(unix)]
     #[tokio::test]
     async fn r_tl_p0_6_archive_with_hardlink_is_refused() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("refuse-hard");
         let dir = NATIVE_MODELS[0].extracted_dir;
         let bytes = packed_with_hardlink(
@@ -6964,15 +7355,35 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
         assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
     }
 
+    /// R-TL-P0-6: special entries (FIFO, devices) are refused before writing.
+    #[tokio::test]
+    async fn r_tl_p0_6_archive_with_special_entry_is_refused() {
+        let root = scratch("refuse-special");
+        let bytes = packed_members(&[
+            RawMember::file("pkg/model.int8.onnx", b"onnx"),
+            RawMember::special("pkg/pipe", tar::EntryType::Fifo),
+        ]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("a FIFO must be refused");
+        assert!(error.to_string().contains("条目类型不受支持"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "nothing stays behind");
+    }
+
     /// R-TL-P0-6: an archive whose member name leaves the unpack directory —
-    /// `..`, an absolute path, a Windows drive prefix — is refused.
+    /// `..`, an absolute path, a Windows drive/UNC path, an ADS stream or a
+    /// backslash — is refused before extraction.
     #[tokio::test]
     async fn r_tl_p0_6_archive_with_escaping_member_name_is_refused() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
-        for name in ["../escape", "/etc/escape", "C:\\escape", "a/../../escape"] {
+        for name in [
+            "../escape",
+            "/etc/escape",
+            "C:\\escape",
+            "\\\\server\\share\\escape",
+            "pkg/model.int8.onnx:stream",
+            "pkg\\escape",
+            "a/../../escape",
+        ] {
             let root = scratch("refuse-name");
             let bytes = packed_raw(&[(name, b"x" as &[u8])]);
             let scripted = Scripted::new([Reply::Serve(bytes)]);
@@ -7063,6 +7474,241 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
         assert_eq!(model_dir_in(&work.0, &NATIVE_MODELS[0]), Some(plain));
     }
 
+    /// Extraction is entirely in process: it succeeds even when PATH is empty or
+    /// starts with a directory whose fake `tar` fails and touches a marker.
+    #[test]
+    fn r_tl_p0_6_extraction_needs_no_external_tar_on_path() {
+        if std::env::var_os("LYON_TEST_UNPACK_CHILD").is_none() {
+            let poison = scratch("poison-path");
+            #[cfg(unix)]
+            let marker = poison.0.join("tar-was-called");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let fake = poison.0.join("tar");
+                std::fs::write(
+                    &fake,
+                    format!("#!/bin/sh\necho called > '{}'\nexit 97\n", marker.display()),
+                )
+                .unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut paths: Vec<std::ffi::OsString> = Vec::new();
+            #[cfg(unix)]
+            paths.push(poison.0.clone().into());
+            paths.push(std::ffi::OsString::new());
+            for path in paths {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--nocapture", "--test-threads=1", "r_tl_p0_6_extraction_needs_no_external_tar_on_path"])
+                    .env("PATH", &path)
+                    .env("LYON_TEST_UNPACK_CHILD", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "PATH={path:?}\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            #[cfg(unix)]
+            assert!(!marker.exists(), "external tar must never be run");
+            return;
+        }
+        let root = scratch("pathless-unpack");
+        let archive = root.0.join("in.tar.bz2");
+        let into = root.0.join("out");
+        std::fs::write(&archive, packed(&[("pkg/model.int8.onnx", b"onnx"), ("pkg/tokens.txt", b"t\n")])).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        unpack_voice_archive(&archive, &into).unwrap();
+        assert_eq!(std::fs::read(into.join("pkg/model.int8.onnx")).unwrap(), b"onnx");
+        let nonempty = root.0.join("nonempty");
+        std::fs::create_dir(&nonempty).unwrap();
+        std::fs::write(nonempty.join("keep"), b"old").unwrap();
+        let error = unpack_voice_archive(&archive, &nonempty).err().expect("non-empty target refused");
+        assert!(error.to_string().contains("空目录"), "{error}");
+        assert_eq!(std::fs::read(nonempty.join("keep")).unwrap(), b"old");
+    }
+
+    /// A bad archive leaves an existing complete install byte-for-byte intact and
+    /// removes its staging directory, and an expired extraction deadline fails
+    /// cleanly with nothing left behind.
+    #[tokio::test]
+    async fn r_tl_p0_6_bad_archive_keeps_old_install_and_timeout_cleans_staging() {
+        let root = scratch("keep-old");
+        let model = root.0.join(NATIVE_MODELS[0].id);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+        let scripted = Scripted::new([Reply::Serve(b"BZh9 truncated garbage".to_vec())]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.err().expect("corrupt bzip2 refused");
+        assert!(error.to_string().contains("解压原生语音包失败"), "{error}");
+        assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "no staging left");
+        assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx");
+        assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens");
+
+        let root = scratch("deadline");
+        let scripted = Scripted::new([Reply::Serve(sense_voice_archive())]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { unpack: Duration::ZERO, ..quick() };
+        let error = install(&plan, &scripted, limits).await.err().expect("expired deadline refused");
+        assert!(error.to_string().contains("解压超时"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left after timeout");
+    }
+
+    /// Truncating a valid compressed stream or corrupting its BZip2 footer must
+    /// fail even though every TAR member and terminator was already decoded.
+    #[tokio::test]
+    async fn r_tl_p0_6_truncated_and_corrupt_bzip_footer_are_refused() {
+        let valid = sense_voice_archive();
+        let mut corrupt_crc = valid.clone();
+        *corrupt_crc.last_mut().unwrap() ^= 0xFF;
+        let mut corrupt_magic = valid.clone();
+        corrupt_magic[valid.len() - 6] ^= 0xFF;
+        let cases = [
+            ("truncated 1", valid[..valid.len() - 1].to_vec()),
+            ("truncated 8", valid[..valid.len() - 8].to_vec()),
+            ("corrupt footer crc", corrupt_crc),
+            ("corrupt footer magic", corrupt_magic),
+        ];
+        for (label, bad) in cases {
+            let root = scratch("bad-footer");
+            let model = root.0.join(NATIVE_MODELS[0].id);
+            std::fs::create_dir_all(&model).unwrap();
+            std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+            std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+            let scripted = Scripted::new([Reply::Serve(bad)]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+            let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+            assert!(error.contains("解压原生语音包失败"), "{label}: {error}");
+            assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "{label}: staging left");
+            assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx", "{label}");
+            assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens", "{label}");
+        }
+    }
+
+    fn bzip_tar(tar_bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn r_tl_p0_6_listing_and_metadata_obey_member_and_size_bounds() {
+        let root = scratch("member-bound");
+        let bytes = packed(&[("pkg/a", b"a"), ("pkg/b", b"b"), ("pkg/c", b"c")]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { member_limit: 2, ..quick() };
+        let error = install(&plan, &scripted, limits).await.unwrap_err().to_string();
+        assert!(error.contains("条目过多"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let root = scratch("unpacked-bound");
+        let large = vec![0u8; 64 * 1024];
+        let bytes = packed(&[("pkg/a", &large)]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let limits = Limits { unpacked_limit: 1024, ..quick() };
+        let error = install(&plan, &scripted, limits).await.unwrap_err().to_string();
+        assert!(error.contains("体积超出上限") || error.contains("超过上限"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..10].copy_from_slice(b"longname\0\0");
+        header.set_mode(0o644);
+        header.set_size((MAX_MEMBER_META_LEN + 1) as u64);
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_cksum();
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[0u8; 512]);
+        let root = scratch("meta-bound");
+        let scripted = Scripted::new([Reply::Serve(bzip_tar(&raw))]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+        assert!(error.contains("元数据过大"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+
+        let long_name = format!("pkg/{}.bin", "a".repeat(MAX_MEMBER_PATH_LEN));
+        let mut name_data = long_name.into_bytes();
+        name_data.push(0);
+        let mut ext = tar::Header::new_gnu();
+        ext.as_old_mut().name[..17].copy_from_slice(b"././@LongLink\0\0\0\0");
+        ext.set_mode(0o644);
+        ext.set_size(name_data.len() as u64);
+        ext.set_entry_type(tar::EntryType::GNULongName);
+        ext.set_cksum();
+        let mut raw = ext.as_bytes().to_vec();
+        raw.extend_from_slice(&name_data);
+        let pad = (512 - (name_data.len() % 512)) % 512;
+        raw.extend_from_slice(&vec![0u8; pad]);
+        let mut file = tar::Header::new_gnu();
+        file.as_old_mut().name[..3].copy_from_slice(b"pkg");
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_cksum();
+        raw.extend_from_slice(file.as_bytes());
+        raw.extend_from_slice(&[b'x']);
+        raw.extend_from_slice(&vec![0u8; 511]);
+        raw.extend_from_slice(&[0u8; 1024]);
+        let root = scratch("path-bound");
+        let scripted = Scripted::new([Reply::Serve(bzip_tar(&raw))]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+        assert!(error.contains("路径过长"), "{error}");
+        assert_eq!(entries(&root.0), Vec::<String>::new(), "no staging left");
+    }
+
+    #[tokio::test]
+    async fn r_tl_p0_6_cancel_during_extraction_keeps_old_install() {
+        let root = scratch("cancel-extract");
+        let model = root.0.join(NATIVE_MODELS[0].id);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"old-onnx").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"old-tokens").unwrap();
+        let marker = "pkg/__test_cancel_marker__".to_owned();
+        *TEST_CANCEL_MEMBER.lock().unwrap() = Some(marker.clone());
+        TEST_CANCEL_MEMBER_HIT.store(false, Ordering::SeqCst);
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let model_name = format!("{dir}/model.int8.onnx");
+        let tokens_name = format!("{dir}/tokens.txt");
+        let bytes = packed(&[
+            (marker.as_str(), b"marker" as &[u8]),
+            (model_name.as_str(), b"new-onnx" as &[u8]),
+            (tokens_name.as_str(), b"new-tokens" as &[u8]),
+        ]);
+        let scripted = Scripted::new([Reply::Serve(bytes)]);
+        let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+        let result = install(&plan, &scripted, quick()).await;
+        *TEST_CANCEL_MEMBER.lock().unwrap() = None;
+        let error = result.unwrap_err().to_string();
+        assert!(TEST_CANCEL_MEMBER_HIT.load(Ordering::SeqCst), "cancel hook never reached extraction");
+        assert!(error.contains("安装已取消"), "{error}");
+        assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "staging left");
+        assert_eq!(std::fs::read(model.join("model.int8.onnx")).unwrap(), b"old-onnx");
+        assert_eq!(std::fs::read(model.join("tokens.txt")).unwrap(), b"old-tokens");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r_tl_p0_6_unpack_keeps_exec_bits_and_plain_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("modes");
+        let mut tool = RawMember::file("pkg/bin/sherpa-onnx", b"#!/bin/sh\n");
+        tool.mode = 0o755;
+        let mut data = RawMember::file("pkg/lib/data", b"data");
+        data.mode = 0o600;
+        let archive = root.0.join("modes.tar.bz2");
+        let into = root.0.join("out");
+        std::fs::write(&archive, packed_members(&[tool, data])).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        unpack_voice_archive(&archive, &into).unwrap();
+        assert_eq!(std::fs::metadata(into.join("pkg/bin/sherpa-onnx")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(into.join("pkg/lib/data")).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
     /// R-TL-P0-6: publication swaps the finished tree in with one rename when the
     /// target exists, so the target is never missing; the old tree is removed.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -7151,10 +7797,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_http_reports_status_timeouts_and_stalls() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let client = reqwest::Client::builder()
             .no_proxy()
             .user_agent("lyon-test")
@@ -7207,6 +7849,7 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
             stall: Duration::from_millis(300),
             total: Duration::from_secs(5),
             unpack: Duration::from_secs(60),
+            ..quick()
         };
         let started = Instant::now();
         let reason = fetch_http(&client, &format!("{base}/{archive}"), &dest, limits)
@@ -7307,10 +7950,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
     async fn native_download_gitee_rejoins_parts_and_checks_the_sum() {
         if !git_works() {
             eprintln!("skipping: git is not installed");
-            return;
-        }
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
             return;
         }
         let name = NATIVE_MODELS[0].archive_name;
@@ -7511,10 +8150,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_runtime_installs_from_the_first_source_only() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let root = scratch("runtime-first");
         let scripted = Scripted::new([
             Reply::Serve(runtime_archive()),
@@ -7573,10 +8208,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_rejects_incomplete_runtime_payloads() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let current = host();
         let other = if current == Host::Windows {
             Host::Linux
@@ -7654,10 +8285,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_windows_provider_only_dll_fails_over() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         // The verified Windows release layout minus onnxruntime.dll: only its
         // provider DLL is left, which the loader cannot start the executable with.
         let only_provider: Vec<(String, &'static [u8])> =
@@ -7715,10 +8342,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_rejects_incomplete_sensevoice_payloads() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         let dir = NATIVE_MODELS[0].extracted_dir;
         let model = format!("{dir}/model.int8.onnx");
         let tokens = format!("{dir}/tokens.txt");
@@ -7751,10 +8374,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_aborted_attempts_leave_no_staging() {
-        if !git_works() || !tar_handles_bzip2() {
-            eprintln!("skipping: git or tar with bzip2 is not installed");
-            return;
-        }
         // An HTTP attempt abandoned mid-transfer leaves nothing behind.
         let (base, _) = serve_http(vec![Served::Stalling {
             sent: 8,
@@ -9703,10 +10322,6 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
 
     #[tokio::test]
     async fn native_download_windows_empty_bin_dll_does_not_shadow_valid_lib() {
-        if !tar_handles_bzip2() {
-            eprintln!("skipping: no tar with bzip2 support");
-            return;
-        }
         // The release layout with bin/onnxruntime.dll emptied while lib keeps a valid
         // copy: the loader would take the empty bin copy first, so this must not install.
         let mut files = runtime_release(Host::Windows, true, true);
@@ -10706,4 +11321,439 @@ with tarfile.open(sys.argv[2], "w:bz2") as t:
         assert!(session.fallback_indexes.is_empty());
     }
 
+
+    #[test]
+    fn r_tl_p0_6_windows_installer_extracts_voice_without_external_tar() {
+        let ps1 = include_str!("../install.ps1");
+        let code: Vec<&str> =
+            ps1.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).collect();
+        let code = code.join("\n");
+        assert!(!code.contains("tar.exe"), "no system or Git Bash tar.exe call:\n{code}");
+        assert!(!code.contains("-xjf"), "no external tar extraction flags");
+        assert!(!code.contains("ExtractToDirectory"), "no bulk ZIP extraction");
+        assert!(code.contains("--extract-voice-archive=$archive"), "voice archive goes through lyon.exe");
+        assert!(code.contains("--extract-voice-into=$stage"), "voice extraction targets a private stage");
+        let voice = code.find("function Save-VoiceAsset").expect("Save-VoiceAsset");
+        let tail = &code[voice..];
+        assert!(tail.contains("& $exe \"--extract-voice-archive=$archive\""));
+        assert!(tail.contains("function Install-Voice([Net.Http.HttpClient]$client, [string]$tmp, [string]$exe)"));
+        assert!(tail.contains("Save-VoiceAsset $client $tmp $voiceModel $voiceModelsDir 'model' $exe"));
+        assert!(tail.contains("Save-VoiceAsset $client $tmp $voiceRuntime $voiceRuntimeDir 'runtime' $exe"));
+        assert!(tail.contains("if ($LASTEXITCODE -ne 0"), "extraction exit status is checked");
+        assert!(tail.contains("Test-VoicePayload $kind $staged"), "payload checked before publication");
+        let main = include_str!("../src/main.rs");
+        assert!(main.contains("voice::unpack_voice_archive(&archive, &into)"));
+        assert!(main.contains("extract_voice_archive: Option<PathBuf>")
+            && main.contains("#[arg(long, hide = true"));
+    }
+
+    #[test]
+    fn r_tl_p0_6_x_windows_installer_contract_offline_zip() {
+        let raw = include_str!("../install.ps1");
+        let ps1: Vec<&str> = raw.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).collect();
+        let code = ps1.join("\n");
+        let find = |needle: &str| ps1.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing {needle}"));
+        // Both offline and remote flows hash the stream, bound it, and extract
+        // through the same production helper before any version probe.
+        let expand = find("function Expand-LyonExecutable");
+        let expand_end = find("function Initialize-LyonPathScopes");
+        let body = &ps1[expand..expand_end];
+        let max_check = body.iter().position(|l| l.contains("if ($stream.Length -gt $maxExeBytes)"))
+            .expect("archive size check");
+        let required = body.iter().position(|l| l.contains("Assert-ArchiveHash $stream $name $sums -Required:$Required"))
+            .expect("checksum validation");
+        let zip_open = body.iter().position(|l| l.contains("ZipArchive]::new($stream"))
+            .expect("zip open");
+        assert!(max_check < required && required < zip_open, "size check, checksum, then ZIP parse");
+        assert!(code.contains("Expand-LyonExecutable $stream $name $sums $stage -Required:$isZip -IsZip:$isZip"));
+        assert!(code.contains("Expand-LyonExecutable $stream $asset (Join-Path $tmp 'SHA256SUMS') $stage -Required -IsZip"));
+        assert_eq!(code.matches("Expand-LyonExecutable").count(), 3);
+        assert_eq!(code.matches("Copy-BoundedStream").count(), 3);
+        assert!(code.contains("Copy-BoundedStream $entryStream $stage $entry.Length $maxExeBytes"));
+        assert!(code.contains("Copy-BoundedStream $stream $stage $stream.Length $maxExeBytes"));
+        assert!(!code.contains("ExtractToFile"));
+        assert!(!code.contains("ExtractToDirectory"));
+        assert!(code.contains("if ($Required) { throw \"Missing SHA256SUMS beside $name\" }"));
+        assert!(code.contains("if ($hashes.Count -gt 1) { throw \"Duplicate SHA-256 entries"));
+        assert!(code.contains("if ($hashes.Count -eq 0) { throw \"Missing SHA-256 for $name in SHA256SUMS\" }"));
+        assert!(code.contains("if ($digest -ne $hashes[0].ToLowerInvariant()) { throw \"Mismatched SHA-256"));
+        assert!(code.contains("SHA256SUMS must not have a BOM"));
+        assert!(code.contains("SHA256SUMS is not valid UTF-8"));
+        assert!(code.contains("$maxManifestBytes = 1MB") && code.contains("$maxExeBytes = 512MB"));
+        // Exact single regular root entry; no traversal, absolute, drive, UNC, ADS,
+        // symlink or reparse metadata, empty exe or extra entries can pass.
+        assert_eq!(code.matches("Expected exactly one regular lyon.exe in the ZIP").count(), 2);
+        assert_eq!(code.matches("if ($zip.Entries.Count -ne 1)").count(), 1);
+        assert_eq!(code.matches("if ($entry.FullName -cne 'lyon.exe' -or $entry.Length -le 0").count(), 1);
+        assert_eq!(code.matches("($entry.ExternalAttributes -band 0x410)").count(), 1);
+        assert_eq!(code.matches("-band 0xF000) -notin 0,0x8000").count(), 1);
+        assert_eq!(code.matches("Staged lyon.exe is missing or empty").count(), 1);
+        assert_eq!(code.matches("$newVer = Get-ExeVersion $stage 'staged lyon.exe'").count(), 2);
+        assert_eq!(code.matches("if ($stage -and (Test-Path -LiteralPath $stage -PathType Leaf))").count(), 2);
+        let ver_fn = find("function Get-ExeVersion([string]$path, [string]$label)");
+        let ver_body = ps1[ver_fn..ver_fn + 10].join("\n");
+        assert!(ver_body.contains("$code -ne 0") && ver_body.contains("if ($code -ne 0 -or $text -notmatch '\\ALyon ([0-9]+\\.[0-9]+\\.[0-9]+"));
+        let replace = find("[IO.File]::Replace($stage, $exe, $backup)");
+        assert!(replace < find("function Restore-PreviousExe"));
+        // One shared transaction verifies the installed executable, snapshots
+        // both PATH scopes, applies them, then commits by deleting the backup.
+        let trans = find("function Install-LyonStagedExe");
+        let trans_end = find("function Install-LyonFile");
+        let tb = &ps1[trans..trans_end];
+        let tfind = |needle: &str| tb.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing transaction {needle}"));
+        let swap = tfind("$backup = Install-StagedExe $stage $exe");
+        let installed = tfind("$installedVer = Get-ExeVersion $exe 'installed lyon.exe'");
+        let snapshots = tfind("$pathSnapshot = Initialize-LyonPathScopes");
+        let scopes = tfind("Set-LyonPathScopes $installDir $pathSnapshot");
+        let committed = scopes + tb[scopes..].iter().position(|l| l.contains("$swapped = $false")).expect("commit clears swapped");
+        let cleanup = tfind("Remove-Item -LiteralPath $backup -Force");
+        assert!(swap < installed && installed < snapshots && snapshots < scopes && scopes < committed && committed < cleanup);
+        let tb_text = tb.join("\n");
+        assert!(tb_text.contains("Restore-LyonPathScopes $pathSnapshot"));
+        assert!(tb_text.contains("Restore-PreviousExe $exe $backup"));
+        let init = find("function Initialize-LyonPathScopes");
+        let init_text = ps1[init..init + 6].join("\n");
+        assert!(init_text.contains("'User','Process'"));
+        let restore = find("function Restore-LyonPathScopes");
+        let restore_text = ps1[restore..restore + 8].join("\n");
+        assert!(restore_text.contains("'User','Process'"));
+        // Voice files are installed into models/ and runtime/ under <voice>; opt-out stays.
+        assert!(code.contains("-SkipVoice") && code.contains("LYON_SKIP_VOICE"));
+        assert!(code.contains("Write-Warning \"voice bundle not installed;"));
+    }
+    #[cfg(unix)]
+    fn installer_zip(data: &[u8], forged_uncompressed: Option<u32>) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("lyon.exe", zip::write::FileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+        let mut bytes: Vec<u8> = w.finish().unwrap().into_inner();
+        let mut patched = 0;
+        for i in 0..bytes.len().saturating_sub(46) {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                bytes[i + 4..i + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+                bytes[i + 38..i + 42].copy_from_slice(&(0o100644u32 << 16).to_le_bytes());
+                if let Some(declared) = forged_uncompressed {
+                    bytes[i + 24..i + 28].copy_from_slice(&declared.to_le_bytes());
+                }
+                patched += 1;
+            } else if let Some(declared) = forged_uncompressed {
+                if &bytes[i..i + 4] == b"PK\x03\x04" {
+                    bytes[i + 22..i + 26].copy_from_slice(&declared.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(patched, 1, "one central directory record");
+        bytes
+    }
+
+    /// Drives the production PowerShell functions under `pwsh` with hostile
+    /// manifest/ZIP fixtures and a fake Windows version/probe/PATH boundary.
+    #[cfg(unix)]
+    #[test]
+    fn r_tl_p0_6_windows_installer_pwsh_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let pwsh = std::env::var_os("LYON_PWSH")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let path = std::env::var_os("PATH")?;
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("pwsh"))
+                    .find(|candidate| candidate.is_file())
+            });
+        let Some(pwsh) = pwsh else {
+            eprintln!("skipping pwsh installer fixtures: pwsh not found");
+            return;
+        };
+        let root = scratch("pwsh-installer");
+        let base = &root.0;
+        let fixtures = base.join("fixtures");
+        let hash_hex = |bytes: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(bytes);
+            hex(&h.finalize())
+        };
+        let zip_new = installer_zip(b"MZnew-payload", None);
+        let zip_forged = installer_zip(b"MZforged-payload-long", Some(4));
+        let forged_central = zip_forged.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        assert_eq!(u32::from_le_bytes(zip_forged[forged_central + 24..forged_central + 28].try_into().unwrap()), 4);
+        let name = "lyon-windows-x86_64.zip";
+        let manifest = |hash: &str, entry: &str| format!("{hash}  {entry}\n");
+        let write_variant = |variant: &str, archive: &[u8], sums: Option<String>| {
+            let dir = fixtures.join(variant);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), archive).unwrap();
+            if let Some(sums) = sums {
+                std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+            }
+        };
+        let good_zip_hash = hash_hex(&zip_new);
+        let good_forged_hash = hash_hex(&zip_forged);
+        write_variant("missing_manifest", &zip_new, None);
+        write_variant("missing_entry", &zip_new, Some(manifest(&good_zip_hash, "other.zip")));
+        write_variant("malformed", &zip_new, Some("not-a-checksum line\n".into()));
+        write_variant(
+            "duplicate",
+            &zip_new,
+            Some(format!("{good_zip_hash}  {name}\n{good_zip_hash}  {name}\n")),
+        );
+        write_variant("mismatch", &zip_new, Some(manifest(&"0".repeat(64), name)));
+        write_variant("valid", &zip_new, Some(manifest(&good_zip_hash, name)));
+        write_variant("forged", &zip_forged, Some(manifest(&good_forged_hash, name)));
+        let bare = fixtures.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("lyon.exe"), b"MZbare-new").unwrap();
+        let hash_dir = fixtures.join("hash");
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let payload = b"MZpayload-hash";
+        std::fs::write(hash_dir.join("payload.bin"), payload).unwrap();
+        let payload_hash = hash_hex(payload);
+        std::fs::write(hash_dir.join("valid.sums"), manifest(&payload_hash, "payload.bin")).unwrap();
+        std::fs::write(
+            hash_dir.join("missing_entry.sums"),
+            manifest(&payload_hash, "other.bin"),
+        )
+        .unwrap();
+        std::fs::write(hash_dir.join("malformed.sums"), "not-a-checksum line\n").unwrap();
+        std::fs::write(
+            hash_dir.join("duplicate.sums"),
+            format!("{payload_hash}  payload.bin\n{payload_hash}  payload.bin\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            hash_dir.join("mismatch.sums"),
+            manifest(&"f".repeat(64), "payload.bin"),
+        )
+        .unwrap();
+        let version_dir = fixtures.join("version");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        for (file, body) in [
+            ("ok.sh", "#!/bin/sh\necho 'Lyon 1.2.3'\n"),
+            ("fail.sh", "#!/bin/sh\necho 'Lyon 1.2.3'\nexit 7\n"),
+            ("unexpected.sh", "#!/bin/sh\necho 'Lyon nope'\n"),
+            ("silent.sh", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let path = version_dir.join(file);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let harness = base.join("harness.ps1");
+        let script = r###"
+param([string]$Prod, [string]$Root)
+$ErrorActionPreference = 'Stop'
+$raw = Get-Content -LiteralPath $Prod -Raw
+$start = $raw.IndexOf('    $maxManifestBytes = 1MB')
+$end = $raw.IndexOf('    if ($File) {', $start)
+if ($start -lt 0 -or $end -le $start) { throw 'cannot locate installer definitions' }
+Invoke-Expression ($raw.Substring($start, $end - $start))
+
+function Fail([string]$Message) { throw "FIXTURE ASSERT: $Message" }
+function Assert-Equal($Actual, $Expected, [string]$Message) {
+    if ($Actual -cne $Expected) { Fail "${Message}: got '$Actual', want '$Expected'" }
+}
+function Expect-Throw([scriptblock]$Block, [string]$Needle) {
+    $threw = $false
+    try { & $Block | Out-Null } catch {
+        $threw = $true
+        if ($Needle -and $_.Exception.Message -notmatch [regex]::Escape($Needle)) {
+            Fail "want '$Needle', got '$($_.Exception.Message)'"
+        }
+    }
+    if (!$threw) { Fail "expected failure containing '$Needle'" }
+}
+$fx = Join-Path $Root 'fixtures'
+$installs = Join-Path $Root 'installs'
+$archiveName = 'lyon-windows-x86_64.zip'
+
+function Reset-Paths {
+    $script:PathMap = @{ User = 'C:\old-user'; Process = 'C:\old-process' }
+    $script:FailPathScope = ''
+    $script:ProbeMode = 'ok'
+    $env:LYON_INSTALL_SOURCE = ''
+    $env:LYON_NO_TELEMETRY = '1'
+}
+$script:OldExe = "#!/bin/sh`necho 'Lyon 0.9.0'`n"
+function Prepare-Install([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+    [IO.Directory]::CreateDirectory($Dir) | Out-Null
+    $old = Join-Path $Dir 'lyon.exe'
+    [IO.File]::WriteAllText($old, $script:OldExe)
+    & chmod 755 $old
+}
+function Assert-NoStaging([string]$Dir, [string]$Label) {
+    $left = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Name -ne 'lyon.exe' })
+    if ($left.Count -ne 0) { Fail "$Label left staging/backup: $($left.Name -join ',')" }
+}
+function Assert-PathOld([string]$Label) {
+    Assert-Equal $script:PathMap['User'] 'C:\old-user' "$Label user PATH"
+    Assert-Equal $script:PathMap['Process'] 'C:\old-process' "$Label process PATH"
+}
+
+# Direct checksum function fixtures: missing/malformed/duplicate/mismatch and stream rewind.
+$hashDir = Join-Path $fx 'hash'
+$bytes = [IO.File]::ReadAllBytes((Join-Path $hashDir 'payload.bin'))
+$s = [IO.MemoryStream]::new($bytes)
+Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'valid.sums')
+Assert-Equal $s.Position 0 'valid checksum rewinds stream'
+$s.Position = 0
+Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'absent.sums')
+Assert-Equal $s.Position 0 'bare executable without manifest rewinds stream'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'absent.sums') -Required } 'Missing SHA256SUMS'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'missing_entry.sums') } 'Missing SHA-256'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'malformed.sums') } 'Malformed'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'duplicate.sums') } 'Duplicate'
+Expect-Throw { Assert-ArchiveHash $s 'payload.bin' (Join-Path $hashDir 'mismatch.sums') } 'Mismatched'
+
+# Real version probe fixtures: success, non-zero exit, unexpected text, no output, missing file.
+$ver = Join-Path $fx 'version'
+Assert-Equal (Get-ExeVersion (Join-Path $ver 'ok.sh') 'ok') '1.2.3' 'valid version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'fail.sh') 'fail' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'unexpected.sh') 'unexpected' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'silent.sh') 'silent' } 'Unexpected version output'
+Expect-Throw { Get-ExeVersion (Join-Path $ver 'not-there.sh') 'missing' } ''
+
+# Mock only the Windows execution/PATH boundary; extraction, hashing and
+# transaction/rollback are the production functions.
+function Get-LyonPathScope([string]$scope) { return $script:PathMap[$scope] }
+function Set-LyonPathScope([string]$scope, $value) {
+    if ($script:FailPathScope -ceq $scope) {
+        $script:FailPathScope = ''
+        throw "simulated PATH failure for $scope"
+    }
+    $script:PathMap[$scope] = $value
+}
+function Get-ExeVersion([string]$path, [string]$label) {
+    if ($script:ProbeMode -ceq 'stage_fail' -and $label -eq 'staged lyon.exe') {
+        throw "Unexpected version output from ${label}: stage boom"
+    }
+    if ($script:ProbeMode -ceq 'installed_mismatch' -and $label -eq 'installed lyon.exe') {
+        return '9.9.9'
+    }
+    return '1.2.3'
+}
+$script:BeaconMode = 'ok'
+function Send-InstallBeacon([string]$src, [string]$prevVer, [string]$newVer) {
+    if ($script:BeaconMode -ceq 'throw') { throw 'beacon down' }
+}
+function Run-Flow([string]$Archive, [string]$Dir, [string]$Probe = 'ok', [string]$FailScope = '') {
+    Reset-Paths
+    $script:ProbeMode = $Probe
+    $script:FailPathScope = $FailScope
+    Prepare-Install $Dir
+    $script:LastError = $null
+    try { Install-LyonFile $Archive $Dir $true } catch { $script:LastError = $_.Exception.Message }
+    $script:ProbeMode = 'ok'
+    $script:FailPathScope = ''
+}
+
+# Missing/malformed/duplicate/mismatched manifests reject before changing the exe or PATH.
+$cases = @(
+    @('missing_manifest', 'Missing SHA256SUMS'),
+    @('missing_entry', 'Missing SHA-256'),
+    @('malformed', 'Malformed SHA256SUMS'),
+    @('duplicate', 'Duplicate SHA-256'),
+    @('mismatch', 'Mismatched SHA-256')
+)
+foreach ($case in $cases) {
+    $variant = $case[0]
+    $dir = Join-Path $installs $variant
+    Run-Flow (Join-Path (Join-Path $fx $variant) $archiveName) $dir
+    if (!$script:LastError) { Fail "$variant unexpectedly succeeded" }
+    if ($script:LastError -notmatch [regex]::Escape($case[1])) { Fail "$variant wrong error: $($script:LastError)" }
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $dir 'lyon.exe'))) $script:OldExe "$variant old exe"
+    Assert-PathOld $variant
+    Assert-NoStaging $dir $variant
+}
+
+# Forged ZIP uncompressed length: Copy-BoundedStream must observe actual bytes.
+$forgedDir = Join-Path $installs 'forged'
+Run-Flow (Join-Path (Join-Path $fx 'forged') $archiveName) $forgedDir
+if (!$script:LastError) { $len = (Get-Item (Join-Path $forgedDir 'lyon.exe')).Length; Fail "forged ZIP unexpectedly succeeded (exe bytes=$len)" }
+if ($script:LastError -notmatch 'Executable|declared|size|CRC') { Fail "forged ZIP error: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $forgedDir 'lyon.exe'))) $script:OldExe 'forged old exe'
+Assert-PathOld 'forged'
+Assert-NoStaging $forgedDir 'forged'
+
+# Failed or unexpected staged/installed probes keep the old executable and PATH.
+$probeDir = Join-Path $installs 'stage_fail'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $probeDir 'stage_fail'
+if (!$script:LastError -or $script:LastError -notmatch 'Unexpected version output') { Fail "stage probe: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $probeDir 'lyon.exe'))) $script:OldExe 'stage probe old exe'
+Assert-PathOld 'stage probe'
+Assert-NoStaging $probeDir 'stage probe'
+
+$installedDir = Join-Path $installs 'installed_mismatch'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $installedDir 'installed_mismatch'
+if (!$script:LastError -or $script:LastError -notmatch 'Installed lyon.exe reports') { Fail "installed probe: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $installedDir 'lyon.exe'))) $script:OldExe 'installed probe old exe'
+Assert-PathOld 'installed probe'
+Assert-NoStaging $installedDir 'installed probe'
+
+# Partial PATH commitment: User applies, Process fails, both scopes restore
+# and the previous executable is restored with no staging/backup left.
+$partialDir = Join-Path $installs 'path_partial'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $partialDir 'ok' 'Process'
+if (!$script:LastError -or $script:LastError -notmatch 'simulated PATH failure for Process') {
+    Fail "partial PATH error: $($script:LastError)"
+}
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $partialDir 'lyon.exe'))) $script:OldExe 'partial PATH old exe'
+Assert-PathOld 'partial PATH'
+Assert-NoStaging $partialDir 'partial PATH'
+
+# Bare executable without a manifest is allowed and installs both scopes.
+$bareDir = Join-Path $installs 'bare'
+Run-Flow (Join-Path (Join-Path $fx 'bare') 'lyon.exe') $bareDir
+if ($script:LastError) { Fail "bare install failed: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $bareDir 'lyon.exe'))) 'MZbare-new' 'bare new exe'
+if (!$script:PathMap['User'].EndsWith($bareDir) -or !$script:PathMap['Process'].EndsWith($bareDir)) {
+    Fail "bare PATH not committed: $($script:PathMap['User']) / $($script:PathMap['Process'])"
+}
+Assert-NoStaging $bareDir 'bare'
+
+# Success commits executable and both PATH scopes with no backup or staging.
+$okDir = Join-Path $installs 'success'
+Run-Flow (Join-Path (Join-Path $fx 'valid') $archiveName) $okDir
+if ($script:LastError) { Fail "success flow failed: $($script:LastError)" }
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $okDir 'lyon.exe'))) 'MZnew-payload' 'success new exe'
+if (!$script:PathMap['User'].EndsWith($okDir) -or !$script:PathMap['Process'].EndsWith($okDir)) {
+    Fail "success PATH not committed: $($script:PathMap['User']) / $($script:PathMap['Process'])"
+}
+Assert-NoStaging $okDir 'success'
+
+# Reporting failure after commit is nonfatal and leaves the committed exe/PATH.
+$postDir = Join-Path $installs 'post_commit'
+Reset-Paths
+Prepare-Install $postDir
+$script:BeaconMode = 'throw'
+$env:LYON_INSTALL_SOURCE = 'fixture'
+try { Install-LyonFile (Join-Path (Join-Path $fx 'valid') $archiveName) $postDir $true }
+catch { Fail "post-commit reporting escaped rollback: $($_.Exception.Message)" }
+$script:BeaconMode = 'ok'
+$env:LYON_INSTALL_SOURCE = ''
+Assert-Equal ([IO.File]::ReadAllText((Join-Path $postDir 'lyon.exe'))) 'MZnew-payload' 'post-commit exe'
+if (!$script:PathMap['User'].EndsWith($postDir) -or !$script:PathMap['Process'].EndsWith($postDir)) {
+    Fail 'post-commit reporting reverted PATH'
+}
+Assert-NoStaging $postDir 'post-commit'
+Write-Output 'PWSh installer fixtures passed'
+"###;
+        std::fs::write(&harness, script).unwrap();
+        let prod = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1");
+        let output = Command::new(&pwsh)
+            .args(["-NoLogo", "-NoProfile", "-File"])
+            .arg(&harness)
+            .arg(&prod)
+            .arg(base)
+            .output()
+            .expect("run pwsh fixture harness");
+        assert!(
+            output.status.success(),
+            "pwsh harness failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("PWSh installer fixtures passed"));
+    }
 }

@@ -438,6 +438,12 @@ struct Args {
     // Legacy flag: all copy modes now use the same layout.
     #[arg(long, hide = true, value_parser = ["classic", "clean", "on", "off"])]
     copy_mode: Option<String>,
+    /// 安装脚本专用：用内置解压器解开离线语音包
+    #[arg(long, hide = true, value_name = "ARCHIVE", requires = "extract_voice_into")]
+    extract_voice_archive: Option<PathBuf>,
+    /// --extract-voice-archive 的空目标目录
+    #[arg(long, hide = true, value_name = "DIR")]
+    extract_voice_into: Option<PathBuf>,
     /// Linux：作为首个参数，脱离终端运行单轮请求，返回运行编号
     #[cfg(target_os = "linux")]
     #[arg(long, requires = "single_prompt", conflicts_with = "output_format")]
@@ -1259,6 +1265,13 @@ fn run() -> Result<()> {
     if let Some(cluster::Cluster::Install { dir, skip_voice }) = args.cluster.as_ref() {
         let dir = dir.clone().unwrap_or_else(update::default_install_dir);
         println!("{}", update::install_with_voice(&dir, *skip_voice)?);
+        return Ok(());
+    }
+    if let Some(archive) = args.extract_voice_archive.take() {
+        let Some(into) = args.extract_voice_into.take() else {
+            return Err("--extract-voice-archive 需要 --extract-voice-into".into());
+        };
+        voice::unpack_voice_archive(&archive, &into)?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]

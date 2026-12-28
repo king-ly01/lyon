@@ -4202,6 +4202,8 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
     let mut voice_partial = String::new();
     let mut voice_draft_base: Option<String> = None;
+    let mut voice_gate = VoiceTranscriptGate::default();
+    let mut voice_stt_token: u64 = 0;
     let mut voice_last_preview = std::time::Instant::now();
     // Streaming session: clauses frozen on VAD pauses + live tail preview.
     let mut voice_stream = crate::voice::StreamSession::default();
@@ -4901,6 +4903,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             }
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
+                voice_gate.cancel();
                 cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                 restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 voice_live = false;
@@ -4922,6 +4925,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         let pending = voice_preview.take();
                         let session = std::mem::take(&mut voice_stream);
                         voice_stt_tts_epoch = voice_rec_tts_epoch;
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(chat.runtime.spawn(async move {
                             voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                         }));
@@ -4930,11 +4934,13 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         state.status = format!("◌ 正在极速识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         voice_stt_tts_epoch = voice_rec_tts_epoch;
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(chat.runtime.spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                         }));
                     }
                     Err(e) => {
+                        voice_gate.cancel();
                         cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         restore_voice_draft_base(&mut state, &mut voice_draft_base);
                         if running.is_none() { state.status.clear(); }
@@ -5048,6 +5054,9 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         }
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
             let task = voice_stt.take().unwrap();
+            if !voice_gate.accepts(voice_stt_token) {
+                if running.is_none() { state.status.clear(); }
+            } else {
             restore_voice_draft_base(&mut state, &mut voice_draft_base);
             if running.is_none() { state.status.clear(); }
             let cfg = crate::voice::VoiceConfig::load();
@@ -5212,6 +5221,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 input_changed = true;
                 continue;
             }
+            }
         }
         // Continuous `/voice live` auto-rearm (both busy mid-turn steering and idle) once TTS
         // finishes and the acoustic echo-guard window clears.
@@ -5363,80 +5373,72 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         let action = match event {
             // While recording or transcribing, Alt+V / F8 (including OS key-repeat when
             // held or pressed repeatedly) ONLY keeps the active capture and never
-            // stops/restarts it or opens another recording.
+            // stops/restarts it or opens another recording. Enter finishes, Esc cancels
+            // the recording or a pending transcription, unless a dialog owns the key.
             Event::Key(key)
-                if (voice_rec.is_some() || voice_stt.is_some())
-                    && voice_record_shortcut(&key) =>
+                if voice_capture_key_action(&state, &key, voice_rec.is_some(), voice_stt.is_some()).is_some() =>
             {
-                Action::None
-            }
-            // Explicit manual finish is Enter; Esc cancels recording. An open
-            // approval, question or update prompt owns Enter/Esc instead.
-            Event::Key(key)
-                if voice_rec.is_some()
-                    && key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-                    && !voice_key_yields_to_dialog(&state, &key) =>
-            {
-                let rec = voice_rec.take().unwrap();
-                crate::voice_daemon::stop_speaking();
-                if key.code == KeyCode::Esc {
-                    // Only Esc abandons the stream: Enter must reach the frozen
-                    // clauses and the pending preview below.
-                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
-                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                    rec.cancel();
-                    voice_live = false;
-                    if running.is_none() { state.status.clear(); }
-                    out.restore()?;
-                    line(&mut out, "已取消语音录音（已退出连续语音模式）。")?;
-                } else {
-                    let cfg = crate::voice::VoiceConfig::load();
-                    let model = chat.engine.model();
-                    let ws = chat.settings.root.clone();
-                    match rec.finish() {
-                        Ok(samples) if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream => {
+                let outcome = handle_voice_key_event(
+                    &mut state,
+                    &key,
+                    &mut voice_rec,
+                    voice_stt.is_some(),
+                    &mut voice_draft_base,
+                    &mut voice_gate,
+                );
+                match outcome {
+                    VoiceKeyOutcome::Consumed | VoiceKeyOutcome::NotHandled => {}
+                    VoiceKeyOutcome::CancelledRecording => {
+                        crate::voice_daemon::stop_speaking();
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        voice_live = false;
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        line(&mut out, "已取消语音录音（已退出连续语音模式）。")?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::CancelledTranscription => {
+                        if let Some(t) = voice_stt.take() { t.abort(); }
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        line(&mut out, "已取消语音识别。")?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::FinishFailed(e) => {
+                        crate::voice_daemon::stop_speaking();
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                        if running.is_none() { state.status.clear(); }
+                        out.restore()?;
+                        failure(&mut out, &e)?;
+                        input_changed = true;
+                    }
+                    VoiceKeyOutcome::Finished { samples, token } => {
+                        crate::voice_daemon::stop_speaking();
+                        let cfg = crate::voice::VoiceConfig::load();
+                        let model = chat.engine.model();
+                        let ws = chat.settings.root.clone();
+                        if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream {
                             state.status = format!("◌ 正在收尾语音识别 [{}]… (Esc 取消)", cfg.lang_badge());
                             let cfg2 = cfg.clone();
                             let pending = voice_preview.take();
                             let session = std::mem::take(&mut voice_stream);
                             voice_stt_tts_epoch = voice_rec_tts_epoch;
+                            voice_stt_token = token;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
                             }));
-                        }
-                        Ok(samples) => {
+                        } else {
                             state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
                             cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                             voice_stt_tts_epoch = voice_rec_tts_epoch;
+                            voice_stt_token = token;
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                             }));
                         }
-                        Err(e) => {
-                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
-                            restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                            if running.is_none() { state.status.clear(); }
-                            out.restore()?;
-                            failure(&mut out, &e.to_string())?;
-                        }
+                        input_changed = true;
                     }
                 }
-                input_changed = true;
-                Action::None
-            }
-            Event::Key(key)
-                if voice_stt.is_some()
-                    && key.kind == KeyEventKind::Press
-                    && !voice_key_yields_to_dialog(&state, &key)
-                    && voice_esc_cancels(&state, true, &key) =>
-            {
-                if let Some(t) = voice_stt.take() { t.abort(); }
-                restore_voice_draft_base(&mut state, &mut voice_draft_base);
-                if running.is_none() { state.status.clear(); }
-                out.restore()?;
-                line(&mut out, "已取消语音识别。")?;
-                input_changed = true;
                 Action::None
             }
             Event::Key(key)
@@ -5474,6 +5476,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(rec) = voice_rec.take() {
                     rec.cancel();
+                    voice_gate.cancel();
                     cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                     restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     voice_live = false;
@@ -5489,6 +5492,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(task) = voice_stt.take() {
                     task.abort();
+                    voice_gate.cancel();
                     restore_voice_draft_base(&mut state, &mut voice_draft_base);
                     if running.is_none() { state.status.clear(); }
                     out.restore()?;
@@ -9651,6 +9655,135 @@ fn restore_voice_draft_base(state: &mut State, base: &mut Option<String>) {
     }
 }
 
+/// Device-independent capture boundary used by the production key handler and
+/// by fake-backend tests (optionally implemented for `Option<LiveRecorder>`).
+trait VoiceCaptureSlot {
+    fn has_recording(&self) -> bool;
+    fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String>;
+    fn cancel_recording(&mut self);
+}
+
+impl VoiceCaptureSlot for Option<crate::voice::LiveRecorder> {
+    fn has_recording(&self) -> bool {
+        self.is_some()
+    }
+
+    fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String> {
+        let recorder = self.take().ok_or_else(|| "没有正在进行的录音".to_owned())?;
+        recorder.finish().map_err(|error| error.to_string())
+    }
+
+    fn cancel_recording(&mut self) {
+        if let Some(recorder) = self.take() {
+            recorder.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct VoiceTranscriptGate {
+    epoch: u64,
+}
+
+impl VoiceTranscriptGate {
+    fn issue(&mut self) -> u64 {
+        self.epoch
+    }
+
+    fn cancel(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn accepts(&self, token: u64) -> bool {
+        token == self.epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceKeyAction {
+    IgnoreShortcut,
+    FinishCapture,
+    CancelCapture,
+    CancelTranscription,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceKeyOutcome {
+    NotHandled,
+    Consumed,
+    Finished { samples: Vec<i16>, token: u64 },
+    FinishFailed(String),
+    CancelledRecording,
+    CancelledTranscription,
+}
+
+fn voice_capture_key_action(
+    state: &State,
+    key: &KeyEvent,
+    recording: bool,
+    transcribing: bool,
+) -> Option<VoiceKeyAction> {
+    if (recording || transcribing) && voice_record_shortcut(key) {
+        return Some(VoiceKeyAction::IgnoreShortcut);
+    }
+    if recording
+        && key.kind == KeyEventKind::Press
+        && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        && !voice_key_yields_to_dialog(state, key)
+    {
+        return Some(if key.code == KeyCode::Esc {
+            VoiceKeyAction::CancelCapture
+        } else {
+            VoiceKeyAction::FinishCapture
+        });
+    }
+    if transcribing
+        && key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Esc
+        && !voice_key_yields_to_dialog(state, key)
+        && voice_esc_cancels(state, true, key)
+    {
+        return Some(VoiceKeyAction::CancelTranscription);
+    }
+    None
+}
+
+fn handle_voice_key_event<S: VoiceCaptureSlot>(
+    state: &mut State,
+    key: &KeyEvent,
+    capture: &mut S,
+    stt_pending: bool,
+    draft_base: &mut Option<String>,
+    gate: &mut VoiceTranscriptGate,
+) -> VoiceKeyOutcome {
+    match voice_capture_key_action(state, key, capture.has_recording(), stt_pending) {
+        Some(VoiceKeyAction::IgnoreShortcut) => VoiceKeyOutcome::Consumed,
+        Some(VoiceKeyAction::FinishCapture) => match capture.finish_recording() {
+            Ok(samples) => VoiceKeyOutcome::Finished {
+                samples,
+                token: gate.issue(),
+            },
+            Err(error) => {
+                gate.cancel();
+                restore_voice_draft_base(state, draft_base);
+                VoiceKeyOutcome::FinishFailed(error.to_string())
+            }
+        },
+        Some(VoiceKeyAction::CancelCapture) => {
+            capture.cancel_recording();
+            gate.cancel();
+            restore_voice_draft_base(state, draft_base);
+            VoiceKeyOutcome::CancelledRecording
+        }
+        Some(VoiceKeyAction::CancelTranscription) => {
+            gate.cancel();
+            restore_voice_draft_base(state, draft_base);
+            VoiceKeyOutcome::CancelledTranscription
+        }
+        None => VoiceKeyOutcome::NotHandled,
+    }
+}
+
 /// `incomplete` marks a transcript with clauses that could not be recognized:
 /// it is inserted for the user to read and confirm, never sent on its own.
 const VOICE_ECHO_GUARD_MS: u64 = 450;
@@ -10376,7 +10509,9 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
     let mut voice_live = false;
-    let mut manual_finish = false;
+    let mut voice_draft_base: Option<String> = None;
+    let mut voice_gate = VoiceTranscriptGate::default();
+    let mut voice_stt_token: u64 = 0;
     let mut voice_tick: usize = 0;
     let mut voice_install = VoiceInstall::default();
     loop {
@@ -10402,10 +10537,12 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         if let Some(ref rec) = voice_rec {
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
+                voice_gate.cancel();
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 state.status.clear();
                 out.restore()?;
                 failure(&mut out, &err)?;
-            } else if manual_finish || rec.auto_stopped() {
+            } else if rec.auto_stopped() {
                 let r = voice_rec.take().unwrap();
                 let cfg = crate::voice::VoiceConfig::load();
                 let ws = std::env::current_dir()?;
@@ -10415,11 +10552,14 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 match r.finish() {
                     Ok(samples) => {
                         state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt_token = voice_gate.issue();
                         voice_stt = Some(discovery_runtime.as_ref().unwrap().spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, None, Some(&ws)).await
                         }));
                     }
                     Err(e) => {
+                        voice_gate.cancel();
+                        restore_voice_draft_base(&mut state, &mut voice_draft_base);
                         state.status.clear();
                         out.restore()?;
                         failure(&mut out, &e.to_string())?;
@@ -10433,14 +10573,19 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 state.status = format!("🎙 录音中 [{}] {}  {secs:.1}s · Enter 结束 · Esc 取消", cfg.lang_badge(), vu);
             }
         }
-        manual_finish = false;
         if voice_stt.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
             && let Some(rt) = &discovery_runtime
         {
             let task = voice_stt.take().unwrap();
+            if !voice_gate.accepts(voice_stt_token) {
+                state.status.clear();
+            } else {
             state.status.clear();
             match rt.block_on(task) {
-                Ok(Ok(res)) => apply_preview_voice_transcription(&mut state, &res),
+                Ok(Ok(res)) => {
+                    restore_voice_draft_base(&mut state, &mut voice_draft_base);
+                    apply_preview_voice_transcription(&mut state, &res);
+                }
                 Ok(Err(e)) => {
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
@@ -10449,6 +10594,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                     out.restore()?;
                     failure(&mut out, &e.to_string())?;
                 }
+            }
             }
         }
         if let Some(rt) = &discovery_runtime {
@@ -10478,24 +10624,59 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
             if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
         }
         let action = match event {
-            // Reuse the automatic finish path before accepting another event.
-            // Never let an Enter intended for the recorder submit the draft.
-            Event::Key(key) if voice_rec.is_some()
-                && key.code == KeyCode::Enter
-                && !voice_key_yields_to_dialog(&state, &key) =>
+            // Production Enter/Esc/shortcut lifecycle. Keep key-release Enter
+            // out of draft submission while a capture is active.
+            Event::Key(key)
+                if voice_capture_key_action(&state, &key, voice_rec.is_some(), voice_stt.is_some()).is_some()
+                    || (voice_rec.is_some()
+                        && key.code == KeyCode::Enter
+                        && !voice_key_yields_to_dialog(&state, &key)) =>
             {
-                manual_finish = key.kind == KeyEventKind::Press;
+                let outcome = handle_voice_key_event(
+                    &mut state,
+                    &key,
+                    &mut voice_rec,
+                    voice_stt.is_some(),
+                    &mut voice_draft_base,
+                    &mut voice_gate,
+                );
+                match outcome {
+                    VoiceKeyOutcome::Consumed | VoiceKeyOutcome::NotHandled => {}
+                    VoiceKeyOutcome::Finished { samples, token } => {
+                        let cfg = crate::voice::VoiceConfig::load();
+                        let ws = std::env::current_dir()?;
+                        if discovery_runtime.is_none() {
+                            discovery_runtime = Some(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?);
+                        }
+                        state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        voice_stt_token = token;
+                        voice_stt = Some(discovery_runtime.as_ref().unwrap().spawn(async move {
+                            crate::voice::transcribe_pcm(samples, &cfg, None, Some(&ws)).await
+                        }));
+                    }
+                    VoiceKeyOutcome::FinishFailed(e) => {
+                        state.status.clear();
+                        out.restore()?;
+                        failure(&mut out, &e)?;
+                    }
+                    VoiceKeyOutcome::CancelledRecording | VoiceKeyOutcome::CancelledTranscription => {
+                        if let Some(task) = voice_stt.take() { task.abort(); }
+                        state.status.clear();
+                        out.restore()?;
+                        line(&mut out, "已取消语音录音/识别。")?;
+                    }
+                }
                 continue;
             }
             Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
-                && voice_record_shortcut(&key) => continue,
-            Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
                 && key.kind == KeyEventKind::Press
                 && !voice_key_yields_to_dialog(&state, &key)
-                && (voice_esc_cancels(&state, true, &key)
-                    || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) => {
+                && key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(rec) = voice_rec.take() { rec.cancel(); }
                 if let Some(task) = voice_stt.take() { task.abort(); }
+                voice_gate.cancel();
+                restore_voice_draft_base(&mut state, &mut voice_draft_base);
                 state.status.clear();
                 out.restore()?;
                 line(&mut out, "已取消语音录音/识别。")?;
@@ -21343,29 +21524,19 @@ mod display_torture {
         found
     }
 
-    fn voice_archive(root: &Path, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
-        let work = root.join(format!("archive-{}", crate::platform::serial()));
-        let src = work.join("src");
-        std::fs::create_dir_all(&src)?;
+    fn voice_archive(_root: &Path, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        // In-process fixture: no external tar (or Git Bash tar) on PATH is needed.
+        let encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
         for (name, bytes) in files {
-            let path = src.join(name);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(&path, bytes)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *bytes)?;
         }
-        let archive = work.join("fixture.tar.bz2");
-        let made = std::process::Command::new("tar")
-            .arg("-cjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&src)
-            .arg(".")
-            .output()?;
-        assert!(
-            made.status.success(),
-            "tar -cjf: {}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-        Ok(std::fs::read(&archive)?)
+        let encoder = builder.into_inner()?;
+        Ok(encoder.finish()?)
     }
 
     fn voice_runtime_archive_parts() -> (&'static str, &'static str) {
@@ -24047,6 +24218,79 @@ mod display_torture {
     }
 
     #[test]
+    fn terminal_voice_capture_keys_precedence_and_cancelled_stt_no_dispatch() -> Result<()> {
+        use crate::voice::{TranscriptionResult, VoiceConfig};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let handle = rt.handle().clone();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waiting = gate.clone();
+        let mut stt: Option<tokio::task::JoinHandle<Result<TranscriptionResult>>> = Some(handle.spawn(async move {
+            waiting.notified().await;
+            Ok(TranscriptionResult {
+                text: "cancelled-late".into(),
+                raw_text: "cancelled-late".into(),
+                detected_language: "en".into(),
+                backend_used: "test".into(),
+                audio_ms: 0,
+                stt_ms: 0,
+                polished: false,
+                notice: None,
+            })
+        }));
+        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        // Active capture/STT consumes repeated recording shortcuts (Press, Repeat and
+        // Release) before any dialog or editor dispatch.
+        for key in [
+            f8.clone(),
+            KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Repeat),
+            alt_v.clone(),
+            KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::ALT, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::F(8), KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            assert!(voice_record_shortcut(&key));
+        }
+        let mut state = State { live: true, draft: "kept draft".into(), cursor: 4, ..Default::default() };
+        // Without a modal, Enter finishes capture and Esc cancels capture/STT.
+        assert!(!voice_key_yields_to_dialog(&state, &enter));
+        assert!(!voice_key_yields_to_dialog(&state, &esc));
+        // An approval, question or update prompt owns Enter/Esc first.
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let approval = State {
+            approval: Some(crate::engine::Approval {
+                rule: None,
+                once_only: false,
+                sandbox_choice: crate::engine::SandboxChoice::None,
+                name: "shell".into(),
+                summary: "test".into(),
+                reply: crate::engine::ApprovalReply::new(reply),
+            }),
+            ..Default::default()
+        };
+        assert!(voice_key_yields_to_dialog(&approval, &enter));
+        assert!(voice_key_yields_to_dialog(&approval, &esc));
+        // A picker is dismissed by Esc before STT cancellation and leaves STT pending.
+        let mut picker = voice_config_picker(&VoiceConfig::default(), None);
+        picker.query = "model".into();
+        state.picker = Some(picker);
+        state.selected = 1;
+        assert!(!voice_esc_cancels(&state, true, &esc));
+        assert!(matches!(state.key(esc.clone()), Action::None));
+        assert!(state.picker.is_none());
+        assert!(stt.is_some() && !stt.as_ref().unwrap().is_finished());
+        // Without a dialog, Esc aborts STT; the taken handle cannot dispatch a transcript.
+        assert!(voice_esc_cancels(&state, true, &esc));
+        let task = stt.take().unwrap();
+        task.abort();
+        assert!(rt.block_on(task).unwrap_err().is_cancelled());
+        assert!(stt.is_none(), "cancelled STT has no handle left for completion dispatch");
+        assert_eq!(state.draft, "kept draft");
+        Ok(())
+    }
+
+    #[test]
     fn terminal53_voice_escape_dismisses_picker_before_canceling_stt() -> Result<()> {
         use crate::voice::{TranscriptionResult, VoiceConfig};
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -25002,5 +25246,102 @@ mod w4_04_ui_ux_plan {
         assert_eq!(err, "MCP configuration path must be absolute");
         let err = crate::mcp::read(Path::new("../mcp.json")).err().expect("parent-relative path must be rejected").to_string();
         assert_eq!(err, "MCP configuration path must be absolute");
+    }
+    struct TestVoiceCapture {
+        active: bool,
+        finished: usize,
+        canceled: usize,
+        result: std::result::Result<Vec<i16>, String>,
+    }
+
+    impl VoiceCaptureSlot for TestVoiceCapture {
+        fn has_recording(&self) -> bool { self.active }
+        fn finish_recording(&mut self) -> std::result::Result<Vec<i16>, String> {
+            self.active = false;
+            self.finished += 1;
+            self.result.clone()
+        }
+        fn cancel_recording(&mut self) {
+            self.active = false;
+            self.canceled += 1;
+        }
+    }
+
+    #[test]
+    fn production_voice_key_handler_covers_enter_esc_shortcuts_and_modal_precedence() {
+        let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut state = State::default();
+        let mut draft_base = Some("saved ".to_owned());
+        state.draft = "saved partial".into();
+        let mut gate = VoiceTranscriptGate::default();
+        let mut capture = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Ok(vec![7, -8]) };
+
+        // Repeated/held record shortcuts are consumed without finishing or restarting.
+        for _ in 0..3 {
+            let outcome = handle_voice_key_event(&mut state, &f8, &mut capture, false, &mut draft_base, &mut gate);
+            assert_eq!(outcome, VoiceKeyOutcome::Consumed);
+        }
+        assert!(capture.active && capture.finished == 0 && capture.canceled == 0);
+
+        // Enter finishes through the production handler and issues a live transcript token.
+        let outcome = handle_voice_key_event(&mut state, &enter, &mut capture, false, &mut draft_base, &mut gate);
+        let token = match outcome {
+            VoiceKeyOutcome::Finished { samples, token } => { assert_eq!(samples, vec![7, -8]); token }
+            other => panic!("expected Finished, got {other:?}"),
+        };
+        assert!(!capture.active && capture.finished == 1 && capture.canceled == 0);
+        assert!(gate.accepts(token));
+
+        // While STT is pending, Esc cancels it, restores the draft and rejects the late transcript.
+        state.draft = "saved live partial".into();
+        draft_base = Some("saved ".to_owned());
+        let outcome = handle_voice_key_event(&mut state, &esc, &mut capture, true, &mut draft_base, &mut gate);
+        assert_eq!(outcome, VoiceKeyOutcome::CancelledTranscription);
+        assert_eq!(state.draft, "saved ");
+        assert!(draft_base.is_none());
+        assert!(!gate.accepts(token), "late cancelled transcript must be rejected");
+        assert_eq!(capture.finished, 1, "Esc during STT does not touch capture");
+
+        // Esc during recording cancels the backend itself and restores the pre-recording draft.
+        state.draft = "saved partial".into();
+        draft_base = Some("saved ".to_owned());
+        capture.active = true;
+        let outcome = handle_voice_key_event(&mut state, &esc, &mut capture, false, &mut draft_base, &mut gate);
+        assert_eq!(outcome, VoiceKeyOutcome::CancelledRecording);
+        assert_eq!(state.draft, "saved ");
+        assert_eq!((capture.active, capture.canceled), (false, 1));
+
+        // Shortcuts remain consumed while transcribing without invalidating the token.
+        let next_token = gate.issue();
+        let outcome = handle_voice_key_event(&mut state, &f8, &mut capture, true, &mut draft_base, &mut gate);
+        assert_eq!(outcome, VoiceKeyOutcome::Consumed);
+        assert!(gate.accepts(next_token));
+
+        // Open approval/update modal owns Enter/Esc; the capture stays untouched.
+        let mut modal = State::default();
+        modal.update = StartupUpdate::Prompt {
+            notice: crate::update::UpdateNotice { latest_version: "9.9.9".into(), recommended: false, notes: String::new() },
+            selected: 0,
+            page: 0,
+        };
+        let mut active = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Ok(vec![1]) };
+        for key in [enter, esc] {
+            let outcome = handle_voice_key_event(&mut modal, &key, &mut active, false, &mut draft_base, &mut gate);
+            assert_eq!(outcome, VoiceKeyOutcome::NotHandled);
+        }
+        assert!(active.active && active.finished == 0 && active.canceled == 0);
+
+        // Finish errors cancel the token and restore the draft.
+        let mut failing = TestVoiceCapture { active: true, finished: 0, canceled: 0, result: Err("mic failed".into()) };
+        let mut error_state = State::default();
+        error_state.draft = "partial".into();
+        let mut error_base = Some("base".to_owned());
+        let old_token = gate.issue();
+        let outcome = handle_voice_key_event(&mut error_state, &enter, &mut failing, false, &mut error_base, &mut gate);
+        assert!(matches!(outcome, VoiceKeyOutcome::FinishFailed(message) if message == "mic failed"));
+        assert_eq!(error_state.draft, "base");
+        assert!(!gate.accepts(old_token));
     }
 }

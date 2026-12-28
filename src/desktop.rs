@@ -741,36 +741,8 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = r#"Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 25 ProcessName, MainWindowTitle | ConvertTo-Json -Compress"#;
-        let mut command = Command::new("powershell");
-        command
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW);
-        if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Ok(val) = serde_json::from_str::<Value>(txt.trim()) {
-                let arr = match val {
-                    Value::Array(a) => a,
-                    obj @ Value::Object(_) => vec![obj],
-                    _ => vec![],
-                };
-                return arr
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, item)| WindowInfo {
-                        index: i + 1,
-                        process: item["ProcessName"].as_str().unwrap_or("").to_owned(),
-                        title: item["MainWindowTitle"].as_str().unwrap_or("").to_owned(),
-                        active: i == 0,
-                    })
-                    .collect();
-            }
-        }
-        Vec::new()
+        let windows = win_list::list_windows(25);
+        if cancel.is_cancelled() { Vec::new() } else { windows }
     }
 
     #[cfg(target_os = "macos")]
@@ -801,6 +773,189 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
             return parse_wmctrl_lp(&text);
         }
         Vec::new()
+    }
+}
+
+/// One top-level window as enumerated before the display limit and before any
+/// foreground decision. `handle` is the OS window identity: matching it (never
+/// the process name or the ordinal) is what marks the active window, so two
+/// windows of the same process cannot be confused and the active window is
+/// found even when it is not the first one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawWindow {
+    handle: usize,
+    process: String,
+    title: String,
+}
+
+/// Builds the bounded window list from every eligible window, marking only the
+/// window whose handle is `foreground` active. The foreground window is
+/// identified before the limit is applied: when it sits past the first `limit`
+/// windows it takes the last slot instead of disappearing from the list. With
+/// no matching foreground handle every entry stays inactive so callers fall
+/// back to a neutral active-window label rather than guessing.
+fn assemble_windows(raw: &[RawWindow], foreground: usize, limit: usize) -> Vec<WindowInfo> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<(usize, &RawWindow)> = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| !window.title.trim().is_empty())
+        .take(limit)
+        .collect();
+    let active = raw
+        .iter()
+        .enumerate()
+        .find(|(_, window)| foreground != 0 && window.handle == foreground && !window.title.trim().is_empty())
+        .map(|(index, _)| index);
+    if let Some(index) = active
+        && !selected.iter().any(|(selected_index, _)| *selected_index == index)
+    {
+        selected.pop();
+        selected.push((index, &raw[index]));
+    }
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(i, (raw_index, window))| WindowInfo {
+            index: i + 1,
+            process: window.process.clone(),
+            title: window.title.clone(),
+            active: Some(raw_index) == active,
+        })
+        .collect()
+}
+
+/// Bounded collection policy shared by the Windows callback and tests: the
+/// regular enumeration cap stops collecting after 512 eligible windows, but
+/// the foreground window is always admitted so it can still be marked active
+/// even when it appears past that cap.
+const WINDOW_ENUM_LIMIT: usize = 512;
+
+struct WindowCollector {
+    raw: Vec<RawWindow>,
+    foreground: usize,
+}
+
+impl WindowCollector {
+    fn new(foreground: usize) -> Self {
+        Self { raw: Vec::new(), foreground }
+    }
+
+    fn is_foreground(&self, handle: usize) -> bool {
+        self.foreground != 0 && handle == self.foreground
+    }
+
+    fn accepts(&self, handle: usize) -> bool {
+        self.raw.len() < WINDOW_ENUM_LIMIT || self.is_foreground(handle)
+    }
+
+    fn push(&mut self, window: RawWindow) {
+        self.raw.push(window);
+    }
+
+    fn finish(self, limit: usize) -> Vec<WindowInfo> {
+        assemble_windows(&self.raw, self.foreground, limit)
+    }
+}
+
+#[cfg(windows)]
+mod win_list {
+    use super::{RawWindow, WindowCollector, WindowInfo};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(isize, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn IsWindowVisible(window: isize) -> i32;
+        fn GetWindowTextW(window: isize, text: *mut u16, count: i32) -> i32;
+        fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
+        fn GetForegroundWindow() -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn QueryFullProcessImageNameW(handle: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    }
+
+    fn process_name(pid: u32) -> String {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        if pid == 0 {
+            return String::new();
+        }
+        // SAFETY: the process handle is checked non-null, the UTF-16 buffer is
+        // valid for the stated capacity, and the handle is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return String::new();
+            }
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return String::new();
+            }
+            let full = String::from_utf16_lossy(&buffer[..size as usize]);
+            let base = full.rsplit(['\\', '/']).next().unwrap_or("");
+            let stem = if base.len() > 4
+                && base.get(base.len() - 4..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+            {
+                base.get(..base.len() - 4).unwrap_or(base)
+            } else {
+                base
+            };
+            stem.to_owned()
+        }
+    }
+
+    unsafe extern "system" fn visit(window: isize, data: isize) -> i32 {
+        // SAFETY: EnumWindows invokes this synchronously with the live Collect
+        // pointer and a window handle valid for the duration of the callback.
+        unsafe {
+            if IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            let collect = &mut *(data as *mut WindowCollector);
+            if !collect.accepts(window as usize) {
+                return 1;
+            }
+            let mut buffer = [0u16; 512];
+            let len = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32);
+            if len <= 0 || len as usize >= buffer.len() {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buffer[..len as usize]).trim().to_owned();
+            if title.is_empty() {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
+            collect.push(RawWindow {
+                handle: window as usize,
+                process: process_name(pid),
+                title,
+            });
+            1
+        }
+    }
+
+    pub(super) fn list_windows(limit: usize) -> Vec<WindowInfo> {
+        // The foreground handle is read before EnumWindows and the whole set is
+        // collected before the limit is applied, so a foreground window past
+        // the initial 25 is still identified and kept.
+        let foreground = unsafe { GetForegroundWindow() as usize };
+        let mut collect = WindowCollector::new(foreground);
+        // SAFETY: visit only runs synchronously inside EnumWindows and receives
+        // a pointer to the live Collect value.
+        unsafe { EnumWindows(visit, &mut collect as *mut WindowCollector as isize) };
+        collect.finish(limit)
     }
 }
 
@@ -879,6 +1034,18 @@ pub fn observe_screen(include_image: bool) -> ScreenObservation {
     observe_screen_inner(include_image, &DesktopCancel::new(), true)
 }
 
+/// The neutral active-window label used when no foreground window is known.
+fn neutral_active_window() -> String {
+    if cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        "headless-ssh (无图形桌面 DISPLAY)".into()
+    } else {
+        "active-desktop".into()
+    }
+}
+
 fn cancelled_observation(platform: String, started: Instant) -> ScreenObservation {
     ScreenObservation {
         platform,
@@ -952,18 +1119,10 @@ fn observe_screen_inner(
         return cancelled_observation(platform, started);
     }
     let active_window = windows
-        .first()
+        .iter()
+        .find(|w| w.active)
         .map(|w| format!("{} · {}", w.process, w.title))
-        .unwrap_or_else(|| {
-            if cfg!(all(unix, not(target_os = "macos")))
-                && std::env::var_os("DISPLAY").is_none()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none()
-            {
-                "headless-ssh (无图形桌面 DISPLAY)".into()
-            } else {
-                "active-desktop".into()
-            }
-        });
+        .unwrap_or_else(neutral_active_window);
 
     let mut screenshot_path: Option<String> = None;
     let mut screenshot_error: Option<String> = None;
@@ -1277,7 +1436,7 @@ fn capture_screenshot_with_tools(
 /// PowerShell statement.
 #[cfg(any(windows, test))]
 fn windows_screenshot_script() -> &'static str {
-    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save($env:LYON_SCREENSHOT_DEST); $g.Dispose(); $bmp.Dispose()"
+    r#"$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class LyonDpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext(); [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value); public static int Awareness() { return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()); } public static void Init() { try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {} if (Awareness() != 2) { try { SetProcessDpiAwareness(2); } catch {} } if (Awareness() != 2) { try { SetProcessDPIAware(); } catch {} } if (Awareness() != 2) throw new InvalidOperationException("Physical-pixel per-monitor DPI awareness was not established"); } }'; [LyonDpi]::Init(); Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=$null; $g=$null; $bmp=$null; $dest=$env:LYON_SCREENSHOT_DEST; try { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; if ($b.Width -le 0 -or $b.Height -le 0) { throw 'No primary screen bounds' }; $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save($dest); if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw 'Screenshot output was not created' } } finally { if ($g) { $g.Dispose() }; if ($bmp) { $bmp.Dispose() } }; [Console]::Out.WriteLine('LYON_SCREENSHOT_OK')"#
 }
 
 fn capture_screenshot(
@@ -1316,10 +1475,14 @@ fn capture_screenshot(
             Ok(None) => return Err(DESKTOP_CANCELLED.into()),
             Err(err) => return Err(format!("无法启动 powershell：{err}")),
         };
-        if status.success() {
+        if status.success()
+            && std::fs::metadata(dest)
+                .map(|meta| meta.is_file() && meta.len() > 0)
+                .unwrap_or(false)
+        {
             Ok(())
         } else {
-            Err(format!("Windows 截图失败（退出状态 {status}）"))
+            Err(format!("Windows 截图失败（退出状态 {status} 或未生成截图文件）"))
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2004,12 +2167,103 @@ mod tests {
         }
     }
 
+    fn raw(handle: usize, process: &str, title: &str) -> RawWindow {
+        RawWindow { handle, process: process.into(), title: title.into() }
+    }
+
+    #[test]
+    fn window_selection_matches_foreground_handle_not_order_or_process_name() {
+        // Chinese titles survive intact; two windows share one process name and
+        // the foreground one is the second, not the first.
+        let initial = vec![
+            raw(10, "Code", "项目 — 编辑器"),
+            raw(20, "Code", "终端 — 中文标题"),
+            raw(30, "notepad", "记事本"),
+        ];
+        let windows = assemble_windows(&initial, 20, 25);
+        assert_eq!(windows.len(), 3);
+        assert!(!windows[0].active && windows[1].active && !windows[2].active);
+        assert_eq!(windows[1].title, "终端 — 中文标题");
+        assert_eq!(windows[1].process, "Code");
+
+        // The foreground window beyond the initial limit is identified before
+        // the limit and kept in the list instead of being cut off.
+        let many: Vec<RawWindow> = (1..=30).map(|i| raw(i * 10, "app", &format!("窗口 {i}"))).collect();
+        let limited = assemble_windows(&many, 300, 25);
+        assert_eq!(limited.len(), 25);
+        assert_eq!(limited.iter().filter(|w| w.active).count(), 1);
+        let active = limited.iter().find(|w| w.active).expect("foreground kept");
+        assert_eq!(active.title, "窗口 30");
+        assert_eq!(limited.last().unwrap().title, "窗口 30");
+        assert!(limited[..24].iter().all(|w| !w.active));
+
+        // Missing or unmatched foreground leaves every entry inactive and the
+        // empty title never becomes a window; the caller's neutral fallback wins.
+        for foreground in [0, 999] {
+            let windows = assemble_windows(&initial, foreground, 25);
+            assert!(windows.iter().all(|w| !w.active), "foreground={foreground}");
+        }
+        let hidden = vec![raw(1, "app", "   "), raw(2, "app", "可见")];
+        let windows = assemble_windows(&hidden, 1, 25);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title, "可见");
+        assert!(!windows[0].active);
+        assert!(assemble_windows(&initial, 10, 0).is_empty());
+        assert!(!neutral_active_window().is_empty());
+    }
+
+    #[test]
+    fn foreground_window_beyond_enumeration_cap_is_retained() {
+        let mut collect = WindowCollector::new(9001);
+        for i in 1..=512 {
+            assert!(collect.accepts(i), "slot {i}");
+            collect.push(raw(i, "app", &format!("窗口 {i}")));
+        }
+        assert!(!collect.accepts(7777), "regular window beyond cap is skipped");
+        assert!(collect.accepts(9001), "foreground window beyond cap is admitted");
+        collect.push(raw(9001, "fg", "前台窗口"));
+        assert!(!collect.accepts(9002));
+        let windows = collect.finish(25);
+        assert_eq!(windows.len(), 25);
+        let active = windows.last().expect("last slot");
+        assert!(active.active);
+        assert_eq!(active.title, "前台窗口");
+        assert!(windows[..24].iter().all(|w| !w.active));
+    }
+
+    #[test]
+    fn windows_native_enumeration_and_native_screenshot_contract() {
+        let source = include_str!("desktop.rs");
+        // Windows window listing is native UTF-16 (no PowerShell text decoding),
+        // and hidden creation flags are retained for every helper that remains.
+        assert!(source.contains("fn GetForegroundWindow() -> isize"));
+        assert!(source.contains("fn QueryFullProcessImageNameW"));
+        assert!(source.contains("String::from_utf16_lossy"));
+        assert!(!source.contains(concat!("Get-Process | ", "Where-Object { $_.MainWindowTitle }")));
+        assert!(source.matches("creation_flags(CREATE_NO_WINDOW)").count() >= 3);
+        assert!(source.contains("未生成截图文件"));
+        let shot = windows_screenshot_script();
+        assert!(shot.starts_with("$ErrorActionPreference = 'Stop'"), "{shot}");
+        assert!(shot.contains("GetAwarenessFromDpiAwarenessContext"), "{shot}");
+        assert!(shot.contains("Awareness() != 2"), "{shot}");
+        assert!(shot.contains("throw new InvalidOperationException"), "{shot}");
+        let dpi = shot.find("[LyonDpi]::Init()").expect("DPI init");
+        let bounds = shot.find("PrimaryScreen.Bounds").expect("bounds");
+        assert!(dpi < bounds, "DPI awareness must precede screen bounds: {shot}");
+        assert!(shot.contains("SetProcessDpiAwarenessContext"));
+        assert!(shot.contains("SetProcessDpiAwareness"));
+        assert!(shot.contains("SetProcessDPIAware"));
+        assert!(shot.contains("$g.Dispose()") && shot.contains("$bmp.Dispose()"));
+        assert!(shot.contains("} finally {"), "{shot}");
+        assert_eq!(shot.matches("$env:LYON_SCREENSHOT_DEST").count(), 1);
+    }
+
     /// The destination path and the window title travel as data (an environment
     /// variable), never inside the PowerShell statement text.
     #[test]
     fn windows_scripts_carry_user_data_in_environment_variables() {
         let shot = windows_screenshot_script();
-        assert!(shot.contains("$bmp.Save($env:LYON_SCREENSHOT_DEST)"), "{shot}");
+        assert!(shot.contains("$bmp.Save($dest)"), "{shot}");
         assert!(!shot.contains(".Save('"), "{shot}");
         let focus = windows_focus_script();
         assert!(

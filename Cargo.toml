@@ -21,6 +21,8 @@ sha2 = "0.10"
 ring = "0.17"
 flate2 = "1"
 tar = "0.4"
+# 语音包解压用纯 Rust bzip2 后端，Windows 上不依赖系统 bzip2/bsdtar。
+bzip2 = "0.6"
 # zip 2 的 deflate 特性还会编译 zopfli，更新器用不到。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 regex = "1"
