@@ -180,6 +180,8 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACL_SIZE_INFORMATION: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
     const WIN_LOCAL_SYSTEM_SID: u32 = 22;
     const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
     const WRITE_DANGEROUS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -286,12 +288,20 @@ fn verify_windows_owner_and_dacl(path: &Path) -> io::Result<()> {
                         break;
                     }
                     let hdr = &*(ace_ptr as *const AceHeader);
-                    if hdr.ace_type == ACCESS_ALLOWED_ACE_TYPE {
-                        let ace = &*(ace_ptr as *const AccessAllowedAce);
-                        let sid_ptr = (&ace.sid_start as *const u32) as *mut core::ffi::c_void;
-                        // Reject write/delete/ACL-mutation allow-ACEs for ANY non-trusted principal
-                        // (including Everyone, Authenticated Users, BUILTIN\Users, or other users).
-                        if !is_trusted_sid(sid_ptr) && (ace.mask & WRITE_DANGEROUS_MASK) != 0 {
+                    match hdr.ace_type {
+                        ACCESS_ALLOWED_ACE_TYPE => {
+                            let ace = &*(ace_ptr as *const AccessAllowedAce);
+                            let sid_ptr = (&ace.sid_start as *const u32) as *mut core::ffi::c_void;
+                            // Reject write/delete/ACL-mutation allow-ACEs for ANY non-trusted principal
+                            // (including Everyone, Authenticated Users, BUILTIN\Users, or other users).
+                            if !is_trusted_sid(sid_ptr) && (ace.mask & WRITE_DANGEROUS_MASK) != 0 {
+                                dacl_safe = false;
+                                break;
+                            }
+                        }
+                        ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => {}
+                        _ => {
+                            // Fail closed on conditional, callback, object-allow, or unknown ACE types.
                             dacl_safe = false;
                             break;
                         }
@@ -581,7 +591,15 @@ fn unlink_verified_owned_socket(owned: &OwnedSocketIdentity) -> io::Result<()> {
         || meta.dev() != owned.dev
         || meta.ino() != owned.ino
     {
-        return Ok(());
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to unlink socket {} whose identity changed or was replaced (expected dev={} ino={})",
+                owned.path.display(),
+                owned.dev,
+                owned.ino
+            ),
+        ));
     }
     match std::fs::remove_file(&owned.path) {
         Ok(()) => Ok(()),
@@ -787,8 +805,7 @@ async fn kill_and_reap(child: &mut Child, pgid: Option<u32>, reap_budget: Durati
             .await
             .is_ok_and(|r| r.is_ok())
         {
-            let _ = signal_pgid(pg, libc::SIGKILL);
-            return Ok(());
+            return signal_pgid(pg, libc::SIGKILL);
         }
         if let Err(e) = signal_pgid(pg, libc::SIGKILL) {
             first_err = Some(e);
@@ -936,6 +953,7 @@ impl ManagedDesktopClient {
         if errors.is_empty() {
             Ok(())
         } else {
+            state.cleanup_pending = true;
             Err(io::Error::new(io::ErrorKind::Other, errors.join("; ")))
         }
     }
@@ -1019,19 +1037,59 @@ impl ManagedDesktopClient {
 
         #[cfg(windows)]
         let win_job = {
-            let pid = child
-                .id()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "missing Windows daemon pid"))?;
+            let pid = match child.id() {
+                Some(p) => p,
+                None => {
+                    let e = io::Error::new(io::ErrorKind::Other, "missing Windows daemon pid");
+                    if let Err(reap_err) =
+                        kill_and_reap(&mut child, None, Duration::from_secs(2)).await
+                    {
+                        state.child = Some(child);
+                        state.cleanup_pending = true;
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; daemon reap failed: {reap_err}"),
+                        ));
+                    }
+                    return Err(e);
+                }
+            };
             let mut job = match WinJobGuard::attach(&child) {
                 Ok(j) => j,
                 Err(e) => {
-                    let _ = kill_and_reap(&mut child, None, Duration::from_secs(2)).await;
+                    if let Err(reap_err) =
+                        kill_and_reap(&mut child, None, Duration::from_secs(2)).await
+                    {
+                        state.child = Some(child);
+                        state.cleanup_pending = true;
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("{e}; daemon reap failed: {reap_err}"),
+                        ));
+                    }
                     return Err(e);
                 }
             };
             if let Err(e) = WinJobGuard::resume_process_threads(pid) {
-                let _ = job.terminate_and_close();
-                let _ = kill_and_reap(&mut child, None, Duration::from_secs(2)).await;
+                let job_err = job.terminate_and_close().err();
+                let reap_err = kill_and_reap(&mut child, None, Duration::from_secs(2))
+                    .await
+                    .err();
+                if job_err.is_some() || reap_err.is_some() {
+                    if job_err.is_some() {
+                        state.job = Some(job);
+                    }
+                    if reap_err.is_some() {
+                        state.child = Some(child);
+                    }
+                    state.cleanup_pending = true;
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{e}; daemon cleanup failed (job={job_err:?}, reap={reap_err:?})"
+                        ),
+                    ));
+                }
                 return Err(e);
             }
             job
@@ -1300,5 +1358,62 @@ mod r3_hardening_tests {
             .expect_err("armed unreaped pgid must block reconnect/respawn");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         client.pgid.store(0, Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn foreign_socket_replacement_returns_error_and_keeps_fail_closed_state() {
+        let dir = PathBuf::from(format!(
+            "/home/linyang/lyon-local/run/.test_xdg_apex_rs/p2_r4_foreign_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("owned.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ident = verify_and_capture_owned_socket(&sock, std::process::id())
+            .expect("positive socket ownership");
+        drop(listener);
+        std::fs::remove_file(&sock).unwrap();
+
+        // Replace path with a foreign regular file (different inode & file type).
+        std::fs::write(&sock, b"foreign").unwrap();
+
+        let mut cfg = DesktopClientConfig::default();
+        cfg.socket_path = sock.clone();
+        cfg.auto_spawn = false;
+        let client = ManagedDesktopClient::new(cfg);
+        *client
+            .owned_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ident);
+
+        let err = client
+            .shutdown()
+            .await
+            .expect_err("foreign replacement at owned socket path must fail closed");
+        assert!(
+            err.to_string().contains("identity changed or was replaced"),
+            "unexpected err: {err}"
+        );
+        // Foreign file must remain untouched, owned_socket retained, and reconnect blocked!
+        assert_eq!(std::fs::read(&sock).unwrap(), b"foreign");
+        assert!(
+            client
+                .owned_socket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        );
+        assert_eq!(
+            client
+                .ensure_connected()
+                .await
+                .expect_err("fail-closed cleanup state must block reconnect")
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
