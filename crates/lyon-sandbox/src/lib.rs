@@ -46,10 +46,66 @@ pub enum Operation {
     WriteFile { path: PathBuf },
 }
 
+/// Resolves a bare or absolute executable strictly against trusted system binary directories
+/// (NEVER consulting `PATH`), returning the canonical absolute executable path or `None`.
+pub fn resolve_trusted_executable(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let check_regular_exec = |p: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0 && (meta.permissions().mode() & 0o022) == 0
+        }
+        #[cfg(windows)]
+        {
+            true
+        }
+    };
+    if !has_sep {
+        #[cfg(unix)]
+        let dirs: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin", "/sbin", "/usr/sbin", "/opt/homebrew/bin"];
+        #[cfg(windows)]
+        let dirs: &[&str] = &[
+            r"C:\Windows\System32",
+            r"C:\Windows\SysWOW64",
+            r"C:\Program Files\Git\cmd",
+            r"C:\Program Files\Git\usr\bin",
+        ];
+        for dir in dirs {
+            let candidate = Path::new(dir).join(trimmed);
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                if canon.parent().is_some_and(is_trusted_system_bin_dir) && check_regular_exec(&canon) {
+                    return Some(canon);
+                }
+            }
+        }
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(p).ok()?;
+    if canon.parent().is_some_and(is_trusted_system_bin_dir) && check_regular_exec(&canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExecutableIdentity {
-    Bare(String),
-    TrustedSystem { basename: String },
+    TrustedSystem { basename: String, resolved: PathBuf },
     Untrusted(String),
     Empty,
 }
@@ -60,18 +116,9 @@ impl ExecutableIdentity {
         if trimmed.is_empty() {
             return Self::Empty;
         }
-        let has_sep = trimmed.contains('/') || trimmed.contains('\\');
-        if !has_sep {
-            return Self::Bare(trimmed.to_ascii_lowercase());
-        }
-        let p = Path::new(trimmed);
-        if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        let Some(resolved) = resolve_trusted_executable(trimmed) else {
             return Self::Untrusted(trimmed.to_owned());
-        }
-        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if !resolved.parent().is_some_and(is_trusted_system_bin_dir) {
-            return Self::Untrusted(trimmed.to_owned());
-        }
+        };
         let basename = resolved
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -79,22 +126,27 @@ impl ExecutableIdentity {
         if basename.is_empty() {
             Self::Untrusted(trimmed.to_owned())
         } else {
-            Self::TrustedSystem { basename }
+            Self::TrustedSystem { basename, resolved }
         }
     }
 
     fn trusted_name(&self) -> Option<&str> {
         match self {
-            Self::Bare(n) => Some(n.as_str()),
-            Self::TrustedSystem { basename } => Some(basename.as_str()),
+            Self::TrustedSystem { basename, .. } => Some(basename.as_str()),
+            Self::Untrusted(_) | Self::Empty => None,
+        }
+    }
+
+    fn resolved_path(&self) -> Option<&Path> {
+        match self {
+            Self::TrustedSystem { resolved, .. } => Some(resolved.as_path()),
             Self::Untrusted(_) | Self::Empty => None,
         }
     }
 
     fn display_name(&self) -> &str {
         match self {
-            Self::Bare(n) => n.as_str(),
-            Self::TrustedSystem { basename } => basename.as_str(),
+            Self::TrustedSystem { basename, .. } => basename.as_str(),
             Self::Untrusted(raw) => raw.as_str(),
             Self::Empty => "",
         }
@@ -108,7 +160,7 @@ fn is_trusted_system_bin_dir(dir: &Path) -> bool {
         matches!(
             s.as_ref(),
             "/bin" | "/usr/bin" | "/usr/local/bin" | "/sbin" | "/usr/sbin" | "/opt/homebrew/bin"
-        )
+        ) || s.starts_with("/usr/lib/") || s.starts_with("/usr/libexec/")
     }
     #[cfg(windows)]
     {
@@ -505,7 +557,19 @@ impl<B: ExecutionBackend> GatedBackend<B> {
         if !decision.allowed {
             return Err(BackendError::Denied(decision));
         }
-        self.inner.exec(argv, cwd)
+        let mut resolved_argv = argv.to_vec();
+        if let Some(first) = resolved_argv.first_mut() {
+            let ident = ExecutableIdentity::parse(first);
+            let Some(abs) = ident.resolved_path() else {
+                return Err(BackendError::Denied(Decision {
+                    allowed: false,
+                    tier: RiskTier::Destructive,
+                    reason: format!("executable '{first}' could not be resolved inside trusted system directories"),
+                }));
+            };
+            *first = abs.to_string_lossy().into_owned();
+        }
+        self.inner.exec(&resolved_argv, cwd)
     }
 
     pub fn read_file(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
@@ -728,4 +792,35 @@ mod tests {
         assert_eq!(LocalSandboxSpec::select("windows", false), Some(SandboxProfile::WindowsAppContainer));
         assert_eq!(LocalSandboxSpec::select("plan9", false), None);
     }
+
+    struct CaptureBackend {
+        last_argv: std::sync::Mutex<Vec<String>>,
+    }
+    impl ExecutionBackend for CaptureBackend {
+        fn exec(&self, argv: &[String], _cwd: &Path) -> Result<ExecOutcome, BackendError> {
+            *self.last_argv.lock().unwrap() = argv.to_vec();
+            Ok(ExecOutcome { exit_code: 0, stdout: "ok".into(), stderr: String::new() })
+        }
+        fn read_file(&self, _path: &Path) -> Result<Vec<u8>, BackendError> { Ok(Vec::new()) }
+        fn write_file(&self, _path: &Path, _bytes: &[u8]) -> Result<(), BackendError> { Ok(()) }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { can_exec: true, can_read_file: true, can_write_file: true, supports_network_isolation: true }
+        }
+    }
+
+    #[test]
+    fn gated_backend_resolves_bare_executable_to_absolute_trusted_path() {
+        let base = mk_tmp("resolve");
+        let cap = CaptureBackend { last_argv: std::sync::Mutex::new(Vec::new()) };
+        let gated = GatedBackend::new(cap, RiskPolicyEngine::new(RiskPolicy::default()));
+        gated.exec(&["ls".into(), "-la".into()], &base).unwrap();
+        let dispatched = gated.inner.last_argv.lock().unwrap().clone();
+        assert_eq!(dispatched.len(), 2);
+        let p = Path::new(&dispatched[0]);
+        assert!(p.is_absolute(), "expected absolute resolved path, got {}", dispatched[0]);
+        assert!(p.parent().is_some_and(is_trusted_system_bin_dir));
+        assert!(gated.exec(&["totally_nonexistent_cmd_999".into()], &base).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

@@ -228,16 +228,14 @@ fn stage_verified_entrypoint(
             "lyon-plugin-{}-{seq}-{nanos:x}-{attempt}",
             std::process::id()
         ));
-        match std::fs::create_dir(&candidate) {
+        let mut dir_builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        match dir_builder.create(&candidate) {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(e) = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)) {
-                        let _ = std::fs::remove_dir_all(&candidate);
-                        return Err(io_err(e));
-                    }
-                }
                 stage_dir = Some(candidate);
                 break;
             }
@@ -259,18 +257,15 @@ fn stage_verified_entrypoint(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            // Create atomically with mode 0o500: POSIX allows writing through the already-open
+            // O_WRONLY fd while guaranteeing no post-create writable window ever exists on disk.
+            opts.mode(0o500);
         }
         let mut f = opts.open(&staged_path).map_err(io_err)?;
         use std::io::Write;
         f.write_all(bytes).map_err(io_err)?;
         f.sync_all().map_err(io_err)?;
         drop(f);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o500)).map_err(io_err)?;
-        }
         let (_, rechecked) = read_regular_nofollow_and_hash(&staged_path)?;
         if rechecked != entry.sha256 {
             return Err(PluginError::ShaMismatch {
@@ -332,12 +327,8 @@ fn build_trusted_launch_argv(
     match cmd_args {
         [only] if only == ep_str.as_ref() => Ok((staged_str, Vec::new())),
         [interp, target] if target == ep_str.as_ref() => {
-            if !is_trusted_interpreter(interp) {
-                return Err(PluginError::Protocol(format!(
-                    "untrusted plugin interpreter: {interp}"
-                )));
-            }
-            Ok((interp.clone(), vec![staged_str]))
+            let resolved = resolve_trusted_interpreter(interp)?;
+            Ok((resolved.to_string_lossy().into_owned(), vec![staged_str]))
         }
         _ => Err(PluginError::Protocol(
             "cmd_args must be strictly [entrypoint] or [trusted_interpreter, entrypoint] with no extra flags".into(),
@@ -345,35 +336,109 @@ fn build_trusted_launch_argv(
     }
 }
 
-fn is_trusted_interpreter(program: &str) -> bool {
-    const ALLOWED: &[&str] = &["python3", "python", "python.exe", "node", "node.exe", "sh", "bash"];
-    let p = Path::new(program);
-    let base = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !ALLOWED.contains(&base.as_str()) {
+fn is_trusted_interpreter_dir(parent: &Path) -> bool {
+    let s = parent.to_string_lossy();
+    #[cfg(unix)]
+    {
+        matches!(
+            s.as_ref(),
+            "/usr/bin" | "/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
+        )
+    }
+    #[cfg(windows)]
+    {
+        let lower = s.to_ascii_lowercase();
+        lower == r"c:\windows\system32"
+            || lower == r"c:\windows\syswow64"
+            || lower.starts_with(r"c:\program files\python")
+            || lower.starts_with(r"c:\program files\nodejs")
+            || lower.starts_with(r"c:\program files\git\")
+    }
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
         return false;
-    }
-    if !program.contains('/') && !program.contains('\\') {
-        return true;
-    }
-    if !p.is_absolute() {
+    };
+    if !meta.file_type().is_file() {
         return false;
     }
     #[cfg(unix)]
     {
-        p.parent().is_some_and(|dir| {
-            matches!(
-                dir.to_string_lossy().as_ref(),
-                "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
-            )
-        })
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(windows)]
     {
         true
     }
+}
+
+/// Resolves an interpreter strictly inside trusted system directories (NEVER consulting `PATH`),
+/// returning the canonical absolute executable path or failing closed.
+pub(crate) fn resolve_trusted_interpreter(program: &str) -> Result<PathBuf, PluginError> {
+    const ALLOWED: &[&str] = &["python3", "python", "python.exe", "node", "node.exe", "sh", "bash"];
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err(PluginError::Protocol("empty plugin interpreter".into()));
+    }
+    let p = Path::new(trimmed);
+    let base = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED.contains(&base.as_str()) {
+        return Err(PluginError::Protocol(format!(
+            "untrusted plugin interpreter: {trimmed}"
+        )));
+    }
+
+    if !trimmed.contains('/') && !trimmed.contains('\\') {
+        #[cfg(unix)]
+        let search_dirs: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+        #[cfg(windows)]
+        let search_dirs: &[&str] = &[
+            r"C:\Windows\System32",
+            r"C:\Program Files\Python313",
+            r"C:\Program Files\Python312",
+            r"C:\Program Files\Python311",
+            r"C:\Program Files\nodejs",
+            r"C:\Program Files\Git\usr\bin",
+        ];
+        for dir in search_dirs {
+            let candidate = Path::new(dir).join(trimmed);
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                if canon.parent().is_some_and(is_trusted_interpreter_dir)
+                    && is_executable_regular_file(&canon)
+                {
+                    return Ok(canon);
+                }
+            }
+        }
+        return Err(PluginError::Protocol(format!(
+            "trusted interpreter '{trimmed}' not found in trusted system directories"
+        )));
+    }
+
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PluginError::Protocol(format!(
+            "untrusted non-absolute plugin interpreter: {trimmed}"
+        )));
+    }
+    let canon = std::fs::canonicalize(p).map_err(|e| {
+        PluginError::Protocol(format!("unresolvable plugin interpreter '{trimmed}': {e}"))
+    })?;
+    if !canon.parent().is_some_and(is_trusted_interpreter_dir) || !is_executable_regular_file(&canon)
+    {
+        return Err(PluginError::Protocol(format!(
+            "plugin interpreter '{}' resolved outside trusted system directories",
+            canon.display()
+        )));
+    }
+    Ok(canon)
 }
 
 // --------------------------------------------------------------------------- Windows Job Object
@@ -458,6 +523,64 @@ impl WinJobGuard {
         }
     }
 
+    /// Resumes all suspended threads belonging to `pid` (spawned with `CREATE_SUSPENDED`)
+    /// after the process has been safely bound to this Job Object.
+    fn resume_process_threads(pid: u32) -> Result<(), PluginError> {
+        #[repr(C)]
+        struct ThreadEntry32 {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_thread_id: u32,
+            th32_owner_process_id: u32,
+            tp_base_pri: i32,
+            tp_delta_pri: i32,
+            dw_flags: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
+            fn Thread32First(snapshot: *mut core::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+            fn Thread32Next(snapshot: *mut core::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+            fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> *mut core::ffi::c_void;
+            fn ResumeThread(thread_handle: *mut core::ffi::c_void) -> u32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+        const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = (-1isize) as *mut core::ffi::c_void;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return Err(PluginError::Io("CreateToolhelp32Snapshot failed".into()));
+            }
+            let mut entry: ThreadEntry32 = core::mem::zeroed();
+            entry.dw_size = core::mem::size_of::<ThreadEntry32>() as u32;
+            let mut resumed = 0usize;
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32_owner_process_id == pid {
+                        let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
+                        if !th.is_null() {
+                            let prev = ResumeThread(th);
+                            let _ = CloseHandle(th);
+                            if prev != u32::MAX {
+                                resumed += 1;
+                            }
+                        }
+                    }
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            if resumed == 0 {
+                return Err(PluginError::Io(format!("no suspended primary thread resumed for pid {pid}")));
+            }
+            Ok(())
+        }
+    }
+
     fn terminate_and_close(&mut self) -> Result<(), PluginError> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -502,6 +625,8 @@ pub struct OutOfProcPluginHost {
     /// never steal or drop each other's responses.
     io: Mutex<Option<PluginIo>>,
     child: Mutex<Option<Child>>,
+    #[cfg(unix)]
+    pgid: Option<u32>,
     #[cfg(windows)]
     job: Mutex<Option<WinJobGuard>>,
     next_id: AtomicU64,
@@ -536,15 +661,29 @@ impl OutOfProcPluginHost {
                 return Err(e);
             }
         };
+        #[cfg(unix)]
+        let pgid = child.id();
 
         #[cfg(windows)]
-        let job = match WinJobGuard::attach(&child) {
-            Ok(j) => Some(j),
-            Err(e) => {
-                let mut c = child;
-                let _ = kill_and_reap(&mut c).await;
-                let _ = remove_staging_dir(&stage_dir);
-                return Err(e);
+        let job = {
+            let pid = child.id().ok_or_else(|| PluginError::Io("spawned Windows child missing pid".into()))?;
+            match WinJobGuard::attach(&child) {
+                Ok(mut j) => {
+                    if let Err(e) = WinJobGuard::resume_process_threads(pid) {
+                        let _ = j.terminate_and_close();
+                        let mut c = child;
+                        let _ = kill_and_reap(&mut c, None).await;
+                        let _ = remove_staging_dir(&stage_dir);
+                        return Err(e);
+                    }
+                    Some(j)
+                }
+                Err(e) => {
+                    let mut c = child;
+                    let _ = kill_and_reap(&mut c, None).await;
+                    let _ = remove_staging_dir(&stage_dir);
+                    return Err(e);
+                }
             }
         };
 
@@ -576,6 +715,8 @@ impl OutOfProcPluginHost {
             entrypoint: entrypoint.to_path_buf(),
             io: Mutex::new(Some(PluginIo { stdin, stdout })),
             child: Mutex::new(Some(child)),
+            #[cfg(unix)]
+            pgid,
             #[cfg(windows)]
             job: Mutex::new(job),
             next_id: AtomicU64::new(1),
@@ -639,7 +780,11 @@ impl OutOfProcPluginHost {
             }
         }
         if let Some(mut child) = self.child.lock().await.take() {
-            if let Err(e) = kill_and_reap(&mut child).await {
+            #[cfg(unix)]
+            let pgid_opt = self.pgid;
+            #[cfg(not(unix))]
+            let pgid_opt: Option<u32> = None;
+            if let Err(e) = kill_and_reap(&mut child, pgid_opt).await {
                 errors.push(e.to_string());
             }
         }
@@ -851,26 +996,41 @@ impl OutOfProcPluginHost {
 
         let mut errors = Vec::new();
         let mut child_guard = self.child.lock().await;
+        #[cfg(unix)]
+        let pgid_opt = self.pgid;
+        #[cfg(not(unix))]
+        let pgid_opt: Option<u32> = None;
+
         if let Some(mut child) = child_guard.take() {
             let waited = timeout(Duration::from_millis(1_500), child.wait()).await;
             match waited {
                 Ok(Ok(_)) => {
-                    // Sweep process group on Unix to guarantee no grandchildren survive graceful exit.
+                    // Even on normal leader exit, terminate the entire isolated process group
+                    // using the spawn-time `pgid` (Tokio clears `child.id()` after wait).
                     #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        signal_pgid_kill(pid);
+                    if let Some(pg) = pgid_opt {
+                        if let Err(e) = signal_pgid_kill(pg) {
+                            errors.push(e.to_string());
+                        }
                     }
                 }
                 Ok(Err(e)) => {
                     errors.push(format!("wait failed: {e}"));
-                    if let Err(ke) = kill_and_reap(&mut child).await {
+                    if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
                         errors.push(ke.to_string());
                     }
                 }
                 Err(_) => {
-                    if let Err(ke) = kill_and_reap(&mut child).await {
+                    if let Err(ke) = kill_and_reap(&mut child, pgid_opt).await {
                         errors.push(ke.to_string());
                     }
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some(pg) = pgid_opt {
+                if let Err(e) = signal_pgid_kill(pg) {
+                    errors.push(e.to_string());
                 }
             }
         }
@@ -910,12 +1070,12 @@ impl OutOfProcPluginHost {
 impl Drop for OutOfProcPluginHost {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(pg) = self.pgid {
+            let _ = signal_pgid_kill(pg);
+        }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    signal_pgid_kill(pid);
-                }
                 let _ = child.start_kill();
             }
         }
@@ -924,29 +1084,49 @@ impl Drop for OutOfProcPluginHost {
 }
 
 #[cfg(unix)]
-fn signal_pgid_kill(pid: u32) {
+fn signal_pgid_kill(pgid: u32) -> Result<(), PluginError> {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGKILL: i32 = 9;
-    if let Ok(p) = i32::try_from(pid) && p > 0 {
-        // SAFETY: negative pid targets the isolated process group created by process_group(0).
-        unsafe {
-            let _ = kill(-p, SIGKILL);
-        }
+    const ESRCH: i32 = 3;
+    let p = i32::try_from(pgid).map_err(|_| PluginError::Cleanup(format!("invalid pgid {pgid}")))?;
+    if p <= 0 {
+        return Err(PluginError::Cleanup(format!("invalid pgid {pgid}")));
+    }
+    // SAFETY: negative pid targets the isolated process group created by process_group(0).
+    let rc = unsafe { kill(-p, SIGKILL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(ESRCH) {
+        Ok(())
+    } else {
+        Err(PluginError::Cleanup(format!("kill(-{p}, SIGKILL) failed: {err}")))
     }
 }
 
-async fn kill_and_reap(child: &mut Child) -> Result<(), PluginError> {
+async fn kill_and_reap(child: &mut Child, pgid: Option<u32>) -> Result<(), PluginError> {
+    let mut errs = Vec::new();
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        signal_pgid_kill(pid);
+    if let Some(pg) = pgid.or_else(|| child.id()) {
+        if let Err(e) = signal_pgid_kill(pg) {
+            errs.push(e.to_string());
+        }
     }
-    let _ = child.kill().await;
+    #[cfg(not(unix))]
+    let _ = pgid;
+    let _ = child.start_kill();
     match timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(PluginError::Cleanup(format!("reap failed: {e}"))),
-        Err(_) => Err(PluginError::Cleanup("reap timed out after SIGKILL".into())),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => errs.push(format!("reap failed: {e}")),
+        Err(_) => errs.push("reap timed out after SIGKILL".into()),
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(PluginError::Cleanup(errs.join("; ")))
     }
 }
 
@@ -973,7 +1153,9 @@ async fn spawn_child(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
     let mut child = cmd
         .spawn()
@@ -1182,4 +1364,74 @@ for line in sys.stdin:
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn trusted_interpreter_resolves_to_absolute_system_path_ignoring_path() {
+        let resolved = resolve_trusted_interpreter("python3").expect("python3 must resolve in trusted system dir");
+        assert!(resolved.is_absolute(), "expected absolute path, got {}", resolved.display());
+        assert!(resolved.parent().is_some_and(is_trusted_interpreter_dir));
+        assert!(resolve_trusted_interpreter("/tmp/python3").is_err());
+        assert!(resolve_trusted_interpreter("./python3").is_err());
+        assert!(resolve_trusted_interpreter("nonexistent_interp_xyz").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e2e_descendant_process_is_killed_even_after_normal_leader_exit() {
+        let dir = std::env::temp_dir().join(format!("lyon-pr-desc-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("spawn_child.py");
+        std::fs::write(
+            &script,
+            r#"import json, subprocess, sys
+child_proc = None
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocol_version":1,"manifest":{"name":"desc-plug","version":"1.0.0","runtime":"jsonrpc_stdio","capabilities":[{"kind":"register_tool","tool_name":"spawn_bg"}]}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "tools/call":
+        child_proc = subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = req["params"]
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"request_id":p["request_id"],"tool_name":p["tool_name"],"arguments":p["arguments"],"ok":True,"result":{"grandchild_pid":child_proc.pid}}}
+        print(json.dumps(resp), flush=True)
+    elif m == "shutdown":
+        break
+"#,
+        )
+        .unwrap();
+        let entry = pin_entry("desc-plug", "1.0.0", &"d".repeat(40), PluginRuntime::JsonrpcStdio, &[], &script).unwrap();
+        let cmd = vec!["python3".into(), script.to_string_lossy().into_owned()];
+        let host = OutOfProcPluginHost::spawn_verified(&entry, &script, &cmd, 5_000).await.unwrap();
+        // Verify atomic staging directory & file permissions (0700 / 0500)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage_dir = host.stage_dir.lock().unwrap().clone().unwrap();
+            assert_eq!(std::fs::metadata(&stage_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            let staged_file = stage_dir.join("spawn_child.py");
+            assert_eq!(std::fs::metadata(&staged_file).unwrap().permissions().mode() & 0o777, 0o500);
+        }
+        let inv = host.invoke_tool("inv-bg", "spawn_bg", json!({}), None, 5_000).await.unwrap();
+        let gpid = inv.result.unwrap()["grandchild_pid"].as_u64().unwrap() as i32;
+        assert!(gpid > 0);
+        // Normal leader exit on shutdown MUST still terminate the grandchild process group!
+        host.shutdown().await.unwrap();
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let mut dead = false;
+        for _ in 0..30 {
+            let rc = unsafe { kill(gpid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "grandchild pid {gpid} survived normal leader exit!");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

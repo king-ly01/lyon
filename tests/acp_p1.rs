@@ -39,6 +39,9 @@ fn lyon_acp_stdio_mode_serves_valid_jsonrpc_and_tool_router() {
         .arg("--acp")
         .arg("--db")
         .arg(&db)
+        .env("XDG_CONFIG_HOME", dir.join("xdg_cfg"))
+        .env("XDG_DATA_HOME", dir.join("xdg_data"))
+        .env("XDG_CACHE_HOME", dir.join("xdg_cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -255,6 +258,9 @@ fn lyon_acp_e2e_engine_steer_approve_cancel_rewind_and_errors() {
         .arg("test-model")
         .arg("--db")
         .arg(&db)
+        .env("XDG_CONFIG_HOME", dir.join("xdg_cfg"))
+        .env("XDG_DATA_HOME", dir.join("xdg_data"))
+        .env("XDG_CACHE_HOME", dir.join("xdg_cache"))
         .current_dir(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -533,5 +539,257 @@ fn lyon_acp_e2e_engine_steer_approve_cancel_rewind_and_errors() {
     let status = child.wait().unwrap();
     let _ = reader_thread.join();
     assert!(status.success(), "lyon --acp exited with {status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lyon_acp_binary_replays_all_acp_and_tool_router_golden_fixtures_end_to_end() {
+    use lyon_contracts::ContractEnvelope;
+    use std::path::Path;
+
+    let golden_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../apex-shared/lyon-contracts/golden");
+    assert!(golden_root.is_dir(), "missing golden dir: {}", golden_root.display());
+
+    let dir = unique_temp_dir("golden_e2e");
+    let db = dir.join("golden_e2e.db");
+    let (base_url, recorded_reqs, _hits) = start_mock_llm();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lyon-rust"))
+        .arg("--acp")
+        .arg("--base-url")
+        .arg(&base_url)
+        .arg("--model")
+        .arg("test-model")
+        .arg("--db")
+        .arg(&db)
+        .env("XDG_CONFIG_HOME", dir.join("xdg_cfg"))
+        .env("XDG_DATA_HOME", dir.join("xdg_data"))
+        .env("XDG_CACHE_HOME", dir.join("xdg_cache"))
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lyon-rust --acp for golden replay");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (frame_tx, frame_rx) = std::sync::mpsc::channel::<Value>();
+    let reader_thread = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("invalid JSON on stdout: {e}: {line}"));
+            validate_wire_frame(&val);
+            let _ = frame_tx.send(val);
+        }
+    });
+
+    let mut last_seq = 0u64;
+    let mut recv_until = |timeout: Duration, mut pred: Box<dyn FnMut(&Value) -> bool>| -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for production ACP binary response");
+            let frame = frame_rx.recv_timeout(rem).expect("recv_timeout");
+            if frame.get("id").is_none() {
+                let seq = frame["params"]["seq"].as_u64().unwrap();
+                assert!(seq > last_seq, "non-monotonic seq {seq} <= {last_seq}");
+                last_seq = seq;
+            }
+            if pred(&frame) {
+                return frame;
+            }
+        }
+    };
+
+    let mut send = |val: &Value| {
+        writeln!(stdin, "{val}").unwrap();
+        stdin.flush().unwrap();
+    };
+
+    let load_fixture = |bucket: &str, file: &str| -> ContractEnvelope {
+        let raw = std::fs::read_to_string(golden_root.join(bucket).join(file))
+            .unwrap_or_else(|e| panic!("read {bucket}/{file}: {e}"));
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // --- 1. Valid Request golden fixture (`session/submit`) through production binary ---
+    let req_submit = load_fixture("valid", "acp_jsonrpc_Request_submit.json");
+    let mut req_submit_val = req_submit.payload.clone();
+    if let Some(params) = req_submit_val.get_mut("params").and_then(Value::as_object_mut) {
+        params.insert("cwd".into(), json!(dir.to_string_lossy()));
+    }
+    let submit_req_id = req_submit_val["id"].as_str().unwrap().to_owned();
+    send(&req_submit_val);
+    let r = recv_until(Duration::from_secs(5), Box::new(move |f| f["id"] == submit_req_id));
+    assert!(r.get("error").is_none(), "valid Request_submit failed: {r}");
+    let submit_turn_id = r["result"]["turn_id"].as_str().unwrap().to_owned();
+    let submit_cp = r["result"]["checkpoint_id"].as_str().unwrap().to_owned();
+    let _ = recv_until(
+        Duration::from_secs(8),
+        Box::new(move |f| f["params"]["event"] == "turn_completed" && f["params"]["data"]["turn_id"] == submit_turn_id),
+    );
+
+    // --- 2. Valid SubmitCommand golden fixture ---
+    let sub_cmd = load_fixture("valid", "acp_jsonrpc_SubmitCommand_cwd.json");
+    let mut sub_params = sub_cmd.payload.clone();
+    sub_params["cwd"] = json!(dir.to_string_lossy());
+    let sub_sid = sub_params["session_id"].as_str().unwrap().to_owned();
+    send(&json!({"jsonrpc":"2.0","id":"g_submit_cmd","method":"session/prompt","params":sub_params}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_submit_cmd"));
+    assert!(r.get("error").is_none(), "valid SubmitCommand failed: {r}");
+    let sub_tid = r["result"]["turn_id"].as_str().unwrap().to_owned();
+    let sub_cp = r["result"]["checkpoint_id"].as_str().unwrap().to_owned();
+    let sub_store_id = r["result"]["store_session_id"].as_str().unwrap().to_owned();
+    let _ = recv_until(
+        Duration::from_secs(8),
+        Box::new(move |f| f["params"]["event"] == "turn_completed" && f["params"]["data"]["turn_id"] == sub_tid),
+    );
+
+    // --- 3. Valid FollowUpCommand golden fixture ---
+    let fu_cmd = load_fixture("valid", "acp_jsonrpc_FollowUpCommand_next.json");
+    send(&json!({"jsonrpc":"2.0","id":"g_fu","method":"session/followup","params":fu_cmd.payload}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_fu"));
+    assert_eq!(r["result"]["queued"], true);
+
+    // --- 4. Valid SteerCommand golden fixture against a LIVE in-flight Engine turn ---
+    let mut steer_params = load_fixture("valid", "acp_jsonrpc_SteerCommand_midturn.json").payload;
+    let steer_sid = steer_params["session_id"].as_str().unwrap().to_owned();
+    send(&json!({
+        "jsonrpc":"2.0","id":"g_steer_turn","method":"session/prompt",
+        "params":{"session_id":steer_sid,"prompt":"STEER_TARGET_TURN golden","cwd":dir.to_string_lossy()}
+    }));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_steer_turn"));
+    let live_steer_tid = r["result"]["turn_id"].as_str().unwrap().to_owned();
+    thread::sleep(Duration::from_millis(60));
+    steer_params["turn_id"] = json!(live_steer_tid);
+    let orig_text = steer_params["text"].as_str().unwrap().to_owned();
+    steer_params["text"] = json!(format!("STEER_NEW_COURSE {orig_text}"));
+    send(&json!({"jsonrpc":"2.0","id":"g_steer","method":"session/steer","params":steer_params}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_steer"));
+    assert_eq!(r["result"]["applied"], true);
+    let _ = recv_until(
+        Duration::from_secs(8),
+        Box::new(move |f| f["params"]["event"] == "turn_completed" && f["params"]["data"]["turn_id"] == live_steer_tid),
+    );
+    assert!(recorded_reqs.lock().unwrap().iter().any(|b| b.contains(&orig_text)));
+
+    // --- 5. Valid ApproveCommand golden fixture unblocking a REAL shell tool approval ---
+    let mut appr_params = load_fixture("valid", "acp_jsonrpc_ApproveCommand_always.json").payload;
+    let appr_sid = appr_params["session_id"].as_str().unwrap().to_owned();
+    send(&json!({
+        "jsonrpc":"2.0","id":"g_appr_turn","method":"session/prompt",
+        "params":{"session_id":appr_sid,"prompt":"RUN_APPROVAL_SHELL golden","cwd":dir.to_string_lossy()}
+    }));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_appr_turn"));
+    let live_appr_tid = r["result"]["turn_id"].as_str().unwrap().to_owned();
+    let appr_ev = recv_until(Duration::from_secs(8), Box::new(|f| f["params"]["event"] == "approval_requested"));
+    appr_params["request_id"] = appr_ev["params"]["data"]["request_id"].clone();
+    send(&json!({"jsonrpc":"2.0","id":"g_appr","method":"session/approve","params":appr_params}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_appr"));
+    assert_eq!(r["result"]["resolved"], true);
+    let _ = recv_until(
+        Duration::from_secs(8),
+        Box::new(move |f| f["params"]["event"] == "turn_completed" && f["params"]["data"]["turn_id"] == live_appr_tid),
+    );
+
+    // --- 6. Valid AnswerCommand golden fixture (fails closed cleanly when no question is pending) ---
+    let ans_cmd = load_fixture("valid", "acp_jsonrpc_AnswerCommand_two.json");
+    send(&json!({"jsonrpc":"2.0","id":"g_ans","method":"session/answer","params":ans_cmd.payload}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_ans"));
+    assert_eq!(r["error"]["code"], -32602);
+
+    // --- 7. Valid CancelCommand golden fixture cancelling a LIVE slow Engine turn ---
+    let mut can_params = load_fixture("valid", "acp_jsonrpc_CancelCommand_turn.json").payload;
+    let can_sid = can_params["session_id"].as_str().unwrap().to_owned();
+    send(&json!({
+        "jsonrpc":"2.0","id":"g_can_turn","method":"session/prompt",
+        "params":{"session_id":can_sid,"prompt":"CANCEL_ME_SLOW golden","cwd":dir.to_string_lossy()}
+    }));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_can_turn"));
+    let live_can_tid = r["result"]["turn_id"].as_str().unwrap().to_owned();
+    thread::sleep(Duration::from_millis(60));
+    can_params["turn_id"] = json!(live_can_tid);
+    send(&json!({"jsonrpc":"2.0","id":"g_can","method":"session/cancel","params":can_params}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_can"));
+    assert_eq!(r["result"]["cancelled"], true);
+    let _ = recv_until(
+        Duration::from_secs(5),
+        Box::new(move |f| matches!(f["params"]["event"].as_str(), Some("turn_cancelled" | "turn_failed")) && f["params"]["data"]["turn_id"] == live_can_tid),
+    );
+
+    // --- 8. Valid RewindCommand golden fixture rewinding REAL persisted SQLite history ---
+    // First rewind to Turn 2's checkpoint (sub_cp), then rewind all the way to Turn 1's checkpoint (submit_cp -> 0).
+    let mut rw_params = load_fixture("valid", "acp_jsonrpc_RewindCommand_files.json").payload;
+    rw_params["session_id"] = json!(sub_sid);
+    rw_params["node_id"] = json!(sub_cp);
+    send(&json!({"jsonrpc":"2.0","id":"g_rw_mid","method":"session/rewind","params":rw_params}));
+    let r_mid = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_rw_mid"));
+    assert_eq!(r_mid["result"]["rewound"], true);
+    let mid_count = r_mid["result"]["restored_messages"].as_u64().unwrap();
+    assert!(mid_count <= 2, "expected <=2 messages at Turn 2 checkpoint, got {mid_count}");
+
+    let mut rw_zero = load_fixture("valid", "acp_jsonrpc_RewindCommand_files.json").payload;
+    rw_zero["session_id"] = json!(sub_sid);
+    rw_zero["node_id"] = json!(submit_cp);
+    send(&json!({"jsonrpc":"2.0","id":"g_rw","method":"session/rewind","params":rw_zero}));
+    let r = recv_until(Duration::from_secs(5), Box::new(|f| f["id"] == "g_rw"));
+    assert_eq!(r["result"]["rewound"], true);
+    assert_eq!(r["result"]["restored_messages"], 0);
+
+    // --- 9. Replay ALL invalid acp_jsonrpc_* & tool_router_* command/request fixtures through production binary ---
+    let mut invalid_checked = 0usize;
+    for entry in std::fs::read_dir(golden_root.join("invalid")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let Ok(env) = serde_json::from_str::<ContractEnvelope>(&raw) else {
+            continue;
+        };
+        let req_id = format!("ginv_{invalid_checked}");
+        let req = match (env.contract.as_str(), env.type_name.as_str()) {
+            ("acp_jsonrpc", "Request") => Some(env.payload.clone()),
+            ("acp_jsonrpc", "SubmitCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/prompt","params":env.payload})),
+            ("acp_jsonrpc", "SteerCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/steer","params":env.payload})),
+            ("acp_jsonrpc", "FollowUpCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/followup","params":env.payload})),
+            ("acp_jsonrpc", "ApproveCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/approve","params":env.payload})),
+            ("acp_jsonrpc", "AnswerCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/answer","params":env.payload})),
+            ("acp_jsonrpc", "CancelCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/cancel","params":env.payload})),
+            ("acp_jsonrpc", "RewindCommand") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"session/rewind","params":env.payload})),
+            ("tool_router", "ToolRouteRequest") => Some(json!({"jsonrpc":"2.0","id":req_id,"method":"tools/route","params":env.payload})),
+            _ => None,
+        };
+        if let Some(frame) = req {
+            send(&frame);
+            let resp = recv_until(Duration::from_secs(5), Box::new(|f| f.get("id").is_some()));
+            assert!(
+                resp.get("error").is_some(),
+                "invalid golden fixture {name} unexpectedly succeeded in production binary: {resp}"
+            );
+            invalid_checked += 1;
+        }
+    }
+    assert_eq!(invalid_checked, 4, "expected all 4 inbound invalid ACP/ToolRouter golden fixtures rejected by production binary");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    let _ = reader_thread.join();
+    assert!(status.success(), "lyon --acp exited with {status}");
+
+    // Verify real SQLite DB persisted the rewind (sub_store_id has 0 messages after rewind!)
+    let conn = rusqlite::Connection::open(&db).expect("open sqlite db after rewind");
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM messages WHERE session_id = ?1", [&sub_store_id], |r| r.get(0))
+        .expect("query rewound session messages");
+    assert_eq!(count, 0, "expected SQLite messages truncated to 0 by golden RewindCommand, got {count}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

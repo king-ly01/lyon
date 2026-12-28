@@ -53,12 +53,14 @@ struct CheckpointRecord {
 
 struct PendingApproval {
     session_id: String,
+    turn_id: String,
     tool: String,
     reply: Option<ApprovalReply>,
 }
 
 struct PendingQuestion {
     session_id: String,
+    turn_id: String,
     reply: Option<oneshot::Sender<Option<String>>>,
 }
 
@@ -252,6 +254,7 @@ impl LyonAcpHandler {
                         id.clone(),
                         PendingApproval {
                             session_id: sid_app.clone(),
+                            turn_id: tid_app.clone(),
                             tool: approval.name.clone(),
                             reply: Some(approval.reply),
                         },
@@ -285,6 +288,7 @@ impl LyonAcpHandler {
                         id.clone(),
                         PendingQuestion {
                             session_id: sid_q.clone(),
+                            turn_id: tid_q.clone(),
                             reply: Some(question.reply),
                         },
                     );
@@ -382,15 +386,37 @@ impl LyonAcpHandler {
             }
         });
 
-        let job_run = job.clone();
+        // Pre-register the active turn BEFORE spawning the engine task and gate execution
+        // behind a oneshot start barrier so ultra-fast completion can NEVER race registration.
+        let (start_tx, start_rx) = oneshot::channel::<()>();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_turns.insert(
+                session_id.clone(),
+                ActiveTurn {
+                    turn_id: turn_id.clone(),
+                    steering,
+                    engine_job: Some(job.clone()),
+                    running: true,
+                    cancelled: Arc::clone(&cancelled),
+                    task: None,
+                },
+            );
+        }
+
+        let job_run = job;
         let state_run = Arc::clone(&self.state);
         let ev_run = self.event_tx.clone();
         let sid_run = session_id.clone();
         let tid_run = turn_id.clone();
-        let store_id_run = store_id.clone();
-        let cp_run = checkpoint_id.clone();
-        let cancelled_run = Arc::clone(&cancelled);
+        let store_id_run = store_id;
+        let cp_run = checkpoint_id;
+        let cancelled_run = cancelled;
         let handle = self.rt.spawn(async move {
+            // Wait until the registration + task handle commit is finalized.
+            if start_rx.await.is_err() {
+                return;
+            }
             let res = job_run
                 .answer(&store_id_run, &prompt, prog_tx)
                 .await;
@@ -398,19 +424,23 @@ impl LyonAcpHandler {
 
             let next_followup = {
                 let mut guard = state_run.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(active) = guard.active_turns.get_mut(&sid_run) {
-                    if active.turn_id == tid_run {
+                let is_current = guard
+                    .active_turns
+                    .get(&sid_run)
+                    .is_some_and(|a| a.turn_id == tid_run);
+                if is_current {
+                    if let Some(active) = guard.active_turns.get_mut(&sid_run) {
                         active.running = false;
                         active.steering.close();
                     }
+                    guard
+                        .pending_approvals
+                        .retain(|_, p| !(p.session_id == sid_run && p.turn_id == tid_run));
+                    guard
+                        .pending_questions
+                        .retain(|_, p| !(p.session_id == sid_run && p.turn_id == tid_run));
                 }
-                guard
-                    .pending_approvals
-                    .retain(|_, p| p.session_id != sid_run);
-                guard
-                    .pending_questions
-                    .retain(|_, p| p.session_id != sid_run);
-                if cancelled_run.load(Ordering::Acquire) {
+                if cancelled_run.load(Ordering::Acquire) || !is_current {
                     None
                 } else {
                     guard
@@ -452,18 +482,15 @@ impl LyonAcpHandler {
             }
         });
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_turns.insert(
-            session_id,
-            ActiveTurn {
-                turn_id,
-                steering,
-                engine_job: Some(job),
-                running: true,
-                cancelled,
-                task: Some(handle),
-            },
-        );
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.active_turns.get_mut(&session_id) {
+                if active.turn_id == turn_id {
+                    active.task = Some(handle);
+                }
+            }
+        }
+        let _ = start_tx.send(());
         Ok(())
     }
 }
