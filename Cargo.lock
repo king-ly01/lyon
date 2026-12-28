@@ -874,6 +874,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lyon-contracts"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "lyon-rust"
 version = "0.38.4"
 dependencies = [
@@ -884,6 +893,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "libc",
+ "lyon-contracts",
  "regex",
  "reqwest",
  "rusqlite",

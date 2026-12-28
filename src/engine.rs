@@ -15862,6 +15862,130 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn steering_cp1_soft_cancel_latency_under_100ms() -> Result<()> {
+        use axum::{Router, body::Body, extract::State as AxumState, http::Response, routing::post};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        const ITERATIONS: usize = 5;
+        let mut steer_event_ms = Vec::with_capacity(ITERATIONS);
+        let mut req2_ms = Vec::with_capacity(ITERATIONS);
+
+        for iter in 0..ITERATIONS {
+            let thinking_started = Arc::new(Notify::new());
+            let req2_at: Arc<std::sync::Mutex<Option<Instant>>> = Arc::new(std::sync::Mutex::new(None));
+            let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ts = thinking_started.clone();
+            let r2 = req2_at.clone();
+            let rc = req_count.clone();
+
+            let app = Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(move |AxumState(()): AxumState<()>, _body: String| {
+                        let ts = ts.clone();
+                        let r2 = r2.clone();
+                        let rc = rc.clone();
+                        async move {
+                            let n = rc.fetch_add(1, Ordering::SeqCst);
+                            let (chunk_tx, chunk_rx) = unbounded_channel::<std::result::Result<String, std::io::Error>>();
+                            if n == 0 {
+                                let _ = chunk_tx.send(Ok(
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"}}]}
+
+".to_owned(),
+                                ));
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                    ts.notify_waiters();
+                                    tokio::time::sleep(Duration::from_secs(10)).await;
+                                    drop(chunk_tx);
+                                });
+                            } else {
+                                *r2.lock().unwrap() = Some(Instant::now());
+                                let _ = chunk_tx.send(Ok(
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"steered ok\"},\"finish_reason\":\"stop\"}]}
+
+".to_owned(),
+                                ));
+                                let _ = chunk_tx.send(Ok("data: [DONE]
+
+".to_owned()));
+                            }
+                            let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }),
+                )
+                .with_state(());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let root = std::env::temp_dir().join(format!("lyon-steer-lat-{}-{iter}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let store = Store::open(&root.join("sessions.sqlite")).unwrap();
+            let id = store.create("cp1-lat").await?;
+            let model = Model::new(&base, None, "test-model")?;
+            let engine = Engine::new(model, store.clone(), None, 1)?.cancellable_job();
+            let (tx, mut rx) = mpsc::channel(64);
+            let run_engine = engine.clone();
+            let run_id = id.clone();
+            let handle = tokio::spawn(async move { run_engine.turn(&run_id, "start", tx).await });
+
+            tokio::time::timeout(Duration::from_secs(5), thinking_started.notified())
+                .await
+                .expect("thinking stream started");
+
+            let steer_t0 = Instant::now();
+            engine.steer("pivot now", SteeringSource::Terminal).unwrap();
+
+            let mut ev_elapsed = None;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("event stream active")
+            {
+                if matches!(ev, Event::Steered { .. }) {
+                    ev_elapsed = Some(steer_t0.elapsed());
+                    break;
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("turn finishes after CP1 soft-cancel")??;
+
+            let ev_ms = ev_elapsed.expect("Event::Steered received").as_secs_f64() * 1000.0;
+            let r2_at = req2_at.lock().unwrap().expect("second request received");
+            let r2_ms = r2_at.saturating_duration_since(steer_t0).as_secs_f64() * 1000.0;
+            steer_event_ms.push(ev_ms);
+            req2_ms.push(r2_ms);
+
+            srv.abort();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        steer_event_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        req2_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let ev_p95 = steer_event_ms[steer_event_ms.len() - 1];
+        let r2_p95 = req2_ms[req2_ms.len() - 1];
+        eprintln!(
+            "CP1_LATENCY_MS event={steer_event_ms:.2?} (max={ev_p95:.2}ms) req2={req2_ms:.2?} (max={r2_p95:.2}ms)"
+        );
+        assert!(ev_p95 < 100.0, "CP1 Event::Steered latency exceeded 100ms: {ev_p95:.2}ms");
+        assert!(r2_p95 < 100.0, "CP1 re-dispatch latency exceeded 100ms: {r2_p95:.2}ms");
+        Ok(())
+    }
 }
 
 /// The live loop's pruner: once the history crosses 96 KiB, the 8 newest tool results stay

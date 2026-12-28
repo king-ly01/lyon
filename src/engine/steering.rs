@@ -444,7 +444,7 @@ pub fn skipped_tool_result(tool_call_id: &str) -> Value {
     json!({
         "role": "tool",
         "tool_call_id": tool_call_id,
-        "content": "Skipped due to user steering message; not executed and not a tool failure. Follow the user's latest steering instruction."
+        "content": "[skipped] Skipped due to user steering message; not executed and not a tool failure. Follow the user's latest steering instruction."
     })
 }
 
@@ -792,5 +792,168 @@ mod tests {
             vec!["a", "b"]
         );
         assert_eq!(ch2.push_steer("c", SteeringSource::Terminal), Err(STEER_CLOSED_ERR));
+    }
+
+    #[test]
+    fn p0_contracts_live_steering_types_validate_against_lyon_contracts() {
+        use lyon_contracts::generated::steering as cs;
+        use lyon_contracts::validate;
+
+        let map_mode = |m: DeliveryMode| match m {
+            DeliveryMode::OneAtATime => cs::DeliveryMode::OneAtATime,
+            DeliveryMode::All => cs::DeliveryMode::All,
+        };
+        let map_priority = |p: SteeringPriority| match p {
+            SteeringPriority::FollowUp => cs::SteeringPriority::FollowUp,
+            SteeringPriority::LoopSteer => cs::SteeringPriority::LoopSteer,
+            SteeringPriority::ApprovalOrQuestion => cs::SteeringPriority::ApprovalOrQuestion,
+            SteeringPriority::UserSteer => cs::SteeringPriority::UserSteer,
+        };
+        let map_source = |s: SteeringSource| match s {
+            SteeringSource::Terminal => cs::SteeringSource::Terminal,
+            SteeringSource::Voice => cs::SteeringSource::Voice,
+            SteeringSource::Broker => cs::SteeringSource::Broker,
+            SteeringSource::Subagent => cs::SteeringSource::Subagent,
+            SteeringSource::System => cs::SteeringSource::System,
+        };
+
+        // 1. Live SteeringChannel priority + FIFO ordering validates as SteeredEvent.
+        let ch = SteeringChannel::new(DeliveryMode::All);
+        ch.push_with_priority("loop hint", SteeringPriority::LoopSteer, SteeringSource::System).unwrap();
+        ch.push_steer("user first", SteeringSource::Terminal).unwrap();
+        ch.push_steer("user second", SteeringSource::Voice).unwrap();
+        ch.push_with_priority("approval", SteeringPriority::ApprovalOrQuestion, SteeringSource::Broker).unwrap();
+        let drained = ch.drain_steer();
+        assert_eq!(drained.len(), 4);
+
+        let delivered: Vec<cs::SteeringItem> = drained
+            .iter()
+            .enumerate()
+            .map(|(idx, it)| cs::SteeringItem {
+                id: it.id,
+                text: it.text.clone(),
+                priority: map_priority(it.priority),
+                source: map_source(it.source),
+                created_at_ms: Some(crate::log::now_ms()),
+                seq: Some((idx + 1) as u64),
+                checkpoint: Some(cs::SteeringCheckpoint::Cp2ToolWaveSkip),
+            })
+            .collect();
+
+        for item in &delivered {
+            let v = serde_json::to_value(item).unwrap();
+            validate("steering", "SteeringItem", &v).expect("live SteeringItem must satisfy lyon-contracts");
+        }
+
+        let event = cs::SteeredEvent {
+            turn_id: "turn_p0_rust".to_owned(),
+            checkpoint: cs::SteeringCheckpoint::Cp2ToolWaveSkip,
+            delivered,
+            mode: Some(map_mode(ch.mode())),
+            queue_depth_after: Some(ch.counts().0 as u32),
+        };
+        let ev_val = serde_json::to_value(&event).unwrap();
+        validate("steering", "SteeredEvent", &ev_val).expect("live SteeredEvent must satisfy lyon-contracts");
+
+        // 2. Live skipped_tool_result satisfies SkippedToolResult contract ([skipped] + tool_call_id).
+        let raw_skipped = skipped_tool_result("call_p0_42");
+        let contract_skipped = cs::SkippedToolResult {
+            tool_call_id: raw_skipped["tool_call_id"].as_str().unwrap().to_owned(),
+            content: raw_skipped["content"].as_str().unwrap().to_owned(),
+            name: Some("shell".to_owned()),
+            reason: Some("user steer at cp2".to_owned()),
+        };
+        let skipped_val = serde_json::to_value(&contract_skipped).unwrap();
+        validate("steering", "SkippedToolResult", &skipped_val)
+            .expect("live skipped_tool_result must satisfy lyon-contracts");
+
+        // 3. Live steering_user_message satisfies SteeringUserMessage contract.
+        let raw_msg = steering_user_message(&drained);
+        assert_eq!(raw_msg["lyon_steering"], "steer");
+        let contract_msg = cs::SteeringUserMessage {
+            text: raw_msg["content"].as_str().unwrap().to_owned(),
+            lyon_steering: raw_msg.get("lyon_steering").is_some(),
+            stripped_before_model: true,
+            source: Some(cs::SteeringSource::Terminal),
+            priority: Some(cs::SteeringPriority::UserSteer),
+        };
+        let msg_val = serde_json::to_value(&contract_msg).unwrap();
+        validate("steering", "SteeringUserMessage", &msg_val)
+            .expect("live steering_user_message must satisfy lyon-contracts");
+
+        // 4. Broker /steer HTTP request + 200 accepted + 404 legacy fallback responses validate.
+        let req_val = serde_json::to_value(cs::SteerHttpRequest {
+            turn_id: "turn_p0_rust".to_owned(),
+            text: "pivot to unit tests".to_owned(),
+            source: Some(cs::SteeringSource::Broker),
+            priority: Some(cs::SteeringPriority::UserSteer),
+            mode: Some(cs::DeliveryMode::OneAtATime),
+        }).unwrap();
+        validate("steering", "SteerHttpRequest", &req_val).expect("SteerHttpRequest valid");
+
+        let ok_resp = serde_json::to_value(cs::SteerHttpResponse {
+            status: 200,
+            accepted: true,
+            item_id: Some(1),
+            queue_depth: Some(1),
+            fallback: None,
+            error: None,
+        }).unwrap();
+        validate("steering", "SteerHttpResponse", &ok_resp).expect("200 SteerHttpResponse valid");
+
+        let legacy_404 = serde_json::to_value(cs::SteerHttpResponse {
+            status: 404,
+            accepted: false,
+            item_id: None,
+            queue_depth: None,
+            fallback: Some("queue_next_turn".to_owned()),
+            error: Some("legacy host does not support POST /steer".to_owned()),
+        }).unwrap();
+        validate("steering", "SteerHttpResponse", &legacy_404).expect("404 legacy fallback valid");
+    }
+
+    #[test]
+    fn p0_contracts_golden_steering_fixtures_pass_and_reject() {
+        use lyon_contracts::{validate_envelope, ContractEnvelope};
+        use std::path::Path;
+
+        let golden_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../apex-shared/lyon-contracts/golden");
+        assert!(golden_root.is_dir(), "missing shared golden dir: {}", golden_root.display());
+
+        let mut valid_count = 0usize;
+        for entry in std::fs::read_dir(golden_root.join("valid")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("steering_") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let env: ContractEnvelope = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("valid fixture {}: {e}", path.display()));
+            validate_envelope(&env)
+                .unwrap_or_else(|e| panic!("valid fixture {} failed: {e}", path.display()));
+            valid_count += 1;
+        }
+        assert!(valid_count >= 6, "expected >=6 valid steering golden fixtures, got {valid_count}");
+
+        let mut invalid_count = 0usize;
+        for entry in std::fs::read_dir(golden_root.join("invalid")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("steering_") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            if let Ok(env) = serde_json::from_str::<ContractEnvelope>(&raw) {
+                assert!(
+                    validate_envelope(&env).is_err(),
+                    "invalid fixture {} unexpectedly validated",
+                    path.display()
+                );
+            }
+            invalid_count += 1;
+        }
+        assert!(invalid_count >= 5, "expected >=5 invalid steering golden fixtures, got {invalid_count}");
     }
 }
