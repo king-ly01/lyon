@@ -491,6 +491,12 @@ impl Tools {
             json!({"name":{"type":"string"}}),
             json!(["name"]),
         ));
+        specs.push(("code_definition", "Go to symbol definition via lazy LSP (0-based line/character).", json!({"path":{"type":"string"},"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0}}), json!(["path"])));
+        specs.push(("code_references", "Find symbol references via lazy LSP (0-based line/character).", json!({"path":{"type":"string"},"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0},"include_declarations":{"type":"boolean"}}), json!(["path"])));
+        specs.push(("code_symbols", "List document or workspace symbols via lazy LSP.", json!({"path":{"type":"string"},"query":{"type":"string"}}), json!(["path"])));
+        specs.push(("code_hover", "Get symbol hover type/docs via lazy LSP (0-based line/character).", json!({"path":{"type":"string"},"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0}}), json!(["path"])));
+        specs.push(("code_diagnostics", "Fetch LSP diagnostics for a file within <=300ms budget.", json!({"path":{"type":"string"},"diagnostics_budget_ms":{"type":"integer","minimum":1,"maximum":300}}), json!(["path"])));
+        specs.push(("repo_map", "Generate PageRank RepoMap (tail-injected, KV-cache safe).", json!({"token_budget":{"type":"integer","minimum":64,"maximum":8192},"focus_paths":{"type":"array","items":{"type":"string"}},"exclude_globs":{"type":"array","items":{"type":"string"}}}), json!([])));
         if self.web {
             specs.push(("web_search", "Search the public web. For official sources use site:domain plus keywords; checks same-host homepage links first.",json!({"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10,"default":5}}),json!(["query"])));
             specs.push((
@@ -528,6 +534,12 @@ impl Tools {
                 "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept. The resulting file is limited to 1 MiB.",
                 json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
+            ));
+            specs.push((
+                "ast_edit",
+                "Symbol-level atomic edit (op: replace|remove|insert_before|insert_after|rename) with 0-based UTF-16 range and post-edit diagnostics.",
+                json!({"path":{"type":"string"},"op":{"type":"string","enum":["replace","remove","insert_before","insert_after","rename"]},"start_line":{"type":"integer","minimum":0},"start_character":{"type":"integer","minimum":0},"end_line":{"type":"integer","minimum":0},"end_character":{"type":"integer","minimum":0},"new_text":{"type":"string"},"new_name":{"type":"string"},"node_kind":{"type":"string"},"expected_text":{"type":"string"}}),
+                json!(["path","op"]),
             ));
         }
         let shell_description = format!(
@@ -588,8 +600,10 @@ impl Tools {
         args: &str,
     ) -> crate::Result<(String, Vec<FileChange>)> {
         let allowed = match name {
-            "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill" => true,
-            "office_create" | "write_file" | "edit_file" | "apply_patch" => self.write,
+            "read_file" | "view_image" | "list_dir" | "find_files" | "grep_search" | "load_skill"
+            | "code_definition" | "code_references" | "code_symbols" | "code_hover"
+            | "code_diagnostics" | "repo_map" => true,
+            "office_create" | "write_file" | "edit_file" | "apply_patch" | "ast_edit" => self.write,
             "shell" | "desktop_windows" | "desktop_observe" | "desktop_act" | "desktop_action" | "desktop_reflex" => self.shell,
             "web_fetch" | "web_search" | "browser" => self.web,
             _ => return Err("unknown tool".into()),
@@ -608,6 +622,18 @@ impl Tools {
         }
         if name == "browser" {
             return Ok((self.browser_call(&args).await?, Vec::new()));
+        }
+        if matches!(
+            name,
+            "code_definition"
+                | "code_references"
+                | "code_symbols"
+                | "code_hover"
+                | "code_diagnostics"
+                | "repo_map"
+                | "ast_edit"
+        ) {
+            return crate::codeintel::run_codeintel_tool(self.root_path(), name, &args).await;
         }
         if matches!(
             name,
@@ -666,21 +692,31 @@ impl Tools {
             ));
         }
         let permit = FILE_SLOTS.acquire().await?;
-        if matches!(
+        let is_edit = matches!(name, "write_file" | "edit_file" | "apply_patch");
+        let (mut out, changes) = if matches!(
             name,
             "office_create" | "write_file" | "edit_file" | "apply_patch"
         ) && tokio::runtime::Handle::current().runtime_flavor()
             == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            return tokio::task::block_in_place(|| self.file_call_recording(name, &args));
+            tokio::task::block_in_place(|| self.file_call_recording(name, &args))?
+        } else {
+            let this = self.clone();
+            let name_owned = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                this.file_call_recording(&name_owned, &args)
+            })
+            .await??
+        };
+        if is_edit {
+            if let Some(diag_note) =
+                crate::codeintel::post_edit_diagnostics_note(self.root_path(), &changes).await
+            {
+                out.push_str(&diag_note);
+            }
         }
-        let this = self.clone();
-        let name = name.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            this.file_call_recording(&name, &args)
-        })
-        .await?
+        Ok((out, changes))
     }
 
     pub(super) fn normalize_path(&self, path: &str) -> crate::Result<String> {
@@ -2136,6 +2172,8 @@ enum Kind {
     Chars,
     Array,
     Edits,
+    ZeroBased,
+    BudgetMs,
 }
 
 impl Kind {
@@ -2145,6 +2183,8 @@ impl Kind {
             Kind::Text => value.is_string(),
             Kind::Flag => value.is_boolean(),
             Kind::Line => value.as_u64().is_some_and(|line| line >= 1),
+            Kind::ZeroBased => value.as_u64().is_some(),
+            Kind::BudgetMs => value.as_u64().is_some_and(|ms| (1..=300).contains(&ms)),
             Kind::Timeout => value
                 .as_u64()
                 .is_some_and(|secs| (1..=MAX_SHELL_TIMEOUT).contains(&secs)),
@@ -2170,6 +2210,8 @@ impl Kind {
             Kind::Text => "a string".into(),
             Kind::Flag => "a boolean".into(),
             Kind::Line => "a positive integer".into(),
+            Kind::ZeroBased => "a non-negative integer".into(),
+            Kind::BudgetMs => "an integer from 1 to 300".into(),
             Kind::Timeout => format!("an integer from 1 to {MAX_SHELL_TIMEOUT}"),
             Kind::Chars => "an integer from 1000 to 32768".into(),
             Kind::Edits => "a non-empty array of {target, replacement} objects".into(),
@@ -2234,6 +2276,41 @@ fn validate(tool: &str, args: &Map<String, Value>) -> crate::Result<()> {
         "desktop_reflex" => (&["command"], &[("confirmed", Kind::Flag)]),
         "apply_patch" => (&["patch"], &[]),
         "load_skill" => (&["name"], &[]),
+        "code_definition" | "code_hover" => (
+            &["path"],
+            &[("line", Kind::ZeroBased), ("character", Kind::ZeroBased)],
+        ),
+        "code_references" => (
+            &["path"],
+            &[
+                ("line", Kind::ZeroBased),
+                ("character", Kind::ZeroBased),
+                ("include_declarations", Kind::Flag),
+            ],
+        ),
+        "code_symbols" => (&["path"], &[("query", Kind::Text)]),
+        "code_diagnostics" => (&["path"], &[("diagnostics_budget_ms", Kind::BudgetMs)]),
+        "repo_map" => (
+            &[],
+            &[
+                ("token_budget", Kind::Line),
+                ("focus_paths", Kind::Array),
+                ("exclude_globs", Kind::Array),
+            ],
+        ),
+        "ast_edit" => (
+            &["path", "op"],
+            &[
+                ("start_line", Kind::ZeroBased),
+                ("start_character", Kind::ZeroBased),
+                ("end_line", Kind::ZeroBased),
+                ("end_character", Kind::ZeroBased),
+                ("new_text", Kind::Text),
+                ("new_name", Kind::Text),
+                ("node_kind", Kind::Text),
+                ("expected_text", Kind::Text),
+            ],
+        ),
         "web_search" => (&["query"], &[("max_results", Kind::Line)]),
         "web_fetch" => (&["url"], &[("max_chars", Kind::Chars)]),
         "browser" => (
@@ -3558,6 +3635,12 @@ mod tests {
                         "find_files",
                         "grep_search",
                         "load_skill",
+                        "code_definition",
+                        "code_references",
+                        "code_symbols",
+                        "code_hover",
+                        "code_diagnostics",
+                        "repo_map",
                     ];
                     if write {
                         expected.extend([
@@ -3565,6 +3648,7 @@ mod tests {
                             "office_create",
                             "write_file",
                             "edit_file",
+                            "ast_edit",
                         ]);
                     }
                     if shell {
@@ -7106,6 +7190,12 @@ mod tests {
                 "find_files",
                 "grep_search",
                 "load_skill",
+                "code_definition",
+                "code_references",
+                "code_symbols",
+                "code_hover",
+                "code_diagnostics",
+                "repo_map",
                 "web_search",
                 "web_fetch",
                 "browser",
@@ -7113,6 +7203,7 @@ mod tests {
                 "office_create",
                 "write_file",
                 "edit_file",
+                "ast_edit",
                 "shell",
                 "desktop_windows",
                 "desktop_observe",

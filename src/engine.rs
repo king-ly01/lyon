@@ -7736,10 +7736,11 @@ fn classify_tool_cluster(name: &str) -> lyon_contracts::tool_router::ToolCluster
     match name {
         "read_file" | "edit_file" | "write_file" | "apply_patch" | "list_dir" | "find_files"
         | "grep_search" | "glob" | "grep" | "code_definition" | "code_references"
-        | "code_symbols" | "code_hover" | "code_diagnostics" | "ast_edit" => ToolCluster::Codeintel,
+        | "code_symbols" | "code_hover" | "code_diagnostics" | "repo_map" | "ast_edit" => ToolCluster::Codeintel,
         n if n.starts_with("desktop_") => ToolCluster::Desktop,
         "browser" | "web_search" | "web_fetch" => ToolCluster::Browser,
         "delegate" | "orchestrate" | "manage_task" | "swarm" | "message_agent" | "steer_agent" | "wait_agents" => ToolCluster::SwarmCompiler,
+        "remember" | "recall_memory" => ToolCluster::MemoryTimetravel,
         n if n.starts_with("memory_") || n.starts_with("rewind") => ToolCluster::MemoryTimetravel,
         n if n.starts_with("meeting_") || n.starts_with("routine_") => ToolCluster::AutomationMeeting,
         n if n.starts_with("mcp_") || n.starts_with("load_mcp") => ToolCluster::Connectors,
@@ -7764,7 +7765,7 @@ pub(crate) fn route_tool_definitions_for_intent(
     use lyon_core::tool_router::ToolRouter;
 
     let deny_set: HashSet<&str> = deny.iter().map(String::as_str).collect();
-    let effective_cap = cap.unwrap_or(12).clamp(8, 15);
+    let effective_cap = cap.unwrap_or(15).clamp(8, 15);
     let mut by_name: HashMap<String, Value> = HashMap::new();
     let mut descriptors = Vec::new();
     let mut candidates = Vec::new();
@@ -7783,7 +7784,7 @@ pub(crate) fn route_tool_definitions_for_intent(
             description: def["function"]["description"].as_str().map(str::to_owned),
             risk: match name {
                 "shell" | "desktop_act" => RiskLevel::IrreversibleCommit,
-                "write_file" | "edit_file" | "apply_patch" | "office_create" => RiskLevel::ReversibleUi,
+                "write_file" | "edit_file" | "apply_patch" | "office_create" | "ast_edit" => RiskLevel::ReversibleUi,
                 _ => RiskLevel::SafeRead,
             },
             cost_ms: 10,

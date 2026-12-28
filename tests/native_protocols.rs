@@ -415,9 +415,13 @@ fn native_tool_exchanges_round_trip_through_the_engine() {
     }
     let (anthropic, gemini, ollama) = (&seen[1], &seen[3], &seen[5]);
     assert_eq!(anthropic.line, "/v1/messages");
-    assert_eq!(
-        seen[0].body["tools"][0]["name"], "read_file",
-        "declared in the Messages shape"
+    assert!(
+        seen[0].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "read_file" && t.get("input_schema").is_some()),
+        "read_file declared in the Messages shape"
     );
     assert!(seen[0].body["system"].is_array() && seen[0].body.get("tool_choice").is_none());
     let results = anthropic.body["messages"]
@@ -440,14 +444,25 @@ fn native_tool_exchanges_round_trip_through_the_engine() {
         gemini.line,
         "/v1beta/models/m:streamGenerateContent?alt=sse"
     );
-    assert_eq!(
-        seen[2].body["tools"][0]["functionDeclarations"][0]["name"],
-        "read_file"
+    assert!(
+        seen[2].body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "read_file"),
+        "read_file declared in Gemini functionDeclarations"
     );
     let response = &gemini.body["contents"].as_array().unwrap().last().unwrap()["parts"][0]["functionResponse"];
     assert_eq!(response["name"], "read_file");
     assert_eq!(ollama.line, "/api/chat");
-    assert_eq!(seen[4].body["tools"][0]["function"]["name"], "read_file");
+    assert!(
+        seen[4].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "read_file"),
+        "read_file declared in Ollama tools"
+    );
     let tool = ollama.body["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(tool["role"], "tool");
     assert_eq!(tool["tool_name"], "read_file");

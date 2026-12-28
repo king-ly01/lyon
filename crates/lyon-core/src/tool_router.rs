@@ -13,7 +13,8 @@ use serde_json::Value;
 pub const DEFAULT_ACTIVE_TOOLS_CAP: u32 = 12;
 
 /// Core file/shell tools that are always worth keeping when they are candidates.
-pub const CORE_BASELINE_TOOLS: &[&str] = &["read_file", "edit_file", "write_file", "shell", "glob", "grep", "grep_search", "find_files", "list_dir", "update_tasks", "read_tool_output", "web_fetch", "remember"];
+pub const CORE_BASELINE_TOOLS: &[&str] = &["read_file", "edit_file", "write_file", "apply_patch", "shell", "glob", "grep", "grep_search", "find_files", "list_dir", "update_tasks", "read_tasks", "read_tool_output", "remember"];
+const SECONDARY_BASELINE_TOOLS: &[&str] = &["background_run", "manage_task", "verify_artifact", "view_image", "office_create", "web_fetch"];
 
 /// Intent keywords that pull a cluster in. Checked as lowercase substring matches on the intent.
 fn cluster_keywords(c: ToolCluster) -> &'static [&'static str] {
@@ -65,9 +66,11 @@ pub fn score_tool(name: &str, cluster: Option<ToolCluster>, intent_lower: &str) 
         }
     }
     if name.starts_with("mcp__") || name == "load_mcp_tools" {
-        score += 2;
+        score += 5;
     }
     if CORE_BASELINE_TOOLS.contains(&name) {
+        score += 2;
+    } else if SECONDARY_BASELINE_TOOLS.contains(&name) {
         score += 1;
     }
     score

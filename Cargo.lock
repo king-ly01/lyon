@@ -885,6 +885,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyon-codeintel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lyon-ai",
+ "lyon-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lyon-contracts"
 version = "0.2.0"
 dependencies = [
@@ -939,6 +951,7 @@ dependencies = [
  "httpdate",
  "libc",
  "lyon-ai",
+ "lyon-codeintel",
  "lyon-contracts",
  "lyon-core",
  "lyon-desktop-client",
