@@ -1897,3 +1897,302 @@ async fn chat_retry_boundary_distinguishes_argument_fragments_from_complete_call
         assert_eq!(mock.hits.load(Ordering::SeqCst), 1 + usize::from(retry));
     }
 }
+
+/// FS-P2-G3-C01: the final snapshot is read by `output_index`, not by array position.
+/// A snapshot that omits the reasoning item (or lists items out of order) must still
+/// confirm the streamed text and bind the streamed call to the same slot: no panic,
+/// no mis-indexed "unconfirmed" rejection, no duplicated tool call.
+#[tokio::test]
+async fn fs_p2_g3_c01_completed_indexes_by_output_index() {
+    fn at(output_index: u64, mut item: Value) -> Value {
+        item["output_index"] = json!(output_index);
+        item
+    }
+    let message = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+    let call = |args: &str| json!({"type":"function_call","name":"read","arguments":args,"call_id":"c1","id":"fc_1"});
+    let args = "{\"path\":\"x\"}";
+    // Sparse: the reasoning item (output_index 0) is absent, so text sits at index 1
+    // and the call at 2 while their array positions are 0 and 1.
+    let sparse = json!({"status":"completed","output":[at(1, message("Hi")), at(2, call(args))]});
+    // Reordered: the call is listed before the text it followed on the wire.
+    let reordered = json!({"status":"completed","output":[at(2, call(args)), at(1, message("Hi"))]});
+    for response in [sparse, reordered] {
+        let stream: String = [
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Hi"}),
+            json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"read","call_id":"c1","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"path\":\"x\"}"}),
+            json!({"type":"response.completed","response":response}),
+        ].into_iter().map(|event| format!("data: {event}\n\n")).collect();
+        for reply in [Reply::sse(stream.clone()), Reply::json("200 OK", response.clone())] {
+            let mock = serve(vec![reply]);
+            let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+            let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+            let (reply, _) = result.unwrap_or_else(|error| panic!("{error}: {response}"));
+            assert_eq!(reply["content"], "Hi", "{response}");
+            assert_eq!(reply["tool_calls"].as_array().map(Vec::len), Some(1), "{response}");
+            assert_eq!(reply["tool_calls"][0]["function"]["arguments"], "{\"path\":\"x\"}", "{response}");
+            assert_eq!(shown, "Hi");
+            assert!(retries.is_empty());
+            assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+        }
+    }
+    // A snapshot whose item at the streamed output_index is not the streamed text
+    // is still refused: indexing by output_index must not weaken the confirmation.
+    let swapped = json!({"status":"completed","output":[
+        at(1, json!({"type":"function_call","name":"read","arguments":"{}","call_id":"c1"})),
+        at(2, message("Hi"))
+    ]});
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Hi"}),
+        json!({"type":"response.completed","response":swapped}),
+    );
+    let mock = serve(vec![Reply::sse(stream)]);
+    let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+    assert!(turn(&model, &system_and_user()).await.0.is_err());
+}
+
+/// FS-P2-G3-C03.1: a finish at the output limit (`length`, `max_tokens`, `incomplete`)
+/// keeps the text the user already saw and reports the cut on the message instead of
+/// failing the turn; a cut with nothing streamed is still an error, and so is any
+/// other non-stop finish reason.
+#[tokio::test]
+async fn fs_p2_g3_c03_1_length_preserves_streamed_text() {
+    // OpenAI Chat, streamed and whole-JSON, every alias of the output-limit reason.
+    let chunk = |delta: Value, finish: &str| {
+        format!("data: {}\n\n", json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}))
+    };
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+    for reason in ["length", "max_tokens", "incomplete"] {
+        let stream = format!("{}data: {usage}\n\ndata: [DONE]\n\n", chunk(json!({"content":"partial answer"}), reason));
+        let whole = json!({"choices":[{"index":0,"message":{"role":"assistant","content":"partial answer"},"finish_reason":reason}], "usage":usage["usage"]});
+        for reply in [Reply::sse(stream.clone()), Reply::json("200 OK", whole.clone())] {
+            let mock = serve(vec![reply]);
+            let model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+            let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+            let (message, usage) = result.unwrap_or_else(|error| panic!("{error}: {reason}"));
+            assert_eq!(message["content"], "partial answer", "{reason}");
+            assert_eq!(message["lyon_truncated"], true, "{reason}");
+            assert_eq!(shown, "partial answer", "{reason}");
+            assert_eq!(usage.completion, 2, "{reason}");
+            assert!(retries.is_empty());
+            assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+        }
+    }
+    // Anthropic's max_tokens, Gemini's MAX_TOKENS and Ollama's length behave the same.
+    let sse = |name: &str, value: Value| format!("event: {name}\ndata: {value}\n\n");
+    let anthropic = anthropic_stream(&["partial"], false)
+        + &sse("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}))
+        + &sse("message_stop", json!({"type":"message_stop"}));
+    let gemini: String = [
+        json!({"candidates":[{"content":{"parts":[{"text":"partial"}]},"index":0}]}),
+        json!({"candidates":[{"content":{"parts":[]},"finishReason":"MAX_TOKENS","index":0}]}),
+    ].iter().map(|chunk| format!("data: {chunk}\n\n")).collect();
+    let ollama = Reply::ndjson([
+        json!({"message":{"role":"assistant","content":"partial"},"done":false}),
+        json!({"done":true,"done_reason":"length","prompt_eval_count":1,"eval_count":1}),
+    ].iter().map(|line| format!("{line}\n")).collect());
+    let key = Some("sk-ant-fixture".to_owned());
+    for (api, reply, prefix, key, name) in [
+        (Api::Anthropic, Reply::sse(anthropic), "/v1", key, "claude-sonnet-4-5"),
+        (Api::Gemini, Reply::sse(gemini), "/v1beta", Some("AIza-fixture-0123456789".to_owned()), "gemini-2.5-pro"),
+        (Api::Ollama, ollama, "", None, "llama3"),
+    ] {
+        let mock = serve(vec![reply]);
+        let model = Model::configure_with(&format!("{}{prefix}", mock.base), key, name, true, api, Options::default()).unwrap();
+        let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+        let (message, _) = result.unwrap_or_else(|error| panic!("{error}: {api:?}"));
+        assert_eq!(message["content"], "partial", "{api:?}");
+        assert_eq!(message["lyon_truncated"], true, "{api:?}");
+        assert_eq!(shown, "partial", "{api:?}");
+        assert!(retries.is_empty());
+    }
+    // Responses: `response.incomplete` for max_output_tokens keeps the streamed text;
+    // a refusal or content filter is still rejected.
+    let incomplete = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+        "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]});
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"partial"}),
+        json!({"type":"response.incomplete","response":incomplete}),
+    );
+    for reply in [Reply::sse(stream), Reply::json("200 OK", incomplete.clone())] {
+        let mock = serve(vec![reply]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+        let (message, _) = result.unwrap_or_else(|error| panic!("{error}: {incomplete}"));
+        assert_eq!(message["content"], "partial");
+        assert_eq!(message["lyon_truncated"], true);
+        assert_eq!(shown, "partial");
+        assert!(retries.is_empty());
+    }
+    let refused = json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"},
+        "output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]});
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":"partial"}),
+        json!({"type":"response.incomplete","response":refused}),
+    );
+    let mock = serve(vec![Reply::sse(stream)]);
+    let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+    assert!(turn(&model, &system_and_user()).await.0.is_err());
+    // A cut that produced nothing is not an answer.
+    let empty = format!("{}data: [DONE]\n\n", chunk(json!({"content":""}), "length"));
+    let mock = serve(vec![Reply::sse(empty)]);
+    let model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+    assert!(turn(&model, &system_and_user()).await.0.is_err());
+    // Any other finish reason is still refused even with text.
+    let other = format!("{}data: [DONE]\n\n", chunk(json!({"content":"partial"}), "content_filter"));
+    let mock = serve(vec![Reply::sse(other)]);
+    let model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+    assert!(turn(&model, &system_and_user()).await.0.is_err());
+}
+
+/// FS-P2-G3 (responses.rs `completed`): a `max_output_tokens` cut keeps the text
+/// the user already saw even when the final snapshot cannot confirm it: the message
+/// item is still marked `incomplete`, its part is an unfinished `output_text`, the
+/// snapshot text is shorter than what streamed, or the snapshot has no message at all.
+#[tokio::test]
+async fn fs_p2_g3_cut_responses_keep_streamed_text_without_a_confirming_snapshot() {
+    let deltas = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial answer\"}\n\n";
+    let snapshots = [
+        // The item is still incomplete and its part never finished.
+        json!([{"type":"message","id":"msg_1","status":"incomplete","role":"assistant",
+            "content":[{"type":"output_text","text":"partial ans","annotations":[]}]}]),
+        // Snapshot text shorter than what streamed.
+        json!([{"type":"message","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":"partial"}]}]),
+        // No message item at all, only the call that was being cut.
+        json!([{"type":"function_call","status":"incomplete","name":"read","call_id":"c1","arguments":"{\"path\":"}]),
+        // Nothing in the output.
+        json!([]),
+    ];
+    for output in snapshots {
+        let incomplete = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+            "error":null,"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8},"output":output});
+        let stream = format!("{deltas}data: {}\n\n", json!({"type":"response.incomplete","response":incomplete}));
+        // Streamed: what the user saw is kept whole; a shorter, unfinished or absent
+        // snapshot text takes nothing away, and the cut call is dropped.
+        let mock = serve(vec![Reply::sse(stream)]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, shown, _, retries) = turn(&model, &system_and_user()).await;
+        let (message, usage) = result.unwrap_or_else(|error| panic!("{error}: {incomplete}"));
+        assert_eq!(message["content"], "partial answer", "{incomplete}");
+        assert_eq!(message["lyon_truncated"], true, "{incomplete}");
+        assert!(message.get("tool_calls").is_none(), "a cut call is never kept: {message}");
+        assert_eq!(shown, "partial answer");
+        assert_eq!(usage.completion, 5);
+        assert!(retries.is_empty());
+
+        // Whole-JSON: nothing streamed, so the text is whatever the snapshot holds
+        // (an item still `incomplete` counts), and a snapshot with no text is no answer.
+        let snapshot_text: String = output
+            .as_array().into_iter().flatten()
+            .filter_map(|item| item["content"].as_array())
+            .flatten().filter_map(|part| part["text"].as_str()).collect();
+        let mock = serve(vec![Reply::json("200 OK", incomplete.clone())]);
+        let model = Model::configure(&mock.base, None, "test", true, Api::Responses).unwrap();
+        let (result, _, _, _) = turn(&model, &system_and_user()).await;
+        if snapshot_text.trim().is_empty() {
+            assert!(result.is_err(), "a cut with nothing to show: {incomplete}");
+            continue;
+        }
+        let (message, _) = result.unwrap_or_else(|error| panic!("{error}: {incomplete}"));
+        assert_eq!(message["content"], snapshot_text, "{incomplete}");
+        assert_eq!(message["lyon_truncated"], true, "{incomplete}");
+        assert!(message.get("tool_calls").is_none(), "{incomplete}");
+    }
+}
+
+/// FS-P2-G3 (model.rs): a reply cut by the output limit never carries tool calls.
+/// The streamed text is kept, `lyon_truncated` says why, and the engine gets no
+/// call to execute whether the cut arguments happen to parse or not.
+#[tokio::test]
+async fn fs_p2_g3_cut_reply_drops_truncated_tool_calls_and_keeps_text() {
+    let call = |arguments: &str| json!({"index":0,"id":"call_1","type":"function",
+        "function":{"name":"write_file","arguments":arguments}});
+    let streamed = |arguments: &str, reason: &str| {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":"I will write "},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[call(arguments)]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
+        )
+    };
+    let whole = |arguments: &str| {
+        json!({"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant",
+            "content":"I will write ","tool_calls":[call(arguments)]}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}})
+    };
+    // A call whose arguments were cut mid-string (does not parse) and one that was
+    // cut right at a brace boundary (parses, but is still not what the model meant).
+    for arguments in [r#"{"path":"notes.md","content":"never finish"#, r#"{"path":"notes.md"}"#] {
+        for reason in ["length", "max_tokens", "incomplete"] {
+            for reply in [Reply::sse(streamed(arguments, reason)), Reply::json("200 OK", whole(arguments))] {
+                let mock = serve(vec![reply]);
+                let model = Model::configure(&mock.base, None, "test", true, Api::Chat).unwrap();
+                let (result, shown, _, _) = turn(&model, &system_and_user()).await;
+                let (message, _) = result.unwrap_or_else(|error| panic!("{error}: {arguments} / {reason}"));
+                assert_eq!(message["content"], "I will write ", "{arguments} / {reason}");
+                assert!(message.get("tool_calls").is_none_or(|c| c.as_array().is_some_and(Vec::is_empty)),
+                    "{arguments} / {reason}: {message}");
+                assert_eq!(message["lyon_truncated"], true);
+                assert_eq!(shown, "I will write ");
+            }
+        }
+    }
+    // Anthropic: `max_tokens` with a `tool_use` block still being streamed.
+    let anthropic = format!(
+        "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":3,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I will "}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"write "}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"write_file","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"not"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}),
+    );
+    let mock = serve(vec![Reply::sse(anthropic)]);
+    let model = Model::configure_with(
+        &format!("{}/v1", mock.base),
+        Some("sk-ant-fixture".into()),
+        "claude-sonnet-4-5",
+        true,
+        Api::Anthropic,
+        Options::default(),
+    )
+    .unwrap();
+    let (result, shown, _, _) = turn(&model, &system_and_user()).await;
+    let (message, _) = result.unwrap_or_else(|error| panic!("a max_tokens cut with text is an answer: {error}"));
+    assert_eq!(message["content"], "I will write ");
+    assert!(message.get("tool_calls").is_none_or(|c| c.as_array().is_some_and(Vec::is_empty)), "{message}");
+    assert_eq!(message["lyon_truncated"], true);
+    assert_eq!(shown, "I will write ");
+}
+
+/// FS-P2-G3-C03.2: every OpenAI-compatible streaming request asks for usage in the
+/// final chunk (`stream_options.include_usage`), Azure included, so the token totals
+/// of a streamed turn are reported rather than lost; the body stays a valid stream.
+#[tokio::test]
+async fn fs_p2_g3_c03_2_chat_stream_requests_include_usage() {
+    let final_chunk = json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}});
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        final_chunk,
+    );
+    // Azure is key-only; the loopback mock is allowed because it is loopback.
+    for (api, key) in [(Api::Chat, None), (Api::Azure, Some("azure-test-key".to_owned()))] {
+        let mock = serve(vec![Reply::sse(stream.clone())]);
+        let model = Model::configure(&mock.base, key, "test", true, api).unwrap();
+        let (result, _, _, _) = turn(&model, &system_and_user()).await;
+        let (_, usage) = result.unwrap();
+        let request = mock.requests.try_recv().expect("one request");
+        assert!(request.line.contains("/chat/completions"), "{api:?}: {}", request.line);
+        assert_eq!(request.body["stream"], true, "{api:?}");
+        assert_eq!(request.body["stream_options"], json!({"include_usage": true}), "{api:?}");
+        assert_eq!((usage.prompt, usage.completion), (7, 3), "{api:?}");
+    }
+}

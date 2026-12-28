@@ -337,6 +337,60 @@ const PASSAGE_PROBES: usize = 16;
 /// Context lines quoted before and after a candidate.
 const PASSAGE_CONTEXT: usize = 3;
 
+/// `text` with every whitespace run reduced to one space, plus a flag per output byte
+/// telling whether that space replaced a run containing a line break.
+fn fold(text: &str) -> (String, Vec<bool>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut breaks = Vec::with_capacity(text.len());
+    let mut run: Option<usize> = None;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            match run {
+                Some(index) if c == '\n' => breaks[index] = true,
+                Some(_) => (),
+                None => {
+                    run = Some(folded.len());
+                    folded.push(' ');
+                    breaks.push(c == '\n');
+                }
+            }
+            continue;
+        }
+        run = None;
+        folded.push(c);
+        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+    }
+    (folded, breaks)
+}
+
+/// [`fold`] of `content` with the `content` byte behind each byte of the result.
+fn fold_with_offsets(content: &str) -> (String, Vec<u32>, Vec<bool>) {
+    let mut folded = String::with_capacity(content.len());
+    let mut offsets = Vec::with_capacity(content.len());
+    let mut breaks = Vec::with_capacity(content.len());
+    let mut run: Option<usize> = None;
+    for (offset, c) in content.char_indices() {
+        if c.is_whitespace() {
+            match run {
+                Some(index) if c == '\n' => breaks[index] = true,
+                Some(_) => (),
+                None => {
+                    run = Some(folded.len());
+                    folded.push(' ');
+                    offsets.push(offset as u32);
+                    breaks.push(c == '\n');
+                }
+            }
+            continue;
+        }
+        run = None;
+        folded.push(c);
+        offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
+        breaks.extend(std::iter::repeat_n(false, c.len_utf8()));
+    }
+    (folded, offsets, breaks)
+}
+
 /// Non-space characters of `text`, each run of whitespace reduced to one space.
 fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut pending = false;
@@ -359,11 +413,6 @@ fn normalized(text: &str) -> impl Iterator<Item = char> + '_ {
 /// their non-space characters.
 pub(super) fn whitespace_eq(a: &str, b: &str) -> bool {
     normalized(a.trim()).eq(normalized(b.trim()))
-}
-
-/// `text` with runs of whitespace reduced to one space and the ends trimmed.
-fn squash(text: &str) -> String {
-    normalized(text.trim()).collect()
 }
 
 /// Leading whitespace of `line`.
@@ -446,6 +495,28 @@ pub(super) fn whitespace_tolerant_match_exists(content: &str, target: &str) -> b
     tolerant_match(content, target, "", false).is_some()
 }
 
+/// The 1-based lines every whitespace-tolerant match of `target` starts on, in file
+/// order and at most `limit` of them; empty when there is none. A file that spells
+/// the target with other spacing twice is ambiguous, not missing it.
+pub(super) fn tolerant_match_lines(content: &str, target: &str, limit: usize) -> Vec<usize> {
+    let (needle, needle_breaks) = fold(target.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let (haystack, offsets, haystack_breaks) = fold_with_offsets(content);
+    haystack
+        .match_indices(&needle)
+        .filter(|(found, _)| {
+            haystack_breaks[*found..*found + needle.len()]
+                .iter()
+                .zip(&needle_breaks)
+                .all(|(h, n)| h == n)
+        })
+        .map(|(found, _)| content[..offsets[found] as usize].matches('\n').count() + 1)
+        .take(limit)
+        .collect()
+}
+
 /// Whitespace-tolerant match of a copied first line at byte zero; later duplicates
 /// do not make it ambiguous because the copied marker identifies line 1.
 pub(super) fn whitespace_tolerant_match_first_line(
@@ -463,29 +534,20 @@ fn tolerant_match(
     replacement: &str,
     unique: bool,
 ) -> Option<(usize, usize, String)> {
-    let needle = squash(target);
+    let (needle, needle_breaks) = fold(target.trim());
     if needle.is_empty() {
         return None;
     }
     // Normalized copy of the file; `offsets[i]` is the byte of `content` behind its byte i.
-    let mut haystack = String::with_capacity(content.len());
-    let mut offsets = Vec::with_capacity(content.len());
-    let mut pending = false;
-    for (offset, c) in content.char_indices() {
-        if c.is_whitespace() {
-            if pending {
-                continue;
-            }
-            pending = true;
-            haystack.push(' ');
-            offsets.push(offset as u32);
-        } else {
-            pending = false;
-            haystack.push(c);
-            offsets.extend((0..c.len_utf8()).map(|i| (offset + i) as u32));
-        }
-    }
-    let mut hits = haystack.match_indices(&needle);
+    let (haystack, offsets, haystack_breaks) = fold_with_offsets(content);
+    // A space that stands for a line break on one side must on the other too: a
+    // single-line target never spans two lines, a multi-line one never collapses.
+    let mut hits = haystack.match_indices(&needle).filter(|(found, _)| {
+        haystack_breaks[*found..*found + needle.len()]
+            .iter()
+            .zip(&needle_breaks)
+            .all(|(h, n)| h == n)
+    });
     let (found, _) = hits.next()?;
     if unique && hits.next().is_some() {
         return None;
@@ -729,6 +791,21 @@ impl Tools {
         })
     }
 
+    /// The workspace spelling of a file header written with Windows separators, when
+    /// that is all it is: `src\main.rs` names `src/main.rs`. A drive letter, UNC host,
+    /// alternate data stream, parent step or empty segment keeps the path as written,
+    /// so the validation in [`Self::plan_patch`] refuses it rather than naming another file.
+    fn patch_path(path: &str) -> Option<&str> {
+        let plain_components = path
+            .split(['/', '\\'])
+            .all(|s| !matches!(s, "" | "." | ".."));
+        (path.contains('\\')
+            && plain_components
+            && !path.contains(':')
+            && !path.starts_with(['/', '\\']))
+        .then_some(path)
+    }
+
     fn plan_patch<'a>(&self, patch: &'a str) -> Result<Vec<Change<'a>>> {
         if patch.len() > WRITE_LIMIT || patch.contains('\0') {
             return Err("invalid or oversized patch".into());
@@ -743,6 +820,13 @@ impl Tools {
         let mut total = 0;
         while let Some((&header, tail)) = body.split_first() {
             let (kind, path) = header.split_once(": ").ok_or("invalid file header")?;
+            if let Some(rewritten) = Self::patch_path(path) {
+                return Err(format!(
+                    "patch path uses backslashes; write \"{}\" with forward slashes",
+                    rewritten.replace('\\', "/")
+                )
+                .into());
+            }
             if path.starts_with('@')
                 || path.contains(['\\', ':'])
                 || path.split('/').any(|s| matches!(s, "" | "." | ".."))
@@ -1506,5 +1590,76 @@ mod tests {
             .apply_patch("*** Begin Patch\n*** Update File: a\n@@\n-b\n*** End Patch")
             .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\n\n");
+    }
+
+    #[test]
+    fn fs_p2_g4_c01_2_no_cross_line_match() {
+        // A one-line target never matches across a line break, so the whitespace-tolerant
+        // path cannot join two lines of the file into one replacement.
+        assert!(whitespace_tolerant_match("fn a() { return x; }", "fn a() { return x; }", "").is_some());
+        assert!(
+            whitespace_tolerant_match("fn a() {\n    return x;\n}", "fn a() { return x; }", "").is_none(),
+            "a single-line target must not span lines"
+        );
+        assert!(
+            whitespace_tolerant_match("let a = 1; let b = 2;", "let a = 1;\nlet b = 2;", "").is_none(),
+            "a two-line target must not collapse onto one"
+        );
+        assert!(
+            whitespace_tolerant_match("let a = 1;\r\n    let b = 2;", "let a = 1;\nlet b = 2;", "").is_some(),
+            "CRLF against LF is still whitespace"
+        );
+        assert!(
+            whitespace_tolerant_match("fn a() {\n    return x;\n}", "fn a() {\n    return x;\n}", "").is_some(),
+            "a multi-line target still matches the same lines"
+        );
+        // Through the tool: the only tolerant spellings sit on two different lines each.
+        let root = Root::new();
+        let tools = root.tools();
+        let path = root.0.join("cross");
+        fs::write(&path, "fn a() {\n    x();\n}\nfn b() {\n    x();\n}\n").unwrap();
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Update File: cross\n@@\n-fn a() { x(); }\n+fn a() {}\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("found 0 times"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fn a() {\n    x();\n}\nfn b() {\n    x();\n}\n");
+    }
+
+    #[test]
+    fn fs_p2_g4_c01_3_backslash_patch_paths() {
+        let root = Root::new();
+        let tools = root.tools();
+        // A model writing Windows separators is told the forward-slash spelling, and
+        // no file literally named with a backslash appears.
+        let error = tools
+            .apply_patch("*** Begin Patch\n*** Add File: src\\win.rs\n+fn main() {}\n*** End Patch")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(r#"write "src/win.rs""#), "{error}");
+        assert!(!root.0.join("src").join("win.rs").exists());
+        assert!(!root.0.join(r"src\win.rs").exists());
+        // A backslash path that would leave the workspace or name a drive is refused as
+        // invalid, never rewritten into something that resolves elsewhere.
+        for bad in [r"..\escape", r"C:\windows\system32\evil.dll", r"\\server\share\x", r"dir\\x", r"dir\.\x"] {
+            let error = tools
+                .apply_patch(&format!("*** Begin Patch\n*** Add File: {bad}\n+x\n*** End Patch"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid") || error.contains("backslashes"), "{bad}: {error}");
+        }
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0, "nothing was created");
+        // Backslashes in the hunk body are content and stay as written.
+        let path = root.0.join("code.rs");
+        fs::write(&path, "let re = \"a\\\\d\";\n").unwrap();
+        tools
+            .apply_patch("*** Begin Patch\n*** Update File: code.rs\n@@\n-let re = \"a\\\\d\";\n+let re = \"b\\\\d\";\n*** End Patch")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "let re = \"b\\\\d\";\n");
+        assert_eq!(
+            Tools::patch_targets("*** Begin Patch\n*** Add File: src\\win.rs\n+x\n*** End Patch").collect::<Vec<_>>(),
+            [r"src\win.rs"],
+            "the permission check sees the path as written"
+        );
     }
 }

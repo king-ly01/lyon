@@ -585,6 +585,52 @@ fn office(bytes: &[u8], ext: &str, v: &Value) -> Result<String> {
     }
     Ok(out)
 }
+/// The first 4 KiB of a converter's stderr, drained to EOF so the writer never
+/// blocks on a full pipe; everything past the head is discarded.
+pub(crate) fn stderr_head(pipe: impl Read) -> Option<Vec<u8>> {
+    const HEAD: usize = 4096;
+    let mut kept = Vec::new();
+    let mut pipe = pipe;
+    let mut buf = [0u8; 8192];
+    let mut skipped = 0usize;
+    let mut total = 0usize;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                let room = HEAD.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
+                skipped += n.saturating_sub(room);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let _ = (skipped, total);
+    Some(kept)
+}
+
+/// A safe, fixed phrase for a converter's stderr: a known reason by substring, never
+/// the raw text, which can carry file names, codec dumps or copies of the input.
+pub(crate) fn safe_media_reason(stderr: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        ("invalid data", "invalid data"),
+        ("unknown", "unsupported input"),
+        ("not found", "missing codec or helper"),
+        ("permission denied", "permission denied"),
+        ("unauthorized", "permission denied"),
+        ("memory", "out of memory"),
+        ("timed out", "timed out"),
+        ("truncated", "truncated input"),
+        ("corrupt", "corrupt input"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| text.contains(needle))
+    .map(|(_, reason)| reason)
+}
+
 // Feed the already-authorized bytes via stdin, never reopen a path by name.
 fn convert(program: &str, args: &[&str], bytes: &[u8]) -> Result<Vec<u8>> {
     convert_limited(program, args, bytes, 4 << 20)
@@ -596,12 +642,17 @@ fn convert_limited(program: &str, args: &[&str], bytes: &[u8], limit: usize) -> 
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.args(args)
         .stdin(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
+    // The converter's stderr is drained on its own thread so a chatty codec never
+    // blocks on a full pipe; only a bounded head is kept and only a known phrase of
+    // it is ever reported, since the raw text can echo file names and request bodies.
+    let err = child.stderr.take().unwrap();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
             let _ = input.write_all(bytes);
@@ -609,6 +660,9 @@ fn convert_limited(program: &str, args: &[&str], bytes: &[u8], limit: usize) -> 
         let reader = scope.spawn(move || {
             let mut buf = Vec::new();
             output.take(limit as u64 + 1).read_to_end(&mut buf).map(|_| buf)
+        });
+        scope.spawn(move || {
+            let _ = err_tx.send(stderr_head(err));
         });
         let start = std::time::Instant::now();
         loop {
@@ -618,7 +672,11 @@ fn convert_limited(program: &str, args: &[&str], bytes: &[u8], limit: usize) -> 
                 && let Some(status) = child.try_wait()?
             {
                 if !status.success() {
-                    return Err(format!("{program} failed").into());
+                    let reason = err_rx.recv().ok().flatten().as_deref().and_then(safe_media_reason);
+                    return Err(match reason {
+                        Some(reason) => format!("{program} failed: {reason}").into(),
+                        None => format!("{program} failed").into(),
+                    });
                 }
                 break;
             }

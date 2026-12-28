@@ -115,6 +115,31 @@ fn index(value: &Value, field: &str) -> Result<usize> {
     }
 }
 
+/// The final snapshot's items, each paired with the `output_index` the stream used.
+/// Items that carry one are found by it wherever they sit in the array (sparse or
+/// reordered snapshots); otherwise the array position is the index, as before.
+type Snapshot<'a> = Vec<(usize, &'a Value)>;
+
+fn snapshot(response: &Value) -> Result<Snapshot<'_>> {
+    let Some(output) = response.get("output") else { return Ok(Vec::new()) };
+    let output = output.as_array().ok_or("invalid response output")?;
+    let explicit = output.iter().any(|item| item.get("output_index").is_some_and(|v| !v.is_null()));
+    output.iter().enumerate()
+        .map(|(position, item)| {
+            let i = if explicit {
+                item.get("output_index").filter(|v| !v.is_null()).map_or(Ok(position), |_| index(item, "output_index"))?
+            } else {
+                position
+            };
+            Ok((i, item))
+        })
+        .collect()
+}
+
+fn snapshot_item<'a>(items: &Snapshot<'a>, output_index: usize) -> Option<&'a Value> {
+    items.iter().find_map(|&(i, item)| (i == output_index).then_some(item))
+}
+
 impl Decoder<'_> {
     // An item ID identifies a stream slot, not the call_id sent back to the model.
     // Some providers omit it, but once supplied it cannot move to a different slot.
@@ -184,6 +209,13 @@ impl Decoder<'_> {
                 } else { complete_arguments(arguments, &event["arguments"])?; }
             }
             "response.completed" => self.completed(&event["response"], tx).await?,
+            "response.incomplete"
+                if event["response"]["incomplete_details"]["reason"] == "max_output_tokens"
+                    && !self.content.trim().is_empty() =>
+            {
+                self.cut = true;
+                self.completed(&event["response"], tx).await?;
+            }
             "error"
             | "response.failed"
             | "response.incomplete"
@@ -260,10 +292,40 @@ impl Decoder<'_> {
     }
 
     pub(super) async fn completed(&mut self, response: &Value, tx: &Sender<Event>) -> Result<()> {
-        check_status(response)?;
+        check_status(response).or_else(|error| if self.cut { Ok(()) } else { Err(error) })?;
+        // Cut at the output limit: the final snapshot may hold an item still marked
+        // `incomplete`, a part that never finished, or a text shorter than what already
+        // streamed. None of it is required to confirm anything: text already streamed
+        // stays whatever the snapshot says, text the snapshot adds past what streamed
+        // (whole-JSON replies, for one) is adopted when it continues it, and a call
+        // whose arguments were cut off is dropped rather than guessed at.
+        if self.cut {
+            self.calls.clear();
+            if let Ok(items) = snapshot(response) {
+                for &(output, item) in &items {
+                    if item["type"] != "message" { continue; }
+                    let Some(parts) = item["content"].as_array() else { continue };
+                    for (part, value) in parts.iter().enumerate() {
+                        if value["type"] != "output_text" { continue; }
+                        let Some(text) = value["text"].as_str() else { continue };
+                        self.adopt_cut_text(output, part, text, tx).await?;
+                    }
+                }
+            }
+            if self.content.trim().is_empty() && self.pending_text.trim().is_empty() {
+                return Err("empty model response".into());
+            }
+            self.usage = Usage::from_value(&response["usage"]);
+            self.progress(&Value::Null, true, tx).await?;
+            send_text(tx, &self.pending_text).await?;
+            self.finished = true;
+            self.done = true;
+            return Ok(());
+        }
         // item() checks the prefix, but only for parts present in the final snapshot.
+        let items = snapshot(response)?;
         for (&(output, part), range) in &self.text_parts {
-            let item = &response["output"][output];
+            let item = snapshot_item(&items, output).unwrap_or(&Value::Null);
             if !range.is_empty()
                 && (item["type"] != "message" || item["content"][part]["type"] != "output_text")
             {
@@ -271,16 +333,14 @@ impl Decoder<'_> {
             }
         }
         for &i in self.calls.keys() {
-            let item = &response["output"][i];
+            let item = snapshot_item(&items, i).ok_or("unconfirmed response function call")?;
             if item["type"] != "function_call" || !item["arguments"].is_string() {
                 return Err("unconfirmed response function call".into());
             }
         }
-        if let Some(output) = response.get("output") {
-            for (i, item) in output.as_array().ok_or("invalid response output")?.iter().enumerate() {
-                check_status(item)?;
-                self.item(i, item, tx).await?;
-            }
+        for &(i, item) in &items {
+            check_status(item)?;
+            self.item(i, item, tx).await?;
         }
         if self.calls.is_empty() && self.content.trim().is_empty() {
             return Err("empty model response".into());
@@ -291,6 +351,23 @@ impl Decoder<'_> {
         self.finished = true;
         self.done = true;
         Ok(())
+    }
+
+    /// Keeps the text of a cut reply: what streamed for this part is complete up to
+    /// the cut, and the snapshot's text is only taken when it starts with it (it may
+    /// be shorter, or stop mid-part); a text that contradicts what was streamed is
+    /// ignored in favour of what the user already saw.
+    async fn adopt_cut_text(&mut self, output: usize, part: usize, text: &str, tx: &Sender<Event>) -> Result<()> {
+        let streamed = self
+            .text_parts
+            .get(&(output, part))
+            .cloned()
+            .unwrap_or(self.content.len()..self.content.len());
+        let seen = self.content.get(streamed.clone()).unwrap_or("");
+        let Some(rest) = text.strip_prefix(seen) else { return Ok(()) };
+        if rest.is_empty() { return Ok(()); }
+        self.text_parts.insert((output, part), streamed.start..streamed.start + text.len());
+        self.text(rest, tx).await
     }
 }
 

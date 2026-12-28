@@ -747,19 +747,42 @@ struct StderrDrain {
     hint: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
+/// The one phrase of a server's stderr that may reach the transcript, from a fixed
+/// list matched on lowercased text; `None` when nothing known is in it. Raw text is
+/// never kept: it can carry tokens, control sequences and copies of request bodies.
+pub(crate) fn stderr_hint(text: &str) -> Option<&'static str> {
+    const HINTS: &[&str] = &[
+        "permission denied",
+        "module not found",
+        "cannot find module",
+        "no such file or directory",
+        "address already in use",
+        "connection refused",
+        "command not found",
+        "syntax error",
+        "syntaxerror",
+        "modulenotfounderror",
+        "module not founderror",
+    ];
+    let text = text.to_ascii_lowercase();
+    HINTS.iter().copied().find(|hint| text.contains(hint))
+}
+
 impl StderrDrain {
     fn start(mut pipe: tokio::process::ChildStderr) -> Self {
         let hint = Arc::new(std::sync::Mutex::new(None));
         let slot = hint.clone();
         let task = tokio::spawn(async move {
             let mut bytes = [0; 4096];
+            // The tail of the previous read is looked at again, so a phrase that a
+            // read boundary splits (`permission de|nied`) is still recognised.
+            let mut carry = Vec::new();
             while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut bytes).await {
                 if n == 0 { break; }
-                let text = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
-                let reason = ["permission denied", "module not found", "cannot find module",
-                    "no such file or directory", "address already in use", "connection refused",
-                    "command not found", "syntaxerror", "modulenotfounderror"]
-                    .into_iter().find(|msg| text.contains(msg));
+                let mut text = carry;
+                text.extend_from_slice(&bytes[..n]);
+                let reason = stderr_hint(&String::from_utf8_lossy(&text));
+                carry = text[text.len().saturating_sub(24)..].to_vec();
                 let mut previous = slot.lock().unwrap_or_else(|e| e.into_inner());
                 *previous = reason.or(*previous).or(Some("output redacted"));
             }
@@ -2442,6 +2465,44 @@ for line in sys.stdin:
         let error = start_server(&fixture, Duration::from_secs(3), true).await.err().unwrap().to_string();
         assert!(error.contains("stderr: permission denied"), "{error}");
         assert!(!error.contains("SECRET57") && !error.contains("xxx") && !error.contains("timed out"));
+    }
+
+    #[test]
+    fn fs_p2_g4_c04_mcp_and_ws() {
+        // Only a fixed phrase from a known list ever describes a server's stderr.
+        assert_eq!(stderr_hint("Error: Permission denied SECRET"), Some("permission denied"));
+        assert_eq!(stderr_hint("SyntaxError: bad token"), Some("syntaxerror"));
+        assert_eq!(stderr_hint("a Syntax error occurred"), Some("syntax error"));
+        assert_eq!(stderr_hint("noise only tok=abc"), None);
+        let flood = "x".repeat(4090) + "PERMISSION DE";
+        assert_eq!(stderr_hint(&flood), None, "a split phrase is not yet known");
+        let next = format!("{}NIED rest", &flood[flood.len() - 24..]);
+        assert_eq!(stderr_hint(&next), Some("permission denied"), "the carried tail completes it");
+        // A media converter's stderr is reduced to a known phrase too, never echoed.
+        assert_eq!(crate::tools::multimodal::safe_media_reason(b"ffmpeg: /home/u/secret.png: Invalid data"), Some("invalid data"));
+        assert_eq!(crate::tools::multimodal::safe_media_reason(b"Permission denied: token=abc"), Some("permission denied"));
+        assert_eq!(crate::tools::multimodal::safe_media_reason(b"odd output"), None);
+        let head = crate::tools::multimodal::stderr_head(&b"y".repeat(10_000)[..]).unwrap();
+        assert_eq!(head.len(), 4096, "only a bounded head of stderr is ever read");
+        // The WAV header is read by walking its chunks, not at fixed offsets, so a
+        // LIST chunk before `fmt ` does not shift the format fields.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        let format = crate::voice::wav_format(&wav).expect("a plain PCM WAV");
+        assert_eq!((format.channels, format.sample_rate, format.bits_per_sample), (1, 16_000, 16));
+        assert!(crate::voice::wav_format(&wav[..wav.len() - 2]).is_none(), "a truncated data chunk is refused");
     }
 
     #[test]

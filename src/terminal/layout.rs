@@ -180,6 +180,28 @@ fn tab_at_margin_stops_before_wrapping() {
     assert_eq!(line_rows(&format!("{line}y"), 58), (2, vec![0, line.len()]));
 }
 
+/// FS-P2-G1-C02: a tab two cells before the right edge (width 58, column 56)
+/// is clamped to column 58 with no wrap and no height, a tab one cell before
+/// the edge and a tab at the edge clamp the same way, and only the glyph that
+/// follows a clamped tab wraps.
+#[cfg(test)]
+#[test]
+fn fs_p2_g1_c02_measure_cells_tab_right_edge() {
+    let mut wraps = Vec::new();
+    assert_eq!(measure_cells("\t", 58, 56, |i| wraps.push(i)), (0, 58));
+    assert!(wraps.is_empty(), "two cells from the edge: clamped, not wrapped");
+    assert_eq!(measure_cells("\t", 58, 57, |i| wraps.push(i)), (0, 58));
+    assert!(wraps.is_empty(), "one cell from the edge: clamped, not wrapped");
+    // At the edge itself the remaining width is zero, so the tab is a no-op
+    // that stays at 58; only the following glyph wraps, exactly once.
+    assert_eq!(measure_cells("\t", 58, 58, |i| wraps.push(i)), (0, 58));
+    assert!(wraps.is_empty(), "a tab at the edge never wraps by itself");
+    assert_eq!(measure_cells("ab\t", 58, 54, |i| wraps.push(i)), (0, 58));
+    assert_eq!(measure_cells("\t ", 58, 56, |i| wraps.push(i)), (1, 1));
+    assert_eq!(wraps, [1], "the glyph after the clamped tab wraps once");
+    assert_eq!(measure_cells("\tz", 58, 0, |i| wraps.push(i)), (0, 9));
+}
+
 #[cfg(test)]
 #[test]
 fn ascii_fast_path_matches_cell_scan_at_wrap_boundaries() {

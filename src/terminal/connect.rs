@@ -11,7 +11,7 @@ const FIELD_LIMIT: usize = 4096;
 const MODEL_ID_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
+pub(super) enum Step {
     Provider,
     /// `custom-native` only: which of the eight protocols the endpoint speaks.
     Protocol,
@@ -233,9 +233,9 @@ fn example(api: Api, provider: &Provider) -> &'static str {
 
 pub(super) struct Connect {
     runtime: tokio::runtime::Handle,
-    step: Step,
+    pub(super) step: Step,
     picker: Picker,
-    field: Field,
+    pub(super) field: Field,
     provider: Option<&'static Provider>,
     /// The protocol the connection speaks: a preset's pin, the chosen one, or what
     /// the address says for a preset that stays auto.

@@ -572,6 +572,7 @@ async fn r39_manage_task_subagents_recovers_a_lost_run_once_and_audits_once() ->
             ..Permissions::default()
         },
         30,
+        None,
     )?;
     assert_eq!(run.id, "sub-1");
     drop(run);

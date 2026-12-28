@@ -62,7 +62,19 @@ fn stderr_head(mut pipe: impl Read) -> io::Result<Vec<u8>> {
     Ok(kept)
 }
 
-/// Runs `/usr/bin/git` in `root` with no configuration, hooks or optional locks and
+/// The git every Lyon command runs: a fixed absolute path when the system has one there
+/// (Windows ships no such path, and some Unices keep git under `/usr/local` or Nix), so a
+/// workspace can't slip its own `git` in through `PATH`.
+fn git_binary() -> &'static str {
+    const FIXED: &str = if cfg!(windows) { "C:\\Program Files\\Git\\cmd\\git.exe" } else { "/usr/bin/git" };
+    match std::path::Path::new(FIXED).is_file() {
+        true => FIXED,
+        false if cfg!(windows) => "git.exe",
+        false => "git",
+    }
+}
+
+/// Runs the system git in `root` with no configuration, hooks or optional locks and
 /// returns what it printed. More than `GIT_LIMIT` of stdout kills the child, `stderr`
 /// keeps the first 4 KiB of its stderr, and `timeout` bounds the whole run. Only an
 /// unreadable or oversized output, a timeout or a child that could not be started fails;
@@ -74,17 +86,18 @@ fn hardened_git(root: &Path, args: &[impl AsRef<OsStr>], stderr: bool, timeout: 
         pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
-    let mut git = Command::new(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" });
+    let null = crate::platform::null_device();
+    let mut git = Command::new(git_binary());
     git.current_dir(root)
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null)
         .args([
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            &format!("core.hooksPath={null}"),
             "-c",
             "diff.ignoreSubmodules=all",
         ])
@@ -1421,9 +1434,9 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
         "/pwd" | "/cd" if arg.is_empty() => Ok(crate::platform::display_path(&settings.root)),
         "/cd" | "/open" | "/project" | "/projects" if !arg.is_empty() => {
             let path = match arg.strip_prefix("~/").or_else(|| (arg == "~").then_some("")) {
-                Some(subpath) => {
-                    PathBuf::from(std::env::var_os("HOME").ok_or_else(|| crate::t!("未设置 HOME"))?).join(subpath)
-                }
+                Some(subpath) => crate::platform::home()
+                    .ok_or_else(|| crate::t!("未设置 HOME"))?
+                    .join(subpath),
                 None => settings.root.join(arg),
             };
             let root = path.canonicalize()?;
@@ -2294,6 +2307,20 @@ mod tests {
     fn permission_preset_command_is_session_only() -> Result<()> {
         use crate::permissions::{Level, Mode, Permissions};
         use crate::sandbox::SandboxPolicy;
+        // The panel and `permission_mode` read the global auto-approve file: rerun with a
+        // private configuration root so a developer machine cannot flip the labels.
+        if std::env::var_os("LYON_TEST_PRESET_ROOT").is_none() {
+            let config = scratch("permission-preset-config")?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("permission_preset_command_is_session_only")
+                .env("LYON_TEST_PRESET_ROOT", "1")
+                .env("XDG_CONFIG_HOME", &config)
+                .env("APPDATA", &config)
+                .status()?;
+            std::fs::remove_dir_all(config)?;
+            assert!(status.success());
+            return Ok(());
+        }
         let root = scratch("permission-preset")?;
         let (_rt, mut chat) = fixture_chat(&root, &root.join("db"), "http://127.0.0.1:1")?;
         let run = |chat: &mut Chat, arg: &str| execute(chat, "/permissions", arg, false);
@@ -3167,6 +3194,73 @@ mod tests {
             execute(&mut chat, "/cd", "..", false)?,
             format!("工作目录：{}", root.canonicalize()?.display())
         );
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g4_c02_1_hardened_git() -> Result<()> {
+        // The binary is a fixed system path where one exists, never a bare name a
+        // workspace could shadow; the null device is the platform's own.
+        let git = git_binary();
+        assert!(!git.contains("./") && !git.starts_with('~'), "{git}");
+        #[cfg(unix)]
+        assert!(
+            std::path::Path::new("/usr/bin/git").is_file() == (git == "/usr/bin/git"),
+            "{git}"
+        );
+        #[cfg(windows)]
+        assert!(git.ends_with("git.exe"), "{git}");
+        assert_eq!(
+            crate::platform::null_device(),
+            if cfg!(windows) { "NUL" } else { "/dev/null" }
+        );
+        // A real run reads no configuration of the user or the machine: a global
+        // file that would fail the command is ignored.
+        let root = scratch("hardened-git")?;
+        let global = root.join("gitconfig");
+        std::fs::write(&global, "[init]\n\tdefaultBlob = missing\n")?;
+        let run = hardened_git(
+            &root,
+            &["init", "--quiet"],
+            true,
+            Some(Duration::from_secs(20)),
+        )?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(run.stderr.as_deref().unwrap_or_default())
+        );
+        assert!(
+            run.stderr.as_deref().unwrap_or_default().is_empty(),
+            "{}",
+            String::from_utf8_lossy(run.stderr.as_deref().unwrap_or_default())
+        );
+        assert!(root.join(".git").is_dir());
+        // Hooks under the repository are never run: the hooks path points at the
+        // null device, so a committed pre-commit script stays inert.
+        std::fs::create_dir_all(root.join(".git").join("hooks"))?;
+        std::fs::write(root.join(".git").join("hooks").join("pre-commit"), "#!/bin/sh\ntouch hook-ran\n")?;
+        hardened_git(&root, &["-c", "user.name=t", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "x"], true, None)?;
+        assert!(!root.join("hook-ran").exists());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g4_c02_2_cd_tilde_home() -> Result<()> {
+        let root = scratch("cd-tilde")?;
+        let (rt, mut chat) = chat(&root)?;
+        let home = crate::platform::home().expect("test machine has a home");
+        let home = home.canonicalize().unwrap_or(home);
+        let out = execute(&mut chat, "/cd", "~", false)?;
+        assert_eq!(out, format!("工作目录：{}", home.display()));
+        assert_eq!(chat.settings.root, home, "~ is platform::home()");
+        assert_eq!(execute(&mut chat, "/cd", "~/", false)?, out, "trailing slash is the same");
+        assert!(execute(&mut chat, "/cd", "~/lyon-does-not-exist-{}", false).is_err());
+        assert_eq!(chat.settings.root, home, "a failed /cd keeps the root");
+        drop(chat);
+        drop(rt);
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

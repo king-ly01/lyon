@@ -1216,14 +1216,20 @@ impl<'a> Out<'a> {
     pub(super) async fn finish_blocks(
         &mut self, tx: &Sender<Event>, stop: Option<&str>, (text, calls, parts): (String, Vec<Value>, Vec<Value>), usage: Usage,
     ) -> Result<Reply> {
+        let cut = stop == Some("max_tokens") && !text.trim().is_empty();
+        // A call still being streamed when the limit hit has cut arguments: dropped
+        // with the rest of the unfinished turn, the text is what stays.
+        let calls = if cut { Vec::new() } else { calls };
         match (stop, calls.is_empty()) {
             (Some("end_turn" | "stop_sequence"), true) | (Some("tool_use"), false) => (),
+            _ if cut => (),
             _ => return Err("model response incomplete or rejected".into()),
         }
         if text.is_empty() && calls.is_empty() { return Err("empty model response".into()); }
         self.end_thought(tx).await?;
         self.flush(tx).await?;
         let mut message = json!({"role":"assistant", "content":text});
+        if cut { message["lyon_truncated"] = Value::Bool(true); }
         if !calls.is_empty() { message["tool_calls"] = Value::Array(calls); }
         self.secrets.reject(&message)?;
         self.emitted = true;

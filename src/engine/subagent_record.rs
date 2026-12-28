@@ -28,6 +28,7 @@ pub(super) enum Status {
     VerificationFailed,
     TimedOut,
     Failed,
+    Cancelled,
     Interrupted,
 }
 
@@ -40,6 +41,7 @@ impl Status {
             Self::VerificationFailed => "verification_failed",
             Self::TimedOut => "timed_out",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
             Self::Interrupted => "interrupted",
         }
     }
@@ -52,6 +54,7 @@ impl Status {
             "verification_failed" => Self::VerificationFailed,
             "timed_out" => Self::TimedOut,
             "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
             "interrupted" => Self::Interrupted,
             _ => return None,
         })
@@ -94,8 +97,14 @@ pub(super) fn begin_run(
     agent: Option<&str>,
     cap: Permissions,
     timeout_secs: u64,
-) -> Result<Run> {
+    worktree: Option<(&Path, &str)>) -> Result<Run> {
     let path = path(dir, session)?;
+    // A writable run records its worktree up front so a parent cancelled mid-run still
+    // leaves the unfinished (possibly dirty) worktree discoverable for recovery.
+    let (worktree_path, branch) = match worktree {
+        Some((path, branch)) => (Some(platform::display_path(path)), Some(branch.to_owned())),
+        None => (None, None),
+    };
     let task_hash =
         digest(task_hash).ok_or("subagent record: the task hash must be 16 hex characters")?;
     if let Some(agent) = agent
@@ -117,8 +126,8 @@ pub(super) fn begin_run(
         agent: agent.map(str::to_owned),
         status: Status::Running,
         permission_cap: cap,
-        worktree_path: None,
-        branch: None,
+        worktree_path,
+        branch,
         started_at: crate::log::now_ms(),
         finished_at: None,
         timeout_secs,
@@ -171,6 +180,7 @@ pub(super) fn finish_run(
         }
         entry.status = status;
         entry.finished_at = Some(crate::log::now_ms());
+        // `None` means the worktree was confirmed clean and removed; a retained one keeps its path.
         entry.worktree_path = worktree_path;
         entry.branch = branch;
         entry.verify_passed = passed;
@@ -571,7 +581,7 @@ mod tests {
         let dir = Dir::new("round-trip");
         let file = dir.0.join("subagents/s.json");
         assert!(list(&dir.0, "s").unwrap().is_empty(), "no record yet");
-        let first = begin_run(&dir.0, "s", "0123456789ABCDEF", Some("planner"), CAP, 900).unwrap();
+        let first = begin_run(&dir.0, "s", "0123456789ABCDEF", Some("planner"), CAP, 900, None).unwrap();
         assert_eq!(first.id, "sub-1");
         let running = list(&dir.0, "s").unwrap();
         assert_eq!(
@@ -601,7 +611,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let second = begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap();
+        let second = begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap();
         assert_eq!(second.id, "sub-2", "a finished number never comes back");
         finish_run(&second, "failed", None, None, 0).unwrap();
         assert!(finish_run(&second, "completed", None, None, 0).is_err());
@@ -661,8 +671,8 @@ mod tests {
     fn recover_reports_a_dropped_run_once_after_saving_interrupted() {
         let dir = Dir::new("recover");
         let file = dir.0.join("subagents/s.json");
-        let live = begin_run(&dir.0, "s", HASH, Some("planner"), CAP, 900).unwrap();
-        let lost = begin_run(&dir.0, "s", HASH, None, CAP, 900).unwrap();
+        let live = begin_run(&dir.0, "s", HASH, Some("planner"), CAP, 900, None).unwrap();
+        let lost = begin_run(&dir.0, "s", HASH, None, CAP, 900, None).unwrap();
         drop(lost);
         let mut reported = Vec::new();
         let entries = recover(&dir.0, "s", |entry| {
@@ -707,7 +717,7 @@ mod tests {
                 .len(),
             2
         );
-        let third = begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap();
+        let third = begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap();
         assert_eq!(third.id, "sub-3");
         finish_run(&third, "completed", None, None, 0).unwrap();
         assert!(
@@ -733,7 +743,7 @@ mod tests {
     #[test]
     fn failed_recovery_save_does_not_report_interruption() {
         let dir = Dir::new("save-failure");
-        drop(begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap());
+        drop(begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap());
         let file = dir.0.join("subagents/s.json");
         let mut data = read(&file);
         let entry = &mut data["entries"][0];
@@ -763,7 +773,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         gate.wait();
-                        begin_run(&dir.0, "s", HASH, Some("worker"), CAP, 30).unwrap()
+                        begin_run(&dir.0, "s", HASH, Some("worker"), CAP, 30, None).unwrap()
                     })
                 })
                 .collect();
@@ -828,7 +838,7 @@ mod tests {
         const DIR: &str = "LYON_SUBAGENT_RECORD_DIR";
         if std::env::var_os(CHILD).is_some() {
             let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-            let _run = begin_run(&dir, "s", HASH, Some("child"), CAP, 60).unwrap();
+            let _run = begin_run(&dir, "s", HASH, Some("child"), CAP, 60, None).unwrap();
             std::thread::sleep(Duration::from_secs(30));
             return;
         }
@@ -886,7 +896,7 @@ mod tests {
             &"a".repeat(MAX_NAME + 1),
         ] {
             assert!(
-                begin_run(&dir.0, name, HASH, None, CAP, 60).is_err(),
+                begin_run(&dir.0, name, HASH, None, CAP, 60, None).is_err(),
                 "{name:?}"
             );
             assert!(list(&dir.0, name).is_err(), "{name:?}");
@@ -908,7 +918,7 @@ mod tests {
             "１２３４５６７８９abcdef",
         ] {
             assert!(
-                begin_run(&dir.0, "s", hash, None, CAP, 60).is_err(),
+                begin_run(&dir.0, "s", hash, None, CAP, 60, None).is_err(),
                 "{hash:?}"
             );
         }
@@ -922,13 +932,13 @@ mod tests {
             &"x".repeat(65),
         ] {
             assert!(
-                begin_run(&dir.0, "s", HASH, Some(agent), CAP, 60).is_err(),
+                begin_run(&dir.0, "s", HASH, Some(agent), CAP, 60, None).is_err(),
                 "{agent:?}"
             );
         }
         for timeout in [0, MAX_TIMEOUT + 1, u64::MAX] {
             assert!(
-                begin_run(&dir.0, "s", HASH, None, CAP, timeout).is_err(),
+                begin_run(&dir.0, "s", HASH, None, CAP, timeout, None).is_err(),
                 "{timeout}"
             );
         }
@@ -943,7 +953,8 @@ mod tests {
             Some("a-b_C9"),
             CAP,
             MAX_TIMEOUT,
-        )
+                None,
+            )
         .unwrap();
         for status in ["running", "exited", "", "COMPLETED"] {
             assert!(
@@ -977,7 +988,7 @@ mod tests {
     fn the_record_holds_the_metadata_alone_and_refuses_anything_else() {
         let dir = Dir::new("redaction");
         let file = dir.0.join("subagents/s.json");
-        let run = begin_run(&dir.0, "s", HASH, Some("planner"), CAP, 900).unwrap();
+        let run = begin_run(&dir.0, "s", HASH, Some("planner"), CAP, 900, None).unwrap();
         finish_run(&run, "completed", Some((Path::new("/w/t"), "b")), None, 0).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
@@ -1016,7 +1027,7 @@ mod tests {
         std::fs::write(&file, edited.to_string()).unwrap();
         assert!(list(&dir.0, "s").unwrap().is_empty());
         assert_eq!(
-            begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap().id,
+            begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap().id,
             "sub-2",
             "the number of a dropped entry never comes back"
         );
@@ -1091,7 +1102,7 @@ mod tests {
         let dir = Dir::new("prune");
         let finish = |run: &Run| finish_run(run, "completed", None, None, 0).unwrap();
         for _ in 0..MAX_ENTRIES + 10 {
-            finish(&begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap());
+            finish(&begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap());
         }
         let entries = list(&dir.0, "s").unwrap();
         assert_eq!(entries.len(), MAX_ENTRIES);
@@ -1100,10 +1111,10 @@ mod tests {
             entries.last().unwrap().id,
             format!("sub-{}", MAX_ENTRIES + 10)
         );
-        let live = begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap();
+        let live = begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap();
         assert_eq!(live.id, "sub-75");
         for _ in 0..10 {
-            finish(&begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap());
+            finish(&begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap());
         }
         let entries = list(&dir.0, "s").unwrap();
         assert_eq!(entries.len(), MAX_ENTRIES);
@@ -1121,7 +1132,7 @@ mod tests {
     fn the_record_and_its_locks_are_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;
         let dir = Dir::new("modes");
-        let run = begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap();
+        let run = begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.0.join("subagents")), 0o700);
         assert_eq!(mode(&dir.0.join("subagents/s.json")), 0o600);
@@ -1141,7 +1152,7 @@ mod tests {
         let dir = Dir::new("unsafe-targets");
         let file = path(&dir.0, "s").unwrap();
         let other = dir.0.join("other");
-        drop(begin_run(&dir.0, "s", HASH, None, CAP, 60).unwrap());
+        drop(begin_run(&dir.0, "s", HASH, None, CAP, 60, None).unwrap());
         std::fs::rename(&file, &other).unwrap();
         let refused = || {
             assert!(list(&dir.0, "s").is_err());
@@ -1164,7 +1175,7 @@ mod tests {
         let dir = Dir::new("unsafe-modes");
         let folder = dir.0.join("subagents");
         let file = folder.join("s.json");
-        let begin = || begin_run(&dir.0, "s", HASH, None, CAP, 60);
+        let begin = || begin_run(&dir.0, "s", HASH, None, CAP, 60, None);
         let refused = || {
             assert!(begin().is_err());
             assert!(list(&dir.0, "s").is_err());

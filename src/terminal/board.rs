@@ -42,6 +42,9 @@ impl Board {
                     .filter(|a| a.status == "running")
                     .map(|a| a.id)
             }
+            // Ctrl+C on an open board closes it like Esc, before the idle
+            // double-Ctrl+C exit: it must never quit the process.
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.open = false,
             _ => (),
         }
         true
@@ -233,5 +236,42 @@ mod tests {
         assert_eq!(state.board.cancel, Some(1));
         state.key(key(KeyCode::Esc));
         assert!(!state.board.open);
+    }
+
+    /// FS-P2-G1-C03: on an idle board Ctrl+C closes the board like the mcp,
+    /// permissions, connect, picker and search panels, and never reaches the
+    /// double-Ctrl+C exit. A second Ctrl+C then behaves as plain idle.
+    #[test]
+    fn fs_p2_g1_c03_ctrl_c_closes_idle_board() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut state = State::default();
+        state.board.update((0..2).map(|id| crate::engine::Snapshot {
+            id,
+            role: "review".into(),
+            model: "local".into(),
+            phase: "tool".into(),
+            current_tool: None,
+            tools_done: 0,
+            elapsed_secs: 1.0,
+            status: "done".into(),
+            tail: String::new(),
+        }).collect());
+        state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(state.board.open, "Ctrl+A opens the idle board");
+        assert!(!state.has_modal_or_menu() || state.board.open);
+        for _ in 0..3 {
+            assert!(matches!(state.key(ctrl_c), Action::None), "Ctrl+C on the board must not exit");
+            assert!(!state.board.open, "Ctrl+C closes the board");
+            assert_eq!(state.last_ctrl_c_at, None, "a panel close never arms the exit timer");
+            state.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            assert!(state.board.open);
+        }
+        // With the board closed and nothing running, Ctrl+C is the idle path
+        // again: the close never arms the timer, the next press does.
+        state.key(ctrl_c);
+        assert!(!state.board.open);
+        assert_eq!(state.last_ctrl_c_at, None, "closing the board never arms the exit timer");
+        assert!(matches!(state.key(ctrl_c), Action::None));
+        assert!(state.last_ctrl_c_at.is_some(), "idle Ctrl+C arms the exit timer");
     }
 }

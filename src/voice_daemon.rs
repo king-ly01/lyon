@@ -30,9 +30,18 @@ struct ResidentServer {
     started_at: Instant,
     last_used: Instant,
     requests_served: u64,
+    /// The validated log inode, pinned while the daemon runs so the path it
+    /// reopened cannot be swapped for a foreign file unnoticed.
+    log: DaemonLog,
 }
 
 impl ResidentServer {
+    /// Whether the daemon's log path still names the inode that was validated
+    /// before the daemon was spawned.
+    fn log_intact(&self) -> bool {
+        self.log.verify_same_file().is_ok()
+    }
+
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -63,7 +72,7 @@ fn ensure_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// Locates `sherpa-onnx-offline-websocket-server` inside the shared voice runtime directory.
 pub fn sherpa_ws_server_path() -> Option<(PathBuf, PathBuf)> {
-    let base = voice::voice_data_dir().join("runtime");
+    let base = voice::voice_data_dir_checked().ok()?.join("runtime");
     let exe = if cfg!(windows) {
         "sherpa-onnx-offline-websocket-server.exe"
     } else {
@@ -84,9 +93,221 @@ pub fn sherpa_ws_server_path() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Address every resident daemon and WS client is bound to: loopback only, never a
+/// wildcard or LAN interface, so the unauthenticated STT socket is never reachable
+/// from another host.
+pub const LOOPBACK: &str = "127.0.0.1";
+
+/// Fresh unpredictable bytes for WebSocket nonces and frame masks. RFC 6455
+/// requires a new random mask per frame (and a random `Sec-WebSocket-Key` per
+/// handshake); constant values let an intermediary replay or poison frames.
+/// The bytes come straight from the OS CSPRNG (`/dev/urandom` on unix,
+/// `BCryptGenRandom` on Windows); no userspace hash or clock/pid mixing is
+/// involved. `None` when the OS source is unavailable, so a caller refuses the
+/// connection instead of falling back to predictable bytes.
+fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").ok()?;
+        f.read_exact(&mut out).ok()?;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(hAlgorithm: *mut core::ffi::c_void, pbBuffer: *mut u8, cbBuffer: u32, dwFlags: u32) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
+        // SAFETY: out is valid for N bytes; the system-preferred-rng flag needs no algorithm handle.
+        let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), out.as_mut_ptr(), out.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return None;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// The `Sec-WebSocket-Key` the client offers; the server must echo its SHA-1 hash.
+/// `None` when the OS random source is unavailable.
+pub(crate) fn ws_nonce() -> Option<String> {
+    crate::browser::base64_encode(&random_bytes::<16>()?).into()
+}
+
 fn allocate_loopback_port() -> Result<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let listener = std::net::TcpListener::bind((LOOPBACK, 0))?;
     Ok(listener.local_addr()?.port())
+}
+
+/// Path of the daemon's log: a private, owner-only (0600) file below the per-user
+/// voice data directory, never a shared temporary directory another local user
+/// could read or pre-create. The `daemon` directory must already be a real
+/// directory owned by us (0700, no symlink) and the log file is opened with
+/// `O_NOFOLLOW` so a planted symlink is never followed; an existing file must be
+/// a regular file owned by us and is forced to exactly 0600 through the open
+/// descriptor, not by pathname. `O_NONBLOCK` keeps a planted FIFO from hanging
+/// the open before the type check runs.
+/// The validated append descriptor of the daemon log. Held for as long as the
+/// daemon runs: the inode that passed the type/owner/mode checks is inherited as
+/// the daemon's stdout/stderr, and `verify_same_file` refuses to keep serving a
+/// path that was swapped for another file.
+pub(crate) struct DaemonLog {
+    pub(crate) path: PathBuf,
+    file: std::fs::File,
+}
+
+impl DaemonLog {
+    /// Two handles to the validated append descriptor, as a child's stdout and
+    /// stderr sinks.
+    pub(crate) fn sinks(&self) -> std::io::Result<(Stdio, Stdio)> {
+        Ok((self.file.try_clone()?.into(), self.file.try_clone()?.into()))
+    }
+    /// Whether `path` still names the inode this handle validated (same device and
+    /// inode number, still a regular file). Fails closed off Unix.
+    pub(crate) fn verify_same_file(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.file.metadata()?;
+            let meta = std::fs::symlink_metadata(&self.path)?;
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.dev() != held.dev()
+                || meta.ino() != held.ino()
+            {
+                return Err(format!("{} 已被替换，拒绝写入日志", self.path.display()).into());
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+}
+
+fn daemon_log_path() -> Result<PathBuf> {
+    daemon_log().map(|log| log.path)
+}
+
+fn daemon_log() -> Result<DaemonLog> {
+    let dir = voice::voice_data_dir_checked()?.join("daemon");
+    voice::private_dir(&dir)?;
+    let path = dir.join(format!("lyon-voice-daemon-{}.log", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let check = |meta: &std::fs::Metadata, file: &std::fs::File| -> Result<()> {
+            if !meta.is_file() {
+                return Err(format!("{} 不是普通文件，拒绝写入日志", path.display()).into());
+            }
+            if meta.uid() != unsafe { libc::getuid() } {
+                return Err(format!("{} 不属于当前用户，拒绝写入日志", path.display()).into());
+            }
+            if meta.permissions().mode() & 0o7777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        };
+        // Opened read-only first with O_NOFOLLOW|O_NONBLOCK: the owner can open a
+        // 0400 log for reading (not for append), a planted FIFO never blocks the
+        // open, and the type/owner/mode checks run on the descriptor itself. A
+        // missing log is created by the append open that follows.
+        if let Ok(probe) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            let meta = probe.metadata()?;
+            check(&meta, &probe)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)?;
+        // The append descriptor itself is validated: it is the one the daemon's
+        // log identity is pinned to, so a file that changed owner or type between
+        // the probe and this open is refused here.
+        check(&file.metadata()?, &file)?;
+        return Ok(DaemonLog { path, file });
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(DaemonLog { path, file })
+    }
+}
+
+/// Test accessor for the private daemon log path.
+#[cfg(test)]
+pub(crate) fn daemon_log_path_for_test() -> Result<PathBuf> {
+    daemon_log_path()
+}
+
+/// Test accessor for the OS random source.
+#[cfg(test)]
+pub(crate) fn random_bytes_for_test<const N: usize>() -> Option<[u8; N]> {
+    random_bytes::<N>()
+}
+/// base64 of SHA-1(`key` + the magic GUID).
+pub fn expected_ws_accept(key: &str) -> String {
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = key.trim().to_owned();
+    input.push_str(GUID);
+    crate::browser::base64_encode(&crate::browser::sha1(input.as_bytes()))
+}
+
+/// Accepts only a complete RFC 6455 upgrade reply to our offer of `key`: the
+/// status line must be exactly `HTTP/1.1 101` (not a look-alike such as `1011` or
+/// a 200 page that merely mentions 101), `Upgrade: websocket` and
+/// `Connection: Upgrade` must both be present (a server that does not confirm the
+/// upgrade is not a WebSocket peer), and exactly one `Sec-WebSocket-Accept` header
+/// must be present and equal the SHA-1 hash of `key`, proving the peer speaks
+/// WebSocket and is the one we addressed. Header names are case-insensitive and
+/// `Connection` may list the token among others; the reply is capped at 4 KiB.
+pub fn verify_ws_handshake(reply: &[u8], key: &str) -> Result<()> {
+    if reply.len() > 4096 || !reply.ends_with(b"\r\n\r\n") {
+        return Err("常驻语音服务握手回复不完整".into());
+    }
+    let text = std::str::from_utf8(reply).map_err(|_| "常驻语音服务握手回复不是 UTF-8")?;
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    let mut parts = status.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if version != "HTTP/1.1" || code != "101" {
+        return Err(format!("常驻语音服务握手失败: {status}").into());
+    }
+    let headers: Vec<(&str, &str)> = lines
+        .filter_map(|line| line.split_once(':').map(|(h, v)| (h.trim(), v.trim())))
+        .collect();
+    let values = |name: &str| headers.iter().filter(|(h, _)| h.eq_ignore_ascii_case(name)).map(|(_, v)| *v).collect::<Vec<_>>();
+    let upgrades = values("upgrade");
+    let connections = values("connection");
+    let accepts = values("sec-websocket-accept");
+    if !upgrades.iter().any(|v| v.eq_ignore_ascii_case("websocket")) {
+        return Err("常驻语音服务握手校验失败: 缺少 Upgrade: websocket".into());
+    }
+    if !connections
+        .iter()
+        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+    {
+        return Err("常驻语音服务握手校验失败: 缺少 Connection: Upgrade".into());
+    }
+    let want = expected_ws_accept(key);
+    match accepts.as_slice() {
+        [found] if *found == want => Ok(()),
+        [_] => Err(format!("常驻语音服务握手校验失败: Sec-WebSocket-Accept 不匹配（{}）", accepts[0]).into()),
+        [] => Err("常驻语音服务握手校验失败: 缺少 Sec-WebSocket-Accept".into()),
+        _ => Err("常驻语音服务握手校验失败: Sec-WebSocket-Accept 重复".into()),
+    }
 }
 
 fn normalized_server_lang(cfg: &voice::VoiceConfig) -> String {
@@ -151,8 +372,7 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
 
     let port = allocate_loopback_port()?;
     let lang = normalized_server_lang(cfg);
-    let log_file =
-        std::env::temp_dir().join(format!("lyon-voice-daemon-{}.log", std::process::id()));
+    let log = daemon_log()?;
 
     let mut cmd = Command::new(&bin);
     if lib.is_dir() {
@@ -189,11 +409,11 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
-    cmd.arg(format!("--port={port}"))
+    cmd.arg(format!("--address={LOOPBACK}"))
+        .arg(format!("--port={port}"))
         .arg(format!("--num-threads={threads}"))
         .arg("--num-work-threads=2")
-        .arg("--max-batch-size=2")
-        .arg(format!("--log-file={}", log_file.display()));
+        .arg("--max-batch-size=2");
 
     if spec.kind == "sensevoice" {
         let model_file =
@@ -222,9 +442,11 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
         }
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // The daemon never opens the log by pathname: the descriptor validated by
+    // `daemon_log` (type, owner, mode) is inherited as its stdout/stderr, so a
+    // path swapped after the checks is never written to, by anyone.
+    let (stdout, stderr) = log.sinks().map_err(|e| format!("无法复制日志描述符：{e}"))?;
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
     #[cfg(target_os = "linux")]
     {
@@ -257,6 +479,7 @@ fn spawn_ws_server(cfg: &voice::VoiceConfig) -> Result<ResidentServer> {
         started_at: Instant::now(),
         last_used: Instant::now(),
         requests_served: 0,
+        log,
     })
 }
 
@@ -378,7 +601,7 @@ pub fn warm_daemon_port(cfg: &voice::VoiceConfig) -> Option<(u16, String)> {
     let want_lang = normalized_server_lang(cfg);
     let mut guard = daemon_slot().lock().ok()?;
     let srv = guard.as_mut()?;
-    if srv.is_alive() && srv.model_id == want_model && srv.language == want_lang {
+    if srv.is_alive() && srv.log_intact() && srv.model_id == want_model && srv.language == want_lang {
         Some((srv.port, srv.model_id.clone()))
     } else {
         None
@@ -506,7 +729,7 @@ async fn read_ws_message(stream: &mut tokio::net::TcpStream) -> Result<String> {
             0x08 => break, // Close
             0x09 => {
                 // Ping -> reply Pong
-                let pong = encode_ws_client_frame(0x0A, &payload, [0x4c, 0x59, 0x4f, 0x4e]);
+                let pong = encode_ws_client_frame(0x0A, &payload, random_bytes::<4>().ok_or("系统随机源不可用")?);
                 let _ = stream.write_all(&pong).await;
                 continue;
             }
@@ -539,9 +762,10 @@ pub async fn transcribe_pcm_warm(
     .map_err(|_| "连接常驻语音服务超时")??;
     let _ = stream.set_nodelay(true);
 
-    // RFC-6455 HTTP/1.1 Upgrade handshake
+    // RFC-6455 HTTP/1.1 Upgrade handshake with a fresh nonce for this connection.
+    let nonce = ws_nonce().ok_or("系统随机源不可用")?;
     let req = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: bHlvbjAxMjM0NTY3ODkwMQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: {LOOPBACK}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {nonce}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
 
@@ -557,14 +781,7 @@ pub async fn transcribe_pcm_warm(
     .await
     .map_err(|_| "常驻语音服务握手超时")??;
 
-    let hdr_str = String::from_utf8_lossy(&resp_buf);
-    if !hdr_str.contains("101") {
-        return Err(format!(
-            "常驻语音服务握手失败: {}",
-            hdr_str.lines().next().unwrap_or("")
-        )
-        .into());
-    }
+    verify_ws_handshake(&resp_buf, &nonce)?;
 
     // Sherpa-ONNX offline websocket protocol: <i32 sample_rate><i32 num_bytes><f32 samples...>
     let num_bytes = (samples.len() * 4) as i32;
@@ -576,8 +793,8 @@ pub async fn transcribe_pcm_warm(
         payload.extend_from_slice(&f.to_le_bytes());
     }
 
-    let mask = [0x37, 0xFA, 0x21, 0x3D];
-    let frame = encode_ws_client_frame(0x02, &payload, mask);
+    // A fresh unpredictable mask for every client frame (RFC 6455 §5.3).
+    let frame = encode_ws_client_frame(0x02, &payload, random_bytes::<4>().ok_or("系统随机源不可用")?);
     stream.write_all(&frame).await?;
 
     let raw_reply = tokio::time::timeout(Duration::from_secs(15), read_ws_message(&mut stream))
@@ -585,7 +802,7 @@ pub async fn transcribe_pcm_warm(
         .map_err(|_| "常驻语音解码超时")??;
 
     // Gracefully signal completion to the server worker
-    let done = encode_ws_client_frame(0x01, b"Done", mask);
+    let done = encode_ws_client_frame(0x01, b"Done", random_bytes::<4>().ok_or("系统随机源不可用")?);
     let _ = stream.write_all(&done).await;
 
     if let Ok(mut guard) = daemon_slot().lock()
@@ -973,6 +1190,195 @@ pub fn speak_async(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An existing daemon log that is a regular file is forced to exactly 0600
+    /// (0644, 0755 and 0400 alike) through its open descriptor; a planted FIFO or
+    /// directory at the log path is refused, not written. Runs in a child process
+    /// with its own `LYON_VOICE_DIR` so the environment is never mutated in-process.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_log_is_regular_file_and_exactly_0600() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        if std::env::var_os("LYON_TEST_DAEMON_LOG_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-daemon-log-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice_daemon::tests::daemon_log_is_regular_file_and_exactly_0600", "--nocapture"])
+                .env("LYON_TEST_DAEMON_LOG_CHILD", "1")
+                .env("LYON_VOICE_DIR", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let path = daemon_log_path().expect("first open creates the log");
+        let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of(&path), 0o600, "created 0600");
+        for planted in [0o644u32, 0o755, 0o400, 0o666, 0o1600] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(planted)).unwrap();
+            let again = daemon_log_path().unwrap_or_else(|e| panic!("mode {planted:o}: {e}"));
+            assert_eq!(again, path);
+            assert_eq!(mode_of(&path), 0o600, "mode {planted:o} is forced back to exactly 0600");
+        }
+        std::fs::remove_file(&path).unwrap();
+        // A FIFO at the log path is refused without hanging (O_NONBLOCK) and never written.
+        let mut cmd = std::process::Command::new("mkfifo");
+        cmd.arg(&path);
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            let err = daemon_log_path().err().expect("a FIFO at the log path is refused");
+            assert!(err.to_string().contains("普通文件"), "{err}");
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_fifo(), "the FIFO is left alone");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // A directory at the log path is refused as well.
+        std::fs::create_dir(&path).unwrap();
+        let err = daemon_log_path().err().expect("a directory at the log path is refused");
+        assert!(err.to_string().contains("普通文件"), "{err}");
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    /// The validated append descriptor is kept: while it is held the log path
+    /// still names the checked inode, and a path swapped for another file (or a
+    /// symlink) is detected instead of being written through.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_log_identity_survives_while_held() {
+        use std::os::unix::fs::MetadataExt;
+        if std::env::var_os("LYON_TEST_DAEMON_LOG_ID_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-daemon-log-id-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice_daemon::tests::daemon_log_identity_survives_while_held", "--nocapture"])
+                .env("LYON_TEST_DAEMON_LOG_ID_CHILD", "1")
+                .env("LYON_VOICE_DIR", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let root = std::env::var_os("LYON_VOICE_DIR").map(PathBuf::from).expect("the child runs with its own voice dir");
+        let log = daemon_log().expect("first open creates the log");
+        assert!(log.verify_same_file().is_ok(), "a fresh log verifies");
+        let swapped = root.join("swapped.log");
+        std::fs::write(&swapped, b"other").unwrap();
+        std::fs::rename(&swapped, &log.path).unwrap();
+        let err = log.verify_same_file().err().expect("a swapped log path is refused");
+        assert!(err.to_string().contains("已被替换"), "{err}");
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "other", "the foreign file is never written");
+        std::fs::remove_file(&log.path).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        std::os::unix::fs::symlink(&victim, &log.path).unwrap();
+        assert!(log.verify_same_file().is_err(), "a symlink at the log path is refused");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        std::fs::remove_file(&log.path).unwrap();
+        // The held inode is gone: the stale handle now points at an unlinked file,
+        // so it must stop verifying even though the pathname exists again.
+        let held_ino = log.file.metadata().unwrap().ino();
+        let restored = daemon_log().expect("the path is free again");
+        assert!(restored.verify_same_file().is_ok());
+        assert_ne!(restored.file.metadata().unwrap().ino(), held_ino, "a new inode was created");
+        assert!(log.verify_same_file().is_err(), "the stale handle no longer matches the path");
+    }
+
+    /// The daemon inherits the validated descriptor as its stdout/stderr and never
+    /// opens the log by pathname: a child writing to those sinks lands in the inode
+    /// that passed the checks, and a path swapped after the spawn is never written
+    /// to, so no reopen race remains. Runs in a child process with its own
+    /// `LYON_VOICE_DIR` so the environment is never mutated in-process.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_writes_to_the_validated_inode_not_the_path() {
+        use std::os::unix::fs::MetadataExt;
+        if std::env::var_os("LYON_TEST_DAEMON_LOG_SINK_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-daemon-log-sink-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice_daemon::tests::daemon_writes_to_the_validated_inode_not_the_path", "--nocapture"])
+                .env("LYON_TEST_DAEMON_LOG_SINK_CHILD", "1")
+                .env("LYON_VOICE_DIR", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let root = std::env::var_os("LYON_VOICE_DIR").map(PathBuf::from).expect("the child runs with its own voice dir");
+        let log = daemon_log().expect("first open creates the log");
+        let validated_ino = log.file.metadata().unwrap().ino();
+        let (stdout, stderr) = log.sinks().expect("the descriptor is duplicated for the child");
+        // The swap happens after the descriptor is secured: a child reopening the
+        // path would write here, the inherited descriptor must not.
+        let swapped = root.join("swapped.log");
+        std::fs::write(&swapped, b"").unwrap();
+        std::fs::rename(&swapped, &log.path).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf out; printf err >&2"])
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .status()
+            .expect("the child runs");
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "", "the replacement file at the path is never written");
+        // The held descriptor still names the validated inode, and it received the
+        // child's bytes (its size grew, read through the descriptor, not the path).
+        let held = log.file.metadata().unwrap();
+        assert_eq!(held.ino(), validated_ino, "the held descriptor still names the validated inode");
+        assert!(held.len() >= 6, "the child's stdout and stderr landed in the validated inode: {} bytes", held.len());
+        assert!(log.verify_same_file().is_err(), "the swap is still detected for liveness");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A log owned by another user is refused by the append descriptor's own
+    /// check. Only root can create such a file, so the test is a no-op otherwise;
+    /// it runs in a child process with its own `LYON_VOICE_DIR` as above.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_log_append_refuses_a_foreign_owned_file() {
+        let uid = unsafe { libc::getuid() };
+        if uid != 0 {
+            return;
+        }
+        if std::env::var_os("LYON_TEST_DAEMON_LOG_FOREIGN_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("lyon-daemon-log-foreign-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice_daemon::tests::daemon_log_append_refuses_a_foreign_owned_file", "--nocapture"])
+                .env("LYON_TEST_DAEMON_LOG_FOREIGN_CHILD", "1")
+                .env("LYON_VOICE_DIR", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let log = daemon_log().expect("first open creates the log");
+        std::fs::remove_file(&log.path).unwrap();
+        // Owned by `nobody` (uid 65534 on Linux, -2 on macOS), 0600, so only the
+        // owner check on the append descriptor can tell it apart from ours.
+        let foreign_uid: libc::uid_t = 65534;
+        let path = std::ffi::CString::new(log.path.as_os_str().as_encoded_bytes()).unwrap();
+        std::fs::write(&log.path, b"foreign").unwrap();
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), foreign_uid, libc::gid_t::MAX) }, 0);
+        let err = daemon_log().err().expect("a foreign-owned log is refused");
+        assert!(err.to_string().contains("不属于当前用户"), "{err}");
+        assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "foreign", "never written");
+        // The same file, chowned back to us, is accepted again.
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), uid, libc::gid_t::MAX) }, 0);
+        assert!(daemon_log().is_ok(), "our own file is accepted again");
+        std::fs::remove_file(&log.path).unwrap();
+    }
 
     #[test]
     fn ws_frame_encoder_handles_small_and_medium_payloads() {

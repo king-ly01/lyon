@@ -974,7 +974,7 @@ impl Model {
         let mut effort_adapted = false;
         let mut request_usage = true;
         loop {
-            if api == Api::Chat && request_usage {
+            if matches!(api, Api::Chat | Api::Azure) && request_usage {
                 body["stream_options"] = json!({"include_usage": true});
             }
             if let Some(gate) = &self.provider { slots.push(gate.acquire_paced().await); }
@@ -1075,7 +1075,7 @@ impl Model {
             let error = HttpError::parse(status.as_u16(), error_type.as_deref(), &raw_err);
             // Some compatible gateways reject this optional Chat field. Retry only
             // an explicit field rejection, once, before any output was delivered.
-            if api == Api::Chat && request_usage && status.as_u16() == 400 {
+            if matches!(api, Api::Chat | Api::Azure) && request_usage && status.as_u16() == 400 {
                 let reason = error.message.as_deref().unwrap_or_default().to_ascii_lowercase();
                 if (reason.contains("stream_options") || reason.contains("include_usage"))
                     && ["unsupported", "not supported", "unknown parameter", "unrecognized"].iter().any(|s| reason.contains(s))
@@ -1250,9 +1250,15 @@ impl Model {
             }
             let value: Value = serde_json::from_slice(&buffer).map_err(|_| "invalid model JSON response")?;
             if api == Api::Responses {
+                decoder.cut = value["status"] == "incomplete"
+                    && value["incomplete_details"]["reason"] == "max_output_tokens";
                 decoder.completed(&value, tx).await?;
                 let usage = decoder.usage.unwrap_or_default();
-                return decoder.finish().map(|message| (message, usage));
+                let cut = decoder.cut;
+                return decoder.finish().map(|mut message| {
+                    if cut { truncate_reply(&mut message); }
+                    (message, usage)
+                });
             }
             if value.get("error").is_some_and(|v| !v.is_null()) {
                 return Err("model returned an error".into());
@@ -1260,14 +1266,19 @@ impl Model {
             let usage = Usage::from_value(&value["usage"]).unwrap_or_default();
             let choice =
                 value.get("choices").and_then(Value::as_array).and_then(|c| c.first()).ok_or("missing model choice")?;
-            valid_finish(choice.get("finish_reason"))?;
+            let reason = choice.get("finish_reason").filter(|v| !v.is_null());
             let mut message = choice.get("message").ok_or("missing assistant message")?.clone();
+            let cut = cut_finish(reason) && message["content"].as_str().is_some_and(|t| !t.trim().is_empty());
+            if !cut { valid_finish(reason)?; }
+            // The call arguments were cut off with the text: never executed.
+            if cut { truncate_reply(&mut message); }
             if api == Api::Chat && tools_advertised {
                 validate_chat_reply(&mut message, key)?;
             } else {
                 validate_message(&message, key)?;
             }
             decoder.progress(&message, true, tx).await?;
+            decoder.cut = cut;
             if let Some(obj) = message.as_object_mut() {
                 obj.remove("reasoning_content");
                 obj.remove("reasoning");
@@ -1453,6 +1464,23 @@ fn valid_finish(reason: Option<&Value>) -> Result<()> {
     }
 }
 
+/// Finish reasons that mean the output limit, not a refusal: the text already
+/// streamed is complete up to the cut and must not be thrown away.
+fn cut_finish(reason: Option<&Value>) -> bool {
+    matches!(reason.and_then(Value::as_str), Some("length" | "max_tokens" | "incomplete"))
+}
+
+/// A reply cut at the output limit keeps the text the user already saw and nothing
+/// else of the turn: a tool call whose arguments were cut off mid-stream is corrupt
+/// even when it parses, so it is dropped rather than executed, and the message
+/// says it was cut.
+fn truncate_reply(message: &mut Value) {
+    if let Some(obj) = message.as_object_mut() {
+        obj.remove("tool_calls");
+        obj.insert("lyon_truncated".into(), Value::Bool(true));
+    }
+}
+
 // Only Chat can round-trip a repaired call without invalidating a signed
 // provider envelope. Invalid arguments must never become an executable `{}`.
 fn validate_chat_reply(message: &mut Value, credential: Option<&str>) -> Result<()> {
@@ -1561,6 +1589,8 @@ struct Decoder<'a> {
     /// Whether any output went out for this response; until then a failure can be
     /// retried without repeating what the user already saw.
     emitted: bool,
+    /// The model stopped at its output limit; what it streamed is kept and reported.
+    cut: bool,
 }
 
 impl Decoder<'_> {
@@ -1711,12 +1741,26 @@ impl Decoder<'_> {
                 }
             }
             if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
-                valid_finish(Some(reason))?;
-                send_text(tx, &self.pending_text).await?;
-                self.pending_text.clear();
-                self.finished = true;
+                self.finish_reason(reason, tx).await?;
             }
         }
+        Ok(())
+    }
+
+    /// A finish at the output limit keeps the streamed text; anything else that is
+    /// not a clean stop is still refused. The text is all that is kept: a call whose
+    /// arguments were still streaming when the limit hit is dropped, never executed.
+    async fn finish_reason(&mut self, reason: &Value, tx: &Sender<Event>) -> Result<()> {
+        if valid_finish(Some(reason)).is_err() {
+            if !cut_finish(Some(reason)) || self.content.trim().is_empty() {
+                return valid_finish(Some(reason));
+            }
+            self.cut = true;
+            self.calls.clear();
+        }
+        send_text(tx, &self.pending_text).await?;
+        self.pending_text.clear();
+        self.finished = true;
         Ok(())
     }
 
@@ -1738,6 +1782,7 @@ impl Decoder<'_> {
     fn finish(self) -> Result<Value> {
         if self.truncated() { return Err("truncated model stream".into()); }
         let mut message = json!({"role":"assistant", "content":self.content});
+        if self.cut { truncate_reply(&mut message); }
         if !self.calls.is_empty() {
             if self.api == Api::Chat && self.calls.keys().copied().ne(0..self.calls.len()) {
                 return Err("missing streamed tool call".into());
@@ -2501,7 +2546,7 @@ mod tests {
             ("200 OK", "{}"),
             (
                 "200 OK",
-                "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}",
+                "{\"choices\":[{\"finish_reason\":\"content_filter\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}",
             ),
         ] {
             let (base, request, handle) =

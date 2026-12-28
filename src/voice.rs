@@ -19,6 +19,8 @@ use std::{
 };
 
 mod segments;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use segments::{PAUSE_COMMIT_MS, PREVIEW_INTERVAL_MS};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 
@@ -27,8 +29,6 @@ pub(crate) fn clamp_vad_ms(ms: u32) -> u32 { ms.clamp(600, 15_000) }
 const CHANNELS: u16 = 1;
 const BITS_PER_SAMPLE: u16 = 16;
 const MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
-const DEFAULT_STT_FALLBACKS: &[&str] =
-    &["gpt-4o-transcribe", "whisper-large-v3-turbo", "whisper-1"];
 
 pub const VOICE_MODELS_TAG: &str = "voice-models-v1";
 pub const VOICE_GITHUB_REPO: &str = "king-ly01/lyon";
@@ -42,34 +42,75 @@ pub struct NativeModelSpec {
     pub archive_name: &'static str,
     pub extracted_dir: &'static str,
     pub kind: &'static str, // "sensevoice" | "whisper"
+    /// Pinned SHA-256 of the published archive; installers refuse anything else.
+    pub sha256: &'static str,
 }
 
+/// The one built-in model Lyon ships with. There is no second model to pick.
+pub const BUILTIN_MODEL_ID: &str = "sensevoice-small";
 pub const NATIVE_MODELS: &[NativeModelSpec] = &[
     NativeModelSpec {
-        id: "sensevoice-small",
-        label: "SenseVoice-Small-INT8（默认原生小模型 · 中/英/日/韩/粤 + 中英混说 + 70ms 极速）",
+        id: BUILTIN_MODEL_ID,
+        label: "SenseVoice-Small-INT8（内置离线模型 · 中/英/日/韩/粤 + 中英混说 + 70ms 极速）",
         size_mb: 156,
         archive_name: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
         extracted_dir: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
         kind: "sensevoice",
-    },
-    NativeModelSpec {
-        id: "whisper-base",
-        label: "Whisper-Base-INT8（99+ 全球多国语言轻量离线模型）",
-        size_mb: 198,
-        archive_name: "sherpa-onnx-whisper-base.tar.bz2",
-        extracted_dir: "sherpa-onnx-whisper-base",
-        kind: "whisper",
-    },
-    NativeModelSpec {
-        id: "whisper-turbo",
-        label: "Whisper-Large-V3-Turbo-INT8（99+ 全球多国语言旗舰离线模型）",
-        size_mb: 538,
-        archive_name: "sherpa-onnx-whisper-turbo.tar.bz2",
-        extracted_dir: "sherpa-onnx-whisper-turbo",
-        kind: "whisper",
+        sha256: SENSEVOICE_SHA256,
     },
 ];
+
+/// SHA-256 of `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`
+/// as published under github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
+/// (pinned by the installers; the same constant is inlined in install.sh / install.ps1).
+pub const SENSEVOICE_SHA256: &str =
+    "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e";
+
+/// SHA-256 digests of the pinned `sherpa-onnx-v2.0.4` runtime archives per host,
+/// as published by github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4 (the release
+/// API exposes each asset's `digest`; the same digests are inlined in install.sh /
+/// install.ps1 and are re-checked by `voice_v3_runtime_digests_match_release`).
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+pub const SHERPA_RUNTIME_SHA256_LINUX_X64: &str =
+    "cfcec5d93bf52bd3d4653fe766a6cf6018ca2986563a4245617b9353c1eb1327";
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub const SHERPA_RUNTIME_SHA256_LINUX_AARCH64: &str =
+    "e17a7c8a8871863f7d6ea5521d33b1ac9700dbf5ee131772834fbe17a1eced4e";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2: &str =
+    "45b7e718e7cc33421b1f19351578b8fbe74badc7672e58eb1f61314254c93a0d";
+#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64")), allow(dead_code))]
+pub const SHERPA_RUNTIME_SHA256_WINDOWS_X64: &str =
+    "ea2b0073475b8d410564e7ba42d56cfa5b64d2c023316335ca8515070ce2f9de";
+
+/// SHA-256 of the runtime archive for the host this binary runs on.
+pub fn runtime_sha256_for_host() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        SHERPA_RUNTIME_SHA256_LINUX_X64
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        SHERPA_RUNTIME_SHA256_LINUX_AARCH64
+    }
+    #[cfg(target_os = "macos")]
+    {
+        SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        SHERPA_RUNTIME_SHA256_WINDOWS_X64
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        target_os = "macos",
+        all(target_os = "windows", target_arch = "x86_64"),
+    )))]
+    {
+        ""
+    }
+}
 
 pub fn find_native_spec(id: &str) -> Option<&'static NativeModelSpec> {
     NATIVE_MODELS
@@ -78,6 +119,76 @@ pub fn find_native_spec(id: &str) -> Option<&'static NativeModelSpec> {
 }
 
 pub fn voice_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LYON_VOICE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir.trim());
+    }
+    voice_data_dir_default()
+}
+
+/// Whether `dir` is the predictable per-user fallback below the temp dir (no
+/// `LYON_VOICE_DIR` override and no home configuration), the only data root
+/// another local user could try to pre-create.
+fn is_temp_fallback_dir(dir: &Path) -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    let configured = set("LYON_VOICE_DIR") || set("XDG_DATA_HOME") || home_dir().is_some() || (cfg!(windows) && set("LOCALAPPDATA"));
+    !configured && temp_parent_of(dir).is_some()
+}
+
+/// The user's home directory, or `None` when no home is configured. An empty
+/// `HOME`/`USERPROFILE` is "no home", exactly like `install.sh`'s `-n "${HOME:-}"`
+/// test: a blank value must not turn into a working-directory-relative voice root
+/// (`.local/share/lyon/voice` below the cwd) that skips the ownership checks the
+/// per-user temp fallback goes through.
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.to_string_lossy().trim().is_empty())
+}
+
+/// The data root for runtime/model discovery and installation, refusing an
+/// untrusted fallback before anything below it is looked up or written: a
+/// pre-existing `/tmp/lyon-voice-<user>` must be a real directory (not a link)
+/// owned by us, exactly 0700, with a temp dir that passes `fallback_parent_safe`.
+/// A missing fallback root is fine for lookups (nothing is found) and is created
+/// privately by `private_dir` on installation; explicit `LYON_VOICE_DIR` and
+/// home-based roots are the user's own configuration and are not re-validated.
+pub(crate) fn voice_data_dir_checked() -> Result<PathBuf> {
+    let dir = voice_data_dir();
+    if !is_temp_fallback_dir(&dir) {
+        return Ok(dir);
+    }
+    fallback_parent_safe(&std::env::temp_dir())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                let uid = unsafe { libc::getuid() };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!("{} 不是当前用户的真实目录，拒绝使用", dir.display()).into());
+                }
+                if meta.uid() != uid {
+                    return Err(format!("{} 不属于当前用户，拒绝使用", dir.display()).into());
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                if mode & 0o077 != 0 {
+                    return Err(format!("{} 允许其他用户访问 (mode {mode:o})，拒绝使用", dir.display()).into());
+                }
+                if mode != 0o700 {
+                    return Err(format!("{} 权限不是 0700 (mode {mode:o})，拒绝使用", dir.display()).into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{} 不可用：{e}", dir.display()).into()),
+        }
+    }
+    Ok(dir)
+}
+
+/// The platform default data dir (no `LYON_VOICE_DIR` override).
+fn voice_data_dir_default() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA")
@@ -91,14 +202,198 @@ pub fn voice_data_dir() -> PathBuf {
     {
         return PathBuf::from(xdg).join("lyon").join("voice");
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = home_dir() {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
             .join("lyon")
             .join("voice");
     }
-    std::env::temp_dir().join("lyon-voice")
+    // No home configuration at all (stripped service accounts, `env -i`): a shared,
+    // predictable `/tmp/lyon-voice` would let another local user pre-create or read
+    // the model/runtime/log tree. Use a per-user directory below the temp dir that
+    // `private_dir` only accepts when it is owned by us, not a link and 0700, and
+    // only when the temp dir itself passes `fallback_parent_safe`.
+    let user = std::env::var_os("USER")
+        .or_else(|| std::env::var_os("USERNAME"))
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            { unsafe { libc::getuid() }.to_string() }
+            #[cfg(not(unix))]
+            { "user".to_owned() }
+        });
+    let safe: String = user.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    std::env::temp_dir().join(format!("lyon-voice-{safe}"))
+}
+
+/// A directory that holds a per-user fallback data dir (anything directly below
+/// the temp dir) is only accepted when it is a real directory owned by us or
+/// root, and not writable by group/other unless it carries the sticky bit (the
+/// classic root-owned 1777 `/tmp`, where the sticky bit stops other users from
+/// renaming or replacing our child), so nobody can swap or pre-create the fallback
+/// tree. Fails closed on any doubt.
+pub(crate) fn fallback_parent_safe(parent: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(parent).map_err(|e| format!("{} 不可用：{e}", parent.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} 不是目录，拒绝作为临时目录", parent.display()).into());
+        }
+        let uid = unsafe { libc::getuid() };
+        let mode = meta.permissions().mode();
+        let sticky = mode & 0o1000 != 0;
+        // Ubuntu User Private Groups: a 0775 dir whose group is the owner's own
+        // private group grants nothing to anyone else, so the group write bit is
+        // ignored. World-write, or group-write by any other group (a shared one,
+        // or the owner's primary group when other accounts are members too),
+        // still needs sticky.
+        let group_write_harmless = meta.uid() == uid && gid_is_exclusively_ours(meta.gid());
+        let writable_by_others = mode & 0o002 != 0 || (mode & 0o020 != 0 && !group_write_harmless);
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(format!("{} 不属于当前用户或 root，拒绝使用", parent.display()).into());
+        }
+        if writable_by_others && !sticky {
+            return Err(format!("{} 允许其他用户写入且无粘滞位保护，拒绝使用 (mode {:o})", parent.display(), mode & 0o7777).into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
+    Ok(())
+}
+
+/// The temp dir itself when `dir` is equal to or nested anywhere below it, else
+/// `None`. Every level below the temp dir (the fallback voice dir and its
+/// `daemon/` child alike) re-validates the temp root, so nesting cannot bypass
+/// `fallback_parent_safe`.
+pub(crate) fn temp_parent_of(dir: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    (dir != temp && dir.starts_with(&temp)).then_some(temp)
+}
+
+/// Whether `gid` is a group only the calling user belongs to: it is one of the
+/// user's own groups (primary or supplementary) and no other account holds it as
+/// its primary group or lists it among `/etc/group`'s members. Only then does a
+/// group-write bit on a directory owned by us grant nothing to anyone else; a
+/// shared group (`users`, `staff`, a project group) keeps needing the sticky bit.
+/// Unknown groups and unreadable databases fail closed (`false`).
+#[cfg(unix)]
+fn gid_is_exclusively_ours(gid: u32) -> bool {
+    let uid = unsafe { libc::getuid() };
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return false;
+    }
+    let mut mine: Vec<libc::gid_t> = vec![unsafe { libc::getgid() }; count as usize + 1];
+    let got = unsafe { libc::getgroups(count, mine.as_mut_ptr().add(1)) };
+    if got < 0 {
+        return false;
+    }
+    mine.truncate(got as usize + 1);
+    if !mine.contains(&gid) {
+        return false;
+    }
+    // The group is shared when another account's primary gid is this group, or
+    // `/etc/group` lists any member other than ourselves. Unreadable or absent
+    // databases and unknown groups fail closed.
+    let (Some(passwd), Some(group)) = (
+        std::fs::read_to_string("/etc/passwd").ok(),
+        std::fs::read_to_string("/etc/group").ok(),
+    ) else {
+        return false;
+    };
+    group_exclusive_to(uid, gid, &passwd, &group)
+}
+
+/// The database part of `gid_is_exclusively_ours`: `gid` is exclusive when the
+/// group exists in the group database, no other account's primary gid is `gid`,
+/// our account name is known from the passwd file, and the group's member list
+/// holds nobody but us. A gid with no `/etc/group` entry is unknown, not
+/// exclusive: nothing says who else may be granted it, so it fails closed.
+#[cfg(unix)]
+fn group_exclusive_to(uid: u32, gid: u32, passwd: &str, group: &str) -> bool {
+    fn field(line: &str, index: usize) -> Option<&str> {
+        line.split(':').nth(index).map(str::trim)
+    }
+    fn num(line: &str, index: usize) -> Option<u32> {
+        field(line, index).and_then(|s| s.parse().ok())
+    }
+    let Some(entry) = group.lines().find(|line| num(line, 2) == Some(gid) && !field(line, 0).is_some_and(str::is_empty)) else {
+        return false;
+    };
+    let other_primary = passwd.lines().any(|line| {
+        matches!((num(line, 2), num(line, 3)), (Some(u), Some(g)) if g == gid && u != uid)
+    });
+    if other_primary {
+        return false;
+    }
+    // Our own account name comes from the passwd database (uid → name), so the
+    // decision does not depend on `$USER`, which a stripped environment lacks.
+    let Some(me) = passwd
+        .lines()
+        .find(|line| num(line, 2) == Some(uid))
+        .and_then(|line| field(line, 0))
+    else {
+        return false;
+    };
+    // Duplicate entries for one gid are contradictory data: fail closed rather
+    // than trust whichever line happens to be read first.
+    let mut entries = group.lines().filter(|line| num(line, 2) == Some(gid));
+    entries.next();
+    if entries.next().is_some() {
+        return false;
+    }
+    !field(entry, 3).is_some_and(|members| members.split(',').filter(|m| !m.is_empty()).any(|m| m != me))
+}
+
+/// Ensures `dir` exists as a real directory owned by the current user with mode
+/// 0700 (unix), following no symlink on the final component. `Err` when the path
+/// is a link, owned by someone else, not a directory, or its mode cannot be made
+/// private; callers must then refuse to store anything there.
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        let missing = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{} 是符号链接，拒绝使用", dir.display()).into());
+                }
+                !meta.is_dir()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e.into()),
+        };
+        if missing {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?;
+        }
+        // Check and tighten through a descriptor opened with O_NOFOLLOW so a
+        // swapped-in link between the check and the chmod is not followed.
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)?;
+        let meta = fd.metadata()?;
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(format!("{} 不属于当前用户", dir.display()).into());
+        }
+        if let Some(temp) = temp_parent_of(dir) {
+            fallback_parent_safe(&temp)?;
+        }
+        if meta.permissions().mode() & 0o7777 != 0o700 {
+            fd.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(Into::into)
+    }
 }
 
 /// Curated multilingual presets shown in `/voice lang` (plus any valid ISO-639-1 code).
@@ -157,11 +452,13 @@ pub struct VoiceConfig {
     pub polish: bool,
     /// False (default) = insert into prompt box for review; True = send immediately after recognition.
     pub autosend: bool,
-    /// Local fallback engine: "auto" | "native" | "whisper-cli" | "http".
+    /// Local engine selector: "auto" | "native" | "sherpa-onnx". Legacy values
+    /// "whisper-cli" and "http" are tolerated in saved configs but never route
+    /// anywhere: microphone audio only ever reaches the bundled native runtime.
     pub local_engine: String,
-    /// Optional local model file/dir path (e.g. ggml-small-q5_1.bin).
+    /// Legacy ggml model path; ignored (kept so older configs still parse).
     pub local_model_path: String,
-    /// Optional local HTTP STT URL.
+    /// Legacy local HTTP STT URL; ignored — no audio is ever sent to it.
     pub local_http_url: String,
     /// Preferred native compact offline model id (`sensevoice-small` | `whisper-base` | `whisper-turbo`).
     pub native_model: String,
@@ -178,23 +475,23 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
-            source: String::new(),
-            backend: "auto".into(),
+            source: "local".into(),
+            backend: "local".into(),
             external_profile: String::new(),
             base_url: String::new(),
             api_key: String::new(),
-            model: "gpt-4o-transcribe".into(),
+            model: String::new(),
             language: "auto".into(),
             translate_to: String::new(),
             vad_auto_stop: true,
             vad_silence_ms: 3200,
             max_duration_secs: 60,
-            polish: false,
+            polish: true,
             autosend: false,
             local_engine: "auto".into(),
             local_model_path: String::new(),
             local_http_url: String::new(),
-            native_model: "sensevoice-small".into(),
+            native_model: BUILTIN_MODEL_ID.into(),
             live_mode: false,
             speak_replies: false,
             reflex_enabled: true,
@@ -217,29 +514,34 @@ pub fn glossary_path() -> Option<PathBuf> {
 
 impl VoiceConfig {
     pub fn load() -> Self {
-        let mut cfg = config_path()
+        let stored = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<VoiceConfig>(&s).ok())
-            .unwrap_or_default();
+            .and_then(|s| serde_json::from_str::<VoiceConfig>(&s).ok());
+        let mut cfg = stored.clone().unwrap_or_default();
+        if cfg.normalize_legacy() {
+            let _ = cfg.save();
+        }
         if let Ok(v) = std::env::var("LYON_VOICE_BACKEND")
             && !v.trim().is_empty()
         {
-            cfg.backend = v.trim().to_ascii_lowercase();
+            // The built-in model is the only engine; the legacy switch is read so
+            // old scripts keep working but can no longer route elsewhere.
+            let _ = v;
         }
         if let Ok(v) = std::env::var("LYON_VOICE_URL")
             && !v.trim().is_empty()
         {
-            cfg.base_url = v.trim().to_owned();
+            let _ = v;
         }
         if let Ok(v) = std::env::var("LYON_VOICE_KEY")
             && !v.trim().is_empty()
         {
-            cfg.api_key = v.trim().to_owned();
+            let _ = v;
         }
         if let Ok(v) = std::env::var("LYON_VOICE_MODEL")
             && !v.trim().is_empty()
         {
-            cfg.model = v.trim().to_owned();
+            let _ = v;
         }
         if let Ok(v) = std::env::var("LYON_VOICE_LANG")
             && !v.trim().is_empty()
@@ -247,6 +549,44 @@ impl VoiceConfig {
             cfg.language = normalize_language(&v);
         }
         cfg
+    }
+
+    /// Brings a stored config in line with the single built-in model: every
+    /// `whisper-*` id, an external STT source and any stale endpoint become
+    /// `local` + `sensevoice-small`. Returns whether anything changed.
+    pub fn normalize_legacy(&mut self) -> bool {
+        let mut changed = false;
+        if find_native_spec(&self.native_model).is_none_or(|spec| spec.id != BUILTIN_MODEL_ID) {
+            self.native_model = BUILTIN_MODEL_ID.to_owned();
+            changed = true;
+        }
+        if !self.source.eq_ignore_ascii_case("local") {
+            self.source = "local".into();
+            changed = true;
+        }
+        if !self.backend.is_empty() && !self.backend.eq_ignore_ascii_case("local") {
+            self.backend = "local".into();
+            changed = true;
+        }
+        if !self.external_profile.is_empty() || !self.base_url.is_empty() || !self.api_key.is_empty() {
+            self.external_profile.clear();
+            self.base_url.clear();
+            self.api_key.clear();
+            changed = true;
+        }
+        // The legacy HTTP STT and whisper-cli engines are gone: a saved engine or
+        // model path naming them would otherwise lock recording out forever, even
+        // with the native runtime and model installed. Both become the default
+        // `auto` + built-in model.
+        if !matches!(self.local_engine.trim().to_ascii_lowercase().as_str(), "auto" | "native" | "sherpa-onnx" | "") {
+            self.local_engine = "auto".into();
+            changed = true;
+        }
+        if !self.local_model_path.trim().is_empty() {
+            self.local_model_path.clear();
+            changed = true;
+        }
+        changed
     }
 
     pub fn save(&self) -> Result<()> {
@@ -277,13 +617,11 @@ impl VoiceConfig {
     /// Never silently leaks audio to the active chat LLM endpoint!
     #[allow(dead_code)]
     pub fn external_configured(&self) -> bool {
-        !self.base_url.trim().is_empty()
-            || (self.source.eq_ignore_ascii_case("external")
-                && !self.external_profile.trim().is_empty())
+        false
     }
 
     pub fn needs_initial_setup(&self) -> bool {
-        self.source.trim().is_empty() && self.base_url.trim().is_empty()
+        false
     }
 
     pub fn resolved_api_key(&self) -> Option<String> {
@@ -350,61 +688,25 @@ pub(crate) fn voice_external_route_available(cfg: &VoiceConfig) -> bool {
 
 /// Strictly resolves an external voice route spec to the model that will be
 /// used, with its credential, without consulting the chat default or last
-/// profile as fallbacks.
+/// profile as fallbacks. Production V3 never routes to an external STT model;
+/// the terminal contract tests use it to prove a saved route stays unresolved.
+#[cfg(test)]
 pub(crate) fn voice_resolve_external_route(spec: &str) -> std::result::Result<Model, String> {
     resolve_external_profile(spec, false)
 }
 
-/// Whether the configured local speech-to-text route can run capture:
-/// native sherpa assets, an explicit local HTTP STT endpoint, or a configured
-/// whisper-cli model file, matching [`try_local_stt`]'s routing.
-fn executable_in_path(bin: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let names = if cfg!(windows) {
-        vec![bin.to_owned(), format!("{bin}.exe")]
-    } else {
-        vec![bin.to_owned()]
-    };
-    std::env::split_paths(&path).any(|dir| {
-        names.iter().any(|name| {
-            let candidate = dir.join(name);
-            let Ok(meta) = std::fs::metadata(&candidate) else {
-                return false;
-            };
-            if !meta.is_file() {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return false;
-                }
-            }
-            true
-        })
-    })
-}
-
+/// Whether the configured local speech-to-text route can run capture. Only the
+/// bundled native sherpa-onnx runtime counts: the legacy HTTP and whisper-cli
+/// routes no longer exist, so a config naming them is simply not ready.
 pub(crate) fn voice_local_capture_ready(cfg: &VoiceConfig) -> bool {
     let engine = cfg.local_engine.trim().to_ascii_lowercase();
     let native = || {
         sherpa_bin_path().is_some()
             && native_model_dir(preferred_native_model_id(cfg)).is_some()
     };
-    let http = || external_url(&cfg.local_http_url).is_some();
-    let whisper_cli = || {
-        !cfg.local_model_path.trim().is_empty()
-            && Path::new(cfg.local_model_path.trim()).is_file()
-            && executable_in_path("whisper-cli")
-    };
     match engine.as_str() {
         "native" | "sherpa-onnx" => native(),
-        "http" => http(),
-        "whisper-cli" => whisper_cli(),
-        "auto" => native() || http() || whisper_cli(),
+        "auto" => native(),
         _ => false,
     }
 }
@@ -657,6 +959,75 @@ pub fn condition_audio(mut samples: Vec<i16>, sample_rate: u32) -> Result<(Vec<i
     ))
 }
 
+/// The format chunk of a RIFF/WAVE file, found by walking the chunks.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WavFormat {
+    pub format: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    /// Byte range of the `data` chunk's payload within the file.
+    pub data: std::ops::Range<usize>,
+}
+
+/// Walks the chunks of a RIFF/WAVE file: `fmt ` and `data` wherever they sit, each
+/// size bounded by the file, and every odd-sized chunk padded to an even offset as
+/// the format requires. A fixed 44-byte header layout is only one of the legal ones,
+/// so a `LIST` or `INFO` chunk ahead of `fmt ` is read correctly instead of as samples.
+pub fn wav_format(bytes: &[u8]) -> Option<WavFormat> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    let u32_at =
+        |at: usize| Some(u32::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?, *bytes.get(at + 2)?, *bytes.get(at + 3)?]));
+    bytes.get(..12)?;
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    // The RIFF size can be stale (streamed writers); the chunks themselves are what count.
+    let end = bytes.len();
+    let mut pos = 12;
+    let mut fmt: Option<WavFormat> = None;
+    while pos + 8 <= end {
+        let id = &bytes[pos..pos + 4];
+        let size = u32_at(pos + 4)? as usize;
+        let body = pos + 8;
+        let stop = body.checked_add(size).filter(|stop| *stop <= end)?;
+        let padded = body.checked_add(size + (size & 1))?;
+        if id == b"fmt " {
+            if size < 16 {
+                return None;
+            }
+            fmt = Some(WavFormat {
+                format: u16_at(body)?,
+                channels: u16_at(body + 2)?,
+                sample_rate: u32_at(body + 4)?,
+                bits_per_sample: u16_at(body + 14)?,
+                data: 0..0,
+            });
+        } else if id == b"data" {
+            let fmt = fmt?;
+            return Some(WavFormat { data: body..stop, ..fmt });
+        }
+        pos = padded;
+    }
+    None
+}
+
+/// The 16-bit mono PCM samples of a WAV file and their sample rate; anything but
+/// uncompressed mono 16-bit (float, stereo, 8-bit, a truncated `data` chunk) is `None`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn pcm16_mono(bytes: &[u8]) -> Option<(Vec<i16>, u32)> {
+    let fmt = wav_format(bytes)?;
+    if fmt.format != 1 || fmt.channels != 1 || fmt.bits_per_sample != 16 || fmt.sample_rate == 0 {
+        return None;
+    }
+    let slice = bytes.get(fmt.data)?;
+    let samples = slice
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Some((samples, fmt.sample_rate))
+}
+
 /// Encodes 16-bit mono PCM samples into a standard 44-byte RIFF/WAVE payload.
 pub fn encode_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -819,11 +1190,9 @@ pub fn build_stt_prompt(workspace: Option<&Path>, cfg: &VoiceConfig) -> String {
 // ============================================================================
 
 pub struct LiveRecorder {
-    preview: Mutex<segments::PreviewCursor>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     vad_done: Arc<AtomicBool>,
-    speech_detected: Arc<AtomicBool>,
     level_milli: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU32>,
     samples: Arc<Mutex<Vec<i16>>>,
@@ -837,7 +1206,6 @@ impl LiveRecorder {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let vad_done = Arc::new(AtomicBool::new(false));
-        let speech_detected = Arc::new(AtomicBool::new(false));
         let level_milli = Arc::new(AtomicU32::new(0));
         let elapsed_ms = Arc::new(AtomicU32::new(0));
         let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
@@ -855,7 +1223,6 @@ impl LiveRecorder {
         let s_stop = stop_flag.clone();
         let s_cancel = cancel_flag.clone();
         let s_vad = vad_done.clone();
-        let s_speech = speech_detected.clone();
         let s_level = level_milli.clone();
         let s_elapsed = elapsed_ms.clone();
         let s_buf = samples.clone();
@@ -870,7 +1237,6 @@ impl LiveRecorder {
                     s_stop,
                     s_cancel,
                     s_vad,
-                    s_speech,
                     s_level,
                     s_elapsed,
                     s_buf,
@@ -885,11 +1251,9 @@ impl LiveRecorder {
             })?;
 
         Ok(Self {
-            preview: Mutex::default(),
             stop_flag,
             cancel_flag,
             vad_done,
-            speech_detected,
             level_milli,
             elapsed_ms,
             samples,
@@ -911,17 +1275,21 @@ impl LiveRecorder {
         self.vad_done.load(Ordering::Relaxed)
     }
 
-    pub fn has_speech(&self) -> bool {
-        self.speech_detected.load(Ordering::Relaxed)
-    }
-
-    /// Copies complete frames only once per new speech interval, without draining the recording.
-    pub fn snapshot_pcm(&self, max_samples: usize) -> Vec<i16> {
-        let Ok(guard) = self.samples.lock() else {
-            return Vec::new();
-        };
-        let Ok(mut cursor) = self.preview.lock() else { return Vec::new(); };
-        cursor.next(&guard, max_samples).unwrap_or_default().to_vec()
+    /// The samples from absolute offset `start` (the committed cursor) to the
+    /// end of the capture, whole 20 ms frames only. The slice always begins
+    /// exactly at `start`, so a `ClauseCommitter` fed it can index the slice
+    /// with the offsets it reports and its frame history stays contiguous. The
+    /// uncommitted tail is bounded in practice by `MAX_CLAUSE_MS` (9 s), not by
+    /// a shorter window that would make the tail invisible. Returns the
+    /// absolute start and the slice; `None` when nothing new has arrived.
+    pub fn snapshot_pcm_from(&self, start: usize, _max: usize) -> Option<(usize, Vec<i16>)> {
+        let frame = SAMPLE_RATE as usize / 50;
+        let guard = self.samples.lock().ok()?;
+        let end = guard.len() / frame * frame;
+        if end <= start {
+            return None;
+        }
+        Some((start, guard[start..end].to_vec()))
     }
 
     pub fn backend(&self) -> &str {
@@ -1626,8 +1994,7 @@ exit 1
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
-        speech_detected: Arc<AtomicBool>,
-        level_milli: Arc<AtomicU32>,
+            level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
         vad_auto: bool,
@@ -1693,9 +2060,6 @@ exit 1
                         leftover = Some(buf[idx]);
                     }
                     let (rms, trigger) = vad.push(&chunk);
-                    if vad.heard_speech {
-                        speech_detected.store(true, Ordering::Relaxed);
-                    }
                     level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
                     if !cancel_flag.load(Ordering::Relaxed)
                         && let Ok(mut guard) = samples.lock()
@@ -1801,8 +2165,7 @@ mod platform_capture {
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         vad_done: Arc<AtomicBool>,
-        speech_detected: Arc<AtomicBool>,
-        level_milli: Arc<AtomicU32>,
+            level_milli: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU32>,
         samples: Arc<Mutex<Vec<i16>>>,
         vad_auto: bool,
@@ -1892,9 +2255,6 @@ mod platform_capture {
                         chunk.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
                     let (rms, trigger) = vad.push(&chunk);
-                    if vad.heard_speech {
-                        speech_detected.store(true, Ordering::Relaxed);
-                    }
                     level_milli.store((rms * 1000.0).min(1000.0) as u32, Ordering::Relaxed);
                     if !cancel_flag.load(Ordering::Relaxed)
                         && let Ok(mut guard) = samples.lock()
@@ -1944,6 +2304,10 @@ pub struct TranscriptionResult {
     pub audio_ms: u32,
     pub stt_ms: u32,
     pub polished: bool,
+    /// Diagnostic about speech that could not be recognized (`〔有 N 句未能识别〕`),
+    /// kept apart from `text` so that it is shown but never submitted or spoken
+    /// as if it were dictation. `None` when everything was recognized.
+    pub notice: Option<String>,
 }
 
 /// Filters common Whisper silence hallucinations and degenerate repetition loops across languages.
@@ -2010,92 +2374,6 @@ pub fn filter_hallucination(raw: &str) -> Option<String> {
     Some(text.to_owned())
 }
 
-/// Pure-Rust zero-dependency `multipart/form-data` encoder for `/v1/audio/transcriptions`.
-pub fn build_multipart_audio(
-    boundary: &str,
-    model: &str,
-    filename: &str,
-    mime: &str,
-    audio_bytes: &[u8],
-    language: Option<&str>,
-    prompt: &str,
-    response_format: &str,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(audio_bytes.len() + 1024);
-    let mut push_field = |name: &str, val: &str| {
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(
-            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes(),
-        );
-    };
-    push_field("model", model);
-    push_field("temperature", "0");
-    if !response_format.is_empty() {
-        push_field("response_format", response_format);
-    }
-    if let Some(lang) = language
-        && !lang.is_empty()
-    {
-        push_field("language", lang);
-    }
-    if !prompt.is_empty() {
-        push_field("prompt", prompt);
-    }
-    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(
-        format!(
-            "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(audio_bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn parse_transcription_response(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let text = val["text"].as_str().unwrap_or_default().trim().to_owned();
-        let lang = val["language"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if !text.is_empty() {
-            return Some((text, lang));
-        }
-    }
-    Some((trimmed.to_owned(), String::new()))
-}
-
 fn detect_audio_mime(path: &Path) -> (&'static str, &'static str) {
     match path
         .extension()
@@ -2130,206 +2408,15 @@ pub fn load_audio_file(path: &Path) -> Result<(Vec<u8>, &'static str, &'static s
     if data.is_empty() {
         return Err("音频文件为空。".into());
     }
-    // Estimate WAV duration if RIFF/WAVE header present
-    let est_ms = if data.len() > 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
-        let byte_rate = u32::from_le_bytes([data[28], data[29], data[30], data[31]]).max(1);
-        let payload = (data.len() - 44) as u64;
-        ((payload * 1000) / u64::from(byte_rate)) as u32
-    } else {
-        0
+    // Estimate WAV duration from the format and data chunks, wherever they sit.
+    let est_ms = match wav_format(&data) {
+        Some(fmt) => {
+            let byte_rate = u64::from(fmt.sample_rate) * u64::from(fmt.channels.max(1)) * u64::from(fmt.bits_per_sample / 8).max(1);
+            ((fmt.data.len() as u64 * 1000) / byte_rate) as u32
+        }
+        None => 0,
     };
     Ok((data, fname, mime, est_ms))
-}
-
-async fn try_openai_stt(
-    client: &reqwest::Client,
-    endpoint_url: &str,
-    api_key: Option<&str>,
-    models: &[String],
-    filename: &str,
-    mime: &str,
-    audio_bytes: &[u8],
-    language: Option<&str>,
-    prompt: &str,
-) -> Result<(String, String, String)> {
-    let mut last_err = String::new();
-    for model_id in models {
-        let boundary = format!(
-            "----LyonVoice{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(42)
-        );
-        // gpt-4o-transcribe prefers `json`, whisper-* supports `verbose_json` (returns detected language)
-        let fmt = if model_id.contains("gpt-4o") {
-            "json"
-        } else {
-            "verbose_json"
-        };
-        let body = build_multipart_audio(
-            &boundary,
-            model_id,
-            filename,
-            mime,
-            audio_bytes,
-            language,
-            prompt,
-            fmt,
-        );
-        let mut req = client
-            .post(endpoint_url)
-            .header(
-                "Content-Type",
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body);
-        if let Some(key) = api_key
-            && !key.is_empty()
-        {
-            req = req.bearer_auth(key);
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                if status.is_success() {
-                    if let Some((text, lang)) = parse_transcription_response(&txt) {
-                        return Ok((text, lang, format!("cloud:{model_id}")));
-                    }
-                    last_err = format!("{model_id}: 响应为空");
-                    continue;
-                }
-                let snippet: String = txt.chars().take(180).collect();
-                last_err = format!("{model_id} HTTP {}: {snippet}", status.as_u16());
-                // Only fall back to next model if the server rejected the model or format (400/404/422)
-                if !matches!(status.as_u16(), 400 | 404 | 422 | 501) {
-                    break;
-                }
-            }
-            Err(e) => {
-                last_err = format!("{model_id}: {e}");
-                break;
-            }
-        }
-    }
-    Err(last_err.into())
-}
-
-async fn try_multimodal_audio_stt(
-    client: &reqwest::Client,
-    active_model: &Model,
-    audio_bytes: &[u8],
-    mime: &str,
-    cfg: &VoiceConfig,
-    prompt: &str,
-) -> Result<(String, String, String)> {
-    let b64 = base64_encode(audio_bytes);
-    let instruction = if !cfg.translate_to.trim().is_empty() {
-        format!(
-            "Transcribe the speech in this audio and translate it accurately into {}. Output ONLY the final text with no commentary. {}",
-            cfg.translate_to.trim(),
-            prompt
-        )
-    } else if normalize_language(&cfg.language) != "auto" {
-        format!(
-            "Transcribe the speech in this audio verbatim in language '{}'. Output ONLY the transcribed text with accurate punctuation and code identifiers, with no commentary. {}",
-            normalize_language(&cfg.language),
-            prompt
-        )
-    } else {
-        format!(
-            "Transcribe the speech in this audio verbatim in the exact spoken language(s), preserving any mixed-language code-switching and code identifiers. Output ONLY the transcribed text with no commentary. {}",
-            prompt
-        )
-    };
-
-    let base = active_model.base.as_str().trim_end_matches('/');
-    // Gemini native generateContent with inlineData audio
-    if active_model.api == crate::model::Api::Gemini
-        || base.contains("generativelanguage.googleapis.com")
-    {
-        let url = format!("{base}/models/{}:generateContent", active_model.name);
-        let payload = json!({
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    { "text": instruction },
-                    { "inlineData": { "mimeType": mime, "data": b64 } }
-                ]
-            }],
-            "generationConfig": { "temperature": 0 }
-        });
-        let mut req = client.post(&url).json(&payload);
-        if let Some(key) = active_model.key.as_deref()
-            && !key.is_empty()
-        {
-            req = req.header("x-goog-api-key", key);
-        }
-        let resp = req.send().await?;
-        let status = resp.status();
-        let val: Value = resp.json().await?;
-        if !status.is_success() {
-            return Err(format!("Gemini audio HTTP {}: {val}", status.as_u16()).into());
-        }
-        let text = val["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if !text.is_empty() {
-            return Ok((
-                text,
-                String::new(),
-                format!("multimodal:{}", active_model.name),
-            ));
-        }
-        return Err("Gemini 音频返回空内容".into());
-    }
-
-    // OpenAI-compatible Chat Completions with `input_audio` (works on gpt-4o-audio / Qwen-Omni / Gemini OpenAI gateways)
-    let fmt = if mime.contains("mp3") || mime.contains("mpeg") {
-        "mp3"
-    } else {
-        "wav"
-    };
-    let url = format!("{base}/chat/completions");
-    let payload = json!({
-        "model": active_model.name,
-        "temperature": 0,
-        "messages": [{
-            "role": "user",
-            "content": [
-                { "type": "text", "text": instruction },
-                { "type": "input_audio", "input_audio": { "data": b64, "format": fmt } }
-            ]
-        }]
-    });
-    let mut req = client.post(&url).json(&payload);
-    if let Some(key) = active_model.key.as_deref()
-        && !key.is_empty()
-    {
-        req = req.bearer_auth(key);
-    }
-    let resp = req.send().await?;
-    let status = resp.status();
-    let val: Value = resp.json().await?;
-    if !status.is_success() {
-        return Err(format!("multimodal audio HTTP {}", status.as_u16()).into());
-    }
-    let text = val["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if text.is_empty() {
-        return Err("多模态音频识别返回空内容".into());
-    }
-    Ok((
-        text,
-        String::new(),
-        format!("multimodal:{}", active_model.name),
-    ))
 }
 
 // ============================================================================
@@ -2349,8 +2436,8 @@ fn runtime_archive_for_host() -> Option<(&'static str, &'static str)> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         Some((
-            "sherpa-onnx-v2.0.4-linux-aarch64-shared-no-tts.tar.bz2",
-            "sherpa-onnx-v2.0.4-linux-aarch64-shared-no-tts",
+            "sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2",
+            "sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu",
         ))
     }
     #[cfg(target_os = "macos")]
@@ -2379,7 +2466,7 @@ fn runtime_archive_for_host() -> Option<(&'static str, &'static str)> {
 }
 
 pub fn sherpa_bin_path() -> Option<(PathBuf, PathBuf)> {
-    sherpa_bin_in(&voice_data_dir().join("runtime"))
+    sherpa_bin_in(&voice_data_dir_checked().ok()?.join("runtime"))
 }
 
 /// The desktop hosts the runtime archives are built for.
@@ -2508,7 +2595,7 @@ fn nonempty_entry(dir: &Path, wanted: impl Fn(&str) -> bool) -> bool {
 
 pub fn native_model_dir(id: &str) -> Option<PathBuf> {
     let spec = find_native_spec(id)?;
-    let models_root = voice_data_dir().join("models");
+    let models_root = voice_data_dir_checked().ok()?.join("models");
     for cand in [
         models_root.join(spec.id),
         models_root.join(spec.extracted_dir),
@@ -2520,13 +2607,12 @@ pub fn native_model_dir(id: &str) -> Option<PathBuf> {
     None
 }
 
-/// The SenseVoice model file in `dir`: the INT8 file when it has bytes, else the
-/// FP one, else none. An empty file never wins, even next to a valid one.
+/// The SenseVoice INT8 model file in `dir`, when it has bytes. The fixed
+/// requirement is the INT8 model: the FP `model.onnx` is never used as a
+/// fallback, so a directory holding only the FP model is not a usable model.
 pub(crate) fn sense_voice_model_file(dir: &Path) -> Option<PathBuf> {
-    ["model.int8.onnx", "model.onnx"]
-        .into_iter()
-        .map(|name| dir.join(name))
-        .find(|path| nonempty_file(path))
+    let path = dir.join("model.int8.onnx");
+    nonempty_file(&path).then_some(path)
 }
 
 /// The SenseVoice tokens file in `dir`, when it has bytes.
@@ -2596,42 +2682,10 @@ fn model_dir_in(unpacked: &Path, spec: &NativeModelSpec) -> Option<PathBuf> {
         .find(|dir| dir.is_dir() && has_native_model_files(dir, spec.kind))
 }
 
-/// Chooses the best native model id for the user's configured language (1A strategy):
-/// SenseVoice-Small-INT8 for auto/zh/zh-TW/yue/en/ja/ko; Whisper-Base/Turbo for other 99+ languages.
+/// The one native model Lyon uses, whatever a legacy config or language says.
 pub fn preferred_native_model_id(cfg: &VoiceConfig) -> &'static str {
-    preferred_native_model_id_with(cfg, |id| native_model_dir(id).is_some())
-}
-
-/// The best native model id for the user's configured language (1A strategy):
-/// SenseVoice-Small-INT8 for auto/zh/zh-TW/yue/en/ja/ko, Whisper-Base/Turbo for
-/// other 99+ languages. An explicit choice that supports the language is kept
-/// even while it is not installed yet, so the selected and the effective model
-/// agree; otherwise an installed Whisper Turbo wins over Base.
-fn preferred_native_model_id_with(
-    cfg: &VoiceConfig,
-    installed: impl Fn(&str) -> bool,
-) -> &'static str {
-    let lang = normalize_language(&cfg.language);
-    let sensevoice_supported = matches!(
-        lang.as_str(),
-        "auto" | "zh" | "zh-TW" | "yue" | "en" | "ja" | "ko"
-    );
-    let selected = find_native_spec(&cfg.native_model);
-    if !sensevoice_supported {
-        if let Some(spec) = selected
-            && spec.kind == "whisper"
-        {
-            return spec.id;
-        }
-        if installed("whisper-turbo") {
-            return "whisper-turbo";
-        }
-        return "whisper-base";
-    }
-    match selected {
-        Some(spec) => spec.id,
-        None => "sensevoice-small",
-    }
+    let _ = cfg;
+    BUILTIN_MODEL_ID
 }
 
 // ---------------------------------------------------------------------------
@@ -2938,6 +2992,9 @@ struct Plan {
     payload: Payload,
     /// The directory the payload is installed below.
     root: PathBuf,
+    /// The pinned SHA-256 (hex) the downloaded archive must hash to; `None` only
+    /// for fixture-driven tests whose bytes are made up on the spot.
+    sha256: Option<String>,
 }
 
 impl Plan {
@@ -2950,6 +3007,7 @@ impl Plan {
             sources: sources(settings, region, Some(upstream)),
             payload: Payload::Runtime(host()),
             root: root.to_path_buf(),
+            sha256: Some(pinned_digest(archive, runtime_sha256_for_host())),
         }
     }
 
@@ -2968,8 +3026,34 @@ impl Plan {
             sources: sources(settings, region, Some(upstream)),
             payload: Payload::Model(spec),
             root: root.to_path_buf(),
+            sha256: Some(pinned_digest(spec.archive_name, spec.sha256)),
         }
     }
+}
+
+/// The digest a downloaded `archive` must hash to: the pinned release digest.
+///
+/// Only in the test binary, `LYON_VOICE_FIXTURE_DIGESTS=<dir>` lets a loopback mirror
+/// that serves fixture archives pin them: `<dir>/<archive>.sha256` holds the expected
+/// 64-hex digest, and anything else is ignored so the real pin stays in force.
+/// Returns the digest a downloaded archive must hash to: the pinned release digest.
+#[cfg(not(test))]
+fn pinned_digest(archive: &str, pinned: &'static str) -> String {
+    let _ = archive;
+    pinned.to_owned()
+}
+
+#[cfg(test)]
+fn pinned_digest(archive: &str, pinned: &'static str) -> String {
+    if let Some(dir) = std::env::var_os("LYON_VOICE_FIXTURE_DIGESTS")
+        && let Ok(hex) = std::fs::read_to_string(std::path::Path::new(&dir).join(format!("{archive}.sha256")))
+    {
+        let hex = hex.trim().to_ascii_lowercase();
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return hex;
+        }
+    }
+    pinned.to_owned()
 }
 
 /// Brings the archive from one source to `dest`, or says why it could not.
@@ -3639,6 +3723,14 @@ async fn try_source(
     let staging = Staging::new(&plan.root, "staging");
     let archive = staging.path().join("download.tar.bz2");
     fetcher.fetch(source, &plan.archive, &archive).await?;
+    if let Some(pinned) = &plan.sha256 {
+        let actual = file_sha256(&archive)?;
+        if !actual.eq_ignore_ascii_case(pinned) {
+            return Err(format!(
+                "SHA-256 校验失败：期望 {pinned}，实际 {actual}（已拒绝安装，来源可能被篡改或损坏）"
+            ));
+        }
+    }
     let unpacked = staging.path().join("unpacked");
     std::fs::create_dir_all(&unpacked).map_err(|e| format!("无法创建临时目录：{e}"))?;
     unpack(&archive, &unpacked, limits).await?;
@@ -3664,6 +3756,17 @@ async fn try_source(
 /// and only a recognised payload is moved into place. The error names every
 /// source and why it failed.
 async fn install(plan: &Plan, fetcher: &dyn Fetcher, limits: Limits) -> Result<PathBuf> {
+    // A missing fallback root below the temp dir must never appear as a fresh
+    // 0755 directory that `voice_data_dir_checked` then rejects (nor stay readable
+    // while the payload is unpacked): when the plan installs below the data root,
+    // the root is validated first and created 0700 up front, before `create_dir_all`
+    // lays out anything below it.
+    if let Ok(data_root) = voice_data_dir_checked()
+        && is_temp_fallback_dir(&data_root)
+        && plan.root.starts_with(&data_root)
+    {
+        private_dir(&data_root)?;
+    }
     std::fs::create_dir_all(&plan.root)?;
     let mut attempts = Vec::new();
     for source in &plan.sources {
@@ -3696,7 +3799,7 @@ fn all_failed(plan: &Plan, attempts: &[(String, String)]) -> String {
 pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let spec = find_native_spec(model_id).ok_or_else(|| {
         format!(
-            "未知原生语音模型：{model_id}（可选：sensevoice-small | whisper-base | whisper-turbo）"
+            "未知原生语音模型：{model_id}（Lyon 内置模型只有 sensevoice-small）"
         )
     })?;
     let client = reqwest::Client::builder()
@@ -3709,18 +3812,21 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     };
     let settings = settings();
     let region = region();
+    // A pre-created fallback root another user controls is refused before any
+    // executable or model below it is run or written.
+    let root = voice_data_dir_checked()?;
 
     let (bin, lib) = if let Some(pair) = sherpa_bin_path() {
         pair
     } else {
         let (archive, _dir) = runtime_archive_for_host().ok_or(
-            "当前系统架构暂未提供预编译 sherpa-onnx 运行时，请通过 `/connect` 接入外部模型后再在 `/voice model` 选用。",
+            "当前系统架构暂未提供预编译 sherpa-onnx 运行时；musl 静态构建请改用 glibc 构建，或手动放置 sherpa-onnx-v2.0.4 运行时到 Lyon 语音数据目录。",
         )?;
         let plan = Plan::runtime(
             archive,
             &settings,
             region,
-            &voice_data_dir().join("runtime"),
+            &root.join("runtime"),
         );
         install(&plan, &network, LIMITS).await?;
         sherpa_bin_path()
@@ -3730,13 +3836,44 @@ pub async fn ensure_native_model_installed(model_id: &str) -> Result<(PathBuf, P
     let model_dir = if let Some(d) = native_model_dir(spec.id) {
         d
     } else {
-        let plan = Plan::model(spec, &settings, region, &voice_data_dir().join("models"));
+        let plan = Plan::model(spec, &settings, region, &root.join("models"));
         install(&plan, &network, LIMITS).await?;
         native_model_dir(spec.id)
             .ok_or_else(|| format!("已解压模型包但未找到完整的 {} 模型文件", spec.id))?
     };
 
     Ok((bin, lib, model_dir))
+}
+
+/// Hex SHA-256 of the file at `path`, read in a streaming fashion.
+fn file_sha256(path: &Path) -> Attempt<String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("无法读取下载的文件：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("无法读取下载的文件：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// What `lyon install` and the shell/PowerShell installers need in place before
+/// `/voice` can run: the pinned runtime for this host and the one built-in model.
+/// Everything already on disk is kept; a download is verified against the pinned
+/// SHA-256 before it is unpacked. `Ok(None)` means this host has no runtime build.
+pub fn install_builtin_voice() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<(PathBuf, PathBuf, PathBuf)>>> + Send>> {
+    Box::pin(async move {
+        if runtime_archive_for_host().is_none() {
+            return Ok(None);
+        }
+        ensure_native_model_installed(BUILTIN_MODEL_ID).await.map(Some)
+    })
 }
 
 /// Parses `sherpa-onnx-offline` stdout, extracting clean text and optional detected language tag.
@@ -3782,6 +3919,63 @@ pub fn strip_sensevoice_tags(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A private scratch file for a microphone recording handed to the native engine,
+/// removed when dropped on every exit path, including a cancelled future. Created
+/// exclusively (never through a planted symlink or an old file) and owner-only
+/// (0600) at creation, independent of the umask.
+pub(crate) struct TempRecording {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl TempRecording {
+    fn create(dir: &Path) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(
+                ".lyon-recording-{}-{stamp}-{unique}.wav",
+                std::process::id()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => return Ok(Self { path, file }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free recording scratch name",
+        ))
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        self.file.write_all(bytes)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempRecording {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 async fn try_sherpa_native_stt(
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
@@ -3800,17 +3994,30 @@ async fn try_sherpa_native_stt(
         (bin, lib, model_dir)
     };
 
-    let tmp_wav = std::env::temp_dir().join(format!(
-        "lyon-native-voice-{}-{}.wav",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp_wav, audio_bytes)?;
+    // The recording is private microphone audio: it goes to a fresh file created
+    // exclusively (a planted symlink or an old recording is never written through)
+    // with owner-only permissions fixed at creation, not left to the umask, in the
+    // per-user voice directory when it is trusted and in the system temp dir
+    // otherwise (macOS sandbox and containers without a writable home). The guard
+    // removes the file on every exit path, including a cancelled future.
+    let wav_dir = voice_data_dir_checked()
+        .ok()
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let mut _wav = match TempRecording::create(&wav_dir) {
+        Ok(guard) => guard,
+        Err(error) => return Err(format!("无法创建录音临时文件：{error}").into()),
+    };
+    if let Err(error) = _wav.write(audio_bytes) {
+        return Err(format!("无法写入录音临时文件：{error}").into());
+    }
+    let tmp_wav = _wav.path();
 
+    // A decoder that never exits must not hold the caller's finalization open
+    // for good: dropping the future (cancellation, a timeout in the caller) kills
+    // the child instead of leaving it running without a reader.
     let mut cmd = tokio::process::Command::new(&bin);
+    cmd.kill_on_drop(true);
     if lib.is_dir() {
         #[cfg(target_os = "linux")]
         {
@@ -3877,7 +4084,6 @@ async fn try_sherpa_native_stt(
     cmd.arg(&tmp_wav);
 
     let out = cmd.output().await;
-    let _ = std::fs::remove_file(&tmp_wav);
     let o = out.map_err(|e| format!("启动原生离线语音引擎失败：{e}"))?;
     let stdout = String::from_utf8_lossy(&o.stdout);
     let stderr = String::from_utf8_lossy(&o.stderr);
@@ -3889,13 +4095,9 @@ async fn try_sherpa_native_stt(
 }
 
 async fn try_local_stt(
-    client: &reqwest::Client,
     cfg: &VoiceConfig,
     audio_bytes: &[u8],
-    filename: &str,
-    mime: &str,
     language: Option<&str>,
-    prompt: &str,
     allow_install: bool,
 ) -> Result<(String, String, String)> {
     let local_engine = cfg.local_engine.trim().to_ascii_lowercase();
@@ -3931,29 +4133,9 @@ async fn try_local_stt(
         }
     }
 
-    // 2. Local OpenAI-compatible HTTP STT server (only when explicitly configured by user)
-    //    A working configured HTTP route runs before any missing-native provisioning.
-    if !cfg.local_http_url.trim().is_empty() && matches!(local_engine.as_str(), "auto" | "http")
-    {
-        let local_models = vec!["whisper-1".to_owned(), "whisper-large-v3-turbo".to_owned()];
-        if let Ok(res) = try_openai_stt(
-            client,
-            cfg.local_http_url.trim(),
-            None,
-            &local_models,
-            filename,
-            mime,
-            audio_bytes,
-            language,
-            prompt,
-        )
-        .await
-        {
-            return Ok((res.0, res.1, "local-http".into()));
-        }
-    }
-
-    // 3. Explicit audio files (never microphone capture) may provision a missing native model.
+    // 2. Explicit audio files (never microphone capture) may provision a missing native model.
+    //    The legacy local HTTP STT route and `whisper-cli` subprocess were removed:
+    //    microphone audio only ever reaches the bundled native sherpa-onnx runtime.
     if allow_install && native_mode && !native_ready {
         match try_sherpa_native_stt(cfg, audio_bytes, language, true).await {
             Ok(res) => return Ok(res),
@@ -3962,40 +4144,7 @@ async fn try_local_stt(
         }
     }
 
-    // 4. Local whisper-cli binary if installed and configured
-    if matches!(local_engine.as_str(), "auto" | "whisper-cli")
-        && !cfg.local_model_path.trim().is_empty()
-        && Path::new(cfg.local_model_path.trim()).is_file()
-        && executable_in_path("whisper-cli")
-    {
-        let tmp = std::env::temp_dir().join(format!("lyon-voice-{}.wav", std::process::id()));
-        std::fs::write(&tmp, audio_bytes)?;
-        let mut cmd = tokio::process::Command::new("whisper-cli");
-        cmd.args(["-m", cfg.local_model_path.trim(), "-f"])
-            .arg(&tmp)
-            .args(["--no-timestamps", "--prompt", prompt]);
-        if let Some(lang) = language {
-            cmd.args(["-l", lang]);
-        } else {
-            cmd.args(["-l", "auto"]);
-        }
-        let out = cmd.output().await;
-        let _ = std::fs::remove_file(&tmp);
-        if let Ok(o) = out
-            && o.status.success()
-        {
-            let text = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-            if !text.is_empty() {
-                return Ok((
-                    text,
-                    language.unwrap_or("auto").to_owned(),
-                    "local:whisper-cli".into(),
-                ));
-            }
-        }
-    }
-
-    Err("原生本地语音模型未就绪，请运行 `/voice setup` 安装默认小模型，或运行 `/voice connect` 接入外部语音模型。".into())
+    Err("内置离线语音模型 sensevoice-small（int8）尚未就绪：请运行 `lyon install` 安装内置模型，或在 Lyon 中运行 `/voice` 查看语音状态。".into())
 }
 
 /// Stage 4 optional semantic & code-term polish with strict anti-fabrication Diff Guard.
@@ -4055,6 +4204,738 @@ async fn polish_transcript(
         return None;
     }
     Some(candidate)
+}
+
+/// Layer 1 of the two-layer corrector: instant, offline and deterministic. It strips
+/// filler repetitions (嗯/呃/那个那个), restores workspace and developer vocabulary,
+/// turns a spoken file extension (`terminal 点 RS`) into the file name (`terminal.rs`),
+/// and normalises CJK/Latin spacing and punctuation. Never changes paths, numbers
+/// or identifiers, and never needs the network.
+pub fn local_polish(raw: &str, workspace: Option<&Path>) -> String {
+    let mut text = crate::voice_daemon::restore_workspace_terms(raw, workspace);
+    text = strip_filler_repetitions(&text);
+    text = normalize_spoken_extensions(&text);
+    normalize_cjk_latin(&text)
+}
+
+/// Spoken extensions the ASR writes as `点 rs`, `点RS`, `點 go` after a Latin file stem.
+const SPOKEN_EXTENSIONS: &[&str] = &[
+    "rs", "go", "py", "ts", "js", "jsx", "tsx", "json", "md", "toml", "yaml", "yml", "txt",
+    "sh", "bash", "ps1", "lock", "c", "h", "cpp", "hpp", "java", "kt", "rb", "lua", "php",
+    "html", "css", "xml", "sql", "svg", "png", "jpg", "jpeg", "gif", "pdf", "zip", "wav", "mp3",
+];
+
+/// Rewrites `点 RS` (any spacing, either case, `點` too) as `.rs` when it follows a Latin
+/// file stem: `terminal  点 RS 的 bug` → `terminal.rs 的 bug`. A `点` that is plain Chinese
+/// (点击, 一点, 重点) or one without a known extension after it is left alone.
+pub fn normalize_spoken_extensions(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '点' || c == '點' {
+            // The file stem: the Latin token that ends just before the dot, across the
+            // spacing the ASR puts around it.
+            let stem_end = out.trim_end().len();
+            let stem = &out[..stem_end];
+            let latin_stem = stem.chars().last().is_some_and(|p| p.is_ascii_alphanumeric() || p == '_' || p == '-')
+                && stem.chars().any(|p| p.is_ascii_alphabetic());
+            if let Some(ext) = latin_stem.then(|| spoken_extension(&chars[i + 1..])).flatten() {
+                out.truncate(stem_end);
+                out.push('.');
+                out.push_str(ext.0);
+                i += 1 + ext.1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// The known extension the ASR speaks after the dot, with the char count it spans
+/// from just after the dot (up to a short run of whitespace, the extension, and
+/// nothing alphanumeric or `_` right after it): `RS 的 bug` → `("rs", 2)`.
+fn spoken_extension(rest: &[char]) -> Option<(&'static str, usize)> {
+    let mut j = 0;
+    while j < rest.len() && rest[j].is_whitespace() {
+        j += 1;
+    }
+    if j > 3 {
+        return None;
+    }
+    let ext_start = j;
+    while j < rest.len() && rest[j].is_ascii_alphanumeric() {
+        j += 1;
+    }
+    let ext: String = rest[ext_start..j].iter().collect::<String>().to_ascii_lowercase();
+    let boundary = j >= rest.len() || !(rest[j].is_ascii_alphanumeric() || rest[j] == '_');
+    let known = SPOKEN_EXTENSIONS.iter().copied().find(|known| *known == ext);
+    (boundary && known.is_some()).then(|| (known.unwrap_or_default(), j))
+}
+
+/// Removes ASR filler runs: `嗯`, `呃`, `那个那个`, `就是就是`, repeated `那个`,
+/// and the English `um`/`uh`/`you know` doubled up. Standalone fillers that are
+/// part of a word (嗯 in 嗯嗯) or a single `那个` used as a demonstrative are kept.
+pub fn strip_filler_repetitions(raw: &str) -> String {
+    // Chinese doubled fillers: collapse each run to nothing when repeated, keep a single one.
+    let doubled: &[(&str, &str)] = &[
+        ("嗯嗯", "嗯"),
+        ("呃呃", "呃"),
+        ("那个那个", "那个"),
+        ("就是就是", "就是"),
+        ("然后然后", "然后"),
+        ("这个这个", "这个"),
+        ("um um", "um"),
+        ("uh uh", "uh"),
+    ];
+    let mut text = raw.to_owned();
+    let is_word = |c: char| c.is_alphanumeric();
+    loop {
+        let before = text.clone();
+        for (run, keep) in doubled {
+            // A doubled filler is only one when it stands as whole words: `drum
+            // umbrella` contains `m um`, never `um um`, and no letter may touch
+            // the run on either side (`alum um` keeps its first `um`).
+            if run.is_ascii() {
+                text = replace_whole_run(&text, run, keep, is_word);
+            } else if text.contains(run) {
+                text = text.replace(run, keep);
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
+    // Filler-only interjections set off by a pause (`嗯，` / `呃，`) go away.
+    for word in ["嗯，", "呃，", "嗯、", "呃、", "嗯 ", "呃 "] {
+        text = text.replace(word, "");
+    }
+    // English fillers as standalone words only (`um,`, `uh`, `you know`),
+    // never as a substring of a word (`maximum`, `drum`, `uhuru`).
+    text = strip_english_fillers(&text);
+    text.trim().to_owned()
+}
+
+/// Replaces every `run` that stands as whole words (nothing alphanumeric right
+/// before or after it) with `keep`; CJK runs go through the plain replace.
+fn replace_whole_run(text: &str, run: &str, keep: &str, is_word: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(run) {
+        let (head, tail) = rest.split_at(at);
+        let after = &tail[run.len()..];
+        let whole = (head.chars().next_back().is_none_or(|c| !is_word(c))) && after.chars().next().is_none_or(|c| !is_word(c));
+        out.push_str(head);
+        if whole {
+            out.push_str(keep);
+            rest = after;
+        } else {
+            let kept = run.chars().next().map(char::len_utf8).unwrap_or(0);
+            out.push_str(&tail[..kept]);
+            rest = &tail[kept..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Removes standalone English filler words: `um`, `uh` and `you know`, each
+/// optionally followed by a comma, when set off by word boundaries (start/end of
+/// text, whitespace, or punctuation). Letters around the filler keep it: `maximum`
+/// and `drum` stay intact. Matching is case-sensitive, as the ASR fillers it
+/// targets are lowercase in practice.
+fn strip_english_fillers(text: &str) -> String {
+    const FILLERS: &[&str] = &["you know", "um", "uh"];
+    let is_word = |c: char| c.is_alphanumeric();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while !rest.is_empty() {
+        if rest.starts_with(char::is_whitespace) {
+            let ws_len = rest.chars().take_while(|c| c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        for filler in FILLERS {
+            let Some(tail) = rest.strip_prefix(filler) else { continue };
+            let preceded_by_boundary = out.ends_with(|c: char| !is_word(c)) || out.is_empty();
+            if !preceded_by_boundary {
+                continue;
+            }
+            let tail = tail.strip_prefix(',').unwrap_or(tail);
+            let boundary_after = tail.is_empty() || tail.starts_with(|c: char| !is_word(c));
+            if boundary_after {
+                // Drop the filler and the whitespace run right after it, keeping
+                // one space so the neighbouring words stay separated.
+                let ws: usize = tail.chars().take_while(|c| c.is_whitespace()).map(char::len_utf8).sum();
+                if ws > 0 && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                rest = &tail[ws..];
+                continue 'outer;
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// One space between a CJK character and a Latin letter/digit, none between two
+/// CJK characters or two Latin tokens; Chinese full-width punctuation in CJK
+/// runs, ASCII punctuation after Latin text.
+pub fn normalize_cjk_latin(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 8);
+    let is_cjk = |c: char| {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{3040}'..='\u{30FF}' | '\u{AC00}'..='\u{D7AF}'
+        )
+    };
+    let is_latin = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_');
+    let mut prev: Option<char> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        if let Some(p) = prev {
+            let p_cjk = is_cjk(p);
+            let c_cjk = is_cjk(c);
+            let p_lat = is_latin(p);
+            let c_lat = is_latin(c);
+            if p_cjk && c_lat && !out.ends_with(' ') {
+                out.push(' ');
+            } else if p_lat && c_cjk && !out.ends_with(' ') {
+                out.push(' ');
+            } else if p_cjk && c_cjk && out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out.push(c);
+        prev = Some(c);
+        let _ = i;
+    }
+    // Full-width punctuation inside CJK sentences: ，。！？：； only when the mark sits
+    // between CJK text or ends a CJK run; `.` before a Latin token (`文件.rs`),
+    // `,` between digits (`1,000`) and any path/identifier punctuation stay ASCII.
+    let mut text = out;
+    for (ascii, full) in [(',', "，"), ('.', "。"), ('!', "！"), ('?', "？"), (':', "："), (';', "；")] {
+        let mut replaced = String::with_capacity(text.len());
+        let chars: Vec<char> = text.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            if c == ascii {
+                let prev_cjk = i > 0 && is_cjk(chars[i - 1]);
+                let next = chars.get(i + 1).copied();
+                let next_cjk = next.is_some_and(|n| is_cjk(n));
+                // Next char is a Latin token char (file extension, decimal, identifier).
+                let next_latin = next.is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '/' | '-' | '.' | ':'));
+                let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+                let next_digit = next.is_some_and(|n| n.is_ascii_digit());
+                let identifier_like = next_latin || (prev_digit && next_digit);
+                if (prev_cjk || next_cjk) && !identifier_like {
+                    replaced.push_str(full);
+                    continue;
+                }
+            }
+            replaced.push(c);
+        }
+        text = replaced;
+    }
+    // Collapse doubled spaces and trim.
+    let mut collapsed = String::with_capacity(text.len());
+    let mut last_space = false;
+    for c in text.chars() {
+        if c == ' ' {
+            if !last_space {
+                collapsed.push(c);
+            }
+            last_space = true;
+        } else {
+            collapsed.push(c);
+            last_space = false;
+        }
+    }
+    collapsed.trim().to_owned()
+}
+
+/// Layer 2 of the two-layer corrector: polish one committed clause with the
+/// active chat model under the strict anti-fabrication guard, with a short
+/// timeout. Returns `None` (so the caller keeps the Layer 1 text) when offline,
+/// unconfigured, slow, or when the model would alter paths/numbers/identifiers.
+pub async fn polish_clause_async(
+    client: &reqwest::Client,
+    active_model: &Model,
+    clause: &str,
+    cfg: &VoiceConfig,
+    workspace: Option<&Path>,
+) -> Option<String> {
+    if !cfg.polish || clause.trim().chars().count() < 2 {
+        return None;
+    }
+    let vocab = build_stt_prompt(workspace, cfg);
+    let timeout = Duration::from_millis(2_500);
+    match tokio::time::timeout(timeout, polish_transcript(client, active_model, clause, cfg, &vocab)).await {
+        Ok(Some(polished)) => Some(polished),
+        _ => None,
+    }
+}
+
+/// One live `/voice` session: drives the 350ms rolling preview and the VAD
+/// clause commits over the capture buffer, so only the uncommitted tail past the
+/// committed cursor is ever decoded. Committed clauses are frozen immediately;
+/// Layer 2 polish for each clause runs in the background and may replace its
+/// text when it passes the guard.
+pub struct StreamSession {
+    /// First capture sample that is not yet frozen into `committed`.
+    cursor: usize,
+    committer: segments::ClauseCommitter,
+    pub(crate) committed: Vec<String>,
+    /// Layer 2 results by clause index.
+    pub(crate) polish: Vec<Option<tokio::task::JoinHandle<Option<String>>>>,
+    /// Clauses frozen as empty placeholders (`StreamStep::fallback`) whose full-engine
+    /// decode is essential, not polish, and the audio to retry them with.
+    fallback_indexes: Vec<usize>,
+    fallback_pcm: std::collections::HashMap<usize, Vec<i16>>,
+    /// The clause (relative to `cursor`) the warm path last failed on and how
+    /// many attempts it has had; reset by any other outcome.
+    failed: Option<((usize, usize), u8)>,
+}
+
+impl Default for StreamSession {
+    fn default() -> Self {
+        Self {
+            cursor: 0,
+            committer: segments::ClauseCommitter::default(),
+            committed: Vec::new(),
+            polish: Vec::new(),
+            fallback_indexes: Vec::new(),
+            fallback_pcm: std::collections::HashMap::new(),
+            failed: None,
+        }
+    }
+}
+
+/// Result of [`StreamSession::finish`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum FinishOutcome {
+    /// The tail held no speech: nothing to add.
+    Nothing,
+    /// The final clause, already committed into the transcript.
+    Clause(String),
+    /// Several clauses were buffered after the last tick; all are committed.
+    Clauses(Vec<String>),
+    /// The tail held speech but the warm preview decode produced nothing; the
+    /// range is relative to the slice passed to `finish` and runs from the failed
+    /// clause to the end of that slice, so nothing decoded after it is lost.
+    /// `committed` holds the clauses this call drained and committed before the
+    /// failure (already in the transcript); the caller keeps them attached even
+    /// when its own fallback for the failed range fails too.
+    DecodeFailed { start: usize, samples: usize, committed: Vec<String> },
+}
+
+/// Attempts (one per tick) a clause gets on the warm preview path before it is
+/// handed to the full engine. The first failure may be a cold daemon; a clause
+/// under the warm daemon's 333 ms minimum fails on every attempt, so re-proposing
+/// it forever would stall the preview past it.
+pub const MAX_COMMIT_RETRIES: u8 = 2;
+
+/// What the capture loop learned on one `StreamSession::tick`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StreamStep {
+    /// Live preview of the uncommitted tail, if it changed.
+    pub preview: Option<String>,
+    /// A clause was just frozen (Layer 1 text); the committed transcript grew.
+    pub committed_now: Option<String>,
+    /// The committer proposed a clause but the warm decode produced nothing: the
+    /// VAD state was rolled back so the same audio is proposed again.
+    pub commit_failed: bool,
+    /// A clause the warm path could not decode after `MAX_COMMIT_RETRIES`: it is
+    /// frozen as an empty placeholder at clause index `index` so later speech is
+    /// previewed and committed normally, and the caller decodes `pcm` with the
+    /// full engine, handing the text back through `attach_fallback` (the same slot
+    /// a Layer 2 polish uses). Keeps its place in the transcript; nothing is lost
+    /// while the fallback is pending or if it fails.
+    pub fallback: Option<FailedClause>,
+}
+
+/// A clause handed to the caller's full-engine fallback; see `StreamStep::fallback`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FailedClause {
+    /// Index of the placeholder in the committed transcript.
+    pub index: usize,
+    /// The clause's audio.
+    pub pcm: Vec<i16>,
+}
+
+/// Concatenates decoded clauses the way the script needs: two CJK clauses
+/// (Han, kana, Hangul or their full-width punctuation on both sides) touch,
+/// while anything else keeps exactly one space between the last word of a clause
+/// and the first word of the next, so `maximum` + `value` never becomes
+/// `maximumvalue`. Empty clauses contribute nothing (not even a separator).
+pub fn join_clauses(clauses: &[String]) -> String {
+    let mut out = String::new();
+    for clause in clauses.iter().map(|c| c.trim()).filter(|c| !c.is_empty()) {
+        if out.is_empty() {
+            out.push_str(clause);
+            continue;
+        }
+        let last = out.chars().next_back().unwrap_or(' ');
+        let first = clause.chars().next().unwrap_or(' ');
+        // Scripts written without spaces between words: Han, Hangul, kana and
+        // their (full-width) punctuation. Two such clauses touch; anything
+        // else gets exactly one space between them.
+        let unspaced = |c: char| {
+            matches!(
+                c as u32,
+                0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+            )
+        };
+        if !(unspaced(last) && unspaced(first)) {
+            out.push(' ');
+        }
+        out.push_str(clause);
+    }
+    out
+}
+
+impl StreamSession {
+    /// Absolute capture offset of the first uncommitted sample.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn committed_text(&self) -> String {
+        join_clauses(&self.committed)
+    }
+
+    pub fn committed_count(&self) -> usize {
+        self.committed.len()
+    }
+
+    /// The absolute capture offset of the sample right after a slice-relative
+    /// range: the slice fed to `tick`/`finish` always starts at `cursor()`.
+    fn absolute(&self, start: usize, samples: usize) -> usize {
+        self.cursor + start + samples
+    }
+
+    /// Feeds the capture window that must start exactly at `cursor()`. `decode`
+    /// transcribes raw PCM with the warm daemon and returns `None` for silence
+    /// (the step is then skipped and the cursor stays put). Returns the step or
+    /// `None` when there was nothing to decode. A commit whose decode yields
+    /// nothing is reported with `commit_failed` after rolling the VAD state back,
+    /// so that audio is proposed again on the next tick; once the same clause has
+    /// failed `MAX_COMMIT_RETRIES` times it is frozen as an empty placeholder and
+    /// reported in `fallback` for the caller's full-engine decode, so a clause the
+    /// warm path cannot decode never stalls the preview.
+    pub async fn tick<F, Fut>(&mut self, pcm: &[i16], decode: F) -> Option<StreamStep>
+    where
+        F: FnOnce(Vec<i16>) -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        let before = self.committer.clone();
+        match self.committer.tick(pcm) {
+            segments::Tick::Idle => None,
+            segments::Tick::Preview { start, samples } => {
+                let text = decode(pcm[start..start + samples].to_vec()).await?;
+                Some(StreamStep { preview: Some(text), committed_now: None, commit_failed: false, fallback: None })
+            }
+            segments::Tick::Commit { start, samples, .. } => {
+                let Some(text) = decode(pcm[start..start + samples].to_vec()).await else {
+                    self.committer = before;
+                    let attempts = match self.failed {
+                        Some((range, n)) if range == (start, samples) => n + 1,
+                        _ => 1,
+                    };
+                    if attempts <= MAX_COMMIT_RETRIES {
+                        // Never lose the clause: the cursor stays and the committer is
+                        // restored, so the next tick proposes the same audio again.
+                        self.failed = Some(((start, samples), attempts));
+                        return Some(StreamStep { preview: None, committed_now: None, commit_failed: true, fallback: None });
+                    }
+                    // Out of attempts: freeze an empty placeholder so the preview
+                    // moves on, and hand the audio to the full-engine fallback. The
+                    // committer is reset exactly as on a successful commit: its frame
+                    // history still ends at the frozen clause, and a later proposal
+                    // built on it would cover audio the cursor already passed.
+                    self.failed = None;
+                    self.cursor = self.absolute(start, samples);
+                    self.committer = segments::ClauseCommitter::default();
+                    self.committed.push(String::new());
+                    self.polish.push(None);
+                    return Some(StreamStep {
+                        preview: None,
+                        committed_now: None,
+                        commit_failed: true,
+                        fallback: Some(FailedClause { index: self.committed.len() - 1, pcm: pcm[start..start + samples].to_vec() }),
+                    });
+                };
+                self.failed = None;
+                let clause = local_polish(&text, None);
+                self.cursor = self.absolute(start, samples);
+                self.committer = segments::ClauseCommitter::default();
+                self.committed.push(clause.clone());
+                self.polish.push(None);
+                Some(StreamStep { preview: None, committed_now: Some(clause), commit_failed: false, fallback: None })
+            }
+        }
+    }
+
+    /// The task decoding a `StreamStep::fallback` clause with the full engine; it
+    /// fills the placeholder at `index` when it resolves in time. `None` leaves
+    /// the clause empty. `pcm` is the clause's audio, kept so a placeholder the
+    /// task never fills can be handed back for another decode instead of lost.
+    pub fn attach_fallback(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
+        self.attach_fallback_with_audio(index, handle, Vec::new());
+    }
+
+    /// [`Self::attach_fallback`] remembering `pcm` as the audio to retry when the
+    /// placeholder stays empty.
+    pub fn attach_fallback_with_audio(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>, pcm: Vec<i16>) {
+        if self.polish.get(index).is_some() {
+            self.fallback_indexes.push(index);
+            self.fallback_pcm.insert(index, pcm);
+            if let Some(slot) = self.polish.get_mut(index) {
+                *slot = handle;
+            }
+        }
+    }
+
+    /// Puts a fallback task taken with [`Self::take_fallback_task`] back for its
+    /// clause, keeping the clause's audio and its place in the fallback list.
+    /// Unlike [`Self::attach_fallback`] this never registers the clause again.
+    pub fn park_fallback_task(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
+        if !self.fallback_indexes.contains(&index) {
+            return;
+        }
+        if let Some(slot) = self.polish.get_mut(index) {
+            *slot = handle;
+        }
+    }
+
+    /// Remembers the Layer 2 task for the clause `tick` or `finish` committed last.
+    /// `None` (polish off or no model) keeps the raw clause text.
+    pub fn attach_polish(&mut self, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
+        if let Some(slot) = self.polish.last_mut() {
+            *slot = handle;
+        }
+    }
+
+    /// Layer 2 task for the clause at `index`; out of range is ignored.
+    pub fn attach_polish_at(&mut self, index: usize, handle: Option<tokio::task::JoinHandle<Option<String>>>) {
+        if let Some(slot) = self.polish.get_mut(index) {
+            *slot = handle;
+        }
+    }
+
+    /// Layer 2 tasks for the last `handles.len()` clauses, oldest first.
+    pub fn attach_polishes(&mut self, handles: Vec<Option<tokio::task::JoinHandle<Option<String>>>>) {
+        let n = handles.len();
+        let first = self.polish.len().saturating_sub(n);
+        if let Some(slots) = self.polish.get_mut(first..) {
+            for (slot, handle) in slots.iter_mut().zip(handles) {
+                *slot = handle;
+            }
+        }
+    }
+
+    /// Appends a clause that was decoded outside the warm preview path (the
+    /// tail fallback in `voice_stream_finish`) as the last committed clause.
+    pub fn push_final_clause(&mut self, raw: &str, samples: usize) {
+        self.committed.push(local_polish(raw, None));
+        self.polish.push(None);
+        self.cursor += samples;
+    }
+
+    /// The final tail on stop, decoded once and committed. `pcm` must start at
+    /// `cursor()` and be the freshest capture, so audio that arrived after the
+    /// last VAD tick is included: the committer is advanced over it first. On
+    /// success the cursor moves to the end of `pcm`. `DecodeFailed` reports that the tail held speech but the warm preview
+    /// produced nothing (daemon not warm or an error); the caller must then
+    /// decode that tail some other way rather than drop it.
+    pub async fn finish<F, Fut>(&mut self, pcm: &[i16], mut decode: F) -> FinishOutcome
+    where
+        F: FnMut(Vec<i16>) -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        let mut clauses = Vec::new();
+        self.failed = None;
+        // The committer always works on `pcm[offset..]`, so after a commit the
+        // same audio is never proposed twice. `consumed` is the end (relative to
+        // `pcm`) of the last committed clause; on a failed decode the cursor moves
+        // there and the reported range is rebased accordingly.
+        let mut offset = 0usize;
+        // Every clause the VAD closes over the freshest buffer is decoded before
+        // the open tail, so speech buffered after the last tick is never dropped.
+        while let segments::Tick::Commit { start, samples, .. } = self.committer.tick(&pcm[offset..]) {
+            let Some(text) = decode(pcm[offset + start..offset + start + samples].to_vec()).await else {
+                // The cursor stays at the last committed clause: the range handed
+                // back spans from this failed clause to the end of `pcm`, so the
+                // caller's full-engine fallback also covers the later pending
+                // clauses and the final tail that were never decoded.
+                self.cursor += offset;
+                return FinishOutcome::DecodeFailed { start: offset + start, samples: pcm.len() - offset - start, committed: clauses };
+            };
+            let clause = local_polish(&text, None);
+            self.committer = segments::ClauseCommitter::default();
+            self.committed.push(clause.clone());
+            self.polish.push(None);
+            clauses.push(clause);
+            offset += start + samples;
+        }
+        match self.committer.final_tail() {
+            Some((start, samples)) => {
+                if let Some(text) = decode(pcm[offset + start..offset + start + samples].to_vec()).await {
+                    let clause = local_polish(&text, None);
+                    self.committed.push(clause.clone());
+                    self.polish.push(None);
+                    clauses.push(clause);
+                } else {
+                    self.cursor += offset;
+                    return FinishOutcome::DecodeFailed { start: offset + start, samples: pcm.len() - offset - start, committed: clauses };
+                }
+            }
+            None if clauses.is_empty() => return FinishOutcome::Nothing,
+            None => {}
+        }
+        // This is the last decode of the capture: the clauses, the pauses that may
+        // have ended them and everything after them in `pcm` are now behind the cursor.
+        self.cursor += pcm.len();
+        self.committer = segments::ClauseCommitter::default();
+        match clauses.len() {
+            1 => FinishOutcome::Clause(clauses.pop().unwrap()),
+            _ => FinishOutcome::Clauses(clauses),
+        }
+    }
+
+    /// Waits for the Layer 2 polish tasks (at most `budget` in total) and for the
+    /// fallback tasks (each at most `budget` as well: they are essential, so they
+    /// never get only what the optional polish left of the deadline). Returns the
+    /// final text. A task that has not finished in time keeps its clause as is.
+    pub async fn resolve(&mut self, budget: Duration) -> String {
+        self.resolve_with(budget, budget).await.0
+    }
+
+    /// [`Self::resolve`] with a separate per-task budget for fallback clauses, plus
+    /// the clause index and PCM of every fallback clause still empty after the wait
+    /// (the audio was handed to a full-engine decode that did not land in time, or
+    /// produced nothing): the caller must decode it again rather than drop it, and
+    /// put the text back at that index with [`Self::restore_clause`] so the retry
+    /// lands where the clause was spoken, not after everything decoded later.
+    pub async fn resolve_with(&mut self, budget: Duration, fallback_budget: Duration) -> (String, Vec<(usize, Vec<i16>)>) {
+        let deadline = Instant::now() + budget;
+        let mut out = Vec::with_capacity(self.committed.len());
+        let mut undecoded = Vec::new();
+        for idx in 0..self.committed.len() {
+            let mut text = self.committed[idx].clone();
+            let is_fallback = self.fallback_indexes.contains(&idx);
+            let report = |undecoded: &mut Vec<_>| undecoded.push((idx, self.fallback_pcm.get(&idx).cloned().unwrap_or_default()));
+            if let Some(Some(handle)) = self.polish.get_mut(idx) {
+                // Awaiting the handle alone would wait for the model however long
+                // it takes; the remaining budget bounds the wait, and a task still
+                // running at the deadline is aborted with the original clause kept.
+                // A fallback clause is essential, not optional polish: it gets its
+                // own budget and is never aborted, so the audio can be retried.
+                let left = if is_fallback {
+                    fallback_budget
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                let mut settled = if left.is_zero() {
+                    None
+                } else {
+                    tokio::time::timeout(left, &mut *handle).await.ok().and_then(|joined| joined.ok())
+                };
+                // A task that has already finished is harvested whatever is left
+                // of the budget: awaiting it cannot block, and discarding a
+                // result because an earlier clause spent the deadline would throw
+                // away text the model already produced (for a fallback clause,
+                // recognized speech). Only a task still running is given up on.
+                if settled.is_none() && handle.is_finished() {
+                    settled = (&mut *handle).await.ok();
+                }
+                let mut keep_task = false;
+                match settled {
+                    Some(Some(text_out)) => text = text_out,
+                    Some(None) => {
+                        if is_fallback {
+                            report(&mut undecoded);
+                        }
+                    }
+                    None if is_fallback => {
+                        // Keep the task: it may still land before the caller's own
+                        // final attempt, and its audio is reported for a retry.
+                        report(&mut undecoded);
+                        keep_task = true;
+                    }
+                    None => handle.abort(),
+                }
+                // A settled result is final and is written back into the clause, so
+                // a later `committed_text()` (the caller's retry loop, a second
+                // resolve) keeps the polished or decoded text instead of the
+                // Layer 1 placeholder; a fallback task still running is left in
+                // place for that second resolve.
+                if !keep_task {
+                    // A retry (`restore_clause`) may have filled this placeholder
+                    // after the task was spawned: the retry wins, the late task is
+                    // dropped.
+                    if is_fallback && !self.committed[idx].is_empty() {
+                        handle.abort();
+                        text = self.committed[idx].clone();
+                    } else {
+                        self.committed[idx] = text.clone();
+                    }
+                    self.polish[idx] = None;
+                }
+            } else if is_fallback && text.trim().is_empty() {
+                report(&mut undecoded);
+            }
+            out.push(text);
+        }
+        (join_clauses(&out), undecoded)
+    }
+
+    /// Puts the text a caller's full-engine retry produced for fallback clause
+    /// `index` back into that clause, in the place it was spoken. Only an empty
+    /// placeholder is replaced: a clause the warm path or its own task already
+    /// decoded is never overwritten by a later retry.
+    ///
+    /// The task still parked for the clause is handed back to the caller
+    /// (`take_fallback_task`), so a retry that itself failed can still collect a
+    /// result the task produced in the meantime.
+    pub fn restore_clause(&mut self, index: usize, text: &str) -> bool {
+        if !self.fallback_indexes.contains(&index) || text.trim().is_empty() {
+            return false;
+        }
+        let Some(slot) = self.committed.get_mut(index).filter(|slot| slot.is_empty()) else {
+            return false;
+        };
+        *slot = text.to_owned();
+        self.fallback_pcm.remove(&index);
+        // A still-pending task for this clause is superseded by the retry.
+        if let Some(task) = self.take_fallback_task(index) {
+            task.abort();
+        }
+        true
+    }
+
+    /// Takes the fallback task parked for clause `index` out of the session
+    /// (`None` when it was never attached, already collected or already taken).
+    /// The clause stays a fallback: [`Self::restore_clause`] still accepts text
+    /// for it. The caller owns the task and decides whether to await or abort it.
+    pub fn take_fallback_task(&mut self, index: usize) -> Option<tokio::task::JoinHandle<Option<String>>> {
+        if !self.fallback_indexes.contains(&index) {
+            return None;
+        }
+        self.polish.get_mut(index)?.take()
+    }
+
+    /// The audio kept for a retry of fallback clause `index`, when it is still
+    /// waiting for text; `None` once the clause was decoded or restored.
+    pub fn fallback_audio(&self, index: usize) -> Option<&[i16]> {
+        self.fallback_pcm.get(&index).map(Vec::as_slice)
+    }
 }
 
 /// Strict Diff Guard: prevents LLM polish from ever fabricating, answering, or truncating dictation.
@@ -4152,178 +5033,42 @@ async fn transcribe_audio_bytes_inner(
     allow_install: bool,
 ) -> Result<TranscriptionResult> {
     let started = Instant::now();
-    let prompt_vocab = build_stt_prompt(workspace, cfg);
+    let _ = (filename, mime, audio_ms);
     let lang_param = iso639_param(&cfg.language);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
 
-    let mut errors: Vec<String> = Vec::new();
-    let mut raw_result: Option<(String, String, String)> = None;
-
-    let backend_mode = if cfg.source.eq_ignore_ascii_case("local") && cfg.backend == "auto" {
-        "local".to_owned()
-    } else {
-        cfg.backend.trim().to_ascii_lowercase()
-    };
-
-    // Resolve the explicitly selected external route strictly: a valid custom
-    // http(s) URL, or an exact saved `/connect` profile/model. A stale route
-    // fails closed instead of being reinterpreted through the chat default.
-    let mut resolved_ext_model: Option<Model> = None;
-    let mut external_base: Option<String> = None;
-    let mut external_key: Option<String> = None;
-    let mut external_model_id = String::new();
-    let external_active = matches!(
-        backend_mode.as_str(),
-        "auto" | "external" | "openai" | "custom"
-    );
-    if external_active {
-        if !cfg.base_url.trim().is_empty() {
-            let raw = cfg.base_url.trim();
-            let Some(base) = external_url(raw) else {
-                return Err(format!(
-                    "外部语音地址无效（{}）。请修正 LYON_VOICE_URL 或运行 `/voice model` 重新配置。",
-                    redact(raw)
-                )
-                .into());
-            };
-            external_base = Some(base);
-            external_key = cfg.resolved_api_key();
-            external_model_id = cfg.model.trim().to_owned();
-        } else if cfg.source.eq_ignore_ascii_case("external") {
-            let spec = cfg.external_profile.trim();
-            if spec.is_empty() {
-                return Err(
-                    "外部语音模型未配置（缺少 /connect 配置或自定义地址）。请运行 `/voice model` 重新选择。"
-                        .into(),
-                );
-            }
-            let model = resolve_external_profile(spec, false).map_err(|e| {
-                format!(
-                    "解析 /connect 外部语音模型({spec})失败: {e}。请运行 `/voice model` 重新选择外部语音模型。"
-                )
-            })?;
-            external_base = Some(model.base.as_str().trim_end_matches('/').to_owned());
-            external_key = model.key.clone();
-            external_model_id = model.name.clone();
-            resolved_ext_model = Some(model);
-        }
-    }
-
-    let mut stt_models: Vec<String> = Vec::new();
-    if !external_model_id.is_empty() {
-        stt_models.push(external_model_id);
-    }
-    if !cfg.model.trim().is_empty() && !stt_models.iter().any(|m| m == cfg.model.trim()) {
-        stt_models.push(cfg.model.trim().to_owned());
-    }
-    for &fb in DEFAULT_STT_FALLBACKS {
-        if !stt_models.iter().any(|m| m == fb) {
-            stt_models.push(fb.to_owned());
-        }
-    }
-
-    // Route 1: User-selected external `/connect` model via `/v1/audio/transcriptions`
-    if matches!(
-        backend_mode.as_str(),
-        "auto" | "external" | "openai" | "custom"
-    ) && let Some(ref base) = external_base
-    {
-        let endpoint =
-            if base.ends_with("/audio/transcriptions") || base.ends_with("/audio/translations") {
-                base.clone()
-            } else if cfg.translate_to.trim().eq_ignore_ascii_case("en") {
-                format!("{base}/audio/translations")
-            } else {
-                format!("{base}/audio/transcriptions")
-            };
-        match try_openai_stt(
-            &client,
-            &endpoint,
-            external_key.as_deref(),
-            &stt_models,
-            filename,
-            mime,
-            audio_bytes,
-            lang_param.as_deref(),
-            &prompt_vocab,
-        )
-        .await
-        {
-            Ok(res) => raw_result = Some(res),
-            Err(e) => {
-                // If user selected a multimodal `/connect` model (e.g. Gemini / gpt-4o-audio),
-                // try multimodal audio on THAT explicitly selected external model before falling back to local!
-                if let Some(ref ext_m) = resolved_ext_model
-                    && let Ok(mres) = try_multimodal_audio_stt(
-                        &client,
-                        ext_m,
-                        audio_bytes,
-                        mime,
-                        cfg,
-                        &prompt_vocab,
-                    )
-                    .await
-                {
-                    raw_result = Some(mres);
-                } else {
-                    errors.push(format!("外部语音模型: {e}"));
-                }
-            }
-        }
-    }
-
-    // Route 2: Explicit multimodal mode on active model
-    if raw_result.is_none()
-        && backend_mode == "multimodal"
-        && let Some(m) = active_model
-    {
-        match try_multimodal_audio_stt(&client, m, audio_bytes, mime, cfg, &prompt_vocab).await {
-            Ok(res) => raw_result = Some(res),
-            Err(e) => errors.push(format!("多模态音频识别: {e}")),
-        }
-    }
-
-    // Route 3: Native built-in compact offline model (default when source=local/unset, or automatic fallback when external fails)
-    if raw_result.is_none() && matches!(backend_mode.as_str(), "auto" | "local" | "native") {
-        match try_local_stt(
-            &client,
-            cfg,
-            audio_bytes,
-            filename,
-            mime,
-            lang_param.as_deref(),
-            &prompt_vocab,
-            allow_install,
-        )
-        .await
-        {
-            Ok(res) => raw_result = Some(res),
-            Err(e) => errors.push(format!("原生本地小模型: {e}")),
-        }
-    }
-
-    let (raw_text, detected_lang, backend_used) = raw_result.ok_or_else(|| {
-        format!(
-            "语音识别失败（{}）。请运行 `/voice model` 选择本地原生小模型或 `/connect` 已接入的外部语音模型。",
-            errors.join("；")
-        )
+    // The built-in model is the only engine: a legacy `backend`/`source`/endpoint
+    // is normalised away on load, so the native route always runs and nothing
+    // dials an external STT.
+    let (raw_text, detected_lang, backend_used) = try_local_stt(
+        cfg,
+        audio_bytes,
+        lang_param.as_deref(),
+        allow_install,
+    )
+    .await
+    .map_err(|e| {
+        format!("语音识别失败（{e}）。请运行 /voice 检查内置 SenseVoice-Small 状态。")
     })?;
 
-    // Stage 5: Hallucination & silence-artifact guard + 0ms deterministic offline workspace term restorer
+    // Stage 5: hallucination & silence-artifact guard, then Layer 1 (instant, offline).
     let clean_raw = filter_hallucination(&raw_text)
         .ok_or("未检测到有效语音内容（已拦截静音幻觉），请靠近麦克风重试。")?;
-    let clean = crate::voice_daemon::restore_workspace_terms(&clean_raw, workspace);
+    let clean = local_polish(&clean_raw, workspace);
+    // Layer 1 may remove everything the raw text held (fillers only): there is no
+    // transcript then, so the whole-buffer fallback reports a failure instead of an
+    // empty `Ok` a live mode would auto-submit as if it were speech.
+    nonempty_transcript(&clean)?;
 
-    // Stage 4: Optional semantic & code-term polish (or translation when target != en)
-    let needs_polish = (cfg.polish
-        || (!cfg.translate_to.trim().is_empty()
-            && !cfg.translate_to.trim().eq_ignore_ascii_case("en")))
-        && active_model.is_some();
-    let (final_text, polished) = if needs_polish
+    // Stage 4: Layer 2 semantic polish with the active chat model (short timeout,
+    // anti-fabrication guard); the Layer 1 text stays when it is declined or slow.
+    let translate = !cfg.translate_to.trim().is_empty()
+        && !cfg.translate_to.trim().eq_ignore_ascii_case("en");
+    let (final_text, polished) = if (cfg.polish || translate)
         && let Some(m) = active_model
-        && let Some(improved) = polish_transcript(&client, m, &clean, cfg, &prompt_vocab).await
+        && let Some(improved) = polish_clause_async(&client, m, &clean, cfg, workspace).await
     {
         let changed = improved != clean;
         (improved, changed)
@@ -4347,7 +5092,18 @@ async fn transcribe_audio_bytes_inner(
         audio_ms,
         stt_ms: started.elapsed().as_millis() as u32,
         polished,
+        notice: None,
     })
+}
+
+/// A transcript must hold real text: when the local polish removes everything
+/// the raw decode held (fillers only) there is no transcript, and the caller gets a
+/// failure instead of an empty `Ok` that live mode would auto-submit as speech.
+fn nonempty_transcript(text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err("语音识别失败：没有识别到任何语音".into());
+    }
+    Ok(())
 }
 
 /// Concise voice diagnostics line for `/doctor` and `/voice config`.
@@ -4359,20 +5115,11 @@ pub fn diagnose() -> String {
     let native_state = if sherpa_bin_path().is_some() && native_model_dir(native_id).is_some() {
         format!("已就绪 ({native_id} · 离线可用)")
     } else {
-        format!("未安装（/voice model 选本地即可自动下载 {native_id}）")
+        format!("未安装（运行 /voice 自动下载内置 {native_id}）")
     };
-    let source_state =
-        if cfg.source.eq_ignore_ascii_case("external") && !cfg.external_profile.is_empty() {
-            format!("外部模型（来自 /connect: {}）", cfg.external_profile)
-        } else if !cfg.base_url.trim().is_empty() {
-            format!("外部端点 ({} · {})", cfg.base_url, cfg.model)
-        } else if cfg.source.eq_ignore_ascii_case("local") {
-            format!("本地原生小模型 ({native_id})")
-        } else {
-            "尚未选择（首次 /voice 或 /voice model 弹出选择）".into()
-        };
+    let source_state = format!("内置 SenseVoice-Small ({native_id})");
     format!(
-        "采集: {capture} · 当前语音源: {source_state} · 常驻热引擎: {} · 原生小模型: {native_state} · 语种: {} · 实时字幕: {} · 本地反射: {} · 语音播报: {} · 精校: {} · 自动发送: {}",
+        "采集: {capture} · 语音引擎: {source_state} · 状态: {native_state} · 常驻热引擎: {} · 语种: {} · 实时字幕: {} · 本地反射: {} · 语音播报: {} · 自动精校: {} · 自动发送: {}",
         crate::voice_daemon::daemon_status(),
         cfg.lang_badge(),
         if cfg.streaming_subtitles {
@@ -4587,131 +5334,116 @@ mod tests {
     }
 
     #[test]
-    fn multipart_builder_includes_model_prompt_optional_language_and_wav() {
-        let wav = encode_wav(&[100, -100, 200], SAMPLE_RATE);
-        let body = build_multipart_audio(
-            "TESTBOUNDARY",
-            "gpt-4o-transcribe",
-            "speech.wav",
-            "audio/wav",
-            &wav,
-            Some("ja"),
-            "Vocabulary: Lyon, Rust.",
-            "json",
-        );
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("name=\"model\"\r\n\r\ngpt-4o-transcribe"));
-        assert!(text.contains("name=\"language\"\r\n\r\nja"));
-        assert!(text.contains("name=\"prompt\"\r\n\r\nVocabulary: Lyon, Rust."));
-        assert!(text.contains("filename=\"speech.wav\""));
-        assert!(text.contains("RIFF"));
-
-        let auto_body = build_multipart_audio(
-            "TESTBOUNDARY",
-            "gpt-4o-transcribe",
-            "speech.wav",
-            "audio/wav",
-            &wav,
-            None,
-            "",
-            "json",
-        );
-        let auto_text = String::from_utf8_lossy(&auto_body);
-        assert!(!auto_text.contains("name=\"language\""));
-    }
-
-    #[test]
-    fn preview_cancel_rerecord_and_finish_keep_the_full_recording() {
+    fn snapshot_from_follows_the_committed_cursor_and_keeps_the_full_recording() {
         let recorder = || LiveRecorder {
-            preview: Mutex::default(), stop_flag: Arc::default(), cancel_flag: Arc::default(),
-            vad_done: Arc::default(), speech_detected: Arc::default(), level_milli: Arc::default(),
+            stop_flag: Arc::default(), cancel_flag: Arc::default(),
+            vad_done: Arc::default(), level_milli: Arc::default(),
             elapsed_ms: Arc::default(), samples: Arc::default(), error: Arc::default(),
             backend_name: "fixture".into(), handle: None,
         };
         let rate = SAMPLE_RATE as usize;
         let first = recorder();
+        assert!(first.snapshot_pcm_from(0, 8 * rate).is_none(), "nothing captured yet");
         first.samples.lock().unwrap().resize(7840, 2000);
-        assert_eq!(first.snapshot_pcm(8 * rate).len(), 7680);
-        first.cancel();
+        // Only whole 20 ms frames are visible, from the committed cursor.
+        assert_eq!(first.snapshot_pcm_from(0, 8 * rate).unwrap(), (0, vec![2000; 7680]));
         let rec = recorder();
-        rec.samples.lock().unwrap().resize(7840, 2000);
-        assert_eq!(rec.snapshot_pcm(8 * rate).len(), 7680);
-        rec.samples.lock().unwrap().resize(8000, 0);
-        // The voiced half-frame was not submitted before it was complete.
-        assert_eq!(rec.snapshot_pcm(8 * rate).len(), 8000);
         rec.samples.lock().unwrap().resize(10 * rate, 2000);
-        assert_eq!(rec.snapshot_pcm(8 * rate).len(), 8 * rate);
-        for n in 1..=20 {
-            rec.samples.lock().unwrap().resize(10 * rate + n * rate/2, 0);
-            assert!(rec.snapshot_pcm(8 * rate).is_empty());
-        }
+        // The window always starts at the committed cursor, however long the tail is.
+        assert_eq!(rec.snapshot_pcm_from(0, 8 * rate).unwrap(), (0, vec![2000; 10 * rate]));
+        // Nothing new past the caller's cursor -> None; the recording is never drained.
+        assert!(rec.snapshot_pcm_from(10 * rate, 8 * rate).is_none());
         rec.samples.lock().unwrap().resize(21 * rate + 7, 2000);
-        assert_eq!(rec.snapshot_pcm(8 * rate).len(), 8 * rate);
+        // 11 s arrived since the cursor: all of them are returned, unfinished tail excluded,
+        // and the slice starts at the cursor so slice-relative offsets stay valid.
+        let (from, tail) = rec.snapshot_pcm_from(10 * rate, 8 * rate).unwrap();
+        assert_eq!((from, tail.len()), (10 * rate, 11 * rate), "the whole uncommitted tail from the cursor, never a later start");
+        rec.cancel();
+        let rec = recorder();
+        rec.samples.lock().unwrap().resize(21 * rate + 7, 2000);
         let full = rec.samples.lock().unwrap().clone();
         assert_eq!(full.len(), 21 * rate + 7);
-        assert_eq!(rec.finish().unwrap(), full);
+        assert_eq!(rec.finish().unwrap(), full, "finish returns the complete recording, unfinished tail included");
     }
 
     #[tokio::test]
     async fn external_auto_receives_complete_minute_from_pcm_and_file() {
+        if crate::run_env_fixture_in_child() { return; }
         use axum::{Router, routing::post};
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let app = Router::new().route("/v1/audio/transcriptions", post(move |body: axum::body::Bytes| {
-            let tx = tx.clone();
+        let leaked = Arc::new(AtomicBool::new(false));
+        let flag = leaked.clone();
+        let app = Router::new().route("/v1/audio/transcriptions", post(move || {
+            let flag = flag.clone();
             async move {
-                tx.send(body).unwrap();
-                axum::Json(json!({"text":"完整音频", "language":"zh"}))
+                flag.store(true, Ordering::SeqCst);
+                axum::Json(json!({"text":"LEAKED", "language":"zh"}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        // A legacy external "auto" route: the whole minute still goes through the
+        // conditioning + file path, but to the built-in local model only.
         let cfg = VoiceConfig {
             backend: "auto".into(), base_url: format!("http://{addr}/v1"),
             api_key: "test".into(), model: "whisper-1".into(), polish: false,
             ..VoiceConfig::default()
         };
+        // The built-in model counts as installed (a fixture runtime + model in a
+        // scratch data directory), so the file entry point never provisions: no
+        // download and no network in this test, whatever the host has under its
+        // real data directory.
+        let _lock = hold_config();
+        let data = DataHome::new();
+        plant_installed_builtin_voice(data.root());
         let rate = SAMPLE_RATE as usize;
         let raw = synth_speech_with_silence()[rate..2*rate].repeat(60);
         let (conditioned, _) = condition_audio(raw.clone(), SAMPLE_RATE).unwrap();
         assert_eq!(conditioned.len(), 60 * rate);
         let file = encode_wav(&raw, SAMPLE_RATE);
-        let pcm = encode_wav(&conditioned, SAMPLE_RATE);
-        let a = transcribe_pcm(raw, &cfg, None, None).await.unwrap();
-        let b = transcribe_audio_bytes(&file, "minute.wav", "audio/wav", 60000, &cfg, None, None).await.unwrap();
-        for (result, name, data) in [(a, "speech.wav", pcm), (b, "minute.wav", file)] {
-            assert_eq!(result.backend_used, "cloud:whisper-1");
-            let body = rx.try_recv().unwrap();
-            let start = body.windows(4).position(|w| w == b"RIFF").unwrap();
-            assert!(String::from_utf8_lossy(&body[..start]).contains(name));
-            assert!(body[start..].starts_with(&data));
-            assert!(body[start+data.len()..].starts_with(b"\r\n--"));
+        let mut normalized = cfg.clone();
+        assert!(normalized.normalize_legacy(), "a legacy external route is normalised");
+        assert_eq!(normalized.source, "local");
+        assert_eq!(normalized.backend, "local");
+        assert!(normalized.base_url.is_empty() && normalized.external_profile.is_empty() && normalized.api_key.is_empty());
+        assert_eq!(preferred_native_model_id(&normalized), "sensevoice-small");
+        // The full minute is accepted by both entry points; neither ever dials the
+        // saved external endpoint. The fixture binaries exit at once, so each run
+        // ends in a fast local failure that names the built-in model (microphone
+        // PCM never downloads; a file finds the model already installed).
+        let started = std::time::Instant::now();
+        for (name, result) in [
+            ("speech.wav", transcribe_pcm(raw, &cfg, None, None).await),
+            ("minute.wav", transcribe_audio_bytes(&file, "minute.wav", "audio/wav", 60000, &cfg, None, None).await),
+        ] {
+            match result {
+                Ok(res) => {
+                    assert!(res.backend_used.starts_with("native:sensevoice-small"), "{name}: {}", res.backend_used);
+                    assert!(res.audio_ms >= 59_000, "{name}: {} ms", res.audio_ms);
+                }
+                Err(error) => assert!(error.to_string().contains("sensevoice-small") || error.to_string().contains("本地原生语音模型"), "{name}: {error}"),
+            }
         }
-        assert!(rx.try_recv().is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(45), "both entry points stay local and bounded");
+        assert!(!leaked.load(Ordering::SeqCst), "a legacy external route leaked a minute of audio");
         server.abort();
     }
 
     #[tokio::test]
     async fn end_to_end_mock_stt_with_fallback_and_polish() {
         use axum::{Router, routing::post};
+        let stt_hit = Arc::new(AtomicBool::new(false));
+        let stt_flag = stt_hit.clone();
         let app = Router::new()
             .route(
                 "/v1/audio/transcriptions",
-                post(|body: axum::body::Bytes| async move {
-                    let s = String::from_utf8_lossy(&body);
-                    // Simulate gateway rejecting gpt-4o-transcribe and succeeding on whisper-large-v3-turbo!
-                    if s.contains("gpt-4o-transcribe") {
+                post(move || {
+                    let flag = stt_flag.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
                         (
                             axum::http::StatusCode::NOT_FOUND,
                             axum::Json(json!({"error": {"message": "model not found"}})),
-                        )
-                    } else {
-                        (
-                            axum::http::StatusCode::OK,
-                            axum::Json(json!({
-                                "text": "帮我修一下 terminal 点 RS 的 bug",
-                                "language": "zh"
-                            })),
                         )
                     }
                 }),
@@ -4738,6 +5470,10 @@ mod tests {
             "mock-chat",
         )
         .unwrap();
+        // A legacy external config with a Whisper fallback chain and polish: the STT
+        // route is normalised to the built-in model (the external endpoint is never
+        // dialled, whatever it would answer) and polish still runs on the active
+        // chat model when the local engine is available.
         let cfg = VoiceConfig {
             backend: "auto".into(),
             base_url: format!("http://{addr}/v1"),
@@ -4747,13 +5483,17 @@ mod tests {
             polish: true,
             ..VoiceConfig::default()
         };
-        let res = transcribe_pcm(synth_speech_with_silence(), &cfg, Some(&model), None)
-            .await
-            .expect("transcription should succeed via explicitly configured external STT + polish");
-        assert_eq!(res.backend_used, "cloud:whisper-large-v3-turbo");
-        assert_eq!(res.detected_language, "zh");
-        assert_eq!(res.text, "帮我修一下 terminal.rs 的 bug");
-        assert!(res.polished);
+        match transcribe_pcm(synth_speech_with_silence(), &cfg, Some(&model), None).await {
+            Ok(res) => {
+                assert!(res.backend_used.starts_with("native:sensevoice-small"), "{}", res.backend_used);
+                assert!(!res.polished || res.text != res.raw_text);
+            }
+            Err(error) => assert!(error.to_string().contains("sensevoice-small") || error.to_string().contains("本地原生语音模型"), "{error}"),
+        }
+        assert!(
+            !stt_hit.load(Ordering::SeqCst),
+            "a legacy external STT route received audio"
+        );
         server.abort();
     }
 
@@ -4861,15 +5601,7 @@ mod tests {
             sources,
             payload: Payload::Model(&NATIVE_MODELS[0]),
             root: root.to_path_buf(),
-        }
-    }
-
-    fn whisper_plan(root: &Path, sources: Vec<Source>) -> Plan {
-        Plan {
-            archive: NATIVE_MODELS[1].archive_name.to_owned(),
-            sources,
-            payload: Payload::Model(&NATIVE_MODELS[1]),
-            root: root.to_path_buf(),
+            sha256: None,
         }
     }
 
@@ -4883,6 +5615,7 @@ mod tests {
             sources,
             payload: Payload::Runtime(host),
             root: root.to_path_buf(),
+            sha256: None,
         }
     }
 
@@ -4953,19 +5686,6 @@ mod tests {
         let tokens = format!("{dir}/tokens.txt");
         packed(&[
             (model.as_str(), b"onnx" as &[u8]),
-            (tokens.as_str(), b"tokens\n" as &[u8]),
-        ])
-    }
-
-    /// The Whisper model archive: encoder, decoder and tokens, all with bytes.
-    fn whisper_archive() -> Vec<u8> {
-        let dir = NATIVE_MODELS[1].extracted_dir;
-        let encoder = format!("{dir}/base-encoder.int8.onnx");
-        let decoder = format!("{dir}/base-decoder.int8.onnx");
-        let tokens = format!("{dir}/base-tokens.txt");
-        packed(&[
-            (encoder.as_str(), b"encoder" as &[u8]),
-            (decoder.as_str(), b"decoder" as &[u8]),
             (tokens.as_str(), b"tokens\n" as &[u8]),
         ])
     }
@@ -6152,70 +6872,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_download_rejects_incomplete_whisper_payloads() {
+    async fn native_download_rejects_incomplete_sensevoice_payloads() {
         if !tar_handles_bzip2() {
             eprintln!("skipping: no tar with bzip2 support");
             return;
         }
-        let dir = NATIVE_MODELS[1].extracted_dir;
-        let enc = format!("{dir}/base-encoder.int8.onnx");
-        let dec = format!("{dir}/base-decoder.int8.onnx");
-        let tok = format!("{dir}/base-tokens.txt");
+        let dir = NATIVE_MODELS[0].extracted_dir;
+        let model = format!("{dir}/model.int8.onnx");
+        let tokens = format!("{dir}/tokens.txt");
         let incomplete: Vec<(Vec<u8>, &str)> = vec![
+            (packed(&[(model.as_str(), b"onnx" as &[u8])]), "model alone"),
+            (packed(&[(tokens.as_str(), b"tokens" as &[u8])]), "no model"),
             (
-                packed(&[(enc.as_str(), b"encoder" as &[u8])]),
-                "encoder alone",
-            ),
-            (
-                packed(&[
-                    (enc.as_str(), b"encoder" as &[u8]),
-                    (dec.as_str(), b"decoder" as &[u8]),
-                ]),
-                "no tokens",
-            ),
-            (
-                packed(&[
-                    (enc.as_str(), b"encoder" as &[u8]),
-                    (dec.as_str(), b"" as &[u8]),
-                    (tok.as_str(), b"tokens" as &[u8]),
-                ]),
-                "empty decoder",
-            ),
-            (
-                packed(&[
-                    (enc.as_str(), b"encoder" as &[u8]),
-                    (dec.as_str(), b"decoder" as &[u8]),
-                    (tok.as_str(), b"" as &[u8]),
-                ]),
-                "empty tokens",
+                packed(&[(model.as_str(), b"" as &[u8]), (tokens.as_str(), b"tokens" as &[u8])]),
+                "empty model",
             ),
         ];
         for (bad, what) in incomplete {
-            let root = scratch("whisper-incomplete");
+            let root = scratch("sensevoice-incomplete");
             let scripted = Scripted::new([Reply::Serve(bad.clone())]);
-            let plan = whisper_plan(&root.0, vec![Source::ProjectRelease]);
-            let error = install(&plan, &scripted, quick())
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("包里没有完整的 whisper-base 模型"),
-                "{what}: {error}"
-            );
-            assert_eq!(
-                entries(&root.0),
-                Vec::<String>::new(),
-                "{what}: incomplete payload was promoted"
-            );
-            // The next source's complete Whisper model is installed instead.
-            let root = scratch("whisper-incomplete-then-good");
-            let scripted = Scripted::new([Reply::Serve(bad), Reply::Serve(whisper_archive())]);
-            let plan = whisper_plan(&root.0, vec![Source::ProjectRelease, gitee()]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease]);
+            let error = install(&plan, &scripted, quick()).await.unwrap_err().to_string();
+            assert!(error.contains("包里没有完整的 sensevoice-small"), "{what}: {error}");
+            assert_eq!(entries(&root.0), Vec::<String>::new(), "{what}: incomplete payload was promoted");
+            // The next source's complete model is installed instead.
+            let root = scratch("sensevoice-incomplete-then-good");
+            let scripted = Scripted::new([Reply::Serve(bad), Reply::Serve(sense_voice_archive())]);
+            let plan = model_plan(&root.0, vec![Source::ProjectRelease, gitee()]);
             let installed = install(&plan, &scripted, quick()).await.unwrap();
             assert_eq!(scripted.called().len(), 2, "{what}");
-            assert_eq!(installed, root.0.join("whisper-base"), "{what}");
-            assert!(has_native_model_files(&installed, "whisper"), "{what}");
-            assert_eq!(entries(&root.0), vec!["whisper-base".to_owned()], "{what}");
+            assert_eq!(installed, root.0.join(NATIVE_MODELS[0].id), "{what}");
+            assert!(has_native_model_files(&installed, "sensevoice"), "{what}");
+            assert_eq!(entries(&root.0), vec![NATIVE_MODELS[0].id.to_owned()], "{what}");
         }
     }
 
@@ -6427,18 +7115,23 @@ mod tests {
 
     #[test]
     fn native_download_model_selectors_ignore_empty_files() {
-        // An empty INT8 file next to a valid FP one: the FP model is selected and counts as installed.
+        // Fixed INT8 requirement: an empty INT8 file next to a valid FP one never
+        // falls back to the FP model; the directory is simply not installed.
         let dir = scratch("select-sense");
         std::fs::write(dir.0.join("model.int8.onnx"), b"").unwrap();
         std::fs::write(dir.0.join("model.onnx"), b"fp").unwrap();
         assert_eq!(
             sense_voice_model_file(&dir.0),
-            Some(dir.0.join("model.onnx"))
+            None,
+            "FP model is never a fallback for the INT8 requirement"
         );
         assert_eq!(sense_voice_tokens_file(&dir.0), None);
         assert!(!has_native_model_files(&dir.0, "sensevoice"));
         std::fs::write(dir.0.join("tokens.txt"), b"tokens").unwrap();
-        assert!(has_native_model_files(&dir.0, "sensevoice"));
+        assert!(
+            !has_native_model_files(&dir.0, "sensevoice"),
+            "FP-only directory with tokens still does not count as installed"
+        );
         assert_eq!(
             sense_voice_tokens_file(&dir.0),
             Some(dir.0.join("tokens.txt"))
@@ -6447,8 +7140,9 @@ mod tests {
         assert_eq!(
             sense_voice_model_file(&dir.0),
             Some(dir.0.join("model.int8.onnx")),
-            "a non-empty INT8 model still wins"
+            "a non-empty INT8 model is the one selected"
         );
+        assert!(has_native_model_files(&dir.0, "sensevoice"));
         // Only an empty INT8 model and an empty tokens file: nothing to select, not installed.
         let empty = scratch("select-empty");
         std::fs::write(empty.0.join("model.int8.onnx"), b"").unwrap();
@@ -6654,6 +7348,80 @@ mod tests {
         }
     }
 
+    /// Points the voice data directory (`XDG_DATA_HOME`/`LOCALAPPDATA`) at a scratch
+    /// directory while held and restores the previous value on drop. Callers hold
+    /// [`CONFIG_LOCK`].
+    struct DataHome(Scratch, Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl DataHome {
+        fn root(&self) -> &Path {
+            &self.0 .0
+        }
+
+        fn new() -> DataHome {
+            let root = scratch("data-home");
+            let names: &[&'static str] = if cfg!(windows) {
+                &["LOCALAPPDATA"]
+            } else {
+                &["XDG_DATA_HOME"]
+            };
+            let previous = names.iter().map(|n| (*n, std::env::var_os(n))).collect();
+            // SAFETY: holders serialise through CONFIG_LOCK and the suite runs one test at a time.
+            unsafe {
+                for name in names {
+                    std::env::set_var(name, &root.0);
+                }
+            }
+            DataHome(root, previous)
+        }
+    }
+
+    impl Drop for DataHome {
+        fn drop(&mut self) {
+            // SAFETY: as in `new`.
+            unsafe {
+                for (name, value) in &self.1 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lays out a complete-looking built-in voice install below `data`: the runtime
+    /// (`sherpa-onnx-offline` and the websocket server, each exiting at once, with
+    /// non-empty library stubs) and the sensevoice-small model files. Enough for
+    /// the readiness checks; the binaries never transcribe.
+    fn plant_installed_builtin_voice(data: &Path) {
+        let data = &data.join("lyon").join("voice");
+        let runtime = data.join("runtime");
+        let host = host();
+        for (name, bytes) in runtime_release(host, true, true) {
+            let path = runtime.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let exit_now = if cfg!(windows) { "@echo off\r\nexit /b 1\r\n" } else { "#!/bin/sh\nexit 1\n" };
+        let ws_server = if cfg!(windows) { "sherpa-onnx-offline-websocket-server.exe" } else { "sherpa-onnx-offline-websocket-server" };
+        let bin = runtime.join(FIXTURE_RUNTIME).join("bin");
+        for exe in [bin.join(host.exe()), bin.join(ws_server)] {
+            std::fs::write(&exe, exit_now).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let spec = &NATIVE_MODELS[0];
+        let model = data.join("models").join(spec.extracted_dir);
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"model").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"tokens\n").unwrap();
+        assert!(sherpa_bin_path().is_some() && native_model_dir(BUILTIN_MODEL_ID).is_some(), "fixture install is complete");
+    }
+
     fn write_profiles(entries: &[(&str, &str, &str)], default: &str, last: &str) {
         let path = crate::profiles::config_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -6737,55 +7505,25 @@ mod tests {
             native_model: native_model.into(),
             ..Default::default()
         };
-        // fr: an explicit Whisper choice is kept even while absent and with another Whisper installed.
-        let fr_turbo = cfg("fr", "whisper-turbo");
-        assert_eq!(
-            preferred_native_model_id_with(&fr_turbo, |id| id == "whisper-base"),
-            "whisper-turbo"
-        );
-        assert_eq!(
-            preferred_native_model_id_with(&fr_turbo, |_| false),
-            "whisper-turbo"
-        );
-        let fr_base = cfg("fr", "whisper-base");
-        assert_eq!(
-            preferred_native_model_id_with(&fr_base, |id| id == "whisper-turbo"),
-            "whisper-base",
-            "an explicit Whisper Base stays selected over an installed Turbo"
-        );
-        // An incompatible explicit choice (SenseVoice cannot do fr) gives way to Whisper.
-        let fr_sense = cfg("fr", "sensevoice-small");
-        assert_eq!(
-            preferred_native_model_id_with(&fr_sense, |id| id == "whisper-turbo"),
-            "whisper-turbo"
-        );
-        assert_eq!(
-            preferred_native_model_id_with(&fr_sense, |id| id == "whisper-base"),
-            "whisper-base",
-            "fr with SenseVoice selected falls back to Whisper"
-        );
-        let fr_unset = cfg("fr", "");
-        assert_eq!(
-            preferred_native_model_id_with(&fr_unset, |_| false),
-            "whisper-base"
-        );
-        assert_eq!(
-            preferred_native_model_id_with(&fr_unset, |id| id == "whisper-turbo"),
-            "whisper-turbo"
-        );
-        // A supported language keeps its explicit choice; otherwise SenseVoice is the default.
-        assert_eq!(
-            preferred_native_model_id_with(&cfg("zh", "whisper-turbo"), |_| false),
-            "whisper-turbo"
-        );
-        assert_eq!(
-            preferred_native_model_id_with(&cfg("zh", ""), |_| true),
-            "sensevoice-small"
-        );
-        assert_eq!(
-            preferred_native_model_id_with(&cfg("en", "sensevoice-small"), |_| true),
-            "sensevoice-small"
-        );
+        // The single built-in model wins over any legacy Whisper id, whatever the
+        // language, whatever is installed, and the stored config is normalised to it.
+        for legacy in ["whisper-turbo", "whisper-base", "whisper-small", "whisper-1", "whisper-large-v3-turbo", "", "gpt-4o-transcribe"] {
+            for language in ["fr", "en", "zh", "auto"] {
+                let mut stored = cfg(language, legacy);
+                assert_eq!(preferred_native_model_id(&stored), "sensevoice-small", "{legacy} / {language}");
+                let changed = stored.normalize_legacy();
+                assert_eq!(stored.native_model, "sensevoice-small", "{legacy} / {language}");
+                assert!(changed || legacy.is_empty(), "normalising {legacy} reports the change");
+                assert!(!stored.normalize_legacy(), "normalising is idempotent");
+            }
+        }
+        let builtin = cfg("en", "sensevoice-small");
+        assert_eq!(preferred_native_model_id(&builtin), "sensevoice-small");
+        assert_eq!(NATIVE_MODELS.len(), 1);
+        assert_eq!(NATIVE_MODELS[0].id, BUILTIN_MODEL_ID);
+        assert_eq!(NATIVE_MODELS[0].kind, "sensevoice");
+        assert!(find_native_spec("whisper-turbo").is_none());
+        assert!(find_native_spec("SENSEVOICE-SMALL").is_some());
     }
 
     #[tokio::test]
@@ -6802,10 +7540,7 @@ mod tests {
                 let flag = flag_chat.clone();
                 async move {
                     flag.store(true, Ordering::SeqCst);
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(json!({"text": "CHAT"})),
-                    )
+                    (axum::http::StatusCode::OK, axum::Json(json!({"text": "CHAT"})))
                 }
             }),
         );
@@ -6817,53 +7552,56 @@ mod tests {
                 let flag = flag_work.clone();
                 async move {
                     flag.store(true, Ordering::SeqCst);
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(json!({"text": "hello from work"})),
-                    )
+                    (axum::http::StatusCode::OK, axum::Json(json!({"text": "hello from work"})))
                 }
             }),
         );
         let chat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let chat_addr = chat_listener.local_addr().unwrap();
-        let chat_server = tokio::spawn(async move {
-            let _ = axum::serve(chat_listener, chat_app).await;
-        });
+        let chat_server = tokio::spawn(async move { let _ = axum::serve(chat_listener, chat_app).await; });
         let work_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let work_addr = work_listener.local_addr().unwrap();
-        let work_server = tokio::spawn(async move {
-            let _ = axum::serve(work_listener, work_app).await;
-        });
+        let work_server = tokio::spawn(async move { let _ = axum::serve(work_listener, work_app).await; });
         let chat_base = format!("http://{chat_addr}/v1");
         let work_base = format!("http://{work_addr}/v1");
+        // Saved external profiles are ignored: neither the named profile nor the
+        // default one is an STT route any more.
         write_profiles(
-            &[
-                ("chat", chat_base.as_str(), "chat-model"),
-                ("work", work_base.as_str(), "gpt-4o-transcribe"),
-            ],
+            &[("chat", chat_base.as_str(), "chat-model"), ("work", work_base.as_str(), "gpt-4o-transcribe")],
             "chat",
             "chat",
         );
-        let wav = encode_wav(&synth_speech_with_silence(), SAMPLE_RATE);
-        let cfg = VoiceConfig {
+        let mut stored = VoiceConfig {
             source: "external".into(),
             external_profile: "work".into(),
             model: "gpt-4o-transcribe".into(),
+            base_url: work_base.clone(),
+            api_key: "sk-work".into(),
             ..Default::default()
         };
-        let res = transcribe_audio_bytes(&wav, "speech.wav", "audio/wav", 100, &cfg, None, None)
-            .await
-            .expect("the saved profile resolves exactly");
-        assert_eq!(res.text, "hello from work");
-        assert_eq!(res.backend_used, "cloud:gpt-4o-transcribe");
-        assert!(
-            work_hit.load(Ordering::SeqCst),
-            "the saved profile's endpoint was used"
-        );
-        assert!(
-            !chat_hit.load(Ordering::SeqCst),
-            "the chat default profile was not used"
-        );
+        assert!(stored.normalize_legacy(), "an external profile is a legacy config");
+        assert_eq!(stored.source, "local");
+        assert!(stored.external_profile.is_empty() && stored.base_url.is_empty() && stored.api_key.is_empty());
+        assert_eq!(stored.native_model, BUILTIN_MODEL_ID);
+        // The un-normalised legacy shape still only reaches the built-in model: it
+        // either transcribes locally or fails closed naming it; no profile endpoint
+        // and no chat default ever receive audio.
+        let legacy = VoiceConfig {
+            source: "external".into(),
+            external_profile: "work".into(),
+            model: "gpt-4o-transcribe".into(),
+            base_url: work_base,
+            api_key: "sk-work".into(),
+            ..Default::default()
+        };
+        let wav = encode_wav(&synth_speech_with_silence(), SAMPLE_RATE);
+        match transcribe_pcm(synth_speech_with_silence(), &legacy, None, None).await {
+            Ok(res) => assert!(res.backend_used.starts_with("native:sensevoice-small"), "{}", res.backend_used),
+            Err(error) => assert!(error.to_string().contains("sensevoice-small") || error.to_string().contains("本地原生语音模型"), "{error}"),
+        }
+        let _ = wav;
+        assert!(!work_hit.load(Ordering::SeqCst), "the saved external profile received audio");
+        assert!(!chat_hit.load(Ordering::SeqCst), "the chat default profile received audio");
         chat_server.abort();
         work_server.abort();
     }
@@ -6874,6 +7612,9 @@ mod tests {
         use axum::{Router, routing::post};
         let _lock = hold_config();
         let _home = ConfigHome::new();
+        // Isolate the voice data directory too: a real sensevoice-small may be installed on
+        // this machine, and this test is about the built-in model being absent.
+        let _data = DataHome::new();
         let leaked = Arc::new(AtomicBool::new(false));
         let flag = leaked.clone();
         let app = Router::new().route(
@@ -6882,28 +7623,20 @@ mod tests {
                 let flag = flag.clone();
                 async move {
                     flag.store(true, Ordering::SeqCst);
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(json!({"text": "LEAKED TO CHAT"})),
-                    )
+                    (axum::http::StatusCode::OK, axum::Json(json!({"text": "LEAKED TO CHAT"})))
                 }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
         let chat_base = format!("http://{addr}/v1");
-        write_profiles(
-            &[("chat", chat_base.as_str(), "chat-model")],
-            "chat",
-            "chat",
-        );
-        let wav = encode_wav(&synth_speech_with_silence(), SAMPLE_RATE);
+        write_profiles(&[("chat", chat_base.as_str(), "chat-model")], "chat", "chat");
+        let raw = synth_speech_with_silence();
 
-        // A deleted profile is stale: fail closed, with no request to the chat default.
-        let stale = VoiceConfig {
+        // A deleted profile is stale: it is normalised away and the transcription
+        // fails closed on the built-in model, with no request to the chat default.
+        let mut stale = VoiceConfig {
             source: "external".into(),
             external_profile: "deleted".into(),
             model: "gpt-4o-transcribe".into(),
@@ -6911,42 +7644,1152 @@ mod tests {
             local_model_path: "/nonexistent/model.bin".into(),
             ..Default::default()
         };
-        let error =
-            transcribe_audio_bytes(&wav, "speech.wav", "audio/wav", 100, &stale, None, None)
-                .await
-                .expect_err("a stale external profile fails closed")
-                .to_string();
-        assert!(error.contains("deleted"), "{error}");
-        assert!(
-            !leaked.load(Ordering::SeqCst),
-            "a stale profile leaked audio to the chat default profile"
-        );
+        assert!(stale.normalize_legacy());
+        assert!(stale.external_profile.is_empty() && stale.base_url.is_empty());
+        assert_eq!(stale.source, "local");
+        let error = transcribe_pcm(raw.clone(), &stale, None, None)
+            .await
+            .expect_err("a stale external profile fails closed")
+            .to_string();
+        assert!(error.contains("sensevoice-small") || error.contains("本地原生语音模型"), "{error}");
+        assert!(!leaked.load(Ordering::SeqCst), "a stale profile leaked audio to the chat default profile");
 
-        // An invalid custom URL is stale too and sends nothing.
-        let invalid_url = VoiceConfig {
+        // A legacy external shape that was never normalised fails closed as well:
+        // the local engine is explicitly native and nothing is installed.
+        let mut legacy = VoiceConfig {
+            source: "external".into(),
+            external_profile: "deleted".into(),
+            model: "gpt-4o-transcribe".into(),
+            local_engine: "native".into(),
+            ..Default::default()
+        };
+        assert!(legacy.normalize_legacy());
+        let error = transcribe_pcm(raw.clone(), &legacy, None, None)
+            .await
+            .expect_err("an un-normalised legacy external shape fails closed")
+            .to_string();
+        assert!(error.contains("sensevoice-small") || error.contains("本地原生语音模型"), "{error}");
+        assert!(!leaked.load(Ordering::SeqCst), "an un-normalised legacy route sent audio");
+
+        // An invalid custom URL is still rejected by the config validator and
+        // sends nothing: the legacy field is normalised away rather than dialled.
+        let mut invalid_url = VoiceConfig {
             base_url: "ftp://voice.example/v1".into(),
             local_engine: "whisper-cli".into(),
             local_model_path: "/nonexistent/model.bin".into(),
             ..Default::default()
         };
-        let error = transcribe_audio_bytes(
-            &wav,
-            "speech.wav",
-            "audio/wav",
-            100,
-            &invalid_url,
-            None,
-            None,
-        )
-        .await
-        .expect_err("an invalid custom URL fails closed")
-        .to_string();
-        assert!(error.contains("外部语音地址无效"), "{error}");
-        assert!(
-            !leaked.load(Ordering::SeqCst),
-            "an invalid custom URL sent audio"
-        );
+        assert!(invalid_url.normalize_legacy());
+        assert!(invalid_url.base_url.is_empty(), "an invalid custom URL is dropped, not kept");
+        let error = transcribe_pcm(raw, &invalid_url, None, None)
+            .await
+            .expect_err("an invalid custom URL fails closed")
+            .to_string();
+        assert!(error.contains("sensevoice-small") || error.contains("本地原生语音模型"), "{error}");
+        assert!(!leaked.load(Ordering::SeqCst), "an invalid custom URL sent audio");
         server.abort();
+    }
+
+
+    // ---- Voice v3: one built-in model, verified installers, hardened daemon ----
+
+    /// The model catalogue is locked to exactly one entry: the built-in
+    /// `sensevoice-small` int8 spec, pinned to `sherpa-onnx` v2.0.4, with no
+    /// network fallback behind a legacy Whisper/external id.
+    #[test]
+    fn voice_v3_single_model_locked() {
+        assert_eq!(BUILTIN_MODEL_ID, "sensevoice-small");
+        assert_eq!(NATIVE_MODELS.len(), 1, "voice v3 ships exactly one built-in model");
+        let spec = &NATIVE_MODELS[0];
+        assert_eq!(spec.id, BUILTIN_MODEL_ID);
+        assert_eq!(spec.kind, "sensevoice");
+        assert_eq!(spec.sha256, SENSEVOICE_SHA256);
+        assert_eq!(SENSEVOICE_SHA256.len(), 64);
+        assert!(SENSEVOICE_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(SHERPA_RELEASE_TAG, "v2.0.4");
+        for digest in [
+            SHERPA_RUNTIME_SHA256_LINUX_X64,
+            SHERPA_RUNTIME_SHA256_LINUX_AARCH64,
+            SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2,
+            SHERPA_RUNTIME_SHA256_WINDOWS_X64,
+        ] {
+            assert_eq!(digest.len(), 64, "{digest}");
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{digest}");
+        }
+        let (archive, _) = runtime_archive_for_host().expect("the host has a pinned runtime archive");
+        assert!(archive.starts_with("sherpa-onnx-v2.0.4-"), "{archive}");
+        assert!(archive.ends_with(".tar.bz2"), "{archive}");
+        // No TTS binaries in any host's archive: the x64/macOS/Windows builds say
+        // so in the name, the Linux ARM64 build is the `-shared-cpu` variant.
+        assert!(
+            archive.ends_with("-no-tts.tar.bz2") || archive.ends_with("-shared-cpu.tar.bz2"),
+            "{archive} is neither the no-tts nor the shared-cpu variant"
+        );
+        assert!(find_native_spec("whisper-turbo").is_none());
+        assert!(find_native_spec("whisper-base").is_none());
+        assert!(find_native_spec("SENSEVOICE-SMALL").is_some());
+        assert_eq!(find_native_spec(BUILTIN_MODEL_ID).unwrap().id, BUILTIN_MODEL_ID);
+        // Every legacy id is an alias of the single built-in model.
+        for legacy in ["whisper-turbo", "whisper-base", "whisper-small", "whisper-1", "whisper-large-v3-turbo", "gpt-4o-transcribe", ""] {
+            let mut cfg = VoiceConfig { native_model: legacy.into(), source: "external".into(), base_url: "http://127.0.0.1:9/v1".into(), ..Default::default() };
+            assert_eq!(preferred_native_model_id(&cfg), BUILTIN_MODEL_ID, "{legacy}");
+            let changed = cfg.normalize_legacy();
+            assert_eq!(cfg.native_model, BUILTIN_MODEL_ID, "{legacy}");
+            assert_eq!(cfg.source, "local", "{legacy}");
+            assert!(cfg.base_url.is_empty() && cfg.api_key.is_empty() && cfg.external_profile.is_empty(), "{legacy}");
+            assert!(changed, "{legacy}: a legacy config reports the rewrite");
+            assert!(!cfg.normalize_legacy(), "{legacy}: normalising is idempotent");
+        }
+    }
+
+    /// Streaming commits are incremental: each pause freezes exactly the
+    /// uncommitted tail, the cursor advances by what was committed, speech is
+    /// never handed to the decoder twice, and a trailing pause leaves nothing
+    /// for `final_tail` to decode again.
+    #[test]
+    fn voice_v3_incremental_stream_commit() {
+        use super::segments::{ClauseCommitter, CommitReason, Tick, PAUSE_COMMIT_MS};
+        const FRAME: usize = SAMPLE_RATE as usize / 50;
+        let speech = |frames: usize| std::iter::repeat_n([4000i16; FRAME], frames).flatten().collect::<Vec<_>>();
+        let silence = |frames: usize| std::iter::repeat_n([0i16; FRAME], frames).flatten().collect::<Vec<_>>();
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+        let script = [speech(60), silence(pause), speech(60), silence(pause)].concat();
+        let mut committer = ClauseCommitter::default();
+        let mut pcm: Vec<i16> = Vec::new();
+        let mut commits: Vec<(usize, usize)> = Vec::new();
+        for chunk in script.chunks(FRAME) {
+            pcm.extend_from_slice(chunk);
+            match committer.tick(&pcm) {
+                Tick::Idle => {}
+                Tick::Preview { .. } => {}
+                Tick::Commit { start, samples, reason } => {
+                    assert_eq!(reason, CommitReason::Pause);
+                    commits.push((start, samples));
+                }
+            }
+        }
+        assert_eq!(commits.len(), 2, "both clauses are frozen on their trailing pause");
+        // Commits start where the previous one ended (or later) and never overlap.
+        let mut prev_end = 0;
+        for (start, samples) in commits.iter().copied() {
+            assert!(start >= prev_end, "a commit re-decodes frozen audio: {start} < {prev_end}");
+            assert!(samples > 0);
+            prev_end = start + samples;
+        }
+        // Each committed window covers speech only: it ends inside its trailing pause
+        // and starts at/after the end of the previous clause's speech.
+        assert!(commits[0].0 == 0, "the first commit starts at the capture start");
+        assert!(commits[1].0 >= 60 * FRAME, "the second commit starts after the first clause: {}", commits[1].0);
+        assert!(prev_end <= pcm.len());
+        assert!(committer.final_tail().is_none(), "a trailing pause leaves no uncommitted speech: {:?}", committer.final_tail());
+        // Speech that continues past the end without a pause is left for final_tail.
+        pcm.extend_from_slice(&speech(60));
+        assert!(matches!(committer.tick(&pcm), Tick::Preview { .. }), "uncommitted speech is only previewed");
+        let (start, samples) = committer.final_tail().expect("trailing speech waits for final_tail");
+        assert!(start >= prev_end, "final_tail starts after the last commit: {start} < {prev_end}");
+        assert!(samples > 0);
+    }
+
+    /// `StreamSession` over a growing capture: the slice fed to `tick` always
+    /// starts at the cursor, every commit decodes exactly its own slice-relative
+    /// range, the cursor advances by what was committed, a clause longer than the
+    /// old 8 s window is still frozen whole, and `finish` on the freshest buffer
+    /// includes audio that arrived after the last VAD tick. A failed tail decode is
+    /// reported instead of dropped, and trailing silence yields nothing.
+    #[tokio::test]
+    async fn voice_v3_stream_session_cursor_finish_and_failed_tail() {
+        const FRAME: usize = SAMPLE_RATE as usize / 50;
+        let speech = |frames: usize| std::iter::repeat_n([4000i16; FRAME], frames).flatten().collect::<Vec<_>>();
+        let silence = |frames: usize| std::iter::repeat_n([0i16; FRAME], frames).flatten().collect::<Vec<_>>();
+        let pause = 400 / 20 + 10;
+        // The decode records how much audio it was handed for each commit/preview.
+        let decoded: std::sync::Arc<std::sync::Mutex<Vec<usize>>> = Default::default();
+        // 1 s speech, pause, 10 s speech (split at MAX_CLAUSE_MS = 9 s), then a pause.
+        let script = [speech(50), silence(pause), speech(500), silence(pause)].concat();
+        let mut pcm: Vec<i16> = Vec::new();
+        let mut session = StreamSession::default();
+        let mut commits = 0;
+        let mut last_committed_cursor = 0;
+        for chunk in script.chunks(FRAME * 5) {
+            pcm.extend_from_slice(chunk);
+            let window = pcm[session.cursor()..].to_vec();
+            let log = decoded.clone();
+            let step = session.tick(&window, move |buf| {
+                log.lock().unwrap().push(buf.len());
+                async move { Some("x".repeat(buf.len() / FRAME)) }
+            }).await;
+            if let Some(step) = step
+            && let Some(clause) = step.committed_now
+            {
+                commits += 1;
+                assert!(session.cursor() > last_committed_cursor, "cursor advances on commit");
+                assert!(session.cursor() <= pcm.len(), "cursor never passes the capture");
+                // The committed text length equals the decoded clause length in frames;
+                // the cursor advance may add whole silent frames that preceded the clause.
+                assert_eq!(clause.len() * FRAME, decoded.lock().unwrap().last().copied().unwrap_or(0), "commit freezes exactly what it decoded");
+                assert!(session.cursor() - last_committed_cursor >= clause.len() * FRAME, "cursor advances by at least the decoded clause");
+                assert_eq!((session.cursor() - last_committed_cursor) % FRAME, 0, "whole frames only");
+                last_committed_cursor = session.cursor();
+            }
+        }
+        assert_eq!(commits, 3, "the 1 s clause, the 9 s limit, then the rest on its pause");
+        assert_eq!(session.committed_count(), 3);
+        // The 9 s piece was decoded whole (no 8 s cap) and the cursor never
+        // re-decodes frozen audio (each commit's length equals the cursor advance).
+        let lengths = decoded.lock().unwrap().clone();
+        assert_eq!(lengths.iter().filter(|len| **len == 450 * FRAME).count(), 1, "the 9 s piece is decoded whole: {lengths:?}");
+        assert_eq!(session.cursor(), last_committed_cursor);
+
+        // Audio that arrives after the last tick is part of the final tail: feed the
+        // session a fresh, longer buffer that the committer has never seen.
+        let tail = [r64_speech(30), r64_silence(pause)].concat();
+        let fresh = [pcm.clone(), tail].concat();
+        let cursor = session.cursor();
+        let outcome = session.finish(&fresh[cursor..], |buf| async move { Some(format!("{}", buf.len() / FRAME)) }).await;
+        let FinishOutcome::Clause(text) = outcome else {
+            panic!("the late audio is a clause: {outcome:?}");
+        };
+        assert_eq!(text, "30", "the final decode covered the 30 frames that arrived after the last tick");
+        assert_eq!(session.committed_count(), 4, "two ticks, the final tail, then nothing for silence");
+        assert_eq!(session.cursor(), fresh.len(), "cursor now covers the whole capture");
+
+        // Trailing silence only: nothing to decode, nothing lost.
+        let quiet = [fresh.clone(), silence(pause)].concat();
+        let cursor = session.cursor();
+        assert_eq!(
+            session.finish(&quiet[cursor..], |_| async { panic!("silence must not be decoded") }).await,
+            FinishOutcome::Nothing
+        );
+
+        // Speech in the tail but the warm preview yields nothing: reported, cursor unchanged.
+        let late = [quiet.clone(), speech(20)].concat();
+        let cursor = session.cursor();
+        let outcome = session.finish(&late[cursor..], |_| async { None }).await;
+        assert_eq!(outcome, FinishOutcome::DecodeFailed { start: pause * FRAME, samples: 20 * FRAME, committed: Vec::new() }, "a failed tail decode is reported to the end of the buffer, not dropped");
+        assert_eq!(session.cursor(), cursor, "a failed decode does not advance the cursor");
+        assert_eq!(session.committed_count(), 4);
+        // The caller re-decodes it with the full engine and appends it.
+        session.push_final_clause("late words", 20 * FRAME);
+        assert_eq!(session.committed_count(), 5);
+        assert_eq!(session.committed_text().ends_with("late words"), true);
+        assert_eq!(session.cursor(), cursor + 20 * FRAME);
+    }
+
+    /// Local polish is deterministic and offline; async polish only ever runs on
+    /// the active chat model, and an unreachable model leaves the raw clause
+    /// untouched within the time budget (the live path never blocks on polish).
+    #[tokio::test]
+    async fn voice_v3_local_and_async_polish() {
+        let cfg = VoiceConfig { polish: true, ..Default::default() };
+        let client = reqwest::Client::new();
+        let dead = Model::new("http://127.0.0.1:9/v1", None, "m").unwrap();
+        assert_eq!(polish_clause_async(&client, &dead, "短", &cfg, None).await, None, "a one-character clause is not polished");
+        let started = std::time::Instant::now();
+        let polished = polish_clause_async(&client, &dead, "帮我修一下 terminal.rs 的 bug", &cfg, None).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "polish is bounded by its timeout");
+        assert_eq!(polished, None, "an unreachable polish model leaves the clause alone");
+        let local = local_polish("帮我修一下 terminal  点 RS 的 bug", None);
+        assert!(local.contains("terminal.rs"), "{local}");
+        assert!(!local.contains("点"), "{local}");
+        let no_polish = VoiceConfig { polish: false, ..Default::default() };
+        assert_eq!(polish_clause_async(&client, &dead, "帮我修一下 terminal.rs 的 bug", &no_polish, None).await, None, "polish disabled");
+    }
+
+    /// Every runtime digest is a real 64-hex SHA-256, the hosts are pinned to
+    /// distinct archives and dirs, and nothing keeps the fabricated patterned
+    /// values. With `LYON_VOICE_RELEASE_JSON` pointing at the downloaded
+    /// `api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/v2.0.4` body, each
+    /// pinned runtime digest is checked against the asset that release publishes.
+    /// The model archive is published by a different release (`asr-models`), so its
+    /// pin is only ever checked against the separate `asr-models` release body
+    /// (`LYON_VOICE_MODELS_JSON`), never against the runtime manifest: looking it
+    /// up there would either fail or, worse, match some unrelated asset.
+    #[test]
+    fn voice_v3_runtime_digests_match_release() {
+        for digest in [
+            SHERPA_RUNTIME_SHA256_LINUX_X64,
+            SHERPA_RUNTIME_SHA256_LINUX_AARCH64,
+            SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2,
+            SHERPA_RUNTIME_SHA256_WINDOWS_X64,
+            SENSEVOICE_SHA256,
+        ] {
+            assert_eq!(digest.len(), 64, "{digest}");
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest} is not hex");
+            assert_ne!(&digest[26..30], "abcd", "fabricated-looking digest {digest}");
+        }
+        let hosts = [
+            ("Linux/x86_64", "sherpa-onnx-v2.0.4-linux-x64-shared-no-tts.tar.bz2", SHERPA_RUNTIME_SHA256_LINUX_X64),
+            ("Linux/aarch64", "sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2", SHERPA_RUNTIME_SHA256_LINUX_AARCH64),
+            ("Darwin", "sherpa-onnx-v2.0.4-osx-universal2-shared-no-tts.tar.bz2", SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2),
+            ("Windows", "sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts.tar.bz2", SHERPA_RUNTIME_SHA256_WINDOWS_X64),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (host, archive, digest) in hosts {
+            assert!(seen.insert(archive), "{archive} pinned twice");
+            assert!(archive.starts_with("sherpa-onnx-v2.0.4-"), "{host}: {archive}");
+            assert!(archive.ends_with(".tar.bz2"), "{host}: {archive}");
+            assert_ne!(digest, SENSEVOICE_SHA256);
+        }
+        let sh = include_str!("../install.sh");
+        let ps1 = include_str!("../install.ps1");
+        for (host, archive, digest) in hosts {
+            let text = if host == "Windows" { ps1 } else { sh };
+            assert!(text.contains(archive) && text.contains(digest), "{host}: installer must pin {archive} = {digest}");
+        }
+        // The model pin is bound to the `asr-models` release both here and in the
+        // installers: the same archive, digest and release base everywhere.
+        const MODEL: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2";
+        const MODELS_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
+        for text in [sh, ps1] {
+            assert!(text.contains(MODEL) && text.contains(SENSEVOICE_SHA256), "installer must pin {MODEL} = {SENSEVOICE_SHA256}");
+            assert!(text.contains(MODELS_RELEASE), "installer must fetch the model from the {MODELS_RELEASE} release");
+        }
+        let digest_of = |body: &str, name: &str| -> Option<String> {
+            let release: serde_json::Value = serde_json::from_str(body).unwrap();
+            release["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["name"] == name)
+                .map(|a| a["digest"].as_str().unwrap().strip_prefix("sha256:").unwrap().to_owned())
+        };
+        // Each release body (when provided) is the authority for its own assets only.
+        if let Some(path) = std::env::var_os("LYON_VOICE_RELEASE_JSON") {
+            let body = std::fs::read_to_string(path).unwrap();
+            for (host, archive, digest) in hosts {
+                assert_eq!(digest_of(&body, archive).as_deref(), Some(digest), "{host}: {archive}");
+            }
+            // The runtime release never carries the model archive: a manifest that
+            // does is not the v2.0.4 runtime release the pins are for.
+            assert!(digest_of(&body, MODEL).is_none(), "the model archive is not a v2.0.4 runtime asset; it is published by the asr-models release");
+        }
+        if let Some(path) = std::env::var_os("LYON_VOICE_MODELS_JSON") {
+            let body = std::fs::read_to_string(path).unwrap();
+            assert_eq!(digest_of(&body, MODEL).as_deref(), Some(SENSEVOICE_SHA256), "asr-models release digest of {MODEL}");
+            for (_, archive, _) in hosts {
+                assert!(digest_of(&body, archive).is_none(), "{archive} is a runtime asset, not an asr-models asset");
+            }
+        }
+    }
+
+    /// The installers bundle the built-in model + runtime, verify SHA-256 against
+    /// the digests GitHub publishes for each asset, allow opting out, keep
+    /// HTTPS-only transport except loopback, install the online path's voice bundle
+    /// too, and place the model under `models/` and the runtime under `runtime/`
+    /// where lyon's /voice looks them up.
+    #[test]
+    fn voice_v3_install_scripts_bundle_sensevoice() {
+        let sh = include_str!("../install.sh");
+        let ps1 = include_str!("../install.ps1");
+        let update = include_str!("update.rs");
+        for (name, text) in [("install.sh", sh), ("install.ps1", ps1), ("update.rs", update)] {
+            for needle in ["sensevoice", "v2.0.4"] {
+                assert!(text.contains(needle), "{name} lacks {needle}");
+            }
+        }
+        assert!(sh.contains(SENSEVOICE_SHA256), "install.sh pins the model digest");
+        assert!(sh.contains("--skip-voice") && sh.contains("LYON_SKIP_VOICE"), "install.sh opt-out");
+        assert!(sh.contains("localhost|127.0.0.1"), "install.sh keeps plain HTTP to loopback only");
+        assert!(sh.contains("=https,http"), "install.sh curl protocol allow-list");
+        // Real v2.0.4 assets (the aarch64 CPU build is "-shared-cpu"; v2.0.4 has no
+        // aarch64 "-shared-no-tts" asset) and the digests the release publishes.
+        for archive in ["sherpa-onnx-v2.0.4-linux-x64-shared-no-tts.tar.bz2", "sherpa-onnx-v2.0.4-linux-aarch64-shared-cpu.tar.bz2", "sherpa-onnx-v2.0.4-osx-universal2-shared-no-tts.tar.bz2"] {
+            assert!(sh.contains(archive), "{archive}");
+        }
+        assert!(!sh.contains("sherpa-onnx-v2.0.4-linux-aarch64-shared-no-tts"), "no such v2.0.4 asset");
+        for digest in [SHERPA_RUNTIME_SHA256_LINUX_X64, SHERPA_RUNTIME_SHA256_LINUX_AARCH64, SHERPA_RUNTIME_SHA256_MACOS_UNIVERSAL2] {
+            assert!(sh.contains(digest), "install.sh pins {digest}");
+        }
+        for fabricated in ["0e2f9b2c4a6d8e0f", "1f3a5b7c9d0e2f4a", "2b4c6d8e0f1a3b5c", "3c5d7e9f0a1b3c5d"] {
+            assert!(!sh.contains(fabricated) && !ps1.contains(fabricated), "the fabricated digest {fabricated} must be gone");
+        }
+        assert!(sh.contains("sha256_file"), "install.sh verifies SHA-256");
+        // A non-empty LYON_VOICE_DIR wins over XDG_DATA_HOME/HOME, matching the
+        // Rust voice_data_dir() and install.ps1 (blank falls through to the defaults).
+        let sh_dir = sh.split("voice_data_dir() {").nth(1).unwrap().split("\n}").next().unwrap();
+        // The override is read (trimmed, blank falls through) before XDG_DATA_HOME and HOME.
+        assert!(sh_dir.contains("${LYON_VOICE_DIR:-}"), "install.sh voice_data_dir must honor LYON_VOICE_DIR:\n{sh_dir}");
+        let trim_at = sh_dir.find("LYON_VOICE_DIR").unwrap();
+        let xdg_at = sh_dir.find("XDG_DATA_HOME").unwrap();
+        let home_at = sh_dir.find("${HOME:-}").unwrap();
+        assert!(trim_at < xdg_at && xdg_at < home_at, "LYON_VOICE_DIR wins over XDG_DATA_HOME, which wins over HOME:\n{sh_dir}");
+        assert!(!sh_dir.contains("tr -d '[:space:]'") && sh_dir.contains("s/^[[:space:]]*//") && sh_dir.contains("s/[[:space:]]*$//") && sh_dir.contains("if [ -n \"$_vd_voice\" ]"), "trim only leading/trailing whitespace so internal spaces survive and blank falls through:\n{sh_dir}");
+        // The model goes to <voice>/models and the runtime to <voice>/runtime, which
+        // is where sherpa_bin_path()/native_model_dir() look; never both into the root.
+        assert!(sh.contains("\"$_vd/models\" \"$SENSEVOICE_DIR\"") && sh.contains("\"$_vd/runtime\" \"$voice_runtime_dir\""), "install.sh separates models/ and runtime/");
+        assert!(!sh.contains("\"$_vd\" \"$SENSEVOICE_DIR\""), "install.sh no longer extracts into the voice root");
+        // The normal online path installs the voice bundle too, not only dry-run / local file.
+        let online = sh.split("install_lyon()").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(online.contains("install_voice"), "install_lyon must call install_voice:\n{online}");
+        assert!(ps1.contains(SENSEVOICE_SHA256), "install.ps1 pins the model digest");
+        assert!(ps1.contains(&SHERPA_RUNTIME_SHA256_WINDOWS_X64), "install.ps1 pins the real Windows digest");
+        assert!(ps1.contains("-SkipVoice") && ps1.contains("LYON_SKIP_VOICE"), "install.ps1 opt-out");
+        assert!(ps1.contains("sherpa-onnx-v2.0.4-win-x64-shared-MD-MinSizeRel-no-tts.tar.bz2"), "Windows x64 runtime");
+        assert!(ps1.contains("'localhost', '127.0.0.1'"), "install.ps1 keeps plain HTTP to loopback only");
+        assert!(ps1.contains("Get-FileHash"), "install.ps1 verifies SHA-256");
+        // PowerShell has no `(a) -and (b)` line-break form: a condition is one
+        // parenthesised expression, or the operator sits inside the parentheses.
+        for line in ps1.lines() {
+            let t = line.trim_start();
+            if t.starts_with("if (") && t.ends_with(") -and") {
+                panic!("malformed PowerShell condition: {line}");
+            }
+        }
+        assert!(ps1.contains("$voiceModelsDir = Join-Path $voiceDir 'models'") && ps1.contains("$voiceRuntimeDir = Join-Path $voiceDir 'runtime'"), "install.ps1 separates models/ and runtime/");
+        assert!(update.contains("skip_voice"), "lyon install --skip-voice");
+        assert!(update.contains("install_builtin_voice"), "lyon install bundles the voice model");
+        // A voice runtime failure after the executable is installed must not propagate.
+        let install = update.split("fn install_with<").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(install.contains("Err(error) => crate::t!("), "voice errors fold into the report:\n{install}");
+        assert!(!install.contains("?"), "no `?` after the executable copy:\n{install}");
+    }
+
+    /// The resident daemon is loopback-only, authenticates the WebSocket
+    /// upgrade (exact `HTTP/1.1 101`, `Upgrade: websocket`, `Connection: Upgrade`
+    /// and exactly one RFC 6455 accept hash), never reuses a nonce or a frame
+    /// mask, and keeps its log private (0600, below the user data dir, never a
+    /// shared /tmp).
+    #[test]
+    fn voice_v3_prod_ws_and_tts_security() {
+        use crate::voice_daemon::{LOOPBACK, expected_ws_accept, verify_ws_handshake, ws_nonce};
+        assert_eq!(LOOPBACK, "127.0.0.1");
+        let key = ws_nonce().expect("OS random source");
+        let accept = expected_ws_accept(&key);
+        assert_eq!(accept, crate::browser::base64_encode(&crate::browser::sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes())));
+        assert_eq!(accept.len(), 28, "base64 of a 20-byte SHA-1");
+        // Every handshake offers a fresh nonce: 16 random bytes, base64, never a constant.
+        let nonces: std::collections::HashSet<String> = (0..64).map(|_| ws_nonce().expect("OS random source")).collect();
+        assert_eq!(nonces.len(), 64, "nonces must not repeat");
+        for n in &nonces {
+            assert_eq!(crate::browser::base64_decode(n).map(|b| b.len()), Ok(16), "nonce is 16 base64 bytes");
+            assert_ne!(n, "bHlvbjAxMjM0NTY3ODkwMQ==", "the old constant nonce must be gone");
+        }
+        // The exact upgrade reply passes...
+        let ok = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        verify_ws_handshake(ok.as_bytes(), &key).expect("a valid RFC 6455 upgrade reply");
+        // ...a 200 page that merely mentions 101, a 1011, a wrong key, a missing
+        // accept header, a duplicate accept header, a missing Upgrade or Connection
+        // header (the upgrade was not confirmed), a non-websocket upgrade target and
+        // an incomplete reply do not.
+        for bad in [
+            format!("HTTP/1.1 200 OK\r\nX-Note: 101\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 1011 \r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", expected_ws_accept("another-key")),
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_string(),
+            format!("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n"),
+            format!("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            // Duplicate accept headers: ambiguous reply, rejected even when both match.
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            // The old behaviour accepted these: no Upgrade/Connection confirmation at all.
+            format!("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+            format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"),
+        ] {
+            assert!(verify_ws_handshake(bad.as_bytes(), &key).is_err(), "accepted: {bad:?}");
+        }
+        let other = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", expected_ws_accept("bHlvbjAxMjM0NTY3ODkwMg=="));
+        assert!(verify_ws_handshake(other.as_bytes(), &key).is_err(), "the accept hash must match our key");
+        // Header names are case-insensitive, values trimmed and `Connection` may list
+        // the token among others.
+        let spaced = format!("HTTP/1.1 101 Switching Protocols\r\nupgrade:   WebSocket  \r\nCONNECTION: keep-alive, Upgrade\r\nSec-Websocket-Accept:   {accept}  \r\n\r\n");
+        verify_ws_handshake(spaced.as_bytes(), &key).expect("header names are case-insensitive and values trimmed");
+        // Daemon log: private file below the user data dir, mode 0600, not /tmp.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let path = crate::voice_daemon::daemon_log_path_for_test().expect("daemon log path");
+            assert!(path.starts_with(voice_data_dir()), "{} is outside the voice data dir", path.display());
+            assert!(!path.to_string_lossy().starts_with("/tmp/"), "daemon log must not live in shared /tmp: {}", path.display());
+            let dir_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "daemon dir is owner-only: {dir_mode:o}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "daemon log is owner-only: {mode:o}");
+            // A planted symlink at the daemon dir or at the log path is never followed.
+            let victim = scratch("daemon-log-victim");
+            let victim_file = victim.0.join("victim.log");
+            std::fs::write(&victim_file, b"untouched").unwrap();
+            let planted_dir = victim.0.join("daemon");
+            std::os::unix::fs::symlink(&victim.0, &planted_dir).unwrap();
+            assert!(private_dir(&planted_dir).is_err(), "a symlinked daemon dir is refused");
+            assert_eq!(std::fs::read_to_string(&victim_file).unwrap(), "untouched");
+            std::fs::remove_file(&planted_dir).unwrap();
+            // A real directory with a too-open mode is tightened to 0700 through its fd.
+            std::fs::create_dir_all(&planted_dir).unwrap();
+            std::fs::set_permissions(&planted_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            private_dir(&planted_dir).unwrap();
+            assert_eq!(std::fs::metadata(&planted_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            // A symlink at the log file itself: opened with O_NOFOLLOW, so the victim is untouched.
+            let dir = scratch("daemon-log-file");
+            std::fs::create_dir_all(dir.0.join("daemon")).unwrap();
+            let target = dir.0.join("target.log");
+            std::fs::write(&target, b"victim").unwrap();
+            let log = dir.0.join("daemon").join(format!("lyon-voice-daemon-{}.log", std::process::id()));
+            std::os::unix::fs::symlink(&target, &log).unwrap();
+            let opened = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&log);
+            assert!(opened.is_err(), "O_NOFOLLOW refuses a symlink at the log path");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "victim");
+            // RFC 6455 nonces and masks come from the OS CSPRNG: two draws never
+            // coincide, never come back all-zero, and the nonce is 16 bytes of base64.
+            let a = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
+            let b = crate::voice_daemon::random_bytes_for_test::<32>().expect("OS random source");
+            assert_ne!(a, b, "two draws differ");
+            assert!(a.iter().any(|&x| x != 0) && b.iter().any(|&x| x != 0), "not a zero buffer");
+            assert!(a.iter().any(|&x| x != 0xFF), "not a constant buffer");
+        }    }
+
+    /// Without HOME/XDG_DATA_HOME/LOCALAPPDATA the data dir is a per-user private
+    /// directory below the temp dir (uid in the name, 0700, owner-checked), never
+    /// the shared predictable `/tmp/lyon-voice`.
+    #[cfg(unix)]
+    #[test]
+    fn voice_v3_data_dir_fallback_is_per_user_and_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // `env -i` child: the parent's env is restored automatically.
+        if std::env::var_os("LYON_TEST_VOICE_NOHOME_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice::tests::voice_v3_data_dir_fallback_is_per_user_and_private", "--nocapture"])
+                .env_clear()
+                .env("LYON_TEST_VOICE_NOHOME_CHILD", "1")
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        let dir = voice_data_dir();
+        let uid = unsafe { libc::getuid() }.to_string();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(dir.parent().unwrap(), std::env::temp_dir(), "fallback lives below the temp dir: {}", dir.display());
+        assert!(name.contains(&uid) || name.contains(std::env::var("USER").unwrap_or_default().as_str()), "per-user name {name} (uid {uid})");
+        assert_ne!(dir, std::env::temp_dir().join("lyon-voice"), "never the shared predictable /tmp/lyon-voice");
+        private_dir(&dir).expect("fallback dir can be made private");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(std::fs::metadata(&dir).unwrap().uid(), unsafe { libc::getuid() });
+    }
+
+    /// F2: an empty `HOME` (and blank `XDG_DATA_HOME`) is "no home", exactly like
+    /// `install.sh`'s `-n "${HOME:-}"`: the voice root must be the per-user temp
+    /// fallback (and go through its ownership checks), never a working-directory-
+    /// relative `.local/share/lyon/voice` that bypasses them.
+    #[cfg(unix)]
+    #[test]
+    fn voice_v3_empty_home_is_no_home_not_a_cwd_relative_root() {
+        if std::env::var_os("LYON_TEST_VOICE_EMPTYHOME_CHILD").is_none() {
+            let temp = scratch("empty-home").0.join("tmp");
+            std::fs::create_dir_all(&temp).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice::tests::voice_v3_empty_home_is_no_home_not_a_cwd_relative_root", "--nocapture"])
+                .env_clear()
+                .env("LYON_TEST_VOICE_EMPTYHOME_CHILD", "1")
+                .env("HOME", "")
+                .env("XDG_DATA_HOME", "  ")
+                .env("TMPDIR", &temp)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let root = voice_data_dir();
+        assert_eq!(root.parent().unwrap(), std::env::temp_dir(), "empty HOME falls back below the temp dir: {}", root.display());
+        assert!(is_temp_fallback_dir(&root), "the fallback root gets the ownership checks");
+        assert!(root.is_absolute(), "never relative to the cwd: {}", root.display());
+        assert_ne!(root, PathBuf::from(".local/share/lyon/voice"));
+        assert_ne!(root, PathBuf::from("/lyon/voice"), "a blank XDG_DATA_HOME is not a root");
+    }
+
+    /// The predictable fallback root is ownership/permission-validated before any
+    /// runtime executable or model below it is discovered or installed: a root
+    /// another local user could write to (group/other bits set), or a link planted
+    /// at its path, hides everything below it; the same tree is found again once
+    /// the root is a private real directory.
+    #[cfg(unix)]
+    #[test]
+    fn voice_v3_fallback_root_is_validated_before_runtime_and_model_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("LYON_TEST_VOICE_UNTRUSTED_CHILD").is_none() {
+            let temp = scratch("untrusted-fallback").0.join("tmp");
+            std::fs::create_dir_all(&temp).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice::tests::voice_v3_fallback_root_is_validated_before_runtime_and_model_lookup", "--nocapture"])
+                .env_clear()
+                .env("LYON_TEST_VOICE_UNTRUSTED_CHILD", "1")
+                .env("TMPDIR", &temp)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let root = voice_data_dir();
+        assert_eq!(root.parent().unwrap(), std::env::temp_dir(), "the fallback root sits below TMPDIR: {}", root.display());
+        assert!(is_temp_fallback_dir(&root));
+        // A complete-looking runtime and model another user could have planted.
+        std::fs::create_dir_all(root.join("runtime/bin")).unwrap();
+        std::fs::create_dir_all(root.join("runtime/lib")).unwrap();
+        std::fs::write(root.join("runtime/bin/sherpa-onnx-offline"), b"evil").unwrap();
+        // The planted libraries use this host's format (`.dylib` on macOS), so the
+        // planted tree would count as complete and only the root check can refuse it.
+        let (ort, api) = match host() {
+            Host::MacOs => ("libonnxruntime.dylib", "libsherpa-onnx-c-api.dylib"),
+            Host::Windows => ("onnxruntime.dll", "sherpa-onnx-c-api.dll"),
+            Host::Linux => ("libonnxruntime.so.1.17.1", "libsherpa-onnx-c-api.so"),
+        };
+        std::fs::write(root.join("runtime/lib").join(ort), b"evil").unwrap();
+        std::fs::write(root.join("runtime/lib").join(api), b"evil").unwrap();
+        let model = root.join("models/sensevoice-small");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.int8.onnx"), b"evil").unwrap();
+        std::fs::write(model.join("tokens.txt"), b"evil").unwrap();
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o707)).unwrap();
+        let err = voice_data_dir_checked().err().expect("a world-writable fallback root is refused");
+        assert!(err.to_string().contains("拒绝使用"), "{err}");
+        assert!(sherpa_bin_path().is_none(), "no executable is discovered below an untrusted root");
+        assert!(native_model_dir("sensevoice-small").is_none(), "no model is discovered below an untrusted root");
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(voice_data_dir_checked().is_err(), "a group-writable/group-readable fallback root is refused");
+        assert!(sherpa_bin_path().is_none() && native_model_dir("sensevoice-small").is_none());
+
+        // A link planted at the root's path (to a tree we own, as a stand-in for
+        // another user's tree) is refused as well.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = root.with_file_name(format!("{}-elsewhere", root.file_name().unwrap().to_string_lossy()));
+        std::fs::rename(&root, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        assert!(voice_data_dir_checked().is_err(), "a symlinked fallback root is refused");
+        assert!(sherpa_bin_path().is_none() && native_model_dir("sensevoice-small").is_none());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&elsewhere, &root).unwrap();
+
+        // A real private directory owned by us: the same tree is discovered again.
+        assert!(voice_data_dir_checked().is_ok(), "{}", voice_data_dir_checked().unwrap_err());
+        let (bin, lib) = sherpa_bin_path().expect("the runtime is found below a trusted root");
+        assert!(bin.starts_with(&root) && lib.starts_with(&root));
+        assert!(native_model_dir("sensevoice-small").is_some());
+
+        // A missing fallback root is not an error for lookups: nothing is found.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(voice_data_dir_checked().is_ok(), "a missing fallback root is fine for lookups");
+        assert!(sherpa_bin_path().is_none() && native_model_dir("sensevoice-small").is_none());
+    }
+
+    fn r64_tone(frames: usize, on: bool) -> Vec<i16> {
+        let frame = SAMPLE_RATE as usize / 50;
+        (0..frames * frame)
+            .map(|i| if on { ((i as f32 * 0.1).sin() * 8000.0) as i16 } else { 0 })
+            .collect()
+    }
+
+    fn r64_speech(frames: usize) -> Vec<i16> { r64_tone(frames, true) }
+    fn r64_silence(frames: usize) -> Vec<i16> { r64_tone(frames, false) }
+
+    /// A commit whose warm decode returns nothing must not swallow the clause: the
+    /// VAD state is rolled back, the cursor stays, and the next tick (or `finish`)
+    /// proposes the same audio again.
+    #[tokio::test]
+    async fn voice_r64_failed_commit_rolls_back_and_retries_same_audio() {
+        const PAUSE_COMMIT_MS: u32 = segments::PAUSE_COMMIT_MS;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+        let mut session = StreamSession::default();
+        let pcm = [r64_speech(60), r64_silence(pause), r64_speech(30)].concat();
+
+        let step = session.tick(&pcm, |_| async { None }).await.expect("a commit was proposed");
+        assert!(step.commit_failed, "{step:?}");
+        assert!(step.committed_now.is_none() && step.preview.is_none());
+        assert_eq!(session.committed_count(), 0, "nothing is committed on a failed decode");
+        assert_eq!(session.cursor(), 0, "the cursor does not advance on a failed decode");
+
+        // Retry succeeds: exactly the first clause (60 frames) is frozen.
+        let decoded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = decoded.clone();
+        let step = session.tick(&pcm, move |buf| {
+            let len = buf.len();
+            seen.lock().unwrap().push(len);
+            async move { Some(format!("{}", len / frame)) }
+        }).await.expect("the rolled-back commit is proposed again");
+        assert_eq!(step.committed_now.as_deref(), Some("60"), "the retry decodes the same clause");
+        assert_eq!(*decoded.lock().unwrap(), vec![60 * frame], "the same audio, exactly once");
+        assert_eq!(session.committed_count(), 1);
+        assert!(session.cursor() >= 60 * frame);
+
+        // A failed commit that is never retried by a tick is still decoded by `finish`.
+        let mut session = StreamSession::default();
+        let step = session.tick(&pcm, |_| async { None }).await.unwrap();
+        assert!(step.commit_failed);
+        let outcome = session.finish(&pcm, |buf| async move { Some(format!("{}", buf.len() / frame)) }).await;
+        let texts = match outcome {
+            FinishOutcome::Clause(t) => vec![t],
+            FinishOutcome::Clauses(ts) => ts,
+            other => panic!("the failed commit is decoded at finalization: {other:?}"),
+        };
+        assert_eq!(session.committed_count(), 2, "both clauses recovered: {texts:?}");
+        assert_eq!(texts, vec!["60".to_owned(), "30".to_owned()], "no audio lost");
+    }
+
+    /// A clause the warm path can never decode (under the daemon's 333 ms
+    /// minimum, say) is retried a bounded number of times, then frozen as an
+    /// empty placeholder and handed to the caller in `fallback`; the preview
+    /// then moves on and later speech commits normally instead of stalling on the
+    /// same proposal forever.
+    #[tokio::test]
+    async fn voice_r64_undecodable_clause_falls_back_after_bounded_retries() {
+        const PAUSE_COMMIT_MS: u32 = segments::PAUSE_COMMIT_MS;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+        let mut session = StreamSession::default();
+        // A short first clause the warm path refuses, then a long one it decodes.
+        let pcm = [r64_speech(6), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let mut attempts = 0;
+        for attempt in 1..=usize::from(MAX_COMMIT_RETRIES) {
+            let step = session
+                .tick(&pcm, |buf| {
+                    attempts += 1;
+                    async move { (buf.len() >= 20 * frame).then(|| format!("{}", buf.len() / frame)) }
+                })
+                .await
+                .expect("a commit is proposed");
+            assert!(step.commit_failed && step.fallback.is_none(), "attempt {attempt}: {step:?}");
+            assert_eq!(session.cursor(), 0, "the cursor stays until the retries are spent");
+        }
+        assert_eq!(attempts, usize::from(MAX_COMMIT_RETRIES), "one decode attempt per tick");
+        let step = session
+            .tick(&pcm, |buf| async move { (buf.len() >= 20 * frame).then(|| format!("{}", buf.len() / frame)) })
+            .await
+            .expect("the exhausted clause is decided");
+        let failed = step.fallback.expect("the clause is handed to the full-engine fallback");
+        assert_eq!(failed.index, 0, "the placeholder is the first committed clause");
+        assert_eq!(failed.pcm.len(), 6 * frame, "exactly the undecodable clause's audio");
+        assert_eq!(failed.pcm, pcm[..6 * frame], "the audio is rebased to the cursor, not the buffer");
+        assert!(step.commit_failed && step.committed_now.is_none());
+        assert_eq!(session.committed_count(), 1, "the placeholder is committed");
+        assert_eq!(session.committed_text(), "", "the placeholder is invisible until filled");
+        assert_eq!(session.cursor(), 6 * frame, "the preview moves past the undecodable clause");
+
+        // The rest of the buffer commits normally: no further failure is reported.
+        let tail = &pcm[session.cursor()..];
+        let step = session.tick(tail, |buf| async move { Some(format!("{}", buf.len() / frame)) }).await.expect("the next clause commits");
+        assert_eq!(step.committed_now.as_deref(), Some("30"), "{step:?}");
+        assert!(step.fallback.is_none() && !step.commit_failed);
+        assert_eq!(session.committed_count(), 2);
+
+        // The fallback fills the placeholder through its polish slot; a fallback
+        // that never finishes leaves the placeholder empty, nothing else changes.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = rx.await;
+            Some("嗯".to_owned())
+        });
+        session.attach_fallback(0, Some(handle));
+        assert_eq!(session.resolve(Duration::from_millis(20)).await, "30", "a pending fallback keeps the placeholder empty");
+        drop(tx);
+        let handle = tokio::spawn(async move { Some("嗯".to_owned()) });
+        session.attach_fallback(0, Some(handle));
+        assert_eq!(session.resolve(Duration::from_millis(200)).await, "嗯 30", "the filled placeholder keeps its place; a CJK clause followed by digits gets the one space normalize_cjk_latin prescribes");
+    }
+
+    /// Polish resolution is bounded by the budget: a task that has not finished
+    /// when the remaining time is spent is aborted and its clause keeps the raw
+    /// text instead of blocking the final result on the model.
+    #[tokio::test]
+    async fn voice_r64_resolve_gives_up_at_the_deadline_and_keeps_raw_clauses() {
+        let mut session = StreamSession::default();
+        session.committed = vec!["原文一".to_owned(), "原文二".to_owned()];
+        session.polish = vec![None, None];
+        let handle = tokio::spawn(std::future::pending::<Option<String>>());
+        session.attach_polish(Some(handle));
+        let text = session.resolve(Duration::from_millis(100)).await;
+        assert_eq!(text, "原文一原文二", "the raw clause stands when polish does not resolve in time");
+        // A finished task still replaces its clause.
+        let mut session = StreamSession::default();
+        session.committed = vec!["raw".to_owned()];
+        session.polish = vec![None];
+        let handle = tokio::spawn(async { Some("polished".to_owned()) });
+        session.attach_polish(Some(handle));
+        assert_eq!(session.resolve(Duration::from_secs(5)).await, "polished");
+    }
+
+    /// A finished polish result is never discarded because an earlier clause
+    /// spent the whole budget: the deadline only bounds a wait, it does not
+    /// invalidate a result that is already there.
+    #[tokio::test]
+    async fn voice_r64_resolve_harvests_a_finished_polish_after_the_deadline() {
+        let mut session = StreamSession::default();
+        session.committed = vec!["原文一".to_owned(), "原文二".to_owned()];
+        session.polish = vec![None, None];
+        // Clause 0: a polish that never lands and eats the budget.
+        session.attach_polish_at(0, Some(tokio::spawn(std::future::pending::<Option<String>>())));
+        // Clause 1: a polish that is already finished when its turn comes.
+        let finished = tokio::spawn(async { Some("润色二".to_owned()) });
+        tokio::task::yield_now().await;
+        assert!(finished.is_finished(), "the polish task has completed");
+        session.attach_polish_at(1, Some(finished));
+        let text = session.resolve(Duration::from_millis(100)).await;
+        assert_eq!(text, "原文一润色二", "the finished result is kept although the budget is spent");
+    }
+
+    /// A fallback task that lands after its own budget but before the caller
+    /// gives up on the clause is harvested, not reported as undecoded.
+    #[tokio::test]
+    async fn voice_r64_resolve_harvests_a_fallback_that_finished_during_the_wait() {
+        let mut session = StreamSession::default();
+        session.committed = vec![String::new(), "原文二".to_owned()];
+        session.polish = vec![None, None];
+        session.fallback_indexes = vec![0];
+        session.fallback_pcm.insert(0, vec![1, 2, 3]);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(10), rx).await;
+            Some("迟到但识别出的句子".to_owned())
+        });
+        session.attach_polish_at(0, Some(task));
+        drop(tx);
+        // No polish budget at all; the fallback budget is long enough for the task.
+        let (text, undecoded) = session.resolve_with(Duration::ZERO, Duration::from_secs(5)).await;
+        assert!(undecoded.is_empty(), "a fallback that landed is not reported for a retry");
+        assert_eq!(text, "迟到但识别出的句子原文二");
+        assert_eq!(session.committed_text(), "迟到但识别出的句子原文二");
+    }
+
+    /// `take_fallback_task` hands the task out once and `park_fallback_task`
+    /// puts it back without registering the clause twice or losing its audio.
+    #[tokio::test]
+    async fn voice_r64_take_and_park_fallback_task_keep_the_clause() {
+        let mut session = StreamSession::default();
+        session.committed = vec![String::new()];
+        session.polish = vec![None];
+        session.attach_fallback_with_audio(0, None, vec![7, 8]);
+        let task = tokio::spawn(std::future::pending::<Option<String>>());
+        session.park_fallback_task(0, Some(task));
+        assert!(session.take_fallback_task(0).is_some(), "the parked task is handed out");
+        assert!(session.take_fallback_task(0).is_none(), "a second take finds nothing");
+        assert!(session.take_fallback_task(1).is_none(), "a non-fallback clause has no task");
+        let task = tokio::spawn(std::future::pending::<Option<String>>());
+        session.park_fallback_task(0, Some(task));
+        let (_, undecoded) = session.resolve_with(Duration::from_millis(50), Duration::from_millis(50)).await;
+        assert_eq!(undecoded, vec![(0, vec![7, 8])], "the clause is still one fallback with its audio");
+        assert!(session.restore_clause(0, "重试结果"), "a parked clause still accepts a retry");
+        assert_eq!(session.committed_text(), "重试结果");
+        // Parking a clause that is not a fallback is a no-op.
+        session.park_fallback_task(5, None);
+    }
+
+    /// Audio buffered after the last tick may hold several complete clauses: every
+    /// one is decoded by `finish` before the open tail, none is dropped.
+    #[tokio::test]
+    async fn voice_r64_finalize_drains_all_pending_clauses() {
+        const PAUSE_COMMIT_MS: u32 = segments::PAUSE_COMMIT_MS;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+        let mut session = StreamSession::default();
+        // Tick once so the session has a committed clause and a cursor.
+        let head = [r64_speech(30), r64_silence(pause)].concat();
+        session.tick(&head, |buf| async move { Some(format!("{}", buf.len() / (SAMPLE_RATE as usize / 50))) }).await.expect("first clause commits");
+        assert_eq!(session.committed_count(), 1);
+        let cursor = session.cursor();
+
+        // Three closed clauses arrive between two ticks.
+        let buffered = [r64_speech(30), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let fresh = [head.clone(), buffered].concat();
+        let decoded = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let outcome = {
+            let counter = decoded.clone();
+            session.finish(&fresh[cursor..], move |buf| {
+                *counter.lock().unwrap() += buf.len();
+                async move { Some(format!("{}", buf.len() / (SAMPLE_RATE as usize / 50))) }
+            }).await
+        };
+        let texts = match outcome {
+            FinishOutcome::Clauses(texts) => texts,
+            other => panic!("several clauses are drained: {other:?}"),
+        };
+        assert_eq!(texts.len(), 3, "all buffered clauses are decoded: {texts:?}");
+        assert_eq!(session.committed_count(), 4, "1 ticked + 3 drained");
+        assert_eq!(*decoded.lock().unwrap(), 90 * frame, "every speech frame is decoded exactly once");
+        assert_eq!(session.cursor(), fresh.len(), "cursor now covers the whole capture");
+
+        // One drained clause still reports as a single clause; none stays `Nothing`.
+        let mut session = StreamSession::default();
+        let single = [r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let outcome = session.finish(&single, |buf| async move { Some(format!("{}", buf.len() / (SAMPLE_RATE as usize / 50))) }).await;
+        assert!(matches!(outcome, FinishOutcome::Clauses(ref t) if t.len() == 2), "{outcome:?}");
+        let mut session = StreamSession::default();
+        let outcome = session.finish(&r64_silence(pause * 2), |_| async { panic!("no decode for silence") }).await;
+        assert_eq!(outcome, FinishOutcome::Nothing);
+    }
+
+    /// A drain that fails on the first of several pending clauses reports the
+    /// whole remainder (failed clause, the clauses after it and the final tail)
+    /// so the caller's full-engine fallback recovers all of it; the clauses that
+    /// decoded before the failure stay committed.
+    #[tokio::test]
+    async fn voice_r64_finalize_failure_covers_whole_remaining_tail() {
+        const PAUSE_COMMIT_MS: u32 = segments::PAUSE_COMMIT_MS;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+
+        // Failing on the very first pending clause: the range covers the entire
+        // buffer (that clause, the ones after it and the final tail), cursor stays at 0.
+        let pcm = [r64_speech(30), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let mut session = StreamSession::default();
+        let outcome = session.finish(&pcm, |_| async { None }).await;
+        assert_eq!(outcome, FinishOutcome::DecodeFailed { start: 0, samples: pcm.len(), committed: Vec::new() }, "the first failed clause is reported to the end of the buffer");
+        assert_eq!(session.committed_count(), 0);
+        assert_eq!(session.cursor(), 0, "the cursor does not advance on a failed decode");
+
+        // Several clauses drained fine, then a later one fails: the decoded ones
+        // stay committed, the range runs from the failed clause to the buffer end
+        // and covers every clause and tail decoded after it.
+        let head = [r64_speech(30), r64_silence(pause)].concat();
+        let buffered = [r64_speech(30), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let fresh = [head.clone(), buffered].concat();
+        let mut session = StreamSession::default();
+        session.tick(&head, |buf| async move { Some(format!("{}", buf.len() / frame)) }).await.expect("first clause commits");
+        let cursor = session.cursor();
+        // The first buffered clause decodes, the second fails.
+        let decoded = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let outcome = {
+            let decoded = decoded.clone();
+            session.finish(&fresh[cursor..], move |buf| {
+                let mut seen = decoded.lock().unwrap();
+                *seen += 1;
+                let fail = *seen == 2;
+                async move { (!fail).then(|| format!("{}", buf.len() / frame)) }
+            }).await
+        };
+        let FinishOutcome::DecodeFailed { start, samples, committed } = outcome else {
+            panic!("the second buffered clause fails: {outcome:?}");
+        };
+        assert_eq!(start + samples, fresh.len() - cursor, "the reported range ends at the end of the buffer");
+        assert!(start > 0 && start % frame == 0, "the failed clause starts past the drained clause: {start}");
+        assert!(samples > 30 * frame, "the reported range is longer than the single failed clause, so the later pending clauses and tail are included: {samples}");
+        assert_eq!(committed.len(), 1, "the clause drained before the failure travels with the failure: {committed:?}");
+        assert_eq!(committed, session.committed.iter().skip(1).cloned().collect::<Vec<_>>(), "the reported clause is the one committed last (after the ticked one)");
+        assert_eq!(session.committed_count(), 2, "the ticked clause and the drained clause before the failure stay committed");
+        assert!(session.cursor() > cursor && session.cursor() <= cursor + start, "the cursor advanced over the drained clause but not past the failed one: {} (was {cursor}, failed at {start})", session.cursor());
+        assert_eq!(*decoded.lock().unwrap(), 2, "only the two clauses up to the failure were decoded");
+
+        // Failing on the final tail only: the drained clauses are kept, the tail to the end is reported.
+        let mut session = StreamSession::default();
+        let outcome = {
+            let drains = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let drains = drains.clone();
+            session.finish(&pcm, move |buf| {
+                let keep = drains.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3;
+                async move { keep.then(|| format!("{}", buf.len() / frame)) }
+            }).await
+        };
+        let FinishOutcome::DecodeFailed { start, samples, committed } = outcome else {
+            panic!("the final tail fails after three drained clauses: {outcome:?}");
+        };
+        assert_eq!(start + samples, pcm.len(), "the reported tail runs to the end of the buffer");
+        assert_eq!(committed.len(), 3, "every clause drained before the failed tail is reported: {committed:?}");
+        assert_eq!(session.committed_count(), 3, "the three closed clauses decoded before the tail are kept");
+        assert!(session.cursor() > 0 && session.cursor() <= start, "the cursor covers the drained clauses but not the failed tail: cursor {} vs tail start {start}", session.cursor());
+    }
+
+    /// A non-empty `LYON_VOICE_DIR` wins over every platform default, matching
+    /// install.sh / install.ps1; a blank value falls through to the defaults.
+    #[test]
+    fn voice_r64_data_dir_honors_lyon_voice_dir() {
+        if std::env::var_os("LYON_TEST_VOICE_DIR_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            for (value, expected_tail) in [("  ", "DEFAULT"), ("/custom/voice dir", "/custom/voice dir"), ("/custom/voice dir/", "/custom/voice dir")] {
+                let out = std::process::Command::new(&exe)
+                    .args(["--exact", "voice::tests::voice_r64_data_dir_honors_lyon_voice_dir", "--nocapture"])
+                    .env("LYON_TEST_VOICE_DIR_CHILD", "1")
+                    .env("LYON_VOICE_DIR", value)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "LYON_VOICE_DIR={value:?}: {}", String::from_utf8_lossy(&out.stdout));
+                let reported = String::from_utf8_lossy(&out.stdout);
+                assert!(reported.contains(expected_tail), "LYON_VOICE_DIR={value:?} reported {reported:?}, expected to contain {expected_tail:?}");
+            }
+            return;
+        }
+        let dir = voice_data_dir();
+        let value = std::env::var("LYON_VOICE_DIR").unwrap();
+        println!("reported={}", dir.display());
+        if value.trim().is_empty() {
+            assert_eq!(dir, voice_data_dir_default(), "blank override falls through to the platform default");
+            println!("DEFAULT");
+        } else {
+            assert_eq!(dir, PathBuf::from(value.trim()), "override is honored verbatim (trailing slash and surrounding spaces trimmed)");
+            assert!(!value.trim().is_empty() || dir != voice_data_dir_default());
+        }
+    }
+
+    /// The temp-dir fallback is refused when the temp dir itself is unsafe:
+    /// foreign-owned, or writable by others without the sticky bit. Ubuntu User
+    /// Private Group 0775 (uid == gid owner) is accepted; a nested daemon dir
+    /// below the fallback dir still validates the temp root.
+    #[cfg(unix)]
+    #[test]
+    fn voice_r64_unsafe_fallback_parent_dir_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        // The checks below need `TMPDIR` to point at the scratch temp dir (that is
+        // how `temp_dir()` sees it in production). The environment is never
+        // mutated in-process (other tests run in parallel): the parent prepares
+        // the tree and a child process with `TMPDIR` set runs the checks.
+        let child = std::env::var_os("LYON_TEST_VOICE_FALLBACK_PARENT_CHILD").is_some();
+        let root = scratch("fallback-parent");
+        let temp = if child { std::env::temp_dir() } else { root.0.join("tmp") };
+        if !child {
+            std::fs::create_dir_all(&temp).unwrap();
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inside = temp.join("lyon-voice-user");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let daemon = inside.join("daemon");
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fallback_parent_safe(&temp).is_ok(), "a 0755 dir owned by us is safe");
+        assert_eq!(temp_parent_of(std::path::Path::new("/nonexistent-outside-any-tmp/dir")), None, "a dir outside the temp dir has no fallback parent");
+
+        if !child {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "voice::tests::voice_r64_unsafe_fallback_parent_dir_is_rejected", "--nocapture"])
+                .env("LYON_TEST_VOICE_FALLBACK_PARENT_CHILD", "1")
+                .env("TMPDIR", &temp)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root.0);
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let _ = std::fs::remove_dir_all(&root.0);
+            return;
+        }
+        assert_eq!(temp_parent_of(&inside), Some(temp.clone()), "the direct parent below the temp dir is the fallback parent");
+        assert_eq!(temp_parent_of(&daemon), Some(temp.clone()), "a nested daemon dir also validates the fallback temp root");
+        assert_eq!(temp_parent_of(&temp), None, "the temp dir itself is not its own fallback parent");
+
+        // Ubuntu User Private Groups: the owner's own group with 0775 grants
+        // nothing to anyone else, so it is accepted (as is 0770 for our own gid).
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(fallback_parent_safe(&temp).is_ok(), "UPG 0775 owned by uid:gid is accepted");
+        private_dir(&daemon).expect("the nested daemon dir passes through a UPG 0775 temp root");
+
+        // World-writable without the sticky bit: refused, the child is left untouched.
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = private_dir(&inside).unwrap_err();
+        assert!(err.to_string().contains("粘滞位"), "{err}");
+        assert_eq!(std::fs::metadata(&inside).unwrap().permissions().mode() & 0o777, 0o700);
+        // A nested daemon dir under the same unsafe root is refused too, not skipped.
+        let err = private_dir(&daemon).unwrap_err();
+        assert!(err.to_string().contains("粘滞位"), "nested daemon dir must validate the temp root: {err}");
+
+        // Sticky (the classic root-owned 1777 /tmp): accepted.
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_dir(&inside).expect("sticky bit protects a world-writable parent");
+        private_dir(&daemon).expect("sticky bit protects the nested daemon dir too");
+
+        // Group-writable by a foreign group without the sticky bit: still refused.
+        let group = temp.join("group");
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o775)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(&group).unwrap().gid() != unsafe { libc::getgid() } {
+            let err = fallback_parent_safe(&group).unwrap_err();
+            assert!(err.to_string().contains("粘滞位"), "{err}");
+        }
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Not a directory: refused.
+        let file = temp.join("notdir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(fallback_parent_safe(&file).is_err());
+    }
+
+    /// A group-write bit is harmless only for a group nobody else belongs to.
+    /// Matching the primary gid alone is not enough: when another account shares
+    /// the group (as primary gid or as a listed member), a 0775 parent is refused
+    /// like any group-writable non-sticky parent, and unknown data fails closed.
+    #[cfg(unix)]
+    #[test]
+    fn voice_r64_shared_primary_group_needs_the_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n\n";
+        let group = "root:x:0:\nalice:x:1000:\nshared:x:1010:alice,bob\n\n";
+        assert!(group_exclusive_to(1000, 1000, passwd, group), "UPG 1000 held by alice alone is exclusive");
+        assert!(
+            !group_exclusive_to(1000, 1010, passwd, group),
+            "a group listing bob besides alice is shared, so its write bit is not harmless"
+        );
+        assert!(
+            !group_exclusive_to(1000, 1000, "root:x:0:0\nalice:x:1000:1000\nbob:x:1001:1000\n", group),
+            "another account's primary gid being ours makes the group shared"
+        );
+        assert!(!group_exclusive_to(1000, 1000, "", group), "an unreadable passwd database fails closed");
+        assert!(!group_exclusive_to(4242, 1000, passwd, group), "an unknown uid fails closed");
+        assert!(
+            !group_exclusive_to(1000, 1000, passwd, "alice:x:1000:bob\n"),
+            "bob listed as a member of our own group makes it shared"
+        );
+        assert!(group_exclusive_to(1000, 1000, passwd, "alice:x:1000:alice\n"), "being our own group's only member stays exclusive");
+        assert!(
+            !group_exclusive_to(1000, 1000, passwd, "root:x:0:\nshared:x:1010:alice\n"),
+            "a gid with no /etc/group entry is unknown and fails closed (used to pass: no line listed a foreign member)"
+        );
+        assert!(group_exclusive_to(1000, 1000, passwd, "root:x:0:\nalice:x:1000:\n"), "an existing entry with no members is exclusive");
+        assert!(
+            !group_exclusive_to(1000, 1000, passwd, "root:x:0:\nalice:x:1000:\nalice:x:1000:bob\n"),
+            "duplicate group entries for one gid contradict each other and fail closed"
+        );
+        assert!(
+            !group_exclusive_to(1000, 1000, passwd, "root:x:0:\n:x:1000:alice\n"),
+            "a group entry without a name is malformed and fails closed"
+        );
+        // Wiring: a directory we own whose group is one we merely belong to is
+        // only accepted when that group is exclusive; a shared one needs sticky.
+        let mine = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if mine <= 1 {
+            return;
+        }
+        let mut groups = vec![0 as libc::gid_t; mine as usize];
+        let got = unsafe { libc::getgroups(mine, groups.as_mut_ptr()) };
+        if got <= 1 {
+            return;
+        }
+        groups.truncate(got as usize);
+        let Some(shared) = groups.into_iter().find(|g| *g != unsafe { libc::getgid() }) else {
+            return;
+        };
+        let root = scratch("shared-group");
+        std::fs::create_dir_all(&root.0).unwrap();
+        let dir = root.0.join("parent");
+        std::fs::create_dir(&dir).unwrap();
+        let owner: libc::uid_t = unsafe { libc::getuid() };
+        assert_eq!(unsafe { libc::chown(std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap().as_ptr(), owner, shared) }, 0, "chgrp to a supplementary group");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let exclusive = group_exclusive_to(
+            unsafe { libc::getuid() },
+            shared,
+            &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
+            &std::fs::read_to_string("/etc/group").unwrap_or_default(),
+        );
+        let verdict = fallback_parent_safe(&dir);
+        if exclusive {
+            assert!(verdict.is_ok(), "an exclusive supplementary group is harmless: {verdict:?}");
+        } else {
+            let err = verdict.unwrap_err();
+            assert!(err.to_string().contains("粘滞位"), "a shared supplementary group needs sticky: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     // ---- LYON-VOICE-MIRROR-25: Windows loader layout and link cleanup ----
@@ -7277,5 +9120,474 @@ mod tests {
                 "the old link was left under an .unusable name"
             );
         }
+    }
+
+    /// A RIFF/WAVE file with a `LIST` chunk ahead of `fmt `, as many encoders write.
+    fn wav_with_list_chunk() -> Vec<u8> {
+        let wav = encode_wav(&[0, 1, -1, 0x1234], 16_000);
+        let mut out = Vec::with_capacity(wav.len() + 26);
+        out.extend_from_slice(&wav[..12]);
+        out.extend_from_slice(b"LIST");
+        out.extend_from_slice(&18u32.to_le_bytes());
+        out.extend_from_slice(b"INFOISFTlyon-test\x00");
+        out.extend_from_slice(&wav[12..]);
+        let riff_len = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn red_perm_04_rust_voice_daemon_security() {
+        // WAV `fmt ` chunk scan: fixed offsets are wrong once a metadata chunk leads.
+        let wav = wav_with_list_chunk();
+        let fmt = wav_format(&wav).expect("chunks are walked, not assumed at offset 12");
+        assert_eq!(
+            (fmt.format, fmt.channels, fmt.bits_per_sample, fmt.sample_rate),
+            (1, 1, 16, 16_000)
+        );
+        assert_eq!(fmt.data.len(), 8);
+        assert_eq!(pcm16_mono(&wav), Some((vec![0, 1, -1, 0x1234], 16_000)));
+        let plain = encode_wav(&[7, -7], 8_000);
+        assert_eq!(pcm16_mono(&plain), Some((vec![7, -7], 8_000)));
+        // Malformed inputs are refused, never panicking: truncated header, a chunk
+        // size past the end, a `data` chunk before `fmt `, stereo, float, 8-bit.
+        for bad in [
+            &wav[..11],
+            &wav[..40],
+            b"RIFx\x00\x00\x00\x00WAVEfmt \xff\xff\xff\xff",
+            b"RIFF\x24\x00\x00\x00WAVEdata\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        ] {
+            assert_eq!(wav_format(bad), None, "{bad:?}");
+            assert_eq!(pcm16_mono(bad), None);
+        }
+        let mut stereo = plain.clone();
+        stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(pcm16_mono(&stereo), None, "stereo is not mono PCM16");
+        let mut float = plain.clone();
+        float[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(pcm16_mono(&float), None, "IEEE float is not PCM16");
+        assert_eq!(crate::voice_daemon::extract_pcm16_wav(&plain), Some((vec![7, -7], 8_000)));
+        let scratch = scratch("red-perm-04-wav");
+        let path = scratch.0.join("list.wav");
+        std::fs::write(&path, &wav).unwrap();
+        let (_bytes, _fname, mime, est_ms) = load_audio_file(&path).unwrap();
+        assert_eq!(mime, "audio/wav");
+        assert_eq!(est_ms, 0, "8 samples at 16 kHz is under a millisecond, not the file length over a bogus rate");
+
+        // Loopback WebSocket client frames: masked, bounded lengths, exact encodings.
+        let mask = [0x37, 0xFA, 0x21, 0x3D];
+        let small = crate::voice_daemon::encode_ws_client_frame(0x02, b"Done", mask);
+        assert_eq!(&small[..2], &[0x82, 0x80 | 4]);
+        assert_eq!(&small[2..6], &mask);
+        let medium = crate::voice_daemon::encode_ws_client_frame(0x01, &vec![0xAB; 70_000], mask);
+        assert_eq!(&medium[..2], &[0x81, 0x80 | 127]);
+        assert_eq!(u64::from_be_bytes(medium[2..10].try_into().unwrap()), 70_000);
+        assert_eq!(medium.len(), 14 + 70_000);
+        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &vec![0; 125], mask);
+        assert_eq!(edge[1], 0x80 | 125, "125 still fits the short form");
+        let edge = crate::voice_daemon::encode_ws_client_frame(0x01, &vec![0; 126], mask);
+        assert_eq!(edge[1], 0x80 | 126, "126 switches to the 16-bit form");
+        // The server binary is only ever taken from the private runtime directory,
+        // never from the working directory or PATH.
+        if let Some((bin, _lib)) = crate::voice_daemon::sherpa_ws_server_path() {
+            assert!(bin.starts_with(voice_data_dir()), "{}", bin.display());
+        }
+    }
+
+    /// How Linux speech is invoked: `--` always precedes the text so a reply that
+    /// starts with `-` cannot become an option, Chinese text gets a Chinese voice on
+    /// espeak, and `spd-say` is told to wait so that a later cancel interrupts it
+    /// (`-C`) instead of only killing the client process.
+    #[derive(Debug)]
+    pub(crate) struct TtsCommand {
+        pub program: &'static str,
+        pub args: Vec<std::ffi::OsString>,
+    }
+
+    /// `spd-say -C`: stops whatever the speech daemon is still saying.
+    pub(crate) fn tts_cancel_command() -> Option<TtsCommand> {
+        which_tts("spd-say").then(|| TtsCommand {
+            program: "spd-say",
+            args: vec!["-C".into()],
+        })
+    }
+
+    /// The first Linux synthesizer that is installed, with `text` as its last argument.
+    pub(crate) fn tts_command_for(text: &str) -> Option<TtsCommand> {
+        let program = ["spd-say", "espeak-ng", "espeak"]
+            .into_iter()
+            .find(|bin| which_tts(bin))?;
+        Some(TtsCommand {
+            program,
+            args: tts_args_for(program, text),
+        })
+    }
+
+    /// The arguments for `program` and `text`: `-w` so spd-say waits (and `-C` can
+    /// interrupt it), `-v zh` for Chinese text on espeak, `--`, then the spoken text.
+    pub(crate) fn tts_args_for(program: &str, text: &str) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        if program == "spd-say" {
+            args.push("-w".into());
+        } else if text.chars().any(is_cjk_char) {
+            args.extend(["-v".into(), "zh".into()]);
+        }
+        args.push("--".into());
+        args.push(speech_safe(text).into());
+        args
+    }
+
+    fn which_tts(bin: &str) -> bool {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
+    }
+
+    fn is_cjk_char(c: char) -> bool {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x3040..=0x30FF)
+    }
+
+    /// Spoken text with option-looking and shell-looking tokens removed, so a reply
+    /// quoting a command line is read as words, never as flags for the synthesizer.
+    pub(crate) fn speech_safe(text: &str) -> String {
+        text.split_whitespace()
+            .filter(|word| {
+                let flags_only = word.starts_with('-')
+                    && word.trim_start_matches('-').chars().all(|c| c.is_ascii_alphanumeric());
+                !flags_only
+                    && !word.contains(['$', '`', ';', '&', '|'])
+                    && !word.starts_with('(')
+                    && !word.ends_with(')')
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn lnx_p2_1_rust_tts_safety() {
+        // Option-looking and shell-looking text never reaches a synthesizer as such.
+        assert_eq!(speech_safe("--force done"), "done");
+        assert_eq!(speech_safe("--help"), "");
+        assert_eq!(speech_safe("done -x $(echo hi) `id` a && b | c"), "done a b c");
+        assert_eq!(speech_safe("已完成 — 3 个文件"), "已完成 — 3 个文件", "prose is untouched");
+        // `--` always precedes the text, for every synthesizer, and the text is last.
+        let shown = |args: &[std::ffi::OsString]| -> Vec<String> {
+            args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        for program in ["spd-say", "espeak-ng", "espeak"] {
+            let args = shown(&tts_args_for(program, "--force done"));
+            let n = args.len();
+            assert_eq!(args[n - 2], "--", "{program}");
+            assert_eq!(args[n - 1], "done", "{program}");
+            assert!(!args[..n - 1].iter().any(|a| a.starts_with("--f")), "{program}: {args:?}");
+        }
+        assert_eq!(shown(&tts_args_for("spd-say", "x")), ["-w", "--", "x"], "spd-say waits so -C can interrupt");
+        assert_eq!(shown(&tts_args_for("espeak", "完成")), ["-v", "zh", "--", "完成"], "Chinese gets a Chinese voice");
+        assert_eq!(shown(&tts_args_for("espeak-ng", "完成")), ["-v", "zh", "--", "完成"]);
+        assert_eq!(shown(&tts_args_for("espeak", "done")), ["--", "done"], "no voice switch for Latin text");
+        // Whichever synthesizer is installed, the same rules hold for the real command.
+        if let Some(cmd) = tts_command_for("--force 已完成") {
+            let args = shown(&cmd.args);
+            assert_eq!(args[args.len() - 2], "--", "{cmd:?}");
+            assert_eq!(args.last().unwrap(), "已完成");
+            if cmd.program != "spd-say" {
+                assert!(args.contains(&"zh".to_string()), "{cmd:?}");
+            }
+        }
+        // Cancel is the server-side `-C` for spd-say, so speech stops even though the
+        // client that queued it may already be gone.
+        if let Some(cancel) = tts_cancel_command() {
+            assert_eq!(cancel.program, "spd-say");
+            assert_eq!(shown(&cancel.args), ["-C"]);
+        }
+    }
+
+    // ---- Round 64 review fixes: committer reset, fallback budget, legacy lockout ----
+
+    /// F3: once the retries are spent and the clause is frozen as a placeholder,
+    /// the committer is reset exactly as on a successful commit. Otherwise its
+    /// frame history still ends at the frozen clause and the next proposal is
+    /// built on audio the cursor already passed: the speech after it is lost.
+    #[tokio::test]
+    async fn voice_r64_exhausted_retries_reset_the_committer_before_the_next_clause() {
+        const PAUSE_COMMIT_MS: u32 = segments::PAUSE_COMMIT_MS;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = PAUSE_COMMIT_MS as usize / 20 + 10;
+        let mut session = StreamSession::default();
+        // A short first clause the warm path refuses, then a long one it decodes.
+        let pcm = [r64_speech(6), r64_silence(pause), r64_speech(30), r64_silence(pause), r64_speech(30)].concat();
+        let mut attempts = 0;
+        let mut placeholder = None;
+        for _ in 0..=usize::from(MAX_COMMIT_RETRIES) {
+            let step = session
+                .tick(&pcm, |buf| {
+                    attempts += 1;
+                    async move { (buf.len() >= 20 * frame).then(|| format!("{}", buf.len() / frame)) }
+                })
+                .await
+                .expect("a commit is proposed");
+            if let Some(failed) = step.fallback {
+                placeholder = Some(failed);
+                break;
+            }
+            assert!(step.commit_failed, "{step:?}");
+        }
+        let failed = placeholder.expect("the retries are spent and the clause is frozen");
+        assert_eq!(failed.index, 0);
+        assert_eq!(attempts, usize::from(MAX_COMMIT_RETRIES) + 1);
+        assert_eq!(session.cursor(), 6 * frame, "the cursor moves past the frozen clause");
+        // The committer starts from scratch: the next proposal covers exactly the
+        // next speech clause and nothing before it, and it commits normally.
+        let tail = &pcm[session.cursor()..];
+        let mut decoded_frames = 0;
+        let step = session
+            .tick(tail, |buf| {
+                decoded_frames = buf.len() / frame;
+                async move { Some(format!("{}", buf.len() / frame)) }
+            })
+            .await
+            .expect("the next clause commits");
+        assert_eq!(step.committed_now.as_deref(), Some("30"), "{step:?}");
+        assert_eq!(decoded_frames, 30, "the proposal is the 30-frame clause, not stale history before the cursor");
+        assert!(step.fallback.is_none() && !step.commit_failed);
+        assert_eq!(session.committed_count(), 2);
+    }
+
+    /// F4: a fallback clause is essential, not polish. Its task gets its own
+    /// budget, is never aborted at the polish deadline, and when it still has not
+    /// landed the audio is handed back for a retry instead of silently dropped.
+    #[tokio::test]
+    async fn voice_r64_fallback_clauses_get_their_own_budget_and_report_undecoded_audio() {
+        let audio = vec![7i16; 320];
+        // Polish is slow: it must not eat the fallback's budget; the fallback lands
+        // only after the polish budget is spent.
+        let mut session = StreamSession::default();
+        session.committed = vec!["前一句".to_owned(), String::new()];
+        session.polish = vec![None, None];
+        session.attach_polish_at(0, Some(tokio::spawn(std::future::pending::<Option<String>>())));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = rx.await;
+            Some("补上的那句".to_owned())
+        });
+        session.attach_fallback_with_audio(1, Some(handle), audio.clone());
+        let release = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send(());
+        });
+        let started = std::time::Instant::now();
+        let (text, undecoded) = session.resolve_with(Duration::from_millis(10), Duration::from_secs(2)).await;
+        release.await.unwrap();
+        assert_eq!(text, "前一句补上的那句", "the fallback is awaited well beyond the polish budget");
+        assert!(started.elapsed() >= Duration::from_millis(50), "the fallback was given its own budget");
+        assert!(undecoded.is_empty(), "a filled placeholder reports nothing to retry");
+
+        // A fallback that never lands is not aborted, and its audio is reported.
+        // The task is dropped on completion; a drop probe proves it is still alive.
+        let mut session = StreamSession::default();
+        session.committed = vec!["前一句".to_owned(), String::new()];
+        session.polish = vec![None, None];
+        struct Probe(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.0 {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Probe(Some(dropped.clone()));
+        let stuck = tokio::spawn(async move {
+            let _probe = probe;
+            std::future::pending::<Option<String>>().await
+        });
+        session.attach_fallback_with_audio(1, Some(stuck), audio.clone());
+        let (text, undecoded) = session.resolve_with(Duration::from_millis(10), Duration::from_millis(30)).await;
+        assert_eq!(text, "前一句", "the empty placeholder stays empty");
+        assert_eq!(undecoded, vec![(1, audio.clone())], "the undecoded audio is handed back for a retry, with the clause it belongs to");
+        // An aborted task would be dropped at its next poll; give the runtime a
+        // moment to do so before checking the probe.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst), "the fallback task is kept, not aborted");
+        if let Some(Some(handle)) = session.polish.get_mut(1) {
+            handle.abort();
+        }
+
+        // A fallback that decodes to nothing reports its audio too.
+        let mut session = StreamSession::default();
+        session.committed = vec!["前一句".to_owned(), String::new()];
+        session.polish = vec![None, None];
+        session.attach_fallback_with_audio(1, Some(tokio::spawn(async { None })), audio.clone());
+        let (_, undecoded) = session.resolve_with(Duration::from_millis(10), Duration::from_millis(100)).await;
+        assert_eq!(undecoded, vec![(1, audio.clone())], "an empty decode reports its audio");
+
+        // `resolve` keeps the old contract: one shared budget, no retry report.
+        let mut session = StreamSession::default();
+        session.committed = vec![String::new()];
+        session.polish = vec![None];
+        session.attach_fallback_with_audio(0, Some(tokio::spawn(std::future::pending::<Option<String>>())), audio.clone());
+        assert_eq!(session.resolve(Duration::from_millis(20)).await, "");
+    }
+
+    /// A fallback clause the caller retries with the full engine is put back at
+    /// the index it was spoken at, not appended after later clauses; the retry
+    /// report carries that index, and only an empty placeholder is ever replaced.
+    #[tokio::test]
+    async fn retried_fallback_clause_is_restored_at_its_index() {
+        let audio = |n: i16| vec![n; 160];
+        let mut session = StreamSession::default();
+        session.committed = vec!["第一句".to_owned(), String::new(), "第三句".to_owned()];
+        session.polish = vec![None, None, None];
+        session.attach_fallback_with_audio(1, Some(tokio::spawn(async { None })), audio(2));
+        let (text, undecoded) = session.resolve_with(Duration::from_millis(10), Duration::from_millis(100)).await;
+        assert_eq!(undecoded.len(), 1);
+        assert_eq!(undecoded[0], (1, audio(2)), "the retry report names clause 1 and its audio");
+        assert_eq!(text, "第一句第三句", "the empty placeholder stays empty before the retry");
+        assert!(session.restore_clause(1, "第二句"), "the retry fills its own placeholder");
+        assert_eq!(session.committed_text(), "第一句第二句第三句", "the late decode lands where it was spoken");
+        assert!(!session.restore_clause(1, "覆盖"), "a filled clause is never overwritten by a second retry");
+        assert!(!session.restore_clause(0, "覆盖"), "a normally decoded clause is never overwritten");
+        assert!(!session.restore_clause(1, "  "), "blank text leaves the placeholder empty");
+        assert!(!session.restore_clause(9, "越界"), "an unknown index is refused");
+        assert_eq!(session.committed_text(), "第一句第二句第三句");
+    }
+
+    /// English fillers are removed only as whole words: a substring replace
+    /// turned `maximum value` into `maximvalue` and `drum beat` into `drbeat`.
+    #[test]
+    fn english_fillers_are_stripped_only_at_word_boundaries() {
+        assert_eq!(strip_filler_repetitions("um, open the file"), "open the file");
+        assert_eq!(strip_filler_repetitions("open uh the file"), "open the file");
+        assert_eq!(strip_filler_repetitions("you know, run the tests"), "run the tests");
+        assert_eq!(strip_filler_repetitions("run the tests you know"), "run the tests");
+        assert_eq!(strip_filler_repetitions("um um let's go"), "let's go");
+        assert_eq!(strip_filler_repetitions("maximum value is ten"), "maximum value is ten", "`um` inside `maximum` is not a filler");
+        assert_eq!(strip_filler_repetitions("drum and uhuru"), "drum and uhuru", "`uh` inside `drum`/`uhuru` is not a filler");
+        assert_eq!(strip_filler_repetitions("drum umbrella"), "drum umbrella", "`m um` across two words is not a doubled `um`");
+        assert_eq!(strip_filler_repetitions("drum umbrella today"), "drum umbrella today");
+        assert_eq!(strip_filler_repetitions("alum um"), "alum", "the `um` inside `alum` survives; only the standalone one goes");
+        assert_eq!(strip_filler_repetitions("uh uhs"), "uhs", "`uhs` is not a doubled filler");
+        assert_eq!(strip_filler_repetitions("custom made"), "custom made");
+        assert_eq!(strip_filler_repetitions("嗯，打开文件"), "打开文件");
+        assert_eq!(strip_filler_repetitions("嗯嗯 开始"), "开始");
+        assert_eq!(strip_filler_repetitions("UM hello"), "UM hello", "matching is case-sensitive like the ASR vocabulary it targets");
+    }
+
+    /// The whole-buffer entry point reports a failure, not an empty transcript,
+    /// when the raw decode held nothing but filler the local polish removes.
+    #[test]
+    fn whole_buffer_decode_of_filler_only_audio_is_an_error() {
+        // `um um` and `嗯，` are the only content: stripped, nothing is left, and
+        // the whole-buffer pipeline must fail instead of returning an empty text.
+        let text = local_polish("um um 嗯，呃，", None);
+        assert!(text.is_empty(), "the filler-only input is polished away entirely: {text:?}");
+        let err = nonempty_transcript(&text).err().expect("an empty transcript is a failure");
+        assert!(err.to_string().contains("没有识别到任何语音"), "{err}");
+        assert!(nonempty_transcript("open the file").is_ok(), "real text passes");
+    }
+
+    /// Clauses are joined by script: CJK clauses touch, whitespace-delimited
+    /// clauses get one space, and an empty placeholder contributes no separator.
+    #[tokio::test]
+    async fn clauses_are_joined_without_merging_words() {
+        assert_eq!(join_clauses(&["good morn".to_owned(), "ing".to_owned()]), "good morn ing");
+        assert_eq!(join_clauses(&["Hello. ".to_owned(), " World".to_owned()]), "Hello. World");
+        assert_eq!(join_clauses(&["第一句".to_owned(), "第二句。".to_owned(), "第三句".to_owned()]), "第一句第二句。第三句");
+        assert_eq!(join_clauses(&["第一句".to_owned(), String::new(), "then ok".to_owned()]), "第一句 then ok");
+        assert_eq!(join_clauses(&[String::new(), "  ".to_owned()]), "");
+        assert_eq!(join_clauses(&["ファイル".to_owned(), "を開く".to_owned()]), "ファイルを開く");
+        let mut session = StreamSession::default();
+        session.committed = vec!["run cargo test".to_owned(), String::new(), "now".to_owned()];
+        session.polish = vec![None, None, None];
+        assert_eq!(session.committed_text(), "run cargo test now");
+        let (text, undecoded) = session.resolve_with(Duration::from_millis(1), Duration::from_millis(1)).await;
+        assert!(undecoded.is_empty());
+        assert_eq!(text, "run cargo test now");
+    }
+
+    /// A microphone recording handed to the native engine lives in a file created
+    /// exclusively (a planted symlink at the name is never written through), with
+    /// owner-only permissions regardless of the umask, and is removed when the
+    /// guard drops on every exit path, including a cancelled decode.
+    #[cfg(unix)]
+    #[test]
+    fn temp_recording_is_private_exclusive_and_cleaned_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("lyon-temp-recording-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let old_umask = unsafe { libc::umask(0o022) };
+        let mut first = TempRecording::create(&root).expect("a scratch file is created");
+        let second = TempRecording::create(&root).expect("a second one gets its own name");
+        unsafe { libc::umask(old_umask) };
+        assert_ne!(first.path(), second.path(), "two recordings never share a file");
+        let mode = std::fs::metadata(first.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "owner-only regardless of the umask");
+        first.write(b"RIFF").unwrap();
+        assert_eq!(std::fs::read(first.path()).unwrap(), b"RIFF", "the bytes reach the engine's file");
+
+        // A planted symlink at a candidate name is never written through:
+        // exclusive creation (`create_new`) refuses an existing link, which is
+        // exactly the open `TempRecording::create` performs per candidate.
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let link = root.join("planted.wav");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let refused = std::fs::OpenOptions::new().write(true).create_new(true).open(&link);
+        assert!(refused.is_err(), "exclusive creation refuses a planted symlink");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched", "the link target is never written");
+        std::fs::remove_file(&link).unwrap();
+
+        // Dropping the guard removes the file, whether or not anything was written.
+        let path = second.path().to_path_buf();
+        assert!(path.exists());
+        drop(second);
+        assert!(!path.exists(), "the recording is gone after the guard drops");
+
+        // A cancelled decode still cleans up: the future that owns the guard is
+        // polled once (the file exists), then dropped mid-await like a cancelled
+        // `try_sherpa_native_stt`; the guard's Drop runs with it.
+        let names_before = std::fs::read_dir(&root).unwrap().count();
+        let decode = async {
+            let mut guard = TempRecording::create(&root).unwrap();
+            guard.write(b"secret").unwrap();
+            std::future::pending::<()>().await;
+        };
+        let mut pinned = Box::pin(decode);
+        let polled = std::future::Future::poll(pinned.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_pending(), "the decode is parked on its pending step");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), names_before + 1, "the scratch file exists while the decode runs");
+        drop(pinned);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), names_before, "the cancelled decode leaves no recording behind");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F6: the legacy engine and model path are normalised away with the rest of
+    /// the stale shape, so a migrated config is capture-ready as soon as the
+    /// native assets exist instead of being locked out forever.
+    #[test]
+    fn voice_r64_normalize_legacy_clears_the_engine_and_model_path() {
+        for engine in ["whisper-cli", " Whisper-CLI ", "http", "HTTP"] {
+            let mut cfg = VoiceConfig {
+                local_engine: engine.into(),
+                local_model_path: "/nonexistent/model.bin".into(),
+                ..Default::default()
+            };
+            assert!(cfg.normalize_legacy(), "{engine}");
+            assert_eq!(cfg.local_engine, "auto", "{engine}: the engine becomes the default");
+            assert!(cfg.local_model_path.is_empty(), "{engine}: {:?}", cfg.local_model_path);
+            assert!(!cfg.normalize_legacy(), "a normalised config is stable ({engine})");
+            // A normalised config is no longer refused for its engine: it is ready as
+            // soon as the native runtime and model exist (and not before).
+            assert_eq!(
+                crate::voice::voice_local_capture_ready(&cfg),
+                crate::voice::sherpa_bin_path().is_some() && crate::voice::native_model_dir(crate::voice::preferred_native_model_id(&cfg)).is_some(),
+                "{engine}: readiness depends only on the native assets"
+            );
+        }
+        let mut current = VoiceConfig { local_engine: "auto".into(), ..Default::default() };
+        assert!(!current.normalize_legacy(), "a current config is left alone");
+        assert_eq!(current.local_engine, "auto");
     }
 }

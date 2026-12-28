@@ -429,6 +429,12 @@ impl<'a> State<'a> {
                     input,
                     initial,
                 } => {
+                    // A truncated reply may carry a half-streamed `tool_use` block whose
+                    // JSON was cut mid-argument; it is not a runnable call, so drop it and
+                    // keep the text that was streamed before the cut.
+                    if self.stop.as_deref() == Some("max_tokens") {
+                        continue;
+                    }
                     let arguments = if input.is_empty() {
                         initial.to_string()
                     } else {

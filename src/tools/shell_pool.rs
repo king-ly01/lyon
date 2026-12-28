@@ -26,6 +26,7 @@ pub(super) fn eligible(script: &str) -> bool {
         && !script.contains(['\0', '\n', '`'])
         && !script.contains("$$")
         && !script.match_indices('&').any(|(i, _)| !script[..i].ends_with('>'))
+        && !script.contains("coproc")
         && !script.contains("$(")
         && !script.contains("/dev/fd")
         && !script.contains("/proc/")
@@ -214,6 +215,8 @@ fn create_fifos(
 }
 
 pub(super) async fn run(tools: &Tools, script: &str, limit: usize) -> crate::Result<(PipeCapture, PipeCapture, i32)> {
+    // The pool's worker outlives the command; only the session's own shell may use it.
+    debug_assert!(!tools.linked_agent, "a delegated shell must run cold");
     // Build through the same environment, umask and cwd policy as cold dispatch.
     const WORKER: &str = "while IFS= read -r REPLY; do eval \"$REPLY\"; done";
     let mut cmd = tools.shell_command(WORKER)?;

@@ -21,7 +21,7 @@ use crate::{Result, store::Store, tools::Tools};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, Weak},
 };
@@ -148,6 +148,10 @@ struct Task {
     id: String,
     state: Arc<Mutex<State>>,
     audit_written: Option<bool>,
+    /// The monitor's terminal audit is being written: the record keeps `Running`
+    /// until it has been decided, so a concurrent save never publishes a terminal
+    /// state that a later audit failure would contradict (FS-P1-037).
+    auditing: bool,
 }
 
 struct State {
@@ -499,11 +503,20 @@ impl Tasks {
         if record::path(dir, key).is_none() {
             return;
         }
-        let saved = record::Record {
+        Self::persist(dir, key, &Self::record_of(tasks));
+    }
+
+    /// The session's state as the record keeps it, taken without the session lock so
+    /// the write can run with the lock released.
+    fn record_of(tasks: &Session) -> record::Record {
+        record::Record {
             next: tasks.next,
             tasks: tasks.tasks.iter().map(Task::record_entry).collect(),
-        };
-        if let Err(error) = record::save(dir, key, &saved) {
+        }
+    }
+
+    fn persist(dir: &Path, key: &str, saved: &record::Record) {
+        if let Err(error) = record::save(dir, key, saved) {
             crate::log::record(
                 "warn",
                 "background.record_save_failed",
@@ -521,21 +534,58 @@ impl Tasks {
         }
     }
 
-    fn settled(&self, key: &str, state: &Arc<Mutex<State>>) {
+    /// The monitor's final audit: the append fsyncs, so it runs off the reactor
+    /// (FS-P1-037), after the record's state is settled and before the waiters wake.
+    async fn settled(&self, key: &str, state: &Arc<Mutex<State>>) {
         let Some(slot) = self.existing(key) else { return };
-        let mut guard = lock(&slot);
-        if let Some(tasks) = guard.as_mut()
-            && let Some(task) = tasks.tasks.iter_mut().find(|task| Arc::ptr_eq(&task.state, state))
-            && task.audit_written.is_none()
+        let pending = {
+            let mut guard = lock(&slot);
+            guard.as_mut().and_then(|tasks| {
+                let task = tasks.tasks.iter_mut().find(|task| Arc::ptr_eq(&task.state, state))?;
+                (task.audit_written.is_none() && !task.auditing).then(|| {
+                    let entry = task.entry();
+                    let event = self.final_event(key, &entry, "monitor");
+                    task.auditing = true;
+                    (event, entry)
+                })
+            })
+        };
+        let Some((event, entry)) = pending else { return };
+        // The mutex is released and the record still reads `Running` while the audit,
+        // an fsyncing append, runs off the reactor; it is set before the waiters wake.
+        let audited = match event {
+            None => true,
+            Some(event) => self.audit_event_async(event).await,
+        };
+        let key = key.to_owned();
+        let mut saved = None;
         {
-            let entry = task.entry();
-            task.audit_written = Some(self.notify_final(key, &mut tasks.notices, &entry, "monitor"));
-            self.save(key, tasks);
+            let mut guard = lock(&slot);
+            let Some(tasks) = guard.as_mut() else { return };
+            let Some(task) = tasks.tasks.iter_mut().find(|task| Arc::ptr_eq(&task.state, state)) else { return };
+            task.auditing = false;
+            task.audit_written = Some(self.announce(&entry, &mut tasks.notices, audited));
+            if let Some(dir) = self.dir.as_ref().filter(|dir| record::path(dir, &key).is_some()) {
+                saved = Some((dir.clone(), Self::record_of(tasks)));
+            }
+        }
+        // The record write fsyncs: off the reactor, and with the session lock released
+        // so no concurrent caller waits on disk (FS-P1-037).
+        if let Some((dir, saved)) = saved {
+            let _ = tokio::task::spawn_blocking(move || Self::persist(&dir, &key, &saved)).await;
         }
     }
 
     fn notify_final(&self, key: &str, notices: &mut VecDeque<String>, entry: &record::Entry, origin: &str) -> bool {
-        let audited = self.audit(key, entry, origin);
+        let audited = match self.final_event(key, entry, origin) {
+            None => true,
+            Some(event) => self.audit_event(event),
+        };
+        self.announce(entry, notices, audited)
+    }
+
+    /// The user's notice for a finished task; `audited` says whether its audit was written.
+    fn announce(&self, entry: &record::Entry, notices: &mut VecDeque<String>, audited: bool) -> bool {
         let code = entry.code.map(|n| format!(" · exit={n}")).unwrap_or_default();
         let audit = if audited { "" } else { " · 审计未写入" };
         if notices.len() == MAX_FINISHED { notices.pop_front(); }
@@ -556,39 +606,63 @@ impl Tasks {
     /// the task's command is never run again on its account. The refusal is logged, by
     /// hash, and the caller lets the task's notice say so.
     fn audit(&self, key: &str, entry: &record::Entry, origin: &str) -> bool {
-        let Some(store) = &self.store else {
-            return true;
-        };
-        let session = crate::engine::short_prefix_hash(key);
-        let event = json!({
+        match self.final_event(key, entry, origin) {
+            None => true,
+            Some(event) => self.audit_event(event),
+        }
+    }
+
+    /// The terminal audit of `entry`, or `None` when the registry audits nothing.
+    fn final_event(&self, key: &str, entry: &record::Entry, origin: &str) -> Option<Value> {
+        self.store.as_ref()?;
+        Some(json!({
             "time_ms": crate::log::now_ms(),
             "tool": "background_run",
             "stage": "background_final",
-            "session": session,
+            "session": crate::engine::short_prefix_hash(key),
             "task_id": entry.id,
             "status": entry.status.as_str(),
             "exit_code": entry.code,
             "started_at": entry.started_at,
             "finished_at": entry.finished_at,
             "origin": origin,
-        });
+        }))
+    }
+
+    fn audit_event(&self, event: Value) -> bool {
+        let Some(store) = &self.store else { return true };
         match store.audit(&event) {
             Ok(()) => true,
             Err(error) => {
-                crate::log::record(
-                    "warn",
-                    "background.audit_failed",
-                    json!({
-                        "session": session,
-                        "task_id": entry.id,
-                        "status": entry.status.as_str(),
-                        "origin": origin,
-                        "error": error.to_string(),
-                    }),
-                );
+                Self::audit_failed(&event, &error.to_string());
                 false
             }
         }
+    }
+
+    async fn audit_event_async(&self, event: Value) -> bool {
+        let Some(store) = &self.store else { return true };
+        match store.audit_async(event.clone()).await {
+            Ok(()) => true,
+            Err(error) => {
+                Self::audit_failed(&event, &error.to_string());
+                false
+            }
+        }
+    }
+
+    fn audit_failed(event: &Value, error: &str) {
+        crate::log::record(
+            "warn",
+            "background.audit_failed",
+            json!({
+                "session": event["session"],
+                "task_id": event["task_id"],
+                "status": event["status"],
+                "origin": event["origin"],
+                "error": error,
+            }),
+        );
     }
 }
 
@@ -672,10 +746,11 @@ impl Task {
     // A concurrent session save must not publish a terminal record ahead of its audit.
     fn record_entry(&self) -> record::Entry {
         let mut entry = self.entry();
-        if self.audit_written.is_none() {
+        if self.audit_written.is_none() || self.auditing {
             entry.status = Status::Running;
             entry.code = None;
             entry.finished_at = None;
+            entry.audit_pending = false;
         }
         entry
     }
@@ -697,6 +772,7 @@ impl Task {
         Self {
             id: entry.id,
             audit_written: Some(!entry.audit_pending),
+            auditing: false,
             state: Arc::new(Mutex::new(State {
                 tree: None,
                 status: entry.status,
@@ -727,7 +803,7 @@ impl Task {
         #[cfg(not(target_os = "linux"))]
         crate::platform::own_group(shell.kill_on_drop(true));
         #[cfg(target_os = "linux")]
-        let tree = Tree::prepare(&mut shell)?;
+        let tree = Tree::prepare(&mut shell, tools.sandbox())?;
         let mut child = shell.spawn()?;
         #[cfg(not(target_os = "linux"))]
         let tree = Tree::of(&child).ok_or("could not secure background process tree")?;
@@ -749,6 +825,7 @@ impl Task {
         let task = Self {
             id: format!("task-{number}"),
             audit_written: None,
+            auditing: false,
             state: state.clone(),
         };
         let session = session.to_owned();
@@ -770,7 +847,7 @@ impl Task {
             // The registry may be gone (the session was cleared or Lyon is exiting):
             // then nobody is left to tell, and nothing is written.
             if let Some(tasks) = owner.upgrade() {
-                tasks.settled(&session, &state);
+                tasks.settled(&session, &state).await;
             }
             let mut state = lock(&state);
             state.settled = true;
@@ -799,7 +876,6 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, state: &Mutex<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::time::{sleep, timeout};
 
@@ -860,6 +936,51 @@ mod tests {
 
     fn memory() -> Arc<Tasks> {
         Arc::default()
+    }
+
+    /// HM-SBX-P0-1: a task started with the sandbox Off keeps the syscall set of the
+    /// shell it was given; `setsid` is the one the task filter used to forbid for every
+    /// task. Under a sandbox backend the filter stays, so a task cannot leave the
+    /// confinement by starting a new session.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hm_sbx_p0_1_rust_bg_no_seccomp() {
+        let tasks = memory();
+        // The child must not be a group leader (POSIX setsid fails with EPERM then),
+        // so the fork is what tells the filter from the ordinary refusal.
+        let command = "python3 -c 'import os, sys\nif os.fork() == 0:\n    os.setsid(); print(\"setsid-ok\"); sys.exit(0)\n_, status = os.wait()\nsys.exit(os.waitstatus_to_exitcode(status))'";
+        let unconfined = tools().with_sandbox(crate::sandbox::SandboxPolicy::Off);
+        let started: Value = serde_json::from_str(&tasks.call("a", &unconfined, "background_run",
+            &json!({"command": command}).to_string()).await.unwrap()).unwrap();
+        let id = started["task_id"].as_str().unwrap().to_owned();
+        let waited = tasks.call("a", &unconfined, "manage_task", &json!({"action":"wait","task_id":id,"timeout_secs":10}).to_string())
+            .await.unwrap();
+        let task: Value = serde_json::from_str(&waited).unwrap();
+        assert_eq!(task["exit_code"], 0, "{task}");
+        assert!(task["output"].as_str().unwrap_or_default().trim().ends_with("setsid-ok"), "{task}");
+        tasks.clear("a");
+
+        // With a backend the filter is kept: the same call is refused.
+        let policy = crate::sandbox::SandboxPolicy::ReadOnly;
+        if policy.backend() == "unavailable" {
+            eprintln!("no sandbox backend here; confinement half skipped");
+            return;
+        }
+        let confined = tools().with_sandbox(policy);
+        let id: String = match tasks.call("b", &confined, "background_run", &json!({"command": command}).to_string()).await {
+            Ok(started) => serde_json::from_str::<Value>(&started).unwrap()["task_id"].as_str().unwrap().to_owned(),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(text.contains("unavailable"), "{text}");
+                return;
+            }
+        };
+        let waited = tasks.call("b", &confined, "manage_task", &json!({"action":"wait","task_id":id,"timeout_secs":10}).to_string())
+            .await.unwrap();
+        let task: Value = serde_json::from_str(&waited).unwrap();
+        assert_ne!(task["exit_code"], 0, "{task}");
+        assert!(!task["output"].as_str().unwrap_or_default().trim().ends_with("setsid-ok"), "{task}");
+        tasks.clear("b");
     }
 
     /// A registry whose records live in a fresh directory below the temporary one,
@@ -1115,7 +1236,7 @@ assert os.waitpid(pid, 0)[1] == 0'";
                     "a",
                     &tools,
                     "background_run",
-                    &json!({"command": format!("mkdir {name} && rmdir {name}")}).to_string(),
+                    &json!({"command": format!("mkdir {name} && rmdir {name}")}).to_string()
                 )
                 .await
                 .unwrap(),

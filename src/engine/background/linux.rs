@@ -7,7 +7,12 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    pub(super) fn prepare(shell: &mut Command) -> crate::Result<Self> {
+    /// `sandbox` is the policy the shell was built under. With `Off` the host runs the
+    /// shell unconfined, and the task session keeps its own syscall set: a seccomp filter
+    /// here would forbid `setsid` to the user's command although no sandbox was asked
+    /// for (HM-SBX-P0-1). Under a backend the filter stays, so a task can never escape
+    /// the sandbox by starting a new session.
+    pub(super) fn prepare(shell: &mut Command, sandbox: crate::sandbox::SandboxPolicy) -> crate::Result<Self> {
         let (reader, writer) = io::pipe()?;
         // SAFETY: all pre-exec paths use only raw syscalls and stack storage.
         unsafe {
@@ -27,7 +32,9 @@ impl Tree {
                 Ok(())
             });
         }
-        crate::sandbox::seccomp::keep_task_session(shell.as_std_mut())?;
+        if sandbox != crate::sandbox::SandboxPolicy::Off {
+            crate::sandbox::seccomp::keep_task_session(shell.as_std_mut())?;
+        }
         // The final hook runs after sandbox setup. Only the grandchild continues
         // to exec, preserving Command's exec-error pipe and pinned descriptors.
         unsafe {

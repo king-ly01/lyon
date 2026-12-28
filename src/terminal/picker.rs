@@ -289,122 +289,6 @@ impl Picker {
         }
     }
 
-    pub(super) fn voice_source(current_source: &str) -> Self {
-        Self {
-            kind: Pick::Setting("/voice choose", "选择语音模型来源"),
-            query: String::new(),
-            subtitle: if crate::i18n::current() == crate::i18n::Lang::ZhCn {
-                "外部模型统一在 /connect 中接入，接入后这里可直接查看并选用".into()
-            } else {
-                crate::t!("+ 前往 /connect 接入新的外部供应商/模型").into()
-            },
-            items: vec![
-                Choice {
-                    key: "local".into(),
-                    label: crate::t!("本地原生小模型").into(),
-                    note: format!(
-                        "{} {} · SenseVoice-Small (156 MiB) / Whisper 99+",
-                        if current_source.eq_ignore_ascii_case("local") { crate::t!("[当前]") } else { "" },
-                        crate::t!("离线免费 · 零 API Key")
-                    ),
-                    ..Default::default()
-                },
-                Choice {
-                    key: "external".into(),
-                    label: crate::t!("外部云端语音模型（来自 /connect）").into(),
-                    note: format!(
-                        "{} {}",
-                        if current_source.eq_ignore_ascii_case("external") { crate::t!("[当前]") } else { "" },
-                        crate::t!("+ 前往 /connect 接入新的外部供应商/模型")
-                    ),
-                    ..Default::default()
-                },
-            ],
-        }
-    }
-
-    pub(super) fn voice_local_models(current: &str) -> Self {
-        Self {
-            kind: Pick::Setting("/voice use-local", "选择本地原生语音小模型"),
-            query: String::new(),
-            subtitle: if crate::i18n::current() == crate::i18n::Lang::ZhCn {
-                "选中未安装模型将自动从 Gitee / GitHub 镜像下载到共享目录，一次安装永久离线可用".into()
-            } else {
-                format!("{} · Gitee / GitHub · {}", crate::t!("将自动下载"), crate::t!("离线免费 · 零 API Key"))
-            },
-            items: crate::voice::NATIVE_MODELS
-                .iter()
-                .map(|spec| {
-                    let installed = crate::voice::native_model_dir(spec.id).is_some()
-                        && crate::voice::sherpa_bin_path().is_some();
-                    let cur = if spec.id.eq_ignore_ascii_case(current) { crate::t!("[当前]") } else { "" };
-                    let label = if crate::i18n::current() == crate::i18n::Lang::ZhCn {
-                        spec.label
-                    } else {
-                        spec.label.split('（').next().unwrap_or(spec.label)
-                    };
-                    let st = if installed { crate::t!("已安装") } else { crate::t!("将自动下载") };
-                    Choice {
-                        key: spec.id.into(),
-                        label: spec.id.into(),
-                        note: format!("{cur} [{st} · ~{} MiB] {}", spec.size_mb, label),
-                        ..Default::default()
-                    }
-                })
-                .collect(),
-        }
-    }
-
-    pub(super) fn voice_external_models(current_key: &str) -> Self {
-        let mut choices = crate::profiles::picker_choices().unwrap_or_default();
-        // Put voice/audio/whisper/transcribe/sensevoice/gemini/gpt-4o candidates first!
-        choices.sort_by_key(|c| {
-            let low = c.model.to_ascii_lowercase();
-            let is_voice = low.contains("whisper")
-                || low.contains("transcrib")
-                || low.contains("sensevoice")
-                || low.contains("audio")
-                || low.contains("speech")
-                || low.contains("paraformer")
-                || low.contains("gemini")
-                || low.contains("gpt-4o");
-            (!is_voice, !c.ready)
-        });
-        let mut items: Vec<Choice> = choices
-            .into_iter()
-            .map(|c| {
-                let cur = if c.key == current_key { crate::t!("[当前]") } else { "" };
-                let avail = if c.ready { "✓" } else { "✗" };
-                Choice {
-                    key: c.key.clone(),
-                    label: c.model,
-                    note: format!("{cur} {} · {} · {avail}", c.profile, c.host),
-                    search: c.key,
-                }
-            })
-            .collect();
-        items.push(Choice {
-            key: "__connect__".into(),
-            label: crate::t!("+ 前往 /connect 接入新的外部供应商/模型").into(),
-            note: if crate::i18n::current() == crate::i18n::Lang::ZhCn {
-                "所有外部模型统一在 /connect 接入，接完后回到 /voice model 即可选用".into()
-            } else {
-                "/connect → /voice model".into()
-            },
-            ..Default::default()
-        });
-        Self {
-            kind: Pick::Setting("/voice use-external", "选择外部语音模型（来自 /connect）"),
-            query: String::new(),
-            subtitle: if crate::i18n::current() == crate::i18n::Lang::ZhCn {
-                "仅展示 /connect 已接入的模型；外部不可用时自动回落本地原生小模型".into()
-            } else {
-                format!("/connect · {}", crate::t!("不可用时回落本地模型"))
-            },
-            items,
-        }
-    }
-
     pub(super) fn voice_languages(current: &str) -> Self {
         let cur = crate::voice::normalize_language(current);
         Self {
@@ -825,17 +709,10 @@ fn localized_pickers_preserve_raw_titles_and_keys() {
         assert!(p.items[0].note.contains('7'));
         p.query = format!("title:{running}");
         assert_eq!(p.matches(), vec![1]);
-        let local = Picker::voice_local_models("whisper-base");
-        let voice = Picker::voice_source("external");
-        let external = Picker::voice_external_models("");
         let langs = Picker::voice_languages("auto");
-        assert_eq!(voice.items[1].key, "external");
-        assert!(voice.items[1].note.contains(crate::t!("[当前]")));
-        assert!(local.items[1].note.contains(crate::t!("[当前]")));
-        assert_eq!(external.items.last().unwrap().key, "__connect__");
         assert_eq!(langs.items[0].key, "auto");
         if !matches!(lang, crate::i18n::Lang::ZhCn | crate::i18n::Lang::ZhTw) {
-            for menu in [local, voice, external, langs] {
+            for menu in [langs] {
                 let Pick::Setting(_, title) = menu.kind else { panic!() };
                 assert_ne!(crate::i18n::text(title), title);
                 assert!(!menu.subtitle.contains("自动"));

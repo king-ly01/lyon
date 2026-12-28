@@ -543,6 +543,14 @@ impl Check {
         }
     }
 
+    /// Children that failed and were never resolved by a successful retry count as a
+    /// failed check, so the stored footer and the returned verdict agree on FAILED.
+    pub(super) fn fail_delegates(&mut self, unresolved: usize) {
+        if unresolved > 0 {
+            self.evidence.failures.insert("delegate:unresolved".into());
+        }
+    }
+
     pub(super) fn verdict(&self) -> &'static str {
         let e = &self.evidence;
         if !e.failures.is_empty() { "FAILED" }

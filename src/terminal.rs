@@ -2848,8 +2848,9 @@ fn cancel_turn(
     to_bottom(out, state)?;
     close_menu(out, state)?;
     out.restore()?;
-    if discard_tools { reply.clear_pending_tools(); }
-    reply.finish(out)?;
+    // End the canceled turn's thought thread after its flush, so the next
+    // turn opens a fresh header (same order as a completed turn).
+    if discard_tools { attached_turn_done(out, reply)?; } else { reply.finish(out)?; }
     match chat.runtime.block_on(&mut active.task) {
         Ok(Err(error)) if error != "已取消" => peer.report_error(out, error)?,
         Err(e) if !e.is_cancelled() => peer.report_error(out, e.to_string())?,
@@ -3023,6 +3024,37 @@ fn swarm(
     user_line(out, &crate::t!("协作：{task}", task = task))?;
     chat.settings.files.clear();
     queue.push_back(Job::Swarm { id, prompt: crate::commands::swarm_prompt(&task) });
+    Ok(())
+}
+
+/// Shift+Tab (`Action::CycleMode`): the next execution mode, a fresh status
+/// line and no unsent preset, which belonged to the mode just left.
+fn cycle_mode(out: &mut Screen<impl Write>, chat: &mut crate::Chat, state: &mut State) -> Result<()> {
+    chat.settings.select_execution(next_mode(chat.settings.execution));
+    chat.engine = chat.engine.clone().options(&chat.settings);
+    chat.preset = None;
+    state.status.clear();
+    state.idle = crate::idle_label(Some(chat));
+    line(out, &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)))?;
+    Ok(())
+}
+
+/// `/goal <目标>`: the goal is queued as one turn like `/plan`; the `-f` files
+/// the engine already holds for it are consumed exactly once.
+fn goal(
+    out: &mut Screen<impl Write>,
+    chat: &mut crate::Chat,
+    schedule: &mut BoundSchedule,
+    queue: &mut std::collections::VecDeque<Job>,
+    argument: &str,
+) -> Result<()> {
+    let task = argument.trim();
+    if task.is_empty() { return Err(crate::t!("用法：/goal 目标").into()); }
+    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
+    let id = get_or_create_session(chat, schedule, task)?;
+    user_line(out, &crate::t!("目标：{task}", task = task))?;
+    chat.settings.files.clear();
+    queue.push_back(Job::Turn { id, prompt: goal_prompt(task) });
     Ok(())
 }
 
@@ -3944,9 +3976,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
     let mut model_refresh: Option<ModelRefreshTask> = None;
     let mut voice_rec: Option<crate::voice::LiveRecorder> = None;
     let mut voice_stt: Option<tokio::task::JoinHandle<Result<crate::voice::TranscriptionResult>>> = None;
-    let mut voice_preview: Option<tokio::task::JoinHandle<Option<String>>> = None;
+    let mut voice_preview: Option<tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>> = None;
     let mut voice_partial = String::new();
     let mut voice_last_preview = std::time::Instant::now();
+    // Streaming session: clauses frozen on VAD pauses + live tail preview.
+    let mut voice_stream = crate::voice::StreamSession::default();
+    let mut voice_stream_on = false;
     let mut voice_live = false;
     let mut voice_tick: usize = 0;
     let mut voice_install = VoiceInstall::default();
@@ -3976,6 +4011,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 redraw = true;
             }
         }
+        let mut remote_cancel = false;
         if let SessionPeer::Host { broker, pending_approval_id, pending_question_id } = &mut peer {
             while let Some(cmd) = broker.try_recv() {
                 match cmd {
@@ -4040,43 +4076,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             redraw = true;
                         }
                     }
+                    // A remote `Cancel` takes the same path as the local Ctrl+C:
+                    // the turn's pending thought header and tool batch, the page's
+                    // turn state and the board all end with the turn, and the
+                    // host publishes `TurnDone` exactly once.
                     crate::broker::RemoteCommand::Cancel => {
-                        if let Some(mut active) = running.take() {
-                            if active.task.is_finished() || !active.job.try_cancel() {
-                                running = Some(active);
-                            } else {
-                                to_bottom(&mut out, &mut state)?;
-                                close_menu(&mut out, &mut state)?;
-                                out.restore()?;
-                                reply.finish(&mut out)?;
-                                match chat.runtime.block_on(&mut active.task) {
-                                    Ok(Err(error)) if error != "已取消" => {
-                                        failure(&mut out, &error)?;
-                                        broker.publish(crate::broker::WireEvent::Error { text: error });
-                                    }
-                                    Err(e) if !e.is_cancelled() => {
-                                        let msg = e.to_string();
-                                        failure(&mut out, &msg)?;
-                                        broker.publish(crate::broker::WireEvent::Error { text: msg });
-                                    }
-                                    _ => {
-                                        let msg = crate::t!("已取消当前任务。").to_owned();
-                                        line(&mut out, &msg)?;
-                                        broker.publish(crate::broker::WireEvent::Line { text: msg });
-                                    }
-                                }
-                                state.status.clear();
-                                state.clear_approval();
-                                state.clear_question();
-                                *pending_approval_id = None;
-                                *pending_question_id = None;
-                                broker.publish(crate::broker::WireEvent::TurnDone);
-                                redraw = true;
-                            }
-                        }
+                        remote_cancel = true;
+                        break;
                     }
                 }
             }
+        }
+        if remote_cancel {
+            cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
+            redraw = true;
         }
         let mut promote_host = false;
         if let SessionPeer::Attached { client, pending_approval_id, pending_question_id, remote_busy, remote_status } =
@@ -4364,7 +4377,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             state.status = status;
             if done {
                 reply.flush_pending_tools(&mut out)?;
-                reply.finish(&mut out)?;
+                // A finished turn ends its thought thread too: the next turn's first
+                // `Thinking` opens a new header instead of continuing the old one
+                // silently (or hiding it behind the previous turn's header).
+                attached_turn_done(&mut out, &mut reply)?;
                 let mut active = running.take().unwrap();
                 let mut history = Vec::new();
                 let elapsed_secs = active.started.elapsed().as_secs_f64();
@@ -4478,11 +4494,22 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
         } else {
             false
         };
+        // A stream cannot outlive its recorder. Disabling live mode (or any other
+        // path that drops the recorder outside the capture loop) must reset the
+        // streaming session and abort its pending preview here, otherwise the next
+        // recording inherits stale clauses and cursor offsets.
+        if voice_stream_orphaned(voice_rec.is_some(), voice_stream_on) {
+            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+            input_changed = true;
+        }
         if let Some(ref rec) = voice_rec {
+            if !voice_stream_on {
+                voice_stream_on = true;
+                voice_stream = crate::voice::StreamSession::default();
+            }
             if let Some(err) = rec.failed() {
                 if let Some(r) = voice_rec.take() { r.cancel(); }
-                if let Some(p) = voice_preview.take() { p.abort(); }
-                voice_partial.clear();
+                cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                 voice_live = false;
                 if running.is_none() { state.status.clear(); }
                 out.restore()?;
@@ -4490,19 +4517,30 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 redraw = true;
             } else if rec.auto_stopped() {
                 let r = voice_rec.take().unwrap();
-                if let Some(p) = voice_preview.take() { p.abort(); }
                 voice_partial.clear();
+                voice_stream_on = false;
                 let cfg = crate::voice::VoiceConfig::load();
                 let model = chat.engine.model();
                 let ws = chat.settings.root.clone();
                 match r.finish() {
+                    Ok(samples) if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream => {
+                        state.status = format!("◌ 正在收尾语音识别 [{}]… (Esc 取消)", cfg.lang_badge());
+                        let cfg2 = cfg.clone();
+                        let pending = voice_preview.take();
+                        let session = std::mem::take(&mut voice_stream);
+                        voice_stt = Some(chat.runtime.spawn(async move {
+                            voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
+                        }));
+                    }
                     Ok(samples) => {
                         state.status = format!("◌ 正在极速识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         voice_stt = Some(chat.runtime.spawn(async move {
                             crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                         }));
                     }
                     Err(e) => {
+                        cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                         if running.is_none() { state.status.clear(); }
                         out.restore()?;
                         failure(&mut out, &e.to_string())?;
@@ -4510,43 +4548,84 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 redraw = true;
             } else {
-                // Harvest completed live partial subtitle preview (~100-350ms warm daemon!)
+                // Harvest a completed streaming tick (~100-350ms warm daemon): the
+                // session comes back with the step, a frozen clause starts its
+                // Layer 2 polish task, and the live preview feeds barge-in.
                 if voice_preview.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                    let pt = voice_preview.take().unwrap();
-                    if let Ok(Some(partial)) = chat.runtime.block_on(pt) {
-                        // Instant barge-in detection on live partial stream!
-                        if matches!(crate::desktop::match_reflex(&partial), Some(crate::desktop::ReflexIntent::BargeInStop))
-                            && (running.is_some() || peer.remote_busy() || crate::voice_daemon::is_speaking())
-                        {
-                            crate::voice_daemon::stop_speaking();
-                            if running.is_some() || peer.remote_busy() {
-                                cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
+                    let task = voice_preview.take().unwrap();
+                    if let Ok((session, step)) = chat.runtime.block_on(task) {
+                        voice_stream = session;
+                        if let Some(step) = step {
+                            if let Some(failed) = step.fallback {
+                                // A clause the warm path gave up on: the full engine
+                                // fills its placeholder in the background.
+                                let cfg = crate::voice::VoiceConfig::load();
+                                let handle = spawn_clause_fallback(chat.runtime.clone(), failed.pcm.clone(), &cfg, Some(&chat.engine.model()), Some(&chat.settings.root));
+                                voice_stream.attach_fallback_with_audio(failed.index, handle, failed.pcm);
                             }
-                            if let Some(r) = voice_rec.take() { r.cancel(); }
-                            voice_partial.clear();
-                            out.restore()?;
-                            line(&mut out, "⚡ 语音打断：已立即停止当前任务与播报。")?;
-                            redraw = true;
-                            continue;
+                            if let Some(clause) = step.committed_now {
+                                voice_partial = voice_stream.committed_text();
+                                let cfg = crate::voice::VoiceConfig::load();
+                                if cfg.polish
+                                    && let Ok(client) = reqwest::Client::builder()
+                                        .timeout(std::time::Duration::from_secs(30))
+                                        .build()
+                                {
+                                    let model = chat.engine.model();
+                                    let ws = chat.settings.root.clone();
+                                    let h = chat.runtime.spawn(async move {
+                                        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, Some(&ws)).await
+                                    });
+                                    voice_stream.attach_polish(Some(h));
+                                }
+                            } else if let Some(partial) = step.preview {
+                                // Instant barge-in detection on live partial stream!
+                                if matches!(crate::desktop::match_reflex(&partial), Some(crate::desktop::ReflexIntent::BargeInStop))
+                                    && (running.is_some() || peer.remote_busy() || crate::voice_daemon::is_speaking())
+                                {
+                                    crate::voice_daemon::stop_speaking();
+                                    if running.is_some() || peer.remote_busy() {
+                                        cancel_turn(&mut out, chat, &mut running, &mut reply, &mut state, &mut peer, true)?;
+                                    }
+                                    if let Some(r) = voice_rec.take() { r.cancel(); }
+                                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
+                                    out.restore()?;
+                                    line(&mut out, "⚡ 语音打断：已立即停止当前任务与播报。")?;
+                                    redraw = true;
+                                    continue;
+                                }
+                                // The uncommitted tail is its own clause: join it like one, so an
+                                // English committed clause and an English partial never glue
+                                // together (`maximum` + `value` must stay two words).
+                                voice_partial = crate::voice::join_clauses(&[voice_stream.committed_text(), partial]);
+                            }
                         }
-                        voice_partial = partial;
                     }
                 }
-                // Trigger simulated-streaming live subtitle update every ~450ms when speech is active
+                // Real-time streaming: every PREVIEW_INTERVAL_MS only the
+                // uncommitted tail is decoded (warm daemon, non-blocking); a
+                // VAD pause or a max-length clause freezes the text and
+                // advances the cursor so it is never decoded again. The decode
+                // runs as a task so this loop (and its barge-in handling) never
+                // blocks on it; the session travels with the task and comes
+                // back when it is harvested above.
                 let cfg = crate::voice::VoiceConfig::load();
                 if cfg.streaming_subtitles
                     && voice_preview.is_none()
-                    && rec.has_speech()
-                    && voice_last_preview.elapsed() >= std::time::Duration::from_millis(450)
+                    && voice_last_preview.elapsed() >= std::time::Duration::from_millis(crate::voice::PREVIEW_INTERVAL_MS)
+                    && let Some((_, tail)) = rec.snapshot_pcm_from(voice_stream.cursor(), 0)
                 {
-                    let snap = rec.snapshot_pcm(crate::voice::SAMPLE_RATE as usize * 8);
-                    if !snap.is_empty() {
-                        voice_last_preview = std::time::Instant::now();
-                        let pcfg = cfg.clone();
-                        voice_preview = Some(chat.runtime.spawn(async move {
-                            crate::voice_daemon::preview_partial_warm(&snap, crate::voice::SAMPLE_RATE, &pcfg).await
-                        }));
-                    }
+                    voice_last_preview = std::time::Instant::now();
+                    let pcfg = cfg.clone();
+                    let mut session = std::mem::take(&mut voice_stream);
+                    // `voice_stream` is a fresh default until the task is harvested;
+                    // nothing reads it in between (the stop paths wait for the task).
+                    voice_preview = Some(chat.runtime.spawn(async move {
+                        let step = session.tick(&tail, |pcm| async move {
+                            crate::voice_daemon::preview_partial_warm(&pcm, crate::voice::SAMPLE_RATE, &pcfg).await
+                        }).await;
+                        (session, step)
+                    }));
                 }
                 voice_tick = voice_tick.wrapping_add(1);
                 let secs = rec.elapsed_ms() as f32 / 1000.0;
@@ -4580,7 +4659,12 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         if res.polished { " · 精校" } else { "" }
                     );
                     // 1. Check `<10ms` Lyonfall colloquial reflex & barge-in first!
-                    let reflex = if cfg.reflex_enabled || voice_live {
+                    // A transcript with missing clauses is incomplete: acting on
+                    // it (a desktop reflex) or sending it without the user reading
+                    // the notice would act on speech that was never heard. The
+                    // text goes to the draft for confirmation instead.
+                    let incomplete = res.notice.is_some();
+                    let reflex = if voice_reflex_allowed(&cfg, voice_live, incomplete) {
                         crate::desktop::match_reflex(&res.text)
                     } else {
                         None
@@ -4596,6 +4680,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                         }
                         Some(crate::desktop::ReflexIntent::ExitLiveMode) => {
                             voice_live = false;
+                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                             crate::voice_daemon::stop_speaking();
                             out.restore()?;
                             line(&mut out, "✓ 已退出连续实时语音对话（/voice live）。")?;
@@ -4613,9 +4698,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                             }
                         }
                         None => {
-                            if voice_completion_autosends(&cfg, voice_live, running.is_some(), peer.is_attached()) {
+                            if voice_completion_autosends(&cfg, voice_live, running.is_some(), peer.is_attached(), incomplete) {
                                 out.restore()?;
-                                line(&mut out, &format!("{badge} · {}", res.text))?;
+                                let shown = res.notice.as_deref().map(|n| format!("{} {n}", res.text)).unwrap_or_else(|| res.text.clone());
+                                line(&mut out, &format!("{badge} · {shown}"))?;
                                 enqueue(&mut out, &mut state, chat, &mut schedule, &mut queue, &mut peer, res.text)?;
                                 input_changed = true;
                                 continue;
@@ -4642,7 +4728,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     && let Ok(rec) = crate::voice::LiveRecorder::start(&cfg)
                 {
                     voice_tick = 0;
-                    voice_partial.clear();
+                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                     voice_rec = Some(rec);
                 } else {
                     voice_live = false;
@@ -4664,7 +4750,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 voice_live = false;
             } else if let Ok(rec) = crate::voice::LiveRecorder::start(&cfg) {
                 voice_tick = 0;
-                voice_partial.clear();
+                cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                 voice_rec = Some(rec);
                 redraw = true;
             }
@@ -4809,17 +4895,20 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             {
                 Action::None
             }
-            // Explicit manual finish is Enter; Esc cancels recording.
+            // Explicit manual finish is Enter; Esc cancels recording. An open
+            // approval, question or update prompt owns Enter/Esc instead.
             Event::Key(key)
                 if voice_rec.is_some()
                     && key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter) =>
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                    && !voice_key_yields_to_dialog(&state, &key) =>
             {
                 let rec = voice_rec.take().unwrap();
-                if let Some(p) = voice_preview.take() { p.abort(); }
-                voice_partial.clear();
                 crate::voice_daemon::stop_speaking();
                 if key.code == KeyCode::Esc {
+                    // Only Esc abandons the stream: Enter must reach the frozen
+                    // clauses and the pending preview below.
+                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                     rec.cancel();
                     voice_live = false;
                     if running.is_none() { state.status.clear(); }
@@ -4830,13 +4919,24 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     let model = chat.engine.model();
                     let ws = chat.settings.root.clone();
                     match rec.finish() {
+                        Ok(samples) if voice_stop_action(voice_stream.committed_count(), voice_preview.is_some()) == VoiceStopAction::FinalizeStream => {
+                            state.status = format!("◌ 正在收尾语音识别 [{}]… (Esc 取消)", cfg.lang_badge());
+                            let cfg2 = cfg.clone();
+                            let pending = voice_preview.take();
+                            let session = std::mem::take(&mut voice_stream);
+                            voice_stt = Some(chat.runtime.spawn(async move {
+                                voice_stream_finish(session, pending, samples, cfg2, Some(model), Some(ws)).await
+                            }));
+                        }
                         Ok(samples) => {
                             state.status = format!("◌ 正在高精度识别语音 [{}]… (Esc 取消)", cfg.lang_badge());
+                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                             voice_stt = Some(chat.runtime.spawn(async move {
                                 crate::voice::transcribe_pcm(samples, &cfg, Some(&model), Some(&ws)).await
                             }));
                         }
                         Err(e) => {
+                            cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                             if running.is_none() { state.status.clear(); }
                             out.restore()?;
                             failure(&mut out, &e.to_string())?;
@@ -4849,6 +4949,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             Event::Key(key)
                 if voice_stt.is_some()
                     && key.kind == KeyEventKind::Press
+                    && !voice_key_yields_to_dialog(&state, &key)
                     && voice_esc_cancels(&state, true, &key) =>
             {
                 if let Some(t) = voice_stt.take() { t.abort(); }
@@ -4893,8 +4994,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 if let Some(rec) = voice_rec.take() {
                     rec.cancel();
-                    if let Some(p) = voice_preview.take() { p.abort(); }
-                    voice_partial.clear();
+                    cancel_voice_streaming(&mut voice_stream_on, &mut voice_stream, &mut voice_partial, &mut voice_preview);
                     voice_live = false;
                     crate::voice_daemon::stop_speaking();
                     if running.is_none() { state.status.clear(); }
@@ -5166,11 +5266,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 }
                 Action::CycleMode => {
                     if busy || peer.remote_busy() { return Ok(()); }
-                    chat.settings.select_execution(next_mode(chat.settings.execution));
-                    chat.engine = chat.engine.clone().options(&chat.settings);
-                    state.status.clear();
-                    state.idle = crate::idle_label(Some(chat));
-                    line(&mut out, &crate::t!("已切换模式：{}", crate::label(chat.settings.execution)))?;
+                    cycle_mode(&mut out, chat, &mut state)?;
                     return Ok(());
                 }
                 Action::Permissions(permissions, notice, session) => {
@@ -5548,7 +5644,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                 Command::Help => {
                     for text in help_lines(&state, &argument) { line(&mut out, &text)?; }
                 }
-                Command::Clear => clear_view(&mut out, &state, Some(chat))?,
+                Command::Clear => clear_view(&mut out, &mut state, Some(chat))?,
                 Command::List => {
                     let pinned = chat.store.pinned()?;
                     let sessions = chat.runtime.block_on(chat.store.list())?;
@@ -5664,14 +5760,7 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
                     chat.settings.files.clear();
                     queue.push_back(Job::Plan { id, prompt: task.to_owned() });
                 }
-                Command::Goal => {
-                    let task = argument.trim();
-                    if task.is_empty() { return Err(crate::t!("用法：/goal 目标").into()); }
-                    if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
-                    let id = get_or_create_session(chat, &mut schedule, task)?;
-                    user_line(&mut out, &crate::t!("目标：{task}", task = task))?;
-                    queue.push_back(Job::Turn { id, prompt: goal_prompt(task) });
-                }
+                Command::Goal => goal(&mut out, chat, &mut schedule, &mut queue, &argument)?,
                 Command::Swarm => swarm(&mut out, chat, &mut schedule, &mut queue, &argument)?,
                 Command::Review => {
                     if queue.len() >= 8 { return Err(crate::t!("队列已满（8）").into()); }
@@ -5817,7 +5906,13 @@ fn prepare_live_page(out: &mut Screen<impl Write>) -> io::Result<()> {
     Ok(())
 }
 
-fn clear_view(out: &mut Screen<impl Write>, state: &State, chat: Option<&crate::Chat>) -> io::Result<()> {
+fn clear_view(out: &mut Screen<impl Write>, state: &mut State, chat: Option<&crate::Chat>) -> io::Result<()> {
+    // The scrolled viewport, a text selection and a held page all belong to the
+    // transcript being cleared; nothing of it may survive onto the new page.
+    state.scroll = None;
+    state.scroll_anchor = None;
+    state.selection = None;
+    out.held = false;
     // Inline shares the user's terminal history, even when the prompt is pinned.
     if out.inline || !out.color {
         return line(out, crate::t!("已清理当前输入，滚动历史保留。"));
@@ -6257,6 +6352,9 @@ fn attached_remote_state(
     state.status = if busy { status } else { String::new() };
 }
 
+/// Ends a turn on the screen: flushes the open thought, text and tool batch,
+/// then clears the thought thread so the next turn's first `Thinking` opens a
+/// new header rather than continuing (and hiding behind) the previous one.
 fn attached_turn_done(out: &mut Screen<impl Write>, reply: &mut Reply) -> io::Result<()> {
     reply.finish(out)?;
     reply.clear_pending_tools();
@@ -7785,7 +7883,7 @@ impl VoiceInstall {
 
 fn local_voice_selection(previous: &crate::voice::VoiceConfig, id: &str) -> crate::voice::VoiceConfig {
     crate::voice::VoiceConfig {
-        source: "local".into(), native_model: id.into(), backend: "auto".into(),
+        source: "local".into(), native_model: id.into(), backend: "local".into(),
         local_engine: "auto".into(), external_profile: String::new(),
         base_url: String::new(), api_key: String::new(), ..previous.clone()
     }
@@ -7880,12 +7978,703 @@ fn voice_native_ready(id: &str) -> bool {
     crate::voice::sherpa_bin_path().is_some() && crate::voice::native_model_dir(id).is_some()
 }
 
+/// Abandons the streaming side of a recording on every cancellation path
+/// (Esc, Ctrl+C, barge-in, recorder failure, leaving `/voice live`, re-arm in
+/// live mode): the in-flight preview task, which owns the session, is aborted,
+/// the partial subtitle is dropped, the session is replaced by a fresh one and
+/// the on-flag cleared, so the next recording inherits no committed clause,
+/// cursor, VAD state or pending preview from the cancelled capture.
+fn cancel_voice_streaming(
+    stream_on: &mut bool,
+    stream: &mut crate::voice::StreamSession,
+    partial: &mut String,
+    preview: &mut Option<PendingVoiceTick>,
+) {
+    if let Some(p) = preview.take() {
+        p.abort();
+    }
+    partial.clear();
+    *stream = crate::voice::StreamSession::default();
+    *stream_on = false;
+}
+
+/// Whether the streaming state belongs to a capture that no longer has a
+/// recorder (live mode switched off from `/voice`, a barge-in, a failed device):
+/// it must then be reset here, or the next recording inherits its clauses and
+/// cursor offsets. A recorder always implies its stream is current.
+fn voice_stream_orphaned(rec_present: bool, stream_on: bool) -> bool {
+    stream_on && !rec_present
+}
+
+/// How a stopped recorder's audio is finalized. The stream is kept when it holds
+/// anything a plain decode would lose: a frozen clause or a preview still in
+/// flight; otherwise the whole recording goes through the full engine once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceStopAction {
+    FinalizeStream,
+    FinalizePlain,
+}
+
+fn voice_stop_action(committed: usize, preview_pending: bool) -> VoiceStopAction {
+    if committed > 0 || preview_pending {
+        VoiceStopAction::FinalizeStream
+    } else {
+        VoiceStopAction::FinalizePlain
+    }
+}
+
+/// Final text of a streaming session: the tail past the committed cursor is
+/// decoded once, then Layer 2 polish is awaited within budget. Falls back to
+/// the full-buffer transcription when streaming produced nothing usable.
+type PendingVoiceTick = tokio::task::JoinHandle<(crate::voice::StreamSession, Option<crate::voice::StreamStep>)>;
+
+/// Upper bound on one full-engine decode during finalization. The streaming
+/// session and the retries are already bounded; without this a decoder that
+/// never exits would hold the final result (and the whole-buffer fallback after
+/// it) open indefinitely, and the child would outlive a cancelled caller.
+const FINAL_DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Finalizes a streamed capture. `pending` is the streaming tick that was in
+/// flight when the recorder stopped: it owns the session and may hold a frozen
+/// clause, so it is awaited rather than dropped. The uncommitted tail is taken
+/// from the freshest full recording (everything after the last committed sample,
+/// including audio that arrived after the last VAD tick), decoded once, and a
+/// tail that held speech but produced nothing under the warm preview is decoded
+/// again with the full engine instead of being dropped. The final clause gets
+/// its Layer 2 polish task like every clause before it.
+async fn voice_stream_finish(
+    mut session: crate::voice::StreamSession,
+    pending: Option<PendingVoiceTick>,
+    samples: Vec<i16>,
+    cfg: crate::voice::VoiceConfig,
+    model: Option<crate::model::Model>,
+    ws: Option<std::path::PathBuf>,
+) -> Result<crate::voice::TranscriptionResult> {
+    let started = std::time::Instant::now();
+    if let Some(task) = pending
+        && let Ok((returned, step)) = task.await
+    {
+        session = returned;
+        if let Some(step) = step {
+            if let Some(failed) = step.fallback {
+                let index = failed.index;
+                session.attach_fallback_with_audio(index, spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, model.as_ref(), ws.as_deref()), failed.pcm);
+            }
+            if let Some(clause) = step.committed_now {
+                session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+            }
+        }
+    }
+    let pcfg = cfg.clone();
+    let uncommitted = samples.get(session.cursor()..).unwrap_or_default().to_vec();
+    // Set when the full-engine re-decode of a failed warm tail itself failed
+    // (typically a sub-250 ms voiced tail): the committed clauses stand as the
+    // result and the whole-buffer fallback below is not retried for the same audio.
+    let mut tail_fallback_failed = false;
+    let mut retry_failures = 0usize;
+    if !uncommitted.is_empty() {
+        match session
+            .finish(&uncommitted, |pcm| {
+                let pcfg = pcfg.clone();
+                async move { crate::voice_daemon::preview_partial_warm(&pcm, crate::voice::SAMPLE_RATE, &pcfg).await }
+            })
+            .await
+        {
+            crate::voice::FinishOutcome::Clause(clause) => {
+                session.attach_polish(spawn_clause_polish(model.as_ref(), &clause, &cfg, ws.as_deref()));
+            }
+            crate::voice::FinishOutcome::Clauses(clauses) => {
+                // Several clauses buffered after the last tick: each gets its own polish task.
+                let handles = clauses.iter().map(|c| spawn_clause_polish(model.as_ref(), c, &cfg, ws.as_deref())).collect();
+                session.attach_polishes(handles);
+            }
+            crate::voice::FinishOutcome::DecodeFailed { start, samples: len, committed } => {
+                // Speech in the tail but no warm decode: re-decode from the failed
+                // clause to the end of the buffer with the full engine, so the later
+                // pending clauses and the final tail are not lost either. The
+                // clauses drained before the failure are already committed in the
+                // session and get their async polish slots like any other clause.
+                session.attach_polishes(committed.iter().map(|c| spawn_clause_polish(model.as_ref(), c, &cfg, ws.as_deref())).collect());
+                let tail = uncommitted.get(start..).filter(|t| t.len() >= len).unwrap_or(&uncommitted).to_vec();
+                let tail_decode = tokio::time::timeout(FINAL_DECODE_TIMEOUT, crate::voice::transcribe_pcm(tail.clone(), &cfg, model.as_ref(), ws.as_deref()));
+                match tail_decode.await.unwrap_or_else(|_| Err("识别超时".into())) {
+                    Ok(res) => {
+                        let text = crate::voice::filter_hallucination(&res.text).unwrap_or(res.text);
+                        if !text.trim().is_empty() {
+                            session.push_final_clause(&text, uncommitted.len());
+                        }
+                    }
+                    // A voiced tail shorter than 250 ms (or any other conditioning
+                    // failure) must not discard the clauses committed so far; the
+                    // missing speech is reported below, and the error only surfaces
+                    // when nothing at all was recognized.
+                    Err(e) if session.committed_count() == 0 => return Err(e),
+                    Err(_) => {
+                        tail_fallback_failed = true;
+                        retry_failures += 1;
+                    }
+                }
+            }
+            crate::voice::FinishOutcome::Nothing => {}
+        }
+    }
+    let raw = session.committed_text();
+    // Fallback clauses are essential: each gets its own bounded wait (they do not
+    // compete with the optional polish budget), and any audio still undecoded is
+    // transcribed again below, whatever else was already recognized: a short tail
+    // clause must not be silently dropped because an earlier clause succeeded. The
+    // retries share one more bounded budget so a stuck engine cannot stall the finish.
+    // Each retry lands back in its own clause (`restore_clause`), so speech decoded
+    // late keeps its place in the transcript instead of being appended at the end.
+    let (polished, undecoded) = session.resolve_with(std::time::Duration::from_millis(2_500), std::time::Duration::from_millis(4_000)).await;
+    let changed = polished != raw;
+    let retry_by = std::time::Instant::now() + std::time::Duration::from_millis(4_000);
+    for (attempted, (index, pcm)) in undecoded.iter().enumerate() {
+        let left = retry_by.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            retry_failures += undecoded.len() - attempted;
+            break;
+        }
+        match tokio::time::timeout(left, crate::voice::transcribe_pcm(pcm.clone(), &cfg, model.as_ref(), ws.as_deref())).await {
+            Ok(Ok(res)) => {
+                let extra = crate::voice::filter_hallucination(&res.text).unwrap_or(res.text);
+                session.restore_clause(*index, &extra);
+            }
+            outcome => {
+                // The retry produced no text (engine refusal, deadline or an
+                // empty decode): the fallback task left running for this clause
+                // is the last chance for its audio. A finished one is harvested
+                // at once; a running one gets the remaining retry time, so speech
+                // it recognized is not discarded together with the failed retry.
+                let exhausted = matches!(outcome, Err(_));
+                let late = match session.take_fallback_task(*index) {
+                    Some(task) if task.is_finished() => task.await.ok().flatten(),
+                    Some(task) => {
+                        let left = retry_by.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            // Nothing to wait with, but the task is not lost: it
+                            // is parked back so a later retry or resolve can get it.
+                            session.park_fallback_task(*index, Some(task));
+                            None
+                        } else {
+                            tokio::time::timeout(left, task).await.ok().and_then(|joined| joined.ok()).flatten()
+                        }
+                    }
+                    None => None,
+                };
+                let late = late
+                    .map(|text| crate::voice::filter_hallucination(&text).unwrap_or(text))
+                    .filter(|text| !text.trim().is_empty());
+                if let Some(text) = late {
+                    session.restore_clause(*index, &text);
+                } else {
+                    retry_failures += if exhausted { undecoded.len() - attempted } else { 1 };
+                    if exhausted {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    tail_fallback_failed |= retry_failures > 0;
+    let final_text = session.committed_text();
+    let changed = changed || final_text != polished;
+    let text = crate::voice::filter_hallucination(&final_text).unwrap_or(final_text.clone());
+    let short = text.chars().filter(|c| !c.is_whitespace()).count() < 2;
+    if short && !tail_fallback_failed {
+        // The whole-buffer decode must hold real text: a result whose only content
+        // was filler (removed by the local polish) is a failure, not a transcript.
+        // Like every other engine call in this finish it is bounded: a hung
+        // decoder surfaces as a failure instead of holding finalization open.
+        let res = tokio::time::timeout(FINAL_DECODE_TIMEOUT, crate::voice::transcribe_pcm(samples, &cfg, model.as_ref(), ws.as_deref()))
+            .await
+            .map_err(|_| "语音识别失败：识别超时".to_owned())??;
+        if res.text.trim().is_empty() {
+            return Err("语音识别失败：没有识别到任何语音".into());
+        }
+        return Ok(res);
+    }
+    // Nothing recognizable came out of the whole capture: that is a failure,
+    // not a transcript. A result whose only content is the diagnostic would be
+    // auto-submitted by live mode and read back as if it were speech.
+    let notice = (retry_failures > 0).then(|| format!("〔有 {retry_failures} 句未能识别〕"));
+    if text.trim().is_empty() {
+        let reason = notice.as_deref().unwrap_or("没有识别到任何语音");
+        return Err(format!("语音识别失败：{reason}").into());
+    }
+    Ok(crate::voice::TranscriptionResult {
+        text,
+        raw_text: final_text,
+        detected_language: cfg.lang_badge().to_owned(),
+        backend_used: "local".into(),
+        audio_ms: (samples.len() as f64 / (crate::voice::SAMPLE_RATE as f64 / 1000.0)) as u32,
+        stt_ms: started.elapsed().as_millis() as u32,
+        polished: changed,
+        notice,
+    })
+}
+
+/// Decodes a clause the warm path could not handle with the full engine, in the
+/// background, for the placeholder `StreamStep::fallback` left in the session.
+/// `None` (no model, or no usable text) keeps the placeholder empty. `runtime` is
+/// the handle of the runtime that owns the task: the terminal loop is synchronous
+/// and has no runtime entered, so `tokio::spawn` would panic there.
+fn spawn_clause_fallback(
+    runtime: tokio::runtime::Handle,
+    pcm: Vec<i16>,
+    cfg: &crate::voice::VoiceConfig,
+    model: Option<&crate::model::Model>,
+    ws: Option<&std::path::Path>,
+) -> Option<tokio::task::JoinHandle<Option<String>>> {
+    let model = model?;
+    let model = model.clone();
+    let cfg = cfg.clone();
+    let ws = ws.map(std::path::Path::to_path_buf);
+    Some(runtime.spawn(async move {
+        let res = crate::voice::transcribe_pcm(pcm, &cfg, Some(&model), ws.as_deref()).await.ok()?;
+        let text = crate::voice::filter_hallucination(&res.text).unwrap_or(res.text);
+        (!text.trim().is_empty()).then_some(text)
+    }))
+}
+
+fn spawn_clause_polish(
+    model: Option<&crate::model::Model>,
+    clause: &str,
+    cfg: &crate::voice::VoiceConfig,
+    ws: Option<&std::path::Path>,
+) -> Option<tokio::task::JoinHandle<Option<String>>> {
+    let model = model?;
+    if !cfg.polish {
+        return None;
+    }
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().ok()?;
+    let model = model.clone();
+    let cfg = cfg.clone();
+    let ws = ws.map(std::path::Path::to_path_buf);
+    let clause = clause.to_owned();
+    Some(tokio::spawn(async move {
+        crate::voice::polish_clause_async(&client, &model, &clause, &cfg, ws.as_deref()).await
+    }))
+}
+
 #[cfg(test)]
 fn voice_config_ready_with(
     cfg: &crate::voice::VoiceConfig,
     native_ready: impl Fn(&str) -> bool,
 ) -> bool {
     voice_config_ready_resolving(cfg, native_ready, crate::voice::voice_external_route_ready)
+}
+
+#[cfg(test)]
+mod voice_session_reset {
+    use super::{PendingVoiceTick, cancel_voice_streaming};
+    use crate::voice::{SAMPLE_RATE, StreamSession};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    fn tone(frames: usize) -> Vec<i16> {
+        let frame = SAMPLE_RATE as usize / 50;
+        (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect()
+    }
+
+    /// Ctrl+C, Esc, barge-in and leaving `/voice live` all leave no committed
+    /// clause, cursor, VAD state, partial subtitle or in-flight preview task from
+    /// the cancelled capture behind, and the on-flag is cleared so the next
+    /// recording opens a fresh session.
+    #[tokio::test]
+    async fn cancel_resets_stream_session_partial_and_preview_for_the_next_recording() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let mut on = false;
+        assert!(!on, "idle before the first recording");
+        on = true;
+        let mut session = StreamSession::default();
+        let mut preview: Option<PendingVoiceTick> = None;
+        let pcm = [tone(60), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("旧录音".to_owned()) }).await.expect("a clause commits");
+        assert!(preview.is_none(), "no preview in flight before the first tick");
+        assert_eq!(session.committed_count(), 1);
+        assert!(session.cursor() > 0);
+        let mut partial = format!("{}尾巴", session.committed_text());
+        // An in-flight preview tick owns the session (and its committed clause)
+        // while it decodes; the guard proves the abort actually dropped it.
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let in_flight = std::mem::take(&mut session);
+        assert_eq!(in_flight.committed_count(), 1);
+        let guard = Arc::new(AtomicBool::new(false));
+        let task_guard = guard.clone();
+        preview = Some(tokio::spawn(async move {
+            let _guard = Dropped(task_guard);
+            let _session = in_flight;
+            std::future::pending::<()>().await;
+            (StreamSession::default(), None)
+        }));
+        tokio::task::yield_now().await;
+
+        cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
+        assert!(!on, "voice_stream_on is cleared");
+        assert!(preview.is_none(), "the pending preview task is aborted, not left to be harvested into the next recording");
+        assert!(partial.is_empty(), "the partial subtitle of the cancelled capture is dropped");
+        assert_eq!(session.committed_count(), 0, "no clause from the cancelled recording survives");
+        assert_eq!(session.cursor(), 0);
+        // The aborted task runs its drop path on the runtime before it is reaped.
+        let mut waited = 0;
+        while !guard.load(Ordering::SeqCst) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert!(guard.load(Ordering::SeqCst), "the aborted preview task released the session it owned");
+        let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
+        assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
+    }
+
+    /// Enter while streaming must finalize the stream (frozen clauses plus the
+    /// in-flight preview), not cancel it; only Esc abandons. The decision must be
+    /// made on the session as it is when the key arrives, i.e. before any cancel.
+    #[tokio::test]
+    async fn enter_finalizes_the_stream_instead_of_cancelling_it() {
+        use super::{VoiceStopAction, voice_stop_action};
+        assert_eq!(voice_stop_action(1, false), VoiceStopAction::FinalizeStream, "a frozen clause is finalized");
+        assert_eq!(voice_stop_action(0, true), VoiceStopAction::FinalizeStream, "an in-flight preview is finalized");
+        assert_eq!(voice_stop_action(2, true), VoiceStopAction::FinalizeStream);
+        assert_eq!(voice_stop_action(0, false), VoiceStopAction::FinalizePlain, "nothing to keep: one plain decode");
+        // Cancelling first would make the finalize branch unreachable: the
+        // decision must run while the session is intact, so after a cancel the
+        // only outcome is the plain decode.
+        let mut on = true;
+        let mut session = StreamSession::default();
+        let mut partial = String::new();
+        let mut preview: Option<PendingVoiceTick> = None;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let pcm = [tone(60), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("旧录音".to_owned()) }).await.expect("a clause commits");
+        assert_eq!(voice_stop_action(session.committed_count(), preview.is_some()), VoiceStopAction::FinalizeStream);
+        cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
+        assert_eq!(voice_stop_action(session.committed_count(), preview.is_some()), VoiceStopAction::FinalizePlain, "a cancel before the decision loses the stream");
+    }
+
+    /// Disabling live mode drops the recorder outside the capture loop; the loop
+    /// must then treat the streaming state as orphaned and reset it, so the next
+    /// recording never inherits the previous clauses, cursor or partial subtitle.
+    #[tokio::test]
+    async fn a_stream_without_recorder_is_reset_before_the_next_recording() {
+        use super::voice_stream_orphaned;
+        assert!(!voice_stream_orphaned(true, false), "idle: nothing to reset");
+        assert!(!voice_stream_orphaned(true, true), "a recording in progress keeps its stream");
+        assert!(!voice_stream_orphaned(false, false), "no recorder and no stream");
+        assert!(voice_stream_orphaned(false, true), "live mode switched off: the stream is orphaned");
+        // The reset is the same one the Esc path uses; after it a new recording
+        // starts from a clean session and the stale preview task is gone.
+        let mut on = true;
+        let mut session = StreamSession::default();
+        let mut partial = String::new();
+        let mut preview: Option<PendingVoiceTick>;
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let pcm = [tone(60), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("旧录音".to_owned()) }).await.expect("a clause commits");
+        let in_flight = std::mem::take(&mut session);
+        preview = Some(tokio::spawn(async move {
+            let _session = in_flight;
+            std::future::pending::<()>().await;
+            (StreamSession::default(), None)
+        }));
+        tokio::task::yield_now().await;
+        partial.push_str("旧录音");
+        if voice_stream_orphaned(false, on) {
+            cancel_voice_streaming(&mut on, &mut session, &mut partial, &mut preview);
+        }
+        assert!(!on && preview.is_none() && partial.is_empty(), "the orphaned stream is fully reset");
+        assert_eq!(session.committed_count(), 0);
+        assert_eq!(session.cursor(), 0);
+        let step = session.tick(&pcm, |_| async { Some("新录音".to_owned()) }).await;
+        assert_eq!(step.unwrap().committed_now.as_deref(), Some("新录音"), "the next recording starts from scratch");
+    }
+}
+
+#[cfg(test)]
+mod voice_finish_keeps_committed_text {
+    use super::{PendingVoiceTick, voice_stream_finish};
+    use crate::voice::{SAMPLE_RATE, StreamSession, VoiceConfig};
+
+    /// A fallback clause whose own task outran its budget is left running. When
+    /// the caller's full-engine retry for the same audio then fails (here: no
+    /// engine installed), the task is harvested instead of the clause being
+    /// reported as unrecognized: speech the task produced in the meantime is
+    /// kept, in its place, and no notice claims it is missing.
+    #[tokio::test]
+    async fn a_fallback_task_that_lands_after_its_budget_is_harvested_when_the_retry_fails() {
+        let mut session = StreamSession::default();
+        session.committed = vec![String::new()];
+        session.polish = vec![None];
+        // The task lands 50 ms in: past a zero polish budget, well inside the retry budget.
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Some("迟到识别出的一句话".to_owned())
+        });
+        session.attach_fallback_with_audio(0, Some(task), vec![1, 2, 3, 4]);
+        // No trailing audio after the cursor; clause 0's retry fails on its 4-sample
+        // slice, so the late fallback task is harvested and nothing is missing.
+        let cfg = VoiceConfig { polish: false, ..Default::default() };
+        let res = voice_stream_finish(session, None, Vec::new(), cfg, None, None).await;
+        let res = res.expect("the late fallback text keeps the finish successful");
+        assert_eq!(res.text, "迟到识别出的一句话", "the harvested text lands in its clause");
+        assert!(res.notice.is_none(), "nothing is reported missing: {:?}.", res.notice);
+    }
+
+    /// A fallback task still running when its retry fails too, with no retry
+    /// budget left, is parked back on its clause rather than dropped.
+    #[tokio::test]
+    async fn a_fallback_task_outliving_the_retry_is_parked_not_dropped() {
+        let mut session = StreamSession::default();
+        session.committed = vec![String::new()];
+        session.polish = vec![None];
+        let task = tokio::spawn(std::future::pending::<Option<String>>());
+        session.attach_fallback_with_audio(0, Some(task), vec![1, 2, 3, 4]);
+        let taken = session.take_fallback_task(0).expect("the task is parked on the clause");
+        assert!(!taken.is_finished(), "it is still running");
+        session.park_fallback_task(0, Some(taken));
+        assert!(session.take_fallback_task(0).is_some(), "parking puts it back for a later harvest");
+        assert_eq!(session.fallback_audio(0), Some(&[1, 2, 3, 4][..]), "and the audio is still there for a retry");
+        session.take_fallback_task(0).map(|t| t.abort());
+    }
+
+    /// A voiced tail shorter than 250 ms fails conditioning in the full-engine
+    /// fallback (`voice::condition_audio` rejects it before any decode). The
+    /// clauses already committed by the streaming session are the transcription;
+    /// the missing tail is reported as a `notice` apart from the text (never
+    /// dropped silently, never submitted as speech) and the raw text keeps only
+    /// what was actually recognized. A capture where *nothing* was recognized is
+    /// an error, not a diagnostic-only transcript that live mode would submit.
+    #[tokio::test]
+    async fn short_voiced_tail_failure_keeps_committed_clauses() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        let mut session = StreamSession::default();
+        let pcm = [tone(60), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("已提交的第一句".to_owned()) }).await.expect("a clause commits");
+        let cursor = session.cursor();
+        // 100 ms of voiced audio after the cursor: below the 250 ms conditioning floor.
+        let samples = [pcm, tone(5)].concat();
+        assert_eq!(session.cursor(), cursor);
+        let cfg = VoiceConfig { polish: false, ..Default::default() };
+        let pending: Option<PendingVoiceTick> = None;
+
+        let res = voice_stream_finish(session, pending, samples.clone(), cfg.clone(), None, None).await;
+        let res = res.expect("the committed clause survives a failing tail fallback");
+        assert_eq!(res.text, "已提交的第一句");
+        assert_eq!(res.notice.as_deref(), Some("〔有 1 句未能识别〕"), "the diagnostic rides along, outside the text");
+        assert_eq!(res.raw_text, "已提交的第一句");
+        assert!(!res.polished);
+
+        // Nothing committed at all: the conditioning error is reported, not swallowed.
+        let res = voice_stream_finish(StreamSession::default(), None, tone(5), cfg, None, None).await;
+        let err = res.err().expect("a capture with no committed clause reports the failure");
+        assert!(err.to_string().contains("录音过短"), "{err}");
+    }
+
+    /// Every clause of the capture failed to decode and nothing was committed:
+    /// the finish is an error, never a successful result whose only content is
+    /// the diagnostic — live mode auto-submits `Ok` results as speech.
+    #[tokio::test]
+    async fn capture_with_only_failed_clauses_is_an_error_not_a_transcript() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        let pcm = [tone(6), vec![0i16; pause * frame], tone(6)].concat();
+        // The warm path refuses every clause: after the bounded retries the first
+        // one is frozen as an empty placeholder handed to the fallback.
+        let mut session = StreamSession::default();
+        let mut step = None;
+        for _ in 0..=usize::from(crate::voice::MAX_COMMIT_RETRIES) {
+            step = session.tick(&pcm, |_| async { None }).await;
+        }
+        let step = step.expect("the exhausted clause is decided");
+        assert!(step.fallback.is_some(), "the placeholder is handed to the fallback: {step:?}");
+        assert_eq!(session.committed_text(), "");
+        let cfg = VoiceConfig { polish: false, ..Default::default() };
+        // No engine: the fallback retry of the undecoded clause fails too.
+        let res = voice_stream_finish(session, None, pcm, cfg, None, None).await;
+        let err = res.err().expect("nothing recognized is an error, not a diagnostic-only transcript");
+        assert!(err.to_string().contains("未能识别"), "{err}");
+    }
+
+    /// F1: the synchronous terminal loop harvests a finished preview tick with no
+    /// runtime entered. `tokio::spawn` panics there ("there is no reactor running");
+    /// the fallback task must go through the runtime handle the loop owns.
+    #[test]
+    fn clause_fallback_spawns_from_a_thread_without_an_entered_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        let cfg = VoiceConfig::default();
+        let model = crate::model::Model::new("http://127.0.0.1:1/v1", None, "fixture").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err(), "the terminal loop runs with no runtime entered");
+            let spawned = super::spawn_clause_fallback(handle, vec![0i16; 160], &cfg, Some(&model), None);
+            tx.send(spawned.is_some()).unwrap();
+            // A direct `tokio::spawn` is what used to happen here: it must still panic.
+            let direct = std::panic::catch_unwind(|| {
+                tokio::spawn(async {});
+            });
+            direct.is_err()
+        });
+        let spawned = rx.recv().unwrap();
+        assert!(spawned, "a model is configured: the fallback task is spawned");
+        assert!(worker.join().unwrap(), "tokio::spawn without an entered runtime still panics (the premise of the fix)");
+        rt.shutdown_background();
+    }
+
+    /// F1/F4: the fallback spawned from the synchronous loop is attached with its
+    /// audio, so a placeholder it never fills is reported for a retry instead of
+    /// being silently dropped.
+    #[tokio::test]
+    async fn sync_loop_fallback_keeps_its_audio_for_the_final_retry() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        // The warm path refuses a short first clause until its retries are spent:
+        // the real freeze path leaves a placeholder with its audio.
+        let mut session = StreamSession::default();
+        let pcm = [tone(6), vec![0i16; pause * frame], tone(30), vec![0i16; pause * frame]].concat();
+        let mut placeholder = None;
+        for _ in 0..=usize::from(crate::voice::MAX_COMMIT_RETRIES) {
+            let step = session.tick(&pcm, |_| async { None }).await.expect("a commit is proposed");
+            if let Some(failed) = step.fallback {
+                placeholder = Some(failed);
+                break;
+            }
+        }
+        let failed = placeholder.expect("the retries are spent and the clause is frozen");
+        let cfg = VoiceConfig::default();
+        let model = crate::model::Model::new("http://127.0.0.1:1/v1", None, "fixture").unwrap();
+        // No native assets: the full-engine decode fails, the placeholder stays empty.
+        let handle = super::spawn_clause_fallback(tokio::runtime::Handle::current(), failed.pcm.clone(), &cfg, Some(&model), None);
+        session.attach_fallback_with_audio(failed.index, handle, failed.pcm.clone());
+        let (_, undecoded) = session.resolve_with(std::time::Duration::from_secs(1), std::time::Duration::from_secs(2)).await;
+        assert_eq!(undecoded, vec![(failed.index, failed.pcm)], "the undecoded clause's audio and index are handed back for a retry");
+    }
+
+    /// The live preview subtitle joins the committed text and the uncommitted
+    /// partial like two clauses: an English partial never glues onto an English
+    /// committed clause (`maximum` + `value` is not `maximumvalue`), while CJK
+    /// still touches.
+    #[test]
+    fn live_preview_joins_committed_and_partial_without_merging_words() {
+        let join = |committed: &str, partial: &str| crate::voice::join_clauses(&[committed.to_owned(), partial.to_owned()]);
+        assert_eq!(join("maximum", "value is ten"), "maximum value is ten", "English clauses get one space");
+        assert_eq!(join("第一句", "尾巴"), "第一句尾巴", "CJK clauses touch");
+        assert_eq!(join("", "tail"), "tail", "nothing committed: no leading separator");
+    }
+
+    /// A capture whose every clause polishes away (filler only) leaves an empty
+    /// final text, so the finish falls back to the whole-buffer decode: that
+    /// fallback must fail instead of returning an empty transcript.
+    #[tokio::test]
+    async fn whole_buffer_fallback_of_filler_only_text_is_an_error() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        let mut session = StreamSession::default();
+        let pcm = [tone(30), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("um um".to_owned()) }).await.expect("the clause commits");
+        assert_eq!(session.committed_text(), "", "the filler-only clause polishes away");
+        let cfg = VoiceConfig { polish: false, ..Default::default() };
+        // The final text is empty, so the finish must go through the whole-buffer
+        // decode; a sub-250 ms buffer makes that decode fail deterministically at
+        // conditioning (no engine involved), and that failure is what the caller
+        // must see — never an `Ok` whose text is empty.
+        let res = voice_stream_finish(session, None, tone(5), cfg, None, None).await;
+        let err = res.err().expect("a filler-only capture is an error, not an empty transcript");
+        assert!(err.to_string().contains("录音过短"), "the whole-buffer decode ran and failed: {err}");
+    }
+
+    /// F1: finalization used to rebuild the transcript from the unchanged
+    /// committed clauses, discarding the async fallback decode and the polish
+    /// that had just resolved. Both settled results must survive in the final
+    /// text, in the place they were spoken, whether they land through the
+    /// first resolve or through a retry.
+    #[tokio::test]
+    async fn final_transcript_keeps_resolved_fallback_decodes_and_polish() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        let cfg = VoiceConfig { polish: true, ..Default::default() };
+        let mut session = StreamSession::default();
+        let pcm = [tone(30), vec![0i16; pause * frame]].concat();
+        session.tick(&pcm, |_| async { Some("第一句".to_owned()) }).await.expect("the first clause commits");
+        session.attach_polish(Some(tokio::spawn(async { Some("第一句（润色）".to_owned()) })));
+        // The second clause's warm decode never lands: after its retries it is
+        // frozen as an empty placeholder reported for the full-engine fallback.
+        let pcm2 = [pcm, tone(6), vec![0i16; pause * frame]].concat();
+        let mut placeholder = None;
+        for _ in 0..=usize::from(crate::voice::MAX_COMMIT_RETRIES) {
+            let step = session.tick(&pcm2, |_| async { None }).await.expect("a commit is proposed");
+            if let Some(failed) = step.fallback {
+                placeholder = Some(failed);
+                break;
+            }
+        }
+        let failed = placeholder.expect("the retries are spent and the clause is frozen");
+        assert_eq!(failed.index, 1, "the placeholder is the second clause");
+        // The async fallback decode of that clause resolves (here: immediately).
+        session.attach_fallback_with_audio(failed.index, Some(tokio::spawn(async { Some("第二句（回退）".to_owned()) })), failed.pcm.clone());
+        assert_eq!(session.committed_text(), "第一句", "the placeholder is still empty before the resolve");
+
+        let res = voice_stream_finish(session, None, vec![], cfg, None, None).await.expect("finalization succeeds");
+        assert_eq!(res.text, "第一句（润色）第二句（回退）");
+        assert_eq!(res.raw_text, "第一句（润色）第二句（回退）", "raw_text is the final transcript before the hallucination filter");
+        assert!(res.polished, "the polish replaced a clause: {res:?}");
+    }
+
+    /// F1 (retry path): a fallback task that never lands within the resolve
+    /// budget is retried by the caller's final full-engine decode; the retry's
+    /// text must land in the final transcript, and a *second* resolve (a late
+    /// task landing after the first gave up) must not clobber it.
+    #[tokio::test]
+    async fn final_transcript_keeps_the_retry_of_an_unresolved_fallback() {
+        let frame = SAMPLE_RATE as usize / 50;
+        let pause = crate::voice::PAUSE_COMMIT_MS as usize / 20 + 10;
+        let tone = |frames: usize| (0..frames * frame).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect::<Vec<_>>();
+        let mut session = StreamSession::default();
+        let pcm = [tone(30), vec![0i16; pause * frame], tone(6), vec![0i16; pause * frame]].concat();
+        let mut placeholder = None;
+        for _ in 0..=usize::from(crate::voice::MAX_COMMIT_RETRIES) {
+            let step = session.tick(&pcm, |_| async { None }).await.expect("a commit is proposed");
+            if let Some(failed) = step.fallback {
+                placeholder = Some(failed);
+                break;
+            }
+        }
+        let failed = placeholder.expect("the retries are spent and the clause is frozen");
+        // The task outlives the resolve budget; its text lands only afterwards.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let late = tokio::spawn(async move {
+            let _ = rx.await;
+            Some("迟到但有效".to_owned())
+        });
+        session.attach_fallback_with_audio(failed.index, Some(late), failed.pcm.clone());
+        let (text, undecoded) = session.resolve_with(std::time::Duration::from_millis(20), std::time::Duration::from_millis(50)).await;
+        assert_eq!(undecoded, vec![(failed.index, failed.pcm.clone())], "the clause is handed back for a retry");
+        assert!(text.is_empty(), "nothing decoded yet");
+        // The caller's final full-engine retry fills the clause; the superseded
+        // task is dropped once the runtime reaps the abort, so its late result
+        // can never clobber the retry.
+        assert!(session.restore_clause(failed.index, "重试结果"));
+        assert_eq!(session.committed_text(), "重试结果");
+        tokio::task::yield_now().await;
+        let (text, undecoded) = session.resolve_with(std::time::Duration::from_secs(1), std::time::Duration::from_secs(1)).await;
+        assert!(undecoded.is_empty(), "nothing is pending any more");
+        assert_eq!(text, "重试结果");
+        assert_eq!(session.committed_text(), "重试结果");
+        assert!(tx.send(()).is_err(), "the superseded task was dropped with its receiver");
+    }
 }
 
 #[cfg(test)]
@@ -7922,7 +8711,16 @@ fn voice_capture_ready_with(
     } else {
         cfg.backend.trim()
     };
+    // The legacy HTTP STT and whisper-cli engines are gone: a config still
+    // naming one (engine or whisper.cpp model path) is never capture-ready, whatever
+    // a readiness probe says about the native runtime. A stale HTTP endpoint alone
+    // is ignored: the native route never reads it and never falls back to it.
+    let legacy_route = !matches!(
+        cfg.local_engine.trim().to_ascii_lowercase().as_str(),
+        "auto" | "native" | "sherpa-onnx" | ""
+    ) || !cfg.local_model_path.trim().is_empty();
     match backend.to_ascii_lowercase().as_str() {
+        "local" | "native" if legacy_route => false,
         "local" | "native" => local_ready(cfg),
         "external" | "openai" | "custom" => external_available(cfg),
         "multimodal" => multimodal_ready,
@@ -7986,56 +8784,30 @@ fn voice_record_shortcut(key: &KeyEvent) -> bool {
 }
 
 fn voice_usage() -> &'static str {
-    "用法：/voice 打开配置（内置本地模型或 /connect 已接入模型；选中后后台下载，就绪后自动启用）· Alt+V / F8 按已就绪配置录音（Enter 结束 · Esc 取消）· Alt+L 或 /voice live（免提连续对话）· /voice model | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
+    "用法：/voice 打开语音配置（内置 SenseVoice-Small 离线模型，自动安装）· Alt+V / F8 录音（Enter 结束 · Esc 取消）· Alt+L 或 /voice live（免提连续对话）· /voice setup | lang | speak | reflex | subtitles | daemon | autosend | polish | vad | glossary | config | help · /voice <音频路径>"
 }
 
-fn voice_config_picker(cfg: &crate::voice::VoiceConfig, pending: Option<&str>) -> Picker {
-    let active_native = crate::voice::preferred_native_model_id(cfg);
-    let mut items = Vec::new();
-    for spec in crate::voice::NATIVE_MODELS {
-        let ready = voice_native_ready(spec.id);
-        let current = cfg.source.eq_ignore_ascii_case("local") && active_native == spec.id;
-        let downloading = pending == Some(spec.id);
-        let status = if downloading {
-            "后台下载中"
-        } else if ready {
-            "已安装"
-        } else {
-            "未安装 · 选中后后台下载"
-        };
-        items.push(Choice {
-            key: format!("use-local {}", spec.id),
-            label: spec.id.into(),
-            note: format!(
-                "{}{} · ~{} MiB · {}",
-                if current { "[当前] " } else { "" },
-                status,
-                spec.size_mb,
-                spec.label
-            ),
-            search: format!("local 本地 {} {}", spec.id, spec.label),
-            ..Default::default()
-        });
-    }
-    for c in crate::profiles::picker_choices().unwrap_or_default() {
-        let current = cfg.source.eq_ignore_ascii_case("external") && cfg.external_profile == c.key;
-        items.push(Choice {
-            key: format!("use-external {}", c.key),
-            label: if c.model.trim().is_empty() { c.key.clone() } else { c.model.clone() },
-            note: format!("{}{} · {} · {}", if current { "[当前] " } else { "" }, c.key, c.profile, c.host),
-            search: format!("external 外部 {} {} {} {}", c.key, c.profile, c.model, c.host),
-        });
-    }
-    items.push(Choice {
-        key: "use-external __connect__".into(),
-        label: "+ 前往 /connect 接入外部模型".into(),
-        note: "接入后回到 /voice 即可选择".into(),
-        search: "connect 外部 接入".into(),
-    });
+fn voice_config_picker(_cfg: &crate::voice::VoiceConfig, pending: Option<&str>) -> Picker {
+    let spec = &crate::voice::NATIVE_MODELS[0];
+    let ready = voice_native_ready(spec.id);
+    let status = if pending == Some(spec.id) {
+        "后台下载中"
+    } else if ready {
+        "已安装 · 离线可用"
+    } else {
+        "未安装 · 选中后后台下载"
+    };
+    let items = vec![Choice {
+        key: format!("setup {}", spec.id),
+        label: format!("内置 {} [{}]", spec.id, status),
+        note: format!("~{} MiB · {}", spec.size_mb, spec.label),
+        search: format!("local 本地 setup {} {}", spec.id, spec.label),
+        ..Default::default()
+    }];
     Picker {
         kind: Pick::Setting("/voice", "语音模型配置"),
         query: String::new(),
-        subtitle: "选择内置本地模型或 /connect 已接入模型；选中后后台下载，就绪后自动启用".into(),
+        subtitle: "Lyon 只内置一个离线语音模型；无需选择，安装即用".into(),
         items,
     }
 }
@@ -8047,13 +8819,23 @@ fn insert_voice_completion_text(state: &mut State, text: &str) {
     state.insert_voice_completion(text);
 }
 
+/// `incomplete` marks a transcript with clauses that could not be recognized:
+/// it is inserted for the user to read and confirm, never sent on its own.
+#[allow(clippy::too_many_arguments)]
 fn voice_completion_autosends(
     cfg: &crate::voice::VoiceConfig,
     voice_live: bool,
     busy: bool,
     attached: bool,
+    incomplete: bool,
 ) -> bool {
-    (cfg.autosend || voice_live) && !busy && !attached
+    !incomplete && (cfg.autosend || voice_live) && !busy && !attached
+}
+
+/// A desktop reflex acts on speech as heard; with clauses missing the transcript
+/// is not what was said, so no reflex fires on it whatever the mode.
+fn voice_reflex_allowed(cfg: &crate::voice::VoiceConfig, voice_live: bool, incomplete: bool) -> bool {
+    !incomplete && (cfg.reflex_enabled || voice_live)
 }
 
 fn apply_live_voice_transcription(
@@ -8061,9 +8843,12 @@ fn apply_live_voice_transcription(
     res: &crate::voice::TranscriptionResult,
     badge: &str,
 ) {
+    // Only recognized speech goes into the draft; a diagnostic about failed
+    // clauses is shown in the hint and would otherwise be sent as dictation.
     insert_voice_completion_text(state, &res.text);
+    let notice = res.notice.as_deref().map(|n| format!(" · {n}")).unwrap_or_default();
     state.ephemeral_hint = Some((
-        format!("{badge} · 按 Enter 发送（/voice autosend on 或 /voice live 可免提直发）"),
+        format!("{badge}{notice} · 按 Enter 发送（/voice autosend on 或 /voice live 可免提直发）"),
         std::time::Instant::now(),
     ));
 }
@@ -8080,14 +8865,24 @@ fn apply_preview_voice_transcription(
         if res.polished { " · 精校" } else { "" }
     );
     insert_voice_completion_text(state, &res.text);
+    let notice = res.notice.as_deref().map(|n| format!(" · {n}")).unwrap_or_default();
     state.ephemeral_hint = Some((
-        format!("{badge} · 已填入输入框（连接模型后按 Enter 发送）"),
+        format!("{badge}{notice} · 已填入输入框（连接模型后按 Enter 发送）"),
         std::time::Instant::now(),
     ));
 }
 
 fn voice_esc_cancels(state: &State, pending_voice: bool, key: &KeyEvent) -> bool {
     pending_voice && state.picker.is_none() && key.code == KeyCode::Esc
+}
+
+/// Whether `/voice live` must let Enter or Esc through to an open approval,
+/// question or update prompt instead of finishing or cancelling the capture.
+/// The recorder keeps running like on the Alt+V shortcut: the dialog owns the
+/// key, and the user answers it without losing the live session.
+fn voice_key_yields_to_dialog(state: &State, key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        && (state.approval.is_some() || state.question.is_some() || state.update.prompting())
 }
 
 fn show_voice_config<W: Write>(
@@ -8103,7 +8898,7 @@ fn show_voice_config<W: Write>(
         return Ok(());
     }
     if cfg.needs_initial_setup() {
-        line(out, "尚未配置语音模型。请选择内置本地模型或 /connect 已接入模型（按 Alt+V / F8 使用已就绪配置录音）：")?;
+        line(out, "尚未配置语音模型。内置 SenseVoice-Small 将自动安装（/voice setup；按 Alt+V / F8 使用已就绪配置录音）：")?;
     } else {
         line(
             out,
@@ -8114,9 +8909,9 @@ fn show_voice_config<W: Write>(
         )?;
     }
     if let Some(id) = pending {
-        line(out, &format!("后台正在下载本地原生语音小模型 [{id}]，下载完成后自动启用。"))?;
+        line(out, &format!("后台正在下载内置语音模型 [{id}]，下载完成后自动启用。"))?;
     }
-    line(out, "本地原生小模型（内置，离线免费）：")?;
+    line(out, "内置离线语音模型（固定一个，无需选择）：")?;
     let active_native = crate::voice::preferred_native_model_id(cfg);
     for spec in crate::voice::NATIVE_MODELS {
         let ready = voice_native_ready(spec.id);
@@ -8128,7 +8923,7 @@ fn show_voice_config<W: Write>(
         line(
             out,
             &format!(
-                "  {mark} /voice use-local {}  [{} · ~{} MiB] {}",
+                "  {mark} {}  [{} · ~{} MiB] {}",
                 spec.id,
                 if ready { "已安装" } else { "未安装" },
                 spec.size_mb,
@@ -8136,20 +8931,7 @@ fn show_voice_config<W: Write>(
             ),
         )?;
     }
-    line(out, "外部语音模型（来自 /connect）：")?;
-    let ext = crate::profiles::picker_choices().unwrap_or_default();
-    if ext.is_empty() {
-        line(out, "  暂无已接入模型，请运行 /connect 接入（或 /voice use-external __connect__）。")?;
-    } else {
-        for c in ext.iter().take(20) {
-            let mark = if cfg.source.eq_ignore_ascii_case("external") && cfg.external_profile == c.key {
-                "▸"
-            } else {
-                " "
-            };
-            line(out, &format!("  {mark} /voice use-external {}  ({} · {})", c.key, c.profile, c.host))?;
-        }
-    }
+    line(out, &format!("  语音源固定为内置本地模型；无需选择。实时字幕 350ms · 停顿自动断句 · 二层精校{}", if cfg.polish { "开" } else { "关" }))?;
     Ok(())
 }
 
@@ -8187,56 +8969,6 @@ fn select_voice_local<W: Write>(
                 spec.id, spec.size_mb
             ),
         )?;
-    }
-    Ok(())
-}
-
-fn select_voice_external_model<W: Write>(
-    out: &mut Screen<W>,
-    install: &mut VoiceInstall,
-    choice: &str,
-    model: &crate::model::Model,
-) -> Result<()> {
-    let previous = crate::voice::VoiceConfig::load();
-    let mut cfg = previous.clone();
-    cfg.source = "external".into();
-    cfg.external_profile = choice.to_owned();
-    cfg.model = model.name.clone();
-    cfg.base_url.clear();
-    cfg.api_key.clear();
-    cfg.backend = "auto".into();
-    match cfg.save() {
-        Ok(()) => {
-            install.cancel();
-            line(out, &format!(
-                "✓ 已选用 /connect 外部语音模型：{}（{} · 外部不可用时自动回落本地小模型）。按 Alt+V / F8 录音；输入 /voice 更换配置。",
-                choice, model.name
-            ))?;
-        }
-        Err(error) => failure(out, &format!("无法保存语音配置：{error}（{}）", retained_voice_config(&previous)))?,
-    }
-    Ok(())
-}
-
-fn select_voice_external<W: Write>(
-    out: &mut Screen<W>,
-    state: &mut State,
-    runtime: &tokio::runtime::Handle,
-    install: &mut VoiceInstall,
-    choice: &str,
-) -> Result<()> {
-    let choice = choice.trim();
-    if choice.is_empty() || choice == "__connect__" {
-        line(out, "正在打开 `/connect` 接入外部模型（接入完成后输入 /voice 选择模型）…")?;
-        state.connect = Some(Connect::start(runtime.clone()));
-        return Ok(());
-    }
-    match crate::voice::voice_resolve_external_route(choice) {
-        Ok(m) => select_voice_external_model(out, install, choice, &m)?,
-        Err(e) => failure(
-            out,
-            &format!("无法从 /connect 解析外部语音模型 {choice}：{e}（请先通过 /connect 接入并检查凭据；已保留原有配置与任务）"),
-        )?,
     }
     Ok(())
 }
@@ -8281,7 +9013,22 @@ fn handle_voice_local<W: Write>(
             } else if voice_stt.is_some() {
                 line(out, "语音正在识别中，请稍候或按 Esc 取消。")?;
             } else if !voice_capture_ready(&cfg, active_model.as_ref()) {
-                show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
+                // The built-in model picker configures the native local route; an
+                // external, multimodal or legacy-engine config that is not ready is
+                // reported, not switched behind the user's back.
+                // A config that still points at a legacy HTTP STT endpoint is
+                // reported as such; only the built-in native route opens the picker.
+                if cfg.local_http_url.trim().is_empty() {
+                    show_voice_config(out, state, &cfg, voice_install.pending(), color)?;
+                } else {
+                    line(
+                        out,
+                        &format!(
+                            "语音未就绪：{}。/voice 查看配置，或 /voice setup 切换到内置离线模型。",
+                            voice_config_summary(&cfg)
+                        ),
+                    )?;
+                }
             } else {
                 crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
                 match crate::voice::LiveRecorder::start(&cfg) {
@@ -8427,57 +9174,25 @@ fn handle_voice_local<W: Write>(
                 _ => line(out, "用法：/voice daemon [status | start | stop | restart]")?,
             }
         }
-        "choose" => {
-            match rest.trim().to_ascii_lowercase().as_str() {
-                "local" => {
-                    if color {
-                        state.picker = Some(Picker::voice_local_models(&cfg.native_model));
-                        state.selected = 0;
-                    } else {
-                        for spec in crate::voice::NATIVE_MODELS {
-                            line(out, &format!("  /voice use-local {}  (~{} MiB · {})", spec.id, spec.size_mb, spec.label))?;
-                        }
-                    }
+        "setup" | "install" | "model" | "models" | "use-local" => {
+            // One built-in model: ensure it is installed, report status. No picker.
+            let pending_id = voice_install.pending().map(str::to_owned);
+            let ready = voice_native_ready(crate::voice::BUILTIN_MODEL_ID);
+            if ready {
+                if cfg.needs_initial_setup() || !cfg.source.eq_ignore_ascii_case("local") {
+                    local_voice_selection(&cfg, crate::voice::BUILTIN_MODEL_ID).save()?;
                 }
-                "external" => {
-                    if color {
-                        state.picker = Some(Picker::voice_external_models(&cfg.external_profile));
-                        state.selected = 0;
-                    } else {
-                        let list = crate::profiles::picker_choices().unwrap_or_default();
-                        if list.is_empty() {
-                            line(out, "尚未在 /connect 接入任何外部模型，请先运行 `/connect` 接入后再回到 `/voice model` 选用。")?;
-                        } else {
-                            for c in list.iter().take(20) {
-                                line(out, &format!("  /voice use-external {}  ({} · {})", c.key, c.profile, c.host))?;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if color {
-                        state.picker = Some(Picker::voice_source(&cfg.source));
-                        state.selected = 0;
-                    } else {
-                        line(out, "用法：/voice choose local | external")?;
-                    }
-                }
-            }
-        }
-        "use-local" | "setup" | "install" => {
-            let target_id = if rest.trim().is_empty() {
-                crate::voice::preferred_native_model_id(&cfg).to_owned()
+                crate::voice_daemon::prewarm_in_background(runtime, cfg.clone());
+                line(out, &format!(
+                    "✓ 内置语音模型 [{}] 已就绪（离线可用 · 350ms 流式字幕 · 停顿自动断句 · 二层精校{}）。按 Alt+V / F8 录音。",
+                    crate::voice::BUILTIN_MODEL_ID,
+                    if cfg.polish { "开" } else { "关" }
+                ))?;
+            } else if let Some(id) = pending_id {
+                line(out, &format!("正在后台下载内置语音模型 [{id}]（约 {} MiB）…", crate::voice::NATIVE_MODELS[0].size_mb))?;
             } else {
-                rest.trim().to_ascii_lowercase()
-            };
-            if let Some(spec) = crate::voice::find_native_spec(&target_id) {
-                select_voice_local(out, runtime, voice_install, spec)?;
-            } else {
-                failure(out, &format!("未知本地原生模型：{target_id}（可选：sensevoice-small | whisper-base | whisper-turbo）"))?;
+                select_voice_local(out, runtime, voice_install, &crate::voice::NATIVE_MODELS[0])?;
             }
-        }
-        "use-external" => {
-            select_voice_external(out, state, runtime, voice_install, rest)?;
         }
         "lang" | "language" => {
             if rest.trim().is_empty() {
@@ -8574,55 +9289,6 @@ fn handle_voice_local<W: Write>(
                 line(out, &format!("VAD 自动结束：{}（{}ms，用法：/voice vad on|off|<ms>）",
                     if cfg.vad_auto_stop { "开" } else { "关" }, cfg.vad_silence_ms
                 ))?;
-            }
-        }
-        "backend" => {
-            let b = rest.trim().to_ascii_lowercase();
-            if matches!(b.as_str(), "auto" | "local" | "native" | "external" | "multimodal") {
-                cfg.backend = b;
-                cfg.save()?;
-                line(out, &format!("已设置语音识别策略：{}", cfg.backend))?;
-            } else {
-                line(out, &format!("当前策略：{}（可选：auto | local | external | multimodal）", cfg.backend))?;
-            }
-        }
-        "model" | "models" => {
-            let target = rest.trim();
-            if target.is_empty() {
-                if color {
-                    state.picker = Some(Picker::voice_source(&cfg.source));
-                    state.selected = 0;
-                } else {
-                    let active_native = crate::voice::preferred_native_model_id(&cfg);
-                    line(out, "【本地原生小模型】（离线免费 · 零 API Key）：")?;
-                    for spec in crate::voice::NATIVE_MODELS {
-                        let ready = crate::voice::native_model_dir(spec.id).is_some()
-                            && crate::voice::sherpa_bin_path().is_some();
-                        let mark = if cfg.source == "local" && spec.id == active_native { "▸" } else { " " };
-                        line(out, &format!("  {mark} {:<17} [{}] ~{} MiB · {}", spec.id, if ready { "已安装" } else { "未安装" }, spec.size_mb, spec.label))?;
-                    }
-                    line(out, "【外部云端模型】（统一由 /connect 接入）：")?;
-                    let ext = crate::profiles::picker_choices().unwrap_or_default();
-                    if ext.is_empty() {
-                        line(out, "  暂无已接入模型，请运行 /connect 接入后即可在此查看选用。")?;
-                    } else {
-                        for c in ext.iter().take(12) {
-                            let mark = if cfg.source == "external" && cfg.external_profile == c.key { "▸" } else { " " };
-                            line(out, &format!("  {mark} {} ({} · {})", c.key, c.profile, c.host))?;
-                        }
-                    }
-                    line(out, "切换用法：/voice use-local <模型名>  或  /voice use-external <profile/model>")?;
-                }
-            } else if let Some(spec) = crate::voice::find_native_spec(target) {
-                select_voice_local(out, runtime, voice_install, spec)?;
-            } else {
-                match crate::voice::voice_resolve_external_route(target) {
-                    Ok(model) => select_voice_external_model(out, voice_install, target, &model)?,
-                    Err(_) => failure(
-                        out,
-                        &format!("未找到本地或 /connect 语音模型：{target}（运行 /voice 打开配置，或 /connect 接入新模型）"),
-                    )?,
-                }
             }
         }
         "glossary" => {
@@ -8824,7 +9490,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         let action = match event {
             // Reuse the automatic finish path before accepting another event.
             // Never let an Enter intended for the recorder submit the draft.
-            Event::Key(key) if voice_rec.is_some() && key.code == KeyCode::Enter => {
+            Event::Key(key) if voice_rec.is_some()
+                && key.code == KeyCode::Enter
+                && !voice_key_yields_to_dialog(&state, &key) =>
+            {
                 manual_finish = key.kind == KeyEventKind::Press;
                 continue;
             }
@@ -8832,6 +9501,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 && voice_record_shortcut(&key) => continue,
             Event::Key(key) if (voice_rec.is_some() || voice_stt.is_some())
                 && key.kind == KeyEventKind::Press
+                && !voice_key_yields_to_dialog(&state, &key)
                 && (voice_esc_cancels(&state, true, &key)
                     || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) => {
                 if let Some(rec) = voice_rec.take() { rec.cancel(); }
@@ -8922,7 +9592,7 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
                 out.flush()?;
                 return Ok(None);
             }
-            Command::Clear => clear_view(&mut out, &state, None)?,
+            Command::Clear => clear_view(&mut out, &mut state, None)?,
             Command::Help if argument.is_empty() && out.color && !state.snapshot => {
                 open_help(&mut state, None);
             }
@@ -9119,7 +9789,8 @@ mod tests {
     #[test]
     fn attached_turn_done_after_canceled_thought_restores_next_header() {
         let mut out = Screen::new(Vec::new(), true);
-        out.expanded = false;
+        out.density = Density::Rich;
+        out.expanded = true;
         out.width = 100;
         let mut status = String::new();
         let mut reply = Reply::default();
@@ -9144,6 +9815,246 @@ mod tests {
         let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
         assert_eq!(text.matches("tokens").count(), 2, "{text:?}");
         assert!(text.contains("0.4s"), "{text:?}");
+    }
+
+    /// FS-P2-G1-C04: while `/voice live` records, Enter and Esc belong to an
+    /// open approval, question or update prompt; the recorder keeps running
+    /// and the dialog consumes the key exactly as without a recording.
+    #[test]
+    fn fs_p2_g1_c04_voice_live_yields_to_dialogs() {
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        let yields = |state: &State, key: &KeyEvent| voice_key_yields_to_dialog(state, key);
+        // No dialog: the recorder keeps Enter/Esc for finish/cancel.
+        let idle = State { live: true, ..State::default() };
+        assert!(!yields(&idle, &enter) && !yields(&idle, &esc));
+        // A picker or a board is not a dialog; the picker keeps its own Esc handling.
+        let picker = State { picker: Some(Picker::sessions(vec![], None, &Default::default())), ..State::default() };
+        assert!(!yields(&picker, &enter) && !yields(&picker, &esc));
+        // Only Enter and Esc yield; any other key still reaches the recorder.
+        let approval = sandboxed(SandboxChoice::None);
+        assert!(yields(&approval, &enter) && yields(&approval, &esc));
+        assert!(!yields(&approval, &space), "only Enter/Esc yield");
+        // Approval: Enter approves, Esc denies; the dialog closes either way and
+        // nothing is left that a later Enter could submit.
+        // A plain approval answers Enter with a decision and Esc with Deny; the
+        // action belongs to the dialog, so the key never reaches the draft.
+        let mut approval = sandboxed(SandboxChoice::None);
+        assert!(yields(&approval, &enter));
+        assert!(matches!(approval.key(enter), Action::Approve(crate::engine::Decision::Once)));
+        assert!(approval.draft.is_empty(), "Enter never reached the draft");
+        assert!(yields(&approval, &esc));
+        assert!(matches!(approval.key(esc), Action::Approve(crate::engine::Decision::Deny)));
+        // Question: Esc answers None; Enter picks the highlighted option.
+        let (mut q, mut answer) = question(false, &OPTIONS);
+        assert!(yields(&q, &esc));
+        // With the custom row open, Esc closes that row and nothing reaches
+        // the recorder; the question stays for its numbered options.
+        q.question_input = Some(String::new());
+        assert!(!matches!(q.key(esc), Action::Run(_)), "Esc on the question must not run a command");
+        assert!(q.question_input.is_none(), "Esc closed the custom row");
+        assert!(!matches!(answer.try_recv(), Ok(Some(_))), "Esc on the row never sends the typed text");
+        // The dialog owns Esc all the way down: on the options it answers
+        // None (cancel), which the main loop turns into closing the question.
+        assert!(matches!(q.key(esc), Action::Answer(None)), "Esc on the options cancels the question");
+        let (mut q, answer) = question(false, &OPTIONS);
+        assert!(yields(&q, &enter));
+        // The main loop forwards that answer; `State::key` only routes the key.
+        assert!(matches!(q.key(enter), Action::Answer(Some(_))), "Enter answers with the highlighted option");
+        assert!(q.draft.is_empty(), "Enter never reached the draft");
+        drop(answer);
+        // Update prompt: Enter installs (or downloads), Esc dismisses; the prompt
+        // closes either way, and the key never reaches the recorder.
+        for key in [enter, esc] {
+            let mut update = State::default();
+            update.update = StartupUpdate::Prompt {
+                notice: crate::update::UpdateNotice { latest_version: "1.2.3".into(), recommended: false, notes: String::new() },
+                selected: 0,
+                page: 0,
+            };
+            assert!(yields(&update, &key));
+            // Enter installs (the dialog's own action, never a draft submit or
+            // exit); Esc dismisses. Both close the prompt.
+            let action = update.key(key);
+            assert!(
+                matches!(action, Action::InstallUpdate | Action::None),
+                "{key:?} on the prompt must not run or exit"
+            );
+            assert!(!update.update.prompting(), "{key:?} closed the update prompt");
+        }
+    }
+
+    /// SM-12: a remote Cancel on an attached session ends the turn like the local
+    /// Ctrl+C (thought thread, page state, dialogs, `TurnDone`), a mode cycle
+    /// drops the unsent preset, `/clear` leaves no scroll, selection or held
+    /// page, and `/goal` consumes the attached `-f` files exactly once.
+    #[test]
+    fn sm_12_attached_cancel_cycle_clear_goal() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let mut f = BusyFixture::new(&[]).unwrap();
+        let mut state = State::default();
+        let mut reply = Reply::default();
+        let mut status = String::new();
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 80;
+        // The turn is mid-thought with open dialogs when the remote client cancels it.
+        reply.update(&mut out, Update::Thinking("half thought".into()), &mut status).unwrap();
+        state.turn_active = true;
+        state.task_steps.push(TaskStep { text: "step".into(), status: "pending".into() });
+        state.checklist.push('x');
+        state.open_approval(pending(SandboxChoice::None));
+        let (question, _answer) = tokio::sync::oneshot::channel();
+        state.question = Some(crate::engine::Question { question: "q".into(), options: vec![], multi: false, reply: question });
+        // (a) The production path for RemoteCommand::Cancel is cancel_turn: the
+        // host peer's pending ids are cleared and TurnDone is published once.
+        let mut peer = match crate::broker::SessionHost::start(&f.a, rt.handle()) {
+            Some(broker) => SessionPeer::Host { broker, pending_approval_id: Some(7), pending_question_id: Some(9) },
+            None => SessionPeer::None,
+        };
+        // The broker broadcast is live-only: a client attached before the cancel
+        // is what receives the TurnDone it publishes.
+        let mut client = if matches!(peer, SessionPeer::Host { .. }) {
+            Some(crate::broker::SessionClient::try_attach(&f.a, rt.handle()).expect("attach to the host"))
+        } else {
+            None
+        };
+        // `try_attach` only spawns the SSE reader; the host-side subscription is live once
+        // the server answers `/events`, replaying the initial `State` frame. The broadcast is
+        // live-only (no subscribers means a dropped send), so wait for that frame before the
+        // cancel publishes `TurnDone`, otherwise the publish can race the connection and the
+        // attached client legitimately never sees it.
+        if let Some(client) = client.as_mut() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut subscribed = false;
+            while !subscribed && std::time::Instant::now() < deadline {
+                match client.try_recv() {
+                    Some(crate::broker::WireEvent::State { .. }) => subscribed = true,
+                    Some(_) => {}
+                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            assert!(subscribed, "the attached client's event stream is live before the cancel");
+        }
+        let mut running = f.running.take();
+        cancel_turn(&mut out, &mut f.chat, &mut running, &mut reply, &mut state, &mut peer, true).unwrap();
+        assert!(running.is_none(), "the turn is cancelled");
+        assert!(!state.turn_active && state.task_steps.is_empty() && state.checklist.is_empty());
+        assert!(state.approval.is_none() && state.question.is_none(), "dialogs end with the turn");
+        assert!(state.status.is_empty() && !state.board.open);
+        assert!(!reply.thought_shown, "the thought thread ends with the turn");
+        if let SessionPeer::Host { pending_approval_id, pending_question_id, .. } = &peer {
+            assert_eq!((*pending_approval_id, *pending_question_id), (None, None));
+            let client = client.as_mut().expect("the host accepted a client");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut done = 0;
+            while std::time::Instant::now() < deadline {
+                match client.try_recv() {
+                    Some(crate::broker::WireEvent::TurnDone) => done += 1,
+                    Some(_) => {}
+                    None if done == 0 => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    None => break,
+                }
+            }
+            assert!(done == 1, "the host publishes TurnDone once to the attached client, got {done}");
+        }
+        drop(client);
+        drop(peer);
+        // (b) Shift+Tab drops the unsent preset like the permission switch does.
+        crate::commands::permission_mode(&mut f.chat, Some("plan"), false, false).unwrap();
+        assert!(f.chat.preset.is_some(), "/plan leaves a pending preset");
+        cycle_mode(&mut out, &mut f.chat, &mut state).unwrap();
+        assert!(f.chat.preset.is_none(), "a mode cycle drops the unsent preset");
+        assert!(state.status.is_empty());
+        // (c) /clear resets scroll, selection and the held page, inline or not.
+        for inline in [false, true] {
+            let mut state = State {
+                scroll: Some(12),
+                scroll_anchor: Some(TextAnchor { line_abs: 3, byte: 4 }),
+                selection: Some(Selection { start: TextAnchor { line_abs: 1, byte: 1 }, end: TextAnchor { line_abs: 2, byte: 2 }, dragging: true }),
+                ..State::default()
+            };
+            // No color keeps the clear on the plain path, which needs no tty.
+            let mut out = Screen::new(Vec::new(), false);
+            out.held = true;
+            out.inline = inline;
+            clear_view(&mut out, &mut state, None).unwrap();
+            assert!(state.scroll.is_none() && state.scroll_anchor.is_none() && state.selection.is_none(), "inline={inline}");
+            assert!(!out.held, "inline={inline}");
+        }
+        // (d) /goal consumes the attached -f files like /plan and /swarm.
+        let chat = &mut f.chat;
+        chat.settings.files.push("notes.txt".into());
+        let mut schedule = BoundSchedule::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut out = Screen::new(Vec::new(), true);
+        goal(&mut out, chat, &mut schedule, &mut queue, "ship it").unwrap();
+        assert!(chat.settings.files.is_empty(), "/goal takes the -f files once");
+        assert_eq!(queue.len(), 1);
+        goal(&mut out, chat, &mut schedule, &mut queue, "").unwrap_err();
+        assert!(queue.len() == 1, "an empty /goal queues nothing");
+    }
+
+    /// BZR-NEW-G1#1: a `Reply` outlives the turn. However the previous turn ended
+    /// (completed after a `Delta`-flushed thought, cancelled mid-thought, or
+    /// finished by its `Thought` event), the next turn's first `Thinking` opens
+    /// exactly one new header and never continues or hides behind the old one.
+    #[test]
+    fn bzr_new_g1_1_cross_turn_thinking_header() {
+        fn run_turn(reply: &mut Reply, out: &mut Screen<Vec<u8>>, events: &[&str]) -> String {
+            let mut status = String::new();
+            for event in events {
+                match *event {
+                    "think" => reply.update(out, Update::Thinking("idea".into()), &mut status).unwrap(),
+                    "thought" => reply
+                        .update(out, Update::Thought(crate::progress::ThoughtEvent::new(
+                            std::time::Duration::from_millis(300), 2)), &mut status)
+                        .unwrap(),
+                    "delta" => reply.update(out, Update::Delta("answer".into()), &mut status).unwrap(),
+                    other => panic!("unknown event {other}"),
+                }
+            }
+            attached_turn_done(out, reply).unwrap();
+            let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+            out.lines.clear();
+            text
+        }
+        for first in [
+            &["think", "thought", "delta"][..],
+            &["think", "delta"][..],
+            &["think"][..],
+            &["think", "thought"][..],
+        ] {
+            let mut out = Screen::new(Vec::new(), true);
+            out.expanded = false;
+            out.width = 100;
+            let mut reply = Reply::default();
+            let text = run_turn(&mut reply, &mut out, &first[..]);
+            assert_eq!(text.matches("tokens").count(), 1, "turn 1 {first:?}: {text:?}");
+            let text = run_turn(&mut reply, &mut out, &["think", "thought", "delta"][..]);
+            assert_eq!(text.matches("tokens").count(), 1, "turn 2 after {first:?}: {text:?}");
+            assert!(text.contains("answer"), "{text:?}");
+            // A third turn that only answers must not inherit a header either.
+            let text = run_turn(&mut reply, &mut out, &["delta"][..]);
+            assert!(!text.contains("tokens"), "a turn without thinking has no header: {text:?}");
+        }
+        // The cancelled-turn path (`cancel_turn`) ends the thread the same way:
+        // the canceled thought keeps its own header and body, the next one gets a
+        // fresh header, and the answer follows.
+        let mut out = Screen::new(Vec::new(), true);
+        out.density = Density::Rich;
+        out.expanded = true;
+        out.width = 100;
+        let mut status = String::new();
+        let mut reply = Reply::default();
+        reply.update(&mut out, Update::Thinking("canceled".into()), &mut status).unwrap();
+        attached_turn_done(&mut out, &mut reply).unwrap();
+        reply.update(&mut out, Update::Thinking("fresh".into()), &mut status).unwrap();
+        reply.update(&mut out, Update::Delta("answer".into()), &mut status).unwrap();
+        reply.finish(&mut out).unwrap();
+        let text = strip_ansi_line(&out.lines.iter().cloned().collect::<String>());
+        assert_eq!(text.matches("tokens").count(), 2, "{text:?}");
+        assert!(text.contains("fresh") && text.contains("canceled"), "{text:?}");
     }
     fn key(state: &mut State, code: KeyCode) -> Action {
         state.key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -15304,6 +16215,108 @@ mod tests {
         assert_eq!(mcp.prompt().0, "a");
     }
 
+    /// FS-P2-G1-C01: every sub-input edits ZWJ/VS16 emoji as one unit. The
+    /// cursor-bearing connect field moves and deletes by grapheme on Backspace,
+    /// Delete, Left and Right; the append-only question, search, picker and MCP
+    /// filter inputs never leave half a cluster behind.
+    #[test]
+    fn fs_p2_g1_c01_sub_input_grapheme_edits() {
+        use unicode_segmentation::UnicodeSegmentation;
+        const ZWJ: &str = "👩‍⚕️";
+        const VS16: &str = "❤️";
+        let boundaries = |text: &str| text.grapheme_indices(true).map(|(i, _)| i).collect::<Vec<_>>();
+        let check = |text: &str, cursor: usize| {
+            let ends = cursor == text.len();
+            assert!(ends || boundaries(text).contains(&cursor), "cursor {cursor} is mid-grapheme in {text:?} ({:x?})", text.as_bytes());
+        };
+        let ctrl = |state: &mut State, code: KeyCode| state.key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        // Connect field: both emoji families, all four keys, from every grapheme boundary.
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let mut state = State { connect: Some(Connect::start(runtime.handle().clone())), ..State::default() };
+        // Region inserts the text as typed (Base would strip the ZWJ as a URL).
+        state.connect.as_mut().unwrap().step = connect::Step::Region;
+        let mut selected = 0;
+        let text = format!("a{ZWJ}{VS16}z");
+        state.connect.as_mut().unwrap().insert(&text, &mut selected);
+        let field = state.connect.as_ref().unwrap();
+        assert_eq!((&*field.field.text, field.field.cursor), (&text[..], text.len()));
+        for _ in 0..4 {
+            key(&mut state, KeyCode::Left);
+            let field = state.connect.as_ref().unwrap();
+            check(&field.field.text, field.field.cursor);
+        }
+        assert_eq!(state.connect.as_ref().unwrap().field.cursor, 0);
+        for _ in 0..4 {
+            key(&mut state, KeyCode::Right);
+            let field = state.connect.as_ref().unwrap();
+            check(&field.field.text, field.field.cursor);
+        }
+        key(&mut state, KeyCode::Home);
+        key(&mut state, KeyCode::Delete);
+        key(&mut state, KeyCode::Right);
+        key(&mut state, KeyCode::Right);
+        key(&mut state, KeyCode::Delete);
+        assert_eq!(&*state.connect.as_ref().unwrap().field.text, &format!("{ZWJ}{VS16}"));
+        key(&mut state, KeyCode::End);
+        for expected in [format!("{ZWJ}"), String::new()] {
+            key(&mut state, KeyCode::Backspace);
+            assert_eq!(state.connect.as_ref().unwrap().field.text, expected);
+        }
+        state.connect = None;
+        // Append-only inputs: the question's custom row, search, picker and MCP filter.
+        let (mut q, _reply) = question(false, &[]);
+        key(&mut q, KeyCode::Enter);
+        let runtime = mcp_runtime();
+        let query = |state: &State| -> String {
+            if let Some(input) = &state.question_input { return input.clone(); }
+            if let Some(s) = &state.search { return s.query.clone(); }
+            if let Some(p) = &state.picker { return p.query.clone(); }
+            state.mcp.as_ref().map(|panel| panel.query.clone()).unwrap_or_default()
+        };
+        // Each input starts empty: the question's custom row is reopened with
+        // Enter after Esc, the panels are rebuilt.
+        for round in 0..3 {
+            let text = [format!("a{ZWJ}"), format!("b{VS16}"), format!("{ZWJ}{VS16}")][round].clone();
+            if q.question_input.is_none() {
+                key(&mut q, KeyCode::Enter);
+            }
+            let mut search = State { search: Some(Search::default()), ..State::default() };
+            let mut picker = State { picker: Some(Picker::sessions(vec![], None, &Default::default())), ..State::default() };
+            let mut mcp = mcp_panel(&runtime, Default::default(), vec![], true);
+            for state in [&mut q, &mut search, &mut picker, &mut mcp] {
+                assert_eq!(query(state), "", "the input starts empty");
+                state.insert(&text);
+                assert_eq!(query(state), text);
+                key(state, KeyCode::Backspace);
+                let expected = text.strip_suffix(if text.ends_with(ZWJ) { ZWJ } else { VS16 }).unwrap();
+                assert_eq!(query(state), expected, "Backspace must remove one grapheme from {text:?}");
+                // The question row has no Ctrl+U: Esc closes it and Enter opens a
+                // fresh one; the panels clear in place.
+                if state.question_input.is_some() {
+                    key(state, KeyCode::Esc);
+                    key(state, KeyCode::Enter);
+                } else {
+                    ctrl(state, KeyCode::Char('u'));
+                }
+                assert_eq!(query(state), "", "{text:?} cleared");
+                // Left/Right/Delete leave these inputs and their cursor alone.
+                state.insert(&format!("{ZWJ}"));
+                key(state, KeyCode::Left);
+                key(state, KeyCode::Right);
+                key(state, KeyCode::Delete);
+                assert_eq!(query(state), ZWJ);
+            }
+            // Leave the question's custom row closed for the next round.
+            if q.question_input.is_some() {
+                key(&mut q, KeyCode::Esc);
+                if q.question.is_none() {
+                    let (fresh, _) = question(false, &[]);
+                    q = fresh;
+                }
+            }
+        }
+    }
+
     #[test]
     fn question_popup_single_takes_arrows_numbers_custom_and_esc() {
         use tokio::sync::oneshot::error::TryRecvError::Empty;
@@ -16139,7 +17152,7 @@ mod tests {
             let mut out = Screen::new(Vec::new(), true);
             out.set_mode(Mode::Inline);
             out.pinned_dock = pinned;
-            clear_view(&mut out, &State::default(), None)?;
+            clear_view(&mut out, &mut State::default(), None)?;
             prepare_live_page(&mut out)?;
             let frame = String::from_utf8(out.writer).unwrap();
             assert_eq!(frame.matches("\x1b[2K").count(), usize::from(out.rows));
@@ -18848,7 +19861,8 @@ mod display_torture {
     }
 
     fn terminal53_wait_install(rt: &tokio::runtime::Runtime, install: &VoiceInstall) {
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if install.task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                 return;
             }
@@ -18897,6 +19911,7 @@ mod display_torture {
             .env_remove("LYON_VOICE_BACKEND")
             .env_remove("LYON_VOICE_MIRROR")
             .env_remove("LYON_VOICE_SKIP_GITEE")
+            .env_remove("LYON_VOICE_FIXTURE_DIGESTS")
             .env_remove("LYON_TEST_VOICE_MISSING_KEY");
         if empty_path {
             command.env("PATH", root.join("emptybin"));
@@ -19040,10 +20055,52 @@ mod display_torture {
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
             .collect();
         let model = voice_archive(root, &refs)?;
-        Ok(vec![
+        let archives = vec![
             (runtime_archive.to_owned(), runtime),
             (spec.archive_name.to_owned(), model),
-        ])
+        ];
+        // The test binary pins these fixture archives by their real digest (see
+        // `pinned_digest`); production keeps the released digest.
+        let digests = root.join("fixture-digests");
+        std::fs::create_dir_all(&digests)?;
+        for (name, body) in &archives {
+            std::fs::write(digests.join(format!("{name}.sha256")), format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(body)))?;
+        }
+        Ok(archives)
+    }
+
+    /// A loopback HTTP proxy that closes every connection, for children whose
+    /// provisioning must fail without waiting on the real GitHub sources: the
+    /// child's `HTTPS_PROXY` points here, so each GitHub attempt is refused at
+    /// once instead of burning the connect timeout, while `NO_PROXY` keeps the
+    /// test's own loopback servers direct.
+    fn voice_refusing_proxy() -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok((format!("http://{address}"), stop, handle))
+    }
+
+    /// Points the child's HTTP stack at `proxy` while keeping loopback direct.
+    fn voice_child_proxy(command: &mut std::process::Command, proxy: &str) {
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+            command.env(name, proxy);
+        }
+        command.env("NO_PROXY", "127.0.0.1,localhost");
+        command.env("no_proxy", "127.0.0.1,localhost");
     }
 
     fn voice_loopback_mirror(
@@ -19108,62 +20165,6 @@ mod display_torture {
         Ok((format!("http://{address}"), stop, handle))
     }
 
-    fn voice_loopback_mirror_logged(
-        root: &Path,
-        log_path: &Path,
-    ) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
-        use std::io::{Read, Write};
-        let archives = std::sync::Arc::new(voice_mirror_archives(root)?);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let address = listener.local_addr()?;
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_thread = stop.clone();
-        let log_file = log_path.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                        let mut buffer = [0u8; 4096];
-                        let read = stream.read(&mut buffer).unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buffer[..read]);
-                        let line = request.lines().next().unwrap_or("").to_owned();
-                        if let Ok(mut log) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&log_file)
-                        {
-                            let _ = writeln!(log, "{line}");
-                        }
-                        let path = line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .trim_start_matches('/');
-                        if let Some((_, body)) = archives.iter().find(|(name, _)| name == path) {
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes());
-                            let _ = stream.flush();
-                            let _ = stream.write_all(body);
-                        } else {
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Ok((format!("http://{address}"), stop, handle))
-    }
 
     fn terminal53_install_voice_fixture(model_id: &str) -> Result<()> {
         // Mirror the released archive layout (acceptance/win-runtime59.txt):
@@ -19260,7 +20261,7 @@ mod display_torture {
         let dir = crate::voice::voice_data_dir();
         let mut install = VoiceInstall::default();
         let result = if ok { Ok((dir.clone(), dir.clone(), dir)) } else { Err("fixture-download-error".into()) };
-        install.start_test(rt.handle(), "whisper-base", result);
+        install.start_test(rt.handle(), crate::voice::BUILTIN_MODEL_ID, result);
         terminal53_wait_install(rt, &install);
         let mut out = Screen::new(Vec::new(), true);
         assert!(poll_voice_install(&mut out, &mut install, rt.handle())?);
@@ -19282,7 +20283,8 @@ mod display_torture {
     fn tri51_first_time_failed_install_says_no_model_selected() -> Result<()> {
         tri51_fixture(|rt, path| {
             let text = tri51_complete(rt, false)?;
-            assert!(text.contains("尚未配置语音模型") && !text.contains("已保留") && !path.exists(), "{text}");
+            // V3: there is no model menu any more; the single built-in candidate is simply not ready.
+            assert!(text.contains("下载失败") && text.contains("未就绪") && !text.contains('✓') && !path.exists(), "{text}");
             Ok(())
         })
     }
@@ -19316,9 +20318,15 @@ mod display_torture {
             let before = std::fs::read(path)?;
             let link = path.with_extension("hardlink");
             std::fs::hard_link(path, &link)?;
-            terminal53_install_voice_fixture("whisper-base")?;
-            let text = if installed_now { tri51_complete(rt, true)? } else { tri51_command(rt, "use-local whisper-base")? };
-            assert!(text.contains("保存") && text.contains("sensevoice-small") && !text.contains('✓'), "{text}");
+            terminal53_install_voice_fixture("sensevoice-small")?;
+            let text = if installed_now { tri51_complete(rt, true)? } else { tri51_command(rt, "use-local sensevoice-small")? };
+            if installed_now {
+                // The completed install is the one V3 path that saves; a refused save keeps the previous config.
+                assert!(text.contains("保存") && text.contains("sensevoice-small") && !text.contains('✓'), "{text}");
+            } else {
+                // A ready built-in model needs no save at all: a hardlinked config stays untouched.
+                assert!(text.contains("已就绪") && !text.contains("保存"), "{text}");
+            }
             assert_eq!(std::fs::read(path)?, before);
             assert_eq!(std::fs::read(link)?, before);
             assert_eq!(crate::voice::VoiceConfig::load(), tri51_previous());
@@ -19338,11 +20346,10 @@ mod display_torture {
     fn tri51_use_local_successful_install_saves_once() -> Result<()> {
         tri51_fixture(|rt, _| {
             tri51_previous().save()?;
-            terminal53_install_voice_fixture("whisper-base")?;
             let text = tri51_complete(rt, true)?;
-            assert_eq!(text.matches('✓').count(), 1);
+            assert_eq!(text.matches('✓').count(), 1, "{text}");
             let saved = crate::voice::VoiceConfig::load();
-            assert!(saved.autosend && saved.native_model == "whisper-base");
+            assert!(saved.autosend && saved.native_model == crate::voice::BUILTIN_MODEL_ID);
             Ok(())
         })
     }
@@ -19350,11 +20357,14 @@ mod display_torture {
     #[test]
     fn tri51_use_local_installed_model_switches_without_download() -> Result<()> {
         tri51_fixture(|rt, _| {
-            terminal53_install_voice_fixture("whisper-base")?;
+            terminal53_install_voice_fixture("sensevoice-small")?;
             crate::voice::VoiceConfig { source: "external".into(), external_profile: "old".into(),
-                backend: "external".into(), local_engine: "http".into(), ..tri51_previous() }.save()?;
-            assert!(tri51_command(rt, "use-local whisper-base")?.contains("已切换"));
-            assert_eq!(crate::voice::VoiceConfig::load(), local_voice_selection(&tri51_previous(), "whisper-base"));
+                backend: "external".into(), ..tri51_previous() }.save()?;
+            let text = tri51_command(rt, "use-local sensevoice-small")?;
+            assert!(text.contains("已就绪") && !text.contains("下载"), "V3: the one built-in model is already installed: {text}");
+            let saved = crate::voice::VoiceConfig::load();
+            assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", crate::voice::BUILTIN_MODEL_ID));
+            assert!(saved.autosend && saved.external_profile.is_empty() && saved.backend == "local");
             Ok(())
         })
     }
@@ -19364,7 +20374,13 @@ mod display_torture {
         tri51_fixture(|rt, path| {
             tri51_previous().save()?;
             let before = std::fs::read(path)?;
-            assert!(tri51_command(rt, "use-local nonexistent")?.contains("未知本地"));
+            // V3: `use-local <id>` ignores the id and starts ensuring the one built-in model;
+            // nothing is selected or saved while it is not ready.
+            let mut install = VoiceInstall::default();
+            let text = terminal53_voice_install_call("use-local nonexistent", &mut State::default(), rt.handle(), &mut install)?;
+            assert!(text.contains("正在后台下载") && text.contains("sensevoice-small") && !text.contains("nonexistent"), "{text}");
+            assert!(install.pending() == Some(crate::voice::BUILTIN_MODEL_ID), "the built-in model is the only download target");
+            install.cancel();
             assert_eq!(std::fs::read(path)?, before);
             Ok(())
         })
@@ -19373,15 +20389,20 @@ mod display_torture {
     #[test]
     fn tri51_voice_model_and_use_entries_produce_same_config() -> Result<()> {
         tri51_fixture(|rt, path| {
-            terminal53_install_voice_fixture("whisper-base")?;
+            terminal53_install_voice_fixture("sensevoice-small")?;
             write_voice_profile("work", "http://127.0.0.1:9/v1", "test-transcribe")?;
-            for (target, command) in [("work", "use-external"), ("whisper-base", "use-local")] {
-                tri51_previous().save()?;
-                assert!(tri51_command(rt, &format!("model {target}"))?.contains('✓'));
-                let via_model = std::fs::read(path)?;
-                tri51_previous().save()?;
-                assert!(tri51_command(rt, &format!("{command} {target}"))?.contains('✓'));
-                assert_eq!(std::fs::read(path)?, via_model);
+            // V3: `/voice model`, `/voice setup`, `/voice install` and `/voice use-local`
+            // all lead to the one built-in model; an external profile is never selected.
+            let mut first: Option<Vec<u8>> = None;
+            for command in ["model sensevoice-small", "model", "setup", "install", "use-local sensevoice-small", "use-local whisper-base"] {
+                crate::voice::VoiceConfig { source: "external".into(), external_profile: "work".into(),
+                    model: "test-transcribe".into(), ..tri51_previous() }.save()?;
+                let text = tri51_command(rt, command)?;
+                assert!(text.contains("已就绪") && !text.contains("test-transcribe"), "{command}: {text}");
+                let saved = crate::voice::VoiceConfig::load();
+                assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"), "{command}");
+                assert!(saved.external_profile.is_empty() && saved.base_url.is_empty() && saved.autosend, "{command}: external profile must not be selected");                let on_disk = std::fs::read(path)?;
+                match &first { None => first = Some(on_disk), Some(expected) => assert_eq!(&on_disk, expected, "{command}") }
             }
             Ok(())
         })
@@ -19390,11 +20411,16 @@ mod display_torture {
     #[test]
     fn tri51_voice_model_external_target_unresolvable_is_not_found() -> Result<()> {
         tri51_fixture(|rt, path| {
+            terminal53_install_voice_fixture("sensevoice-small")?;
             tri51_previous().save()?;
             let before = std::fs::read(path)?;
-            assert!(tri51_command(rt, "model missing-profile")?.contains("未找到"));
-            assert!(tri51_command(rt, "use-external missing-profile")?.contains("无法"));
+            // V3: there is no external STT; `use-external` is an unknown subcommand and changes nothing.
+            assert!(tri51_command(rt, "use-external missing-profile")?.contains("未知子命令"));
             assert_eq!(std::fs::read(path)?, before);
+            // `model <unknown id>` no longer resolves a profile: it ensures the built-in model instead.
+            let text = tri51_command(rt, "model missing-profile")?;
+            assert!(text.contains("已就绪") && !text.contains("未找到"), "{text}");
+            assert_eq!(crate::voice::VoiceConfig::load().native_model, "sensevoice-small");
             Ok(())
         })
     }
@@ -19402,12 +20428,18 @@ mod display_torture {
     #[test]
     fn tri51_runtime_key_not_persisted() -> Result<()> {
         tri51_fixture(|_, path| {
+            // V3: `LYON_VOICE_KEY` / `LYON_VOICE_URL` are legacy switches that no longer
+            // route audio anywhere; a runtime credential must still never reach voice.json.
             let mut cfg = crate::voice::VoiceConfig::load();
-            assert!(!cfg.api_key.is_empty() && !cfg.base_url.is_empty());
+            assert!(!cfg.external_configured() && cfg.external_profile.is_empty(), "V3 never configures an external route");
+            cfg.api_key = "runtime-fixture".into();
+            cfg.base_url = "https://runtime.invalid".into();
             cfg.autosend = true;
             cfg.save()?;
             let data = std::fs::read_to_string(path)?;
-            assert!(!data.contains("runtime-fixture") && !data.contains("runtime.invalid"));
+            assert!(!data.contains("runtime-fixture") && !data.contains("runtime.invalid"), "{data}");
+            let saved = crate::voice::VoiceConfig::load();
+            assert!(saved.autosend && saved.native_model == crate::voice::BUILTIN_MODEL_ID);
             Ok(())
         })
     }
@@ -19416,33 +20448,27 @@ mod display_torture {
     fn terminal53_voice_config_ready_states() {
         use crate::voice::VoiceConfig;
         let ready = |id: &str| id == "sensevoice-small";
-        assert!(!voice_config_ready_with(&VoiceConfig::default(), ready), "first-time needs a choice");
+        // V3: one built-in model, no initial choice, no external route. Readiness is
+        // purely "are the sherpa assets of sensevoice-small installed".
+        assert!(voice_config_ready_with(&VoiceConfig::default(), ready), "the default config is the built-in model");
+        assert!(!voice_config_ready_with(&VoiceConfig::default(), |_| false), "missing runtime/model is not ready");
         let local = VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), ..Default::default() };
         assert!(voice_config_ready_with(&local, ready));
         assert!(!voice_config_ready_with(&local, |_| false), "local without runtime/model is not ready");
-        let failed = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
-        assert!(!voice_config_ready_with(&failed, ready), "a previous failed local choice is not ready");
-        let external = VoiceConfig {
-            source: "external".into(),
-            external_profile: "work".into(),
-            model: "gpt-4o-transcribe".into(),
-            ..Default::default()
-        };
-        assert!(
-            voice_config_ready_resolving(&external, |_| false, |cfg| cfg.external_profile == "work"),
-            "external does not need a local install once its saved route resolves"
-        );
-        assert!(
-            !voice_config_ready_resolving(&external, |_| false, |_| false),
-            "a stale external profile that no longer resolves is not ready"
-        );
-        let broken = VoiceConfig { source: "external".into(), ..Default::default() };
-        assert!(!voice_config_ready_with(&broken, ready), "external without a profile or address is not ready");
-        let env = VoiceConfig { base_url: "http://127.0.0.1:1".into(), ..Default::default() };
-        assert!(
-            voice_config_ready_resolving(&env, |_| false, |cfg| !cfg.base_url.trim().is_empty()),
-            "an env URL is ready without a profile"
-        );
+        // A legacy whisper id or external profile can never be ready on its own: the
+        // production loader rewrites both to the built-in model, and no external
+        // resolver is consulted even for a raw external config.
+        for legacy in [
+            VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() },
+            VoiceConfig { source: "external".into(), external_profile: "work".into(), model: "gpt-4o-transcribe".into(), ..Default::default() },
+            VoiceConfig { source: "external".into(), ..Default::default() },
+            VoiceConfig { base_url: "http://127.0.0.1:1".into(), ..Default::default() },
+        ] {
+            let mut normalized = legacy.clone();
+            assert!(normalized.normalize_legacy(), "legacy config is rewritten");
+            assert!(!voice_config_ready_resolving(&normalized, |_| false, |_| true), "no external route can make V3 ready: {:?}", legacy.source);
+            assert!(voice_config_ready_resolving(&normalized, ready, |_| false), "the normalized config is ready through the built-in model");
+        }
         let fr_sense = VoiceConfig {
             source: "local".into(),
             native_model: "sensevoice-small".into(),
@@ -19450,53 +20476,34 @@ mod display_torture {
             ..Default::default()
         };
         let effective = crate::voice::preferred_native_model_id(&fr_sense);
-        assert_ne!(effective, "sensevoice-small", "fr falls back to Whisper");
+        assert_eq!(effective, "sensevoice-small", "V3: fr no longer falls back to Whisper");
         assert!(
-            voice_config_ready_resolving(&fr_sense, |id| id == effective, |_| false),
-            "local readiness uses the effective preferred model for fr + SenseVoice"
-        );
-        assert!(
-            !voice_config_ready_resolving(&fr_sense, |id| id == "sensevoice-small", |_| false),
-            "an installed SenseVoice alone cannot make fr ready"
+            voice_config_ready_resolving(&fr_sense, ready, |_| false),
+            "fr is ready through the built-in model"
         );
     }
 
     #[test]
     fn terminal53_voice_config_picker_lists_builtins_and_connect_option() {
         use crate::voice::VoiceConfig;
-        let cfg = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
-        let picker = voice_config_picker(&cfg, Some("whisper-turbo"));
+        let cfg = VoiceConfig { source: "external".into(), external_profile: "work".into(), ..Default::default() };
+        let picker = voice_config_picker(&cfg, Some(crate::voice::BUILTIN_MODEL_ID));
         assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"));
-        for id in ["sensevoice-small", "whisper-base", "whisper-turbo"] {
-            let item = picker
-                .items
-                .iter()
-                .find(|choice| choice.key == format!("use-local {id}"))
-                .unwrap_or_else(|| panic!("{id} is selectable"));
-            assert!(!item.label.is_empty());
-        }
-        assert!(
-            picker.items.iter().find(|c| c.key == "use-local whisper-base").unwrap().note.contains("[当前]"),
-            "the existing local selection is marked"
-        );
-        assert!(
-            picker.items.iter().find(|c| c.key == "use-local whisper-turbo").unwrap().note.contains("后台下载中"),
-            "the pending download is marked"
-        );
-        assert!(picker.items.iter().any(|c| c.key == "use-external __connect__"));
+        assert_eq!(picker.items.len(), 1, "V3: exactly one entry, the built-in model");
+        let item = &picker.items[0];
+        assert_eq!(item.key, format!("setup {}", crate::voice::BUILTIN_MODEL_ID));
+        assert!(item.label.contains("sensevoice-small") && item.label.contains("后台下载中"), "{:?}", item.label);
+        assert!(item.note.contains("MiB"), "{:?}", item.note);
+        assert!(!picker.items.iter().any(|c| c.key.contains("use-external") || c.key.contains("use-local")), "V3 has no model menu");
         let mut out = Screen::new(Vec::new(), false);
         let mut state = State::default();
-        show_voice_config(&mut out, &mut state, &cfg, Some("whisper-turbo"), false).unwrap();
+        show_voice_config(&mut out, &mut state, &cfg, Some(crate::voice::BUILTIN_MODEL_ID), false).unwrap();
         let text = String::from_utf8(out.writer.clone()).unwrap();
-        for needle in [
-            "/voice use-local sensevoice-small",
-            "/voice use-local whisper-base",
-            "/voice use-local whisper-turbo",
-            "外部语音模型（来自 /connect）",
-            "后台正在下载",
-            "当前 本地(whisper-base",
-        ] {
+        for needle in ["sensevoice-small", "内置离线语音模型（固定一个，无需选择）", "后台正在下载内置语音模型", "语音源固定为内置本地模型"] {
             assert!(text.contains(needle), "{needle}: {text}");
+        }
+        for gone in ["whisper-base", "whisper-turbo", "use-external", "use-local", "外部语音模型（来自 /connect）"] {
+            assert!(!text.contains(gone), "{gone} must be gone: {text}");
         }
     }
 
@@ -19514,20 +20521,20 @@ mod display_torture {
         let handle = rt.handle().clone();
         let ready_local = VoiceConfig { source: "local".into(), native_model: "sensevoice-small".into(), ..Default::default() };
         assert!(voice_config_ready(&ready_local), "the nonempty fixture with runtime dependencies makes local ready");
+        assert!(voice_config_ready(&VoiceConfig::default()), "V3: a fresh config resolves to the installed built-in model");
         let external = VoiceConfig {
             source: "external".into(),
             external_profile: "work".into(),
             model: "gpt-4o-transcribe".into(),
             ..Default::default()
         };
-        assert!(voice_config_ready(&external), "a saved external profile that resolves is ready");
-        let failed_local = VoiceConfig { source: "local".into(), native_model: "whisper-base".into(), ..Default::default() };
-        assert!(!voice_config_ready(&failed_local), "a missing local model is not ready");
-        let cases: [(&str, Option<VoiceConfig>); 4] = [
+        // V3: an external profile is never a voice route; the loader rewrites it to the built-in model.
+        let mut normalized = external.clone();
+        assert!(normalized.normalize_legacy() && !normalized.external_configured(), "external config is rewritten");
+        let cases: [(&str, Option<VoiceConfig>); 3] = [
             ("first", None),
-            ("local", Some(ready_local)),
+            ("local", Some(ready_local.clone())),
             ("external", Some(external)),
-            ("failed", Some(failed_local)),
         ];
         for (name, cfg) in cases {
             match &cfg {
@@ -19536,47 +20543,74 @@ mod display_torture {
                     let _ = std::fs::remove_file(&config);
                 }
             }
+            // V3 rewrites legacy external routes on load; start from the normalized file.
+            let _ = VoiceConfig::load();
             let before = std::fs::read(&config).ok();
             let mut state = State { live: true, ..Default::default() };
             let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
             assert!(!recording && !downloading, "{name}: bare /voice neither records nor downloads");
             let picker = state.picker.as_ref().expect("bare /voice opens the config picker");
             assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"), "{name}");
-            assert!(picker.items.iter().any(|c| c.key == "use-local sensevoice-small"), "{name}");
-            assert!(picker.items.iter().any(|c| c.key == "use-external __connect__"), "{name}");
+            assert_eq!(picker.items[0].key, format!("setup {}", crate::voice::BUILTIN_MODEL_ID), "{name}");
+            assert_eq!(picker.kind, Pick::Setting("/voice", "语音模型配置"), "{name}");
+            assert_eq!(picker.items.len(), 1, "{name}: V3 offers exactly the built-in model");
+            assert!(picker.items.iter().any(|c| c.key == format!("setup {}", crate::voice::BUILTIN_MODEL_ID)), "{name}");
+            assert!(!picker.items.iter().any(|c| c.key.contains("use-external")), "{name}: no external entry");
             assert_eq!(std::fs::read(&config).ok(), before, "{name}: config untouched");
 
             let mut plain = State { live: true, ..Default::default() };
             let (text, recording, downloading) = terminal53_voice_call("", false, &mut plain, &handle)?;
             assert!(!recording && !downloading && plain.picker.is_none(), "{name}");
-            assert!(text.contains("/voice use-local sensevoice-small"), "{name}: {text}");
-            assert!(text.contains("外部语音模型（来自 /connect）"), "{name}: {text}");
-            assert_eq!(std::fs::read(&config).ok(), before, "{name}: plain mode config untouched");
-
+            assert!(text.contains("sensevoice-small"), "{name}: {text}");
+            assert!(text.contains("内置离线语音模型（固定一个，无需选择）") && !text.contains("use-external") && !text.contains("外部语音模型（来自 /connect）"), "{name}: {text}");
             let mut snapshot = State { snapshot: true, ..Default::default() };
             let (text, recording, downloading) = terminal53_voice_call("", true, &mut snapshot, &handle)?;
             assert!(!recording && !downloading && snapshot.picker.is_none(), "{name}: snapshot");
             assert!(text.contains("只读"), "{name}: {text}");
             assert_eq!(std::fs::read(&config).ok(), before, "{name}: snapshot config untouched");
 
-            if matches!(name, "first" | "failed") {
-                let mut state = State { live: true, ..Default::default() };
-                let (_, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
-                assert!(!recording && !downloading, "{name}: record does not start or download when unready");
-                assert!(state.picker.is_some(), "{name}: record prompts configuration when unready");
-                assert_eq!(std::fs::read(&config).ok(), before, "{name}: record leaves config untouched");
-            }
+            // V3: the built-in model is installed, so capture is attempted (no capture backend
+            // in the test child) instead of opening configuration.
+            let mut state = State { live: true, ..Default::default() };
+            let (_, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+            assert!(!recording && !downloading, "{name}: record neither records nor downloads without a capture backend");
+            assert!(state.picker.is_none(), "{name}: record does not prompt configuration while the built-in model is installed");
+            assert_eq!(std::fs::read(&config).ok(), before, "{name}: record leaves config untouched");
         }
+
+        // A removed built-in model is the only unready state in V3: bare `/voice` opens the
+        // picker showing the download state and `record` is gated on configuration.
+        std::fs::remove_dir_all(crate::voice::native_model_dir(crate::voice::BUILTIN_MODEL_ID).expect("fixture model dir"))?;
+        assert!(!voice_config_ready(&ready_local), "removed built-in model is not ready");
+        ready_local.save()?;
+        let before = std::fs::read(&config).ok();
+        let mut state = State { live: true, ..Default::default() };
+        let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "failed: bare /voice neither records nor downloads");
+        let picker = state.picker.as_ref().expect("failed: bare /voice opens the config picker");
+        assert_eq!(picker.items.len(), 1);
+        assert!(picker.items[0].label.contains("未安装"), "{:?}", picker.items[0].label);
+        assert_eq!(std::fs::read(&config).ok(), before, "failed: config untouched");
+        let mut state = State { live: true, ..Default::default() };
+        let (_, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
+        assert!(!recording && !downloading, "failed: record does not start or download when unready");
+        assert!(state.picker.is_some(), "failed: record prompts configuration when unready");
+        assert_eq!(std::fs::read(&config).ok(), before, "failed: record leaves config untouched");
+
+        // Reinstalling the built-in model makes `/voice model` and capture ready again.
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        assert!(voice_config_ready(&ready_local), "reinstalled built-in model is ready");
         let mut help = State::default();
         let (text, recording, downloading) = terminal53_voice_call("help", false, &mut help, &handle)?;
         assert!(!recording && !downloading);
         assert!(text.contains("Alt+V / F8") && text.contains("/voice live"), "{text}");
         let mut model = State { live: true, ..Default::default() };
-        let (_, recording, downloading) = terminal53_voice_call("model", true, &mut model, &handle)?;
-        assert!(!recording && !downloading, "/voice model only opens a picker");
-        assert!(model.picker.is_some());
+        let (text, recording, downloading) = terminal53_voice_call("model", true, &mut model, &handle)?;
+        assert!(!recording && !downloading, "/voice model neither records nor downloads");
+        assert!(model.picker.is_none() && text.contains("已就绪"), "V3: /voice model ensures the built-in model and reports status: {text}");
 
-        // A saved external profile that no longer resolves must be rejected before capture.
+        // A stale external profile is no longer a blocker: the loader normalizes it to the
+        // built-in model, which is installed here, so capture is attempted without a picker.
         let _ = std::fs::remove_file(crate::profiles::config_path()?);
         let stale_external = VoiceConfig {
             source: "external".into(),
@@ -19584,15 +20618,14 @@ mod display_torture {
             model: "gpt-4o-transcribe".into(),
             ..Default::default()
         };
-        assert!(!voice_config_ready(&stale_external), "deleted profile is not a ready external route");
         stale_external.save()?;
-        let before = std::fs::read(&config)?;
         let mut stale = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("record", true, &mut stale, &handle)?;
-        assert!(!recording && !downloading && stale.picker.is_some(), "stale external route opens configuration before capture: {text}");
+        assert!(!downloading && stale.picker.is_none(), "stale external route no longer opens configuration: {text}");
         assert!(!text.contains("开始语音录音"), "{text}");
-        assert_eq!(std::fs::read(&config)?, before, "stale external route leaves config untouched");
-
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"), "stale external config is rewritten to the built-in model");
+        let _ = recording;
         // Alt+V and F8 route to the record path; a genuinely ready local fixture passes readiness.
         let f8 = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
         let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
@@ -19622,10 +20655,13 @@ mod display_torture {
         use crate::voice::VoiceConfig;
         let config = crate::voice::config_path().expect("isolated config path");
         std::fs::create_dir_all(config.parent().unwrap())?;
+        // V3: the only picker entry is the built-in model; install it so the selection
+        // reports ready instead of starting a network download in the test child.
+        terminal53_install_voice_fixture("sensevoice-small")?;
         write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             ..Default::default()
         };
         old.save()?;
@@ -19643,6 +20679,7 @@ mod display_torture {
                 audio_ms: 0,
                 stt_ms: 0,
                 polished: false,
+                notice: None,
             })
         }));
         assert!(!stt.as_ref().unwrap().is_finished(), "transcription is active");
@@ -19702,26 +20739,25 @@ mod display_torture {
             "snapshot command must not interrupt the active transcription"
         );
 
-        // Selecting a new choice from the open picker still works while transcription is running.
+        // Selecting the built-in model from the open picker still works while transcription is running.
         let (command, text) = terminal53_dispatch_voice_picker(
             &mut state,
-            "use-external work",
+            "setup sensevoice-small",
             &handle,
             None,
             Path::new("."),
         )?;
-        assert_eq!(command, "/voice use-external work");
-        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
+        assert_eq!(command, "/voice setup sensevoice-small");
+        assert!(text.contains("已就绪") && text.contains("sensevoice-small"), "V3: the single entry reports the built-in model ready: {text}");
         let saved = VoiceConfig::load();
-        assert_eq!(saved.source, "external");
-        assert_eq!(saved.external_profile, "work");
-        assert_eq!(saved.model, "gpt-4o-transcribe");
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"));
+        assert!(saved.external_profile.is_empty(), "no external profile is selected");
         assert!(
             stt.is_some() && !stt.as_ref().unwrap().is_finished(),
             "choosing a new voice config must not interrupt the active transcription"
         );
         assert_eq!(state.draft, "", "picker selection with no draft leaves it empty");
-        assert_eq!(state.history.last().map(String::as_str), Some("/voice use-external work"));
+        assert_eq!(state.history.last().map(String::as_str), Some("/voice setup sensevoice-small"));
         if let Some(task) = stt.take() {
             task.abort();
         }
@@ -19747,9 +20783,8 @@ mod display_torture {
 
         // Failure preserves the previous usable configuration.
         let old = VoiceConfig {
-            source: "external".into(),
-            external_profile: "work".into(),
-            model: "gpt-4o-transcribe".into(),
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
             language: "ja".into(),
             autosend: true,
             ..Default::default()
@@ -19765,14 +20800,16 @@ mod display_torture {
         let text = String::from_utf8(out.writer.clone()).unwrap();
         assert!(text.contains("下载失败") && text.contains("已保留原有语音配置") && text.contains("输入 /voice"), "{text}");
 
-        // Failure with no old config returns to selection without persisting a failed choice.
+        // Failure with no old config saves no failed choice: no voice.json is written.
         let _ = std::fs::remove_file(&config);
         let mut out = Screen::new(Vec::new(), true);
         let mut install = VoiceInstall::default();
-        install.start_test(&handle, "whisper-base", Err("模拟失败".into()));
+        install.start_test(&handle, "sensevoice-small", Err("模拟失败".into()));
         terminal53_wait_install(&rt, &install);
         assert!(poll_voice_install(&mut out, &mut install, &handle)?);
-        assert!(VoiceConfig::load().needs_initial_setup(), "no failed selection is saved");
+        assert!(!config.exists() || !voice_config_ready(&VoiceConfig::load()), "no failed selection is saved");
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(text.contains("下载失败") && (text.contains("已保留原有语音配置") || text.contains("尚未配置语音模型")), "{text}");
         let mut state = State { live: true, ..Default::default() };
         let (_, recording, downloading) = terminal53_voice_call("", true, &mut state, &handle)?;
         assert!(state.picker.is_some() && !recording && !downloading, "returns to selection");
@@ -19780,7 +20817,7 @@ mod display_torture {
         // Success commits only after install, preserving settings edited while waiting.
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "zh".into(),
             ..Default::default()
         };
@@ -19802,17 +20839,21 @@ mod display_torture {
         );
         assert!(String::from_utf8(out.writer.clone()).unwrap().contains("已就绪"));
 
-        // A stale completion cannot overwrite a newer selection.
+        // A stale completion cannot overwrite a newer selection: only the newest task's
+        // generation publishes.
         let mut out = Screen::new(Vec::new(), true);
         let mut install = VoiceInstall::default();
+        let old_dir = std::path::PathBuf::from("/tmp/lyon-voice-stale-fixture");
+        install.start_test(&handle, "sensevoice-small", Ok((old_dir.clone(), old_dir.clone(), old_dir)));
+        terminal53_wait_install(&rt, &install);
         install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
         terminal53_wait_install(&rt, &install);
-        install.start_test(&handle, "whisper-turbo", Ok((fake.clone(), fake.clone(), fake.clone())));
-        terminal53_wait_install(&rt, &install);
         assert!(poll_voice_install(&mut out, &mut install, &handle)?);
-        assert_eq!(VoiceConfig::load().native_model, "whisper-turbo", "old task never overwrites the new model");
+        let text = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(text.contains("/tmp/lyon-terminal53-fake-model") && !text.contains("lyon-voice-stale-fixture"), "old task never overwrites the new one: {text}");
+        assert_eq!(VoiceConfig::load().native_model, "sensevoice-small");
 
-        // Cancelling for an external switch discards even a finished old task.
+        // A cancelled task (Esc) discards even a finished old result.
         let mut install = VoiceInstall::default();
         install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
         terminal53_wait_install(&rt, &install);
@@ -19837,8 +20878,7 @@ mod display_torture {
         let config = crate::voice::config_path().expect("isolated config path");
         std::fs::create_dir_all(config.parent().unwrap())?;
         terminal53_install_voice_fixture("sensevoice-small")?;
-        terminal53_install_voice_fixture("whisper-base")?;
-        assert!(voice_native_ready("sensevoice-small") && voice_native_ready("whisper-base"));
+        assert!(voice_native_ready("sensevoice-small"));
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let handle = rt.handle().clone();
         let cfg = VoiceConfig {
@@ -19849,18 +20889,17 @@ mod display_torture {
         };
         cfg.save()?;
         let effective = crate::voice::preferred_native_model_id(&cfg).to_owned();
-        assert_eq!(effective, "whisper-base", "fr falls back from SenseVoice to Whisper-Base");
+        assert_eq!(effective, "sensevoice-small", "V3: fr uses the built-in model, no Whisper fallback");
         assert!(voice_config_ready(&cfg), "the effective preferred model fixture is ready");
 
-        // Selecting SenseVoice under fr commits and reports the effective preferred model.
+        // Selecting under fr commits nothing new but reports the effective (built-in) model.
         let mut state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("use-local sensevoice-small", true, &mut state, &handle)?;
         assert!(!recording && !downloading, "a ready effective model must not start a download: {text}");
         assert!(
-            text.contains(&format!("[{effective}]")) && text.contains("已切换"),
+            text.contains(&format!("[{effective}]")) && text.contains("已就绪"),
             "local selection reports the effective preferred model: {text}"
         );
-        assert!(!text.contains("[sensevoice-small]"), "selection must not report the non-effective model: {text}");
         let saved = VoiceConfig::load();
         assert_eq!(saved.native_model, effective, "saved local selection matches effective preferred model");
         assert_eq!(saved.language, "fr");
@@ -19881,19 +20920,9 @@ mod display_torture {
             text.contains(&format!("[{effective}]")) && text.contains("已就绪"),
             "install success reports the effective preferred model: {text}"
         );
-        assert!(!text.contains("[sensevoice-small]"), "success must not claim the non-effective model: {text}");
 
-        // If the effective model is missing, a SenseVoice success must not publish a mismatch.
-        std::fs::remove_dir_all(crate::voice::voice_data_dir().join("models/whisper-base"))?;
-        let before = std::fs::read(&config)?;
-        let mut out = Screen::new(Vec::new(), true);
-        let mut install = VoiceInstall::default();
-        install.start_test(&handle, "sensevoice-small", Ok((fake.clone(), fake.clone(), fake.clone())));
-        terminal53_wait_install(&rt, &install);
-        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
-        assert_eq!(std::fs::read(&config)?, before, "unready effective model leaves previous config");
-        let text = String::from_utf8(out.writer.clone()).unwrap();
-        assert!(!text.contains("已就绪") && text.contains("whisper-base"), "mismatch does not publish success: {text}");
+        // V3 has a single built-in model, so there is no non-effective model to mismatch; a
+        // completion naming the built-in model always publishes it.
         rt.shutdown_background();
         Ok(())
     }
@@ -19912,7 +20941,7 @@ mod display_torture {
         write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "fr".into(),
             ..Default::default()
         };
@@ -19926,7 +20955,8 @@ mod display_torture {
         assert_eq!(install.pending(), Some("sensevoice-small"), "controlled local install is in flight");
         assert!(!install.task.as_ref().unwrap().is_finished());
 
-        // Switching to a saved external profile cancels the in-flight install and saves the route.
+        // V3: `use-external` is an unknown subcommand. It neither cancels the in-flight
+        // built-in install nor changes the saved configuration.
         let mut out = Screen::new(Vec::new(), true);
         let mut state = State { live: true, ..Default::default() };
         let mut rec = None;
@@ -19949,22 +20979,24 @@ mod display_torture {
             true,
         )?;
         let text = String::from_utf8(out.writer.clone()).unwrap();
-        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
-        assert!(install.pending().is_none(), "switching external cancels the in-flight local install");
+        assert!(text.contains("未知子命令") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "an unknown subcommand leaves the in-flight install alone");
         let saved = VoiceConfig::load();
-        assert_eq!(saved.source, "external");
-        assert_eq!(saved.external_profile, "work");
-        assert_eq!(saved.model, "gpt-4o-transcribe");
-        assert!(voice_config_ready(&saved), "the saved external route resolves");
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"), "config untouched");
+        assert!(saved.external_profile.is_empty() && saved.base_url.is_empty());
 
-        // The aborted local task cannot publish after release.
-        gate.notify_waiters();
-        let before = std::fs::read(&config)?;
+        // The still-valid local task publishes normally after release. `notify_one` stores a
+        // permit when the worker has not yet parked the task on `notified()`, so the release
+        // cannot be lost to scheduling order the way `notify_waiters` (no stored permit) can.
+        gate.notify_one();
+        terminal53_wait_install(&rt, &install);
         let mut out = Screen::new(Vec::new(), true);
-        assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
-        assert_eq!(std::fs::read(&config)?, before, "cancelled in-flight install does not overwrite external");
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"), "completed install publishes the built-in model");
+        let before = std::fs::read(&config)?;
 
-        // Even a stale completion carrying the old generation must not overwrite the saved external profile.
+        // A stale completion carrying the old generation must not overwrite the saved config.
         let stale_generation = install.generation.wrapping_sub(1);
         let fake_task = fake.clone();
         install.target = Some("sensevoice-small".into());
@@ -19974,9 +21006,7 @@ mod display_torture {
         terminal53_wait_install(&rt, &install);
         let mut out = Screen::new(Vec::new(), true);
         assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
-        assert_eq!(std::fs::read(&config)?, before, "stale completion leaves external config untouched");
-        let saved = VoiceConfig::load();
-        assert_eq!((saved.source.as_str(), saved.external_profile.as_str()), ("external", "work"));
+        assert_eq!(std::fs::read(&config)?, before, "stale completion leaves config untouched");
         rt.shutdown_background();
         Ok(())
     }
@@ -20081,7 +21111,7 @@ mod display_torture {
                     &root,
                     false,
                 )?;
-                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1").env("LYON_VOICE_FIXTURE_DIGESTS", root.join("fixture-digests"));
                 command.status()?
             };
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -20096,7 +21126,7 @@ mod display_torture {
         write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "auto".into(),
             ..Default::default()
         };
@@ -20119,28 +21149,29 @@ mod display_torture {
             "loopback production download did not start transferring: {:?}",
             voice_staging(&voice_dir)
         );
-        // Switch to the saved external profile while the real downloader is transferring.
+        // V3: `use-external` is an unknown subcommand; it must neither cancel the real
+        // downloader nor touch the configuration while the transfer is in flight.
+        let before = std::fs::read(&config)?;
         let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
-        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
-        assert!(install.pending().is_none(), "external switch cancels the production install");
+        assert!(text.contains("未知子命令") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "unknown subcommand leaves the production install running");
+        assert_eq!(std::fs::read(&config)?, before, "config untouched");
         let saved = VoiceConfig::load();
-        assert_eq!(
-            (saved.source.as_str(), saved.external_profile.as_str(), saved.model.as_str()),
-            ("external", "work", "gpt-4o-transcribe")
-        );
-        assert!(voice_config_ready(&saved), "saved external route remains ready");
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"));
+        assert!(saved.external_profile.is_empty() && saved.model.is_empty());
+
+        // The user aborts the download with Esc; nothing is published and no staging is left.
+        install.cancel();
         assert!(
             voice_wait(std::time::Duration::from_secs(5), || voice_staging(&voice_dir).is_empty()),
             "aborted production download left staging behind: {:?}",
             voice_staging(&voice_dir)
         );
         assert!(!voice_native_ready("sensevoice-small"), "aborted transfer must not publish a local model");
-        let before = std::fs::read(&config)?;
         let mut out = Screen::new(Vec::new(), true);
         assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
         std::thread::sleep(std::time::Duration::from_millis(150));
-        assert_eq!(std::fs::read(&config)?, before, "external config persists after the stale completion");
-        assert_eq!(VoiceConfig::load().source, "external");
+        assert_eq!(std::fs::read(&config)?, before, "cancelled install cannot overwrite the config");
         rt.shutdown_background();
         Ok(())
     }
@@ -20160,7 +21191,7 @@ mod display_torture {
                     &root,
                     false,
                 )?;
-                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1").env("LYON_VOICE_FIXTURE_DIGESTS", root.join("fixture-digests"));
                 command.status()?
             };
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -20175,7 +21206,7 @@ mod display_torture {
         write_voice_profile("work", "http://127.0.0.1:9/v1", "gpt-4o-transcribe")?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "auto".into(),
             ..Default::default()
         };
@@ -20196,21 +21227,23 @@ mod display_torture {
         assert!(voice_staging(&voice_dir).is_empty(), "successful install leaves no staging: {:?}", voice_staging(&voice_dir));
         assert!(voice_native_ready("sensevoice-small"), "production archive published the real runtime and model files");
         assert_eq!(VoiceConfig::load().source, "local", "finished task has not been polled yet");
-        // Switch to the saved external profile before the completed local result is published.
+        // V3: `use-external` is an unknown subcommand; the completed built-in install is
+        // published normally afterwards.
         let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
-        assert!(text.contains("已选用 /connect 外部语音模型"), "{text}");
-        assert!(install.pending().is_none());
+        assert!(text.contains("未知子命令") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "the completed install is still pending publication");
+        let mut out = Screen::new(Vec::new(), true);
+        assert!(poll_voice_install(&mut out, &mut install, &handle)?);
         let saved = VoiceConfig::load();
         assert_eq!(
-            (saved.source.as_str(), saved.external_profile.as_str()),
-            ("external", "work"),
-            "the completed local result is discarded when switching to the saved external profile"
+            (saved.source.as_str(), saved.native_model.as_str(), saved.external_profile.as_str()),
+            ("local", "sensevoice-small", ""),
+            "the completed local install publishes the built-in model"
         );
+        assert!(voice_config_ready(&saved));
         let before = std::fs::read(&config)?;
-        let mut out = Screen::new(Vec::new(), true);
         assert!(!poll_voice_install(&mut out, &mut install, &handle)?);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(std::fs::read(&config)?, before, "stale completed install cannot overwrite the external profile");
+        assert_eq!(std::fs::read(&config)?, before, "a second poll cannot rewrite the config");
         assert!(voice_staging(&voice_dir).is_empty());
         rt.shutdown_background();
         Ok(())
@@ -20232,6 +21265,8 @@ mod display_torture {
         let work = serde_json::json!({"base_url": "http://127.0.0.1:9/v1", "model": "gpt-4o-transcribe"});
         let fallback = serde_json::json!({"base_url": "http://127.0.0.1:8/v1", "model": "fallback-model"});
         write_profiles(serde_json::json!({"work": work.clone(), "fallback": fallback.clone()}), "fallback")?;
+        // V3: an external voice route is metadata only (legacy configs are normalized to
+        // the built-in model on load), but stale/malformed saved routes still fail closed.
         let external = VoiceConfig {
             source: "external".into(),
             external_profile: "work".into(),
@@ -20246,15 +21281,19 @@ mod display_torture {
         assert!(!crate::voice::voice_external_route_ready(&external), "deleted saved work is not ready while default fallback exists");
         assert!(!voice_config_ready(&external));
         external.save()?;
-        let before = std::fs::read(&config)?;
         let mut state = State { live: true, ..Default::default() };
         let mut install = VoiceInstall::default();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let handle = rt.handle().clone();
         let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
-        assert!(state.picker.is_some(), "deleted saved work must open configuration before capture: {text}");
+        assert!(state.picker.is_some(), "uninstalled built-in model must open configuration before capture: {text}");
         assert!(!text.contains("开始语音录音"), "{text}");
-        assert_eq!(std::fs::read(&config)?, before, "deleted saved work config untouched");
+        // The legacy external route was normalized on load: the saved config is the
+        // built-in local model and the stale profile is never consulted.
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"));
+        assert!(saved.external_profile.is_empty() && saved.base_url.is_empty() && saved.api_key.is_empty());
+        assert!(!voice_config_ready(&saved), "no fixture installed: capture stays blocked");
 
         // A malformed saved profile URL is rejected.
         let malformed = serde_json::json!({"base_url": "not a url", "model": "gpt-4o-transcribe"});
@@ -20291,11 +21330,11 @@ mod display_torture {
             Ok(())
         };
         let chat = serde_json::json!({"base_url": "http://127.0.0.1:1/v1", "model": "chat-model"});
-        // `work` is deleted while a chat default exists; resolve_spec would silently fall back to chat.
+        // `work` is deleted while a chat default exists; no fallback is ever consulted.
         write_profiles(serde_json::json!({"chat": chat.clone()}))?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "auto".into(),
             autosend: true,
             ..Default::default()
@@ -20311,21 +21350,25 @@ mod display_torture {
         assert_eq!(install.pending(), Some("sensevoice-small"));
         assert!(!install.task.as_ref().unwrap().is_finished());
 
+        // V3: `use-external` is an unknown subcommand. It preserves voice.json and the
+        // pending built-in install; no external route is resolved or saved.
         let mut state = State { live: true, ..Default::default() };
         let text = terminal53_voice_install_call("use-external work", &mut state, &handle, &mut install)?;
-        assert!(text.contains("无法从 /connect 解析外部语音模型") && !text.contains("已选用"), "{text}");
-        assert_eq!(std::fs::read(&config)?, before, "deleted work preserves voice.json");
-        assert_eq!(install.pending(), Some("sensevoice-small"), "deleted work preserves the pending install");
+        assert!(text.contains("未知子命令") && !text.contains("已选用") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "unknown use-external preserves voice.json");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "unknown use-external preserves the pending install");
         assert!(!install.task.as_ref().unwrap().is_finished(), "pending install was not cancelled");
 
+        // `/voice model <anything>` only ensures the built-in model; it never adopts a saved
+        // external profile and never writes voice.json.
         let text = terminal53_voice_install_call("model work", &mut state, &handle, &mut install)?;
-        assert!(text.contains("未找到本地或 /connect 语音模型") && !text.contains("已选用"), "{text}");
+        assert!(text.contains("正在后台下载") && text.contains("sensevoice-small") && !text.contains("已选用") && !text.contains("/connect"), "{text}");
         assert_eq!(std::fs::read(&config)?, before, "`/voice model work` preserves voice.json");
-        assert_eq!(install.pending(), Some("sensevoice-small"), "`/voice model work` preserves the pending install");
-        assert!(!install.task.as_ref().unwrap().is_finished(), "`/voice model work` did not cancel the install");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "`/voice model work` targets only the built-in model");
+        install.cancel();
 
-        // A saved profile whose credential is missing stays visible in metadata display
-        // but fails the strict preflight before selection/capture/rearm.
+        // A legacy credential-backed profile stays visible to metadata display but fails
+        // the strict preflight when its env var is unset.
         let credential = serde_json::json!({
             "base_url": "http://127.0.0.1:2/v1",
             "model": "gpt-4o-transcribe",
@@ -20342,26 +21385,32 @@ mod display_torture {
         assert!(!crate::voice::voice_external_route_available(&cred), "missing credential fails strict preflight");
         assert!(!voice_capture_ready(&cred, None), "missing credential blocks capture/rearm");
         let text = terminal53_voice_install_call("use-external cred", &mut state, &handle, &mut install)?;
-        assert!(text.contains("无法从 /connect 解析外部语音模型") && !text.contains("已选用"), "{text}");
-        assert_eq!(std::fs::read(&config)?, before, "missing credential preserves voice.json");
-        assert_eq!(install.pending(), Some("sensevoice-small"), "missing credential preserves the pending install");
+        assert!(text.contains("未知子命令") && !text.contains("已选用") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "unknown use-external cred preserves voice.json");
+        assert!(install.pending().is_none(), "nothing is pending after the cancelled ensure; an unknown subcommand starts nothing");
         let text = terminal53_voice_install_call("model cred", &mut state, &handle, &mut install)?;
-        assert!(text.contains("未找到本地或 /connect 语音模型") && !text.contains("已选用"), "{text}");
+        assert!(text.contains("正在后台下载") && text.contains("sensevoice-small") && !text.contains("已选用"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "`/voice model cred` preserves voice.json");
         assert_eq!(install.pending(), Some("sensevoice-small"));
+        install.cancel();
 
+        // A legacy external config on disk is normalized to the built-in model on load, and
+        // capture/live open configuration while that model is absent.
         cred.save()?;
-        let cred_before = std::fs::read(&config)?;
         let mut state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
-        assert!(!recording && !downloading, "Alt+V/F8 capture is blocked by missing credential: {text}");
-        assert!(state.picker.is_some(), "missing credential opens configuration before capture: {text}");
+        assert!(!recording && !downloading, "capture is blocked while the built-in model is absent: {text}");
+        assert!(state.picker.is_some(), "missing built-in model opens configuration before capture: {text}");
         assert!(!text.contains("开始语音录音"), "{text}");
-        assert_eq!(std::fs::read(&config)?, cred_before);
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str()), ("local", "sensevoice-small"), "legacy external config normalized on load");
+        assert!(saved.external_profile.is_empty() && saved.base_url.is_empty() && saved.api_key.is_empty());
+        let normalized = std::fs::read(&config)?;
         let mut live_state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("live on", true, &mut live_state, &handle)?;
-        assert!(!recording && !downloading, "continuous voice does not start without a usable credential: {text}");
-        assert!(live_state.picker.is_some(), "missing credential opens configuration for live mode: {text}");
-        assert_eq!(std::fs::read(&config)?, cred_before);
+        assert!(!recording && !downloading, "continuous voice does not start without the built-in model: {text}");
+        assert!(live_state.picker.is_some(), "missing built-in model opens configuration for live mode: {text}");
+        assert_eq!(std::fs::read(&config)?, normalized);
         assert!(voice_record_shortcut(&KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)));
         assert!(voice_record_shortcut(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)));
         assert!(!voice_capture_ready_with(&cred, |_| false, |_| false, false));
@@ -20406,7 +21455,7 @@ mod display_torture {
         std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
         let old = VoiceConfig {
             source: "local".into(),
-            native_model: "whisper-base".into(),
+            native_model: "sensevoice-small".into(),
             language: "auto".into(),
             ..Default::default()
         };
@@ -20417,16 +21466,19 @@ mod display_torture {
         let gate = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut install = VoiceInstall::default();
         install.start_test_gated(&handle, "sensevoice-small", gate.clone(), Ok((fake.clone(), fake.clone(), fake.clone())));
+        // The legacy strict resolver (metadata only in V3) still refuses to reinterpret a
+        // stale route through the chat default or the last saved profile/model.
+        assert!(crate::voice::voice_resolve_external_route("@work/gpt-4o-transcribe").is_ok(), "explicit qualifier resolves from the saved profile");
+        assert!(crate::voice::voice_resolve_external_route("chat").is_err(), "missing chat credential fails closed");
+        // V3: `use-external` is an unknown subcommand; it saves nothing and leaves the
+        // pending built-in install alone.
         let mut state = State { live: true, ..Default::default() };
+        let before = std::fs::read(&config)?;
         let text = terminal53_voice_install_call("use-external work/gpt-4o-transcribe", &mut state, &handle, &mut install)?;
-        assert!(text.contains("已选用 /connect 外部语音模型"), "strict resolution must succeed: {text}");
-        assert!(text.contains("work/gpt-4o-transcribe") && text.contains("gpt-4o-transcribe"), "{text}");
-        let saved = VoiceConfig::load();
-        assert_eq!(saved.source, "external");
-        assert_eq!(saved.external_profile, "work/gpt-4o-transcribe");
-        assert_eq!(saved.model, "gpt-4o-transcribe", "the strict resolved model name is saved directly");
-        assert_eq!(saved.backend, "auto");
-        assert!(install.pending().is_none(), "valid selection cancels the pending local install");
+        assert!(text.contains("未知子命令") && !text.contains("已选用") && !text.contains("外部语音模型"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "unknown use-external preserves voice.json");
+        assert_eq!(install.pending(), Some("sensevoice-small"), "unknown subcommand leaves the pending local install");
+        assert!(!install.task.as_ref().unwrap().is_finished(), "pending install was not cancelled");
         rt.shutdown_background();
         Ok(())
     }
@@ -20466,6 +21518,8 @@ mod display_torture {
             ..Default::default()
         };
         cfg.save()?;
+        // Legacy external routes are metadata only; the stale credential is never consulted
+        // by the capture preflight once the built-in model is installed.
         assert!(voice_config_ready(&cfg), "metadata display still sees the external profile");
         assert!(!crate::voice::voice_external_route_available(&cfg), "stale external credential is unavailable");
         assert!(
@@ -20475,13 +21529,16 @@ mod display_torture {
         assert!(voice_capture_ready(&cfg, None));
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let handle = rt.handle().clone();
-        let before = std::fs::read(&config)?;
         let mut state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
         assert!(!recording && !downloading, "capture does not start with no capture backend: {text}");
         assert!(state.picker.is_none(), "explicit local ready config must not open configuration: {text}");
         assert!(!text.contains("语音配置：") && !text.contains("尚未配置语音模型"), "{text}");
         assert!(!text.contains("无法从 /connect"), "{text}");
+        let normalized = VoiceConfig::load();
+        assert_eq!((normalized.source.as_str(), normalized.native_model.as_str()), ("local", "sensevoice-small"), "legacy external config normalized to the built-in model");
+        assert!(normalized.external_profile.is_empty() && normalized.base_url.is_empty() && normalized.api_key.is_empty());
+        let before = std::fs::read(&config)?;
         let mut live_state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("live on", true, &mut live_state, &handle)?;
         assert!(!recording && !downloading, "live mode does not prompt a stale external route: {text}");
@@ -20501,9 +21558,9 @@ mod display_torture {
         use crate::voice::VoiceConfig;
         let config = crate::voice::config_path().expect("isolated config path");
         std::fs::create_dir_all(config.parent().unwrap())?;
-        terminal53_install_voice_fixture("whisper-base")?;
-        assert!(voice_native_ready("whisper-base"));
-        assert!(!voice_native_ready("whisper-turbo"), "explicit Turbo is absent while Base is installed");
+        terminal53_install_voice_fixture("sensevoice-small")?;
+        assert!(voice_native_ready("sensevoice-small"));
+        // A legacy whisper id is normalized to the only built-in model, for every language.
         let cfg = VoiceConfig {
             source: "local".into(),
             native_model: "whisper-turbo".into(),
@@ -20512,19 +21569,21 @@ mod display_torture {
         };
         assert_eq!(
             crate::voice::preferred_native_model_id(&cfg),
-            "whisper-turbo",
-            "fr honors the explicit Turbo choice even when absent instead of silently using Base"
+            "sensevoice-small",
+            "V3: legacy whisper ids resolve to the built-in model even for fr"
         );
-        assert!(!voice_config_ready(&cfg), "absent explicit Turbo is not ready despite installed Base");
+        assert!(voice_config_ready(&cfg), "the normalized built-in model is ready");
         cfg.save()?;
-        let before = std::fs::read(&config)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let handle = rt.handle().clone();
         let mut state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
-        assert!(!recording && !downloading, "absent explicit Turbo does not record or download implicitly: {text}");
-        assert!(state.picker.is_some(), "absent explicit Turbo prompts configuration: {text}");
-        assert_eq!(std::fs::read(&config)?, before);
+        assert!(!recording && !downloading, "no capture device in tests: {text}");
+        assert!(state.picker.is_none(), "ready built-in model does not prompt configuration: {text}");
+        assert!(!text.contains("语音配置："), "{text}");
+        // Loading the saved legacy id normalizes it on disk.
+        let saved = VoiceConfig::load();
+        assert_eq!(saved.native_model, "sensevoice-small");
         rt.shutdown_background();
         Ok(())
     }
@@ -20558,6 +21617,8 @@ mod display_torture {
             }
         });
         std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
+        // The legacy `@profile/model` resolver is metadata only in V3; it still resolves
+        // strictly from the saved profile rather than the default or last entries.
         let resolved = crate::voice::voice_resolve_external_route("@work/gpt-4o").expect("explicit qualifier resolves");
         assert_eq!(resolved.name, "gpt-4o");
         let cfg = VoiceConfig {
@@ -20568,20 +21629,31 @@ mod display_torture {
         };
         assert!(crate::voice::voice_external_route_ready(&cfg), "saved @profile/model route is ready");
         assert!(crate::voice::voice_external_route_available(&cfg), "saved @profile/model route is available");
+        assert!(voice_config_ready(&cfg));
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let handle = rt.handle().clone();
         let mut state = State { live: true, ..Default::default() };
         let mut install = VoiceInstall::default();
-        for argument in ["use-external @work/gpt-4o", "model @work/gpt-4o"] {
-            let text = terminal53_voice_install_call(argument, &mut state, &handle, &mut install)?;
-            assert!(text.contains("已选用 /connect 外部语音模型"), "{argument}: {text}");
-            let saved = VoiceConfig::load();
-            assert_eq!(saved.source, "external");
-            assert_eq!(saved.external_profile, "@work/gpt-4o");
-            assert_eq!(saved.model, "gpt-4o");
-            assert!(voice_config_ready(&saved), "saved @profile/model route stays ready after selection");
-            assert!(voice_capture_ready(&saved, None), "saved @profile/model route is capture-ready");
-        }
+        // V3: neither `use-external @work/gpt-4o` nor `/voice model @work/gpt-4o` selects an
+        // external route; nothing is saved and the stale saved route is never adopted.
+        let old = VoiceConfig {
+            source: "local".into(),
+            native_model: "sensevoice-small".into(),
+            ..Default::default()
+        };
+        old.save()?;
+        let before = std::fs::read(&config)?;
+        let text = terminal53_voice_install_call("use-external @work/gpt-4o", &mut state, &handle, &mut install)?;
+        assert!(text.contains("未知子命令") && !text.contains("已选用"), "{text}");
+        assert_eq!(std::fs::read(&config)?, before, "use-external saves nothing");
+        // `/voice model <anything>` only ensures the built-in model; the stale saved route is never adopted.
+        let text = terminal53_voice_install_call("model @work/gpt-4o", &mut state, &handle, &mut install)?;
+        assert!(text.contains("正在后台下载") && text.contains("sensevoice-small") && !text.contains("已选用") && !text.contains("gpt-4o"), "{text}");
+        assert_eq!(install.pending(), Some("sensevoice-small"));
+        install.cancel();
+        assert_eq!(std::fs::read(&config)?, before, "`/voice model @work/gpt-4o` saves nothing");
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.native_model.as_str(), saved.external_profile.as_str()), ("local", "sensevoice-small", ""));
         rt.shutdown_background();
         Ok(())
     }
@@ -20611,89 +21683,73 @@ mod display_torture {
         std::fs::write(config.with_file_name("profiles.json"), serde_json::to_vec_pretty(&profiles)?)?;
         assert!(!voice_native_ready("sensevoice-small"), "no sherpa assets are installed");
 
-        // Explicit local HTTP STT is capture-ready without sherpa assets or external keys.
-        let mut http_cfg = VoiceConfig {
-            source: "external".into(),
-            external_profile: "work".into(),
-            model: "gpt-4o-transcribe".into(),
-            api_key: "env:LYON_TEST_VOICE_MISSING_KEY".into(),
-            backend: "local".into(),
-            local_engine: "http".into(),
-            local_http_url: "http://127.0.0.1:9/v1/audio/transcriptions".into(),
-            language: "auto".into(),
-            ..Default::default()
-        };
-        assert!(!crate::voice::voice_external_route_available(&http_cfg));
-        assert!(crate::voice::voice_local_capture_ready(&http_cfg), "local HTTP route is configured");
-        assert!(voice_capture_ready(&http_cfg, None), "capture readiness follows local HTTP STT");
-        assert!(voice_capture_ready_with(&http_cfg, |_| true, |_| false, false));
-        http_cfg.save()?;
+        // Legacy local HTTP STT and whisper-cli routes no longer exist: a saved
+        // config naming them parses but is never capture-ready, and microphone audio
+        // is never sent to any HTTP endpoint, even a loopback one.
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let handle = rt.handle().clone();
-        let mut state = State { live: true, ..Default::default() };
-        let mut install = VoiceInstall::default();
-        let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
-        assert!(state.picker.is_none(), "local HTTP capture preflight passes without sherpa assets: {text}");
-        assert!(!text.contains("语音配置：") && !text.contains("无法从 /connect"), "{text}");
-        http_cfg.local_http_url.clear();
-        assert!(!voice_capture_ready(&http_cfg, None), "missing local HTTP URL is not ready");
-
-        // Explicit local HTTP with empty source/base_url bypasses the setup gate and
-        // actually transcribes through the normalized " HTTP " route on loopback.
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stt_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
         let stt_addr = stt_listener.local_addr()?;
+        let hits_srv = hits.clone();
         let stt_app = axum::Router::new().route(
             "/v1/audio/transcriptions",
-            axum::routing::post(|| async {
-                (
-                    axum::http::StatusCode::OK,
-                    axum::Json(serde_json::json!({"text": "LOOPBACK-HTTP-STT", "language": "en"})),
-                )
+            axum::routing::post(move || {
+                let hits = hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"text": "LOOPBACK-HTTP-STT", "language": "en"})),
+                    )
+                }
             }),
         );
         let stt_server = rt.spawn(async move {
             let _ = axum::serve(stt_listener, stt_app).await;
         });
-        let empty_http = VoiceConfig {
-            source: String::new(),
-            base_url: String::new(),
-            backend: "local".into(),
-            local_engine: " HTTP ".into(),
-            local_http_url: format!("http://{stt_addr}/v1/audio/transcriptions"),
-            language: "en".into(),
-            ..Default::default()
-        };
-        assert!(voice_capture_ready(&empty_http, None), "explicit local HTTP follows actual route before setup gate");
-        assert!(crate::voice::voice_local_capture_ready(&empty_http));
-        let sr = 16_000usize;
-        let mut samples = vec![0i16; sr];
-        for i in 0..sr {
-            let t = i as f32 / sr as f32;
-            let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
-            let rumble = 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin();
-            samples.push(((voice + rumble) * 32767.0) as i16);
+        for engine in ["http", " HTTP ", "whisper-cli", "auto"] {
+            let legacy = VoiceConfig {
+                source: "external".into(),
+                external_profile: "work".into(),
+                model: "gpt-4o-transcribe".into(),
+                api_key: "env:LYON_TEST_VOICE_MISSING_KEY".into(),
+                backend: "local".into(),
+                local_engine: engine.into(),
+                local_http_url: format!("http://{stt_addr}/v1/audio/transcriptions"),
+                local_model_path: "/nonexistent/model.bin".into(),
+                language: "en".into(),
+                ..Default::default()
+            };
+            assert!(!crate::voice::voice_external_route_available(&legacy));
+            assert!(
+                !crate::voice::voice_local_capture_ready(&legacy),
+                "legacy engine {engine:?} is never capture-ready without the native runtime"
+            );
+            assert!(!voice_capture_ready(&legacy, None), "capture readiness ignores legacy routes ({engine})");
+            assert!(!voice_capture_ready_with(&legacy, |_| true, |_| false, false), "{engine}");
+            legacy.save()?;
+            let mut state = State { live: true, ..Default::default() };
+            let mut install = VoiceInstall::default();
+            let text = terminal53_voice_install_call("record", &mut state, &handle, &mut install)?;
+            assert!(state.picker.is_none(), "no picker for a legacy-only config: {text}");
+            // Feeding PCM through the public API must fail (no native assets) without
+            // touching the loopback HTTP endpoint.
+            let sr = 16_000usize;
+            let mut samples = vec![0i16; sr];
+            for i in 0..sr {
+                let t = i as f32 / sr as f32;
+                let voice = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                samples.push(((voice + 0.05 * (2.0 * std::f32::consts::PI * 30.0 * t).sin()) * 32767.0) as i16);
+            }
+            let outcome = rt.block_on(crate::voice::transcribe_pcm(samples, &legacy, None, None));
+            assert!(outcome.is_err(), "legacy engine {engine:?} cannot transcribe");
+            assert!(
+                !outcome.unwrap_err().to_string().contains("LOOPBACK-HTTP-STT"),
+                "audio must never reach the configured HTTP endpoint"
+            );
         }
-        samples.extend(std::iter::repeat_n(0i16, sr));
-        let transcribed = rt.block_on(crate::voice::transcribe_pcm(
-            samples,
-            &empty_http,
-            None,
-            None,
-        ))?;
-        assert_eq!(transcribed.text, "LOOPBACK-HTTP-STT", "actual loopback HTTP STT route ran");
-        assert_eq!(transcribed.backend_used, "local-http");
-        let unconfigured_auto = VoiceConfig {
-            source: String::new(),
-            base_url: String::new(),
-            backend: "auto".into(),
-            local_engine: " HTTP ".into(),
-            local_http_url: format!("http://{stt_addr}/v1/audio/transcriptions"),
-            ..Default::default()
-        };
-        assert!(
-            !voice_capture_ready(&unconfigured_auto, None),
-            "unconfigured auto remains gated even with a local HTTP endpoint configured"
-        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no request ever reached the legacy HTTP endpoint");
         stt_server.abort();
 
         // Multimodal backend follows the active chat model, not external voice keys or sherpa.
@@ -20722,11 +21778,17 @@ mod display_torture {
             "explicit multimodal follows actual route before setup gate"
         );
         mm_cfg.save()?;
+        // V3: only the built-in model survives a load; the legacy multimodal/external route is
+        // normalized away, so capture opens configuration while the built-in model is absent.
         let mut state = State { live: true, ..Default::default() };
         let mut install = VoiceInstall::default();
         let text = terminal53_voice_install_call_active("record", &mut state, &handle, &mut install, Some(model))?;
-        assert!(state.picker.is_none(), "multimodal capture preflight passes without voice keys or sherpa: {text}");
-        assert!(!text.contains("语音配置：") && !text.contains("无法从 /connect"), "{text}");
+        assert!(state.picker.is_some(), "missing built-in model opens configuration even with an active chat model: {text}");
+        assert!(!text.contains("开始语音录音"), "{text}");
+        let saved = VoiceConfig::load();
+        assert_eq!((saved.source.as_str(), saved.backend.as_str(), saved.native_model.as_str()), ("local", "local", "sensevoice-small"));
+        assert!(saved.external_profile.is_empty() && saved.api_key.is_empty());
+        assert!(!voice_capture_ready(&saved, None), "no local route: the normalized config is not capture-ready");
         mm_cfg.backend = "auto".into();
         assert!(!voice_capture_ready(&mm_cfg, None), "auto backend with stale external route and no local assets is not ready");
         rt.shutdown_background();
@@ -21119,40 +22181,45 @@ mod display_torture {
             base_url: String::new(),
             backend: "local".into(),
             local_engine: "auto".into(),
+            // A stale legacy HTTP endpoint is ignored: never a readiness source and
+            // never a recipient of audio, even once native assets are ready.
             local_http_url: format!("http://{addr}/v1/audio/transcriptions"),
             language: "en".into(),
             ..Default::default()
         };
-        assert!(voice_capture_ready(&cfg, None), "auto local HTTP is ready before setup gate");
-        let first = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None))?;
-        assert_eq!(first.text, "AUTO-HTTP-OK");
-        assert_eq!(first.backend_used, "local-http");
-        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !voice_capture_ready(&cfg, None),
+            "auto with only a legacy local HTTP URL and no native assets is not ready"
+        );
+        assert!(!crate::voice::voice_local_capture_ready(&cfg));
+        let first = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None));
+        assert!(first.is_err(), "no native assets: nothing to transcribe with");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0, "legacy HTTP endpoint never receives audio");
         assert!(
             std::fs::read_to_string(&mirror_log).unwrap_or_default().trim().is_empty(),
-            "auto HTTP fallback must not request the mirror: {:?}",
+            "no mirror request either: {:?}",
             std::fs::read_to_string(&mirror_log)
         );
 
-        // Ready native assets are tried before the existing HTTP endpoint.
-        // The fixture runtime is a POSIX shell script, so this half only runs on Unix;
-        // Windows still covers the HTTP fallback above without touching the mirror.
+        // Ready native assets are the only engine; the stale HTTP endpoint stays untouched.
+        // The fixture runtime is a POSIX shell script, so this half only runs on Unix.
         #[cfg(unix)]
         {
             terminal53_install_voice_fixture("sensevoice-small")?;
             let voice_dir = crate::voice::voice_data_dir();
             let runtime_root = voice_dir.join("runtime/sherpa-onnx-fixture");
             let exe = runtime_root.join("bin/sherpa-onnx-offline");
-            std::fs::write(&exe, "#!/bin/sh\nprintf '{\"text\":\"AUTO-NATIVE-OK\",\"lang\":\"en\"}\\n'\n")?;
+            std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' '{\"text\":\"AUTO-NATIVE-OK\",\"lang\":\"en\"}'\n")?;
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
             }
             assert!(voice_native_ready("sensevoice-small"));
+            assert!(voice_capture_ready(&cfg, None), "native assets make auto ready despite the stale URL");
             let second = rt.block_on(crate::voice::transcribe_pcm(speech(), &cfg, None, None))?;
-            assert_eq!(second.text, "AUTO-NATIVE-OK", "ready native model wins in auto order");
+            assert_eq!(second.text, "AUTO-NATIVE-OK", "the built-in model is the only engine");
             assert_eq!(second.backend_used, "native:sensevoice-small");
-            assert_eq!(http_hits.load(Ordering::SeqCst), 1, "native success skips HTTP");
+            assert_eq!(http_hits.load(Ordering::SeqCst), 0, "native success never touches the stale HTTP endpoint");
             let file_wav = crate::voice::encode_wav(&speech(), sr as u32);
             let from_file = rt.block_on(crate::voice::transcribe_audio_bytes(
                 &file_wav,
@@ -21165,7 +22232,7 @@ mod display_torture {
             ))?;
             assert_eq!(from_file.text, "AUTO-NATIVE-OK", "ready native wins for explicit audio files in auto");
             assert_eq!(from_file.backend_used, "native:sensevoice-small");
-            assert_eq!(http_hits.load(Ordering::SeqCst), 1, "native file success skips HTTP");
+            assert_eq!(http_hits.load(Ordering::SeqCst), 0, "native file success never touches HTTP");
             assert_eq!(std::fs::read_to_string(&mirror_log).unwrap_or_default().trim(), "");
         }
         stt_server.abort();
@@ -21188,7 +22255,7 @@ mod display_torture {
                     &root,
                     false,
                 )?;
-                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1").env("LYON_VOICE_FIXTURE_DIGESTS", root.join("fixture-digests"));
                 command.status()?
             };
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -21275,33 +22342,30 @@ mod display_torture {
     }
 
     #[test]
-    fn terminal53_voice_audio_path_auto_uses_working_http_before_mirror_download() -> Result<()> {
+    fn terminal53_voice_audio_path_never_uses_legacy_http_endpoint() -> Result<()> {
         let marker = "LYON_TEST_VOICE_AUDIO_HTTP25";
         if std::env::var_os(marker).is_none() {
-            let root = std::env::temp_dir().join(format!("lyon-voice-audio-http-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("lyon-terminal53_voice_audio_http25-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             voice_child_dirs(&root);
-            let log_path = root.join("mirror.log");
-            let (mirror, stop, server) = voice_loopback_mirror_logged(&root, &log_path)?;
+            // No mirror serves the archives, and the GitHub sources behind it are
+            // refused by a loopback proxy so provisioning fails at once, not after
+            // the connect timeout on a network that may never answer.
+            let (proxy, stop, server) = voice_refusing_proxy()?;
             let status = {
                 let mut command = voice_child_command(
-                    "terminal53_voice_audio_path_auto_uses_working_http_before_mirror_download",
+                    "terminal53_voice_audio_path_never_uses_legacy_http_endpoint",
                     marker,
                     &root,
-                    false,
+                    true,
                 )?;
-                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                voice_child_proxy(&mut command, &proxy);
                 command.status()?
             };
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = server.join();
-            let mirror_requests = std::fs::read_to_string(&log_path).unwrap_or_default();
             let _ = std::fs::remove_dir_all(&root);
-            assert!(status.success(), "audio HTTP child exited with {status}");
-            assert!(
-                mirror_requests.trim().is_empty(),
-                "explicit /voice <audio-path> touched the mirror before working HTTP: {mirror_requests:?}"
-            );
+            assert!(status.success(), "audio http child exited with {status}");
             return Ok(());
         }
         use crate::voice::VoiceConfig;
@@ -21330,6 +22394,7 @@ mod display_torture {
         let server = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        // A saved config still carrying the legacy endpoint: it must be ignored.
         let cfg = VoiceConfig {
             source: "local".into(),
             native_model: "sensevoice-small".into(),
@@ -21377,17 +22442,15 @@ mod display_torture {
             true,
         )?;
         let task = stt.expect("explicit /voice <audio-path> starts a transcription task");
-        let result = rt.block_on(task)??;
-        assert_eq!(result.text, "AUDIO-HTTP-OK");
-        assert_eq!(result.backend_used, "local-http");
-        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
-        assert!(
-            !voice_native_ready("sensevoice-small"),
-            "working file-path HTTP must run before any missing-native provisioning"
-        );
+        // No mirror serves the archives and every GitHub source is refused by the
+        // parent's loopback proxy, so provisioning fails at once: the transcription
+        // fails instead of silently falling back to the legacy HTTP endpoint.
+        let _ = rt.block_on(task);
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0, "legacy HTTP endpoint never receives audio");
+        assert!(!voice_native_ready("sensevoice-small"), "nothing was provisioned");
         assert!(crate::voice::sherpa_bin_path().is_none());
         assert!(voice_staging(&crate::voice::voice_data_dir()).is_empty());
-        assert_eq!(std::fs::read(&config)?, saved, "HTTP file transcription leaves config untouched");
+        assert_eq!(std::fs::read(&config)?, saved, "config left untouched");
         server.abort();
         rt.shutdown_background();
         Ok(())
@@ -21409,7 +22472,7 @@ mod display_torture {
                     &root,
                     false,
                 )?;
-                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1");
+                command.env("LYON_VOICE_MIRROR", &mirror).env("LYON_VOICE_SKIP_GITEE", "1").env("LYON_VOICE_FIXTURE_DIGESTS", root.join("fixture-digests"));
                 command.status()?
             };
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -21481,8 +22544,19 @@ mod display_torture {
         let root = std::path::PathBuf::from(std::env::var_os("LYON_TEST_VOICE_WHISPER25").expect("isolated root"));
         let model = root.join("ggml-model.bin");
         std::fs::write(&model, b"model")?;
+        // A spy executable on PATH: the legacy route must never launch it.
+        let bin_dir = root.join("spybin");
+        std::fs::create_dir_all(&bin_dir)?;
+        let spy = root.join("whisper-cli-was-run");
+        let exe = bin_dir.join(if cfg!(windows) { "whisper-cli.exe" } else { "whisper-cli" });
+        std::fs::write(&exe, format!("#!/bin/sh\ntouch '{}'\n", spy.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+        }
         let cfg = VoiceConfig {
-            source: String::new(),
+            source: "local".into(),
             base_url: String::new(),
             backend: "local".into(),
             local_engine: " Whisper-CLI ".into(),
@@ -21491,9 +22565,9 @@ mod display_torture {
         };
         assert!(
             !crate::voice::voice_local_capture_ready(&cfg),
-            "model file without a whisper-cli executable is not ready"
+            "a whisper-cli config is never capture-ready, even with the model file and the executable"
         );
-        assert!(!voice_capture_ready(&cfg, None), "capture preflight requires the executable");
+        assert!(!voice_capture_ready(&cfg, None), "capture preflight ignores whisper-cli");
         let config = crate::voice::config_path().expect("isolated config path");
         std::fs::create_dir_all(config.parent().unwrap())?;
         cfg.save()?;
@@ -21502,22 +22576,20 @@ mod display_torture {
         let handle = rt.handle().clone();
         let mut state = State { live: true, ..Default::default() };
         let (text, recording, downloading) = terminal53_voice_call("record", true, &mut state, &handle)?;
-        assert!(!recording && !downloading, "missing executable does not start capture: {text}");
-        assert!(state.picker.is_some(), "missing executable prompts configuration: {text}");
-        assert_eq!(std::fs::read(&config)?, before);
-        let bin_dir = root.join("emptybin");
-        let exe = bin_dir.join(if cfg!(windows) { "whisper-cli.exe" } else { "whisper-cli" });
-        std::fs::write(&exe, b"fixture-whisper-cli\n")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
-        }
-        assert!(
-            crate::voice::voice_local_capture_ready(&cfg),
-            "model file plus executable whisper-cli is ready"
-        );
-        assert!(voice_capture_ready(&cfg, None));
+        assert!(!recording && !downloading, "legacy whisper-cli does not start capture: {text}");
+        assert!(state.picker.is_some(), "unready config prompts configuration: {text}");
+        // F6: loading the stale config migrates the legacy engine and model path away
+        // (a config still naming them used to be locked out of recording forever even
+        // with the native assets installed); the file reflects the migration.
+        let after: VoiceConfig = serde_json::from_slice(&std::fs::read(&config)?)?;
+        assert_ne!(std::fs::read(&config)?, before, "the legacy fields are migrated on load");
+        assert_eq!(after.local_engine, "auto", "the legacy engine becomes the default");
+        assert!(after.local_model_path.is_empty(), "the whisper.cpp model path is dropped");
+        assert_eq!(after.source, "local", "the rest of the config is untouched");
+        let sr = 16_000usize;
+        let outcome = rt.block_on(crate::voice::transcribe_pcm(vec![1000i16; sr], &cfg, None, None));
+        assert!(outcome.is_err(), "no native assets: nothing to transcribe with");
+        assert!(!spy.exists(), "whisper-cli must never be spawned");
         rt.shutdown_background();
         Ok(())
     }
@@ -21533,6 +22605,7 @@ mod display_torture {
             audio_ms: 1200,
             stt_ms: 42,
             polished: false,
+            notice: None,
         };
 
         // Live completion with autosend off while the voice picker is open.
@@ -21596,6 +22669,7 @@ mod display_torture {
                 audio_ms: 0,
                 stt_ms: 0,
                 polished: false,
+                notice: None,
             })
         }));
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -21628,11 +22702,22 @@ mod display_torture {
 
         // Normal autosend conditions are preserved.
         let autosend = VoiceConfig { autosend: true, ..Default::default() };
-        assert!(voice_completion_autosends(&autosend, false, false, false));
-        assert!(!voice_completion_autosends(&autosend, false, true, false), "busy blocks autosend");
-        assert!(!voice_completion_autosends(&autosend, false, false, true), "attached peer blocks autosend");
-        assert!(voice_completion_autosends(&VoiceConfig::default(), true, false, false), "live mode autosends");
-        assert!(!voice_completion_autosends(&VoiceConfig::default(), false, false, false), "autosend off inserts");
+        assert!(voice_completion_autosends(&autosend, false, false, false, false));
+        assert!(!voice_completion_autosends(&autosend, false, true, false, false), "busy blocks autosend");
+        assert!(!voice_completion_autosends(&autosend, false, false, true, false), "attached peer blocks autosend");
+        assert!(voice_completion_autosends(&VoiceConfig::default(), true, false, false, false), "live mode autosends");
+        assert!(!voice_completion_autosends(&VoiceConfig::default(), false, false, false, false), "autosend off inserts");
+        // A transcript with unrecognized clauses is incomplete: it is inserted
+        // for confirmation and never sent on its own, in autosend or live mode.
+        assert!(!voice_completion_autosends(&autosend, false, false, false, true), "an incomplete transcript never autosends");
+        assert!(!voice_completion_autosends(&VoiceConfig::default(), true, false, false, true), "an incomplete transcript never autosends in live mode either");
+        // Nor does it fire a desktop reflex (it is not what was said).
+        let reflex = VoiceConfig { reflex_enabled: true, ..Default::default() };
+        assert!(voice_reflex_allowed(&reflex, false, false), "a complete transcript may fire a reflex");
+        assert!(voice_reflex_allowed(&VoiceConfig::default(), true, false), "live mode may fire a reflex");
+        assert!(!voice_reflex_allowed(&reflex, false, true), "an incomplete transcript fires no reflex");
+        assert!(!voice_reflex_allowed(&VoiceConfig::default(), true, true), "nor in live mode");
+        assert!(!voice_reflex_allowed(&VoiceConfig { reflex_enabled: false, ..Default::default() }, false, false), "reflex off and not live fires nothing");
         drop(gate);
         rt.shutdown_background();
         Ok(())
@@ -21661,6 +22746,7 @@ mod display_torture {
             audio_ms: 100,
             stt_ms: 10,
             polished: false,
+            notice: None,
         };
 
         // Live completion: transcript is already in the draft while the picker is open.
@@ -21671,17 +22757,17 @@ mod display_torture {
         live.cursor = 5;
         let (command, _) = terminal53_dispatch_voice_picker(
             &mut live,
-            "use-local sensevoice-small",
+            "setup sensevoice-small",
             &handle,
             None,
             Path::new("."),
         )?;
-        assert_eq!(command, "/voice use-local sensevoice-small");
+        assert_eq!(command, "/voice setup sensevoice-small");
         assert_eq!(live.draft, "live transcript", "live selection keeps the completed draft");
         assert_eq!(live.cursor, 5, "live selection keeps the draft cursor");
         assert_eq!(
             live.history,
-            vec!["older".to_owned(), "/voice use-local sensevoice-small".to_owned()],
+            vec!["older".to_owned(), "/voice setup sensevoice-small".to_owned()],
             "history keeps old entries and records the chosen command"
         );
         let saved = VoiceConfig::load();
@@ -21700,23 +22786,23 @@ mod display_torture {
         preview.cursor = 4;
         let (command, _) = terminal53_dispatch_voice_picker(
             &mut preview,
-            "use-external work",
+            "setup sensevoice-small",
             &handle,
             None,
             Path::new("."),
         )?;
-        assert_eq!(command, "/voice use-external work");
+        assert_eq!(command, "/voice setup sensevoice-small");
         assert_eq!(preview.draft, "preview base dictation", "preview selection keeps the completed draft");
         assert_eq!(preview.cursor, 4, "preview selection keeps the draft cursor");
         assert_eq!(
             preview.history,
-            vec!["preview-old".to_owned(), "/voice use-external work".to_owned()],
+            vec!["preview-old".to_owned(), "/voice setup sensevoice-small".to_owned()],
             "preview history keeps old entries and records the chosen command"
         );
         let saved = VoiceConfig::load();
         assert_eq!(
-            (saved.source.as_str(), saved.external_profile.as_str(), saved.model.as_str()),
-            ("external", "work", "gpt-4o-transcribe")
+            (saved.source.as_str(), saved.native_model.as_str(), saved.external_profile.as_str()),
+            ("local", "sensevoice-small", "")
         );
         rt.shutdown_background();
         Ok(())
@@ -21751,6 +22837,7 @@ mod display_torture {
                     audio_ms: 0,
                     stt_ms: 0,
                     polished: false,
+                    notice: None,
                 })
             });
             (gate, task)
@@ -21799,17 +22886,17 @@ mod display_torture {
         assert!(live.picker.is_some(), "bare /voice reopens the picker after cancellation");
         let (command, _) = terminal53_dispatch_voice_picker(
             &mut live,
-            "use-local sensevoice-small",
+            "setup sensevoice-small",
             &handle,
             None,
             Path::new("."),
         )?;
-        assert_eq!(command, "/voice use-local sensevoice-small");
+        assert_eq!(command, "/voice setup sensevoice-small");
         assert_eq!(live.draft, "kept live draft");
         assert_eq!(live.cursor, 4);
         assert_eq!(
             live.history,
-            vec!["before-cancel".to_owned(), "/voice use-local sensevoice-small".to_owned()]
+            vec!["before-cancel".to_owned(), "/voice setup sensevoice-small".to_owned()]
         );
 
         // Preview cancellation: Esc cancels pending STT, then the reopened picker selection.
@@ -21851,20 +22938,20 @@ mod display_torture {
         assert!(preview.picker.is_some());
         let (command, _) = terminal53_dispatch_voice_picker(
             &mut preview,
-            "use-external work",
+            "setup sensevoice-small",
             &handle,
             None,
             Path::new("."),
         )?;
-        assert_eq!(command, "/voice use-external work");
+        assert_eq!(command, "/voice setup sensevoice-small");
         assert_eq!(preview.draft, "kept preview draft");
         assert_eq!(preview.cursor, 5);
         assert_eq!(
             preview.history,
-            vec!["preview-before".to_owned(), "/voice use-external work".to_owned()]
+            vec!["preview-before".to_owned(), "/voice setup sensevoice-small".to_owned()]
         );
         let saved = VoiceConfig::load();
-        assert_eq!(saved.external_profile, "work");
+        assert!(saved.external_profile.is_empty() && saved.native_model == "sensevoice-small", "V3 keeps the built-in model");
         drop(gate);
         drop(gate2);
         rt.shutdown_background();

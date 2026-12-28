@@ -63,6 +63,9 @@ pub enum Cluster {
         /// Target directory (LYON_INSTALL_DIR overrides the default)
         #[arg(long, value_name = "DIR")]
         dir: Option<std::path::PathBuf>,
+        /// Do not install the built-in offline voice model (sensevoice-small + sherpa-onnx v2.0.4)
+        #[arg(long)]
+        skip_voice: bool,
     },
 }
 

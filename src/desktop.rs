@@ -430,13 +430,13 @@ pub fn classify_action_risk(action: &str, target_or_text: &str) -> RiskLevel {
         return RiskLevel::Safe;
     }
 
-    if act == "open_app"
-        && matches!(
-            target_or_text.trim().to_ascii_lowercase().as_str(),
-            "notepad" | "calculator" | "browser"
-        )
-    {
-        return RiskLevel::Safe;
+    if act == "open_app" {
+        return match benign_app(target_or_text) {
+            Some(_) => RiskLevel::Safe,
+            // Any other application, a URL or a path needs a confirmation; the opener
+            // refuses it regardless.
+            None => RiskLevel::Confirm,
+        };
     }
 
     // High-risk keywords require explicit confirmation even in auto mode
@@ -494,7 +494,7 @@ pub fn check_frame_change(raw_bytes: &[u8]) -> (u64, bool, String) {
 // 3. Cross-Platform Native Desktop Actions, Window List & Screen Observation
 // ============================================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub index: usize,
     pub process: String,
@@ -643,20 +643,8 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
         if let Ok(Some(out)) = command_output_guarded(&mut command, cancel)
             && out.status.success()
         {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.is_empty() {
-                return s
-                    .split(", ")
-                    .enumerate()
-                    .take(20)
-                    .map(|(i, title)| WindowInfo {
-                        index: i + 1,
-                        process: "app".into(),
-                        title: title.trim().to_owned(),
-                        active: i == 0,
-                    })
-                    .collect();
-            }
+            let s = String::from_utf8_lossy(&out.stdout);
+            return parse_macos_windows(&s);
         }
         Vec::new()
     }
@@ -672,27 +660,80 @@ pub(crate) fn list_windows_cancellable(cancel: &DesktopCancel) -> Vec<WindowInfo
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
-            return text
-                .lines()
-                .enumerate()
-                .take(25)
-                .filter_map(|(i, line)| {
-                    let parts: Vec<&str> = line.splitn(5, ' ').collect();
-                    let title = parts.get(4)?.trim();
-                    if title.is_empty() {
-                        return None;
-                    }
-                    Some(WindowInfo {
-                        index: i + 1,
-                        process: parts.get(2).copied().unwrap_or("x11").to_owned(),
-                        title: title.to_owned(),
-                        active: i == 0,
-                    })
-                })
-                .collect();
+            return parse_wmctrl_lp(&text);
         }
         Vec::new()
     }
+}
+
+/// The windows `wmctrl -lp` printed: `window-id desktop pid hostname title...`. The
+/// first four fields are separated by any run of spaces; the title is the rest of the
+/// line after the hostname, spaces inside included. A line without a title, or whose
+/// pid column is empty (a window of a client that reports none), names no window.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn parse_wmctrl_lp(text: &str) -> Vec<WindowInfo> {
+    text.lines()
+        .take(25)
+        .filter_map(|line| {
+            let line = line.trim_end();
+            let (pid, title) = wmctrl_fields(line)?;
+            (!title.is_empty()).then(|| WindowInfo {
+                index: 0,
+                process: pid.to_owned(),
+                title: title.to_owned(),
+                active: false,
+            })
+        })
+        .enumerate()
+        .map(|(i, mut window)| {
+            window.index = i + 1;
+            window.active = i == 0;
+            window
+        })
+        .collect()
+}
+
+/// `(pid, title)` of one `wmctrl -lp` line: the third whitespace-separated field and
+/// the text after the fourth, whatever the spacing between them.
+fn wmctrl_fields(line: &str) -> Option<(&str, &str)> {
+    let mut rest = line.trim_start();
+    for _ in 0..2 {
+        rest = rest.split_once(char::is_whitespace)?.1.trim_start();
+    }
+    let (pid, after) = rest.split_once(char::is_whitespace)?;
+    let after = after.trim_start();
+    let (_host, title) = after.split_once(char::is_whitespace)?;
+    Some((pid, title.trim()))
+}
+
+/// The windows `osascript` printed for `{name, title of front window} of every process`:
+/// the names of all the visible processes, then the title of each one's front window,
+/// two lists joined into one line with `", "`. Pair the two halves by position; an
+/// odd count means a title carried the separator, and the line is kept as one window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_windows(text: &str) -> Vec<WindowInfo> {
+    let line = text.trim();
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<&str> = line.split(", ").map(str::trim).collect();
+    let whole = [line];
+       let (names, titles): (&[&str], &[&str]) = match items.len() % 2 == 0 && items.len() >= 2 {
+        true => items.split_at(items.len() / 2),
+        false => (&whole[..], &whole[..]),
+    };
+    names
+        .iter()
+        .zip(titles)
+        .take(20)
+        .enumerate()
+        .map(|(i, (name, title))| WindowInfo {
+            index: i + 1,
+            process: (*name).to_owned(),
+            title: (*title).to_owned(),
+            active: i == 0,
+        })
+        .collect()
 }
 
 /// Captures change-gated desktop state (window list, foreground title, optional screenshot + OCR).
@@ -1233,51 +1274,72 @@ fn send_key_shortcut(name: &str, cancel: &DesktopCancel) -> Result<String> {
     }
 }
 
+/// The applications `open_app` may start without confirmation, by the exact word the
+/// caller writes; anything else, a URL or a path included, is not one of them. The one
+/// list feeds both the risk classifier and the opener so they cannot disagree.
+const BENIGN_APPS: [&str; 3] = ["notepad", "calculator", "browser"];
+
+/// The page `open_app("browser")` shows: a fixed blank page, never an address taken
+/// from the request.
+const BLANK_PAGE: &str = "about:blank";
+
+fn benign_app(target: &str) -> Option<&'static str> {
+    let wanted = target.trim().to_ascii_lowercase();
+    BENIGN_APPS.iter().copied().find(|app| *app == wanted)
+}
+
 fn open_benign_app(app: &str, cancel: &DesktopCancel) -> Result<String> {
     cancel.check()?;
+    let Some(app) = benign_app(app) else {
+        return Err(format!("不支持自动打开的应用：{app}").into());
+    };
     #[cfg(windows)]
-    {
-        let bin = match app {
-            "notepad" => "notepad.exe",
-            "calculator" => "calc.exe",
-            _ => return Err(format!("不支持自动打开的应用：{app}").into()),
-        };
-        let mut command = Command::new(bin);
-        if cancel.spawn_guarded(&mut command)?.is_none() {
-            return Err(DESKTOP_CANCELLED.into());
+    let mut command = match app {
+        "notepad" => Command::new("notepad.exe"),
+        "calculator" => Command::new("calc.exe"),
+        _ => {
+            let mut command = Command::new("rundll32");
+            command.args(["url.dll,FileProtocolHandler", BLANK_PAGE]);
+            command
         }
-        Ok(format!("已打开 {app}"))
-    }
+    };
     #[cfg(target_os = "macos")]
-    {
-        let target = match app {
-            "notepad" => "TextEdit",
-            "calculator" => "Calculator",
-            _ => return Err(format!("不支持自动打开的应用：{app}").into()),
-        };
-        let mut command = Command::new("open");
-        command.args(["-a", target]);
-        if cancel.spawn_guarded(&mut command)?.is_none() {
-            return Err(DESKTOP_CANCELLED.into());
+    let mut command = match app {
+        "notepad" => {
+            let mut command = Command::new("open");
+            command.args(["-a", "TextEdit"]);
+            command
         }
-        Ok(format!("已打开 {target}"))
-    }
+        "calculator" => {
+            let mut command = Command::new("open");
+            command.args(["-a", "Calculator"]);
+            command
+        }
+        _ => {
+            let mut command = Command::new("open");
+            command.arg(BLANK_PAGE);
+            command
+        }
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
+    let mut command = {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             return Err("当前为无图形界面 SSH 会话，无法启动桌面应用".into());
         }
-        let bin = match app {
-            "notepad" => "gedit",
-            "calculator" => "gnome-calculator",
-            _ => return Err(format!("不支持自动打开的应用：{app}").into()),
-        };
-        let mut command = Command::new(bin);
-        if cancel.spawn_guarded(&mut command)?.is_none() {
-            return Err(DESKTOP_CANCELLED.into());
+        match app {
+            "notepad" => Command::new("gedit"),
+            "calculator" => Command::new("gnome-calculator"),
+            _ => {
+                let mut command = Command::new("xdg-open");
+                command.arg(BLANK_PAGE);
+                command
+            }
         }
-        Ok(format!("已打开 {bin}"))
+    };
+    if cancel.spawn_guarded(&mut command)?.is_none() {
+        return Err(DESKTOP_CANCELLED.into());
     }
+    Ok(format!("已打开 {app}"))
 }
 
 fn focus_window_by_query(query: &str, cancel: &DesktopCancel) -> Result<String> {
@@ -1574,6 +1636,83 @@ mod tests {
         // Normal coding prompts must NOT be intercepted by reflex
         assert_eq!(match_reflex("帮我重构 src/voice.rs 并跑测试"), None);
         assert_eq!(match_reflex("查一下服务器磁盘空间"), None);
+    }
+
+    #[test]
+    fn fs_p2_g4_c03_windows_and_open_app() {
+        // wmctrl -lp: window id, desktop, pid, hostname, then the title with its own
+        // spaces. Columns are padded, so the fields must not be split on single spaces.
+        let out = "0x03000007  1 12345   host  Main.rs — Code\n0x0300000f  0 0      host  \n0x03a00002 -1 7788    host Terminal — zsh\n0x03000003  2 999     host  a  b   c\n";
+        let windows = parse_wmctrl_lp(out);
+        let seen: Vec<(&str, &str)> = windows
+            .iter()
+            .map(|w| (w.process.as_str(), w.title.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("12345", "Main.rs — Code"),
+                ("7788", "Terminal — zsh"),
+                ("999", "a  b   c"),
+            ],
+            "pid and title stay aligned; a title keeps its inner spaces; no title, no window"
+        );
+        assert_eq!(windows[0].index, 1);
+        assert!(windows[0].active && !windows[1].active);
+        assert_eq!(parse_wmctrl_lp(""), Vec::<WindowInfo>::new());
+        assert_eq!(parse_wmctrl_lp("garbage line"), Vec::<WindowInfo>::new());
+
+        // macOS: the names of every visible process, then the title of each front window.
+        let line = "Code, Terminal, Safari, main.rs — Code, lyon — v0.38, Lyon — Docs";
+        let windows = parse_macos_windows(line);
+        let seen: Vec<(&str, &str)> = windows
+            .iter()
+            .map(|w| (w.process.as_str(), w.title.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Code", "main.rs — Code"),
+                ("Terminal", "lyon — v0.38"),
+                ("Safari", "Lyon — Docs"),
+            ],
+            "the flat list is two halves, paired by position, not six titles"
+        );
+        assert!(windows[0].active);
+        // An odd count means a title carried the separator: one window, whole text.
+        assert_eq!(
+            parse_macos_windows("Code, main.rs, other — Code")
+                .iter()
+                .map(|w| w.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Code, main.rs, other — Code"]
+        );
+        assert_eq!(parse_macos_windows("  \n"), Vec::<WindowInfo>::new());
+
+        // open_app: the exact word alone is benign; anything else is confirmed and refused.
+        assert_eq!(benign_app("browser"), Some("browser"));
+        assert_eq!(benign_app("  Notepad "), Some("notepad"));
+        assert_eq!(benign_app("browser https://evil.example"), None);
+        assert_eq!(benign_app("chrome"), None);
+        assert_eq!(benign_app("calculator --eval 1+1"), None);
+        assert_eq!(classify_action_risk("open_app", "browser"), RiskLevel::Safe);
+        assert_eq!(classify_action_risk("open_app", "notepad"), RiskLevel::Safe);
+        for target in ["chrome", "browser https://evil.example", "xdg-open /etc/passwd", ""] {
+            assert_eq!(
+                classify_action_risk("open_app", target),
+                RiskLevel::Confirm,
+                "{target}"
+            );
+        }
+        // The opener refuses a non-benign target without starting anything.
+        let cancel = DesktopCancel::new();
+        let error = open_benign_app("browser https://evil.example", &cancel)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不支持自动打开"), "{error}");
+        assert!(open_benign_app("browser --new-window https://evil.example", &cancel).is_err());
+        // The blank page is fixed: no request text can reach the browser command.
+        assert_eq!(BLANK_PAGE, "about:blank");
     }
 
     #[test]

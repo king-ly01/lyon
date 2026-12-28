@@ -1224,9 +1224,9 @@ fn run() -> Result<()> {
     platform::keep_host_pipes_private()?;
     crate::i18n::set(crate::i18n::startup());
     let mut args = Args::parse();
-    if let Some(cluster::Cluster::Install { dir }) = args.cluster.as_ref() {
+    if let Some(cluster::Cluster::Install { dir, skip_voice }) = args.cluster.as_ref() {
         let dir = dir.clone().unwrap_or_else(update::default_install_dir);
-        println!("{}", update::install(&dir)?);
+        println!("{}", update::install_with_voice(&dir, *skip_voice)?);
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -1745,13 +1745,15 @@ fn fallback_vision<'a>(
 }
 
 /// The session on another model, the way `/models` switches it: the model's own effort
-/// comes along, and the `-p` job stays cancellable and under `--max-tool-calls`.
-fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> Result<Chat> {
+/// comes along, the `-p` job stays cancellable and under `--max-tool-calls`, and the
+/// tokens the earlier model already spent stay on the run's total instead of resetting.
+async fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> Result<Chat> {
     let mut settings = chat.settings.clone();
     settings.effort = model.effort;
     settings.model = model.clone();
     let mut engine = settings.engine_for(model, &chat.store)?;
     engine.max_read_calls = chat.engine.max_read_calls;
+    engine.inherit_usage(&chat.engine).await;
     let engine = match max_tool_calls {
         Some(limit) => engine.with_max_tool_calls(limit),
         None => engine,
@@ -1763,7 +1765,9 @@ fn switched(chat: &Chat, model: model::Model, max_tool_calls: Option<usize>) -> 
     })
 }
 
-/// Whether the session already holds the user's request; a `-f` file appends lines to it.
+/// Whether the session's active turn already holds the user's request; a `-f` file
+/// appends lines to it. Only the latest user message counts: an earlier turn that
+/// happened to ask the same short thing is history, not the pending request.
 fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
     let matches = |text: &str| {
         let text = if text.starts_with("<lyon-notes>\n") {
@@ -1786,16 +1790,19 @@ fn asks(messages: &[serde_json::Value], prompt: &str) -> bool {
                 })
             })
     };
-    messages.iter().any(|message| {
-        message["role"] == "user"
-            && match &message["content"] {
-                serde_json::Value::String(text) => matches(text),
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .any(|part| part["text"].as_str().is_some_and(matches)),
-                _ => false,
-            }
-    })
+    let cont = crate::t!("继续完成上一条任务");
+    let Some(active) = messages.iter().rev().find(|message| {
+        message["role"] == "user" && message["content"].as_str() != Some(cont)
+    }) else {
+        return false;
+    };
+    match &active["content"] {
+        serde_json::Value::String(text) => matches(text),
+        serde_json::Value::Array(parts) => {
+            parts.iter().any(|part| part["text"].as_str().is_some_and(matches))
+        }
+        _ => false,
+    }
 }
 
 /// The prompt for the model taking over: the failed turn already stored the user's
@@ -1915,7 +1922,7 @@ async fn ask_with_fallback(
             }
         );
         prompt = continued(&chat, &prompt).await;
-        chat = switched(&chat, next, max_tool_calls)?;
+        chat = switched(&chat, next, max_tool_calls).await?;
     }
 }
 
@@ -2942,6 +2949,77 @@ mod tests {
         options.vision = Some(primary.clone());
         assert!(fallback_vision(&primary, &chain, Some(&options), |_| panic!("unexpected cache read")).is_none());
         Ok(())
+    }
+
+    /// FS-P2-G3-C05.1: a model switch mid-run keeps the tokens the previous model
+    /// already spent; the rebuilt engine continues the run's total instead of
+    /// starting over at zero (which silently dropped the usage of the first model).
+    #[test]
+    fn fs_p2_g3_c05_1_fallback_preserves_usage() -> Result<()> {
+        let used = |completion: u64| {
+            let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":"first part"},"finish_reason":"stop"}]});
+            let usage = serde_json::json!({"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":completion,"total_tokens":11 + completion}});
+            format!("data: {delta}\r\n\r\ndata: {usage}\r\n\r\ndata: [DONE]\r\n\r\n").into_bytes()
+        };
+        let (base, requests, handle) = serve(vec![("200 OK", used(4)), ("200 OK", used(6))]);
+        let (rt, chat, root) = print_chat(&base, "usage-carry")?;
+        let before = rt.block_on(chat.engine.usage());
+        assert_eq!(before, model::Usage::default());
+        let (_, text) = rt.block_on(ask(&chat, "count tokens".into(), None, false))?;
+        assert_eq!(text, "first part");
+        let spent = rt.block_on(chat.engine.usage());
+        assert_eq!((spent.prompt, spent.completion), (11, 4), "the first model reports its usage");
+
+        // The fallback takes over the session the way `ask_with_fallback` switches it.
+        let fallback = model::Model::new(&base, None, "backup")?;
+        let switched = rt.block_on(switched(&chat, fallback, None))?;
+        assert_eq!(rt.block_on(switched.engine.usage()), spent, "usage must survive the switch");
+        assert_eq!(switched.engine.model_name(), "backup");
+        // And the next model's spend adds to it rather than replacing it.
+        let (_, text) = rt.block_on(ask(&switched, "count more".into(), None, false))?;
+        assert_eq!(text, "first part");
+        let total = rt.block_on(switched.engine.usage());
+        assert_eq!((total.prompt, total.completion), (22, 10), "{total:?}");
+
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(first.contains(r#""model":"fixture""#), "{first}");
+        assert!(second.contains(r#""model":"backup""#), "{second}");
+        assert!(second.contains(r#""stream_options":{"include_usage":true}"#), "{second}");
+        assert!(requests.try_recv().is_err(), "no third request");
+        drop((switched, chat, rt));
+        std::fs::remove_dir_all(&root)?;
+        handle.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn fs_p2_g3_c05_2_asks_ignores_historical_duplicate() {
+        use serde_json::json;
+        let user = |content: serde_json::Value| json!({"role":"user", "content":content});
+        // An earlier turn asked the same short thing; the active turn is different.
+        let history = [
+            user(json!("fix")),
+            json!({"role":"assistant","content":"done"}),
+            user(json!("now refactor the parser")),
+        ];
+        assert!(!asks(&history, "fix"), "the historical duplicate must not count");
+        assert!(asks(&history, "now refactor the parser"), "the latest prompt counts");
+        // The same with the latest request stored as content parts, in either order.
+        let parts = [
+            user(json!([{"type":"text","text":"fix"}])),
+            json!({"role":"assistant","content":"done"}),
+            user(json!([{"type":"text","text":"now refactor the parser"}])),
+        ];
+        assert!(!asks(&parts, "fix"));
+        assert!(asks(&parts, "now refactor the parser"));
+        // Only the last user message is active even when no assistant message follows it.
+        assert!(!asks(&[user(json!("a")), user(json!("b"))], "a"));
+        assert!(asks(&[user(json!("a")), user(json!("b"))], "b"));
+        // A trailing non-user message (a stored notice) does not hide the active prompt.
+        assert!(asks(&[user(json!("fix")), json!({"role":"system","content":"note"})], "fix"));
+        // No user message at all: nothing is asked.
+        assert!(!asks(&[json!({"role":"assistant","content":"fix"})], "fix"));
     }
 
     #[test]

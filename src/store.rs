@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-mod outputs;
+pub(crate) mod outputs;
 pub(crate) use outputs::redact_output;
 
 const APPLICATION_ID: i64 = 0x4c594f4e;
@@ -342,6 +342,14 @@ impl Store {
         Ok(())
     }
 
+    /// [`Self::audit`] off the async worker: the append is followed by an fsync, and a
+    /// slow disk must not hold a reactor thread (FS-P1-037). Every async caller uses this.
+    pub(crate) async fn audit_async(&self, event: Value) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.audit(&event)).await?
+    }
+
+    /// The store below `path`, for tools that pin their working directory.
     pub fn in_directory(&self, path: &Path) -> Result<Self> {
         Ok(Self {
             cwd: Arc::new(
@@ -1110,7 +1118,7 @@ fn initialize(path: &Path) -> Result<()> {
         drop(db);
         // Published under the final name only when nothing is there yet, so a store
         // another process created meanwhile is never replaced.
-        crate::platform::publish_new(&temporary, path)
+        publish_new(&temporary, path)
     })();
     let cleanup = std::fs::remove_file(&temporary);
     result?;
@@ -1119,6 +1127,84 @@ fn initialize(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `temporary` under `path`, and nothing already there is ever replaced. The first
+/// choice is `renameat2(RENAME_NOREPLACE)`; a kernel or filesystem without it answers
+/// ENOSYS or EINVAL (overlayfs, older kernels, some FUSE), and then the second name
+/// is made with `link(2)`, which refuses an existing target exactly as NOREPLACE does,
+/// followed by removing the temporary name (HM-SBX-P0-4). No path ever falls back to
+/// a plain rename.
+#[cfg(unix)]
+fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
+    match crate::platform::publish_new(temporary, path) {
+        Err(error) if rename_unsupported(&*error) => link_fallback(temporary, path),
+        other => other,
+    }
+}
+
+/// `renameat2` is not in play here, so the platform's own publication is final.
+#[cfg(not(unix))]
+fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
+    crate::platform::publish_new(temporary, path)
+}
+
+/// The name `temporary` already carries the finished content; `link(2)` gives it a
+/// second name, `path`, only when nothing has that name, and the temporary name is
+/// then dropped. An existing `path` is left exactly as it is, as NOREPLACE would.
+fn link_fallback(temporary: &Path, path: &Path) -> Result<()> {
+    match std::fs::hard_link(temporary, path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    match std::fs::remove_file(temporary) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Whether `error` is the kernel saying `renameat2(RENAME_NOREPLACE)` is not available.
+/// The boxed error may wrap the raw `rustix::Errno` or its `io::Error` form; both are read.
+#[cfg(unix)]
+fn rename_unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
+    fn unsupported(kind: i32) -> bool {
+        kind == libc::ENOSYS || kind == libc::EINVAL
+    }
+    if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        return unsupported(errno.raw_os_error());
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        if let Some(code) = io.raw_os_error() {
+            return unsupported(code);
+        }
+    }
+    // A boxed errno travels as `io::Error`'s custom payload (`From<Errno>`), which is
+    // reached through `get_ref`, not `source()`.
+    if let Some(io) = error.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io.get_ref()
+    {
+        return errno_code(&*inner).is_some_and(unsupported);
+    }
+    let mut source = error.source();
+    while let Some(inner) = source {
+        if errno_code(inner).is_some_and(unsupported) {
+            return true;
+        }
+        source = inner.source();
+    }
+    false
+}
+
+/// The OS code of `error` when it is an errno or a raw `io::Error`.
+#[cfg(unix)]
+fn errno_code(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    if let Some(errno) = error.downcast_ref::<rustix::io::Errno>() {
+        return Some(errno.raw_os_error());
+    }
+    error.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error())
 }
 
 fn require_session(db: &Connection, id: &str, cwd: &str) -> Result<()> {
@@ -1133,6 +1219,76 @@ fn require_session(db: &Connection, id: &str, cwd: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HM-SBX-P0-4: a kernel or filesystem without `renameat2(RENAME_NOREPLACE)`
+    /// (ENOSYS on old kernels, EINVAL on overlayfs and some FUSE) still publishes a
+    /// store safely: the second name is made with `link(2)`, an existing target is
+    /// never replaced, and no path is ever a plain rename.
+    #[test]
+    fn hm_sbx_p0_4_store_rename_fallback() {
+        // The two errnos that mean "renameat2 is not available here" are recognised
+        // however the error is boxed; everything else is a real failure.
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::NOSYS, rustix::io::Errno::INVAL] {
+            let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(errno);
+            assert!(rename_unsupported(&*boxed), "{errno:?}");
+            // A wrapper around the raw errno is read through its source chain.
+            let wrapped: Box<dyn std::error::Error + Send + Sync> =
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, boxed));
+            assert!(rename_unsupported(&*wrapped), "{errno:?}");
+            // An `io::Error` carrying the raw code (what the libc backend produces) too.
+            let raw: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::from_raw_os_error(errno.raw_os_error()));
+            assert!(rename_unsupported(&*raw), "{errno:?}");
+        }
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::EXIST, rustix::io::Errno::PERM, rustix::io::Errno::NOENT] {
+            let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(errno);
+            assert!(!rename_unsupported(&*boxed), "{errno:?}");
+        }
+        #[cfg(unix)]
+        {
+            let plain: Box<dyn std::error::Error + Send + Sync> = "not an errno".into();
+            assert!(!rename_unsupported(&*plain));
+        }
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-p0-4-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = dir.join("pinned.json.tmp");
+        let path = dir.join("pinned.json");
+        std::fs::write(&temporary, b"{\"new\":1}").unwrap();
+        link_fallback(&temporary, &path).unwrap();
+        assert!(!temporary.exists(), "the temporary name is dropped");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+
+        // A target another process created meanwhile is kept byte for byte.
+        std::fs::write(&temporary, b"{\"new\":2}").unwrap();
+        link_fallback(&temporary, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+        assert!(!temporary.exists());
+
+        // The full publication path agrees with NOREPLACE on this filesystem too.
+        std::fs::write(&temporary, b"{\"new\":3}").unwrap();
+        publish_new(&temporary, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\":1}");
+        let fresh = dir.join("fresh.json");
+        std::fs::remove_file(&temporary).unwrap();
+        publish_new(&temporary, &fresh).unwrap_err();
+        assert!(!fresh.exists(), "a missing temporary publishes nothing");
+        std::fs::write(&temporary, b"{\"fresh\":true}").unwrap();
+        publish_new(&temporary, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"{\"fresh\":true}");
+        // A successful NOREPLACE rename consumes the temporary name; the non-Unix
+        // link publication leaves it for the caller's cleanup.
+        #[cfg(unix)]
+        assert!(!temporary.exists(), "a first publication consumes the temporary name");
+        let _ = std::fs::remove_file(&temporary);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use serde_json::json;
     use std::path::PathBuf;
 

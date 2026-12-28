@@ -1,12 +1,14 @@
 use super::*;
+use crate::store::outputs::{KEEP_BYTES, KEEP_LINES, PAGE_BYTES, PAGE_DEFAULT, PAGE_LINES};
 
 pub(super) fn read_output_definition() -> Value {
     json!({"type":"function","function":{"name":"read_tool_output",
-                    "description":"Read numbered lines from a spilled output in this session.",
+                    "description":format!("Read numbered lines (N: content) from a spilled tool output in this session. offset_line is 1-based (default 1); limit_lines defaults to {PAGE_DEFAULT} with an effective maximum of {PAGE_LINES} lines per call (values above {PAGE_LINES} are clamped to {PAGE_LINES}, not rejected). Each call returns at most {} KiB including the bracketed footer line, which says whether more lines follow and gives the next cursor. A line longer than the page budget is cut at the limit and the footer names offset_byte to continue inside it; later lines never are.", PAGE_BYTES / 1024),
                     "parameters":{"type":"object","properties":{
                         "output_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
                         "offset_line":{"type":"integer","minimum":1,"default":1},
-                        "limit_lines":{"type":"integer","minimum":1,"maximum":200,"default":80}},
+                        "limit_lines":{"type":"integer","minimum":1,"default":PAGE_DEFAULT,"description":format!("Lines to return; values above {PAGE_LINES} are clamped to {PAGE_LINES}.")},
+                        "offset_byte":{"type":"integer","minimum":0,"default":0,"description":"Optional 0-based UTF-8 byte offset within offset_line to continue a line clipped at the 16 KiB page limit."}},
                         "required":["output_id"],"additionalProperties":false}}})
 }
 
@@ -61,7 +63,7 @@ pub(super) fn summarize_result(store: &Store, session: &str, name: &str, raw: &s
             "\n"
         };
         let text = format!("{stdout}{sep}{stderr}");
-        if text.len() > 16384 || text.lines().count() > 200 {
+        if text.len() > KEEP_BYTES || text.lines().count() > KEEP_LINES {
             let totals = value["capture_bytes"]
                 .as_u64()
                 .zip(value["capture_lines"].as_u64());
@@ -71,13 +73,18 @@ pub(super) fn summarize_result(store: &Store, session: &str, name: &str, raw: &s
         return raw.to_owned();
     }
     let mut summary = store.summarize_output(session, raw);
-    if name == "read_file" && raw.len() > 16384 && raw.lines().count() == 1 {
+    if name == "read_file" && raw.len() > KEEP_BYTES && raw.lines().count() == 1 {
+        // The JSON line naming the copy stays the last line: the tail preview goes before it.
+        let (body, meta) = match summary.lines().collect::<Vec<_>>().split_last() {
+            Some((last, head)) => (head.join("\n"), *last),
+            None => (String::new(), ""),
+        };
         let line = crate::store::redact_output(raw);
-        if let Some(first) = summary.strip_prefix("L1: ") {
-            summary = first.to_owned();
-        }
-        summary.push('\n');
-        summary.push_str(&line[line.ceil_char_boundary(line.len().saturating_sub(512))..]);
+        let body = body.strip_prefix("L1: ").unwrap_or(&body);
+        summary = format!(
+            "{body}\n{}\n{meta}",
+            &line[line.ceil_char_boundary(line.len().saturating_sub(512))..]
+        );
     }
     summary
 }

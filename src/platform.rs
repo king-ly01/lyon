@@ -599,9 +599,8 @@ impl Dir {
     pub fn child(&self, name: &str) -> Result<Self> {
         #[cfg(unix)]
         {
-            Ok(Self {
-                file: File::from(openat(&self.file, name, dir_flags(), Mode::empty())?),
-            })
+            let file = open_entry(&self.file, name.as_ref(), dir_flags())?;
+            Ok(Self { file: File::from(file) })
         }
         #[cfg(windows)]
         {
@@ -609,6 +608,16 @@ impl Dir {
             open_checked(&path, true)?;
             Ok(Self { path })
         }
+    }
+
+    /// [`Self::child`] for a name exactly as the directory spells it (one that is not
+    /// UTF-8, for one), without the `%XX` fallback.
+    #[cfg(unix)]
+    pub fn child_os(&self, name: &OsStr) -> Result<Self> {
+        checked_name(name)?;
+        Ok(Self {
+            file: File::from(openat(&self.file, name, dir_flags(), Mode::empty())?),
+        })
     }
 
     /// [`Self::child`], creating the directory when it is missing, readable by everyone
@@ -663,10 +672,10 @@ impl Dir {
     pub fn open_file(&self, name: impl AsRef<OsStr>) -> Result<Option<(File, Permissions)>> {
         #[cfg(unix)]
         {
-            let file = match openat(&self.file, name.as_ref(), file_flags(), Mode::empty()) {
-                Ok(fd) => File::from(fd),
-                Err(Errno::NOENT) => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let file = match open_entry(&self.file, name.as_ref(), file_flags()) {
+                Ok(file) => File::from(file),
+                Err(error) if missing(error.as_ref()) => return Ok(None),
+                Err(error) => return Err(error),
             };
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.nlink() != 1 {
@@ -696,8 +705,7 @@ impl Dir {
     pub fn open_plain(&self, name: impl AsRef<OsStr>) -> Option<File> {
         #[cfg(unix)]
         {
-            let file =
-                File::from(openat(&self.file, name.as_ref(), file_flags(), Mode::empty()).ok()?);
+            let file = File::from(open_entry(&self.file, name.as_ref(), file_flags()).ok()?);
             file.metadata()
                 .ok()
                 .filter(|meta| meta.is_file())
@@ -705,6 +713,7 @@ impl Dir {
         }
         #[cfg(windows)]
         {
+            if checked_name(name.as_ref()).is_err() { return None; }
             let file = open_checked(&self.below(name).ok()?, false).ok()?;
             file.metadata()
                 .ok()
@@ -1580,6 +1589,16 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
+}
+
+/// The device that swallows what is written to it: `NUL` on Windows, `/dev/null`
+/// elsewhere. A command line that spells `/dev/null` on Windows names a file instead.
+pub fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
 }
 
 /// The user's home directory.
@@ -2667,6 +2686,143 @@ pub fn terminate()
     }
 }
 
+/// A file name as a tool may show it: valid UTF-8 as is (with `%` itself spelled
+/// `%25`), and every byte of a broken sequence as `%XX`, so a name that is not UTF-8
+/// is still listed, and spelled so that a tool path can name it again.
+#[cfg(unix)]
+pub fn printable_name(name: &OsStr) -> String {
+    if let Some(text) = name.to_str() {
+        return text.replace('%', "%25");
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let mut shown = String::new();
+    let mut rest = name.as_bytes();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                shown.push_str(&text.replace('%', "%25"));
+                break;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                shown.push_str(&std::str::from_utf8(valid).unwrap_or("").replace('%', "%25"));
+                let bad = error.error_len().unwrap_or(after.len());
+                for byte in &after[..bad] {
+                    shown.push_str(&format!("%{byte:02X}"));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+    shown
+}
+
+/// A file name as a tool may show it: valid UTF-8 as is (with `%` itself spelled
+/// `%25`). Windows names are UTF-16 and always render losslessly or near enough;
+/// there is no byte-level fallback to spell.
+#[cfg(not(unix))]
+pub fn printable_name(name: &OsStr) -> String {
+    name.to_string_lossy().replace('%', "%25")
+}
+
+/// The one name a tool path may resolve to below a directory: never empty, `.`,
+/// `..`, a separator or a NUL, so a percent-decoded component can never escape the
+/// directory it was meant to stay in. `openat` would refuse a slash itself, but only
+/// after the literal lookup failed and with a confusing error; `.` and `..` it
+/// happily follows.
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_name(name: &std::ffi::OsStr) -> Result<&std::ffi::OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = name.as_bytes();
+        if bytes.is_empty()
+            || bytes == b"."
+            || bytes == b".."
+            || bytes.iter().any(|&b| b == b'/' || b == b'\0')
+        {
+            return Err("path must name an entry directly below the directory".into());
+        }
+    }
+    #[cfg(windows)]
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.encode_wide().any(|unit| {
+            matches!(unit, 0 | b'/' as u16 | b'\\' as u16) || unit < 0x20
+        })
+    {
+        return Err("path must name an entry directly below the directory".into());
+    }
+    Ok(name)
+}
+
+/// Opens the entry `name` below `dir`: as spelled first, then with every `%XX`
+/// turned back into its byte, and only when that decoded name is still exactly
+/// one ordinary entry below `dir`. `.` is kept for [`Dir::reopen`], which names the
+/// directory itself; anything else that is not one ordinary name is refused before
+/// the kernel sees it.
+#[cfg(unix)]
+fn open_entry(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    flags: OFlags,
+) -> Result<rustix::fd::OwnedFd> {
+    if name != "." {
+        checked_name(name)?;
+    }
+    match openat(dir, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) => openat(
+            dir,
+            checked_name(&resolve_name(name))?,
+            flags,
+            Mode::empty(),
+        ),
+        result => result,
+    }
+    .map_err(Into::into)
+}
+
+/// The name a tool path spells: that name with every `%XX` turned back into its
+/// byte. Used only as a fallback after the literal name is missing, so a file really
+/// named `a%20b` keeps opening as such.
+#[cfg(unix)]
+pub fn resolve_name(name: &OsStr) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let Some(name) = name.to_str() else {
+        return name.to_owned();
+    };
+    let mut bytes = Vec::with_capacity(name.len());
+    let mut rest = name.as_bytes();
+    while let Some(at) = rest.iter().position(|&b| b == b'%') {
+        bytes.extend_from_slice(&rest[..at]);
+        let hex = rest
+            .get(at + 1..at + 3)
+            .filter(|h| h.iter().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(byte) => {
+                bytes.push(byte);
+                rest = &rest[at + 3..];
+            }
+            None => {
+                bytes.push(b'%');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    bytes.extend_from_slice(rest);
+    OsString::from_vec(bytes)
+}
+
+/// A name a tool path spells with `%XX`: Windows names are UTF-16, so only `%25`
+/// ever has to be undone.
+#[cfg(windows)]
+pub fn resolve_name(name: &OsStr) -> OsString {
+    name.to_string_lossy().replace("%25", "%").into()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2708,6 +2864,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// LNX-P2-4: the `%XX` fallback is only ever a name, never a path. A decoded
+    /// separator, `..`, NUL, or an empty decode is refused before `openat` sees it,
+    /// so nothing outside the directory is reachable through a spelled component.
+    #[test]
+    fn lnx_p2_4_decoded_component_cannot_escape_the_directory() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let scratch = Scratch::new();
+        let outside = scratch.0.join("outside");
+        let workspace = scratch.0.join("workspace");
+        std::fs::create_dir_all(outside.join("secret")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+        std::fs::write(outside.join("secret").join("file.txt"), "top secret").unwrap();
+        std::fs::write(workspace.join("inside.txt"), "hello").unwrap();
+        let dir = Dir::open_absolute(&workspace).unwrap();
+
+        // The codec alone: every one of these decodes to something that is not
+        // a single ordinary name.
+        for spelled in ["..%2foutside%2fsecret.txt", "..", ".", "a%2fb", "a%00b", "%2e%2e", "%2fetc%2fpasswd"] {
+            let decoded = resolve_name(OsStr::new(spelled));
+            assert!(
+                checked_name(&decoded).is_err(),
+                "{spelled:?} decodes to {:?} and must be refused",
+                decoded.as_bytes()
+            );
+        }
+        assert!(checked_name(OsStr::new("a%2eb")).is_ok(), "a dot inside a name is still a name");
+        assert!(checked_name(&resolve_name(OsStr::new("a%2eb"))).is_ok());
+        assert!(checked_name(&resolve_name(OsStr::new("%2e%2efoo"))).is_ok(), "..foo is a name, not a parent");
+
+        // Through the real opens: a slash in the decoded name used to reach the
+        // sibling directory, and a literal `..` opened the directory holding the
+        // workspace; now both are refused before `openat`, and never as "missing",
+        // which would read as a clean empty result to a caller.
+        for spelled in ["..%2foutside%2fsecret.txt", "..%2foutside%2fsecret%2ffile.txt", "..", ""] {
+            let error = dir
+                .open_file(spelled)
+                .err()
+                .unwrap_or_else(|| panic!("{spelled:?} opened something"));
+            assert_eq!(refusal(error.as_ref()), None, "{spelled:?} is refused as a bad name, not a missing file");
+            assert!(dir.child(spelled).is_err(), "{spelled:?} must not open as a directory");
+            assert!(dir.open_plain(spelled).is_none(), "{spelled:?} must not open plainly");
+        }
+        // `.` still names the directory itself, which is how `reopen` works.
+        assert!(dir.reopen().is_ok());
+        assert!(dir.child(".").is_ok());
+        // `.` still names the directory itself, which is how `reopen` works.
+        assert!(dir.reopen().is_ok());
+        // A NUL byte is refused too, where `openat` would have cut the name short.
+        assert!(dir.open_file("inside.txt%00.txt").is_err());
+        assert!(dir.open_plain("inside.txt%00.txt").is_none());
+        let (mut file, _) = dir.open_file("inside.txt").unwrap().unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        assert_eq!(text, "hello");
+        std::fs::write(workspace.join("a%2eb"), "literal").unwrap();
+        assert!(dir.open_file("a%252eb").unwrap().is_some(), "the literal name a%2eb opens as itself");
     }
 
     fn no_parent_vars() -> ParentVars {

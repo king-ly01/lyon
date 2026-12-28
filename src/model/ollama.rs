@@ -129,6 +129,8 @@ pub(super) struct State<'a> {
     calls: BTreeMap<usize, Value>,
     usage: wire::Counters<2>,
     done: bool,
+    /// The model stopped at its output limit; the text it produced is kept.
+    cut: bool,
     secrets: &'a Secrets,
 }
 
@@ -140,6 +142,7 @@ impl<'a> State<'a> {
             calls: BTreeMap::new(),
             usage: Default::default(),
             done: false,
+            cut: false,
             secrets,
         }
     }
@@ -168,6 +171,10 @@ impl<'a> State<'a> {
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             match value.get("done_reason").and_then(Value::as_str) {
                 None | Some("stop") | Some("tool_calls") => self.done = true,
+                Some("length") if !self.out.content.trim().is_empty() => {
+                    self.cut = true;
+                    self.done = true;
+                }
                 Some(_) => {
                     let code = wire::error_code(value, &["/done_reason"]).unwrap_or_default();
                     return Err(format!("model response incomplete or rejected ({code})").into());
@@ -230,6 +237,7 @@ impl<'a> State<'a> {
         self.out.end_thought(tx).await?;
         self.out.flush(tx).await?;
         let mut message = json!({"role": "assistant", "content": self.out.content});
+        if self.cut { message["lyon_truncated"] = Value::Bool(true); }
         if !calls.is_empty() { message["tool_calls"] = Value::Array(calls); }
         self.secrets.reject(&message)?;
         self.out.emitted = true;
@@ -472,10 +480,9 @@ mod tests {
                 )
                 .await
         });
-        assert_eq!(
-            length.unwrap_err().to_string(),
-            "model response incomplete or rejected (length)"
-        );
+        let cut = length.expect("MODEL-09 keeps truncated reply").expect("final reply");
+        assert_eq!(cut.message["content"], "x");
+        assert_eq!(cut.message["lyon_truncated"], true);
         let error = runtime().block_on(async {
             let mut state = State::new(&secrets, Ids::new(Api::Ollama, &[]), None, Instant::now());
             state

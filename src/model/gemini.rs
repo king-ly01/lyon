@@ -247,6 +247,19 @@ fn schema_error() -> Failure {
     "invalid tool schema".into()
 }
 
+/// `(min: 1, max: 6, default: 80)` for the numeric bounds and default a node carries,
+/// in that order; `None` when it has none.
+fn constraint_note(object: &Map<String, Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    for (key, label) in [("minimum", "min"), ("maximum", "max"), ("default", "default")] {
+        if let Some(value) = object.get(key).filter(|v| !v.is_null() && !v.is_object()) {
+            let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            parts.push(format!("{label}: {text}"));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("({})", parts.join(", ")))
+}
+
 impl<'a> Expander<'a> {
     /// Resolves `#/definitions/…` and `#/$defs/…` with JSON Pointer unescaping;
     /// anything else, including a cyclic chain, is refused.
@@ -339,6 +352,16 @@ impl<'a> Expander<'a> {
         if let Some(description) = object.get("description").and_then(Value::as_str) {
             out.insert("description".to_owned(), json!(description));
         }
+        // Gemini takes no bounds or defaults: they are kept where the model still reads
+        // them, at the end of the description, once.
+        if let Some(note) = constraint_note(object) {
+            let description = match out.get("description").and_then(Value::as_str) {
+                Some(text) if text.contains(&note) => text.to_owned(),
+                Some(text) => format!("{text} {note}"),
+                None => note,
+            };
+            out.insert("description".to_owned(), json!(description));
+        }
         if let Some(list) = object.get("enum").and_then(Value::as_array)
             && !list.is_empty()
             && list.iter().all(|item| item.is_string())
@@ -410,6 +433,8 @@ pub(super) struct State<'a> {
     allocated: Vec<String>,
     usage: wire::Counters<5>,
     stopped: bool,
+    /// The candidate stopped at its output limit; the text it produced is kept.
+    cut: bool,
     secrets: &'a Secrets,
 }
 
@@ -424,6 +449,7 @@ impl<'a> State<'a> {
             allocated: Vec::new(),
             usage: Default::default(),
             stopped: false,
+            cut: false,
             secrets,
         }
     }
@@ -449,6 +475,7 @@ impl<'a> State<'a> {
         self.out.flush(tx).await?;
         // The reply is the engine's canonical assistant turn whatever the wire calls it.
         let mut message = json!({"role": "assistant", "content": self.text});
+        if self.cut { message["lyon_truncated"] = Value::Bool(true); }
         if !self.calls.is_empty() { message["tool_calls"] = Value::Array(self.calls.clone()); }
         self.secrets.reject(&message)?;
         self.out.emitted = true;
@@ -486,8 +513,12 @@ impl<'a> State<'a> {
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             if self.stopped { return Err("data after model stream end".into()); }
             if reason != "STOP" {
-                let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
-                return Err(format!("model response stopped ({code})").into());
+                if reason == "MAX_TOKENS" && !self.text.trim().is_empty() {
+                    self.cut = true;
+                } else {
+                    let code = wire::error_code(&json!({"code": reason}), &["/code"]).unwrap_or_else(|| "UNKNOWN".to_owned());
+                    return Err(format!("model response stopped ({code})").into());
+                }
             }
             self.stopped = true;
         }
@@ -706,6 +737,52 @@ mod tests {
             bad(json!({"type": "object", "properties": {"d": {"type": "datetime"}}})),
             "invalid tool schema"
         );
+    }
+
+    #[test]
+    fn r64_stripped_bounds_and_defaults_survive_in_the_description() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "limit_lines": {"type": "integer", "minimum": 1, "default": 80},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5,
+                                "description": "How many results to return."},
+                "flag": {"type": "boolean"},
+                "mode": {"type": "string", "enum": ["r", "w"], "default": "r"},
+                "repeated": {"type": "integer", "minimum": 2, "maximum": 9, "default": 3,
+                             "description": "Range (min: 2, max: 9, default: 3) of allowed values."},
+                "text": {"type": "string", "default": {"$ref": "#/definitions/x"}},
+                "path": {"type": "string", "minLength": 1},
+            },
+            "definitions": {"x": {"type": "object"}},
+            "additionalProperties": false
+        });
+        let out = sanitize_schema(&schema).unwrap();
+        let props = &out["properties"];
+        assert_eq!(
+            props["limit_lines"],
+            json!({"type": "INTEGER", "description": "(min: 1, default: 80)"})
+        );
+        assert_eq!(
+            props["max_results"]["description"],
+            "How many results to return. (min: 1, max: 10, default: 5)"
+        );
+        for key in ["minimum", "maximum", "default"] {
+            assert!(props["max_results"].get(key).is_none(), "{key}");
+        }
+        assert_eq!(props["flag"], json!({"type": "BOOLEAN"}), "no bounds, no note");
+        assert_eq!(
+            props["mode"],
+            json!({"type": "STRING", "enum": ["r", "w"], "description": "(default: r)"})
+        );
+        // An already-mentioned constraint is not repeated.
+        assert_eq!(
+            props["repeated"]["description"],
+            "Range (min: 2, max: 9, default: 3) of allowed values."
+        );
+        // A structured default is not a value a model could read as a bound.
+        assert!(props["text"].get("description").is_none());
+        assert!(props["path"].get("description").is_none(), "minLength is not a kept bound");
     }
 
     #[test]

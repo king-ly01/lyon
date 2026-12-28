@@ -277,6 +277,18 @@ impl Tools {
             ..Self::new(root, true, shell)?
         })
     }
+    /// A verifier-style child: read plus a permitted shell, never write, web or MCP.
+    /// The engine only builds this once the parent approved the child's shell, so the
+    /// session's own `--allow-shell` flag must not silently take it away again.
+    pub(crate) fn with_read_and_shell(&self) -> Self {
+        Self {
+            linked_agent: true,
+            write: false,
+            shell: true,
+            web: false,
+            ..self.clone()
+        }
+    }
     pub(crate) fn authorized(&self) -> Self {
         Self {
             write: true,
@@ -398,9 +410,11 @@ impl Tools {
     pub(crate) fn root_entries(&self) -> std::io::Result<Vec<(String, bool)>> {
         let mut entries = Vec::new();
         for name in self.root.entry_names()? {
-            let name = name.to_string_lossy().into_owned();
-            let is_dir = self.root.child(&name).is_ok();
-            entries.push((name, is_dir));
+            #[cfg(unix)]
+            let is_dir = self.root.child_os(&name).is_ok();
+            #[cfg(windows)]
+            let is_dir = self.root.child(&name.to_string_lossy()).is_ok();
+            entries.push((platform::printable_name(&name), is_dir));
         }
         Ok(entries)
     }
@@ -408,6 +422,13 @@ impl Tools {
     pub fn with_sandbox(mut self, policy: SandboxPolicy) -> Self {
         self.sandbox = policy;
         self
+    }
+
+    /// The policy every shell built by this `Tools` runs under, including a one-shot
+    /// unsandboxed grant. A caller that starts a process from it must confine the
+    /// process to this policy and never to one recomputed from the session.
+    pub(crate) fn sandbox(&self) -> SandboxPolicy {
+        self.sandbox
     }
 
     pub fn with_web(mut self, web: bool) -> Self {
@@ -475,7 +496,7 @@ impl Tools {
             specs.push((
                 "web_fetch",
                 "Fetch a public HTTPS page and return its visible text; HTML is stripped to text. Intranet, loopback, private and link-local addresses are refused. Optional max_chars from 1000 to 32768 (default 8000).",
-                json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768}}),
+                json!({"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32768,"default":WEB_DEFAULT_CHARS}}),
                 json!(["url"]),
             ));
             specs.push((
@@ -493,7 +514,7 @@ impl Tools {
             ));
         }
         if self.write {
-            specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space.",json!({"patch":{"type":"string"}}),json!(["patch"])));
+            specs.push(("apply_patch", "Apply a workspace patch enclosed in *** Begin Patch and *** End Patch. Use *** Add File:, *** Update File: with @@ hunks, or *** Delete File: and relative paths. Prefix lines with +, - or space. Each resulting file is limited to 1 MiB.",json!({"patch":{"type":"string"}}),json!(["patch"])));
             specs.push(("office_create", "Write native Office: docx title, sections [{type: heading|paragraph|callout,text,level?},{type:bullets,items},{type:table,headers,rows}]; xlsx sheets [{name,rows}] (strings starting with = are formulas); pptx slides [{title,subtitle?,bullets?,table?:{headers,rows},notes?}].",
                 json!({"path":{"type":"string"},"format":{"type":"string","enum":["docx","xlsx","pptx"]},"title":{"type":"string"},"sections":{"type":"array","items":{"type":"object"}},"sheets":{"type":"array","items":{"type":"object"}},"slides":{"type":"array","items":{"type":"object"}}}),json!(["path","format"])));
             specs.push((
@@ -504,7 +525,7 @@ impl Tools {
             ));
             specs.push((
                 "edit_file",
-                "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept.",
+                "Replace text in an existing UTF-8 file within the root. Give either target and replacement, or edits, an array of {target, replacement} objects. Targets are matched exactly, applied in order, and each must occur exactly once; nothing is written unless every edit succeeds. A target that is unique once whitespace is normalized is applied anyway and the result says so; otherwise the error quotes the closest passages with line numbers and what differs. Optional start_line/end_line (1-based, inclusive; end_line defaults to start_line) replace those whole lines with replacement instead of searching, so target may be left out; with target, the range must hold exactly that text. A line range cannot be combined with edits. Permissions are kept. The resulting file is limited to 1 MiB.",
                 json!({"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"replacement":{"type":"string"}},"required":["target","replacement"],"additionalProperties":false}},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 json!(["path"]),
             ));
@@ -882,8 +903,16 @@ impl Tools {
                 let (before, mode) = match dir.open_file(&name)? {
                     Some((file, mode)) => {
                         let (bytes, over) = read_up_to(&file, WRITE_LIMIT)?;
-                        let before = if over { None } else { Some(bytes) };
-                        (before, Some(mode))
+                        // An existing file too large to capture cannot be undone: refusing
+                        // keeps it, where overwriting with no preimage would make undo delete it.
+                        if over {
+                            return Err(format!(
+                                "refusing to overwrite existing file larger than {} MiB without undo preimage",
+                                WRITE_LIMIT / (1024 * 1024)
+                            )
+                            .into());
+                        }
+                        (Some(bytes), Some(mode))
                     }
                     None => (None, None),
                 };
@@ -925,6 +954,9 @@ impl Tools {
                 let mut names = Vec::new();
                 let mut bytes = 2;
                 for name in dir.entry_names()? {
+                    #[cfg(unix)]
+                    let name = platform::printable_name(&name);
+                    #[cfg(windows)]
                     let name = name.to_string_lossy().into_owned();
                     bytes += serde_json::to_string(&name)?.len() + 1;
                     if bytes > OUTPUT_LIMIT {
@@ -1076,7 +1108,10 @@ impl Tools {
                                 bom,
                                 span.start == 0,
                             );
-                            content.replace_range(span, replacement);
+                            // A CRLF file keeps its line endings: the replacement's newlines
+                            // are the file's, as the tolerant and line-range paths already do.
+                            let replacement = with_file_newlines(&content, replacement);
+                            content.replace_range(span, &replacement);
                         }
                         None => match literal_tolerant {
                             Some((start, end, adjusted)) => {
@@ -1430,12 +1465,21 @@ impl Tools {
     async fn run_shell(&self, command: &str, timeout: Duration) -> crate::Result<String> {
         let limit = if self.spill_capture { SPILL_LIMIT + 1 } else { OUTPUT_LIMIT };
         #[cfg(unix)]
-        if self.sandbox == SandboxPolicy::Off && shell_pool::eligible(command) {
+        if self.pools_shell() && shell_pool::eligible(command) {
             let (out, err, code) = tokio::time::timeout(timeout, shell_pool::run(self, command, limit))
                 .await.map_err(|_| ShellTimeout)??;
             return self.shell_result(limit, out, err, Some(code));
         }
         self.run_cold_shell(command, timeout, limit).await
+    }
+
+    /// Whether a command may run in the warm shell pool. A delegated child's shell runs
+    /// unsandboxed but is followed by the per-command descendant cleanup of the cold path
+    /// (`run_cold_shell`), and a pooled worker outlives the command, so it must never
+    /// serve one: the child's background processes would escape that cleanup.
+    #[cfg(unix)]
+    fn pools_shell(&self) -> bool {
+        !self.linked_agent && self.sandbox == SandboxPolicy::Off
     }
 
     async fn run_cold_shell(&self, command: &str, timeout: Duration, limit: usize) -> crate::Result<String> {
@@ -1524,7 +1568,9 @@ impl Tools {
             };
             tokio::try_join!(pipes.0, pipes.1, wait)?
         };
-        if status.success() {
+        if status.success() && !self.linked_agent {
+            // Interactive use lets detached GUI apps outlive the command. A delegated worker
+            // is short-lived itself: its guard stays armed so no descendant outlives it.
             group.disarm()?;
         }
         self.shell_result(limit, stdout, stderr, status.code())
@@ -3337,6 +3383,87 @@ mod tests {
     async fn call(tools: &Tools, name: &str, args: Value) -> crate::Result<String> {
         tools.call(name, &args.to_string()).await
     }
+
+    #[tokio::test]
+    async fn lnx_p2_4_non_utf8_osstr_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        // A name that is not UTF-8 is listed percent-encoded, and that spelling
+        // opens the same file; a literal `%` in a real name is still spelled apart.
+        let root = Root::new();
+        let bad = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        std::fs::write(root.0.join(bad), "hi").unwrap();
+        std::fs::write(root.0.join("a%20b.txt"), "literal").unwrap();
+        std::fs::create_dir(root.0.join("d%FF")).unwrap();
+        let tools = root.tools(false, false);
+        let listed = call(&tools, "list_dir", json!({ "path": "." })).await.unwrap();
+        assert!(listed.contains("bad%FF.txt"), "{listed}");
+        assert!(listed.contains("a%2520b.txt"), "{listed}");
+        let read = call(&tools, "read_file", json!({ "path": "bad%FF.txt" })).await.unwrap();
+        assert!(read.contains("hi"), "{read}");
+        let read = call(&tools, "read_file", json!({ "path": "a%2520b.txt" })).await.unwrap();
+        assert!(read.contains("literal"), "{read}");
+        let mut entries = tools.root_entries().unwrap();
+        entries.sort();
+        assert_eq!(entries, [("a%2520b.txt".to_string(), false), ("bad%FF.txt".to_string(), false), ("d%25FF".to_string(), true)]);
+        // The literal directory named `d%FF` opens as itself, never as a `d\xff` directory.
+        let listed = call(&tools, "list_dir", json!({ "path": "d%25FF" })).await.unwrap();
+        assert_eq!(listed, "[]", "{listed}");
+        // The pure name codec is exercised on its own as well.
+        assert_eq!(platform::printable_name(bad), "bad%FF.txt");
+        assert_eq!(platform::printable_name(std::ffi::OsStr::new("plain.txt")), "plain.txt");
+        assert_eq!(platform::printable_name(std::ffi::OsStr::new("100%")), "100%25");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("bad%FF.txt")).as_bytes(), b"bad\xff.txt");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("100%25")).as_bytes(), b"100%");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("a%zz")).as_bytes(), b"a%zz");
+        assert_eq!(platform::resolve_name(std::ffi::OsStr::new("a%2")).as_bytes(), b"a%2");
+    }
+
+    /// LNX-P2-4: through the real tools, a path component whose `%XX` spelling decodes
+    /// to a separator, a parent, or a NUL is refused, and never reaches the directory
+    /// that holds the workspace.
+    #[tokio::test]
+    async fn lnx_p2_4_decoded_separators_and_parents_cannot_escape() {
+        let root = Root::new();
+        let outside = root.0.with_file_name(format!(
+            "lyon-tools-outside-{}-{}",
+            std::process::id(),
+            platform::serial()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(outside.clone());
+        std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+        std::fs::write(root.0.join("inside.txt"), "hello").unwrap();
+        let tools = root.tools(true, false);
+        let secret = outside.file_name().unwrap().to_string_lossy().into_owned();
+
+        for path in [
+            "..%2fsecret.txt".to_owned(),
+            format!("..%2f{secret}%2fsecret.txt"),
+            "..%2Fsecret.txt".to_owned(),
+            "%2e%2e%2fsecret.txt".to_owned(),
+            "..%2f".to_owned(),
+            "%2e%2e".to_owned(),
+            "inside.txt%00.txt".to_owned(),
+            "inside.txt%00".to_owned(),
+        ] {
+            let read = call(&tools, "read_file", json!({ "path": path })).await;
+            let err = read.err().unwrap_or_else(|| panic!("read of {path:?} succeeded"));
+            assert!(!err.to_string().contains("top secret"), "{path:?}: {err}");
+            let written = call(&tools, "write_file", json!({ "path": path, "content": "x" })).await;
+            assert!(written.is_err(), "write of {path:?} succeeded");
+            assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "top secret");
+            assert!(!outside.join("x").exists() && !outside.join("inside.txt%00.txt").exists());
+        }
+        // A plain read still works.
+        let read = call(&tools, "read_file", json!({ "path": "inside.txt" })).await.unwrap();
+        assert!(read.contains("hello"), "{read}");
+    }
     fn names(tools: &Tools) -> Vec<String> {
         tools
             .definitions()
@@ -4402,6 +4529,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fs_p2_g4_c01_1_edit_crlf_and_ambiguity() {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let path = root.0.join("crlf.rs");
+        let read = || std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"fn a() {\r\n    b();\r\n}\r\n").unwrap();
+        // Exact match: a multi-line replacement keeps CRLF, never a bare LF.
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    b();","replacement":"    b();\n    c();"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    c();\r\n}\r\n");
+        // A target spanning a line ending is found through its own CRLF spelling...
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    c();\r\n}","replacement":"    c();\r\n    d();\r\n}"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    c();\r\n    d();\r\n}\r\n");
+        // ...and through the LF spelling the model usually sends (tolerant path).
+        call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"    b();\n    c();","replacement":"    b();\n    cc();"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(), b"fn a() {\r\n    b();\r\n    cc();\r\n    d();\r\n}\r\n");
+        assert!(!read().windows(2).any(|w| w == b"\n\r"), "mixed endings");
+
+        // Ambiguity through whitespace variants reports the real count and lines, never 0:
+        // no literal match exists, and the tolerant spelling occurs twice.
+        std::fs::write(&path, b"a {\n  x(  1  );\n}\nb {\n   x(\t1\t);\n}\n").unwrap();
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"x( 1 );\n}","replacement":"y"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found at least 2 times"), "{error}");
+        assert!(error.contains("lines 2, 5"), "{error}");
+        assert!(error.contains("start_line/end_line"), "{error}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"a {\n  x(  1  );\n}\nb {\n   x(\t1\t);\n}\n",
+            "nothing changed"
+        );
+        // Genuinely absent stays 0.
+        let error = call(
+            &tools,
+            "edit_file",
+            json!({"path":"crlf.rs","target":"zzz();","replacement":"y"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("found 0 times"), "{error}");
+    }
+
+    #[tokio::test]
     async fn edit_file_matches_whitespace_tolerantly_when_unique() {
         let root = Root::new();
         let tools = root.tools(true, false);
@@ -4462,13 +4656,11 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(error.contains("found 0 times"), "{error}");
-        assert!(error.contains("candidate 1: lines 2-3"), "{error}");
-        assert!(error.contains("candidate 2: lines 5-6"), "{error}");
         assert!(
-            error.contains("indentation: line 2 starts with 1 tab(s) in the file, 2 space(s) in the target"),
+            error.contains("found at least 2 times") && error.contains("after whitespace normalization"),
             "{error}"
         );
+        assert!(error.contains("occurrences start at lines 2, 5"), "{error}");
         assert_eq!(read(), "a {\n\tx();\n}\nb {\nx();\n}\n");
     }
 
@@ -6216,6 +6408,52 @@ mod tests {
         );
     }
 
+    /// A delegated worker's shell guard stays armed after a normal exit: nothing the
+    /// command started in the background may outlive the worker that ran it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegated_shell_kills_background_descendants_on_success() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(false, true).with_read_and_shell();
+        let output: Value = serde_json::from_str(&call(&tools, "shell", json!({"command":"(sleep 0.3; printf leaked > escaped) & printf ready > ready"})).await?)
+            .unwrap();
+        assert_eq!(output["status"], 0, "{output}");
+        assert!(root.0.join("ready").exists());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            !root.0.join("escaped").exists(),
+            "background descendant outlived the delegated shell"
+        );
+        Ok(())
+    }
+
+    /// An unsandboxed delegated shell never enters the warm pool, and a command that starts
+    /// a coprocess is never pooled at all: a worker outlives its command, so either would
+    /// let a descendant escape the per-command cleanup a delegated shell is owed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pooled_shell_never_serves_a_delegated_or_coproc_command() -> crate::Result<()> {
+        let eligible = "printf ok";
+        assert!(shell_pool::eligible(eligible));
+        assert!(!shell_pool::eligible("coproc sh -c 'sleep 0.3; printf leaked > escaped'"));
+        let root = Root::new();
+        let session = root.tools(false, true).with_sandbox(SandboxPolicy::Off);
+        assert!(session.pools_shell());
+        call(&session, "shell", json!({"command":eligible})).await?;
+        assert!(session.pool.lock().unwrap().is_some(), "the session shell keeps its worker");
+        let delegated = Tools::for_agent(&root.0, true)?.with_sandbox(SandboxPolicy::Off);
+        assert_eq!(delegated.sandbox, session.sandbox);
+        assert!(!delegated.pools_shell());
+        call(&delegated, "shell", json!({"command":eligible})).await?;
+        assert!(delegated.pool.lock().unwrap().is_none(), "a delegated shell ran in the pool");
+        let output: Value = serde_json::from_str(&call(&delegated, "shell", json!({"command":"coproc sh -c 'sleep 0.3; printf leaked > escaped'; printf ready > ready"})).await?).unwrap();
+        assert_eq!(output["status"], 0, "{output}");
+        assert!(root.0.join("ready").exists());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!root.0.join("escaped").exists(), "coprocess outlived a delegated shell command");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn shell_timeout_kills_background_descendants() {
         let root = Root::new();
@@ -7451,8 +7689,58 @@ mod tests {
             .is_err()
         );
     }
-}
 
+    #[tokio::test]
+    async fn r64_overwriting_a_file_over_the_write_limit_is_refused_before_any_change() -> crate::Result<()> {
+        let root = Root::new();
+        let tools = root.tools(true, false);
+        let big = vec![b'z'; WRITE_LIMIT + 1];
+        std::fs::write(root.0.join("big.txt"), &big).unwrap();
+        let error = tools
+            .call_recording(
+                "write_file",
+                &json!({"path":"big.txt","content":"replacement"}).to_string(),
+            )
+            .await
+            .err()
+            .expect("the overwrite must be refused");
+        assert!(
+            error.to_string().contains("refusing to overwrite existing file larger than 1 MiB"),
+            "{error}"
+        );
+        // Nothing was written and no change record was produced that could undo to nothing.
+        assert_eq!(std::fs::read(root.0.join("big.txt")).unwrap(), big);
+        assert!(!root.0.join("big.txt").to_string_lossy().contains("replacement"));
+
+        // A file exactly at the limit is still overwritten, with its full preimage recorded.
+        let edge = vec![b'e'; WRITE_LIMIT];
+        std::fs::write(root.0.join("edge.txt"), &edge).unwrap();
+        let (out, changes) = tools
+            .call_recording(
+                "write_file",
+                &json!({"path":"edge.txt","content":"small"}).to_string(),
+            )
+            .await?;
+        assert_eq!(out, "File written.");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before.as_deref(), Some(edge.as_slice()));
+        assert_eq!(changes[0].after.as_deref(), Some(b"small".as_slice()));
+
+        // office_create shares the path: an existing oversized target is never clobbered.
+        std::fs::write(root.0.join("sheet.xlsx"), &big).unwrap();
+        let error = tools
+            .call(
+                "office_create",
+                &json!({"path":"sheet.xlsx","format":"xlsx","sheets":[{"name":"S","rows":[["a"]]}]}).to_string(),
+            )
+            .await
+            .err()
+            .expect("the overwrite must be refused");
+        assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+        assert_eq!(std::fs::read(root.0.join("sheet.xlsx")).unwrap(), big);
+        Ok(())
+    }
+}
 fn ambiguous_bom(index: usize, target: &str) -> String {
     let snippet: String = crate::store::redact_output(target).chars().take(60).collect();
     format!(
@@ -7470,17 +7758,52 @@ fn without_copied_bom(text: &str, bom: bool, at_start: bool) -> &str {
     }
 }
 
+/// `replacement` with its LF line endings turned into the CRLF a CRLF `content` uses;
+/// a bare `\n` would otherwise leave the file with mixed endings.
+fn with_file_newlines<'a>(content: &str, replacement: &'a str) -> std::borrow::Cow<'a, str> {
+    match content.contains("\r\n") && replacement.contains('\n') {
+        true => std::borrow::Cow::Owned(
+            replacement
+                .replace("\r\n", "\n")
+                .replace('\n', "\r\n"),
+        ),
+        false => std::borrow::Cow::Borrowed(replacement),
+    }
+}
+
 /// The `edit_file` error for a target that is not found exactly once: how many there
 /// are, and either where the occurrences start (so a line range can name one) or the
 /// closest passages in the file with their line numbers.
 fn no_match(content: &str, index: usize, target: &str, first: Option<usize>) -> String {
-    let found = if first.is_none() { "0" } else { "at least 2" };
+    // A file that spells the target with other spacing more than once is ambiguous,
+    // not missing it: the tolerant spellings are the occurrences, never "0 times".
+    let tolerant_lines = match first {
+        None => patch::tolerant_match_lines(content, target, 9),
+        Some(_) => Vec::new(),
+    };
+    let found = if first.is_some() || tolerant_lines.len() >= 2 {
+        "at least 2"
+    } else {
+        "0"
+    };
     let first_line = target.lines().next().unwrap_or("");
     let snippet: String = crate::store::redact_output(first_line).chars().take(60).collect();
     let message = format!(
         "edit {}: target {snippet:?} found {found} times, expected exactly 1",
         index + 1
     );
+    if first.is_none() && tolerant_lines.len() >= 2 {
+        let shown = tolerant_lines.len().min(8);
+        let listed = tolerant_lines[..shown]
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if tolerant_lines.len() > shown { ", ..." } else { "" };
+        return format!(
+            "{message} (after whitespace normalization); occurrences start at lines {listed}{more} — pass start_line/end_line with replacement to edit the one you mean"
+        );
+    }
     if let Some(first) = first {
         let mut numbers = Vec::new();
         let mut line = 1 + content[..first].matches('\n').count();

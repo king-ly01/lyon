@@ -49,6 +49,10 @@ pub(super) struct Options {
     pub max_verify_rounds: u8,
     pub checks: Vec<assertions::Check>,
     pub paths: Vec<String>,
+    /// Orchestrate metadata the child call carries: the role names the task in its
+    /// identity, the workspace scopes the child's tools to a subdirectory of the parent.
+    pub role: Option<String>,
+    pub workspace: Option<String>,
 }
 
 impl Options {
@@ -67,6 +71,18 @@ impl Options {
         match object.remove("permissions") {
             None => (),
             Some(value) => options.permissions = Some(strict_change(&value)?),
+        }
+        match object.remove("role") {
+            None => (),
+            Some(Value::String(name)) if crate::agents::valid_name(&name) => {
+                options.role = Some(name);
+            }
+            Some(_) => return Err("delegate role must be an agent role's name".into()),
+        }
+        match object.remove("workspace") {
+            None => (),
+            Some(Value::String(path)) => options.workspace = Some(path),
+            Some(_) => return Err("delegate workspace must be a relative directory".into()),
         }
         match object.remove("max_tool_calls") {
             None => (),
@@ -112,6 +128,7 @@ impl Options {
             || self.max_tool_calls.is_some()
             || self.max_verify_rounds > 0
             || self.has_checks()
+            || self.workspace.is_some()
     }
 
     pub(super) fn has_checks(&self) -> bool {
@@ -156,6 +173,7 @@ pub(super) fn cap(
     agent: Option<&Change>,
     call: Option<&Change>,
     writable: bool,
+    explicit_shell: bool,
 ) -> Result<Permissions> {
     let mut cap = base.cap(&ceiling());
     if let Some(change) = agent {
@@ -176,9 +194,193 @@ pub(super) fn cap(
         }
     } else {
         cap.write = Level::Deny;
-        cap.shell = Level::Deny;
+        if !explicit_shell {
+            cap.shell = Level::Deny;
+        }
+    }
+    if explicit_shell {
+        // A requested shell is never quietly downgraded: a plan or a denying parent
+        // refuses the call instead of launching a child without it, writable or not.
+        if cap.mode == Mode::Plan {
+            return Err(SHELL_IN_PLAN.into());
+        }
+        if cap.shell == Level::Deny {
+            return Err(SHELL_DENIED.into());
+        }
     }
     Ok(cap)
+}
+
+/// Whether the call or the chosen agent asked for a shell in so many words.
+pub(super) fn shell_requested(agent: Option<&Change>, call: Option<&Change>) -> bool {
+    let requested = |change: Option<&Change>| change.is_some_and(|c| c.shell == Some(Level::Allow));
+    requested(call) || requested(agent)
+}
+
+pub(super) const SHELL_IN_PLAN: &str =
+    "shell delegation requires shell permission: plan mode forbids a shell for a child";
+pub(super) const SHELL_DENIED: &str =
+    "shell delegation requires shell permission: the parent or the agent denies shell";
+pub(super) const DETACHED_WRITE: &str =
+    "writable delegation requires explicit write permission; a detached child cannot prompt";
+pub(super) const DETACHED_SHELL: &str =
+    "shell delegation requires explicit shell permission; a detached child cannot prompt";
+pub(super) const SESSION_SHELL: &str =
+    "shell delegation requires shell permission: the session was started without --allow-shell";
+pub(super) const SANDBOX_UNAVAILABLE: &str =
+    "shell delegation requires a read-only sandbox for the child's shell; none is available on this host";
+
+/// A refusal of the call itself (policy, plan, missing session capability), as opposed to a
+/// child that ran and failed. Every task of an orchestration hits it identically, so the
+/// whole call is refused rather than reported as a batch of failed rows.
+pub(super) fn policy_error(error: &str) -> bool {
+    [
+        SHELL_IN_PLAN,
+        SHELL_DENIED,
+        DETACHED_WRITE,
+        DETACHED_SHELL,
+        SESSION_SHELL,
+        SANDBOX_UNAVAILABLE,
+        "writable delegation requires write permission",
+    ]
+    .iter()
+    .any(|known| error.starts_with(known))
+}
+
+/// One child's terminal outcome, keyed by what the child was asked to do rather than by
+/// the whole batch, so a later retry of only that task can resolve it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TaskOutcome {
+    pub key: String,
+    pub ok: bool,
+}
+
+/// What `delegate`/`orchestrate` hand back: the model-facing text plus the structural
+/// per-task outcomes for the parent's failure tracking.
+#[derive(Clone, Debug)]
+pub(super) struct Batch {
+    pub text: String,
+    pub tasks: Vec<TaskOutcome>,
+}
+
+impl Batch {
+    pub fn ok(&self) -> bool {
+        self.tasks.iter().all(|task| task.ok)
+    }
+}
+
+/// The call fields that make a task what it is: its prompt (added by `task_key`), the
+/// capability it runs with, what it is verified against and where. Timing, batch layout,
+/// the tool that launched it and the other tasks in the batch do not.
+pub(super) const IDENTITY_FIELDS: [&str; 7] = [
+    "writable",
+    "agent",
+    "role",
+    "permissions",
+    "verify",
+    "max_verify_rounds",
+    "workspace",
+];
+
+/// Canonical identity of one task under its call options; the batch shape and the other
+/// tasks are left out on purpose so a focused retry resolves the original failure. The
+/// same task delegated through `delegate` or `orchestrate`, in the original call or in a
+/// retry, gets the same key, so a later success clears the earlier failure.
+pub(super) fn task_key(call: &Value, task: &Value) -> String {
+    let options = identity_options(call, None);
+    canonicalize_value(json!({"options": options, "task": task})).to_string()
+}
+
+/// Restricts `call` to the identity fields, filling in the one orchestrate adds outside the
+/// call (the child's workspace) so both tools agree on the same shape.
+pub(super) fn identity_options(call: &Value, workspace: Option<&str>) -> Value {
+    let mut options = serde_json::Map::new();
+    for field in IDENTITY_FIELDS {
+        options.insert(field.to_owned(), call.get(field).cloned().unwrap_or(Value::Null));
+    }
+    if let Some(workspace) = workspace {
+        options.insert("workspace".to_owned(), json!(workspace));
+    }
+    Value::Object(options)
+}
+
+/// One orchestrate task as the `delegate` call that runs it. This is also the task's
+/// identity: the role is part of it whether built-in or installed, so two roles never
+/// share a key, and only non-default capabilities count (`writable: false`, the parent
+/// workspace and the model do not). `orchestrate` launches through it and a refused call
+/// records through it, so a failure and its retry always agree.
+pub(super) fn orchestrate_task_call(task: &Value, write: bool) -> Result<Value> {
+    let mut call = json!({ "tasks": [task["prompt"]] });
+    if let Some(role) = task["role"].as_str() {
+        if !crate::agents::valid_name(role) {
+            return Err("orchestrate role must be an agent role's name".into());
+        }
+        call["role"] = json!(role);
+        if !built_in_role(role) {
+            call["agent"] = json!(role);
+        }
+    }
+    for field in ["permissions", "workspace"] {
+        if let Some(value) = task.get(field).filter(|value| !value.is_null())
+            && !(field == "workspace" && value == ".")
+        {
+            call[field] = value.clone();
+        }
+    }
+    match task.get("writable").filter(|value| !value.is_null()) {
+        None | Some(Value::Bool(false)) => (),
+        Some(Value::Bool(true)) if write => call["writable"] = json!(true),
+        Some(_) => return Err("writable delegation requires write permission".into()),
+    }
+    Ok(call)
+}
+
+/// Per-task identities for a call refused before any child could report: the parent's
+/// unresolved set then holds exactly the tasks a focused retry has to resolve.
+pub(super) fn refused_tasks(name: &str, args: &str) -> Vec<TaskOutcome> {
+    let Ok(mut call) = serde_json::from_str::<Value>(args) else {
+        return vec![];
+    };
+    let Some(tasks) = call.get_mut("tasks").and_then(Value::as_array_mut) else {
+        return vec![];
+    };
+    let tasks = std::mem::take(tasks);
+    // A task refused for lack of write has the identity it would run under once write is
+    // granted, so that retry settles it.
+    let write = true;
+    tasks
+        .iter()
+        .filter_map(|task| match (name, task) {
+            ("orchestrate", Value::Object(_)) => orchestrate_task_call(task, write).ok(),
+            (_, Value::String(prompt)) => Some(json!({ "tasks": [prompt] })),
+            _ => None,
+        })
+        .map(|task_call| {
+            let prompt = task_call["tasks"][0].clone();
+            let mut options = identity_options(&call, None);
+            for (field, value) in identity_options(&task_call, None).as_object().into_iter().flatten() {
+                if !value.is_null() {
+                    options[field] = value.clone();
+                }
+            }
+            TaskOutcome { key: task_key(&options, &prompt), ok: false }
+        })
+        .collect()
+}
+
+pub(super) fn built_in_role(role: &str) -> bool {
+    matches!(
+        role,
+        "core" | "explore" | "audit" | "reviewer" | "researcher" | "planner" | "tester" | "writer" | "coder"
+    )
+}
+
+/// A `delegate`/`orchestrate` call that hands write to a child; the dispatcher approves
+/// it as the write class, and that single approval covers the children it launches.
+pub(super) fn requests_write(args: &str) -> bool {
+    let call = Call::parse(args);
+    call.args["writable"] == true
+        || call.args["tasks"].as_array().is_some_and(|tasks| tasks.iter().any(|t| t["writable"] == true))
 }
 
 #[derive(Clone)]
@@ -236,6 +438,9 @@ pub(super) struct Outcome {
     pub verified: Option<Verified>,
     pub rounds: u8,
     pub timed_out: bool,
+    /// The worker was stopped by a targeted `cancel_agent`, whatever text the
+    /// error carries after the marker.
+    pub cancelled: bool,
 }
 
 impl Outcome {
@@ -246,7 +451,9 @@ impl Outcome {
     }
 
     pub(super) fn status(&self) -> &'static str {
-        if self.timed_out {
+        if self.cancelled {
+            "cancelled"
+        } else if self.timed_out {
             "timed_out"
         } else if self.error.is_some() {
             "failed"
@@ -266,7 +473,7 @@ impl Outcome {
     pub(super) fn passed(&self) -> Option<bool> {
         self.verified
             .as_ref()
-            .map(|verified| verified.passed && self.error.is_none() && !self.timed_out)
+            .map(|verified| verified.passed && self.error.is_none() && !self.timed_out && !self.cancelled)
     }
 
     pub(super) fn entry(&self, result: Option<String>) -> Value {
@@ -280,6 +487,7 @@ impl Outcome {
             "results": verified.map(|verified| verified.report["results"].clone()),
             "result": result,
             "error": self.error,
+            "cancelled": self.cancelled,
         });
         if let Some(reason) = verified.and_then(|verified| verified.report["reason"].as_str()) {
             entry["reason"] = json!(reason);
@@ -547,7 +755,7 @@ mod tests {
     #[test]
     fn cap_only_tightens_and_a_writable_child_needs_write() {
         let base = Permissions::default();
-        let readonly = cap(base, None, None, false).unwrap();
+        let readonly = cap(base, None, None, false, false).unwrap();
         assert_eq!(
             readonly,
             Permissions {
@@ -564,6 +772,7 @@ mod tests {
             Some(&strict_change(&json!({"write":"allow"})).unwrap()),
             Some(&stricter),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(capped.read, Level::Ask);
@@ -574,32 +783,31 @@ mod tests {
             "a read-only child never writes, whatever the overlay says"
         );
         let lifted = strict_change(&json!({"shell":"allow","read":"allow"})).unwrap();
-        let writable = cap(base, None, Some(&lifted), true).unwrap();
+        let writable = cap(base, None, Some(&lifted), true, false).unwrap();
         assert_eq!(writable.shell, Level::Ask);
         assert_eq!(writable.write, Level::Ask, "Ask is never promoted");
         assert_eq!(writable.web, Level::Deny);
         let denied = strict_change(&json!({"write":"deny"})).unwrap();
-        assert!(cap(base, None, Some(&denied), true).is_err());
+        assert!(cap(base, None, Some(&denied), true, false).is_err());
         assert!(
-            cap(base, Some(&denied), None, true).is_err(),
+            cap(base, Some(&denied), None, true, false).is_err(),
             "an agent's cap refuses a writable run too"
         );
         let sandboxed = strict_change(&json!({"sandbox":"read-only"})).unwrap();
-        assert!(cap(base, None, Some(&sandboxed), true).is_err());
-        assert!(cap(base, None, Some(&sandboxed), false).is_ok());
+        assert!(cap(base, None, Some(&sandboxed), true, false).is_err());
+        assert!(cap(base, None, Some(&sandboxed), false, false).is_ok());
         let asking = Permissions {
             write: Level::Ask,
             ..base
         };
-        let writable = cap(asking, None, None, true).unwrap();
+        let writable = cap(asking, None, None, true, false).unwrap();
         assert_eq!(writable.write, Level::Ask);
         assert_eq!(
             cap(
                 asking,
                 None,
                 Some(&strict_change(&json!({"write":"ask"})).unwrap()),
-                true
-            )
+                true, false)
             .unwrap()
             .write,
             Level::Ask
@@ -609,8 +817,7 @@ mod tests {
                 asking,
                 Some(&strict_change(&json!({"write":"deny"})).unwrap()),
                 None,
-                true
-            )
+                true, false)
             .unwrap_err()
             .to_string(),
             "writable delegation requires write permission: the agent or the call denies write"
@@ -623,12 +830,52 @@ mod tests {
                 },
                 None,
                 None,
-                true
-            )
+                true, false)
             .unwrap()
             .read
                 == Level::Deny
         );
+    }
+
+    #[test]
+    fn a_requested_shell_is_kept_for_a_read_only_child_or_refused_up_front() {
+        let base = Permissions::default();
+        assert!(!shell_requested(None, None));
+        let call = strict_change(&json!({"read":"allow"})).unwrap();
+        assert!(!shell_requested(None, Some(&call)));
+        let shell = strict_change(&json!({"shell":"allow","write":"deny"})).unwrap();
+        assert!(shell_requested(None, Some(&shell)));
+        assert!(shell_requested(Some(&shell), None));
+        let verifier = cap(base, None, Some(&shell), false, true).unwrap();
+        assert_eq!(verifier.write, Level::Deny, "a verifier never writes");
+        assert_eq!(verifier.shell, Level::Ask, "the parent's Ask is kept for the prompt");
+        assert_eq!(verifier.web, Level::Deny);
+        assert_eq!(verifier.mcp, Level::Deny);
+        let allowed = Permissions { shell: Level::Allow, ..base };
+        assert_eq!(cap(allowed, None, Some(&shell), false, true).unwrap().shell, Level::Allow);
+        assert_eq!(
+            cap(Permissions { mode: Mode::Plan, ..base }, None, Some(&shell), false, true)
+                .unwrap_err()
+                .to_string(),
+            SHELL_IN_PLAN
+        );
+        assert_eq!(
+            cap(Permissions { shell: Level::Deny, ..base }, None, Some(&shell), false, true)
+                .unwrap_err()
+                .to_string(),
+            SHELL_DENIED
+        );
+        assert_eq!(
+            cap(base, Some(&strict_change(&json!({"shell":"deny"})).unwrap()), Some(&shell), false, true)
+                .unwrap_err()
+                .to_string(),
+            SHELL_DENIED,
+            "an agent's cap cannot be lifted by the call either"
+        );
+        let plain = cap(base, None, None, false, false).unwrap();
+        assert!(plain.shell == Level::Deny && plain.write == Level::Deny);
+        let writable = cap(Permissions { shell: Level::Allow, ..base }, None, None, true, false).unwrap();
+        assert!(writable.shell == Level::Allow && writable.write == Level::Ask);
     }
 
     #[test]
@@ -642,6 +889,7 @@ mod tests {
             }),
             rounds: 2,
             timed_out: false,
+            cancelled: false,
         };
         assert_eq!(passed.status(), "verified");
         assert_eq!(passed.passed(), Some(true));
@@ -651,15 +899,28 @@ mod tests {
             json!({
                 "verification": "PASS", "verify_passed": true, "verify_rounds": 2, "business_verified": true,
                 "results": [{"kind":"non_empty","path":"a","passed":true,"detail":"non-empty"}],
-                "result": "branch: lyon-1\nworktree: /t\ndone", "error": null
+                "result": "branch: lyon-1\nworktree: /t\ndone", "error": null, "cancelled": false
             })
         );
+        let cancelled = Outcome {
+            error: Some("cancelled; unfinished worktree: /t".into()),
+            verified: Some(Verified { passed: true, report: report.clone() }),
+            rounds: 1,
+            timed_out: false,
+            cancelled: true,
+        };
+        assert_eq!(cancelled.status(), "cancelled", "a targeted cancel outranks a verified pass");
+        assert_eq!(cancelled.passed(), Some(false));
+        let entry = cancelled.entry(None);
+        assert_eq!(entry["cancelled"], true);
+        assert_eq!(entry["verification"], "FAIL");
 
         let failed_report = json!({"business_verified":true,"passed":false,"results":[
             {"kind":"non_empty","path":"a","passed":true,"detail":"non-empty"},
             {"kind":"json_field","path":"p","passed":false,"detail":"field differed"}
         ]});
         let failed = Outcome {
+            cancelled: false,
             error: None,
             verified: Some(Verified {
                 passed: false,
@@ -679,6 +940,7 @@ mod tests {
         assert!(entry["error"].is_null() && entry.get("reason").is_none());
 
         let stopped = Outcome {
+            cancelled: false,
             error: Some("incomplete: agent_tool_limit".into()),
             verified: Some(Verified {
                 passed: false,

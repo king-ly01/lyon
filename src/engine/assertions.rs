@@ -12,7 +12,7 @@ const MAX_CHECKS: usize = 16;
 const DIGEST_LIMIT: u64 = 64 * 1024 * 1024;
 const TEXT_LIMIT: usize = 4 * 1024 * 1024;
 const REGEX_LIMIT: usize = 1 << 20;
-static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+pub(super) static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 const MISSING: &str = "missing";
 const UNREADABLE: &str = "unreadable";

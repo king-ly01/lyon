@@ -38,11 +38,35 @@ impl AgentActivity {
     }
 }
 impl RunningAgent<'_> {
-    pub(super) fn finish(&self, status: &'static str, tail: &str) {
-        let mut state = self.registry.lock().unwrap();
-        if let Some(a) = state.titles.get_mut(&self.id) {
-            a.status = status;
+    /// Publishes the agent's terminal state under the same lock `cancel_agent` uses, so a
+    /// cancellation requested during Git reporting or worktree finalization cannot lose to
+    /// a success published a moment later. Returns `false` when cancellation won and the
+    /// published state was rewritten to `cancelled`.
+    pub(super) fn finish(&self, status: &'static str, tail: &str) -> bool {
+        let mut state = self.registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(a) = state.titles.get_mut(&self.id) else {
+            return true;
+        };
+        if status != "cancelled" && a.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            a.status = "cancelled";
             a.tail = tail_text(tail);
+            return false;
+        }
+        a.status = status;
+        a.tail = tail_text(tail);
+        true
+    }
+    /// Sticky targeted cancellation; survives after `Notify` waiters were woken.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) async fn cancelled(&self) {
+        loop {
+            let notified = self.stop.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -58,7 +82,7 @@ impl Engine {
         let Some(registry) = &self.running_agents else {
             return vec![];
         };
-        let state = registry.lock().unwrap();
+        let state = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rows = state.history.clone();
         rows.extend(state.titles.iter().map(|(&id, a)| a.snapshot(id)));
         rows.sort_by_key(|s| s.id);
@@ -68,10 +92,11 @@ impl Engine {
         let Some(registry) = &self.running_agents else {
             return false;
         };
-        let state = registry.lock().unwrap();
-        if let Some(a) = state.titles.get(&id)
+        let mut state = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(a) = state.titles.get_mut(&id)
             && a.status == "running"
         {
+            a.cancelled.store(true, std::sync::atomic::Ordering::Release);
             a.stop.notify_one();
             return true;
         }
@@ -81,7 +106,8 @@ impl Engine {
         let (Some(registry), Some(id)) = (&self.running_agents, self.running_id) else {
             return;
         };
-        if let Some(a) = registry.lock().unwrap().titles.get_mut(&id) {
+        let mut state = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(a) = state.titles.get_mut(&id) {
             a.tail.push_str(delta);
             let filtered = crate::progress::redact(&a.tail, self.inner.model.key.as_deref());
             a.tail = tail_text(&crate::progress::redact(
@@ -104,7 +130,7 @@ enum Mode {
     Parallel,
     Pipeline,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Task {
     role: String,
@@ -112,6 +138,7 @@ struct Task {
     model: Option<String>,
     workspace: Option<String>,
     permissions: Option<Value>,
+    writable: Option<bool>,
 }
 
 fn role_model(
@@ -129,13 +156,19 @@ fn role_model(
     Ok(routed)
 }
 
-pub(super) fn schema(max: usize) -> Value {
+pub(super) fn schema(max: usize, write: bool) -> Value {
+    let mut properties = json!({
+        "role":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},"workspace":{"type":"string"},
+        "permissions":delegation::delegate_properties()["permissions"]
+    });
+    if write {
+        properties["writable"] = json!({"type":"boolean","default":false,"description":"Run the task in an isolated Git worktree with write (and shell when permitted) access instead of read-only research. Subject to parent policy and interactive approval."});
+    }
     let mut def = definition(
         "orchestrate",
-        "Run independent read-only agents in parallel or pass each report to the next pipeline stage. Role: explore, audit, core, reviewer, or installed agent. Model: parent or configured route. Workspace: relative subdirectory.",
+        "Run independent agents in parallel or pass each report to the next pipeline stage. Tasks are read-only by default; set writable: true for an isolated worktree, and permissions (subject to parent policy and approval) to request a shell. Role: explore, audit, core, reviewer, or installed agent. Model: parent or configured route. Workspace: relative subdirectory.",
         json!({
-            "mode":{"enum":["parallel","pipeline"]},"tasks":{"type":"array","minItems":1,"maxItems":max,"items":{"type":"object","additionalProperties":false,"required":["role","prompt"],"properties":{
-                "role":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},"workspace":{"type":"string"},"permissions":delegation::delegate_properties()["permissions"]}}}
+            "mode":{"enum":["parallel","pipeline"]},"tasks":{"type":"array","minItems":1,"maxItems":max,"items":{"type":"object","additionalProperties":false,"required":["role","prompt"],"properties":properties}}
         }),
     );
     def["function"]["parameters"]["required"] = json!(["mode", "tasks"]);
@@ -166,11 +199,21 @@ impl Engine {
         tx: &Events,
         track: Option<&str>,
         session_limit: usize,
-    ) -> Result<String> {
+        write: bool,
+    ) -> Result<delegation::Batch> {
+        // Consume the dispatcher's approval of this exact call (a writable task is authorized
+        // as a write there) at entry, before anything fallible, including parsing the
+        // request: a malformed, oversized or nested early return must never leave it cached
+        // for a later identical call to inherit. It is the only source of a child's
+        // pre-approval: a parent that merely allows write, or got here through a rule or
+        // grant nobody was asked about, hands nothing down, and a child that asks for its
+        // own write still asks.
+        let approved = self.take_carried_delegation_approval("orchestrate", args);
         let Request { mode, tasks } = serde_json::from_str(args)?;
         if self.child_budget.is_some() || tasks.is_empty() || tasks.len() > self.agents {
             return Err("invalid orchestration size or nested delegation".into());
         }
+        let plan = self.effective_permissions(track).mode == crate::permissions::Mode::Plan;
         let mut prepared = vec![];
         for task in tasks {
             if task.prompt.trim().is_empty()
@@ -179,24 +222,9 @@ impl Engine {
             {
                 return Err("invalid role or prompt".into());
             }
-            let mut call = json!({"tasks":[task.prompt]});
-            if !matches!(
-                task.role.as_str(),
-                "core"
-                    | "explore"
-                    | "audit"
-                    | "reviewer"
-                    | "researcher"
-                    | "planner"
-                    | "tester"
-                    | "writer"
-                    | "coder"
-            ) {
-                call["agent"] = json!(task.role);
-            }
-            if let Some(permissions) = task.permissions {
-                call["permissions"] = permissions;
-            }
+            // One normalisation for the launch and for the identity a refusal records.
+            let call = delegation::orchestrate_task_call(&serde_json::to_value(&task)?, write && !plan)?;
+            let writable = call["writable"] == json!(true);
             delegation::Options::parse(&mut call.clone())?;
             let mut child = self.clone();
             if let Some(path) = task.workspace.as_deref().filter(|s| *s != ".") {
@@ -209,16 +237,20 @@ impl Engine {
                 crate::agent_routing::for_role(parent, &task.role)
             })?;
             child.swarm_role = Some((task.role.clone(), Arc::new(model)));
-            prepared.push((child, task.role, call));
+            prepared.push((child, task.role, call, writable));
         }
         let limit = 48000 / prepared.len();
         // Returns the row for display plus the unclipped report for the next pipeline stage.
-        let execute = |(child, role, mut call): (Engine, String, Value),
+        let execute = |(child, role, mut call, writable): (Engine, String, Value, bool),
                        previous: Option<String>| async move {
+            let (task_shape, mut options) = (call["tasks"][0].clone(), call.clone());
+            options.as_object_mut().expect("call is an object").remove("tasks");
+            let key = delegation::task_key(&options, &task_shape);
             let fail = |status: &'static str, error: &str| {
                 (
                     json!({"role":&role,"status":status,"error":clip(error,limit)}),
                     None,
+                    delegation::TaskOutcome { key: key.clone(), ok: false },
                 )
             };
             if let Some(prev) = previous {
@@ -228,20 +260,41 @@ impl Engine {
                 };
                 call["tasks"][0] = json!(handoff);
             }
+            // Handed down after the prompt rewrite, so the key is the args the child sees.
+            // Each writable child consumes its own copy of the one dispatcher approval.
+            if writable && approved {
+                self.carry_delegation_approval("delegate", &call.to_string());
+            }
+            let mut settled = Vec::new();
             let result = child
-                .delegate(&call.to_string(), tx, track, session_limit, false, &mut HashMap::new())
+                .delegate(&call.to_string(), tx, track, session_limit, writable, &mut HashMap::new(), &mut settled)
                 .await;
             match result {
-                Ok(raw) => {
-                    let data: Value = serde_json::from_str(&raw).unwrap_or_default();
-                    let report = data[0].as_str().unwrap_or("").to_owned();
+                Ok(batch) => {
+                    let ok = batch.ok();
+                    let data: Value = serde_json::from_str(&batch.text).unwrap_or_default();
+                    // A verified child answers with an entry; only a plain string or a passing
+                    // entry carries a report the next stage may build on.
+                    let report = match &data[0] {
+                        Value::String(text) => text.clone(),
+                        Value::Object(entry) if ok => entry["result"].as_str().unwrap_or("").to_owned(),
+                        _ => String::new(),
+                    };
+                    let outcome = delegation::TaskOutcome { key: key.clone(), ok };
+                    if !ok {
+                        let error = data[0]["error"].as_str().unwrap_or("delegate failed");
+                        return (json!({"role":role,"status":"failed","error":clip(error,limit)}), None, outcome);
+                    }
                     (
                         json!({"role":role,"status":"done","result":clip(&report,limit)}),
                         Some(report),
+                        outcome,
                     )
                 }
                 Err(e) => {
                     let reason = shield(&one_line(&e.to_string()), self.inner.model.key.as_deref());
+                    // The stage settles under the orchestrate identity: the inner delegate
+                    // key is bound to the rewritten prompt and a retry would never match it.
                     fail(
                         if reason == "cancelled" { "cancelled" } else { "failed" },
                         &reason,
@@ -251,32 +304,56 @@ impl Engine {
         };
         let results = match mode {
             Mode::Parallel => {
-                futures_util::future::join_all(prepared.into_iter().map(|t| execute(t, None)))
+                let mut outcomes = Vec::new();
+                let rows = futures_util::future::join_all(prepared.into_iter().map(|t| execute(t, None)))
                     .await
                     .into_iter()
-                    .map(|(row, _)| row)
-                    .collect::<Vec<_>>()
+                    .map(|(row, _, outcome)| {
+                        outcomes.push(outcome);
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                (rows, outcomes)
             }
             Mode::Pipeline => {
                 let mut results = vec![];
+                let mut outcomes = Vec::new();
                 let mut previous = None;
                 let mut failed = false;
                 for task in prepared {
                     if failed {
+                        let mut options = task.2.clone();
+                        options.as_object_mut().expect("call is an object").remove("tasks");
+                        outcomes.push(delegation::TaskOutcome {
+                            key: delegation::task_key(&options, &task.2["tasks"][0]),
+                            ok: false,
+                        });
                         results.push(
                             json!({"role":task.1,"status":"cancelled","error":"upstream failed"}),
                         );
                         continue;
                     }
-                    let (row, report) = execute(task, previous.take()).await;
+                    let (row, report, outcome) = execute(task, previous.take()).await;
+                    outcomes.push(outcome);
                     previous = report;
                     failed = previous.is_none();
                     results.push(row);
                 }
-                results
+                (results, outcomes)
             }
         };
-        Ok(json!({"mode":mode,"results":results}).to_string())
+        let (rows, outcomes) = results;
+        // A policy refusal is a property of the call, not of one task: when every row
+        // carries it, report the refusal instead of a batch of failed rows.
+        if !rows.is_empty()
+            && rows.iter().all(|row| {
+                row["status"] == "failed"
+                    && row["error"].as_str().is_some_and(delegation::policy_error)
+            })
+        {
+            return Err(rows[0]["error"].as_str().unwrap_or_default().to_owned().into());
+        }
+        Ok(delegation::Batch { text: json!({"mode":mode,"results":rows}).to_string(), tasks: outcomes })
     }
 }
 
@@ -395,7 +472,7 @@ mod tests {
             .to_string();
             let (tx, mut rx) = mpsc::channel(16);
             let task = tokio::spawn(async move {
-                let turn = engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS);
+                let turn = async { engine.orchestrate(&args, &tx, None, MAX_TOOL_CALLS, false).await.map(|batch| batch.text) };
                 tokio::pin!(turn);
                 loop {
                     tokio::select! {
