@@ -725,6 +725,8 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let (temporary, mut file) = Temporary::create(dir)?;
+    #[cfg(windows)]
+    let mut temporary = temporary;
     let written = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         #[cfg(unix)]
@@ -740,28 +742,88 @@ pub(crate) fn replace(exe: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(windows)]
     {
         let old = unique_previous(exe);
-        rename_with_retry(exe, &old).map_err(|error| {
-            crate::t!(
-                "无法替换程序文件：{error}（请关闭其他正在运行的 Lyon 窗口或检查目录写权限后重试）",
-                error = error
-            )
-        })?;
-        if let Err(error) = rename_temp_with_retry(temporary, exe) {
-            if let Err(rollback) = rename_with_retry(&old, exe) {
-                return Err(crate::i18n::render(
-                    "无法替换程序文件：{error}；回滚旧程序也失败：{rollback}",
-                    &[],
-                    &[("error", &error.to_string()), ("rollback", &rollback.to_string())],
-                )
-                .into());
-            }
-            return Err(crate::t!(
-                "无法替换程序文件：{error}（可能是杀毒软件短暂占用新文件，请稍后重试）",
-                error = error
+        let new_path = temporary.0.clone().ok_or_else(|| "missing temporary update file")?;
+        replace_files(
+            exe,
+            &old,
+            &new_path,
+            |from, to| retry_rename(|| fs::rename(from, to)),
+            crate::platform::move_no_replace,
+        )
+        .map_err(|failure| failure.message())?;
+        temporary.0 = None;
+        if let Err(error) = mark_pending_cleanup_path(exe, &old) {
+            return Err(format!(
+                "程序已更新，但记录待清理备份失败：{error}；旧程序备份保留在 {}",
+                old.display()
             )
             .into());
         }
-        mark_pending_cleanup_path(exe, &old);
+    }
+    Ok(())
+}
+
+/// Failure of a replace attempt, retaining the backup path when restoration did not
+/// complete so the caller can report both errors and never schedule that copy for deletion.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+struct ReplaceFailure {
+    install: std::io::Error,
+    rollback: Option<std::io::Error>,
+    backup: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl ReplaceFailure {
+    fn message(&self) -> String {
+        if let Some(rollback) = &self.rollback {
+            format!(
+                "无法替换程序文件：{}；回滚旧程序也失败：{}；恢复副本保留在 {}",
+                self.install,
+                rollback,
+                self.backup.display()
+            )
+        } else {
+            format!("无法替换程序文件：{}", self.install)
+        }
+    }
+}
+
+/// Moves `exe` to its backup, installs `new_path` over `exe`, and restores via a
+/// non-overwriting move on failure. Restoration therefore can never overwrite a file
+/// another process created at `exe` meanwhile; that failure keeps the backup intact.
+#[cfg(any(windows, test))]
+fn replace_files<N, R>(
+    exe: &Path,
+    old: &Path,
+    new_path: &Path,
+    mut replace: N,
+    mut no_replace: R,
+) -> std::result::Result<(), ReplaceFailure>
+where
+    N: FnMut(&Path, &Path) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Err(install) = replace(exe, old) {
+        return Err(ReplaceFailure {
+            install,
+            rollback: None,
+            backup: old.to_path_buf(),
+        });
+    }
+    if let Err(install) = replace(new_path, exe) {
+        return match no_replace(old, exe) {
+            Ok(()) => Err(ReplaceFailure {
+                install,
+                rollback: None,
+                backup: old.to_path_buf(),
+            }),
+            Err(rollback) => Err(ReplaceFailure {
+                install,
+                rollback: Some(rollback),
+                backup: old.to_path_buf(),
+            }),
+        };
     }
     Ok(())
 }
@@ -782,44 +844,27 @@ fn unique_previous(exe: &Path) -> PathBuf {
         .elapsed()
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let mut old = OsString::from(exe.as_os_str());
-    old.push(format!(".lyon-update-old-{}-{ms}", std::process::id()));
-    PathBuf::from(old)
+    let mut stamp = ms;
+    loop {
+        let mut old = OsString::from(exe.as_os_str());
+        old.push(format!(".lyon-update-old-{}-{stamp}", std::process::id()));
+        let path = PathBuf::from(old);
+        if !path.exists() {
+            return path;
+        }
+        stamp = stamp.saturating_add(1);
+    }
 }
 
 /// Whether a failed rename is worth retrying: another process briefly holding the file
 /// (typically an antivirus scanner on Windows) reports a permission error, or
 /// `ERROR_SHARING_VIOLATION` (32) / `ERROR_LOCK_VIOLATION` (33), which the standard
 /// library does not map to `PermissionDenied`.
-fn rename_retryable(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(error.raw_os_error(), Some(32 | 33))
-}
-
-fn retry_rename<F>(mut rename: F) -> std::io::Result<()>
+fn retry_rename<F>(rename: F) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
 {
-    let delays = [100u64, 200, 400, 800, 1000];
-    let mut last_err = None;
-    for (i, &ms) in std::iter::once(&0u64).chain(delays.iter()).enumerate() {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-        match rename() {
-            Ok(()) => return Ok(()),
-            Err(err) if rename_retryable(&err) => {
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")))
-}
-
-#[cfg(windows)]
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    retry_rename(|| fs::rename(from, to))
+    crate::platform::retry_transient(rename)
 }
 
 fn rename_temp_with_retry(mut temporary: Temporary, target: &Path) -> std::io::Result<()> {
@@ -843,60 +888,186 @@ fn cleanup_marker(exe: &Path) -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
-fn mark_pending_cleanup(exe: &Path) {
+fn mark_pending_cleanup(exe: &Path) -> std::io::Result<()> {
     let old = previous(exe);
-    mark_pending_cleanup_path(exe, &old);
+    mark_pending_cleanup_path(exe, &old)
 }
 
 #[cfg(any(windows, test))]
-fn mark_pending_cleanup_path(exe: &Path, old: &Path) {
-    let Some(name) = old.file_name().and_then(|name| name.to_str()) else {
-        return;
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "marker has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "marker name"))?;
+    let temp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        crate::platform::serial()
+    ));
+    atomic_write_named(path, bytes, &temp)
+}
+
+#[cfg(any(windows, test))]
+fn atomic_write_named(path: &Path, bytes: &[u8], temp: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    // The cleanup guard is armed only after exclusive creation succeeds, so an existing
+    // file at the temporary name is never deleted by a failed attempt.
+    let mut file = options.open(temp)?;
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+#[cfg(any(windows, test))]
+fn marker_lock(exe: &Path) -> std::io::Result<crate::platform::LockGuard> {
+    let parent = exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
     };
+    let opened = crate::platform::Dir::open_absolute(&directory).map_err(io_error)?;
+    opened.lock().map_err(io_error)
+}
+
+#[cfg(any(windows, test))]
+fn io_error(error: Box<dyn std::error::Error + Send + Sync>) -> std::io::Error {
+    match error.downcast::<std::io::Error>() {
+        Ok(error) => *error,
+        Err(error) => std::io::Error::other(error.to_string()),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup_path(exe: &Path, old: &Path) -> std::io::Result<()> {
+    mark_pending_cleanup_path_with(exe, old, || {})
+}
+
+#[cfg(any(windows, test))]
+fn mark_pending_cleanup_path_with<B>(
+    exe: &Path,
+    old: &Path,
+    between: B,
+) -> std::io::Result<()>
+where
+    B: FnOnce(),
+{
+    let _guard = marker_lock(exe)?;
+    let name = old
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "backup name"))?;
     let marker = cleanup_marker(exe);
-    let mut lines: Vec<String> = fs::read_to_string(&marker)
-        .ok()
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
-        .unwrap_or_default();
-    if !lines.iter().any(|l| l == name) {
+    let mut lines: Vec<String> = match fs::read_to_string(&marker) {
+        Ok(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    between();
+    if !lines.iter().any(|line| line == name) {
         lines.push(name.to_owned());
     }
-    let _ = fs::write(marker, lines.join("\n").as_bytes());
+    atomic_write(&marker, lines.join("\n").as_bytes())
+}
+
+/// Exactly the updater's legacy fixed backup or `<exe>.lyon-update-old-<pid>-<stamp>`.
+#[cfg(any(windows, test))]
+fn is_update_backup_name(exe_name: &str, name: &str) -> bool {
+    let prefix = format!("{exe_name}.lyon-update-old");
+    if name == prefix {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(&format!("{prefix}-")) else {
+        return false;
+    };
+    let Some((pid, stamp)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(any(windows, test))]
 fn cleanup_pending(exe: &Path) {
+    if let Err(error) = cleanup_pending_with(exe, |path| fs::remove_file(path)) {
+        eprintln!("警告：清理更新备份失败（{}）：{error}", exe.display());
+    }
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_pending_with<R>(exe: &Path, mut remove: R) -> std::io::Result<()>
+where
+    R: FnMut(&Path) -> std::io::Result<()>,
+{
+    let _guard = marker_lock(exe)?;
     let marker = cleanup_marker(exe);
-    let Ok(meta) = fs::symlink_metadata(&marker) else {
-        return;
+    let meta = match fs::symlink_metadata(&marker) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     if !meta.file_type().is_file() {
-        return;
+        return Ok(());
     }
     let Some(dir) = exe.parent() else {
-        return;
+        return Ok(());
     };
     let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
-        return;
+        return Ok(());
     };
-    let prefix = format!("{exe_name}.lyon-update-old");
-    let recorded = fs::read_to_string(&marker).unwrap_or_default();
+    let recorded = fs::read_to_string(&marker)?;
     let mut remaining = Vec::new();
     for name in recorded.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if !name.starts_with(&prefix) || name.contains("/") || name.contains("\\") {
+        if !is_update_backup_name(exe_name, name)
+            || name.contains('/')
+            || name.contains('\\')
+        {
             continue;
         }
         let candidate = dir.join(name);
-        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
-            if fs::remove_file(&candidate).is_err() {
-                remaining.push(name.to_owned());
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_file() => {
+                if remove(&candidate).is_err() {
+                    remaining.push(name.to_owned());
+                }
             }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => remaining.push(name.to_owned()),
         }
     }
     if remaining.is_empty() {
-        let _ = fs::remove_file(&marker);
+        match fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     } else {
-        let _ = fs::write(&marker, remaining.join("\n").as_bytes());
+        atomic_write(&marker, remaining.join("\n").as_bytes())
     }
 }
 
@@ -1308,15 +1479,21 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         ]);
         let mut attempts = 0;
-        retry_rename(|| {
-            attempts += 1;
-            match errors.pop_front() {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
-        })
+        let mut sleeps = Vec::new();
+        crate::platform::retry_transient_with_policy(
+            || {
+                attempts += 1;
+                match errors.pop_front() {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            },
+            |delay| sleeps.push(delay),
+            crate::platform::windows_transient_io,
+        )
         .unwrap();
         assert_eq!(attempts, 4);
+        assert_eq!(sleeps.len(), 3);
     }
 
     /// Failures other than a transient hold are returned without retrying.
@@ -2346,7 +2523,7 @@ mod tests {
 
         // Once the updater writes its pending-cleanup marker, cleanup removes only
         // the updater backup and marker, leaving the user's `.old` file intact.
-        mark_pending_cleanup(&exe);
+        mark_pending_cleanup(&exe).unwrap();
         cleanup_pending(&exe);
         assert!(!update_old.exists());
         assert!(!cleanup_marker(&exe).exists());
@@ -2418,6 +2595,271 @@ mod tests {
         };
         assert!(validate_executable(&binary, wrong).is_err());
         assert!(validate_executable(&binary, "lyon-windows-x86_64.zip").is_err() || asset_name().unwrap().contains("windows"));
+    }
+
+    #[test]
+    fn replace_transaction_reports_rollback_and_keeps_recovery_copy() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let old = dir.0.join("lyon.exe.lyon-update-old-7-9");
+        let new = dir.0.join(".lyon-update-new");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+
+        // Successful replacement moves old aside, installs new, leaves backup for cleanup.
+        replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| fs::rename(from, to),
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert!(!new.exists());
+
+        // Exhausted transient retries roll back with a non-overwriting move.
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        fs::remove_file(&old).unwrap();
+        let mut install_attempts = 0;
+        let mut sleeps = Vec::new();
+        let fail = replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| {
+                if from == new.as_path() {
+                    crate::platform::retry_transient_with_policy(
+                        || {
+                            install_attempts += 1;
+                            Err::<(), _>(std::io::Error::from_raw_os_error(32))
+                        },
+                        |delay| sleeps.push(delay),
+                        crate::platform::windows_transient_io,
+                    )
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap_err();
+        assert_eq!(install_attempts, 6, "all bounded transient retries ran");
+        assert_eq!(sleeps.len(), 5);
+        assert!(fail.rollback.is_none());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(!old.exists());
+        assert!(new.exists());
+        let mut names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".lyon-update-new", "lyon.exe"]);
+
+        // Failed rollback reports both errors and retains the backup; a concurrently
+        // created destination is never overwritten by restoration.
+        fs::remove_file(&new).unwrap();
+        fs::write(&new, b"new").unwrap();
+        let fail = replace_files(
+            &exe,
+            &old,
+            &new,
+            |from, to| {
+                if from == new.as_path() {
+                    fs::write(&exe, b"winner").unwrap();
+                    Err(std::io::Error::from_raw_os_error(33))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |_from, to| {
+                assert!(to.exists(), "rollback must not overwrite a new destination");
+                Err(std::io::Error::from_raw_os_error(183))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fail.rollback.as_ref().unwrap().raw_os_error(), Some(183));
+        assert!(fail.message().contains(&old.display().to_string()));
+        assert_eq!(fs::read(&exe).unwrap(), b"winner");
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cleanup_accepts_only_exact_generated_backup_names_and_retries() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let valid = dir.0.join("lyon.exe.lyon-update-old-12-34");
+        let legacy = previous(&exe);
+        let malformed = dir.0.join("lyon.exe.lyon-update-old-evil");
+        let extra = dir.0.join("lyon.exe.lyon-update-old-12-34-x");
+        let user = dir.0.join("lyon.exe.old");
+        for (path, bytes) in [
+            (&valid, b"a".as_slice()),
+            (&legacy, b"b"),
+            (&malformed, b"c"),
+            (&extra, b"d"),
+            (&user, b"e"),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        let marker = cleanup_marker(&exe);
+        let names = ["lyon.exe.lyon-update-old-12-34", "lyon.exe.lyon-update-old", "lyon.exe.lyon-update-old-evil", "../lyon.exe.lyon-update-old-12-34", "lyon.exe.lyon-update-old-12-34-x"];
+        fs::write(&marker, names.join("\n")).unwrap();
+        cleanup_pending(&exe);
+        assert!(!valid.exists());
+        assert!(!legacy.exists());
+        assert!(malformed.exists());
+        assert!(extra.exists());
+        assert!(user.exists());
+        assert!(!marker.exists());
+
+        // A locked backup remains recorded and is removed on a later startup.
+        fs::write(&valid, b"retry").unwrap();
+        fs::write(&marker, "lyon.exe.lyon-update-old-12-34\n").unwrap();
+        let mut fail_once = true;
+        cleanup_pending_with(&exe, |path| {
+            if fail_once {
+                fail_once = false;
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .unwrap();
+        assert!(valid.exists());
+        assert!(marker.exists() && fs::read_to_string(&marker).unwrap().contains("12-34"));
+        cleanup_pending(&exe);
+        assert!(!valid.exists());
+        assert!(!marker.exists());
+        cleanup_pending(&exe);
+    }
+
+    #[test]
+    fn marker_write_errors_are_returned_and_unreadable_marker_preserved() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let old = dir.0.join("lyon.exe.lyon-update-old-1-2");
+        let marker = cleanup_marker(&exe);
+        fs::create_dir(&marker).unwrap();
+        assert!(mark_pending_cleanup_path(&exe, &old).is_err());
+        assert!(marker.is_dir(), "unreadable marker must not be replaced or removed");
+        assert!(cleanup_pending_with(&exe, |path| fs::remove_file(path)).is_ok());
+        assert!(marker.is_dir());
+    }
+
+    #[test]
+    fn atomic_write_never_deletes_a_preexisting_temporary_file() {
+        let dir = scratch();
+        let target = dir.0.join("lyon.exe.lyon-update-pending");
+        let temporary = dir.0.join(".marker.tmp-preexisting");
+        fs::write(&temporary, b"unowned bytes").unwrap();
+        let error = atomic_write_named(&target, b"marker", &temporary).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&temporary).unwrap(), b"unowned bytes");
+        assert!(!target.exists());
+
+        fs::remove_file(&temporary).unwrap();
+        atomic_write_named(&target, b"marker", &temporary).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"marker");
+        assert!(!temporary.exists());
+    }
+
+    /// Whether another updater holds the marker lock for `exe` right now: the lock
+    /// `marker_lock` takes, tried without blocking, so contention is observed rather than
+    /// assumed.
+    fn marker_lock_held(exe: &Path) -> bool {
+        crate::platform::Dir::open_absolute(exe.parent().unwrap())
+            .unwrap()
+            .try_lock()
+            .unwrap()
+            .is_none()
+    }
+
+    #[test]
+    fn concurrent_mark_and_cleanup_serialize_without_losing_newer_backups() {
+        let dir = scratch();
+        let exe = dir.0.join("lyon.exe");
+        let marker = cleanup_marker(&exe);
+        let older = dir.0.join("lyon.exe.lyon-update-old-1-1");
+        let newer = dir.0.join("lyon.exe.lyon-update-old-1-2");
+        fs::write(&older, b"older").unwrap();
+        fs::write(&newer, b"newer").unwrap();
+
+        // Hold a marker transaction open after its read, then let a second updater attempt
+        // its own mark. The shared lock must keep the second record from being overwritten:
+        // the contender proves with a non-blocking probe that it met that lock, so the
+        // order of the two updaters never rests on how long a thread sleeps.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let exe_b = exe.clone();
+        let newer_b = newer.clone();
+        let slot_b = slot.clone();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        mark_pending_cleanup_path_with(&exe, &older, || {
+            let handle = std::thread::spawn(move || {
+                contended_tx.send(marker_lock_held(&exe_b)).unwrap();
+                mark_pending_cleanup_path(&exe_b, &newer_b)
+            });
+            assert!(
+                contended_rx.recv().unwrap(),
+                "the first updater holds the shared marker lock"
+            );
+            *slot_b.lock().unwrap() = Some(handle);
+        })
+        .unwrap();
+        slot.lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("lyon.exe.lyon-update-old-1-1"));
+        assert!(recorded.contains("lyon.exe.lyon-update-old-1-2"));
+
+        // A startup cleanup holding the lock while it removes the last old entry must not
+        // remove a marker that a concurrent update records after reading an empty set.
+        fs::remove_file(&marker).unwrap();
+        fs::write(&older, b"older").unwrap();
+        fs::write(&marker, "lyon.exe.lyon-update-old-1-1\n").unwrap();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let exe_b = exe.clone();
+        let newer_b = newer.clone();
+        let slot_b = slot.clone();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        cleanup_pending_with(&exe, |path| {
+            let contended_tx = contended_tx.clone();
+            let exe_b = exe_b.clone();
+            let newer_b = newer_b.clone();
+            let handle = std::thread::spawn(move || {
+                contended_tx.send(marker_lock_held(&exe_b)).unwrap();
+                mark_pending_cleanup_path(&exe_b, &newer_b)
+            });
+            assert!(
+                contended_rx.recv().unwrap(),
+                "the cleanup holds the shared marker lock"
+            );
+            *slot_b.lock().unwrap() = Some(handle);
+            fs::remove_file(path)
+        })
+        .unwrap();
+        slot.lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "lyon.exe.lyon-update-old-1-2"
+        );
     }
 
     fn release_doc(base: &str, tag: &str, extra: &[(&str, String)]) -> Vec<u8> {

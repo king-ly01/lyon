@@ -16,6 +16,10 @@ pub(crate) mod outputs;
 pub(crate) use outputs::redact_output;
 
 const APPLICATION_ID: i64 = 0x4c594f4e;
+/// Marks a staging database while first-open initialization is still building it. Only
+/// a leftover carrying this id is an orphan recovery may delete; a finished Lyon store
+/// (even one named `.lyon-init-*`) carries `APPLICATION_ID` and is never touched.
+const STAGING_APPLICATION_ID: i64 = 0x4c595354;
 /// The pinned session ids, a JSON array kept next to the store file.
 const PINNED: &str = "pinned.json";
 const PINNED_LIMIT: usize = 64 * 1024;
@@ -1195,12 +1199,73 @@ fn schema() -> Vec<(String, String)> {
     ]
 }
 
+/// A staging name this module creates: `.lyon-init-<pid>-<counter>`, both decimal. Only a
+/// name of exactly that shape is a leftover of ours; a user file that merely shares the
+/// prefix is never ours to delete.
+fn staging_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".lyon-init-"))
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, counter)| {
+            [pid, counter]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+}
+
+/// Positive evidence that `path` is an unfinished staging database this module built, not
+/// a user file that merely has a staging name: a SQLite database whose header carries the
+/// staging-only application id and schema version. A published or publishable Lyon store
+/// carries `APPLICATION_ID` instead, so even a populated store named like `.lyon-init-123-456`
+/// is the user's and is never deleted.
+fn owned_staging(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 100];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.read_exact(&mut header).is_err() || &header[..16] != b"SQLite format 3\0" {
+        return false;
+    }
+    let version = u32::from_be_bytes(header[60..64].try_into().unwrap());
+    let app = u32::from_be_bytes(header[68..72].try_into().unwrap());
+    version == 1 && app == STAGING_APPLICATION_ID as u32
+}
+
 fn initialize(path: &Path) -> Result<()> {
+    initialize_with(path, |_| Ok(()))
+}
+
+/// `before_publish` runs once the staging database is complete and still unpublished. The
+/// caller above passes a no-op; a test cancels initialization there, the way an interrupted
+/// first open stops after the schema is durable and before the final name exists.
+fn initialize_with<B>(path: &Path, before_publish: B) -> Result<()>
+where
+    B: FnOnce(&Path) -> Result<()>,
+{
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // Serialize first-open initialization across processes. Besides avoiding redundant
+    // builders, the exclusive directory lock makes it safe to recover a staging file a
+    // crashed initializer left behind before creating our own.
+    let _lock = crate::platform::Dir::open_absolute(parent)?.lock()?;
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if staging_name(&name)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && owned_staging(&entry.path())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if path.try_exists()? {
+        return Ok(());
+    }
     let (temporary, file) = loop {
         let temporary = parent.join(format!(
             ".lyon-init-{}-{}",
@@ -1227,9 +1292,20 @@ fn initialize(path: &Path) -> Result<()> {
         for (_, sql) in schema() {
             tx.execute_batch(&sql)?;
         }
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        // While unpublished the database wears the staging id, so an interrupted builder's
+        // leftover is recognizable as ours without mistaking any Lyon store for an orphan.
+        tx.pragma_update(None, "application_id", STAGING_APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
+        drop(db);
+        before_publish(&temporary)?;
+        // Flip to the ordinary Lyon id only now that the store is complete and about to be
+        // published. A crash before this point leaves the staging id behind and recovery
+        // removes it; a crash between the flip and the rename leaves a complete unpublished
+        // Lyon store under a staging-shaped name, which recovery conservatively leaves
+        // untouched rather than risk deleting a user's store.
+        let db = Connection::open_with_flags(&temporary, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.pragma_update(None, "application_id", APPLICATION_ID)?;
         drop(db);
         // Published under the final name only when nothing is there yet, so a store
         // another process created meanwhile is never replaced.
@@ -1267,6 +1343,7 @@ fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
 /// The name `temporary` already carries the finished content; `link(2)` gives it a
 /// second name, `path`, only when nothing has that name, and the temporary name is
 /// then dropped. An existing `path` is left exactly as it is, as NOREPLACE would.
+#[cfg(unix)]
 fn link_fallback(temporary: &Path, path: &Path) -> Result<()> {
     match std::fs::hard_link(temporary, path) {
         Ok(()) => (),
@@ -1340,6 +1417,7 @@ mod tests {
     /// store safely: the second name is made with `link(2)`, an existing target is
     /// never replaced, and no path is ever a plain rename.
     #[test]
+    #[cfg(unix)]
     fn hm_sbx_p0_4_store_rename_fallback() {
         // The two errnos that mean "renameat2 is not available here" are recognised
         // however the error is boxed; everything else is a real failure.
@@ -1403,6 +1481,161 @@ mod tests {
         assert!(!temporary.exists(), "a first publication consumes the temporary name");
         let _ = std::fs::remove_file(&temporary);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn publish_new_never_replaces_and_moves_complete_store() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lyon-publish-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = dir.join("new.tmp");
+        let path = dir.join("store.db");
+
+        // Existing destination wins untouched; the temporary is left for caller cleanup.
+        std::fs::write(&temporary, b"new").unwrap();
+        std::fs::write(&path, b"winner").unwrap();
+        publish_new(&temporary, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"winner");
+        let _ = std::fs::remove_file(&temporary);
+
+        // Successful publication consumes the temporary name and yields one complete file.
+        std::fs::write(&temporary, b"complete").unwrap();
+        let fresh = dir.join("fresh.db");
+        publish_new(&temporary, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"complete");
+        assert!(!temporary.exists());
+
+        // Missing source propagates its error and creates nothing.
+        let missing = dir.join("missing.db");
+        let absent = dir.join("absent.db");
+        assert!(publish_new(&missing, &absent).is_err());
+        assert!(!absent.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn cancelled_initialization_discards_its_complete_staging_store() -> Result<()> {
+        let temp = Temp::new();
+        // Cancelled at the last point that can still fail: the whole store is built under
+        // its staging name and nothing is published under the final name.
+        let cancelled = initialize_with(&temp.db(), |staged| {
+            assert!(staged.exists(), "the staged store is complete when cancelled");
+            assert!(std::fs::metadata(staged)?.len() > 0);
+            Err("cancelled".into())
+        });
+        assert!(cancelled.is_err(), "the cancellation reaches the caller");
+        assert!(!temp.db().exists(), "a cancelled open publishes nothing");
+        let names: Vec<_> = std::fs::read_dir(&temp.0)?
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            names.is_empty(),
+            "the staged store leaves with the cancellation: {names:?}"
+        );
+
+        // The next initialization is untouched by it and publishes one complete store.
+        let store = Store::open(&temp.db())?;
+        let id = store.create("after-cancel").await?;
+        store
+            .append(&id, 0, &[json!({"content": "durable"})])
+            .await?;
+        drop(store);
+        assert_eq!(
+            Store::open(&temp.db())?.load(&id).await?,
+            vec![json!({"content": "durable"})]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_removes_only_its_own_orphaned_staging_and_restarts_complete() -> Result<()> {
+        let temp = Temp::new();
+        // A builder that died before publishing leaves its staging name behind with the
+        // staging-only header. Recovery removes that one name under the initialization lock
+        // and publishes exactly one complete store.
+        let orphan = temp.0.join(".lyon-init-999999-0");
+        {
+            let mut db = Connection::open(&orphan)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (_, sql) in schema() {
+                tx.execute_batch(&sql)?;
+            }
+            tx.pragma_update(None, "application_id", STAGING_APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        // Names that merely share the prefix are the user's: recovery leaves them alone,
+        // even a numeric lookalike such as `.lyon-init-123-456`.
+        let lookalikes = [
+            ".lyon-init-notes.txt",
+            ".lyon-init-",
+            ".lyon-init-7-x",
+            ".lyon-init--1",
+            ".lyon-init-1-2-3",
+        ];
+        for name in lookalikes {
+            std::fs::write(temp.0.join(name), name.as_bytes()).unwrap();
+        }
+        // A real, populated Lyon store that merely carries that staging-shaped name is still
+        // the user's: it has the published application id, not the staging marker.
+        let owned = temp.0.join(".lyon-init-123-456");
+        let kept = {
+            let mut db = Connection::open(&owned)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (_, sql) in schema() {
+                tx.execute_batch(&sql)?;
+            }
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+            let owner = Store::open(&owned)?;
+            let id = owner.create("user-kept").await?;
+            owner.append(&id, 0, &[json!({"content": "not an orphan"})]).await?;
+            id
+        };
+        let store = Store::open(&temp.db())?;
+        assert!(!orphan.exists(), "orphan staging is recovered");
+        for name in lookalikes {
+            assert_eq!(
+                std::fs::read(temp.0.join(name))?,
+                name.as_bytes(),
+                "{name} is not a staging name of ours and must survive"
+            );
+        }
+        assert!(owned.exists(), "a populated Lyon store with a staging-shaped name survives");
+        assert_eq!(
+            Store::open(&owned)?.load(&kept).await?,
+            vec![json!({"content": "not an orphan"})]
+        );
+        let names: Vec<_> = std::fs::read_dir(&temp.0)?
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.contains(&std::ffi::OsString::from("store.db")));
+        assert!(
+            names
+                .iter()
+                .all(|name| !staging_name(name) || name == ".lyon-init-123-456"),
+            "only the numeric lookalike the user owns keeps a staging-shaped name"
+        );
+
+        let id = store.create("restart").await?;
+        store
+            .append(&id, 0, &[json!({"content": "durable"})])
+            .await?;
+        drop(store);
+        let reopened = Store::open(&temp.db())?;
+        assert_eq!(
+            reopened.load(&id).await?,
+            vec![json!({"content": "durable"})]
+        );
+        assert!(std::fs::read_dir(&temp.0)?.all(|entry| {
+            let name = entry.unwrap().file_name();
+            !staging_name(&name) || name == ".lyon-init-123-456"
+        }));
+        Ok(())
     }
     use serde_json::json;
     use std::path::PathBuf;

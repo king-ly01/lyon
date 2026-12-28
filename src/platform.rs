@@ -59,6 +59,79 @@ fn temporary_name() -> String {
     format!(".lyon-{}-{}", std::process::id(), serial())
 }
 
+/// Windows transient policy: a scanner/process hold is access denied (5), sharing
+/// violation (32) or lock violation (33). A destination collision (80/183) is never
+/// transient. Kept separate from native classification so Unix raw codes are not read
+/// through the Win32 table.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_transient_io(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+        || (error.raw_os_error().is_none()
+            && error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Native classifier: only Windows reads the Win32 transient table. Unix keeps the
+/// installer's original rule and retries a genuine permission denial however it was
+/// classified; no errno is ever read through the Win32 table, so EIO (5) on Unix is not
+/// mistaken for a scanner hold.
+pub(crate) fn transient_io(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        windows_transient_io(error)
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+    }
+}
+
+/// Bounded transient retry shared by updater and publication paths. Sleeps are
+/// injected so tests observe the exact policy and attempts without waiting.
+pub(crate) fn retry_transient_with<T, F, S>(op: F, sleep: S) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+    S: FnMut(std::time::Duration),
+{
+    retry_transient_with_policy(op, sleep, transient_io)
+}
+
+pub(crate) fn retry_transient_with_policy<T, F, S, P>(
+    mut op: F,
+    mut sleep: S,
+    transient: P,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+    S: FnMut(std::time::Duration),
+    P: Fn(&std::io::Error) -> bool,
+{
+    const DELAYS: [u64; 5] = [100, 200, 400, 800, 1000];
+    let mut last = None;
+    for (i, ms) in std::iter::once(&0u64).chain(DELAYS.iter()).enumerate() {
+        if i > 0 {
+            sleep(std::time::Duration::from_millis(*ms));
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if transient(&error) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "transient filesystem operation failed",
+        )
+    }))
+}
+
+pub(crate) fn retry_transient<T, F>(op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    retry_transient_with(op, std::thread::sleep)
+}
+
 // The Win32 values, which `std` keeps to itself; the `windows` crate is not a dependency.
 #[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -149,6 +222,50 @@ mod raw {
     struct FILE_ATTRIBUTE_TAG_INFO {
         attributes: u32,
         reparse_tag: u32,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        #[link_name = "SHGetFolderPathW"]
+        fn sh_get_folder_path(
+            hwnd: *mut c_void,
+            csidl: i32,
+            token: *mut c_void,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+
+    /// The user's local application data directory, as the system's own configuration
+    /// names it. Reading it from the environment instead would let two processes of one
+    /// user that were started with different `TEMP` values disagree about a lock.
+    pub(super) fn local_app_data() -> std::io::Result<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+        const CSIDL_LOCAL_APPDATA: i32 = 0x001c;
+        const CSIDL_FLAG_CREATE: i32 = 0x8000;
+        const MAX_PATH: usize = 260;
+        let mut buffer = [0u16; MAX_PATH + 1];
+        // SAFETY: `buffer` holds `MAX_PATH + 1` units and the call writes at most
+        // `MAX_PATH` of them, terminating the path with NUL.
+        let code = unsafe {
+            sh_get_folder_path(
+                std::ptr::null_mut(),
+                CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE,
+                std::ptr::null_mut(),
+                0,
+                buffer.as_mut_ptr(),
+            )
+        };
+        if code < 0 {
+            return Err(std::io::Error::other(format!(
+                "no local application data directory: {code:#x}"
+            )));
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        Ok(std::ffi::OsString::from_wide(&buffer[..end]))
     }
 
     unsafe extern "system" {
@@ -808,12 +925,19 @@ impl Dir {
     #[cfg(unix)]
     pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
         let meta = self.file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        match usable_identity((meta.dev(), meta.ino())) {
+            Some(key) => Ok(key),
+            // Without a stable identity two directories could share a lock or patch-map
+            // entry. Names are not available through this descriptor, so fail closed.
+            None => Err("filesystem does not expose a usable directory identity".into()),
+        }
     }
 
     #[cfg(windows)]
     pub(crate) fn lock_key(&self) -> Result<(u64, u64)> {
-        Ok(raw::lock_key(&open_checked(&self.path, true)?)?)
+        let checked = open_checked(&self.path, true)?;
+        let identity = identity_query(raw::lock_key(&checked))?;
+        Ok(lock_hash(identity, &self.path))
     }
 
     /// Unlike child_or_create, never claims an existing directory for rollback.
@@ -901,8 +1025,9 @@ impl Dir {
     }
 
     /// Locks the directory for exclusive use until the guard is dropped. The lock is
-    /// advisory and sits on the directory itself, so every writer that reaches a file
-    /// through this directory agrees on it.
+    /// advisory: on Unix it sits on the directory itself, on Windows on one regular file
+    /// per directory in the shared per-user lock directory. Either way every writer that
+    /// reaches a file through this directory agrees on it.
     pub fn lock(&self) -> Result<LockGuard> {
         #[cfg(unix)]
         {
@@ -912,37 +1037,56 @@ impl Dir {
         }
         #[cfg(windows)]
         {
-            // Win32 LockFileEx does not support directory handles (returns ERROR_INVALID_PARAMETER,
-            // os error 87). Validate the target directory first, then lock a deterministic regular
-            // file in the per-user temp lock directory so workspaces and config dirs stay clean.
-            open_checked(&self.path, true)?;
-            let canonical = self
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| self.path.clone());
-            let mut hash_a: u64 = 0xcbf29ce484222325;
-            let mut hash_b: u64 = 0x100000001b3;
-            for unit in canonical.as_os_str().encode_wide() {
-                hash_a = (hash_a ^ u64::from(unit)).wrapping_mul(0x100000001b3);
-                hash_b = (hash_b ^ u64::from(unit).rotate_left(7)).wrapping_mul(0x9e3779b97f4a7c15);
-            }
-            let locks_dir = std::env::temp_dir().join("lyon-locks");
-            std::fs::create_dir_all(&locks_dir)?;
-            let lock_path = locks_dir.join(format!("{hash_a:016x}{hash_b:016x}.lock"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&lock_path)?;
-            let metadata = file.metadata()?;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file()
-            {
-                return Err(Reparse.into());
-            }
+            let file = self.lock_file()?;
             file.lock()?;
             Ok(LockGuard { file })
         }
+    }
+
+    /// Takes the same lock as [`Dir::lock`] only when nothing else holds it: `None` when
+    /// another holder has it. A contender proves contention with it instead of racing for
+    /// it and hoping a sleep was long enough.
+    #[cfg(test)]
+    pub fn try_lock(&self) -> Result<Option<LockGuard>> {
+        #[cfg(unix)]
+        {
+            let dir = self.reopen()?;
+            match dir.file.try_lock() {
+                Ok(()) => Ok(Some(LockGuard { dir })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let file = self.lock_file()?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(LockGuard { file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        }
+    }
+
+    /// The regular file this directory's lock rides on. Win32 LockFileEx does not support
+    /// directory handles (it answers ERROR_INVALID_PARAMETER, os error 87), so the target
+    /// directory is validated first and the lock sits on a file named by its identity in
+    /// the one shared per-user lock directory, so workspaces and config dirs stay clean.
+    #[cfg(windows)]
+    fn lock_file(&self) -> Result<File> {
+        let (hash_a, hash_b) = self.lock_key()?;
+        let lock_path = shared_lock_dir()?.join(format!("{hash_a:016x}{hash_b:016x}.lock"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&lock_path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+            return Err(Reparse.into());
+        }
+        Ok(file)
     }
 
     /// Flushes what was written below it: on Unix the directory's entries; on Windows the
@@ -992,6 +1136,70 @@ pub(crate) struct Staged<'a> {
     name: String,
 }
 
+/// An identity is usable only when both its volume/device and file index are nonzero:
+/// some filesystems report `(volume, 0)`, which would merge every directory on the volume.
+pub(crate) fn usable_identity(identity: (u64, u64)) -> Option<(u64, u64)> {
+    (identity.0 != 0 && identity.1 != 0).then_some(identity)
+}
+
+/// The one lock directory every process of this user shares. Its location comes from the
+/// system's per-user configuration, never from this process's environment, so two
+/// processes started with different TMP/TEMP still lock the same file for one directory.
+#[cfg(windows)]
+fn shared_lock_dir() -> Result<PathBuf> {
+    let dir = PathBuf::from(raw::local_app_data()?).join("lyon").join("locks");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Filesystems may report that identity queries are unsupported (or answer with zero
+/// indices). Those fall back to the path hash; genuine I/O errors stay errors.
+#[cfg(any(windows, test))]
+fn unsupported_identity_query(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 50 | 120))
+}
+
+#[cfg(any(windows, test))]
+fn identity_query(
+    query: std::io::Result<(u64, u64)>,
+) -> std::io::Result<Option<(u64, u64)>> {
+    match query {
+        Ok(key) => Ok(usable_identity(key)),
+        Err(error) if unsupported_identity_query(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn path_lock_hash(path: &Path, fold_case: bool) -> (u64, u64) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let spelling = canonical.to_string_lossy();
+    let normalized = if fold_case {
+        spelling.to_lowercase()
+    } else {
+        spelling.into_owned()
+    };
+    let mut hash_a: u64 = 0xcbf29ce484222325;
+    let mut hash_b: u64 = 0x100000001b3;
+    for unit in normalized.encode_utf16() {
+        hash_a = (hash_a ^ u64::from(unit)).wrapping_mul(0x100000001b3);
+        hash_b = (hash_b ^ u64::from(unit).rotate_left(7)).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    (hash_a, hash_b)
+}
+
+/// Stable key for directory locking. The checked `(volume, file index)` identity is
+/// preferred because aliases and case variants of one directory agree on it. Filesystems
+/// without usable IDs fall back to a deterministic case-normalized path hash, never the
+/// case-sensitive UTF-16 spelling.
+#[cfg(any(windows, test))]
+fn lock_hash(identity: Option<(u64, u64)>, path: &Path) -> (u64, u64) {
+    if let Some(key) = identity.and_then(usable_identity) {
+        return key;
+    }
+    path_lock_hash(path, true)
+}
+
 impl Staged<'_> {
     pub(crate) fn keep(mut self) -> String {
         std::mem::take(&mut self.name)
@@ -1018,19 +1226,9 @@ impl Staged<'_> {
             let from = self.dir.below(&self.name)?;
             let to = self.dir.below(target)?;
             if replace {
-                std::fs::rename(from, to)?;
+                retry_transient(|| std::fs::rename(&from, &to))?;
             } else {
-                let wide = |path: &Path| {
-                    path.as_os_str()
-                        .encode_wide()
-                        .chain([0])
-                        .collect::<Vec<_>>()
-                };
-                let (from, to) = (wide(&from), wide(&to));
-                // SAFETY: both paths are nul-terminated and alive for the call.
-                if unsafe { raw::move_file(from.as_ptr(), to.as_ptr()) } == 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+                move_no_replace(&from, &to)?;
             }
         }
         self.name.clear();
@@ -1382,11 +1580,13 @@ pub(crate) fn file_key(file: &File) -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        usable_identity((meta.dev(), meta.ino()))
+            .ok_or_else(|| "filesystem does not expose a usable file identity".into())
     }
     #[cfg(windows)]
     {
-        Ok(raw::lock_key(file)?)
+        identity_query(raw::lock_key(file))?
+            .ok_or_else(|| "filesystem does not expose a usable file identity".into())
     }
 }
 
@@ -2208,10 +2408,23 @@ fn cmd_line(command: &str) -> String {
         .filter(|c| *c == '\t' || !c.is_control())
         .collect();
     if joined.is_empty() {
-        "/D /S /C \"chcp 65001 >nul\"".into()
+        raw_cmd_line("chcp 65001 >nul")
     } else {
-        format!("/D /S /C \"chcp 65001 >nul & {joined}\"")
+        raw_cmd_line(&format!("chcp 65001 >nul & {joined}"))
     }
+}
+
+#[cfg(any(windows, test))]
+fn raw_cmd_line(body: &str) -> String {
+    format!("/D /S /C \"{body}\"")
+}
+
+/// Hook command line handed to `cmd.exe` unchanged as one raw argument. Hooks keep
+/// their own shell selection, multiline body and exit status; only the outer quoting
+/// and AutoRun suppression are shared with the general shell constructor.
+#[cfg(any(windows, test))]
+pub(crate) fn hook_cmd_line(command: &str) -> String {
+    raw_cmd_line(command)
 }
 
 /// Whether a line is nothing but a comment under cmd.exe: `rem`, `@rem`, or a label,
@@ -3057,14 +3270,40 @@ pub fn publish_new(temporary: &Path, path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        // A second name for the same file, refused when the name is taken; the temporary
-        // name goes away with the caller's cleanup and leaves a single link behind.
-        match std::fs::hard_link(temporary, path) {
+        // Same non-overwriting move as staged publication: the caller's cleanup removes
+        // the temporary name on either outcome, leaving one complete destination.
+        match move_no_replace(temporary, path) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if already_exists(&error) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// A destination collision is a real result, never a transient scanner hold.
+#[cfg(any(windows, test))]
+fn already_exists(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(80 | 183))
+}
+
+#[cfg(windows)]
+pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    retry_transient(|| {
+        // SAFETY: both paths are nul-terminated and live for the call.
+        if unsafe { raw::move_file(from.as_ptr(), to.as_ptr()) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// The tree a child started through [`own_group`] leads, ended with everything in it
@@ -3341,6 +3580,87 @@ mod tests {
     /// LNX-P2-4: the `%XX` fallback is only ever a name, never a path. A decoded
     /// separator, `..`, NUL, or an empty decode is refused before `openat` sees it,
     /// so nothing outside the directory is reachable through a spelled component.
+    /// One directory lock is exclusive: a second holder waits for the first to release it
+    /// and only then takes it. The order is established by a probe and a condvar handshake,
+    /// never by sleeping — the contender proves the lock is still held before blocking.
+    #[test]
+    fn directory_lock_excludes_a_second_holder_until_release() {
+        use std::sync::{Arc, Condvar, Mutex};
+        #[derive(Default)]
+        struct Probe {
+            contended: Option<bool>,
+            acquired: bool,
+        }
+
+        let scratch = Scratch::new();
+        let workspace = scratch.0.join("locked");
+        std::fs::create_dir(&workspace).unwrap();
+        let held = Dir::open_absolute(&workspace).unwrap().lock().unwrap();
+        assert!(
+            Dir::open_absolute(&workspace).unwrap().try_lock().unwrap().is_none(),
+            "a held lock is not handed to a second opener"
+        );
+
+        let state = Arc::new((Mutex::new(Probe::default()), Condvar::new()));
+        let waiting = std::thread::spawn({
+            let state = state.clone();
+            let workspace = workspace.clone();
+            move || {
+                let dir = Dir::open_absolute(&workspace).unwrap();
+                let contended = dir.try_lock().unwrap().is_none();
+                let (probe, changed) = &*state;
+                *probe.lock().unwrap() = Probe {
+                    contended: Some(contended),
+                    acquired: false,
+                };
+                changed.notify_all();
+                let guard = dir.lock().unwrap();
+                *probe.lock().unwrap() = Probe {
+                    contended: Some(contended),
+                    acquired: true,
+                };
+                changed.notify_all();
+                drop(guard);
+            }
+        });
+
+        let (probe, changed) = &*state;
+        let (reached, reaching) = changed
+            .wait_timeout_while(probe.lock().unwrap(), Duration::from_secs(10), |probe| {
+                probe.contended.is_none()
+            })
+            .unwrap();
+        assert!(!reaching.timed_out(), "the contender reached the lock");
+        assert_eq!(
+            reached.contended,
+            Some(true),
+            "the contender meets the lock while it is held"
+        );
+        assert!(!reached.acquired, "a held lock cannot be taken");
+        drop(reached);
+
+        drop(held);
+        let (reacquired, reacquiring) = changed
+            .wait_timeout_while(probe.lock().unwrap(), Duration::from_secs(10), |probe| {
+                !probe.acquired
+            })
+            .unwrap();
+        assert!(
+            !reacquiring.timed_out(),
+            "the contender takes the lock once it is released"
+        );
+        drop(reacquired);
+        waiting.join().unwrap();
+        assert!(
+            Dir::open_absolute(&workspace)
+                .unwrap()
+                .try_lock()
+                .unwrap()
+                .is_some(),
+            "the guard leaves with the thread"
+        );
+    }
+
     #[test]
     fn lnx_p2_4_decoded_component_cannot_escape_the_directory() {
         use std::ffi::OsStr;
@@ -3724,6 +4044,165 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "0022\n");
         assert_eq!(mode("plain"), 0o644, "new files are 0644 under a 077 parent");
         assert_eq!(mode("made"), 0o755, "new directories are 0755");
+    }
+
+    #[test]
+    fn retry_transient_policy_retries_only_scanner_holds() {
+        let mut sleeps = Vec::new();
+        let mut attempts = 0;
+        retry_transient_with_policy(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(7)
+                }
+            },
+            |delay| sleeps.push(delay),
+            windows_transient_io,
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, [Duration::from_millis(100), Duration::from_millis(200)]);
+
+        for code in [5, 32, 33] {
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| {},
+                windows_transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 6, "initial try plus five bounded retries");
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+        for code in [80, 183, 2] {
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| panic!("non-transient error must not sleep"),
+                windows_transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+            assert!(!windows_transient_io(&error));
+        }
+        #[cfg(unix)]
+        for code in [5, 32, 33] {
+            assert!(!transient_io(&std::io::Error::from_raw_os_error(code)));
+            let mut attempts = 0;
+            retry_transient_with::<(), _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                |_| panic!("Unix raw codes are not Windows scanner holds"),
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+        }
+        // A genuine permission denial keeps the installer's bounded retry on Unix; only the
+        // Windows scanner table stays out of it.
+        #[cfg(unix)]
+        {
+            let error = std::io::Error::from_raw_os_error(13);
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(transient_io(&error), "unix access denied stays transient");
+            let mut attempts = 0;
+            let error = retry_transient_with_policy::<(), _, _, _>(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(13))
+                },
+                |_| {},
+                transient_io,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 6, "initial try plus five bounded retries");
+            assert_eq!(error.raw_os_error(), Some(13));
+        }
+    }
+
+    #[test]
+    fn destination_collision_is_not_transient() {
+        for code in [80, 183] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(already_exists(&error));
+            assert!(!transient_io(&error));
+        }
+        assert!(already_exists(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
+        for code in [5, 32, 33] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!already_exists(&error));
+            assert!(windows_transient_io(&error));
+        }
+    }
+
+    #[test]
+    fn lock_key_prefers_identity_and_falls_back_case_insensitively() {
+        assert_eq!(
+            lock_hash(Some((9, 42)), std::path::Path::new("C:/A")),
+            (9, 42)
+        );
+        let upper = std::path::PathBuf::from("/nonexistent/Lyon-Case-Test/Sub");
+        let lower = std::path::PathBuf::from("/nonexistent/lyon-case-test/sub");
+        assert_eq!(lock_hash(None, &upper), lock_hash(None, &lower));
+        assert_eq!(lock_hash(None, &upper), lock_hash(None, &upper));
+        assert_ne!(
+            lock_hash(None, &upper),
+            lock_hash(None, std::path::Path::new("/nonexistent/other"))
+        );
+        let volume_only = (9, 0);
+        let second_path = std::path::Path::new("/nonexistent/second");
+        assert_ne!(
+            lock_hash(Some(volume_only), &upper),
+            lock_hash(Some(volume_only), second_path),
+            "distinct directories sharing a volume with zero indices must not merge"
+        );
+        assert_eq!(
+            lock_hash(Some((0, 42)), &upper),
+            lock_hash(None, &upper),
+            "zero volume falls back to the path hash"
+        );
+        assert_eq!(lock_hash(Some((9, 42)), &upper), (9, 42));
+        assert_eq!(
+            identity_query(Ok(volume_only)).unwrap(),
+            None,
+            "zero index is unusable"
+        );
+        assert_eq!(identity_query(Ok((9, 42))).unwrap(), Some((9, 42)));
+        assert!(identity_query(Err(std::io::Error::from_raw_os_error(1))).is_ok());
+        assert_eq!(
+            identity_query(Err(std::io::Error::from_raw_os_error(5)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5),
+            "genuine I/O errors are not hidden by the fallback"
+        );
+    }
+
+    #[test]
+    fn hook_cmd_line_preserves_the_whole_command_as_one_raw_argument() {
+        let command = "\"C:\\Program Files\\工具\\hook.exe\" --flag \"a b\" | findstr 中文 > out.txt & echo ^& 100% \\path";
+        assert_eq!(
+            hook_cmd_line(command),
+            format!("/D /S /C \"{command}\"")
+        );
+        let multiline = "echo first\r\necho second\necho \"quoted\"";
+        assert_eq!(
+            hook_cmd_line(multiline),
+            format!("/D /S /C \"{multiline}\"")
+        );
+        assert_eq!(hook_cmd_line("echo (x) & echo )"), "/D /S /C \"echo (x) & echo )\"");
     }
 
     #[test]

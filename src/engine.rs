@@ -16395,16 +16395,59 @@ mod tests {
         assert!(text.contains("◐ Read files"));
     }
 
+    /// A command that creates `path` with the platform shell the hooks and tools share.
+    #[cfg(unix)]
+    fn shell_touch(path: &std::path::Path) -> String {
+        format!("touch '{}'", path.display())
+    }
+
+    #[cfg(windows)]
+    fn shell_touch(path: &std::path::Path) -> String {
+        format!("type nul > \"{}\"", path.display())
+    }
+
+    #[cfg(unix)]
+    fn shell_blocked_hook() -> String {
+        "echo 'shell blocked by policy' >&2; exit 2".to_owned()
+    }
+
+    #[cfg(windows)]
+    fn shell_blocked_hook() -> String {
+        "echo shell blocked by policy 1>&2 & exit /b 2".to_owned()
+    }
+
+    #[cfg(unix)]
+    fn hook_success() -> String {
+        "exit 0".to_owned()
+    }
+
+    #[cfg(windows)]
+    fn hook_success() -> String {
+        "exit /b 0".to_owned()
+    }
+
     #[tokio::test]
     async fn pre_tool_hooks_block_tools_and_post_tool_hooks_follow_completed_ones() {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.join("input.txt"), "fixture text").unwrap();
-        let (marker, posted) = (fixture.root.join("marker"), fixture.root.join("posted"));
+        let (marker, posted, shell_posted) = (
+            fixture.root.join("marker"),
+            fixture.root.join("posted"),
+            fixture.root.join("shell-posted"),
+        );
+        let shell_call = shell_touch(&marker);
         let hooks = crate::hooks::Hooks::parse(
-            format!(
-                r#"{{"pre_tool":[{{"tool":"shell","command":"echo 'shell blocked by policy' >&2; exit 2"}},{{"tool":"read_file","command":"exit 0"}}],"post_tool":[{{"tool":"read_file","command":"touch '{}'"}}]}}"#,
-                posted.display()
-            )
+            json!({
+                "pre_tool": [
+                    {"tool": "shell", "command": shell_blocked_hook()},
+                    {"tool": "read_file", "command": hook_success()},
+                ],
+                "post_tool": [
+                    {"tool": "read_file", "command": shell_touch(&posted)},
+                    {"tool": "shell", "command": shell_touch(&shell_posted)},
+                ],
+            })
+            .to_string()
             .as_bytes(),
         )
         .unwrap();
@@ -16429,7 +16472,7 @@ mod tests {
         fixture.request().await.answer(call_as(
             "shell-1",
             "shell",
-            json!({"command": format!("touch '{}'", marker.display())}),
+            json!({"command": shell_call}),
         ));
         assert!(!marker.exists(), "a blocked shell never runs");
         let request = fixture.request().await;
@@ -16441,6 +16484,10 @@ mod tests {
             !posted.exists(),
             "post_tool hooks only follow tools that ran"
         );
+        assert!(
+            !shell_posted.exists(),
+            "the denied shell's own post_tool hook is suppressed too"
+        );
         // The exit-0 pre_tool hook lets the read through, and its post_tool hook follows it.
         request.answer(call_as("read-1", "read_file", json!({"path":"input.txt"})));
         let request = fixture.request().await;
@@ -16449,6 +16496,10 @@ mod tests {
             "1: fixture text\n"
         );
         assert!(posted.exists(), "the post_tool hook ran after the read");
+        assert!(
+            !shell_posted.exists(),
+            "no shell post_tool hook runs when no shell completed"
+        );
         request.answer(answer("done"));
         task.await.unwrap().unwrap();
         assert!(!marker.exists());
@@ -16468,8 +16519,7 @@ mod tests {
             (
                 "shell".to_owned(),
                 format!(
-                    "Shell touch '{}' · blocked by pre_tool hook: shell blocked by policy",
-                    marker.display()
+                    "Shell {shell_call} · blocked by pre_tool hook: shell blocked by policy"
                 ),
                 false
             )
