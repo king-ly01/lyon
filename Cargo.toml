@@ -32,6 +32,8 @@ lyon-tui = { path = "crates/lyon-tui" }
 lyon-server = { path = "crates/lyon-server" }
 lyon-desktop-client = { path = "crates/lyon-desktop-client" }
 lyon-codeintel = { path = "crates/lyon-codeintel" }
+lyon-memory = { path = "crates/lyon-memory" }
+lyon-compiler = { path = "crates/lyon-compiler" }
 
 # The terminal and the process layer differ per platform; the file layer (`src/platform.rs`)
 # uses only `std` on Windows.
@@ -60,7 +62,7 @@ resolver = "2"
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = true
 codegen-units = 1
 panic = "abort"
-opt-level = "s"
+opt-level = "z"

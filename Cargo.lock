@@ -897,6 +897,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyon-compiler"
+version = "0.1.0"
+dependencies = [
+ "lyon-contracts",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "lyon-contracts"
 version = "0.2.0"
 dependencies = [
@@ -931,6 +941,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyon-memory"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lyon-ai",
+ "lyon-codeintel",
+ "lyon-contracts",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "lyon-protocol"
 version = "0.1.0"
 dependencies = [
@@ -952,9 +977,11 @@ dependencies = [
  "libc",
  "lyon-ai",
  "lyon-codeintel",
+ "lyon-compiler",
  "lyon-contracts",
  "lyon-core",
  "lyon-desktop-client",
+ "lyon-memory",
  "lyon-protocol",
  "lyon-sandbox",
  "lyon-server",

@@ -1094,6 +1094,284 @@ impl ConfinedDir {
             std::fs::rename(&tmp, &target)
         }
     }
+
+    /// Creates a brand-new regular file relative to this open directory handle (`O_CREAT|O_EXCL|O_NOFOLLOW`
+    /// on Unix; `NtCreateFile(FILE_CREATE | FILE_OPEN_REPARSE_POINT)` on Windows) and syncs it.
+    pub fn create_new_file(&self, name: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
+        validate_single_component(name)?;
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let c_name = CString::new(name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in file name")
+            })?;
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+            let res = (|| -> io::Result<()> {
+                file.write_all(bytes)?;
+                if unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o777) as libc::mode_t) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                file.sync_all()
+            })();
+            drop(file);
+            if let Err(e) = res {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0);
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            let _ = mode;
+            let raw = win_nt::nt_open_relative(
+                self.handle.0,
+                name,
+                win_nt::FILE_WRITE_DATA
+                    | win_nt::FILE_WRITE_ATTRIBUTES
+                    | win_nt::DELETE
+                    | win_nt::SYNCHRONIZE,
+                win_nt::FILE_CREATE,
+                win_nt::FILE_NON_DIRECTORY_FILE
+                    | win_nt::FILE_OPEN_REPARSE_POINT
+                    | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            )?;
+            let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
+            let res = (|| -> io::Result<()> {
+                file.write_all(bytes)?;
+                if unsafe { win_nt::FlushFileBuffers(file.as_raw_handle()) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                win_nt::nt_mark_delete(file.as_raw_handle());
+                drop(file);
+                return Err(e);
+            }
+            drop(file);
+            Ok(())
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = mode;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path.join(name))?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        }
+    }
+
+    /// Unlinks a regular non-symlink file relative to this open directory handle
+    /// (`fstatat(AT_SYMLINK_NOFOLLOW)` + `unlinkat` on Unix; `NtCreateFile(DELETE|FILE_OPEN_REPARSE_POINT)` + `FILE_DISPOSITION_INFORMATION` on Windows).
+    pub fn unlink_regular_file(&self, name: &str) -> io::Result<()> {
+        validate_single_component(name)?;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+            let c_name = CString::new(name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in file name")
+            })?;
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing confined unlink on symlink/non-regular file: {name}"),
+                ));
+            }
+            if unsafe { libc::unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            let raw = match win_nt::nt_open_relative(
+                self.handle.0,
+                name,
+                win_nt::FILE_READ_ATTRIBUTES | win_nt::DELETE | win_nt::SYNCHRONIZE,
+                win_nt::FILE_OPEN,
+                win_nt::FILE_NON_DIRECTORY_FILE
+                    | win_nt::FILE_OPEN_REPARSE_POINT
+                    | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+            ) {
+                Ok(h) => h,
+                Err(_) => return Ok(()),
+            };
+            let file = unsafe { std::fs::File::from_raw_handle(raw) };
+            let info = win_nt::query_handle_info(file.as_raw_handle())?;
+            if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) != 0
+                || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing confined unlink on Windows reparse/dir: {name}"),
+                ));
+            }
+            win_nt::nt_mark_delete(file.as_raw_handle());
+            drop(file);
+            Ok(())
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let target = self.path.join(name);
+            match std::fs::remove_file(target) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// Creates all missing subdirectories along `rel_dirs` anchored strictly from `workspace_root`
+    /// using `mkdirat` + `openat(..., O_NOFOLLOW | O_DIRECTORY)` on Unix (never following symlinks!).
+    pub fn ensure_confined_dirs(workspace_root: &Path, rel_dirs: &[String]) -> io::Result<()> {
+        for seg in rel_dirs {
+            validate_single_component(seg)?;
+        }
+        let canon_root = std::fs::canonicalize(workspace_root)?;
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+            let root_c = CString::new(canon_root.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in workspace root")
+            })?;
+            let raw = unsafe {
+                libc::open(
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            for seg in rel_dirs {
+                let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in dir segment")
+                })?;
+                let mk = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                if mk != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(err);
+                    }
+                }
+                let next = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("symlink directory refused during confined mkdir: {seg}"),
+                        ));
+                    }
+                    return Err(err);
+                }
+                cur_fd = unsafe { OwnedFd::from_raw_fd(next) };
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            const FILE_OPEN_IF: u32 = 3;
+            let root_wide: Vec<u16> = canon_root.as_os_str().encode_wide().chain(Some(0)).collect();
+            let root_raw = unsafe {
+                win_nt::CreateFileW(
+                    root_wide.as_ptr(),
+                    win_nt::FILE_LIST_DIRECTORY | win_nt::FILE_TRAVERSE | win_nt::SYNCHRONIZE,
+                    win_nt::FILE_SHARE_ALL,
+                    core::ptr::null_mut(),
+                    win_nt::OPEN_EXISTING,
+                    win_nt::FILE_FLAG_BACKUP_SEMANTICS | win_nt::FILE_FLAG_OPEN_REPARSE_POINT,
+                    core::ptr::null_mut(),
+                )
+            };
+            if root_raw.is_null() || root_raw == win_nt::INVALID_HANDLE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur = WinDirHandle(root_raw);
+            for seg in rel_dirs {
+                let next_raw = win_nt::nt_open_relative(
+                    cur.0,
+                    seg,
+                    win_nt::FILE_LIST_DIRECTORY | win_nt::FILE_TRAVERSE | win_nt::SYNCHRONIZE,
+                    FILE_OPEN_IF,
+                    win_nt::FILE_DIRECTORY_FILE
+                        | win_nt::FILE_OPEN_REPARSE_POINT
+                        | win_nt::FILE_SYNCHRONOUS_IO_NONALERT,
+                )?;
+                let next = WinDirHandle(next_raw);
+                let info = win_nt::query_handle_info(next.0)?;
+                if (info.file_attributes & win_nt::FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (info.file_attributes & win_nt::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Windows reparse/non-dir refused during mkdir: {seg}"),
+                    ));
+                }
+                cur = next;
+            }
+            Ok(())
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let mut cur = canon_root;
+            for seg in rel_dirs {
+                cur.push(seg);
+                let _ = std::fs::create_dir(&cur);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Convenience helper reading a workspace-confined file via directory-handle traversal (`O_NOFOLLOW`).

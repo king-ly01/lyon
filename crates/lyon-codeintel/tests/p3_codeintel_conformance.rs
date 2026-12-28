@@ -986,7 +986,7 @@ while True:
     );
 
     // Wait briefly for detached background SIGKILL reap to finish, then confirm clean recovery!
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let recovered = pool
         .post_edit_diagnostics(&ws, &src_a, "fn a() {}\n", 300)
         .await

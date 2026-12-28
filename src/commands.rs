@@ -1314,7 +1314,7 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
     // is not among them: the terminal forks the committed snapshot and parks the turn.
     if busy
         && ((name == "/trust" && !matches!(arg, "" | "status"))
-            || matches!(name, "/undo" | "/redo")
+            || matches!(name, "/undo" | "/redo" | "/branch" | "/merge-branch" | "/rewind")
             || (!arg.is_empty() && matches!(name, "/cd" | "/open" | "/project" | "/projects" | "/mode" | "/agents")))
     {
         return Err(crate::t!("请等待队列完成后再切换").into());
@@ -1333,6 +1333,15 @@ fn execute_inner(chat: &mut Chat, name: &str, arg: &str, busy: bool) -> Result<S
             let new = rt.block_on(store.fork(id()?, if arg.is_empty() { crate::t!("会话分支") } else { arg }))?;
             chat.switch_session(Some(new.clone()));
             Ok(crate::t!("已分叉：{new}", new = new))
+        }
+        "/tree" | "/branch" | "/merge-branch" | "/rewind" | "/compile-skill" => {
+            if matches!(name, "/rewind")
+                && crate::execution_policy(settings.permissions, settings.execution).write
+                    == crate::permissions::Level::Deny
+            {
+                return Err("当前权限或模式禁止原子回溯文件".into());
+            }
+            crate::p4_runtime::handle_slash_command(name, arg, &settings.root, chat.id.as_deref())
         }
         "/undo" | "/redo" => {
             if crate::execution_policy(settings.permissions, settings.execution).write == crate::permissions::Level::Deny {

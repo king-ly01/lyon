@@ -9,6 +9,7 @@ mod commands;
 mod commands_catalog;
 mod context;
 mod codeintel;
+mod p4_runtime;
 mod desktop;
 #[cfg(target_os = "linux")]
 mod detached;
@@ -2522,6 +2523,7 @@ struct DesktopdExitGuard;
 
 impl Drop for DesktopdExitGuard {
     fn drop(&mut self) {
+        p4_runtime::shutdown_p4_runtime();
         if let Err(e) = codeintel::shutdown_global_lsp_pool() {
             eprintln!("Lyon: codeintel LSP shutdown error: {e}");
         }
@@ -2544,6 +2546,7 @@ fn main() {
             return;
         }
         report_error(&format!("Lyon: {error}"));
+        p4_runtime::shutdown_p4_runtime();
         if let Err(e) = codeintel::shutdown_global_lsp_pool() {
             eprintln!("Lyon: codeintel LSP shutdown error: {e}");
         }
