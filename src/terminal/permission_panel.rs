@@ -71,7 +71,11 @@ impl PermissionPanel {
             if let Some(event) = input.next(1000)? { return Ok(event); }
         };
         #[cfg(not(windows))]
-        let next = event::read;
+        let mut input = unix_input::Input::default();
+        #[cfg(not(windows))]
+        let next = || loop {
+            if let Some(event) = input.next(1000)? { return Ok(event); }
+        };
         Ok(Self::read_confirmation(next)?)
     }
 

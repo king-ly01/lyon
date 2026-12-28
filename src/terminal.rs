@@ -22,6 +22,8 @@ mod connect;
 mod rule_book;
 #[cfg(any(windows, test))]
 mod windows_input;
+#[cfg(not(windows))]
+mod unix_input;
 
 use crate::engine::SandboxChoice;
 use crate::commands_catalog::{Catalog, CustomCommand};
@@ -30,8 +32,6 @@ use crate::progress::Event as Update;
 use crate::render::{ColorTier, Density, Markdown, clip, styled};
 use crate::{Result, clean as safe, history};
 use connect::{Connect, Outcome, Polled};
-#[cfg(not(windows))]
-use crossterm::event;
 use crossterm::{
     cursor,
     event::{
@@ -4138,6 +4138,8 @@ pub fn run_live(mode: Mode, color: bool, mut chat: crate::Chat, pick_effort: boo
 fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool) -> Result<()> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
+    #[cfg(not(windows))]
+    let mut input = unix_input::Input::default();
     let terminate = chat.runtime.block_on(async { crate::platform::terminate() })?;
     let shutdown = chat.runtime.spawn(terminate);
     #[cfg(unix)]
@@ -5269,16 +5271,10 @@ fn live_loop(mode: Mode, color: bool, chat: &mut crate::Chat, pick_effort: bool)
             )
             .max(1)
         });
-        #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
-        #[cfg(windows)]
         let Some(event) = input.next(wait)? else {
             continue;
         };
-        #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
-        #[cfg(not(windows))]
-        let event = event::read()?;
         input_changed = !match &event {
             Event::FocusGained | Event::FocusLost => true,
             Event::Key(KeyEvent { kind: KeyEventKind::Release, .. }) => true,
@@ -7136,39 +7132,58 @@ const INLINE_RESIZE_QUIET: std::time::Duration = std::time::Duration::from_milli
 fn resized(out: &mut Screen<impl Write>, state: &mut State, cols: u16, rows: u16, color: bool) -> io::Result<()> {
     let width = usize::from(cols.max(1));
     out.rows = rows.max(1);
-    if color && !out.inline && let Some(top) = state.scroll {
-        let mut remaining = top.saturating_sub(out.evicted_rows);
-        let mut index = 0;
-        while index < out.lines.len() && remaining >= out.row_count(index) {
-            remaining -= out.row_count(index);
-            index += 1;
-        }
-        let mut byte = 0;
-        if let Some(line) = out.lines.get(index) {
-            measure(line, out.width, 0, |offset| {
-                if remaining > 0 { byte = offset; remaining -= 1; }
-            });
-        }
-        // A reflowed banner can change length even when no history was evicted.
-        let old_len = out.lines.len();
-        let old_base = out.base;
-        let after_banner = out.banner.as_ref().is_some_and(|m| m.start + m.lines <= old_base + index);
+    if color && !out.inline && (state.scroll.is_some() || state.selection.is_some()) {
+        let scroll = state.scroll;
+        let mut anchor = scroll.and_then(|top| state.scroll_anchor
+            .or_else(|| viewport_top_anchor(out, top.saturating_sub(out.evicted_rows))));
+        let old_banner = out.banner.as_ref().map(|m| (m.start, m.lines));
         out.reflow_banner(width);
-        index = if after_banner { out.lines.len().saturating_sub(old_len - index) }
-            else { index.saturating_sub(out.base - old_base) };
+        if let Some((start, old_lines)) = old_banner {
+            let new_lines = out.banner.as_ref().map_or(old_lines, |m| m.lines);
+            if new_lines != old_lines {
+                let rebase = |a: &mut TextAnchor| {
+                    let end = start.saturating_add(old_lines);
+                    if a.line_abs >= end {
+                        a.line_abs = a.line_abs.saturating_sub(old_lines).saturating_add(new_lines);
+                    } else if a.line_abs > start {
+                        a.line_abs = start;
+                        a.byte = 0;
+                    }
+                };
+                if let Some(a) = anchor.as_mut() { rebase(a); }
+                if let Some(sel) = state.selection.as_mut() {
+                    rebase(&mut sel.start);
+                    rebase(&mut sel.end);
+                }
+            }
+        }
         out.width = width;
         out.evicted_rows = 0;
         out.dirty = false;
-        let mut top: usize = (0..index.min(out.lines.len())).map(|i| out.row_count(i)).sum();
-        if let Some(line) = out.lines.get(index) {
-            measure(line, width, 0, |offset| top += usize::from(offset <= byte));
-        }
         let avail = usize::from(rows.saturating_sub(FOOTER));
-        if let Some(next) = scrolled(transcript_rows(out), avail, Some(top), 0) {
-            state.scroll = Some(next);
-            out.held = true;
-            set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
-            return draw_scroll(out, next, rows);
+        if scroll.is_some() {
+            let new_top = anchor.and_then(|a| anchor_to_row(out, a)).unwrap_or(0);
+            if let Some(next) = scrolled(transcript_rows(out), avail, Some(new_top), 0) {
+                state.scroll = Some(next);
+                state.scroll_anchor = viewport_top_anchor(out, next);
+                out.held = true;
+                set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
+                return draw_scroll_with_selection(out, next, rows, state.selection);
+            }
+        }
+        state.selection = state.selection.filter(|s| s.start != s.end && selection_valid(out, *s));
+        if let Some(selection) = state.selection {
+            state.scroll = None;
+            state.scroll_anchor = None;
+            out.held = false;
+            if avail > 0 {
+                let top = transcript_rows(out).saturating_sub(avail);
+                set_scroll_bottom(&mut out.writer, rows.saturating_sub(FOOTER))?;
+                draw_scroll_with_selection(out, top, rows, Some(selection))?;
+                if !out.color { return plain_input(out, state); }
+                draw_title(out, state)?;
+                return draw_input_at(out, state, cols.max(1), rows.max(1));
+            }
         }
     }
     state.scroll = None;
@@ -7226,7 +7241,7 @@ fn close_menu(out: &mut Screen<impl Write>, state: &mut State) -> io::Result<()>
             return Ok(());
         }
         let (columns, rows) = terminal::size()?;
-        if !out.inline && state.scroll.is_none() {
+        if state.scroll.is_none() {
             repaint_scroll_region(out, columns, rows, 0)?;
             state.menu_rows = 0;
             return Ok(());
@@ -7979,15 +7994,17 @@ fn plain_byte_at_visual_col(plain: &str, width: usize, target_subrow: usize, tar
     let w = width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (idx, cluster) in plain.grapheme_indices(true) {
-        let cw = cluster.width();
-        if col > 0 && col + cw > w {
+    let mut pos = 0usize;
+    while pos < plain.len() {
+        let (bytes, cells) = cell_at(&plain[pos..], col, w);
+        if col > 0 && cells > 0 && col + cells > w {
             subrow += 1;
             col = 0;
         }
-        if subrow == target_subrow && col >= target_col { return idx; }
-        if subrow > target_subrow { return idx; }
-        col += cw;
+        if subrow == target_subrow && col >= target_col { return pos; }
+        if subrow > target_subrow { return pos; }
+        col += cells;
+        pos += bytes;
     }
     plain.len()
 }
@@ -8027,16 +8044,27 @@ fn anchor_to_row<W: Write>(out: &Screen<W>, anchor: TextAnchor) -> Option<usize>
     let w = out.width.max(1);
     let mut subrow = 0usize;
     let mut col = 0usize;
-    for (b, cluster) in plain.grapheme_indices(true) {
-        let cw = cluster.width();
-        if col > 0 && col + cw > w {
+    let mut pos = 0usize;
+    while pos < plain.len() {
+        let (bytes, cells) = cell_at(&plain[pos..], col, w);
+        if col > 0 && cells > 0 && col + cells > w {
             subrow += 1;
             col = 0;
         }
-        if b >= target { break; }
-        col += cw;
+        if pos >= target { break; }
+        col += cells;
+        pos += bytes;
     }
     Some(row + subrow)
+}
+
+fn selection_valid<W: Write>(out: &Screen<W>, sel: Selection) -> bool {
+    let valid = |anchor: &TextAnchor| {
+        anchor.line_abs.checked_sub(out.base).is_some_and(|idx| {
+            idx < out.lines.len() && anchor.byte <= plain_line(&out.lines[idx]).len()
+        })
+    };
+    valid(&sel.start) && valid(&sel.end)
 }
 
 /// Extracts selected plain text across logical lines, automatically restoring
@@ -10208,6 +10236,8 @@ fn handle_voice_local<W: Write>(
 pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crate::model::Model>> {
     #[cfg(windows)]
     let mut input = windows_input::Input::default();
+    #[cfg(not(windows))]
+    let mut input = unix_input::Input::default();
     // Register synchronously, before raw mode; poll the notification on the UI tick.
     #[cfg(unix)]
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -10332,16 +10362,10 @@ pub fn preview(mode: Mode, db: Option<&Path>, color: bool) -> Result<Option<crat
         } else {
             200
         };
-        #[cfg(windows)]
         input.guard(state.approval.is_some() || state.question.is_some() || state.update.prompting());
-        #[cfg(windows)]
         let Some(event) = input.next(wait)? else {
             continue;
         };
-        #[cfg(not(windows))]
-        if !event::poll(std::time::Duration::from_millis(wait))? { continue; }
-        #[cfg(not(windows))]
-        let event = event::read()?;
         if let Event::Resize(cols, rows) = event {
             let (cols, rows) = terminal::size().unwrap_or((cols, rows));
             if grid_changed(&out, cols, rows) { resized(&mut out, &mut state, cols, rows, color)?; }
@@ -19526,6 +19550,158 @@ mod tests {
     }
 
     #[test]
+    fn tab_and_grapheme_width_match_between_layout_and_hit_testing() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 8;
+        out.rows = 12;
+        out.held = true;
+        out.lines.push_back("a\tb\n".to_owned());
+        out.row_cache.push_back(Default::default());
+        assert_eq!(out.row_count(0), 2, "tab reaches the 8-column stop and wraps b");
+        let start = screen_pos_to_anchor(&out, 0, 0, 0).unwrap();
+        let end = screen_pos_to_anchor(&out, 0, 1, 1).unwrap();
+        assert_eq!(start, TextAnchor { line_abs: 0, byte: 0 });
+        assert_eq!(end, TextAnchor { line_abs: 0, byte: 3 });
+        let forward = extract_selection_text(&out, Selection { start, end, dragging: false });
+        let reverse = extract_selection_text(&out, Selection { start: end, end: start, dragging: false });
+        assert_eq!(forward, "a\tb");
+        assert_eq!(reverse, forward, "reverse drag lost tab-spanning selection");
+
+        let mut wide = Screen::new(Vec::new(), true);
+        wide.width = 3;
+        wide.rows = 12;
+        wide.held = true;
+        let cluster = "e\u{301}\u{200d}👩\u{200d}💻";
+        let line = format!("{cluster}x\n");
+        wide.lines.push_back(line.clone());
+        wide.row_cache.push_back(Default::default());
+        assert_eq!(wide.row_count(0), 2, "wide cluster wraps trailing x");
+        let pos = screen_pos_to_anchor(&wide, 0, 0, 1).unwrap();
+        assert_eq!(pos.byte, cluster.len(), "hit-test must not split the ZWJ cluster");
+    }
+
+    #[test]
+    fn resize_preserves_logical_selection_and_redraws_highlight() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 8;
+        out.held = true;
+        for i in 0..8 {
+            let line = if i == 2 { "alpha beta gamma delta\n".to_owned() } else { format!("row{i}\n") };
+            out.lines.push_back(line);
+            out.row_cache.push_back(Default::default());
+        }
+        let mut state = State { scrollable: true, ..State::default() };
+        state.scroll = Some(2);
+        state.scroll_anchor = Some(TextAnchor { line_abs: 2, byte: 0 });
+        let start = screen_pos_to_anchor(&out, 2, 0, 0).unwrap();
+        let end = screen_pos_to_anchor(&out, 2, 10, 0).unwrap();
+        let sel = Selection { start, end, dragging: false };
+        state.selection = Some(sel);
+        assert_eq!(extract_selection_text(&out, sel), "alpha beta");
+        out.writer.clear();
+        resized(&mut out, &mut state, 20, 8, true).unwrap();
+        assert_eq!(state.selection, Some(sel), "resize dropped or shifted the selection");
+        assert_eq!(state.scroll, Some(2));
+        assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 2, byte: 0 }));
+        assert_eq!(extract_selection_text(&out, sel), "alpha beta");
+        let frame = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(frame.contains("\x1b[7malpha beta\x1b[27m"), "resize redraw lost selection highlight: {frame:?}");
+    }
+
+    #[test]
+    fn resize_widening_preserves_selection_when_viewport_reaches_bottom() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 20;
+        out.rows = 8;
+        out.held = true;
+        for i in 0..8 {
+            let line = if i == 3 {
+                format!("{}\n", "wide words ".repeat(6))
+            } else {
+                format!("row{i} alpha beta\n")
+            };
+            out.lines.push_back(line);
+            out.row_cache.push_back(Default::default());
+        }
+        let mut state = State { scrollable: true, ..State::default() };
+        state.scroll = Some(4);
+        state.scroll_anchor = Some(TextAnchor { line_abs: 4, byte: 0 });
+        let start = TextAnchor { line_abs: 4, byte: 0 };
+        let end = TextAnchor { line_abs: 4, byte: 4 };
+        let sel = Selection { start, end, dragging: false };
+        state.selection = Some(sel);
+        out.writer.clear();
+        resized(&mut out, &mut state, 100, 8, true).unwrap();
+        assert_eq!(state.scroll, None, "widening should settle the anchored viewport at the bottom");
+        assert_eq!(state.selection, Some(sel), "widening dropped a valid selection at the bottom");
+        let frame = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(frame.contains("\x1b[7m"), "bottom selection lost highlight: {frame:?}");
+        assert_eq!(extract_selection_text(&out, sel), "row4");
+    }
+
+    #[test]
+    fn resize_height_growth_preserves_selection_when_viewport_reaches_bottom() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 8;
+        out.held = true;
+        for i in 0..8 {
+            out.lines.push_back(format!("row{i} alpha beta\n"));
+            out.row_cache.push_back(Default::default());
+        }
+        let mut state = State { scrollable: true, ..State::default() };
+        state.scroll = Some(3);
+        state.scroll_anchor = Some(TextAnchor { line_abs: 3, byte: 0 });
+        let start = TextAnchor { line_abs: 3, byte: 0 };
+        let end = TextAnchor { line_abs: 3, byte: 7 };
+        let sel = Selection { start, end, dragging: false };
+        state.selection = Some(sel);
+        out.writer.clear();
+        resized(&mut out, &mut state, 40, 9, true).unwrap();
+        assert_eq!(state.scroll, None, "viewport should settle at the bottom");
+        assert_eq!(state.selection, Some(sel), "height growth dropped a valid selection at the bottom");
+        let frame = String::from_utf8(out.writer.clone()).unwrap();
+        assert!(frame.contains("\x1b[7m"), "bottom selection lost highlight: {frame:?}");
+        assert_eq!(extract_selection_text(&out, sel), "row3 al");
+    }
+
+    #[test]
+    fn resize_rebases_scroll_anchor_and_selection_after_banner_reflow() {
+        let mut out = Screen::new(Vec::new(), true);
+        out.width = 40;
+        out.rows = 36;
+        out.held = true;
+        let wide = crate::render::banner(40, false, true, true, "/tmp/lyon", "gpt", "ask");
+        let narrow = crate::render::banner(12, false, true, true, "/tmp/lyon", "gpt", "ask");
+        let old_n = wide.split_inclusive('\n').count();
+        let new_n = narrow.split_inclusive('\n').count();
+        assert_ne!(old_n, new_n, "banner did not change height");
+        out.append(&wide).unwrap();
+        for i in 0..60 {
+            out.append(&format!("row{i}\n")).unwrap();
+        }
+        out.banner = Some(BannerMark {
+            start: 0, lines: old_n, width: 40, sigil: false, compact: true,
+            path: "/tmp/lyon".into(), model: "gpt".into(), mode: "ask".into(),
+        });
+        let mut state = State { scrollable: true, ..State::default() };
+        state.scroll = Some(old_n + 2);
+        state.scroll_anchor = Some(TextAnchor { line_abs: old_n + 2, byte: 0 });
+        state.selection = Some(Selection {
+            start: TextAnchor { line_abs: old_n + 4, byte: 0 },
+            end: TextAnchor { line_abs: old_n + 4, byte: 3 },
+            dragging: false,
+        });
+        resized(&mut out, &mut state, 12, 36, true).unwrap();
+        assert_eq!(out.banner.as_ref().map(|m| m.lines), Some(new_n));
+        assert_eq!(state.selection.unwrap().start.line_abs, new_n + 4, "selection not rebased past reflowed banner");
+        let top = state.scroll.expect("resize should stay in review mode");
+        let anchor = state.scroll_anchor.expect("viewport anchor");
+        assert_eq!(anchor_to_row(&out, anchor), Some(top), "viewport top anchor drifted");
+    }
+
+    #[test]
     fn resize_alternate_replays_once_and_dividers_stay_off_the_margin() {
         let mut out = Screen::new(Vec::new(), true);
         let mut state = State::default();
@@ -24387,6 +24563,62 @@ mod w4_04_ui_ux_plan {
         for (i, row) in frame[..draft - 1].iter().enumerate() {
             assert!(row.is_empty(), "stale row {i} above the idle prompt: {row:?}");
         }
+    }
+
+    #[test]
+    fn pinned_overlay_shrink_replays_bounded_visible_region_and_keeps_review() {
+        let (columns, rows) = (80u16, 24u16);
+        let mut out: Screen<Vec<u8>> = Screen::new(Vec::new(), true);
+        out.set_mode(Mode::Inline);
+        out.pinned_dock = true;
+        out.width = usize::from(columns);
+        out.rows = rows;
+        out.append("history alpha\nhistory omega\n").unwrap();
+        let mut state = State::default();
+
+        // Wrapped draft growth followed by shrink reclaims the extra prompt rows.
+        state.draft = "word ".repeat(80);
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        assert!(state.menu_rows > 2, "long draft should wrap: {}", state.menu_rows);
+        state.draft = "short".into();
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        let raw = String::from_utf8(out.writer.clone()).unwrap();
+        assert_eq!(state.menu_rows, 0);
+        assert!(raw.contains("history alpha") && raw.contains("history omega"), "shrink replay missing: {raw:?}");
+        assert_eq!(raw.matches("history alpha").count(), 1, "history replayed twice: {raw:?}");
+        assert!(!raw.contains("\x1b[2J") && !raw.contains("\x1b[3J"), "shrink cleared scrollback: {raw:?}");
+        assert!(raw.contains("\x1b7") || raw.contains("\x1b[s"), "saved cursor not restored: {raw:?}");
+
+        // Closing an interactive slash menu shrinks the same reserved region.
+        state.draft = "/".into();
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        assert!(state.menu_rows > 2, "slash menu should reserve rows: {}", state.menu_rows);
+        state.draft.clear();
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        let raw = String::from_utf8(out.writer.clone()).unwrap();
+        assert_eq!(state.menu_rows, 0);
+        assert!(raw.contains("history alpha") && raw.contains("history omega"), "menu replay missing: {raw:?}");
+        assert_eq!(raw.matches("history alpha").count(), 1, "history replayed twice after menu close: {raw:?}");
+        assert!(!raw.contains("\x1b[2J") && !raw.contains("\x1b[3J"), "menu close cleared scrollback: {raw:?}");
+
+        // Manual review keeps its viewport during a shrink instead of replaying the transcript.
+        state.draft = "word ".repeat(80);
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        assert!(state.menu_rows > 2);
+        state.scroll = Some(0);
+        state.scroll_anchor = Some(TextAnchor { line_abs: 1, byte: 3 });
+        state.draft = "short".into();
+        out.writer.clear();
+        draw_input_at(&mut out, &mut state, columns, rows).unwrap();
+        let raw = String::from_utf8(out.writer).unwrap();
+        assert_eq!(state.scroll, Some(0), "manual review dropped by shrink");
+        assert_eq!(state.scroll_anchor, Some(TextAnchor { line_abs: 1, byte: 3 }));
+        assert!(!raw.contains("history alpha"), "manual review should not replay transcript: {raw:?}");
+        assert!(raw.contains("\x1b[1;"), "scroll region should still be bounded: {raw:?}");
     }
 
     /// Production rendering of a copied reply: `/copy` payload and the Plain-density

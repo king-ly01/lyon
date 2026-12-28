@@ -63,33 +63,64 @@ pub(super) struct Layout {
 /// Splits a Markdown table line `| a | b |` into trimmed cell strings, respecting
 /// inline backtick spans (so `` `a|b` `` stays in one cell) and escaped `\|`.
 fn cells(s: &str) -> Option<Vec<String>> {
-    let body = s.trim().strip_prefix('|')?.strip_suffix('|')?;
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_code = false;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if !in_code && chars.peek() == Some(&'|') => {
-                chars.next();
-                cur.push('|');
-            }
-            '`' => {
-                in_code = !in_code;
-                cur.push('`');
-            }
-            '|' if !in_code => {
-                out.push(cur.trim().to_owned());
-                cur.clear();
-            }
-            _ => cur.push(c),
-        }
-    }
-    if in_code {
+    let trimmed = s.trim();
+    if trimmed == "|" {
         return None;
     }
-    out.push(cur.trim().to_owned());
-    (!out.is_empty()).then_some(out)
+    let (body, leading_pipe) = match trimmed.strip_prefix('|') {
+        Some(rest) => (rest, true),
+        None => (trimmed, false),
+    };
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut saw_separator = false;
+    let mut ended_on_separator = false;
+    let mut i = 0;
+    while i < body.len() {
+        let rest = &body[i..];
+        let c = rest.chars().next()?;
+        match c {
+            '\\' if rest[1..].starts_with('|') => {
+                cur.push('|');
+                i += 2;
+                ended_on_separator = false;
+            }
+            '`' => {
+                if let Some((_, tail)) = code_span(rest) {
+                    let consumed = rest.len() - tail.len();
+                    cur.push_str(&rest[..consumed]);
+                    i += consumed;
+                } else {
+                    let run = rest.bytes().take_while(|&b| b == b'`').count();
+                    cur.push_str(&rest[..run]);
+                    i += run;
+                }
+                ended_on_separator = false;
+            }
+            '|' => {
+                out.push(cur.trim().to_owned());
+                cur.clear();
+                saw_separator = true;
+                ended_on_separator = true;
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += c.len_utf8();
+                ended_on_separator = false;
+            }
+        }
+    }
+    if !leading_pipe && !saw_separator {
+        return None;
+    }
+    if !ended_on_separator {
+        out.push(cur.trim().to_owned());
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -402,9 +433,20 @@ impl Layout {
                 self.emit(&mut out, width, true);
             } else if self.block.is_none() && self.table_rows.is_empty() {
                 let s = self.pending.trim_end_matches([' ', '\t']);
+                // A row may still become a table once its separator line arrives.
+                if s.contains('|') {
+                    continue;
+                }
+                // Any plain opening line may still become a table header cell,
+                // regardless of capitalization or spaces, so hold it until a
+                // newline or a markdown structural token disambiguates the line.
+                let header_candidate = !s.is_empty()
+                    && !s.contains(['*', '`', '[', ']', '|'])
+                    && !s.starts_with(['#', '>', '~', '-', '+']);
                 if !self.plain
                     && !self.streamed
-                    && (s.len() < 8
+                    && ((header_candidate && s.len() < 16)
+                        || s.len() < 8
                         || s.starts_with([' ', '\t', '#', '|', '>', '~', '-', '*', '`', '+'])
                         || s.starts_with(|c: char| c.is_whitespace() || c.is_ascii_digit()))
                 {
@@ -466,10 +508,9 @@ impl Layout {
             });
         if !valid {
             for (s, eol) in raw_rows {
-                inline(out, &s, self.color);
-                if eol {
-                    out.push('\n');
-                }
+                self.pending = s;
+                self.streamed = false;
+                self.emit_with(out, width, eol, false);
             }
             return;
         }
@@ -622,6 +663,10 @@ impl Layout {
     }
 
     fn emit(&mut self, out: &mut String, width: usize, eol: bool) {
+        self.emit_with(out, width, eol, true);
+    }
+
+    fn emit_with(&mut self, out: &mut String, width: usize, eol: bool, allow_table: bool) {
         let mut line = std::mem::take(&mut self.pending);
         line.truncate(line.trim_end_matches([' ', '\t']).len());
         if self.block.is_none() && line.contains('\t') {
@@ -645,15 +690,13 @@ impl Layout {
             }
         } else {
             let trimmed = s.trim();
-            if trimmed.len() >= 2
-                && trimmed.starts_with('|')
-                && trimmed.ends_with('|')
-                && cells(s).is_some()
-            {
+            if allow_table && cells(s).is_some() {
                 self.table_rows.push((line, eol));
                 return;
             }
-            self.flush_table(out, width);
+            if allow_table {
+                self.flush_table(out, width);
+            }
             let start = out.len();
             if !trimmed.is_empty() && width > 3 && fence(s).is_none() {
                 out.push_str(if self.color {
@@ -1046,6 +1089,56 @@ mod tests {
     }
 
     #[test]
+    fn optional_outer_pipes_malformed_tables_and_chunk_boundaries() {
+        let explicit = "| 名称 | 值 |\n| :---: | ---: |\n| 甲 | 1 |\n| 乙 | 2 |\n";
+        let mut base = Markdown::default();
+        let expected = base.push(explicit, false, 80) + &base.finish(80);
+        for src in [
+            "名称 | 值\n:---: | ---:\n甲 | 1\n乙 | 2\n",
+            "| 名称 | 值\n:---: | ---:\n| 甲 | 1\n乙 | 2 |\n",
+        ] {
+            let mut whole = Markdown::default();
+            let out = whole.push(src, false, 80) + &whole.finish(80);
+            assert_eq!(out, expected, "optional outer pipes changed layout: {out:?}");
+            assert!(!out.contains('|'), "{out:?}");
+            let mut chunked = Markdown::default();
+            let mut streamed = String::new();
+            for ch in src.chars() {
+                streamed += &chunked.push(&ch.to_string(), false, 80);
+            }
+            streamed += &chunked.finish(80);
+            assert_eq!(streamed, expected, "chunk boundary split optional-pipe table");
+        }
+
+        // A malformed table or an inline code pipe is ordinary prose, not a table.
+        for prose in [
+            "a | b\n--- | nope\nx | y\n",
+            "run `a|b` now\n",
+            "only | one\n",
+        ] {
+            let mut md = Markdown::default();
+            let out = md.push(prose, false, 80) + &md.finish(80);
+            let stripped = plain(&out);
+            for needle in ["a | b", "--- | nope", "x | y", "`a|b`", "only | one"] {
+                if prose.contains(needle) && !needle.contains('`') {
+                    assert!(stripped.contains(needle), "prose misclassified: {out:?}");
+                }
+            }
+            assert!(
+                stripped.lines().all(|line| line.starts_with("  ") || line.is_empty()),
+                "malformed table lost prose gutter: {out:?}"
+            );
+            let mut chunked = Markdown::default();
+            let mut streamed = String::new();
+            for ch in prose.chars() {
+                streamed += &chunked.push(&ch.to_string(), false, 80);
+            }
+            streamed += &chunked.finish(80);
+            assert_eq!(streamed, out, "malformed prose changed across chunk boundaries");
+        }
+    }
+
+    #[test]
     fn streaming_pending_backtick_runs_match_whole_line() {
         for line in [
             "prefix `a` then `b`",
@@ -1075,6 +1168,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_table_header_split_before_first_pipe_matches_whole() {
+        let source = "LongName | Value\n--- | ---\na | b\n";
+        let mut whole = Markdown::default();
+        let expected = whole.push(source, false, 80) + &whole.finish(80);
+        let mut md = Markdown::default();
+        let out = md.push("LongName", false, 80)
+            + &md.push(" | Value\n--- | ---\na | b\n", false, 80)
+            + &md.finish(80);
+        assert_eq!(out, expected);
+        assert!(!out.contains('|'), "{out:?}");
+    }
+
+    #[test]
+    fn streaming_table_header_parity_independent_of_case_and_spaces() {
+        for header in ["longname", "Long Name"] {
+            let source = format!("{header} | Value\n--- | ---\na | b\n");
+            let mut whole = Markdown::default();
+            let expected = whole.push(&source, false, 80) + &whole.finish(80);
+            assert!(expected.lines().next().unwrap().contains("Value"));
+
+            let mut md = Markdown::default();
+            let mut out = md.push(header, false, 80);
+            out += &md.push(" | Value\n--- | ---\na | b\n", false, 80);
+            out += &md.finish(80);
+            assert_eq!(out, expected, "header {header:?}");
+            assert!(!out.contains('|'), "{header:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn table_cells_respect_multi_backtick_code_spans() {
+        assert_eq!(
+            cells("| ``a | b`` | c |"),
+            Some(vec!["``a | b``".to_owned(), "c".to_owned()])
+        );
+        assert_eq!(
+            cells("| ```x | y``` | c |"),
+            Some(vec!["```x | y```".to_owned(), "c".to_owned()])
+        );
+        assert_eq!(
+            cells("| `a | b` | ``c | d`` |"),
+            Some(vec!["`a | b`".to_owned(), "``c | d``".to_owned()])
+        );
+        let mut md = Markdown::default();
+        let out = md.push(
+            "| A | B |\n| --- | --- |\n| ``a | b`` | c |\n",
+            false,
+            80,
+        ) + &md.finish(80);
+        assert!(!out.contains('`'), "{out:?}");
+        assert!(out.lines().any(|line| line.contains("a | b") && line.contains('c')), "{out:?}");
     }
 
     #[test]

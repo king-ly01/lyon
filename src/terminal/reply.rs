@@ -1907,6 +1907,92 @@ mod r_ui_p0_1_qa {
     }
 
     #[test]
+    fn r_ui_p0_1_streaming_holds_flush_once_at_width_neighbors() {
+        let chunks = [
+            "**粗体** ",
+            "[👩\u{200d}💻](https://example.com) ",
+            "`代码` e\u{301}",
+        ];
+        let full: String = chunks.concat();
+        for width in [7usize, 8, 9] {
+            let mut reference = Screen::new(Vec::new(), true);
+            reference.width = width;
+            let mut one = Reply::default();
+            one.write(&mut reference, &full).unwrap();
+            one.finish(&mut reference).unwrap();
+            let reference_raw = writer_prefix(&reference);
+            let reference_view = parsed(&reference_raw);
+            assert!(!reference_view.style_open && !reference_view.link_open, "{reference_raw:?}");
+            assert_eq!(reference_view.visible.matches("粗体").count(), 1);
+            assert_eq!(reference_view.visible.matches("👩\u{200d}💻").count(), 1);
+            assert_eq!(reference_view.visible.matches("代码").count(), 1);
+            assert_eq!(reference_view.visible.matches("e\u{301}").count(), 1);
+
+            let mut out = Screen::new(Vec::new(), true);
+            out.set_mode(Mode::Inline);
+            out.pinned_dock = false;
+            out.width = width;
+            out.rows = 24;
+            let mut state = State::default();
+            let mut reply = Reply::default();
+            let mut reply_raw = String::new();
+            let mut streamed = String::new();
+            for chunk in chunks {
+                let before = out.writer.len();
+                reply.write(&mut out, chunk).unwrap();
+                let slice = String::from_utf8(out.writer[before..].to_vec()).unwrap();
+                let view = parsed(&slice);
+                assert!(!view.style_open && !view.link_open, "width {width}: {slice:?}");
+                streamed.push_str(&view.visible);
+                reply_raw.push_str(&slice);
+                draw_input_at(&mut out, &mut state, width as u16, 24).unwrap();
+                assert!(out.inline_drawn);
+                out.restore().unwrap();
+            }
+            let before = out.writer.len();
+            reply.finish(&mut out).unwrap();
+            let slice = String::from_utf8(out.writer[before..].to_vec()).unwrap();
+            let view = parsed(&slice);
+            assert!(!view.style_open && !view.link_open, "width {width}: {slice:?}");
+            streamed.push_str(&view.visible);
+            reply_raw.push_str(&slice);
+            let before_second = out.writer.len();
+            reply.finish(&mut out).unwrap();
+            assert_eq!(out.writer.len(), before_second, "second finish re-emitted held tail");
+            let combined = parsed(&reply_raw);
+            assert!(!combined.style_open && !combined.link_open, "{reply_raw:?}");
+            assert_eq!(combined.visible, reference_view.visible, "width {width} changed streamed output");
+            assert_eq!(streamed, reference_view.visible, "width {width} chunk boundaries split visible text");
+            for token in ["粗体", "👩\u{200d}💻", "代码", "e\u{301}"] {
+                assert_eq!(streamed.matches(token).count(), 1, "width {width}: {token} duplicated");
+            }
+        }
+        for width in [1usize, 2] {
+            let mut out = Screen::new(Vec::new(), true);
+            out.width = width;
+            let mut reply = Reply::default();
+            let opener = "\x1b]8;;https://example.com\x07";
+            let closer = "\x1b]8;;\x07";
+            reply.edge = format!("{opener}l{closer}");
+            reply.write(&mut out, "").unwrap();
+            let first = writer_prefix(&out);
+            let first_view = parsed(&first);
+            assert!(!first_view.style_open && !first_view.link_open, "{first:?}");
+            assert_eq!(first_view.visible, if width == 1 { "\n" } else { "\nl" });
+            reply.finish(&mut out).unwrap();
+            let after = String::from_utf8(out.writer.clone()).unwrap();
+            let view = parsed(&after);
+            assert!(!view.style_open && !view.link_open, "{after:?}");
+            assert_eq!(view.visible, "\nl\n", "width {width}: BEL edge leaked or duplicated");
+            assert_eq!(after.matches(opener).count(), 1);
+            assert_eq!(after.matches(closer).count(), 1);
+            let len = out.writer.len();
+            reply.finish(&mut out).unwrap();
+            assert_eq!(out.writer.len(), len, "second finish duplicated BEL edge");
+        }
+    }
+
+    #[test]
     fn r_ui_p0_1_plain_and_nonmargin_controls_keep_streaming_intact() {
         let mut out = Screen::new(Vec::new(), false);
         out.width = 14;
